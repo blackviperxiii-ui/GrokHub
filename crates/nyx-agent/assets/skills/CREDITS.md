@@ -95,4 +95,4 @@ Left out:
 
 Do not install these as a Cursor plugin from this tree; they are app built-ins.
 
-Bundle SHA-256: `4c2b2e155c77917e4a8cb3cc4b2916ced4ed311c876f820e402a49168bf4576f`
+Bundle SHA-256: `49d0416785e51f679f8a42ab6313a20a24741d2edcd2a9a566b8637941fd564f`

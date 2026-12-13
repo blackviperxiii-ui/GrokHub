@@ -64,13 +64,8 @@ fn finish(
 ) -> Event {
     match done {
         Ok((input, report)) => {
-            let mut card = nyx_core::audio_check_card(
-                &input,
-                &report.card_title,
-                &report.summary,
-                chat,
-                now,
-            );
+            let mut card =
+                nyx_core::audio_check_card(&input, &report.card_title, &report.summary, chat, now);
             // The full report opens under the card, with Fix it when it has steps.
             card.pulse.report = Some(nyx_core::fix_plan::diagnosis_report(
                 &report.card_title,

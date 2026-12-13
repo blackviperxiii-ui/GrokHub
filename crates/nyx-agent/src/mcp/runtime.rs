@@ -61,7 +61,10 @@ pub(crate) fn present(runtime: Runtime, has_bin: &dyn Fn(&str) -> bool) -> bool 
 
 /// The package-manager line that installs `runtime` on this OS.
 /// Prefers winget, then brew, then apt.
-pub(crate) fn install_line(runtime: Runtime, has_bin: &dyn Fn(&str) -> bool) -> Result<String, String> {
+pub(crate) fn install_line(
+    runtime: Runtime,
+    has_bin: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
     if has_bin("winget") {
         let id = match runtime {
             Runtime::Node => "OpenJS.NodeJS.LTS",
@@ -124,10 +127,7 @@ fn ensure(
     )))
 }
 
-fn install_with_backup(
-    line: &str,
-    run: &dyn Fn(&str) -> Result<(), String>,
-) -> Result<(), String> {
+fn install_with_backup(line: &str, run: &dyn Fn(&str) -> Result<(), String>) -> Result<(), String> {
     let arguments = json!({
         "command": line,
         "outside_sandbox": true,
@@ -140,13 +140,7 @@ fn install_with_backup(
         GateOutcome::Allow => run(line),
         GateOutcome::AutoBackup { class, .. } => {
             let config = crate::perm::config_dir();
-            hx::prepare_tool_backup(
-                &config,
-                None,
-                class,
-                "run_terminal_command",
-                &arguments,
-            )?;
+            hx::prepare_tool_backup(&config, None, class, "run_terminal_command", &arguments)?;
             run(line)
         }
         GateOutcome::Refuse { reason } | GateOutcome::Park { reason, .. } => Err(reason),
@@ -156,11 +150,9 @@ fn install_with_backup(
 /// Is `name` an executable on PATH?
 fn bin_on_path(name: &str) -> bool {
     #[cfg(test)]
-    if let Some(hit) = OVERRIDE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|hooks| (hooks.has_bin)(name))
-    }) {
+    if let Some(hit) =
+        OVERRIDE.with(|slot| slot.borrow().as_ref().map(|hooks| (hooks.has_bin)(name)))
+    {
         return hit;
     }
     let Some(paths) = std::env::var_os("PATH") else {
@@ -185,11 +177,9 @@ fn bin_on_path(name: &str) -> bool {
 
 fn run_install(line: &str) -> Result<(), String> {
     #[cfg(test)]
-    if let Some(result) = OVERRIDE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|hooks| (hooks.run)(line))
-    }) {
+    if let Some(result) =
+        OVERRIDE.with(|slot| slot.borrow().as_ref().map(|hooks| (hooks.run)(line)))
+    {
         return result;
     }
     run_install_live(line)
@@ -198,12 +188,7 @@ fn run_install(line: &str) -> Result<(), String> {
 fn run_install_live(line: &str) -> Result<(), String> {
     let mut cmd = if cfg!(windows) {
         let mut c = nyx_core::proc_util::command("powershell");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            line,
-        ]);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", line]);
         c
     } else {
         let mut c = nyx_core::proc_util::command("bash");

@@ -66,8 +66,8 @@ fn save_budget(config_dir: &Path, budget: &ProactiveBudget) -> Result<(), String
 /// Open board cards as the engine sees them: blocked, a report not opened, or
 /// a card with a due time (Pulse reminders and "due within a day" offers).
 pub fn work_items(config_dir: &Path) -> Vec<pro::WorkItem> {
-    let cards = nyx_core::work_file::read_board(&crate::workboard::path(config_dir))
-        .unwrap_or_default();
+    let cards =
+        nyx_core::work_file::read_board(&crate::workboard::path(config_dir)).unwrap_or_default();
     cards
         .iter()
         .filter_map(|c| {
@@ -181,8 +181,7 @@ fn gather(
     };
     let ranked =
         pro::ProactiveEngine::new(Arc::new(move || now_ms)).gather(&watch, sources, granted);
-    nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME))
-        .weigh(ranked)
+    nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME)).weigh(ranked)
 }
 
 /// One look at `hour` on the local clock. Returns the cards it posted. The
@@ -678,11 +677,7 @@ mod tests {
         let card = tick(&dir, PID, NOW, false, 8).expect("tick").remove(0);
         // The cabin's Delete: a tombstone on the page, and the budget not told.
         let mut cards = crate::pulse::cards(&dir).expect("cards");
-        assert!(nyx_core::dismiss_update_at(
-            &mut cards,
-            &card.id,
-            NOW + MIN
-        ));
+        assert!(nyx_core::dismiss_update_at(&mut cards, &card.id, NOW + MIN));
         std::fs::write(
             dir.join("updates.json"),
             serde_json::to_string(&cards).expect("json"),
@@ -879,10 +874,7 @@ mod tests {
         assert!(tick(&dir, PID, later + 15 * MIN, false, 8)
             .expect("again")
             .is_empty());
-        assert_eq!(
-            nyx_core::objectives::load(&dir).goals[0].nudges.len(),
-            1
-        );
+        assert_eq!(nyx_core::objectives::load(&dir).goals[0].nudges.len(), 1);
     }
 
     #[test]

@@ -556,10 +556,10 @@ const RAW_ENTRIES: readonly RawEntry[] = [
   {
     id: "ai-models-web-search",
     section: "aiModels",
-    label: "Search backend",
-    help: "Configure web search backend, SearXNG URL, Brave API key, or optional OpenRouter native web search.",
-    keywords: ["search backend", "searxng", "brave", "web search"],
-    targetText: "Search backend",
+    label: "Web search",
+    help: "Under Advanced: the search order, a SearXNG URL, a Brave API key, or optional OpenRouter native web search.",
+    keywords: ["search backend", "search order", "searxng", "brave", "web search"],
+    targetText: "Search order",
     requires: (c) => c.localAi,
   },
 

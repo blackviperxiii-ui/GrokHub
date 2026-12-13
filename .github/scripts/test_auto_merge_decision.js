@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { assessChecks, changesRequestedByOwner, planAutoMerge } = require('./auto_merge_decision.js');
+const { REVIEW_ONLY, assessChecks, changesRequestedByOwner, planAutoMerge } = require('./auto_merge_decision.js');
 
 const greenChecks = {
   runs: [
@@ -118,6 +118,57 @@ test('AC-3 pending or red required checks do not fallback-merge', () => {
   assert.equal(self.reason, '');
 });
 
+test('the claude-review check never holds or blocks the fallback merge', () => {
+  const running = assessChecks({
+    runs: [
+      { name: 'fmt', status: 'completed', conclusion: 'success' },
+      { name: 'linux', status: 'completed', conclusion: 'success' },
+      { name: 'claude-review', status: 'in_progress', conclusion: null },
+    ],
+    combinedState: 'success',
+    combinedTotal: 0,
+  });
+  assert.deepEqual(running, { merge: true, waiting: false, waitingNames: [], reason: '' });
+
+  const red = assessChecks({
+    runs: [
+      { name: 'fmt', status: 'completed', conclusion: 'success' },
+      { name: 'claude-review', status: 'completed', conclusion: 'failure' },
+    ],
+    combinedState: 'success',
+    combinedTotal: 0,
+  });
+  assert.deepEqual(red, { merge: true, waiting: false, waitingNames: [], reason: '' });
+
+  const linuxPending = assessChecks({
+    runs: [
+      { name: 'linux', status: 'queued', conclusion: null },
+      { name: 'claude-review', status: 'in_progress', conclusion: null },
+    ],
+    combinedState: 'success',
+    combinedTotal: 0,
+  });
+  assert.equal(linuxPending.merge, false);
+  assert.equal(linuxPending.waiting, true);
+  assert.deepEqual(linuxPending.waitingNames, ['linux']);
+  assert.equal(linuxPending.reason, 'not merging yet, still waiting on: linux');
+
+  // Only the exact job name is review-only; a lookalike still gates.
+  const lookalike = assessChecks({
+    runs: [{ name: 'claude-review-gate', status: 'completed', conclusion: 'failure' }],
+    combinedState: 'success',
+    combinedTotal: 0,
+  });
+  assert.equal(lookalike.merge, false);
+  assert.equal(lookalike.reason, 'not merging, red: claude-review-gate status=success');
+
+  // The ignored name is claude.yml's only job, so renaming it there fails here.
+  const claude = fs.readFileSync(path.join(__dirname, '../workflows/claude.yml'), 'utf8');
+  const jobs = [...claude.split('\njobs:\n')[1].matchAll(/^  ([\w-]+):$/gm)].map(m => m[1]);
+  assert.deepEqual(jobs, ['claude-review']);
+  assert.deepEqual(REVIEW_ONLY, ['claude-review']);
+});
+
 test('AC-4 base main does not enable or merge even with merge-ok', () => {
   const plan = planAutoMerge(openBeta({
     baseRef: 'main',
@@ -213,7 +264,7 @@ test('AC-3 and AC-4 stay in the workflow and the policy doc', () => {
   assert.equal(caller.includes('merge-ok'), true);
   assert.equal(policy.includes('merge-ok'), true);
   assert.equal(
-    policy.includes('Required check names (`fmt`, `guards`, `linux`, `windows`, `pii-guard`)'),
+    policy.includes('Required check names (`ci-gate`, `pii-guard`)'),
     true,
   );
   assert.equal(policy.includes('Turns on squash auto-merge'), false);

@@ -2572,9 +2572,7 @@ fn glob_may_be_git(leaf: &str) -> bool {
             // `*` (or `**`) matches every name, including git. A non-empty
             // `*literal*` only names git when the literal itself does
             // (`*git*`, `*git-push*`), not a package filter (`*raycast*`).
-            return literal.is_empty()
-                || holds_git(&literal)
-                || literal.starts_with("git");
+            return literal.is_empty() || holds_git(&literal) || literal.starts_with("git");
         }
         ["git", "git.exe", "git.com", "git.cmd", "git.bat"]
             .iter()

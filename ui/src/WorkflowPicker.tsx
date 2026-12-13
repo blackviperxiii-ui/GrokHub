@@ -7,28 +7,41 @@ import {
   type BoardPage,
   type WorkflowTemplate,
 } from "./api";
+import { errorText } from "./errorText";
 
 /** A chosen built-in workflow and its filled-in values; null for none. */
 export type WorkflowPick = { template: string; vars: Record<string, string> } | null;
 
-function ids(page: BoardPage | null): Set<string> {
-  return new Set(page?.columns.flatMap((c) => c.cards.map((card) => card.id)) ?? []);
+/** The card was added but its workflow did not start. Offer Attach again
+ * on `id`; adding again would make a second card. */
+export class AttachFailed extends Error {
+  readonly id: string;
+  readonly page: BoardPage;
+  constructor(id: string, page: BoardPage, cause: unknown) {
+    super(`Added the card, but its workflow didn't start: ${errorText(cause)}`);
+    this.name = "AttachFailed";
+    this.id = id;
+    this.page = page;
+  }
 }
 
-/** Add a card, then attach `pick` to it. The new card is the one id the
- * board did not have before. */
+/** Add a card, then attach `pick` to the card the add names as its own. */
 export async function addCard(
-  before: BoardPage | null,
   title: string,
   detail: string,
   pick: WorkflowPick,
 ): Promise<BoardPage> {
-  const had = ids(before);
   const page = await workboardAdd(title, detail);
   if (!pick) return page;
-  const id = [...ids(page)].find((x) => !had.has(x));
-  if (!id) throw new Error("Added the card, but could not find it to start the workflow.");
-  await workflowAttach(id, pick.template, pick.vars);
+  const id = page.added;
+  if (!id) {
+    throw new Error("Added the card, but could not tell which one it is. Add its workflow from the card.");
+  }
+  try {
+    await workflowAttach(id, pick.template, pick.vars);
+  } catch (err) {
+    throw new AttachFailed(id, page, err);
+  }
   return getWorkboard();
 }
 

@@ -156,8 +156,7 @@ mod tests {
         .is_err());
 
         let with_tunnel =
-            configure_cloudflare_tunnel(&dir, 18766, true, Some("hub.example.com".into()))
-                .unwrap();
+            configure_cloudflare_tunnel(&dir, 18766, true, Some("hub.example.com".into())).unwrap();
         assert!(with_tunnel.tunnel_enabled);
         assert_eq!(
             with_tunnel.tunnel_hostname.as_deref(),

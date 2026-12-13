@@ -88,7 +88,7 @@ function termTheme(): ITheme {
 }
 
 /** The Code tab's terminal: one shell at a time, in the project folder. */
-export default function CodeTerminal() {
+export default function CodeTerminal({ visible = true }: { visible?: boolean } = {}) {
   const [open, setOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [ended, setEnded] = useState(false);
@@ -157,6 +157,16 @@ export default function CodeTerminal() {
       if (sent.current === size) sent.current = "";
     });
   }, []);
+
+  // Re-fit the terminal canvas whenever returning to the visible Editor pane.
+  useEffect(() => {
+    if (!visible || !open || !term.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      fit.current?.fit();
+      syncSize();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [visible, open, syncSize]);
 
   // Keep the shell's size in step with the pane.
   useEffect(() => {
@@ -337,6 +347,18 @@ export default function CodeTerminal() {
           ) : (
             <button type="button" onClick={() => void start()} disabled={starting}>
               {starting ? "Starting…" : ended ? "Start a new shell" : "Open terminal"}
+            </button>
+          )}
+          {open && (
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                term.current?.clear();
+                term.current?.focus();
+              }}
+            >
+              Clear
             </button>
           )}
           <button type="button" className="quiet" aria-pressed={srMode} onClick={toggleSrMode}>

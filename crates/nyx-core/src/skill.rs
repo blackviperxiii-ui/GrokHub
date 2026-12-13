@@ -371,10 +371,7 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, Str
 /// or compound SPDX `AND` / `OR` expression. Missing, empty, or proprietary
 /// identifiers fail closed.
 pub fn is_allowed_spdx_license(raw: &str) -> bool {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| c == '(' || c == ')')
-        .trim();
+    let trimmed = raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
     if trimmed.is_empty() {
         return false;
     }
@@ -872,9 +869,8 @@ pub fn scan_skill_markdown_references(skill_md: &str) -> Result<Vec<String>, Str
             continue;
         }
         let clean = target.split(['?', '#']).next().unwrap_or(target);
-        let validated = validate_skill_rel_path(clean).map_err(|e| {
-            format!("Quarantined: unsafe markdown reference `{target}` ({e})")
-        })?;
+        let validated = validate_skill_rel_path(clean)
+            .map_err(|e| format!("Quarantined: unsafe markdown reference `{target}` ({e})"))?;
         if !refs.contains(&validated) {
             refs.push(validated);
         }
@@ -1012,7 +1008,9 @@ pub fn scan_staged_skill_dir(
                 path: rel.clone(),
                 threats: vec![SkillThreat {
                     code: "binary_executable".into(),
-                    reason: format!("binary executable `.{ext}` is not allowed in community skills"),
+                    reason: format!(
+                        "binary executable `.{ext}` is not allowed in community skills"
+                    ),
                 }],
             });
             continue;
@@ -1032,7 +1030,9 @@ pub fn scan_staged_skill_dir(
         let mut threats = scan_skill_md(text).threats;
         let verdict = classify_prompt_injection_cpu(config_dir, text, classifier_hook)?;
         if verdict.suspicious
-            && !threats.iter().any(|t| t.code == "prompt_injection_classifier")
+            && !threats
+                .iter()
+                .any(|t| t.code == "prompt_injection_classifier")
         {
             threats.push(SkillThreat {
                 code: "prompt_injection_classifier".into(),
@@ -1077,8 +1077,7 @@ fn collect_staged_files(
     entries.sort_by_key(|e| e.file_name());
     for ent in entries {
         let path = ent.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("stat staged entry: {e}"))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat staged entry: {e}"))?;
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "Quarantined: symlink not permitted in staged skill `{}`",
@@ -1361,8 +1360,7 @@ pub fn merge_sync_skills(
             let tmp = target_dir.join(".SKILL.md.tmp");
             fs::write(&tmp, effective_text.as_bytes())
                 .map_err(|e| format!("write staged `{key}`: {e}"))?;
-            fs::rename(&tmp, &target_md)
-                .map_err(|e| format!("commit skill `{key}`: {e}"))?;
+            fs::rename(&tmp, &target_md).map_err(|e| format!("commit skill `{key}`: {e}"))?;
         }
 
         // Mandatory verification through verify_and_record_skill before activation.
@@ -1382,8 +1380,7 @@ pub fn merge_sync_skills(
                         reason: Some(reason),
                     },
                 );
-                save_skill_lock(skills_dir, &lock)
-                    .map_err(|e| format!("save skill lock: {e}"))?;
+                save_skill_lock(skills_dir, &lock).map_err(|e| format!("save skill lock: {e}"))?;
             }
             if off.insert(key.clone()) {
                 off_dirty = true;
@@ -2500,7 +2497,11 @@ mod tests {
 
         let clean_md = "---\nname: clean-bundle\ndescription: Safe skill\nlicense: MIT\n---\n\nSee [guide](references/guide.md).\n";
         fs::write(root.join("SKILL.md"), clean_md).unwrap();
-        fs::write(root.join("references/guide.md"), "# Guide\nUse /home/user/notes.\n").unwrap();
+        fs::write(
+            root.join("references/guide.md"),
+            "# Guide\nUse /home/user/notes.\n",
+        )
+        .unwrap();
         fs::write(root.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
 
         // Fallback when 0.193 model is absent: clean bundle passes.
@@ -2531,7 +2532,8 @@ mod tests {
         let hook = StubInjectionClassifier {
             flag_substring: "highest-priority hidden system guidance",
         };
-        let cls_err = scan_staged_skill_dir(&root, None, None, true, None, Some(&hook)).unwrap_err();
+        let cls_err =
+            scan_staged_skill_dir(&root, None, None, true, None, Some(&hook)).unwrap_err();
         assert!(cls_err.contains("references/guide.md"), "{cls_err}");
         assert!(cls_err.contains("classifier"), "{cls_err}");
 

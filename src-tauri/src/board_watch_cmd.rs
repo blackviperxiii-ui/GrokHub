@@ -262,9 +262,7 @@ pub(crate) fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.insert(Arc::new(nyx_agent::board_notion::NotionBoard::live()));
     registry.insert(Arc::new(nyx_agent::board_github::GithubBoard::live()));
-    registry.insert(Arc::new(
-        nyx_agent::board_obsidian::ObsidianBoard::live(),
-    ));
+    registry.insert(Arc::new(nyx_agent::board_obsidian::ObsidianBoard::live()));
     registry
 }
 

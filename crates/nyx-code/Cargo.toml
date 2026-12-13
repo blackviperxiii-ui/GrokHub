@@ -15,6 +15,7 @@ nyx-core = { path = "../nyx-core" }
 nyx-agent = { path = "../nyx-agent" }
 serde.workspace = true
 serde_json.workspace = true
+ignore = "0.4"
 keyring.workspace = true
 
 # The terminal runs the user's shell in a real pseudo-terminal (term.rs):

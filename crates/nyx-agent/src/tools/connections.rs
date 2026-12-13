@@ -498,11 +498,7 @@ fn format_registry_draft(d: &nyx_core::mcp_catalog::RegistryDraft) -> String {
 fn format_catalog_pr_draft(d: &nyx_core::mcp_catalog::RegistryDraft) -> String {
     use nyx_core::mcp_catalog::DraftKind;
     let id = nyx_core::mcp_catalog::draft_catalog_id(&d.registry_id);
-    let id = if id.is_empty() {
-        "mcp".to_string()
-    } else {
-        id
-    };
+    let id = if id.is_empty() { "mcp".to_string() } else { id };
     let logo: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1724,9 +1720,8 @@ mod tests {
 
     #[test]
     fn connection_find_drafts_registry_stdio_and_http() {
-        let search = include_str!(
-            "../../../nyx-core/tests/fixtures/mcp_registry_search_weather.json"
-        );
+        let search =
+            include_str!("../../../nyx-core/tests/fixtures/mcp_registry_search_weather.json");
         let out = find_inner(
             &json!({
                 "query": "weather",
@@ -1792,15 +1787,16 @@ mod tests {
     fn github_readme_raw_only_accepts_owner_repo() {
         assert_eq!(
             github_readme_raw("https://github.com/example/weather-mcp"),
-            Some(
-                "https://raw.githubusercontent.com/example/weather-mcp/HEAD/README.md".into()
-            )
+            Some("https://raw.githubusercontent.com/example/weather-mcp/HEAD/README.md".into())
         );
         assert_eq!(
             github_readme_raw("https://github.com/example/weather-mcp/tree/main"),
             None
         );
-        assert_eq!(github_readme_raw("https://gitlab.com/example/weather-mcp"), None);
+        assert_eq!(
+            github_readme_raw("https://gitlab.com/example/weather-mcp"),
+            None
+        );
     }
 
     #[test]
@@ -2324,9 +2320,8 @@ mod tests {
         );
         assert!(!out.failed, "{}", out.text);
         assert!(
-            out.text.contains(
-                "Repaired: installed Node.js with the OS package manager."
-            ),
+            out.text
+                .contains("Repaired: installed Node.js with the OS package manager."),
             "{}",
             out.text
         );

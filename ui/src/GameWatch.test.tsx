@@ -43,4 +43,13 @@ describe("GameWatch", () => {
     expect(await screen.findByRole("switch", { name: GAME_WATCH_TITLE })).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Game watcher" })).toBeNull();
   });
+
+  it("shows Try again when loading fails and renders the toggle after retry", async () => {
+    api.getGameWatch.mockRejectedValueOnce("settings locked").mockResolvedValueOnce({ on: true, note: "" });
+    render(<GameWatch />);
+    expect(await screen.findByRole("status")).toHaveTextContent("settings locked");
+    const retry = screen.getByRole("button", { name: "Try again" });
+    await userEvent.click(retry);
+    expect(await screen.findByRole("switch", { name: GAME_WATCH_TITLE })).toHaveAttribute("aria-checked", "true");
+  });
 });

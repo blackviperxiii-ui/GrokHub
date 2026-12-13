@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionsBoardPage } from "./api";
@@ -74,7 +74,7 @@ describe("SessionsBoard", () => {
 
   it("opens a PR link in the system browser", async () => {
     render(<SessionsBoard onOpenChat={() => {}} />);
-    await userEvent.click(await screen.findByRole("link", { name: /PR · open/i }));
+    await userEvent.click(await screen.findByRole("link", { name: /PR #1 · open/i }));
     expect(external.openExternal).toHaveBeenCalledTimes(1);
     expect(external.openExternal).toHaveBeenCalledWith("https://github.com/o/r/pull/1");
   });
@@ -101,7 +101,7 @@ describe("SessionsBoard", () => {
     render(<SessionsBoard onOpenChat={open} />);
     expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Working" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /PR · open/i })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: /PR #1 · open/i })).toHaveAttribute(
       "href",
       "https://github.com/o/r/pull/1",
     );
@@ -128,11 +128,9 @@ describe("SessionsBoard", () => {
     });
     render(<SessionsBoard onOpenChat={() => {}} />);
     await screen.findByText("Ship Sessions board");
-    await userEvent.type(
-      screen.getByLabelText("Board agent"),
-      "rename working to Active",
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Reshape" }));
+    const input = screen.getByLabelText("Organize columns");
+    await userEvent.type(input, "rename working to Active");
+    await userEvent.click(screen.getByRole("button", { name: "Organize" }));
     await waitFor(() => expect(api.sessionsBoardReshape).toHaveBeenCalled());
     expect(api.sessionsBoardReshape).toHaveBeenCalledWith(
       "rename working to Active",
@@ -141,5 +139,164 @@ describe("SessionsBoard", () => {
     );
     expect(await screen.findByText("Renamed working to Active.")).toBeInTheDocument();
     expect(screen.getByText(SESSIONS_EMPTY)).toBeInTheDocument();
+
+    input.focus();
+    await userEvent.type(input, "reset columns{enter}");
+    await waitFor(() => expect(api.sessionsBoardReshape).toHaveBeenCalledTimes(2));
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("shows a loading status before first load and shared error card with Try again on failure", async () => {
+    let resolveFirst: (v: SessionsBoardPage) => void = () => {};
+    api.getSessionsBoard.mockImplementationOnce(
+      () => new Promise<SessionsBoardPage>((resolve) => (resolveFirst = resolve)),
+    );
+
+    const { unmount } = render(<SessionsBoard onOpenChat={() => {}} />);
+    const skeleton = screen.getByRole("status", { name: "Loading sessions board" });
+    expect(skeleton).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+    resolveFirst(page());
+    await screen.findByText("Ship Sessions board");
+    unmount();
+
+    api.getSessionsBoard.mockRejectedValueOnce(new Error("session store unavailable"));
+    api.getSessionsBoard.mockRejectedValueOnce(new Error("still unavailable"));
+    api.getSessionsBoard.mockResolvedValueOnce(page());
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    const alert = await screen.findByRole("alert", { name: "Sessions board error" });
+    expect(alert).toHaveTextContent("session store unavailable");
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("alert", { name: "Sessions board error" })).toHaveTextContent(
+      "still unavailable",
+    );
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
+  });
+
+  it("keeps focus in the title filter input when submitting a query", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    const filterInput = screen.getByLabelText("Filter by title");
+    await userEvent.type(filterInput, "Sessions{enter}");
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledWith("everyone", "Sessions"));
+    expect(document.activeElement).toBe(filterInput);
+  });
+
+  it("uses the column label rather than raw id when pinning a tile", async () => {
+    api.sessionsBoardPin.mockResolvedValueOnce(page());
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    const select = screen.getByLabelText("Pin Ship Sessions board to column");
+    await userEvent.selectOptions(select, "done");
+    expect(await screen.findByText("Pinned to Done.")).toBeInTheDocument();
+  });
+
+  it("ignores duplicate query submits while busy and preserves new agent text typed in flight", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    api.getSessionsBoard.mockClear();
+
+    let resolveQuery: (v: SessionsBoardPage) => void = () => {};
+    api.getSessionsBoard.mockImplementationOnce(
+      () => new Promise<SessionsBoardPage>((resolve) => (resolveQuery = resolve)),
+    );
+    const filterInput = screen.getByLabelText("Filter by title");
+    await userEvent.type(filterInput, "Sessions{enter}{enter}");
+    expect(api.getSessionsBoard).toHaveBeenCalledTimes(1);
+    expect(filterInput).toHaveAttribute("aria-busy", "true");
+    resolveQuery(page({ query: "Sessions" }));
+    await waitFor(() => expect(filterInput).toHaveAttribute("aria-busy", "false"));
+
+    let resolveReshape: (v: { note: string; page: SessionsBoardPage }) => void = () => {};
+    api.sessionsBoardReshape.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveReshape = resolve)),
+    );
+    const agentInput = screen.getByLabelText("Organize columns") as HTMLInputElement;
+    await userEvent.type(agentInput, "first instruction{enter}");
+    await userEvent.clear(agentInput);
+    await userEvent.type(agentInput, "follow-up draft");
+    resolveReshape({ note: "Done.", page: page() });
+    expect(await screen.findByText("Done.")).toBeInTheDocument();
+    expect(agentInput.value).toBe("follow-up draft");
+  });
+
+  it("ignores stale background poll responses and finishes loading if a filter supersedes initial load", async () => {
+    // 1. User switches filter while initial load is still pending, and the filter fails before initial load settles.
+    let rejectFilter: (e: Error) => void = () => {};
+    api.getSessionsBoard
+      .mockImplementationOnce(() => new Promise<SessionsBoardPage>(() => {}))
+      .mockImplementationOnce(
+        () => new Promise<SessionsBoardPage>((_, reject) => (rejectFilter = reject)),
+      );
+
+    const { unmount } = render(<SessionsBoard onOpenChat={() => {}} />);
+    await userEvent.click(screen.getByRole("button", { name: "Involving me" }));
+    rejectFilter(new Error("filter request failed"));
+    expect(
+      await screen.findByRole("alert", { name: "Sessions board error" }),
+    ).toHaveTextContent("filter request failed");
+    unmount();
+
+    // 2. An in-flight background poll response never overwrites a user filter request.
+    api.getSessionsBoard.mockClear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getSessionsBoard.mockResolvedValueOnce(page({ stamp: 1 }));
+      render(<SessionsBoard onOpenChat={() => {}} />);
+      await screen.findByText("Ship Sessions board");
+
+      let resolvePollFetch: (v: SessionsBoardPage) => void = () => {};
+      api.sessionsBoardStamp.mockResolvedValue(2);
+      api.getSessionsBoard
+        .mockImplementationOnce(() => new Promise<SessionsBoardPage>((resolve) => (resolvePollFetch = resolve)))
+        .mockResolvedValueOnce(
+          page({
+            filter: "involvingMe",
+            columns: [
+              {
+                id: "working",
+                label: "Filtered Working",
+                rule: "running",
+                fallback: false,
+                tiles: [],
+              },
+            ],
+          }),
+        );
+
+      await vi.advanceTimersByTimeAsync(3100);
+      await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledTimes(2));
+
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.click(screen.getByRole("button", { name: "Involving me" }));
+      await screen.findByRole("region", { name: "Filtered Working" });
+
+      await act(async () => {
+        resolvePollFetch(
+          page({
+            filter: "everyone",
+            columns: [
+              {
+                id: "working",
+                label: "Stale Poll Working",
+                rule: "running",
+                fallback: false,
+                tiles: [],
+              },
+            ],
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(screen.queryByRole("region", { name: "Stale Poll Working" })).toBeNull();
+      expect(screen.getByRole("region", { name: "Filtered Working" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

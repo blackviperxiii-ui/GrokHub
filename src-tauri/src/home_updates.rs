@@ -53,8 +53,7 @@ pub fn read(config_dir: &Path, loadout_newer: Option<String>, updatable: bool) -
         version: crate::shell_update::version(),
         loadout_newer,
         loadout_updatable: updatable,
-        steam: nyx_core::steam::detect_root()
-            .map(|r| nyx_core::steam::games_needing_update(&r)),
+        steam: nyx_core::steam::detect_root().map(|r| nyx_core::steam::games_needing_update(&r)),
         system,
         apps: cfg!(windows).then(|| apps(os, &has)),
         windows: Some(if cfg!(windows) {

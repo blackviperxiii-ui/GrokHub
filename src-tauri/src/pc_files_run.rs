@@ -128,22 +128,13 @@ fn rows(found: &[Finding]) -> Vec<TidyRow> {
 
 /// What could go from Downloads right now. Nothing is changed.
 pub fn tidy_review() -> Vec<TidyRow> {
-    rows(&scan_dir(
-        &downloads(),
-        &app_roots(),
-        nyx_core::now_ms(),
-    ))
+    rows(&scan_dir(&downloads(), &app_roots(), nyx_core::now_ms()))
 }
 
 /// Move the ticked files to the Trash. The folder is read again first, so
 /// only a file that is still a suggestion can go, whatever the page sends.
 pub fn tidy_trash(names: &[String]) -> Result<TidyDone, String> {
-    trash_from(
-        &downloads(),
-        &app_roots(),
-        names,
-        &nyx_desktop::trash_paths,
-    )
+    trash_from(&downloads(), &app_roots(), names, &nyx_desktop::trash_paths)
 }
 
 pub fn trash_from(

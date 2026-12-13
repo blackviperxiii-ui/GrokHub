@@ -2,6 +2,70 @@
 
 ## Unreleased
 
+## 3.13.0 — 2026-12-13
+
+- Wake word settings: saving one box no longer overwrites what you're typing in another, saves run in order, an unchanged box sends nothing, and a failed load shows Try again instead of hiding the section.
+- Wake word settings: plain status words and privacy note, and personality pickers for the default and for each wake phrase.
+- UI: Code tab buttons (Ask agent to fix, Fix, Import from Claude) add their prompt under what the user typed in the agent box instead of replacing it, and each chat or session keeps its own half-written message when the user switches away and back.
+- UI: Settings → AI models opens with "Nyx Agent picks the model for you", names each provider by its host with a plain On/Off line, and moves Web search, Benched models and the Routing table under a closed Advanced section; Download models moves Hugging Face search under Advanced with plain wording. Settings search opens Advanced when it jumps to a row inside it.
+- CI: pin release `shell-bundles` to the `azure-signing` GitHub Environment so Azure Artifact Signing OIDC uses one exact subject.
+- CI: log in to Azure right before each Windows Authenticode signing step so the 5-minute GitHub OIDC token is still valid when the app binaries and installer are signed.
+- CI: document the beta merge gate (required Cursor checks and one approving review).
+- CI: add the hold-guard check, which fails while a PR into beta carries the hold label and reruns when labels change.
+- CI: merges into `beta` no longer start a Release run. Beta pre-releases (`vX.Y.Z-beta.N`) come from running Release by hand on `beta`, or from the nightly; `v*` tags still release as before.
+- CI: back on, lean. Pull requests and beta pushes run one Linux gate (`ci-gate`) gated by what changed, with a Tauri version check, a sticky failure comment on red PRs, and one `ci-failure` issue per workflow on beta that closes itself on the next green run. Windows, macOS, phones, bundles and screenshots moved to `ci-full.yml`, which runs nightly, on tags and by hand.
+- CI: a review-only Claude Code reviewer comments on pull requests into beta. Its review is input only, not a merge gate, and auto-merge ignores it.
+- Code tab: Quick open now finds deep project files such as `src/features/...` by walking the project once in the backend, skipping `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`, `.next` and gitignored paths, and says "Showing the first N files" when the list is cut short.
+- Updater checks both `GrokHub` and `Nyx-Agent` GitHub repos so installed copies keep updating across the rename.
+- Code editor: the unsaved-edits draft kept for a restart now holds the newest text instead of the first keystroke, is never restored into another project's file with the same name, and asks before bringing back edits made to an older copy of a file.
+- Code editor: changing project now asks to save or discard unsaved edits first instead of throwing them away, and the close prompt's Save works again while the Code page is hidden. A prompt for edits that can no longer be saved offers only Discard or Cancel.
+- Code editor: Save no longer overwrites a file that the agent or another app changed since you opened it. The editor says so, with Compare, Keep mine and Use theirs, and says it right away when a Refresh finds the file changed under unsaved edits. A change that lands in the instant of the save itself can still be replaced. Saves now write a new copy beside the file and swap it in, so a failed save leaves the old file whole; a file with hard links, or one in a folder that refuses new files, is still written in place.
+- First-run window: if setup can't start or save, it says so with Try again and Continue instead of hanging on "Checking this PC…"; a check that runs past 20 seconds offers Continue; Continue always closes the window and finishes setup quietly at the next launch. Text size can now step back down there, and Make things bigger stops at 150%.
+- Share one mission poll between chat columns, reset stale data across chat switches, keep loaded cards on transient poll failures, and mark side cards aria-live="polite".
+- Changed the Code editor file browser from `tablist`/`tab` ARIA roles to `listbox`/`option` while keeping vertical roving arrow navigation, added `Save and open` / `Save and close` actions to the unsaved-changes confirmation card, and rendered `StatusLine` errors on the Code Tests tab.
+- Updated Code tab's "Ask the agent to review" action to immediately send the review prompt for the active diff range while displaying a concise label in chat instead of dumping the raw JSON schema into the composer, and surfaced Resume checkpoint errors in the Code agent header instead of failing silently.
+- Extract shared GameScreen helper with role="status" loading, errorText formatting, and Try again retry across all game companion screens, guard destructive removes with ConfirmRow, and replace string-prefix action detection with structured actionKind from Rust.
+- Automatically opened the approval URL when starting Grok sign-in (keeping **Open x.ai** as a fallback if launching fails), adjusted instructions when `verificationUriComplete` is present, shortened temporary poll failure status copy without exposing raw shell errors, and simplified the CLI proxy checkbox label.
+- Added a platform-aware `keyLabel` / `ariaKeyShortcuts` helper so macOS displays `⌘` shortcuts (while keeping `Ctrl+Alt+H` as literal Control for Halt) across the shortcut sheet, command palette rows and `aria-keyshortcuts` (`Meta+...`), Command button, Quick open button, and Settings Halt notes.
+- Required confirmation (`ConfirmRow` naming the model size) before removing downloaded or retired local models in `ModelLibrary`, prevented double-click duplicate row downloads/removals, surfaced `cancelModelDownloads` rejections next to the active progress bar without prematurely clearing lineup busy state, and cleared stale hits while scoping Hugging Face search/list/download errors inside `.hf-browse`.
+- Fixed Settings Appearance (`LookRows`) returning nothing instead of an error card with Retry when initial `autoSetup` loading fails, and fixed Settings Behavior (`BackupsPanel`) showing a false empty state instead of an error card with Retry when `listActionBackups` fails.
+- Promoted the local Steam account button above collapsed manual entry when `canUseLocal` is true, added a Show/Hide toggle and plain hint for manual entry, surfaced `"Add your Steam account to start."` when a source is enabled without an account, showed a `"Checked just now."` status and busy label for Check now, and guarded Forget behind `ConfirmRow`.
+- Uninstall wipes the app's own data (conversations, settings, services, keychain). Downloaded models and projects/exports are optional (both on by default; Windows checkboxes / `--keep-models` / `--keep-projects`). Updates never delete data.
+- GGUF scan: allow LLM trailing alignment padding (same as weights); still block anything past it.
+- Lightbox: Download opens a Save dialog in the desktop app (WebKit ignored the download link) and says where the file went; wheel and trackpad zoom follow how far you scroll instead of jumping 50% per event, the page underneath no longer scrolls, and a clip is announced as a video.
+- UI: allow `0` GPU layers (CPU-only) and preserve raw input text while editing Local AI Advanced numeric fields.
+- UI: guard Local AI action buttons against double clicks, place status feedback inline, and confirm Keep loaded.
+- UI: trap focus inside the third-party model notice dialog, support Escape to cancel, and restore focus to the Add button on close.
+- Local model downloads retry transient failures (timeout, DNS, reset, 5xx, 429) with backoff and resume from `.part` via Range; 403/404 fail once with plain status and repo text.
+- Offline chat now says which file of the pinned local model is missing, the wrong size, or in quarantine, instead of "no model downloaded" while Settings still lists the model. Model files that an older safety check moved to quarantine come back on their own once they pass today's check.
+- Measured local model speeds now show one decimal, like "6.1 tok/s measured".
+- Local AI: register the model-load progress listener once, so each load event updates the progress step once.
+- Performance: code-split non-startup views (`Palette`, `OnboardStage`, `FirstRun`, `CodeProjects`, `FeedCard`, `Goals`), memoize `hiddenRows` in Chat, and preload routes on hover/focus intent instead of eagerly fetching all 21 views on idle.
+- A page that crashes or fails to load now offers Try again, which reloads just that page so typed text on other pages stays. Reload everything is still there, with a note that it drops unsaved text elsewhere.
+- UI: guard PC helpers switches/chips while saving, confirm before Forget my rhythm, and show a loading status in Voice routing.
+- Local AI: a model pinned from the home models folder now answers chat turns instead of failing at once with "isn't on disk" or "isn't installed". A local turn that stops before reaching the server no longer counts toward the model's quarantine, and picking Auto turns Dynamic on while a hand pick turns it off.
+- Docs: add the PR quality gate (2026-12-09) section to the agent rules files.
+- Maintenance: extract seven domain command modules from `src-tauri/src/lib.rs` into `src-tauri/src/commands/` and tighten the CI command-count ratchet.
+- UI: add Sessions board loading status, plain error recovery card, column label on pin, focus retention, and PR numbers.
+- Build: Rust `tauri` crate bumped to 2.13.0 (with `webkit2gtk` 3, which it now uses) so it matches `@tauri-apps/api` and `@tauri-apps/cli` 2.13.0 and beta release builds pass the Tauri version check again.
+- UI: every clickable control is at least 24px tall (toggles, Edit Home, card titles, checkboxes), and focus rings use one solid red outline across Workboard, Automations, Team and Fleet.
+- UI: phones get a bottom tab bar, Settings tabs wrap at 200% zoom so none hide off the edge, and single-section Settings pages use the full width.
+- UI: less repeated chrome. Home shows one XP bar, Workboard cards drop the duplicate progress ring, and secondary buttons are calmer so the primary action stands out.
+- UI: light theme active tabs and amber text meet contrast, hover styles only apply to real pointers, and skeleton motion respects reduced motion.
+- UI: keyboard fixes. Chat tabs, connector tabs and model kinds use arrow keys, IME composition no longer sends early, and Escape in Home edit or a skill edit form keeps focus where it belongs.
+- Windows: release builds Authenticode-sign the app, hub sidecar, and `Nyx-Agent-Setup-*.exe` with Azure Artifact Signing over GitHub Actions OIDC (Store `.msix` stays unsigned for Partner Center ingestion).
+- Windows: the NSIS installer builds again. The uninstall confirm page's checkbox vars are declared before the hooks include, the hooks' confirm-page callbacks now attach only to the uninstall confirm page, and the vendored template sets the vars the Tauri CLI 2.13 language strings read. The delete-app-data, models and projects checkboxes are unchanged.
+- Windows: the app finds its update again. Builds bundled without binary patching (to keep the Authenticode signature) carry no bundle type, so the updater looked only for `windows-x86_64`, which `latest.json` didn't list. The manifest now also lists `windows-x86_64` (same installer and signature), Windows always asks for the NSIS entry, and a failed background check shows on Settings › About › Updates instead of vanishing.
+- Workflows: the editor asks before Cancel or Edit on another workflow drops unsaved changes, keeps what you typed under each Check kind when you switch back, offers Undo after Remove step, and moves focus to the editor when it opens.
+- Workflows: a shared file whose id you already have can be imported as a copy beside yours, Import sends one request even on a double-click, and import errors read as plain sentences.
+- Workflows: a new workflow takes its id from its name (with -2, -3 when taken), and saving one never replaces a workflow you already have.
+- UI: ask for confirmation before removing or resetting a workflow and offer an inline Undo button that restores the exact removed template.
+- UI: guard Workflow Retry against duplicate clicks and separate workboard refresh errors from failed checks.
+- UI: show an ErrorCard with Try again on Workflows load failure, replace regex/ref labels with plain wording, and clamp numeric fields while keeping the last valid value on blank input.
+
+- Shell (Tauri): `nyx-agent-v3.13.0-linux-amd64.deb`, `nyx-agent-v3.13.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.13.0.exe` and `nyx-agent-v3.13.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.13.0`.
+
 ## 3.12.0 — YYYY-MM-DD
 
 - Local AI: Download lineup shows Cancel with live progress in place, corrected AMD/Windows VRAM so Performance and Video picks fit the card, and the next download action stays in the lineup card with free disk space.

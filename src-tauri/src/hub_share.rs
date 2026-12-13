@@ -191,11 +191,7 @@ impl HubShare {
             door: Some(door),
             persist_tls_in_dir: true,
             sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
-            ..Self::with(
-                config_dir,
-                nyx_hub::serve_lan_with,
-                share_lan_ip,
-            )
+            ..Self::with(config_dir, nyx_hub::serve_lan_with, share_lan_ip)
         };
         share.load_identity_public_key();
         share
@@ -206,11 +202,7 @@ impl HubShare {
         let mut share = Self {
             persist_tls_in_dir: true,
             sync_keys: Some(Arc::new(nyx_agent::fleet_keys::os_backend())),
-            ..Self::with(
-                config_dir,
-                nyx_hub::serve_lan_with,
-                share_lan_ip,
-            )
+            ..Self::with(config_dir, nyx_hub::serve_lan_with, share_lan_ip)
         };
         share.load_identity_public_key();
         share
@@ -447,21 +439,14 @@ impl HubShare {
         self.view()
     }
 
-    fn publish_mdns(
-        &self,
-        name: &str,
-        port: u16,
-        device_id: Option<&str>,
-        key_fp: Option<&str>,
-    ) {
+    fn publish_mdns(&self, name: &str, port: u16, device_id: Option<&str>, key_fp: Option<&str>) {
         if self.persist_tls_in_dir && !nyx_core::fleet_lan::lan_bind_allowed(self.config_dir()) {
             return;
         }
         let Some(ip) = (self.lan)().map(|ip| ip.to_string()) else {
             return;
         };
-        if let Err(e) =
-            nyx_core::advertise_share_with_identity(name, &ip, port, device_id, key_fp)
+        if let Err(e) = nyx_core::advertise_share_with_identity(name, &ip, port, device_id, key_fp)
         {
             eprintln!("fleet share mDNS: {e}");
         }
@@ -522,8 +507,8 @@ impl HubShare {
             .unwrap_or_default();
         let paired_since_code =
             st.sharing && code.is_empty() && peer_keys(&st) != *lock(&self.at_code);
-        let allow_lan = !self.persist_tls_in_dir
-            || nyx_core::fleet_lan::lan_bind_allowed(self.config_dir());
+        let allow_lan =
+            !self.persist_tls_in_dir || nyx_core::fleet_lan::lan_bind_allowed(self.config_dir());
         let lan = if allow_lan {
             (self.lan)().map(|ip| ip.to_string())
         } else {
@@ -760,10 +745,7 @@ mod tests {
     fn the_device_glance_hides_until_sharing_or_a_frame() {
         assert_eq!(device_glance(false, []), None);
         // Not an image, or past the cap: as if no frame came.
-        let huge = format!(
-            "data:image/png;base64,{}",
-            "A".repeat(nyx_core::FRAME_CAP)
-        );
+        let huge = format!("data:image/png;base64,{}", "A".repeat(nyx_core::FRAME_CAP));
         assert_eq!(
             device_glance(
                 false,
@@ -872,7 +854,8 @@ mod tests {
         let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
         let conn = rustls::ClientConnection::new(cfg, name).unwrap();
         let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut tls = rustls::StreamOwned::new(conn, sock);
         tls.write_all(req.as_bytes()).unwrap();
         tls.flush().unwrap();
@@ -1017,7 +1000,9 @@ mod tests {
     fn get(port: u16, path: &str, token: &str) -> serde_json::Value {
         let out = tls_raw(
             port,
-            &format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"),
+            &format!(
+                "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
         );
         serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap()
     }
@@ -1485,7 +1470,10 @@ mod tests {
         assert!(restarted.resume().unwrap());
         let view = restarted.view();
         assert!(view.on);
-        assert_eq!(view.code, "", "resume never mints an unsolicited pairing code");
+        assert_eq!(
+            view.code, "",
+            "resume never mints an unsolicited pairing code"
+        );
         assert_eq!(view.peers.len(), 1);
         assert_ne!(restarted.view().port, 0);
 
@@ -1496,7 +1484,10 @@ mod tests {
         );
         let after_unpair = restarted.unpair_peer("laptop-1").unwrap();
         assert!(after_unpair.peers.is_empty());
-        assert_eq!(get(port, "/v1/status", &token)["ok"], serde_json::json!(false));
+        assert_eq!(
+            get(port, "/v1/status", &token)["ok"],
+            serde_json::json!(false)
+        );
         assert_eq!(lock(&restarted.hub).sync_epoch, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

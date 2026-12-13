@@ -1851,8 +1851,8 @@ fn dir_size_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
     use crate::harness::{decide, test_dir, GateOutcome, Step};
+    use std::process::Command;
 
     #[test]
     fn typed_rm_rf_old_autobackup_file_copy_then_delete_and_undo() {

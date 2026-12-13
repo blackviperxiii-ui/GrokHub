@@ -354,12 +354,7 @@ fn only_privileges_or_a_hard_card_run_on_the_whole_machine() {
 
 #[test]
 fn package_manager_reads_run_on_the_host_on_the_first_try() {
-    let call = |cmd: &str| {
-        runs_outside(
-            "run_terminal_command",
-            &json!({"command": cmd}),
-        )
-    };
+    let call = |cmd: &str| runs_outside("run_terminal_command", &json!({"command": cmd}));
     for cmd in [
         "winget list raycast",
         "winget show --id Git.Git",

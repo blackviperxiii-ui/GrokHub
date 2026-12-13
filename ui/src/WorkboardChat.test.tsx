@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoardCard, BoardPage, BoardSay, ChatEnvelope, Transcript } from "./api";
@@ -147,5 +147,66 @@ describe("CardChat", () => {
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
     expect(api.workboardSay).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Send" })).not.toHaveClass("wb-primary-btn");
+  });
+
+  it("sends only once on fast double Enter while workboardSay is pending", async () => {
+    let finishSay!: (val: BoardSay) => void;
+    api.workboardSay.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishSay = resolve;
+        }),
+    );
+    api.sendChat.mockResolvedValue("end_turn");
+    render(<CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={vi.fn()} />);
+    const box = screen.getByLabelText("Message the card's agent");
+    await userEvent.type(box, "run checks");
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(api.workboardSay).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Working…")).toHaveAttribute("role", "status");
+    expect(screen.getByText("Working…")).toHaveAttribute("aria-live", "polite");
+
+    await act(async () => {
+      finishSay({ conversationId: "shell-1", message: "run checks", page: PAGE });
+    });
+    expect(api.workboardSay).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the typed draft when sendChat fails and reports Stop errors", async () => {
+    api.workboardSay.mockResolvedValue({ conversationId: "shell-1", message: "keep me", page: PAGE });
+    api.sendChat.mockRejectedValueOnce("network down");
+    const onError = vi.fn();
+    render(<CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={onError} />);
+
+    const box = screen.getByLabelText("Message the card's agent");
+    await userEvent.type(box, "keep me{Enter}");
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("network down"));
+    expect(screen.getByLabelText("Message the card's agent")).toHaveValue("keep me");
+
+    api.cancelChat.mockRejectedValueOnce("cannot stop");
+    const stopCard = card({ chat: "shell-1", running: true });
+    render(<CardChat card={stopCard} done={false} onPage={vi.fn()} onError={onError} />);
+    await userEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("cannot stop"));
+  });
+
+  it("exposes live status and final assistant reply in polite live regions", async () => {
+    api.loadChat.mockResolvedValue({
+      id: "shell-1",
+      title: "",
+      lines: [{ role: "assistant", text: "Final summary ready." }],
+      earlier: 0,
+    });
+    render(<CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={vi.fn()} />);
+    const reply = await screen.findByText("Final summary ready.");
+    expect(reply).toHaveAttribute("role", "status");
+    expect(reply).toHaveAttribute("aria-live", "polite");
+
+    await waitFor(() => expect(api.onChatEvent).toHaveBeenCalled());
+    act(() => emit({ conversationId: "shell-1", event: { kind: "text", text: "Streaming reply..." } }));
+    const liveEl = screen.getByText("Streaming reply...");
+    expect(liveEl).toHaveAttribute("role", "status");
+    expect(liveEl).toHaveAttribute("aria-live", "polite");
   });
 });

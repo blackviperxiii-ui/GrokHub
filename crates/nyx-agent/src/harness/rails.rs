@@ -78,9 +78,9 @@ pub fn check(class: HardClass, subject: Subject<'_>) -> Option<Result<(), String
         HardClass::Money => {
             money(subject).map(|rail| rail.map_err(|why| format!("money rail: {why}")))
         }
-        HardClass::PhysicalAccess => Some(
-            physical_access(subject).map_err(|why| format!("physical_access rail: {why}")),
-        ),
+        HardClass::PhysicalAccess => {
+            Some(physical_access(subject).map_err(|why| format!("physical_access rail: {why}")))
+        }
         _ => None,
     }
 }

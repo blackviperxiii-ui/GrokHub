@@ -19,6 +19,7 @@ describe("SideCards", () => {
   it("a running side answer offers Stop only", async () => {
     const onStop = vi.fn();
     render(<SideCards sides={[side()]} onStop={onStop} onTell={() => {}} onDismiss={() => {}} />);
+    expect(screen.getByRole("region", { name: "On the side" })).toHaveAttribute("aria-live", "polite");
     expect(screen.getByRole("group", { name: "On the side: what port is it on?" })).toBeVisible();
     expect(screen.getByText(SIDE_ANSWERING)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Tell the main task" })).toBeNull();

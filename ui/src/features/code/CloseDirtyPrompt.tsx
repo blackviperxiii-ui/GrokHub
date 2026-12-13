@@ -6,8 +6,10 @@ import { useEffect, useRef, useState } from "react";
 import { currentWindow, inShell } from "../../transport";
 import { useModalFocus } from "../../ui";
 import {
+  canSaveAllDirty,
   clearEditorDraft,
   closeDecision,
+  discardAllDirty,
   EDITOR_CLOSE_ASK,
   EDITOR_CLOSE_CANCEL,
   EDITOR_CLOSE_DISCARD,
@@ -15,7 +17,6 @@ import {
   editorCloseHandlers,
   editorDirtyPath,
   isEditorDirty,
-  setEditorDirty,
   subscribeEditorDirty,
 } from "./editorDirty";
 
@@ -122,9 +123,12 @@ export function CloseDirtyPrompt() {
     if (liveRef.current) await attachRef.current();
   }
 
+  // A source whose page is gone has no way to save: offering Save would do nothing.
+  const savable = canSaveAllDirty();
+
   async function onSave() {
     const acts = editorCloseHandlers();
-    if (!acts || saving) return;
+    if (!acts || !savable || saving) return;
     setSaving(true);
     try {
       await acts.save();
@@ -137,10 +141,8 @@ export function CloseDirtyPrompt() {
   }
 
   function onDiscard() {
-    const acts = editorCloseHandlers();
-    acts?.discard();
+    discardAllDirty();
     clearEditorDraft();
-    setEditorDirty(false, null);
     setAsking(false);
     void finishAfterClean();
   }
@@ -157,12 +159,16 @@ export function CloseDirtyPrompt() {
       >
         <h2>{EDITOR_CLOSE_ASK}</h2>
         <p>
-          {path} has edits that aren't saved. Save them, discard them, or cancel and keep the window open.
+          {savable
+            ? `${path} has edits that aren't saved. Save them, discard them, or cancel and keep the window open.`
+            : `${path} has edits that can't be saved from here. Discard them, or cancel and keep the window open.`}
         </p>
         <div className="card-buttons">
-          <button type="button" onClick={() => void onSave()} disabled={saving}>
-            {saving ? "Saving…" : EDITOR_CLOSE_SAVE}
-          </button>
+          {savable && (
+            <button type="button" onClick={() => void onSave()} disabled={saving}>
+              {saving ? "Saving…" : EDITOR_CLOSE_SAVE}
+            </button>
+          )}
           <button type="button" className="danger" onClick={onDiscard} disabled={saving}>
             {EDITOR_CLOSE_DISCARD}
           </button>

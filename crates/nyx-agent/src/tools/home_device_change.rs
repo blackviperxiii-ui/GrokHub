@@ -113,15 +113,12 @@ pub fn snapshot_exposes(bytes: &[u8]) -> bool {
     let kind = if entity_id.starts_with("matter:") {
         super::home_matter::kind_of_public(entity_id).unwrap_or(DeviceKind::Other)
     } else {
-        kind_of_public(entity_id).unwrap_or_else(|| {
-            nyx_core::home_devices::kind_from_entity(entity_id, None)
-        })
+        kind_of_public(entity_id)
+            .unwrap_or_else(|| nyx_core::home_devices::kind_from_entity(entity_id, None))
     };
     match kind {
         DeviceKind::Lock => state == "unlocked" && exposes(kind, Action::Unlock),
-        DeviceKind::Alarm => {
-            state == "disarmed" && exposes(kind, Action::Disarm)
-        }
+        DeviceKind::Alarm => state == "disarmed" && exposes(kind, Action::Disarm),
         DeviceKind::Cover(cover) => {
             (state == "open" || state == "opening")
                 && exposes(
@@ -167,8 +164,7 @@ pub fn sync_mirror(config_dir: &Path, entity_id: &str) -> Result<(), String> {
     let text = if entity_id.starts_with("matter:") {
         sync_matter_state_text(entity_id)?
     } else {
-        let host =
-            home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
+        let host = home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
         host.get_state(entity_id)?
     };
     let bytes = snapshot_from_state_text(entity_id, &text)?;
@@ -180,8 +176,8 @@ pub fn sync_mirror(config_dir: &Path, entity_id: &str) -> Result<(), String> {
 }
 
 fn sync_matter_state_text(device_id: &str) -> Result<String, String> {
-    let host = super::home_matter::host_arc()
-        .ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
+    let host =
+        super::home_matter::host_arc().ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
     let id = device_id.strip_prefix("matter:").unwrap_or(device_id);
     let ep = nyx_core::home_devices::MatterEndpoint::parse(id)?;
     let on = host
@@ -200,20 +196,13 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
         .get("entity_id")
         .and_then(Value::as_str)
         .ok_or_else(|| "snapshot missing entity_id".to_string())?;
-    let state = v
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let state = v.get("state").and_then(Value::as_str).unwrap_or("").trim();
     let attrs = v.get("attributes").cloned().unwrap_or(json!({}));
     if entity_id.starts_with("matter:") {
         return restore_matter(entity_id, state);
     }
     let host = home_assistant::host_arc().ok_or_else(|| home_assistant::OFF_MSG.to_string())?;
-    let domain = entity_id
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("");
+    let domain = entity_id.split_once('.').map(|(d, _)| d).unwrap_or("");
     match domain {
         "light" | "switch" | "input_boolean" | "fan" => {
             if state.eq_ignore_ascii_case("off") {
@@ -237,8 +226,7 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
             }
         }
         "cover" => {
-            let kind = kind_of_public(entity_id)
-                .unwrap_or(DeviceKind::Cover(CoverKind::Unknown));
+            let kind = kind_of_public(entity_id).unwrap_or(DeviceKind::Cover(CoverKind::Unknown));
             if state.eq_ignore_ascii_case("closed") || state.eq_ignore_ascii_case("closing") {
                 host.call_service("cover", "close_cover", Some(entity_id), None)?;
             } else if !exposes(kind, Action::OpenCover { position: None }) {
@@ -292,8 +280,8 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn restore_matter(device_id: &str, state: &str) -> Result<(), String> {
-    let host = super::home_matter::host_arc()
-        .ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
+    let host =
+        super::home_matter::host_arc().ok_or_else(|| super::home_matter::OFF_MSG.to_string())?;
     let id = device_id.strip_prefix("matter:").unwrap_or(device_id);
     let ep = nyx_core::home_devices::MatterEndpoint::parse(id)?;
     let on = !state.eq_ignore_ascii_case("off");

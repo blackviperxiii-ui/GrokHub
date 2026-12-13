@@ -77,8 +77,8 @@ pub fn system_prompt_for(
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
     // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
     // `AGENTS.md`/`CLAUDE.md`, and repo facts.
-    let code_session = nyx_agent::code_guard::is_set(conversation_id)
-        || nyx_agent::lead_on(conversation_id);
+    let code_session =
+        nyx_agent::code_guard::is_set(conversation_id) || nyx_agent::lead_on(conversation_id);
     let mut rules = if code_session {
         nyx_core::cabin_rules::cabin_code_rules(desktop)
     } else {
@@ -1009,13 +1009,7 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
-        self.prompt_typed(
-            text,
-            nyx_core::Typed::nothing(),
-            attachments,
-            route,
-            emit,
-        )
+        self.prompt_typed(text, nyx_core::Typed::nothing(), attachments, route, emit)
     }
 
     /// [`Session::prompt`] for a `text` that holds words the person typed:
@@ -1313,9 +1307,7 @@ pub fn save_bench_exchange(
             },
             nyx_agent::InputItem::Message {
                 role: "assistant".into(),
-                content: vec![nyx_agent::ContentPart::InputText(
-                    reply_text.to_string(),
-                )],
+                content: vec![nyx_agent::ContentPart::InputText(reply_text.to_string())],
             },
         ],
         &nyx_agent::Usage::default(),
@@ -1381,8 +1373,7 @@ fn install_offer_event(
     config_dir: &std::path::Path,
     kind: nyx_core::local_skills::TaskKind,
 ) -> Option<UiEvent> {
-    let (prompt, yes) =
-        crate::model_library::install_offer(config_dir, kind, nyx_core::now_ms())?;
+    let (prompt, yes) = crate::model_library::install_offer(config_dir, kind, nyx_core::now_ms())?;
     Some(UiEvent::Confirm {
         command: "/download".into(),
         prompt,
@@ -1512,9 +1503,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // "Use Opus for the refactor" or "use high effort for debugging"
         // steers that kind of task in this chat and its helpers from now on;
         // "back to auto" clears it. There is no picker.
-        if let Err(why) =
-            nyx_agent::route::task_steer::hear(&config_dir, &conversation_id, &text)
-        {
+        if let Err(why) = nyx_agent::route::task_steer::hear(&config_dir, &conversation_id, &text) {
             let _ = done.send(Err(why));
             continue;
         }
@@ -1525,9 +1514,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             // Even the sign-in check starts Claude Code, and a plan turn
             // sends the message to Anthropic: neither runs under Offline only.
             if nyx_core::offline::enabled() {
-                let _ = done.send(Err(
-                    nyx_agent::claude_plan::engine::OFFLINE_PLAN.to_string()
-                ));
+                let _ = done.send(Err(nyx_agent::claude_plan::engine::OFFLINE_PLAN.to_string()));
                 continue;
             }
         }
@@ -1820,7 +1807,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     let model_line = model_line_event(route.session, &conversation_id);
                     let device_kind = nyx_agent::route::local_live::take_kind(&conversation_id);
                     let refused_no_local =
-                        nyx_agent::route::refusal_retry::take_refused_without_local(&conversation_id);
+                        nyx_agent::route::refusal_retry::take_refused_without_local(
+                            &conversation_id,
+                        );
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
                             emit(card);
@@ -1917,11 +1906,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                             &conversation_id,
                             turn_start_ms,
                         );
-                        let (kind, arm) = nyx_agent::route::bandit::pending_arm(
-                            &conversation_id,
-                            turn_start_ms,
-                        )
-                        .unzip();
+                        let (kind, arm) =
+                            nyx_agent::route::bandit::pending_arm(&conversation_id, turn_start_ms)
+                                .unzip();
                         let _ = nyx_agent::append_turn_route(
                             &conversation_id,
                             &msg_id,
@@ -3069,10 +3056,7 @@ mod tests {
             })
         );
         nyx_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        nyx_agent::route::local_live::keep_model(
-            id,
-            "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
-        );
+        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-heretic-q4_k_m".into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
@@ -3301,7 +3285,10 @@ mod tests {
             code_prompt.contains(r"- Workspace: `C:\Users\alice\Work`"),
             "{code_prompt}"
         );
-        assert!(!code_prompt.contains(r"\\?\C:\Users\alice"), "{code_prompt}");
+        assert!(
+            !code_prompt.contains(r"\\?\C:\Users\alice"),
+            "{code_prompt}"
+        );
         assert!(!code_prompt.contains(voice), "{code_prompt}");
     }
 
@@ -3319,7 +3306,8 @@ mod tests {
         let code_agent = include_str!("code_agent.rs");
 
         assert!(
-            agent.contains("nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);"),
+            agent
+                .contains("nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);"),
             "agent.rs must mark normal Chat sessions chat-only on every turn"
         );
         assert!(
@@ -4913,11 +4901,7 @@ mod tests {
         );
         assert_eq!(
             first,
-            format!(
-                "{}{}",
-                nyx_core::card_report::card_carry(&carry),
-                seed.text
-            )
+            format!("{}{}", nyx_core::card_report::card_carry(&carry), seed.text)
         );
         assert_eq!(added, format!("{after}\n\n{MINE_ATTACHED}"));
     }

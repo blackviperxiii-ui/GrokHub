@@ -483,8 +483,8 @@ pub fn status(row: &TaskRow) -> Status {
 /// looking does not open a task hub for it.
 pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
-    let hub = nyx_agent::session_is_live(conversation_id)
-        .then(|| nyx_agent::hub_for(conversation_id));
+    let hub =
+        nyx_agent::session_is_live(conversation_id).then(|| nyx_agent::hub_for(conversation_id));
     let rows = hub.as_ref().map(|hub| hub.rows()).unwrap_or_default();
     let (records, work_error) = match nyx_agent::work_for(conversation_id) {
         Ok(records) => (records, None),

@@ -359,11 +359,7 @@ fn require_tls_url(base_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn paired_agent(
-    is_cloudflare: bool,
-    hub_id: &str,
-    hub_name: &str,
-) -> Result<http::Agent, String> {
+fn paired_agent(is_cloudflare: bool, hub_id: &str, hub_name: &str) -> Result<http::Agent, String> {
     if is_cloudflare {
         return Ok(agent());
     }
@@ -478,9 +474,7 @@ pub fn join_with_access(
             "publicKey": my_pk,
             "syncPublicKey": my_sync_pk,
         }))
-        .map_err(|_| {
-            nyx_core::join_unreachable(&address, nyx_core::host_network_privacy())
-        })?;
+        .map_err(|_| nyx_core::join_unreachable(&address, nyx_core::host_network_privacy()))?;
     let status = resp.status();
     let (ct, raw) = read_body_text(resp);
     if let Some(msg) = check_cf_challenge(status, ct.as_deref(), &raw) {
@@ -881,14 +875,22 @@ fn send_to_url(
 }
 
 fn send_to(joined: &Joined, card: &MachineCard) -> Result<(), String> {
-    let token = load_token_for(&joined.hub_id)
-        .ok_or("Join again: this computer's pairing is gone.")?;
+    let token =
+        load_token_for(&joined.hub_id).ok_or("Join again: this computer's pairing is gone.")?;
     let base = candidate_base_url(&joined.address);
     let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&joined.address)
         == Some(TransportPath::Cloudflare);
     let cf = is_cf.then(|| load_cf_access_for(&joined.hub_id)).flatten();
     let cf_ref = cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-    send_to_url(&base, &joined.hub_id, &joined.hub_name, &token, card, is_cf, cf_ref)
+    send_to_url(
+        &base,
+        &joined.hub_id,
+        &joined.hub_name,
+        &token,
+        card,
+        is_cf,
+        cf_ref,
+    )
 }
 
 fn heartbeat_endpoint(
@@ -943,13 +945,8 @@ fn heartbeat_endpoint(
         let hub = body.get("hub").unwrap_or(&Value::Null);
         let got_id = hub.get("id").and_then(Value::as_str).unwrap_or("");
         let got_pk = hub.get("publicKey").and_then(Value::as_str);
-        return verify_hub_identity(
-            &record.hub_id,
-            record.public_key.as_deref(),
-            got_id,
-            got_pk,
-        )
-        .map_err(str::to_string);
+        return verify_hub_identity(&record.hub_id, record.public_key.as_deref(), got_id, got_pk)
+            .map_err(str::to_string);
     }
     let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if status != 200 {
@@ -958,13 +955,8 @@ fn heartbeat_endpoint(
     let hub = body.get("hub").unwrap_or(&Value::Null);
     let got_id = hub.get("id").and_then(Value::as_str).unwrap_or("");
     let got_pk = hub.get("publicKey").and_then(Value::as_str);
-    verify_hub_identity(
-        &record.hub_id,
-        record.public_key.as_deref(),
-        got_id,
-        got_pk,
-    )
-    .map_err(str::to_string)
+    verify_hub_identity(&record.hub_id, record.public_key.as_deref(), got_id, got_pk)
+        .map_err(str::to_string)
 }
 
 fn sync_peer_compute(
@@ -1033,7 +1025,9 @@ fn live_tailscale_peers() -> Vec<TailscalePeer> {
     let mut cmd = nyx_core::proc_util::command("tailscale");
     cmd.args(["status", "--json"]);
     nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let Some(stdout) = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024) else {
+    let Some(stdout) =
+        nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024)
+    else {
         return Vec::new();
     };
     parse_tailscale_status_json(&stdout)
@@ -1056,7 +1050,8 @@ pub fn reconnect_pass_with(
     // Sync state map with persisted records.
     {
         let mut s = sends();
-        s.states.retain(|id, _| records.iter().any(|r| &r.hub_id == id));
+        s.states
+            .retain(|id, _| records.iter().any(|r| &r.hub_id == id));
         for r in &records {
             s.states
                 .entry(r.hub_id.clone())
@@ -1137,14 +1132,7 @@ pub fn reconnect_pass_with(
                     sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
                     if sync_due {
                         match sync_peer_at_endpoint(
-                            config_dir,
-                            &rec,
-                            &base,
-                            &token,
-                            &card.id,
-                            is_cf,
-                            cf_ref,
-                            now,
+                            config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
                         ) {
                             Ok(SyncOutcome::Synced(meta)) => {
                                 update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
@@ -1360,7 +1348,10 @@ fn sync_peer_at_endpoint(
     let delta = store
         .open_sealed_delta(&env, &root_key, min_epoch, &aad)
         .map_err(|e| e.to_string())?;
-    let sync_epoch = claimed_epoch.unwrap_or(min_epoch).max(env.epoch).max(min_epoch);
+    let sync_epoch = claimed_epoch
+        .unwrap_or(min_epoch)
+        .max(env.epoch)
+        .max(min_epoch);
     match store.merge_delta(&delta, now_ms) {
         Ok(_) => {}
         Err(nyx_core::amr::AmrError::Paused(why)) => {
@@ -1608,12 +1599,8 @@ pub fn start_with_stop(
                     (Vec::new(), Vec::new())
                 };
                 let (id, name, _) = share.fleet();
-                let card = crate::fleet::local_card_with_compute(
-                    &id,
-                    &name,
-                    share.compute_status(),
-                    now,
-                );
+                let card =
+                    crate::fleet::local_card_with_compute(&id, &name, share.compute_status(), now);
                 reconnect_pass_with(&config_dir, &card, now, &mdns_hits, &ts_peers);
             }
 
@@ -1672,7 +1659,11 @@ where
                     peer.host_name.clone()
                 };
                 if !found.iter().any(|s: &NearbyShare| s.address == addr) {
-                    found.push(nearby_remote(&name, &format!("https://{addr}"), "tailscale"));
+                    found.push(nearby_remote(
+                        &name,
+                        &format!("https://{addr}"),
+                        "tailscale",
+                    ));
                 }
                 break;
             }
@@ -1706,7 +1697,10 @@ pub fn discover_nearby_all(config_dir: &Path) -> Result<Vec<NearbyShare>, String
         let ts_peers = live_tailscale_peers();
         for share in discover_tailscale_shares_with(config_dir, &ts_peers, probe_health_is_nyx_hub)
         {
-            if !list.iter().any(|existing| existing.address == share.address) {
+            if !list
+                .iter()
+                .any(|existing| existing.address == share.address)
+            {
                 list.push(share);
             }
         }
@@ -1915,7 +1909,10 @@ fn load_cert_fp_for(hub_id: &str) -> Option<String> {
         {
             return Some(fp);
         }
-        return TEST_CERT_FP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        return TEST_CERT_FP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
     }
     let backend = nyx_agent::fleet_keys::os_backend();
     if !hub_id.trim().is_empty() {
@@ -1973,9 +1970,11 @@ fn store_cert_fp(fp: Option<&str>) -> Result<(), String> {
                 |e| format!("Couldn't keep the certificate pin in the system keychain: {e}"),
             )
         }
-        None => nyx_agent::keyring_blob::delete(&join_backend(), KEYRING_CERT_ACCOUNT).map_err(
-            |e| format!("Couldn't remove the certificate pin from the system keychain: {e}"),
-        ),
+        None => {
+            nyx_agent::keyring_blob::delete(&join_backend(), KEYRING_CERT_ACCOUNT).map_err(|e| {
+                format!("Couldn't remove the certificate pin from the system keychain: {e}")
+            })
+        }
     }
 }
 
@@ -1998,8 +1997,7 @@ mod tests {
         st.device_name = "Desk".into();
         let code = st.rotate_pair().code;
         let state = Arc::new(Mutex::new(st));
-        let (port, fp) =
-            nyx_hub::serve_background_tls(state.clone(), 0, None, cert).expect("bind");
+        let (port, fp) = nyx_hub::serve_background_tls(state.clone(), 0, None, cert).expect("bind");
         (state, format!("https://127.0.0.1:{port}"), code, fp)
     }
 
@@ -2077,7 +2075,11 @@ mod tests {
         let held = joined.joined.clone().expect("joined");
         assert_eq!(
             (held.hub_name.as_str(), held.joined_at, held.address),
-            ("Desk", 5, address.trim_start_matches("https://").to_string())
+            (
+                "Desk",
+                5,
+                address.trim_start_matches("https://").to_string()
+            )
         );
         let file = std::fs::read_to_string(dir.join(FILE)).unwrap();
         let token = TEST_TOKEN.lock().unwrap().clone().expect("token kept");
@@ -2243,11 +2245,20 @@ mod tests {
         let hub_id = state1.lock().unwrap().device_id.clone();
 
         join(&dir, &addr1, &code1, ("d-laptop", "Laptop"), 10).unwrap();
-        let peers_raw = std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
+        let peers_raw =
+            std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
         let token = test_tokens().lock().unwrap().get(&hub_id).cloned().unwrap();
-        assert!(!peers_raw.contains(&token), "token must never hit fleet-peers.json");
+        assert!(
+            !peers_raw.contains(&token),
+            "token must never hit fleet-peers.json"
+        );
         assert_eq!(
-            test_cert_fps().lock().unwrap().get(&hub_id).cloned().as_deref(),
+            test_cert_fps()
+                .lock()
+                .unwrap()
+                .get(&hub_id)
+                .cloned()
+                .as_deref(),
             Some(cert_fp.as_str())
         );
 
@@ -2257,14 +2268,11 @@ mod tests {
         st2.device_name = "Desk".into();
         st2.sharing = true;
         st2.identity_public_key = Some("pk-desk-1".into());
-        st2.peers.push(nyx_core::state::Peer::new(
-            "d-laptop",
-            "Laptop",
-            &token,
-            10,
-        ));
+        st2.peers
+            .push(nyx_core::state::Peer::new("d-laptop", "Laptop", &token, 10));
         let state2 = Arc::new(Mutex::new(st2));
-        let (port2, _) = nyx_hub::serve_background_tls(state2.clone(), 0, None, cert).expect("bind2");
+        let (port2, _) =
+            nyx_hub::serve_background_tls(state2.clone(), 0, None, cert).expect("bind2");
 
         // Make the old hub reject/stop sharing so the client must fail over via mDNS identity!
         state1.lock().unwrap().sharing = false;
@@ -2360,7 +2368,12 @@ mod tests {
         join(&dir, &addr1, &code1, ("d-laptop", "Laptop"), 10).unwrap();
         let token = test_tokens().lock().unwrap().get(&hub_id).cloned().unwrap();
         assert_eq!(
-            test_cert_fps().lock().unwrap().get(&hub_id).cloned().as_deref(),
+            test_cert_fps()
+                .lock()
+                .unwrap()
+                .get(&hub_id)
+                .cloned()
+                .as_deref(),
             Some(fp1.as_str()),
             "POST /v1/pair must pin cert fingerprint alongside token"
         );
@@ -2379,8 +2392,8 @@ mod tests {
         assert!(plain_send.contains("Plaintext HTTP"), "{plain_send}");
 
         let rec = load_peers(&dir).into_iter().next().unwrap();
-        let plain_hb = heartbeat_endpoint("http://127.0.0.1:18766", &token, &rec, false, None)
-            .unwrap_err();
+        let plain_hb =
+            heartbeat_endpoint("http://127.0.0.1:18766", &token, &rec, false, None).unwrap_err();
         assert!(plain_hb.contains("Plaintext HTTP"), "{plain_hb}");
 
         // Impostor hub with same hub_id + token but DIFFERENT TLS certificate must fail closed.
@@ -2388,12 +2401,9 @@ mod tests {
         impostor_st.device_id = hub_id.clone();
         impostor_st.device_name = "Desk".into();
         impostor_st.sharing = true;
-        impostor_st.peers.push(nyx_core::state::Peer::new(
-            "d-laptop",
-            "Laptop",
-            &token,
-            10,
-        ));
+        impostor_st
+            .peers
+            .push(nyx_core::state::Peer::new("d-laptop", "Laptop", &token, 10));
         let impostor_state = Arc::new(Mutex::new(impostor_st));
         let cert2 = nyx_hub::Cert::ephemeral().unwrap();
         let (impostor_port, fp2) =
@@ -2498,7 +2508,10 @@ mod tests {
             Ok(self.0.lock().unwrap().get(account).cloned())
         }
         fn set(&self, account: &str, value: &str) -> Result<(), String> {
-            self.0.lock().unwrap().insert(account.to_string(), value.to_string());
+            self.0
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), value.to_string());
             Ok(())
         }
         fn delete(&self, account: &str) -> Result<(), String> {
@@ -2526,7 +2539,14 @@ mod tests {
         )
         .unwrap();
 
-        join(&dir, &format!("127.0.0.1:{port}"), &code, ("d-laptop", "Laptop"), 10).unwrap();
+        join(
+            &dir,
+            &format!("127.0.0.1:{port}"),
+            &code,
+            ("d-laptop", "Laptop"),
+            10,
+        )
+        .unwrap();
 
         // Both sides derived the identical 32-byte SyncRootKey and neither wrote it to disk.
         let client_root = load_sync_root_key(&hub_id).expect("client sync root key in store");
@@ -2538,7 +2558,8 @@ mod tests {
             state.lock().unwrap().peers[0].sync_key_id.as_deref(),
             Some(hub_root.key_id().as_str())
         );
-        let peers_raw = std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
+        let peers_raw =
+            std::fs::read_to_string(dir.join(nyx_core::fleet_reconnect::PEERS_FILE)).unwrap();
         assert!(!peers_raw.contains(&*client_root.to_base64()));
 
         // Seal & open a sync chunk across the pair.
@@ -2564,9 +2585,11 @@ mod tests {
         // Unpairing deletes both sides' sync keys and bumps epoch on the hub.
         unpair_peer(&dir, &hub_id).unwrap();
         assert!(load_sync_root_key(&hub_id).is_none());
-        assert!(nyx_agent::fleet_keys::load_sync_root_key(&*hub_keys, "d-laptop")
-            .unwrap()
-            .is_none());
+        assert!(
+            nyx_agent::fleet_keys::load_sync_root_key(&*hub_keys, "d-laptop")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(state.lock().unwrap().sync_epoch, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2601,19 +2624,41 @@ mod tests {
                     paused_for_game: false,
                 })
             }
-            fn list_models(&self, _: bool) -> Result<Value, nyx_agent::route::fleet_compute::ComputeRejection> {
+            fn list_models(
+                &self,
+                _: bool,
+            ) -> Result<Value, nyx_agent::route::fleet_compute::ComputeRejection> {
                 Ok(json!({ "ok": true, "data": [] }))
             }
-            fn proxy_chat(&self, _: bool, _: Value) -> Result<nyx_agent::route::local_http::ProxyCompletion, nyx_agent::route::fleet_compute::ComputeRejection> {
-                Ok(nyx_agent::route::local_http::ProxyCompletion::Json { status: 200, body: json!({}) })
+            fn proxy_chat(
+                &self,
+                _: bool,
+                _: Value,
+            ) -> Result<
+                nyx_agent::route::local_http::ProxyCompletion,
+                nyx_agent::route::fleet_compute::ComputeRejection,
+            > {
+                Ok(nyx_agent::route::local_http::ProxyCompletion::Json {
+                    status: 200,
+                    body: json!({}),
+                })
             }
         }
 
         let (port, _fp) =
             nyx_hub::serve_background_compute(state.clone(), 0, cert, Arc::new(FixedDoor)).unwrap();
         let addr = format!("127.0.0.1:{port}");
-        let jv = join(&dir, &addr, &code, ("d-weak", "WeakBook"), nyx_core::now_ms()).unwrap();
-        let badge = jv.host_gpu.expect("JoinView should report host_gpu immediately");
+        let jv = join(
+            &dir,
+            &addr,
+            &code,
+            ("d-weak", "WeakBook"),
+            nyx_core::now_ms(),
+        )
+        .unwrap();
+        let badge = jv
+            .host_gpu
+            .expect("JoinView should report host_gpu immediately");
         assert_eq!(badge.hub_id, "hub-gpu");
         assert_eq!(badge.hub_name, "Desk GPU");
         assert_eq!(badge.tier, "T3");

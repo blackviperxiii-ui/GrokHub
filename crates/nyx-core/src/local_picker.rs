@@ -536,8 +536,7 @@ fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str>
     let pool = narrow_candidates(pool, |r| r.official);
     let pool = narrow_candidates(pool, |r| r.speed >= floor);
     let pool = narrow_candidates(pool, |r| r.quality >= CAPABLE_QUALITY);
-    let value =
-        |r: &DefaultCandidate| f64::from(r.quality) * r.speed.max(0.0).powf(SPEED_WEIGHT);
+    let value = |r: &DefaultCandidate| f64::from(r.quality) * r.speed.max(0.0).powf(SPEED_WEIGHT);
     pool.into_iter()
         .max_by(|a, b| {
             value(a)
@@ -859,10 +858,7 @@ mod optional_slow_tests {
         for m_bench in [None, Some(&bench)] {
             let (b_under, reason_under) = rate(&p_under_min, &opt, m_bench);
             assert_eq!(b_under, Bucket::Slow);
-            assert!(
-                reason_under.contains(expected_tail),
-                "got: {reason_under}"
-            );
+            assert!(reason_under.contains(expected_tail), "got: {reason_under}");
         }
 
         // Arm 2: `None =>` (`min_budget.cpu == None`) -> `Bucket::Slow` with `{optional}` suffix.

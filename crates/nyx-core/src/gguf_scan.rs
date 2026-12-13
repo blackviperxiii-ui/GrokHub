@@ -1,10 +1,10 @@
-//! GGUF safety scanner: rejects trailing payloads past the last tensor and
-//! hostile chat templates (PowerShell/cmd, shell download-and-run, hidden
-//! instructions, injected tool calls, and Jinja SSTI gadgets). Bad files are
-//! moved to `{models}/quarantine/` and never deleted.
+//! GGUF safety scanner: rejects trailing payloads past the last tensor's
+//! alignment padding and hostile chat templates (PowerShell/cmd, shell
+//! download-and-run, hidden instructions, injected tool calls, and Jinja SSTI
+//! gadgets). Bad files are moved to `{models}/quarantine/` and never deleted.
 
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::gguf::{self, GgufExpect, HeaderScanInfo};
@@ -413,8 +413,8 @@ pub fn trailing_bytes(path: &Path) -> Result<u64, String> {
     Ok(file_len - info.data_end)
 }
 
-/// Full safety scan of a GGUF file: structural bounds, zero trailing bytes,
-/// and clean chat templates.
+/// Full safety scan of a GGUF file: structural bounds, alignment padding only
+/// after the last tensor, and clean chat templates.
 pub fn scan_file(path: &Path) -> Result<(), String> {
     scan_file_for(path, GgufExpect::Llm)
 }
@@ -430,22 +430,50 @@ fn scan_file_structure(path: &Path, expect: GgufExpect) -> Result<gguf::GgufScan
     if file_len < info.data_end {
         return Err("Blocked: GGUF file ends before the last tensor.".into());
     }
-    let padding = match expect {
-        GgufExpect::Llm => 0,
-        GgufExpect::Weights => info.data_end.next_multiple_of(info.alignment) - info.data_end,
-    };
+    // Writers pad to `general.alignment` (default 32) after the last tensor.
+    // Allow up to `alignment - 1` trailing bytes when they are zero-filled;
+    // anything past that, or any non-zero padding, is blocked.
+    let padding = info.data_end.next_multiple_of(info.alignment) - info.data_end;
     let trailing = file_len - info.data_end;
     if trailing > padding {
         return Err(format!(
             "Blocked: {trailing} bytes sit after the last tensor."
         ));
     }
+    if trailing > 0 {
+        verify_zero_padding(path, info.data_end, trailing)?;
+    }
     Ok(info)
 }
 
+/// Trailing alignment padding must be zeros so a large declared alignment
+/// cannot hide an arbitrary payload after the last tensor.
+fn verify_zero_padding(path: &Path, data_end: u64, trailing: u64) -> Result<(), String> {
+    let mut f = File::open(path).map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(data_end))
+        .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+    let mut left = trailing;
+    let mut nonzero = 0u64;
+    let mut buf = [0u8; 4096];
+    while left > 0 {
+        let n = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
+        f.read_exact(&mut buf[..n])
+            .map_err(|e| format!("Blocked: {}: {e}", path.display()))?;
+        nonzero += buf[..n].iter().filter(|&&b| b != 0).count() as u64;
+        left -= n as u64;
+    }
+    if nonzero > 0 {
+        return Err(format!(
+            "Blocked: {nonzero} non-zero bytes sit after the last tensor."
+        ));
+    }
+    Ok(())
+}
+
 /// [`scan_file`] for a file of the given kind. A weights file (image, voice)
-/// needs no `general.architecture` and may end with the alignment padding
-/// its writer adds after the last tensor; anything past that is blocked.
+/// needs no `general.architecture`. LLM and weights files may end with
+/// zero-filled alignment padding after the last tensor; anything past that,
+/// or any non-zero padding byte, is blocked.
 pub fn scan_file_for(path: &Path, expect: GgufExpect) -> Result<(), String> {
     let info = scan_file_structure(path, expect)?;
     for tmpl in &info.chat_templates {
@@ -520,6 +548,23 @@ mod tests {
     }
 
     fn build_one_tensor_gguf(template: Option<&str>, trailing: &[u8]) -> Vec<u8> {
+        // F32 × 4 → data_end ≡ 16 (mod 32); allowed padding is 16 bytes.
+        build_llm_gguf(template, 0, 4, 16, trailing)
+    }
+
+    /// One-tensor LLM GGUF. `ggml_type` 24 is I8 (1 byte/elem); with 1 element,
+    /// `data_end ≡ 1 (mod 32)` so allowed alignment padding is 31 bytes.
+    fn build_llm_ending_mod1(template: Option<&str>, trailing: &[u8]) -> Vec<u8> {
+        build_llm_gguf(template, 24, 1, 1, trailing)
+    }
+
+    fn build_llm_gguf(
+        template: Option<&str>,
+        ggml_type: u32,
+        n_elems: u64,
+        data_bytes: usize,
+        trailing: &[u8],
+    ) -> Vec<u8> {
         let mut kv = Vec::new();
         let mut kv_count = 0u64;
         let push_str = |buf: &mut Vec<u8>, s: &str| {
@@ -546,12 +591,12 @@ mod tests {
 
         push_str(&mut out, "tok_embeddings.weight");
         out.extend(1u32.to_le_bytes());
-        out.extend(4u64.to_le_bytes());
-        out.extend(0u32.to_le_bytes()); // F32 (4 bytes each -> 16 bytes)
+        out.extend(n_elems.to_le_bytes());
+        out.extend(ggml_type.to_le_bytes());
         out.extend(0u64.to_le_bytes());
 
         let aligned = out.len().div_ceil(32) * 32;
-        out.resize(aligned + 16, 0);
+        out.resize(aligned + data_bytes, 0);
         out.extend_from_slice(trailing);
         out
     }
@@ -596,12 +641,15 @@ mod tests {
             scan_file_for(&over, GgufExpect::Weights),
             Err("Blocked: 17 bytes sit after the last tensor.".into())
         );
-        // An LLM file keeps the zero-trailing-bytes rule.
-        let llm = dir.join("llm.gguf");
-        fs::write(&llm, build_one_tensor_gguf(None, &[0; 16])).unwrap();
+        // LLM files allow the same alignment padding (16 for this F32 fixture).
+        let llm_pad = dir.join("llm-pad.gguf");
+        fs::write(&llm_pad, build_one_tensor_gguf(None, &[0; 16])).unwrap();
+        assert_eq!(scan_file_for(&llm_pad, GgufExpect::Llm), Ok(()));
+        let llm_over = dir.join("llm-over.gguf");
+        fs::write(&llm_over, build_one_tensor_gguf(None, &[0xAB; 17])).unwrap();
         assert_eq!(
-            scan_file_for(&llm, GgufExpect::Llm),
-            Err("Blocked: 16 bytes sit after the last tensor.".into())
+            scan_file_for(&llm_over, GgufExpect::Llm),
+            Err("Blocked: 17 bytes sit after the last tensor.".into())
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -614,13 +662,101 @@ mod tests {
         assert_eq!(trailing_bytes(&clean), Ok(0));
         assert_eq!(scan_file(&clean), Ok(()));
 
-        // AC-1: 16 trailing bytes returns exact message.
+        // Alignment padding (16 for this F32 fixture) is allowed.
+        let padded = dir.join("padded.gguf");
+        fs::write(&padded, build_one_tensor_gguf(None, &[0; 16])).unwrap();
+        assert_eq!(trailing_bytes(&padded), Ok(16));
+        assert_eq!(scan_file(&padded), Ok(()));
+
+        // One byte past the alignment padding returns the exact message.
         let bad = dir.join("bad.gguf");
-        fs::write(&bad, build_one_tensor_gguf(None, &[0xAB; 16])).unwrap();
-        assert_eq!(trailing_bytes(&bad), Ok(16));
+        fs::write(&bad, build_one_tensor_gguf(None, &[0xAB; 17])).unwrap();
+        assert_eq!(trailing_bytes(&bad), Ok(17));
         assert_eq!(
             scan_file(&bad),
-            Err("Blocked: 16 bytes sit after the last tensor.".into())
+            Err("Blocked: 17 bytes sit after the last tensor.".into())
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn llm_alignment_padding_of_31_zeros_passes_32_and_33_are_blocked() {
+        let dir = tmp("llm-align");
+        let ok = dir.join("pad31.gguf");
+        fs::write(&ok, build_llm_ending_mod1(None, &[0; 31])).unwrap();
+        assert_eq!(scan_file(&ok), Ok(()));
+
+        let over32 = dir.join("pad32.gguf");
+        fs::write(&over32, build_llm_ending_mod1(None, &[0; 32])).unwrap();
+        assert_eq!(
+            scan_file(&over32),
+            Err("Blocked: 32 bytes sit after the last tensor.".into())
+        );
+
+        let over33 = dir.join("pad33.gguf");
+        fs::write(&over33, build_llm_ending_mod1(None, &[0xFF; 33])).unwrap();
+        assert_eq!(
+            scan_file(&over33),
+            Err("Blocked: 33 bytes sit after the last tensor.".into())
+        );
+
+        // Within the 31-byte allowance, non-zero padding is still blocked.
+        // Count is the real number of non-zero bytes, not the trailing length.
+        let nonzero = dir.join("pad31-nonzero.gguf");
+        let mut pad = vec![0u8; 31];
+        pad[7] = 0xAB;
+        pad[30] = 0xCD;
+        fs::write(&nonzero, build_llm_ending_mod1(None, &pad)).unwrap();
+        assert_eq!(
+            scan_file(&nonzero),
+            Err("Blocked: 2 non-zero bytes sit after the last tensor.".into())
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_only_first_shard_allows_27_zeros_and_blocks_28() {
+        // 0-tensor LLM header is 69 bytes (mod 32 = 5); allowed padding is 27.
+        let dir = tmp("meta-shard");
+        let ok = dir.join("00001-of-00002.gguf");
+        fs::write(&ok, metadata_only_gguf(&[0; 27])).unwrap();
+        assert_eq!(scan_file(&ok), Ok(()));
+
+        let over = dir.join("00001-of-00002-over.gguf");
+        fs::write(&over, metadata_only_gguf(&[0; 28])).unwrap();
+        assert_eq!(
+            scan_file(&over),
+            Err("Blocked: 28 bytes sit after the last tensor.".into())
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn metadata_only_gguf(trailing: &[u8]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes()); // no tensors: metadata-only first shard
+        out.extend(1u64.to_le_bytes());
+        out.extend(("general.architecture".len() as u64).to_le_bytes());
+        out.extend(b"general.architecture");
+        out.extend(8u32.to_le_bytes());
+        out.extend(("llama".len() as u64).to_le_bytes());
+        out.extend(b"llama");
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    #[test]
+    fn hostile_template_with_alignment_padding_is_still_blocked() {
+        let dir = tmp("hostile-pad");
+        let file = dir.join("evil-pad.gguf");
+        fs::write(
+            &file,
+            build_llm_ending_mod1(Some("{{ 'powershell -enc AAAA' }}"), &[0; 31]),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_file(&file),
+            Err("Blocked: this file's chat template contains a PowerShell command.".into())
         );
         let _ = fs::remove_dir_all(dir);
     }

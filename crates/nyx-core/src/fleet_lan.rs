@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, instance_name_unescaped};
+use mdns_sd::{instance_name_unescaped, ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::pair::{hub_pair_url, lan_rank};
@@ -74,9 +74,8 @@ pub fn share_copy_text(address: &str, code: &str) -> String {
 
 /// Unreachable join error: always names the tried address; Public adds the hint.
 pub fn join_unreachable(address: &str, privacy: NetworkPrivacy) -> String {
-    let mut msg = format!(
-        "Couldn't reach {address}. Check the address shown on the other computer."
-    );
+    let mut msg =
+        format!("Couldn't reach {address}. Check the address shown on the other computer.");
     if privacy == NetworkPrivacy::Public {
         msg.push(' ');
         msg.push_str(NETWORK_PRIVACY_HINT);
@@ -272,8 +271,8 @@ pub fn host_network_privacy() -> NetworkPrivacy {
 mod windows_privacy {
     use super::NetworkPrivacy;
     use windows::Win32::Networking::NetworkListManager::{
-        IEnumNetworks, INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
-        NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
+        IEnumNetworks, INetwork, INetworkListManager, NetworkListManager,
+        NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -282,7 +281,8 @@ mod windows_privacy {
     pub fn read() -> Option<NetworkPrivacy> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let nlm: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
+            let nlm: INetworkListManager =
+                CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
             let enums: IEnumNetworks = nlm.GetNetworks(NLM_ENUM_NETWORK_CONNECTED).ok()?;
             // Prefer Public if any connected network is Public; else Private when any is.
             let mut saw_private = false;
@@ -490,7 +490,14 @@ pub fn network_fingerprint(ifaces: &[NetIface]) -> String {
                 .parse::<Ipv4Addr>()
                 .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
         })
-        .map(|iface| format!("{}={}:{}", iface.name, iface.ip, u8::from(iface.has_gateway)))
+        .map(|iface| {
+            format!(
+                "{}={}:{}",
+                iface.name,
+                iface.ip,
+                u8::from(iface.has_gateway)
+            )
+        })
         .collect();
     rows.sort();
     rows.dedup();

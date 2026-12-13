@@ -177,12 +177,7 @@ fn a_chat_routine_runs_each_file_tool_and_stops_on_each_code_only_tool() {
             ..spec(&r, &dir, &stop)
         };
         let report = run_in_session(&attended, Some(&session));
-        assert_eq!(
-            report.ended,
-            Ended::Finished,
-            "{tool}: {}",
-            report.text()
-        );
+        assert_eq!(report.ended, Ended::Finished, "{tool}: {}", report.text());
     }
 
     // Offered Code-only tool names (merge_work / ptc are refusal aliases).

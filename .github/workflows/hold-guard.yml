@@ -1,0 +1,28 @@
+name: hold-guard
+# Fails while a pull request into beta carries the hold label, and passes once
+# it is removed. It reruns on labeled and unlabeled, so lifting hold turns the
+# check green without a new push. Only the event payload is read: no checkout,
+# no stored credentials. pull_request (not pull_request_target) keeps the job away from
+# write tokens on fork code.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    branches: [beta]
+permissions: {}
+concurrency:
+  group: hold-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  hold-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Fail when the PR has the hold label
+        run: |
+          if jq -e '[.pull_request.labels[]?.name] | index("hold") != null' "$GITHUB_EVENT_PATH" > /dev/null; then
+            echo "::error title=hold-guard::This PR has the hold label, so it must not merge. Remove the hold label when it is ready to land."
+            exit 1
+          fi
+          echo "hold-guard: no hold label; this check passes."

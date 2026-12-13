@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   cancelChat,
   loadChat,
@@ -34,11 +34,15 @@ export function chatHint(linked: boolean, done: boolean): string {
 export function CardChat({
   card,
   done,
+  draft: controlledDraft,
+  onDraftChange,
   onPage,
   onError,
 }: {
   card: BoardCard;
   done: boolean;
+  draft?: string;
+  onDraftChange?: (next: string) => void;
   onPage: (page: BoardPage) => void;
   onError: (err: unknown) => void;
 }) {
@@ -47,7 +51,10 @@ export function CardChat({
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [live, setLive] = useState("");
   const [sending, setSending] = useState(false);
-  const [draft, setDraft] = useState("");
+  const sendingRef = useRef(false);
+  const [localDraft, setLocalDraft] = useState("");
+  const draft = controlledDraft !== undefined ? controlledDraft : localDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
   /** What you just said, until the saved chat has it. */
   const [said, setSaid] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -108,21 +115,32 @@ export function CardChat({
   async function say(event?: FormEvent) {
     event?.preventDefault();
     const text = draft.trim();
-    if ((chat && !text) || running) return;
+    if ((chat && !text) || running || sendingRef.current) return;
+    const savedDraft = draft;
+    sendingRef.current = true;
+    setSending(true);
     try {
-      const said = await workboardSay(card.id, text, newConversationId());
-      setStarted(said.conversationId);
-      onPage(said.page);
+      const nextSaid = await workboardSay(card.id, text, newConversationId());
+      setStarted(nextSaid.conversationId);
+      onPage(nextSaid.page);
       setDraft("");
       setSaid(text || "Work on it");
-      setSending(true);
-      try {
-        await sendChat(said.conversationId, said.message);
-      } finally {
-        setSending(false);
-        setSaid(null);
-        setReload((n) => n + 1);
-      }
+      await sendChat(nextSaid.conversationId, nextSaid.message);
+    } catch (err) {
+      setDraft(savedDraft);
+      onError(err);
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+      setSaid(null);
+      setReload((n) => n + 1);
+    }
+  }
+
+  async function stop() {
+    if (!chat) return;
+    try {
+      await cancelChat(chat);
     } catch (err) {
       onError(err);
     }
@@ -140,16 +158,35 @@ export function CardChat({
     <section className="work-chat" aria-label="Card chat">
       {(lines.length > 0 || said || live) && (
         <ol className="work-chat-lines">
-          {lines.map((line, i) => (
-            <li key={i} className={`work-chat-line ${line.role}`}>
-              {line.text}
-            </li>
-          ))}
+          {lines.map((line, i) => {
+            const latestAssistant = i === lines.length - 1 && line.role === "assistant" && !live && !running;
+            return (
+              <li key={i} className={`work-chat-line ${line.role}`}>
+                {latestAssistant ? (
+                  <span role="status" aria-live="polite">
+                    {line.text}
+                  </span>
+                ) : (
+                  line.text
+                )}
+              </li>
+            );
+          })}
           {said && <li className="work-chat-line user">{said}</li>}
-          {live && <li className="work-chat-line assistant">{live}</li>}
+          {live && (
+            <li className="work-chat-line assistant">
+              <span role="status" aria-live="polite">
+                {live}
+              </span>
+            </li>
+          )}
         </ol>
       )}
-      {running && !live && <p className="card-status">Working…</p>}
+      {running && !live && (
+        <p className="card-status" role="status" aria-live="polite">
+          Working…
+        </p>
+      )}
       <form className="work-chat-say" onSubmit={(e) => void say(e)}>
         <textarea
           aria-label="Message the card's agent"
@@ -161,7 +198,7 @@ export function CardChat({
         />
         <div className="card-buttons">
           {running ? (
-            <button type="button" className="danger" disabled={!chat} onClick={() => chat && void cancelChat(chat)}>
+            <button type="button" className="danger" disabled={!chat} onClick={() => void stop()}>
               Stop
             </button>
           ) : (

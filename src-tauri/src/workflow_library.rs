@@ -52,8 +52,15 @@ pub fn load(config_dir: &Path) -> Page {
     }
 }
 
-pub fn save(config_dir: &Path, t: Template) -> Result<Page, String> {
-    store::save(config_dir, t).map_err(|e| format!("Not saved: {e}"))?;
+/// Saves the editor's template. A new one (`is_new`) never replaces a
+/// workflow the user already has; an edit saves in place.
+pub fn save(config_dir: &Path, t: Template, is_new: bool) -> Result<Page, String> {
+    let saved = if is_new {
+        store::create(config_dir, t)
+    } else {
+        store::save(config_dir, t)
+    };
+    saved.map_err(|e| format!("Not saved: {e}"))?;
     Ok(load(config_dir))
 }
 
@@ -79,8 +86,15 @@ pub fn preview(text: &str) -> Result<ImportPreview, String> {
         .map_err(|e| format!("Can't import this file: {e}"))
 }
 
-pub fn import(config_dir: &Path, text: &str) -> Result<Page, String> {
-    store::import(config_dir, text).map_err(|e| format!("Not imported: {e}"))?;
+/// Saves a shared file as one of yours; `as_copy` saves it beside a
+/// workflow with the same id instead of refusing.
+pub fn import(config_dir: &Path, text: &str, as_copy: bool) -> Result<Page, String> {
+    let saved = if as_copy {
+        store::import_copy(config_dir, text)
+    } else {
+        store::import(config_dir, text)
+    };
+    saved.map_err(|e| format!("Not imported: {e}"))?;
     Ok(load(config_dir))
 }
 
@@ -96,9 +110,10 @@ pub(crate) async fn workflow_library(
 pub(crate) async fn workflow_save(
     state: tauri::State<'_, crate::ShellState>,
     template: Template,
+    is_new: Option<bool>,
 ) -> Result<Page, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || save(&dir, template)).await?
+    crate::off_main(move || save(&dir, template, is_new.unwrap_or(false))).await?
 }
 
 #[tauri::command]
@@ -134,9 +149,10 @@ pub(crate) async fn workflow_import_preview(text: String) -> Result<ImportPrevie
 pub(crate) async fn workflow_import(
     state: tauri::State<'_, crate::ShellState>,
     text: String,
+    as_copy: Option<bool>,
 ) -> Result<Page, String> {
     let dir = state.config_dir.clone();
-    crate::off_main(move || import(&dir, &text)).await?
+    crate::off_main(move || import(&dir, &text, as_copy.unwrap_or(false))).await?
 }
 
 #[cfg(test)]
@@ -164,7 +180,7 @@ mod tests {
         let mut t = row(&load(&here), "game-mod-install").template.clone();
         t.id = "skyrim-mod".into();
         t.name = "Skyrim mod".into();
-        let page = save(&here, t).unwrap();
+        let page = save(&here, t, true).unwrap();
         assert_eq!(row(&page, "skyrim-mod").source, "yours");
 
         let path = export(&here, "skyrim-mod", &downloads).unwrap();
@@ -179,11 +195,36 @@ mod tests {
                 risky: false
             }]
         );
-        let page = import(&there, &text).unwrap();
+        let page = import(&there, &text, false).unwrap();
         assert_eq!(
             row(&page, "skyrim-mod").template,
             row(&load(&here), "skyrim-mod").template
         );
+        assert_eq!(
+            import(&there, &text, false).unwrap_err(),
+            "Not imported: You already have a workflow called `skyrim-mod`. Import it as a copy, or reset yours first."
+        );
+        let page = import(&there, &text, true).unwrap();
+        assert_eq!(
+            row(&page, "skyrim-mod-copy").template.name,
+            "Skyrim mod (copy)"
+        );
+        assert_eq!(row(&page, "skyrim-mod").source, "yours");
+    }
+
+    #[test]
+    fn a_new_workflow_with_a_taken_id_is_refused_and_an_edit_saves_in_place() {
+        let cfg = scratch("new-taken");
+        let mut t = row(&load(&cfg), "app-update").template.clone();
+        assert_eq!(
+            save(&cfg, t.clone(), true).unwrap_err(),
+            "Not saved: You already have a workflow with the id `app-update`. Give this one another name."
+        );
+        assert_eq!(row(&load(&cfg), "app-update").source, "shipped");
+        t.retry.max = 5;
+        let page = save(&cfg, t, false).unwrap();
+        assert_eq!(row(&page, "app-update").source, "edited");
+        assert_eq!(row(&page, "app-update").template.retry.max, 5);
     }
 
     #[test]

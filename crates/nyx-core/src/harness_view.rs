@@ -210,7 +210,9 @@ mod tests {
     #[test]
     fn discarded_stub_is_hidden() {
         assert!(is_discarded_attempt_text(DISCARDED_ATTEMPT));
-        assert!(is_discarded_attempt_text("  (previous attempt discarded)  "));
+        assert!(is_discarded_attempt_text(
+            "  (previous attempt discarded)  "
+        ));
         assert!(!is_discarded_attempt_text("previous attempt discarded"));
         assert!(hide_from_transcript("assistant", DISCARDED_ATTEMPT));
         assert!(!hide_from_transcript("assistant", "Final answer."));
@@ -228,20 +230,14 @@ mod tests {
 
     #[test]
     fn raw_mcp_ids_become_plain_words() {
-        assert_eq!(
-            plain_tool_words("notion__notion-get-self"),
-            "Get self"
-        );
+        assert_eq!(plain_tool_words("notion__notion-get-self"), "Get self");
         assert_eq!(
             scrub_assistant_tool_ids(
                 "switching to notion__notion-get-self then notion__notion-fetch"
             ),
             "switching to Get self then Fetch"
         );
-        assert_eq!(
-            scrub_visible_assistant_text(DISCARDED_ATTEMPT),
-            ""
-        );
+        assert_eq!(scrub_visible_assistant_text(DISCARDED_ATTEMPT), "");
     }
 
     #[test]

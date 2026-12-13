@@ -1,6 +1,7 @@
 //! The shell updates itself (LU-06). Each release carries a `latest.json`
 //! that points at the Linux AppImage (and a plain `linux-x86_64` alias), the
-//! `.deb`, and the Windows NSIS installer, each minisign-signed with the
+//! `.deb`, and the Windows NSIS installer (and a plain `windows-x86_64`
+//! alias), each minisign-signed with the
 //! release key in `packaging/minisign.pub`. This finds the channel's newest
 //! release on GitHub, hands its `latest.json` to `tauri-plugin-updater`, and
 //! installs only when the user clicks. AppImage installs, prebuilt user
@@ -16,7 +17,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use nyx_core::release_verify::{
-    download_url_ok, parse_releases, pick_release, releases_api, Release, RELEASE_PUBKEY,
+    download_url_ok, find_release_from_apis, releases_apis, Release, RELEASE_PUBKEY,
 };
 use nyx_core::{Channel, CHANNEL_BETA_SINCE, CHANNEL_RECEIPT};
 use semver::Version;
@@ -32,6 +33,29 @@ pub const UPDATE_EVENT: &str = "update://available";
 pub const PROGRESS_EVENT: &str = "update://progress";
 /// The release list is a few hundred KB at most.
 const LIST_CAP: u64 = 4 * 1024 * 1024;
+/// Why the newest update check failed, for the Updates page. A check that
+/// works clears it.
+static LAST_CHECK_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keep a check's outcome for [`UpdateView::check_failed`]: its error, or
+/// nothing once a check works.
+#[cfg(any(desktop, test))]
+fn record_check<T>(result: &Result<T, String>) {
+    // Offline on purpose isn't a failed check, and clears an older one.
+    *LAST_CHECK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = result
+        .as_ref()
+        .err()
+        .filter(|e| !nyx_core::offline::is_refusal(e))
+        .cloned();
+}
+
+/// Why the newest recorded update check failed, if it did.
+pub fn last_check_failed() -> Option<String> {
+    LAST_CHECK_FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 /// Where a background shell update stands. Never tied to chat reply busy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,18 +191,32 @@ fn clone_source(config_dir: &Path) -> Option<String> {
         .filter(|t| !t.is_empty() && Path::new(t).is_dir())
 }
 
-/// Manifest platform key for Linux when we must pick the AppImage entry
-/// (running AppImage or a prebuilt user install). `None` leaves the plugin to
-/// use the stamped bundle type (`.deb` under `/usr`).
-pub fn linux_manifest_target(
+/// The `latest.json` platform key this install must take, when the stamped
+/// bundle type can't be trusted to pick it. `None` leaves the plugin to use
+/// the stamped bundle type (`.deb` under `/usr`, macOS `.app`).
+///
+/// - Windows: always the NSIS installer. release.yml bundles with
+///   `--no-binary-patching` to keep the Authenticode signature, so the exe
+///   carries no bundle type and the plugin would look up only
+///   `windows-x86_64`. The plugin installs by the downloaded file's bytes, not
+///   by the key, so forcing the key is safe for stamped builds too.
+/// - Linux: the AppImage entry for a running AppImage or a prebuilt user
+///   install, never `linux-x86_64-deb`.
+pub fn manifest_target(
+    os: &str,
     appimage: Option<&str>,
     exe: &Path,
     config_dir: &Path,
 ) -> Option<&'static str> {
-    if appimage.is_some_and(|p| !p.trim().is_empty()) || user_prebuilt_linux(exe, config_dir) {
-        Some("linux-x86_64-appimage")
-    } else {
-        None
+    match os {
+        "windows" => Some("windows-x86_64-nsis"),
+        "linux"
+            if appimage.is_some_and(|p| !p.trim().is_empty())
+                || user_prebuilt_linux(exe, config_dir) =>
+        {
+            Some("linux-x86_64-appimage")
+        }
+        _ => None,
     }
 }
 
@@ -239,39 +277,42 @@ pub fn updater_pubkey() -> Option<String> {
 }
 
 /// The newest release on `channel`, read from GitHub behind the egress guard.
+/// Tries GrokHub first, then Nyx-Agent, so updates survive the repo rename.
 pub fn find_release(config_dir: &Path, channel: Channel) -> Result<Release, String> {
-    let url = releases_api(channel);
-    nyx_agent::harness::guard_quiet(
-        config_dir,
-        &nyx_agent::harness::EgressReq::new(url, &[]),
-    )?;
-    let agent = nyx_core::http::agent(nyx_core::http::Opts {
-        connect: Duration::from_secs(20),
-        overall: Some(Duration::from_secs(60)),
-        public_only: true,
-        ..Default::default()
-    });
-    let resp = agent
-        .get(url)
-        .header("user-agent", nyx_agent::USER_AGENT)
-        .header("accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e.status() {
-            Some(code) => format!("GitHub answered HTTP {code}"),
-            None => "couldn't reach GitHub".to_string(),
-        })?;
-    let mut body = Vec::new();
-    resp.into_reader()
-        .take(LIST_CAP + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() as u64 > LIST_CAP {
-        return Err("the release list is too large".into());
-    }
-    let releases = parse_releases(&String::from_utf8_lossy(&body));
-    pick_release(&releases, channel)
-        .cloned()
-        .ok_or_else(|| format!("no {} release yet", channel.as_str()))
+    let urls = releases_apis(channel);
+    find_release_from_apis(channel, &urls, |url| {
+        nyx_agent::harness::guard_quiet(config_dir, &nyx_agent::harness::EgressReq::new(url, &[]))?;
+        // Do not follow redirects: try the next repo name instead.
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
+            connect: Duration::from_secs(20),
+            overall: Some(Duration::from_secs(60)),
+            public_only: true,
+            redirects: 0,
+            ..Default::default()
+        });
+        let resp = agent
+            .get(url)
+            .header("user-agent", nyx_agent::USER_AGENT)
+            .header("accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| match e.status() {
+                Some(code) => format!("HTTP {code}"),
+                None => "couldn't reach GitHub".to_string(),
+            })?;
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(LIST_CAP + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| e.to_string())?;
+        if body.len() as u64 > LIST_CAP {
+            return Err("the release list is too large".into());
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    })
 }
 
 /// What Settings → About → Updates shows.
@@ -287,6 +328,8 @@ pub struct UpdateView {
     pub available: Option<String>,
     /// Set when the last update was rolled back because it didn't stay up.
     pub rolled_back: Option<String>,
+    /// Why the newest update check failed, until one works.
+    pub check_failed: Option<String>,
 }
 
 impl UpdateView {
@@ -306,6 +349,7 @@ impl UpdateView {
             rolled_back: crate::update_rollback::rolled_back_note(config_dir),
             #[cfg(not(desktop))]
             rolled_back: None,
+            check_failed: last_check_failed(),
         }
     }
 }
@@ -342,8 +386,32 @@ pub mod plugin {
     }
 
     /// The update the channel's newest release offers this build, if any.
+    /// Remembers a failure for [`UpdateView::check_failed`] and clears it on
+    /// success, so a background check that fails still shows somewhere.
+    /// Offline on purpose isn't a failed check, so it clears the record.
     pub async fn check(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
-        nyx_core::offline::refuse()?;
+        let result = match nyx_core::offline::refuse() {
+            Ok(()) => check_once(app, config_dir).await,
+            Err(e) => Err(e),
+        };
+        record_check(&result);
+        result
+    }
+
+    /// What a failed plugin check tells the user. A release with no entry
+    /// for this computer (a per-merge beta has no macOS one) isn't an error
+    /// worth its plugin wording.
+    pub(crate) fn check_error_text(e: tauri_plugin_updater::Error) -> String {
+        match e {
+            tauri_plugin_updater::Error::TargetsNotFound(_)
+            | tauri_plugin_updater::Error::TargetNotFound(_) => {
+                "that release has no update for this computer yet".to_string()
+            }
+            e => e.to_string(),
+        }
+    }
+
+    async fn check_once(app: &AppHandle, config_dir: &Path) -> Result<Option<Update>, String> {
         let ch = channel(config_dir);
         let dir = config_dir.to_path_buf();
         let release = tauri::async_runtime::spawn_blocking(move || find_release(&dir, ch))
@@ -368,20 +436,15 @@ pub mod plugin {
             .pubkey(pubkey)
             .timeout(Duration::from_secs(300))
             .version_comparator(move |_bundle, remote| offer(&remote.version, &running, switching));
-        // AppImage and prebuilt user installs (Arch/CachyOS) must take the
-        // AppImage entry, not linux-x86_64-deb, even when the plugin has no
-        // stamped bundle type.
-        if let Some(target) = linux_manifest_target(appimage.as_deref(), &exe, config_dir) {
+        // Windows takes the NSIS entry even unstamped; AppImage and prebuilt
+        // user installs (Arch/CachyOS) take the AppImage entry, not
+        // linux-x86_64-deb.
+        let os = std::env::consts::OS;
+        if let Some(target) = manifest_target(os, appimage.as_deref(), &exe, config_dir) {
             builder = builder.target(target);
         }
         let updater = builder.build().map_err(|e| e.to_string())?;
-        let update = updater.check().await.map_err(|e| match e {
-            // A beta built per merge carries no macOS update, for one.
-            tauri_plugin_updater::Error::TargetsNotFound(_) => {
-                "that release has no update for this computer yet".to_string()
-            }
-            e => e.to_string(),
-        })?;
+        let update = updater.check().await.map_err(check_error_text)?;
         if let Some(u) = &update {
             let link = u.download_url.as_str();
             let name = link.rsplit('/').next().unwrap_or_default();

@@ -538,6 +538,25 @@ describe("Palette", () => {
     expect(screen.getByRole("option", { name: "Settings" })).toHaveAttribute("aria-keyshortcuts", "Control+,");
   });
 
+  it("uses Mac ⌘ labels and Meta aria-keyshortcuts when UA is macOS while keeping Halt as Control", () => {
+    const spy = vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    );
+    try {
+      const sources: PaletteSources = { ...NO_SOURCES, runners: { "new-chat": run, halt: run } };
+      render(<Palette caps={DESKTOP} sources={sources} onPick={vi.fn()} onClose={vi.fn()} />);
+      const newChatRow = screen.getByRole("option", { name: "New chat" });
+      expect(newChatRow).toHaveTextContent("New chat⌘N");
+      expect(newChatRow).toHaveAttribute("aria-keyshortcuts", "Meta+N");
+      expect(screen.getByRole("option", { name: "Settings" })).toHaveAttribute("aria-keyshortcuts", "Meta+,");
+      const haltRow = screen.getByRole("option", { name: "Halt" });
+      expect(haltRow).toHaveTextContent("HaltCtrl+Alt+H");
+      expect(haltRow).toHaveAttribute("aria-keyshortcuts", "Control+Alt+H");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("moves with the arrows, wraps, and picks with Enter", async () => {
     const onPick = vi.fn();
     const onClose = vi.fn();

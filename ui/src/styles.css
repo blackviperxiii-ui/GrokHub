@@ -3031,6 +3031,18 @@ button.md-copy {
     box-shadow var(--t-base) var(--ease-out);
 }
 
+.card.page-error {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.page-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .card pre {
   flex-basis: 100%;
   margin: 0;
@@ -4323,6 +4335,16 @@ button.danger:not(:disabled)::before {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Settings: expert controls stay closed until asked for (AI models, Download models). */
+.settings-advanced {
+  margin-top: 1.25rem;
+}
+.settings-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
+  width: fit-content;
 }
 
 .learned-details > summary {
@@ -8869,9 +8891,7 @@ button.primary:not(.quick-chip) {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  margin-bottom: 1.25rem;
-  padding-bottom: 1rem;
-  border-bottom: 1px solid color-mix(in srgb, #000 18%, transparent);
+  margin-top: 0.75rem;
 }
 .hf-browse-search {
   display: flex;

@@ -158,7 +158,11 @@ pub fn download_and_seal(
     // Wipe any prior half-install before extracting.
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    extract_archive(&bytes, manifest.asset.archive_format().ok_or("format")?, &dir)?;
+    extract_archive(
+        &bytes,
+        manifest.asset.archive_format().ok_or("format")?,
+        &dir,
+    )?;
 
     let Some(entry) = resolved_entry(&dir) else {
         let _ = fs::remove_dir_all(&dir);
@@ -349,8 +353,11 @@ mod tests {
     fn installer_payload_rejects_matter_and_node_names() {
         let clean = r#"{ "bundle": { "linux": { "deb": { "files": { "/usr/lib/nyx-agent/fps-probe": "x" } } } } }"#;
         assert_eq!(installer_payload_clean(clean), Ok(()));
-        let dirty = r#"{ "bundle": { "files": { "matter-controller": "sidecars/matter-controller" } } }"#;
-        assert!(installer_payload_clean(dirty).unwrap_err().contains("matter"));
+        let dirty =
+            r#"{ "bundle": { "files": { "matter-controller": "sidecars/matter-controller" } } }"#;
+        assert!(installer_payload_clean(dirty)
+            .unwrap_err()
+            .contains("matter"));
         assert!(installer_forbids("nodejs"));
         assert!(installer_forbids("@matter/main"));
     }

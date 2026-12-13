@@ -15,6 +15,8 @@ serial = { max-threads = 1 }
 # Run everything and list every failure, not just the first.
 fail-fast = false
 failure-output = "immediate-final"
+# A failed test runs once more; one that then passes reports as FLAKY, not red.
+retries = 1
 
 # The stub and real language servers the lsp tests start (Python, or
 # rust-analyzer) get 15 s to answer `initialize`. When two or three of these

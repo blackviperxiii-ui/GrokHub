@@ -352,8 +352,7 @@ pub fn export_net_csv(config_dir: &Path, now_ms: u64) -> Result<String, String> 
         nyx_core::user_files::folder(config_dir, nyx_core::user_files::UserFolder::Reports);
     let mut first_err = None;
     for dir in [reports, Ok(config_dir.to_path_buf())] {
-        match dir.and_then(|d| nyx_core::user_files::write_new_file(&d, &name, csv.as_bytes()))
-        {
+        match dir.and_then(|d| nyx_core::user_files::write_new_file(&d, &name, csv.as_bytes())) {
             Ok(path) => return Ok(path.to_string_lossy().into_owned()),
             Err(e) => {
                 first_err.get_or_insert_with(|| nyx_core::user_files::plain_io_error(&e));

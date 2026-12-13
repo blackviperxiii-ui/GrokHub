@@ -255,11 +255,7 @@ fn build_agent(opts: Opts, pinned_tls: Option<Arc<ClientConfig>>) -> Agent {
         }
         None => ConnectorKind::Default(DefaultConnector::new()),
     };
-    let inner = ureq::Agent::with_parts(
-        config.build(),
-        TagConnect(connector),
-        FnResolver(resolve),
-    );
+    let inner = ureq::Agent::with_parts(config.build(), TagConnect(connector), FnResolver(resolve));
     Agent {
         inner,
         redirects: opts.redirects,

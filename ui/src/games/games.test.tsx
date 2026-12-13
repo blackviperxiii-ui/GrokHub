@@ -246,6 +246,34 @@ describe("Gw2", () => {
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
     expect(screen.getByRole("button", { name: "Remove key" })).toBeVisible();
   });
+
+  it("guards Remove key behind ConfirmRow", async () => {
+    api.gameGw2.mockResolvedValue({
+      status: "Guild Wars 2: connected.",
+      hasKey: true,
+      accountLine: "Commander.1234",
+      note: "",
+      keyHint: "Make a key at account.arena.net under Applications.",
+    });
+    api.gameGw2RemoveKey.mockResolvedValue({
+      status: "Guild Wars 2: add a read-only API key to read your account through ArenaNet's official API.",
+      hasKey: false,
+      accountLine: null,
+      note: "Key removed.",
+      keyHint: "Make a key at account.arena.net under Applications.",
+    });
+    render(<Gw2 />);
+    await userEvent.click(await screen.findByRole("button", { name: "Remove key" }));
+    expect(api.gameGw2RemoveKey).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Remove saved Guild Wars 2 API key?" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove key" }));
+    const group = screen.getByRole("group", { name: "Remove saved Guild Wars 2 API key?" });
+    await userEvent.click(group.querySelector("button.danger") as HTMLButtonElement);
+    expect(api.gameGw2RemoveKey).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Key removed.")).toBeVisible();
+  });
 });
 
 describe("Eso", () => {
@@ -271,6 +299,7 @@ describe("Eso", () => {
           label: "",
           status: "ESO addon: not installed.",
           action: "Install ESO addon",
+          actionKind: "install",
         },
       ],
       character: null,
@@ -283,7 +312,8 @@ describe("Eso", () => {
           dir: "/home/user/Documents/Elder Scrolls Online/live",
           label: "",
           status: "ESO addon: installed (1.0.0).",
-          action: "Remove ESO addon",
+          action: "Uninstall ESO addon",
+          actionKind: "remove",
         },
       ],
       character: null,
@@ -297,6 +327,11 @@ describe("Eso", () => {
     expect(api.gameEsoAddon).toHaveBeenCalledWith(
       "/home/user/Documents/Elder Scrolls Online/live",
       true,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Uninstall ESO addon" }));
+    expect(api.gameEsoAddon).toHaveBeenCalledWith(
+      "/home/user/Documents/Elder Scrolls Online/live",
+      false,
     );
   });
 });
@@ -336,6 +371,38 @@ describe("Osrs", () => {
     await userEvent.selectOptions(screen.getByLabelText("Account type"), "Ironman");
     await userEvent.click(screen.getByRole("button", { name: "Save name" }));
     expect(api.gameOsrsSave).toHaveBeenCalledWith("Zezima", "Ironman");
+  });
+
+  it("guards Forget player behind ConfirmRow", async () => {
+    api.gameOsrs.mockResolvedValue({
+      status: "Old School RuneScape (Zezima): stats loaded.",
+      gains: null,
+      hasPlayer: true,
+      name: "Zezima",
+      kind: "Normal",
+      kinds: ["Normal", "Ironman", "Hardcore ironman", "Ultimate ironman"],
+      note: "",
+      nameHint: "Your display name on Jagex's public hiscores. No password or key.",
+    });
+    api.gameOsrsForget.mockResolvedValue({
+      status: "Old School RuneScape: add your display name to read Jagex's official hiscores.",
+      gains: null,
+      hasPlayer: false,
+      name: null,
+      kind: "Normal",
+      kinds: ["Normal", "Ironman", "Hardcore ironman", "Ultimate ironman"],
+      note: "Player forgotten.",
+      nameHint: "Your display name on Jagex's public hiscores. No password or key.",
+    });
+    render(<Osrs />);
+    await userEvent.click(await screen.findByRole("button", { name: "Forget player" }));
+    expect(api.gameOsrsForget).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    await userEvent.click(screen.getByRole("button", { name: "Forget player" }));
+    const group = screen.getByRole("group", { name: "Forget this Old School RuneScape player?" });
+    await userEvent.click(group.querySelector("button.danger") as HTMLButtonElement);
+    expect(api.gameOsrsForget).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Player forgotten.")).toBeVisible();
   });
 });
 
@@ -394,6 +461,40 @@ describe("Destiny", () => {
     expect(await screen.findByText("Key saved.")).toBeVisible();
     expect(screen.queryByLabelText("Bungie.net API key")).toBeNull();
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
+  });
+
+  it("guards Remove key and name behind ConfirmRow", async () => {
+    api.gameDestiny.mockResolvedValue({
+      status: "Destiny 2: connected.",
+      hasKey: true,
+      hasName: true,
+      bungieName: "Guardian#1234",
+      profileLine: "Warlock",
+      note: "",
+      howTo: "",
+      keyHint: "",
+      nameHint: "",
+    });
+    api.gameDestinyRemove.mockResolvedValue({
+      status: "Destiny 2: add your own Bungie.net API key and Bungie Name to read your public profile.",
+      hasKey: false,
+      hasName: false,
+      bungieName: null,
+      profileLine: null,
+      note: "Removed.",
+      howTo: "Register an application at bungie.net.",
+      keyHint: "From your Bungie.net application page.",
+      nameHint: "Your name with its code, like Guardian#1234.",
+    });
+    render(<Destiny />);
+    await userEvent.click(await screen.findByRole("button", { name: "Remove key and name" }));
+    expect(api.gameDestinyRemove).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove key and name" }));
+    const group = screen.getByRole("group", { name: "Remove Bungie.net API key and Bungie Name?" });
+    await userEvent.click(group.querySelector("button.danger") as HTMLButtonElement);
+    expect(api.gameDestinyRemove).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Removed.")).toBeVisible();
   });
 });
 
@@ -461,5 +562,53 @@ describe("session screens", () => {
     expect(await screen.findByRole("button", { name: "Copy the setting" })).toBeVisible();
     render(<Factorio />);
     expect(await screen.findByText(/hasn't written its user folder/)).toBeVisible();
+  });
+
+  it("shows Loading status, formats load failures via errorText with Try again retry, and uses Factorio actionKind", async () => {
+    let resolveLoad!: (v: { title: string; status: string; empty: string | null; note: string }) => void;
+    api.gameElite.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    render(<Elite />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading…");
+    resolveLoad({ title: "Elite Dangerous", status: "", empty: "Play with the game watcher on.", note: "" });
+    expect(await screen.findByText("Elite Dangerous")).toBeVisible();
+
+    api.gameStardew.mockRejectedValueOnce(new Error("Read failed\n  at load (stardew.ts:1:1)"));
+    api.gameStardew.mockResolvedValueOnce({ title: "Stardew Valley", status: "Ready", empty: null, note: "" });
+    render(<Stardew />);
+    const errEl = await screen.findByText(/Read failed/);
+    expect(errEl).toHaveAttribute("role", "status");
+    expect(errEl).toHaveClass("status--error");
+    expect(errEl.textContent).not.toContain("stardew.ts");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Stardew Valley")).toBeVisible();
+
+    api.gameFactorio.mockResolvedValue({
+      status: "Factorio mod: not installed.",
+      warning: null,
+      action: "Install Factorio mod",
+      actionKind: "install",
+      note: "",
+      empty: null,
+      userDir: "/factorio",
+    });
+    api.gameFactorioMod.mockResolvedValue({
+      status: "Factorio mod: installed (1.0.0).",
+      warning: null,
+      action: "Uninstall Factorio mod",
+      actionKind: "remove",
+      note: "Installed.",
+      empty: null,
+      userDir: "/factorio",
+    });
+    render(<Factorio />);
+    await userEvent.click(await screen.findByRole("button", { name: "Install Factorio mod" }));
+    expect(api.gameFactorioMod).toHaveBeenCalledWith("/factorio", true);
+    await userEvent.click(await screen.findByRole("button", { name: "Uninstall Factorio mod" }));
+    expect(api.gameFactorioMod).toHaveBeenCalledWith("/factorio", false);
   });
 });

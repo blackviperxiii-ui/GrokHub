@@ -57,7 +57,14 @@ export function VoiceRouteSettings() {
           setAttempt((n) => n + 1);
         }}
       />
-    ) : null;
+    ) : (
+      <div className="local-engine" aria-label="Voice routing">
+        <h3>Voice routing</h3>
+        <p className="note" role="status" aria-busy="true">
+          Loading voice routing…
+        </p>
+      </div>
+    );
   }
 
   async function save(next: VoiceRouteConfig) {

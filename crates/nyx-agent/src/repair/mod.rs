@@ -32,10 +32,9 @@ use crate::harness::{self, AccessMode, ConsentLedger, GateOutcome, Origin, Scope
 
 pub use apply::{
     checklist_text, gb_prompt, get_run, run_soft, step_ok, store_run, take_run, Action, ApplyCtx,
-    ApplyRun, ChecklistLine, StepMark, APPLY_TOOL, CHECK_LINE, NOT_YET, REPAIR_TOOL,
-    RESTORE_TOOL, STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
+    ApplyRun, ChecklistLine, StepMark, APPLY_TOOL, CHECK_LINE, NOT_YET, REPAIR_TOOL, RESTORE_TOOL,
+    STEP_FAILED, STEP_OK, UNATTENDED, UNDO_TOOL,
 };
-pub use elevate::{run as elevate_run, step_mark as elevate_mark, step_reply as elevate_reply};
 pub use crash_ask::{probes_for_named, program_in_ask};
 pub use drivers::{
     apt_versions, candidate_spec, driver_plan, driver_rollback_plan, driver_updated,
@@ -43,6 +42,7 @@ pub use drivers::{
     rollback_for, update_cmd, verify_driver, DriverBlock, DriverDoubt, DriverUpdate, Rollback,
     VerifiedDriver, PACMAN_CACHE,
 };
+pub use elevate::{run as elevate_run, step_mark as elevate_mark, step_reply as elevate_reply};
 pub use fans::{
     fan_backend, fans_at_full, fans_check, fans_restored, full_speed_plan, pwm_channels,
     restore_fans_plan, save_fans, FanBackend, FanBlock, FanGoal, PwmChannel, SavedFan, HWMON_ROOT,
@@ -691,10 +691,7 @@ pub(crate) fn restore_point_schema() -> Value {
 }
 
 pub(crate) fn repair_step_schema() -> Value {
-    stub_schema(
-        REPAIR_TOOL,
-        "Run one repair step. Not yet available.",
-    )
+    stub_schema(REPAIR_TOOL, "Run one repair step. Not yet available.")
 }
 
 pub(crate) fn repair_apply_schema() -> Value {
@@ -784,13 +781,7 @@ pub(crate) fn apply_tool_run(args: &Value) -> crate::tools::ToolOutput {
             &[probe],
         )
     };
-    match ApplyRun::drive(
-        &apply_ctx,
-        plan,
-        &elevate::run,
-        &run_soft,
-        &verify,
-    ) {
+    match ApplyRun::drive(&apply_ctx, plan, &elevate::run, &run_soft, &verify) {
         Ok((_run, text)) => crate::tools::ToolOutput::ok(text),
         Err(why) => crate::tools::ToolOutput::ok(why),
     }

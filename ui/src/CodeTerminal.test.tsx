@@ -14,6 +14,8 @@ const xterm = vi.hoisted(() => {
     keyHandler: null as ((event: KeyboardEvent) => boolean) | null,
     disposed: 0,
     resets: 0,
+    cleared: 0,
+    focused: 0,
     // The newest terminal's options: what it was made with, then what the
     // component set on it since.
     options: {} as Record<string, unknown>,
@@ -34,7 +36,12 @@ const xterm = vi.hoisted(() => {
     }
     loadAddon() {}
     open() {}
-    focus() {}
+    focus() {
+      state.focused += 1;
+    }
+    clear() {
+      state.cleared += 1;
+    }
     reset() {
       state.resets += 1;
     }
@@ -545,5 +552,20 @@ describe("Code tab → Terminal", () => {
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(xterm.state.options.screenReaderMode).toBe(true);
     expect(localStorage.getItem(TERM_SR_KEY)).toBe("1");
+  });
+
+  it("clears and refocuses the terminal via the Clear button", async () => {
+    xterm.state.cleared = 0;
+    xterm.state.focused = 0;
+    render(<CodeTerminal />);
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+    await screen.findByRole("button", { name: "Close terminal" });
+
+    const focusedBefore = xterm.state.focused;
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(xterm.state.cleared).toBe(1);
+    expect(xterm.state.focused).toBe(focusedBefore + 1);
   });
 });

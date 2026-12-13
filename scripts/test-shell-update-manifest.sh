@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks scripts/shell-update-manifest.sh against a throwaway minisign key:
-# the manifest lists the AppImage, the .deb and the NSIS installer, plus the
+# the manifest lists the AppImage, the .deb and the NSIS installer (each
+# installer also under its plain os-arch alias), plus the
 # macOS .app archive only when the release built one, points at the
 # tag's release assets, carries signatures that verify, and refuses missing
 # assets, missing signatures and odd tags. Needs minisign.
@@ -47,15 +48,20 @@ PY
 }
 
 if check "assert m['version'] == '$ver-beta.7', m['version']"; then ok "version is the tag without v"; else bad "version is the tag without v"; fi
-if check "assert sorted(m['platforms']) == ['linux-x86_64', 'linux-x86_64-appimage', 'linux-x86_64-deb', 'windows-x86_64-nsis'], sorted(m['platforms'])"; then
-  ok "the AppImage (plus plain linux-x86_64 alias), .deb and NSIS installer (no macOS build, no macOS entry)"
+if check "assert sorted(m['platforms']) == ['linux-x86_64', 'linux-x86_64-appimage', 'linux-x86_64-deb', 'windows-x86_64', 'windows-x86_64-nsis'], sorted(m['platforms'])"; then
+  ok "the AppImage and NSIS installer (each plus its plain os-arch alias) and .deb (no macOS build, no macOS entry)"
 else
-  bad "the AppImage (plus plain linux-x86_64 alias), .deb and NSIS installer (no macOS build, no macOS entry)"
+  bad "the AppImage and NSIS installer (each plus its plain os-arch alias) and .deb (no macOS build, no macOS entry)"
 fi
 if check "assert m['platforms']['linux-x86_64'] == m['platforms']['linux-x86_64-appimage']"; then
   ok "linux-x86_64 aliases the AppImage entry"
 else
   bad "linux-x86_64 aliases the AppImage entry"
+fi
+if check "assert m['platforms']['windows-x86_64'] == m['platforms']['windows-x86_64-nsis']"; then
+  ok "windows-x86_64 aliases the NSIS entry"
+else
+  bad "windows-x86_64 aliases the NSIS entry"
 fi
 if check "assert m['platforms']['linux-x86_64-deb']['url'] == 'https://github.com/blackviperxiii-ui/GrokHub/releases/download/v$ver-beta.7/$deb'"; then
   ok ".deb URL is the tag's release asset"
@@ -74,9 +80,9 @@ else
 fi
 
 # The signature field decodes back to a .minisig that verifies the asset.
-# linux-x86_64 and linux-x86_64-appimage share one AppImage file: restore after
-# each tamper so the alias check still sees the signed bytes.
-for pair in "linux-x86_64-appimage:$app" "linux-x86_64:$app" "linux-x86_64-deb:$deb" "windows-x86_64-nsis:$exe"; do
+# Each alias shares its file with the full key (AppImage, NSIS installer):
+# restore after each tamper so the alias check still sees the signed bytes.
+for pair in "linux-x86_64-appimage:$app" "linux-x86_64:$app" "linux-x86_64-deb:$deb" "windows-x86_64-nsis:$exe" "windows-x86_64:$exe"; do
   key="${pair%%:*}"
   f="${pair#*:}"
   python3 -c 'import json,sys,base64; m=json.load(open(sys.argv[1])); sys.stdout.buffer.write(base64.b64decode(m["platforms"][sys.argv[2]]["signature"]))' "$d/latest.json" "$key" > "$TMP/back.minisig"

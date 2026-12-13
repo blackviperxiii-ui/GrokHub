@@ -239,12 +239,8 @@ fn feed_tiles_read_their_pulse_cards_and_turn_on_in_place() {
         r#"{"gameCompanion":true,"theme":"dark"}"#,
     )
     .unwrap();
-    let mut card = nyx_core::update_feed::digest_card(
-        "source:game-companion:570",
-        "Back to Dota 2",
-        "",
-        6,
-    );
+    let mut card =
+        nyx_core::update_feed::digest_card("source:game-companion:570", "Back to Dota 2", "", 6);
     card.created_at = NOW - 60_000;
     crate::pulse::add_post(&fresh, card).unwrap();
     let on = feed("patch_notes", &fresh, NOW);
@@ -415,10 +411,7 @@ fn updates_opens_its_page_and_shows_what_the_page_last_found() {
     assert_eq!(v.text.big, "3 waiting");
     assert_eq!(v.text.caption, "Hades II · 2 system packages");
     assert_eq!(v.text.detail.as_deref(), Some("GPU driver 560.35"));
-    assert_eq!(
-        nyx_core::home::updates::page(&read).headline,
-        v.text.big
-    );
+    assert_eq!(nyx_core::home::updates::page(&read).headline, v.text.big);
 
     let apps_only = Sources {
         version: "3.5.0".into(),

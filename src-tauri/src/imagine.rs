@@ -1802,16 +1802,21 @@ mod tests {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, 96])
         });
         let mut out = Vec::new();
-        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90))
-            .unwrap();
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out, 90,
+        ))
+        .unwrap();
         out
     }
 
     fn decode_data_url(url: &str, prefix: &str) -> image::DynamicImage {
         use base64::Engine as _;
-        let b64 = url
-            .strip_prefix(prefix)
-            .unwrap_or_else(|| panic!("expected prefix {prefix}, got {}", &url[..url.len().min(40)]));
+        let b64 = url.strip_prefix(prefix).unwrap_or_else(|| {
+            panic!(
+                "expected prefix {prefix}, got {}",
+                &url[..url.len().min(40)]
+            )
+        });
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .unwrap();
@@ -1858,7 +1863,10 @@ mod tests {
         );
 
         // Cache hit returns identical data URL even without re-decoding.
-        assert_eq!(image_thumb(&d.config, "gen-1_a.png").unwrap(), wall_thumb_url);
+        assert_eq!(
+            image_thumb(&d.config, "gen-1_a.png").unwrap(),
+            wall_thumb_url
+        );
         assert_eq!(
             chat_picture_thumb(&d.config, &chat_file.display().to_string(), &|_| true).unwrap(),
             chat_thumb_url

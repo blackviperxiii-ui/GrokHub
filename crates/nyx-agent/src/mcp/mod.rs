@@ -14,10 +14,10 @@ mod idem;
 mod launch;
 mod names;
 mod oauth;
-mod runtime;
 #[cfg(test)]
 mod readonly_tests;
 mod rpc;
+mod runtime;
 mod stdio;
 mod verify;
 
@@ -38,14 +38,14 @@ pub(crate) use oauth::tests::{approving_browser, AuthMcp, Fixture};
 
 pub(crate) use elicit::with_elicit;
 pub(crate) use launch::open_browser;
-pub(crate) use runtime::{
-    ensure_for_command as ensure_runtime, looks_like_missing_runtime, needed as runtime_needed,
-};
-pub(crate) use verify::{check as verify_server, Probe};
 #[cfg(test)]
 pub(crate) use launch::override_for_thread as override_browser;
 #[cfg(test)]
 pub(crate) use runtime::override_for_thread as override_runtime;
+pub(crate) use runtime::{
+    ensure_for_command as ensure_runtime, looks_like_missing_runtime, needed as runtime_needed,
+};
+pub(crate) use verify::{check as verify_server, Probe};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1846,7 +1846,9 @@ fn notion_attach_refusal(server: &str, tool: &str, args: &Value) -> Option<Strin
         .or_else(|| args.get("local_path"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if local_path(source_url) || local_path(path_arg) || (local_path(content) && content.len() < 512)
+    if local_path(source_url)
+        || local_path(path_arg)
+        || (local_path(content) && content.len() < 512)
     {
         return Some(NOTION_ATTACH_BLOCKER.into());
     }
@@ -4345,7 +4347,10 @@ mod tests {
             held.session_id().map(str::to_string)
         };
         assert_eq!(session_again.as_deref(), Some("sess-1"));
-        assert!(server.requests.load(Ordering::SeqCst) > 0, "mock was reached");
+        assert!(
+            server.requests.load(Ordering::SeqCst) > 0,
+            "mock was reached"
+        );
         shutdown_all();
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Decision } from "./api";
@@ -50,7 +50,8 @@ describe("Inbox", () => {
     api.decisionInbox.mockResolvedValue([PERMISSION, UNSENT]);
     const onOpenChat = vi.fn();
     render(<Inbox onOpenChat={onOpenChat} />);
-    expect(await screen.findByText("2 things need a decision. Everything else is on track.")).toBeVisible();
+    expect(await screen.findByText("2 things need a decision")).toBeVisible();
+    expect(screen.queryByText(/Everything else is on track/i)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: /2 things need a decision/ }));
     expect(screen.getByText("run_command: cargo test")).toBeVisible();
     expect(screen.getAllByText("Port fix")).toHaveLength(2);
@@ -61,6 +62,41 @@ describe("Inbox", () => {
     await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "c1", "permission", true));
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "held-1", "unsent", true));
+  });
+
+  it("ignores double clicks on Approve while answering", async () => {
+    let finish!: (value: string) => void;
+    api.answerInbox.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    api.decisionInbox.mockResolvedValue([PERMISSION]);
+    render(<Inbox onOpenChat={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /1 thing needs a decision/ }));
+    const approve = screen.getByRole("button", { name: "Approve" });
+    fireEvent.click(approve);
+    fireEvent.click(approve);
+    expect(api.answerInbox).toHaveBeenCalledTimes(1);
+    api.decisionInbox.mockResolvedValue([]);
+    finish("answered");
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Decision inbox" })).toBeNull());
+  });
+
+  it("requires a second confirmation before approving a hard row", async () => {
+    api.decisionInbox.mockResolvedValue([{ ...PERMISSION, hard: true }]);
+    render(<Inbox onOpenChat={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: /1 thing needs a decision/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(api.answerInbox).not.toHaveBeenCalled();
+    expect(screen.getByRole("group", { name: "Approve this sensitive action?" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(api.answerInbox).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    api.decisionInbox.mockResolvedValue([]);
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(api.answerInbox).toHaveBeenCalledTimes(1));
   });
 
   it("an elicit row opens its chat, and its Deny cancels the ask", async () => {

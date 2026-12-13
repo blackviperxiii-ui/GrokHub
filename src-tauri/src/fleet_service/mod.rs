@@ -289,7 +289,11 @@ pub fn run_fleet_service() -> ! {
                 let share = Arc::new(hub_share::HubShare::open_headless(&config_dir));
                 let srv = share.resume_stoppable().unwrap_or(None);
                 let stop = Arc::new(AtomicBool::new(false));
-                hub_join::start_with_stop(config_dir.clone(), Arc::clone(&share), Arc::clone(&stop));
+                hub_join::start_with_stop(
+                    config_dir.clone(),
+                    Arc::clone(&share),
+                    Arc::clone(&stop),
+                );
                 running = Some((srv, stop, share));
             }
         } else if let Some((srv, stop, share)) = running.take() {

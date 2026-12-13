@@ -64,8 +64,7 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
         "game_mode" => pc_only(&|| {
             game_mode_view(
                 guard(),
-                nyx_agent::route::local::switched_on()
-                    && nyx_agent::route::local_gov::paused(),
+                nyx_agent::route::local::switched_on() && nyx_agent::route::local_gov::paused(),
             )
         }),
         "connection" => connection_view(src.config_dir, now),
@@ -323,9 +322,8 @@ fn warm_due_probes(config_dir: &Path) {
         nyx_agent::device::startup_apps(&home)
     });
     DRIVES_SNAP.refresh_if_due_async(probe_drives);
-    AUDIO_SNAP.refresh_if_due_async(|| {
-        nyx_core::audio_check::read_facts_within(Duration::from_secs(60))
-    });
+    AUDIO_SNAP
+        .refresh_if_due_async(|| nyx_core::audio_check::read_facts_within(Duration::from_secs(60)));
     RUNNING_NAMES_SNAP.refresh_if_due_async(probe_running_names);
     STEAM_LIBRARY_SNAP
         .refresh_if_due_async(|| library::page(nyx_core::steam::detect_root().as_deref()));
@@ -836,10 +834,7 @@ pub fn storage_view(drives: &[nyx_core::disk::DiskUse]) -> TileView {
 /// The Updates & Drivers tile: what the page last found, or a plain "tap to
 /// check" before the page has been opened this run (nothing is read from
 /// the tile itself). Tap and button open the page.
-pub fn updates_view(
-    version: &str,
-    last: Option<&nyx_core::home::updates::Sources>,
-) -> TileView {
+pub fn updates_view(version: &str, last: Option<&nyx_core::home::updates::Sources>) -> TileView {
     let open = TileAction::nav("updates");
     let text = match last {
         None => TileText::new(

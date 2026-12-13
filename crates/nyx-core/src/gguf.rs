@@ -655,8 +655,7 @@ pub fn split_shard_paths(path: &Path) -> Option<Vec<std::path::PathBuf>> {
     }
     let idx_str = &tail[1..6];
     let cnt_str = &tail[10..15];
-    if !idx_str.bytes().all(|b| b.is_ascii_digit())
-        || !cnt_str.bytes().all(|b| b.is_ascii_digit())
+    if !idx_str.bytes().all(|b| b.is_ascii_digit()) || !cnt_str.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -1065,7 +1064,11 @@ mod tests {
             raw.extend((i * 32).to_le_bytes()); // offset
         }
         let data = raw.len().div_ceil(32) * 32;
-        let last_end = if tensors == 0 { 0 } else { (tensors - 1) * 32 + 16 };
+        let last_end = if tensors == 0 {
+            0
+        } else {
+            (tensors - 1) * 32 + 16
+        };
         raw.resize(data + last_end as usize + pad, 0);
         raw
     }
@@ -1092,7 +1095,11 @@ mod tests {
         );
         let empty = weights_only_gguf(0, 0);
         assert_eq!(
-            parse_scan_info_for(&mut empty.as_slice(), empty.len() as u64, GgufExpect::Weights),
+            parse_scan_info_for(
+                &mut empty.as_slice(),
+                empty.len() as u64,
+                GgufExpect::Weights
+            ),
             Err("GGUF header lists no tensors".into())
         );
     }

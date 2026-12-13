@@ -7,6 +7,7 @@ import {
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
+  onLocalModelLoad,
   rescanLocalAi,
   resetLocalAi,
   runLocalSpeedTest,
@@ -28,10 +29,12 @@ import {
   type LocalEngineInfo,
   type LocalFileRow,
   type LocalManual,
+  type LocalModelLoadEvent,
 } from "./api";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
-import { DownloadProgress, pctOf } from "./Progress";
+import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
+import { useCardFocus, useModalFocus } from "./ui";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
@@ -53,9 +56,12 @@ export const ABLITERATED_NOTICE =
   "This build's safety training was removed, so it answers what a stock model would refuse. Check its license before you use it. You are responsible for what you do with it.";
 
 /** A line under the panel: what just happened, or what went wrong. */
+type NoteScope = "running" | "localUse" | "tidy" | "engine" | "draft" | "general";
+
 interface Note {
   text: string;
   error: boolean;
+  scope?: NoteScope;
 }
 
 /** The engine button for `state`: Cancel while downloading, nothing once ready,
@@ -66,10 +72,15 @@ function engineButton(state: LocalEngineEventState, idle: string): string {
   return idle;
 }
 
-/** Blank is Auto. */
-function numberOrNull(text: string): number | null {
+/** Blank is Auto. `allowZero` lets GPU layers hold `0` (CPU-only). */
+function numberOrNull(text: string, allowZero = false): number | null {
   const n = Number.parseInt(text, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  if (!Number.isFinite(n)) return null;
+  return allowZero ? (n >= 0 ? n : null) : n > 0 ? n : null;
+}
+
+function numText(n: number | null | undefined): string {
+  return n === null || n === undefined ? "" : String(n);
 }
 
 function lines(text: string): string[] {
@@ -128,6 +139,12 @@ const READY_ENGINE: LocalEngineInfo = {
 
 let cachedLocalAiView: LocalAiView | null = null;
 
+/** A Local AI switch that saves the moment it flips, apart from the Advanced form. */
+type ToggleField = Pick<LocalAiConfig, "pauseForGames"> | Pick<LocalAiConfig, "autoSwitchTooSlow">;
+
+export const RESET_ADVANCED_QUESTION =
+  "Put every Advanced setting back to its default? Engine values and app lists reset, and unsaved edits here are dropped.";
+
 /** Clears the cached UI snapshot between test runs. */
 export function resetLocalAiViewCache() {
   cachedLocalAiView = null;
@@ -155,11 +172,27 @@ export function LocalAi({
   const [filePath, setFilePath] = useState("");
   const [extraFiles, setExtraFiles] = useState<LocalFileRow[]>([]);
   const [notice, setNotice] = useState<LocalFileRow | null>(null);
+  const noticeBoxRef = useRef<HTMLDivElement>(null);
+  const noticeAcceptRef = useCardFocus<HTMLButtonElement>(notice);
+  useModalFocus(noticeBoxRef, Boolean(notice), undefined, () => setNotice(null));
   const [note, setNote] = useState<Note | null>(null);
   const [testing, setTesting] = useState(false);
+  /** Reset Advanced asks first, since it drops saved and unsaved Advanced values. */
+  const [confirmReset, setConfirmReset] = useState(false);
   const [rescanning, setRescanning] = useState(false);
+  const [pendingActions, setPendingActions] = useState<Record<string, boolean>>({});
+  const pendingRef = useRef<Set<string>>(new Set());
+  const [switchingStep, setSwitchingStep] = useState<LocalModelLoadEvent | null>(null);
+  const [pendingPreferred, setPendingPreferred] = useState<string | null>(null);
+  const [liveLoadStep, setLiveLoadStep] = useState<LocalModelLoadEvent | null>(null);
   const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
   const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
+  const [nglText, setNglText] = useState(() => numText(cachedLocalAiView?.config.manual.ngl));
+  const [ctxText, setCtxText] = useState(() => numText(cachedLocalAiView?.config.manual.ctx));
+  const [threadsText, setThreadsText] = useState(() => numText(cachedLocalAiView?.config.manual.threads));
+  const [idleText, setIdleText] = useState(() =>
+    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "10",
+  );
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
 
@@ -175,26 +208,59 @@ export function LocalAi({
     setDraftState(null);
     setAllow(next.config.manual.allowApps.join("\n"));
     setDeny(next.config.manual.denyApps.join("\n"));
+    setNglText(numText(next.config.manual.ngl));
+    setCtxText(numText(next.config.manual.ctx));
+    setThreadsText(numText(next.config.manual.threads));
+    setIdleText(String(next.config.manual.idleMinutes));
   }, []);
 
-  const tell = (text: string) => setNote({ text, error: false });
-  const fail = (err: unknown) => setNote({ text: errorText(err), error: true });
-
-  // Runs each time this section shows. With unsaved edits the form stays as it
-  // is and only the status refreshes.
-  const refresh = useEffectEvent((next: LocalAiView) => {
-    const base = view?.config;
-    const edited =
-      base !== undefined &&
-      (draft !== base ||
-        allow !== base.manual.allowApps.join("\n") ||
-        deny !== base.manual.denyApps.join("\n"));
-    if (!edited) return show(next);
+  /** Takes a fresh view but leaves the form, and its unsaved edits, as it is. */
+  const keepForm = (next: LocalAiView) => {
     cachedLocalAiView = next;
     setView(next);
     setEngine(next.engine);
     setDraftOffer(next.draftOffer);
     setDraftProgress(next.draftProgress);
+  };
+
+  const tell = (text: string, scope: NoteScope = "general") =>
+    setNote({ text, error: false, scope });
+  const fail = (err: unknown, scope: NoteScope = "general") =>
+    setNote({ text: errorText(err), error: true, scope });
+
+  async function runAction(key: string, work: () => Promise<void>) {
+    if (pendingRef.current.has(key)) return;
+    pendingRef.current.add(key);
+    setPendingActions((prev) => ({ ...prev, [key]: true }));
+    try {
+      await work();
+    } finally {
+      pendingRef.current.delete(key);
+      setPendingActions((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
+
+  const isFormEdited = (base: LocalAiConfig) =>
+    draft !== base ||
+    allow !== base.manual.allowApps.join("\n") ||
+    deny !== base.manual.denyApps.join("\n") ||
+    nglText !== numText(base.manual.ngl) ||
+    ctxText !== numText(base.manual.ctx) ||
+    threadsText !== numText(base.manual.threads) ||
+    idleText !== String(base.manual.idleMinutes);
+
+  // Runs each time this section shows. With unsaved edits the form stays as it
+  // is and only the status refreshes.
+  const refresh = useEffectEvent((next: LocalAiView) => {
+    const base = view?.config;
+    const edited = base !== undefined && isFormEdited(base);
+    if (!edited) return show(next);
+    keepForm(next);
   });
   useEffect(() => {
     getLocalAi().then(
@@ -219,7 +285,9 @@ export function LocalAi({
         error: event.error,
         button: engineButton(event.state, idleButton.current),
       }));
-      if (event.message) setNote({ text: event.message, error: event.error !== null });
+      if (event.message) {
+        setNote({ text: event.message, error: event.error !== null, scope: "engine" });
+      }
       if (event.state === "ready" || event.state === "missing") {
         void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
@@ -236,11 +304,32 @@ export function LocalAi({
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
+    void onLocalModelLoad?.((event) => {
+      if (event.phase === "idle") {
+        setLiveLoadStep(null);
+      } else {
+        setLiveLoadStep(event);
+      }
+    })?.then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      dropped = true;
+      stop?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let dropped = false;
     void onLocalDrafterEvent((event) => {
       setDraftProgress(event.progress);
       if (event.progress) setDraftId(event.progress.id);
       setDraftState(event.state);
-      if (event.message) setNote({ text: event.message, error: event.error !== null });
+      if (event.message) {
+        setNote({ text: event.message, error: event.error !== null, scope: "draft" });
+      }
       if (event.state !== "downloading") {
         void getLocalAi().then((next) => refresh(next)).catch(() => undefined);
       }
@@ -319,7 +408,15 @@ export function LocalAi({
       show(
         await saveLocalAi({
           ...config,
-          manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
+          manual: {
+            ...manual,
+            ngl: numberOrNull(nglText, true),
+            ctx: numberOrNull(ctxText),
+            threads: numberOrNull(threadsText),
+            idleMinutes: numberOrNull(idleText) ?? 1,
+            allowApps: lines(allow),
+            denyApps: lines(deny),
+          },
         }),
       );
       tell("Local AI saved.");
@@ -329,6 +426,7 @@ export function LocalAi({
   }
 
   async function reset() {
+    setConfirmReset(false);
     try {
       show(await resetLocalAi());
       tell("Advanced settings are back to their defaults.");
@@ -337,42 +435,79 @@ export function LocalAi({
     }
   }
 
-  async function dynamic(on: boolean) {
-    try {
-      setView(await setLocalDynamic(on));
-      tell(on ? "Dynamic is on: each task gets the model best at it." : "Dynamic is off: one model answers every task.");
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+  function dynamic(on: boolean) {
+    return runAction("dynamic", async () => {
+      try {
+        setView(await setLocalDynamic(on));
+        tell(
+          on
+            ? "Dynamic is on: each task gets the model best at it."
+            : "Dynamic is off: one model answers every task.",
+          "running",
+        );
+      } catch (err) {
+        fail(cleanBlockedText(err), "running");
+      }
+    });
   }
 
-  async function switchLocal(on: boolean) {
-    try {
-      setView(await setLocalUse(on));
-      tell(on ? "Local AI is on for this computer." : "Local AI is off: nothing runs on the on-device model.");
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+  function switchLocal(on: boolean) {
+    return runAction("localUse", async () => {
+      try {
+        setView(await setLocalUse(on));
+        tell(
+          on
+            ? "Local AI is on for this computer."
+            : "Local AI is off: nothing runs on the on-device model.",
+          "localUse",
+        );
+      } catch (err) {
+        fail(cleanBlockedText(err), "localUse");
+      }
+    });
   }
 
-  async function tidy(on: boolean) {
-    try {
-      setView(await setPromptTidy(on));
-      tell(on ? "Typo tidy is on: the on-device model fixes typos while it's loaded." : "Typo tidy is off: your messages go as you type them.");
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+  function tidy(on: boolean) {
+    return runAction("tidy", async () => {
+      try {
+        setView(await setPromptTidy(on));
+        tell(
+          on
+            ? "Typo tidy is on: the on-device model fixes typos while it's loaded."
+            : "Typo tidy is off: your messages go as you type them.",
+          "tidy",
+        );
+      } catch (err) {
+        fail(cleanBlockedText(err), "tidy");
+      }
+    });
   }
 
-  async function keepLoaded(on: boolean) {
-    try {
-      setView(await setLocalKeepLoaded(on));
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+  function keepLoaded(on: boolean) {
+    return runAction("keepLoaded", async () => {
+      try {
+        setView(await setLocalKeepLoaded(on));
+        tell(on ? "Model will stay loaded." : "Model can unload when idle.", "running");
+      } catch (err) {
+        fail(cleanBlockedText(err), "running");
+      }
+    });
   }
 
   async function pickModel(preferred: string) {
+    if (preferred) {
+      const nextName =
+        view?.modelChoices.find((c) => c.id === preferred)?.name ||
+        preferred.split(/[/\\]/).pop() ||
+        preferred;
+      const loadedName = view?.running.loaded ? view.status.model : "";
+      setPendingPreferred(preferred);
+      setSwitchingStep(
+        loadedName && loadedName !== nextName
+          ? { phase: "unloading", model: loadedName, label: `Unloading ${loadedName}` }
+          : { phase: "loading", model: nextName, label: `Loading ${nextName}` },
+      );
+    }
     try {
       setNote(null);
       const next = await setLocalPreferred(preferred);
@@ -381,21 +516,38 @@ export function LocalAi({
         tell("Auto routing is back on.");
       } else if (next.loadError) {
         fail(next.loadError);
-      } else if (!next.loadingModel) {
-        tell(`Local: ${next.forcedLabel || preferred} is loaded and replaces online models.`);
+      } else if (!next.loadingModel && next.running.loaded) {
+        const chosen = next.forcedLabel || preferred;
+        if (!next.forcedLabel || next.status.model === next.forcedLabel) {
+          tell(`Local: ${chosen} is loaded and replaces online models.`);
+        } else {
+          tell(`Saved ${chosen}; it will switch on your next local reply.`);
+        }
+      } else if (!next.loadingModel && !next.running.loaded) {
+        fail(`Could not load ${next.forcedLabel || preferred}.`);
       }
     } catch (err) {
       fail(cleanBlockedText(err));
+    } finally {
+      setSwitchingStep(null);
+      setPendingPreferred(null);
     }
   }
 
-  async function unloadNow() {
-    try {
-      setView(await unloadLocalModel());
-      tell(view?.localUse.on === false ? "Unloaded the model." : "Unloaded the model. It loads again with the next reply.");
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+  function unloadNow() {
+    return runAction("unloadNow", async () => {
+      try {
+        setView(await unloadLocalModel());
+        tell(
+          view?.localUse.on === false
+            ? "Unloaded the model."
+            : "Unloaded the model. It loads again with the next reply.",
+          "running",
+        );
+      } catch (err) {
+        fail(cleanBlockedText(err), "running");
+      }
+    });
   }
 
   async function speedTest() {
@@ -409,32 +561,36 @@ export function LocalAi({
     }
   }
 
-  async function getEngine() {
-    try {
-      if (engine.state === "downloading") {
-        await cancelLocalEngineDownload();
-        tell("Cancelled the engine download.");
-        return;
+  function getEngine() {
+    return runAction("engine", async () => {
+      try {
+        if (engine.state === "downloading") {
+          await cancelLocalEngineDownload();
+          tell("Cancelled the engine download.", "engine");
+          return;
+        }
+        const started = await startLocalEngineDownload();
+        if (started.state !== "downloading") idleButton.current = started.button;
+        setEngine(started);
+      } catch (err) {
+        fail(cleanBlockedText(err), "engine");
       }
-      const started = await startLocalEngineDownload();
-      if (started.state !== "downloading") idleButton.current = started.button;
-      setEngine(started);
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+    });
   }
 
-  async function installDraft(targetId: string) {
-    try {
-      if (draftProgress) {
-        await cancelLocalDrafterDownload();
-        tell("Cancelled the draft model download.");
-        return;
+  function installDraft(targetId: string) {
+    return runAction("draft", async () => {
+      try {
+        if (draftProgress) {
+          await cancelLocalDrafterDownload();
+          tell("Cancelled the draft model download.", "draft");
+          return;
+        }
+        await startLocalDrafterDownload(targetId);
+      } catch (err) {
+        fail(cleanBlockedText(err), "draft");
       }
-      await startLocalDrafterDownload(targetId);
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
+    });
   }
 
   const s = view.status;
@@ -465,6 +621,8 @@ export function LocalAi({
       <button
         type="button"
         className="quiet install-draft"
+        disabled={Boolean(pendingActions.draft)}
+        aria-busy={Boolean(pendingActions.draft)}
         onClick={() => void installDraft(draftTarget)}
       >
         {draftProgress
@@ -473,46 +631,51 @@ export function LocalAi({
             ? "Resume…"
             : (draftOffer?.button ?? "Install and run draft model")}
       </button>
+      {note?.scope === "draft" && (
+        <p className={noteClass} role="status">
+          {note.text}
+        </p>
+      )}
     </div>
   );
 
-  async function togglePauseForGames(on: boolean) {
-    const nextConfig: LocalAiConfig = {
-      ...config,
-      pauseForGames: on,
-      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
-    };
-    setDraft(nextConfig);
+  /**
+   * Saves one toggle on top of the saved config, so half-typed Advanced edits
+   * are not saved with it and stay pending in the form.
+   */
+  async function saveToggle(over: ToggleField, undo: ToggleField, message: string) {
+    if (!view) return;
+    const saved = view.config;
+    const edited = isFormEdited(saved);
+    setDraft((now) => now && { ...now, ...over });
     try {
-      show(await saveLocalAi(nextConfig));
-      tell(
-        on
-          ? "Local AI pauses while gaming or a fullscreen app is in front."
-          : "Local AI keeps running while gaming or a fullscreen app is in front.",
-      );
+      const next = await saveLocalAi({ ...saved, ...over });
+      if (edited) keepForm(next);
+      else show(next);
+      tell(message);
     } catch (err) {
+      setDraft((now) => now && { ...now, ...undo });
       fail(cleanBlockedText(err));
     }
   }
 
-  async function toggleAutoSwitchTooSlow(on: boolean) {
-    const nextConfig: LocalAiConfig = {
-      ...config,
-      autoSwitchTooSlow: on,
-      manual: { ...manual, allowApps: lines(allow), denyApps: lines(deny) },
-    };
-    setDraft(nextConfig);
-    try {
-      show(await saveLocalAi(nextConfig));
-      tell(
-        on
-          ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
-          : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
-      );
-    } catch (err) {
-      fail(cleanBlockedText(err));
-    }
-  }
+  const togglePauseForGames = (on: boolean) =>
+    saveToggle(
+      { pauseForGames: on },
+      { pauseForGames: !on },
+      on
+        ? "Local AI pauses while gaming or a fullscreen app is in front."
+        : "Local AI keeps running while gaming or a fullscreen app is in front.",
+    );
+
+  const toggleAutoSwitchTooSlow = (on: boolean) =>
+    saveToggle(
+      { autoSwitchTooSlow: on },
+      { autoSwitchTooSlow: !on },
+      on
+        ? `${PRODUCT_NAME} switches to a faster model on disk when measured speed falls below 2 tok/s.`
+        : `${PRODUCT_NAME} keeps the current model even when measured speed is below 2 tok/s.`,
+    );
 
   async function rescan() {
     setRescanning(true);
@@ -562,33 +725,60 @@ export function LocalAi({
             type="button"
             className="quiet"
             onClick={() => void keepLoaded(!view.running.keptLoaded)}
-            disabled={!view.localUse.on}
+            disabled={!view.localUse.on || Boolean(pendingActions.keepLoaded)}
+            aria-busy={Boolean(pendingActions.keepLoaded)}
           >
             {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
           </button>
-          <button type="button" className="quiet" onClick={() => void dynamic(!view.running.dynamic)}>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void dynamic(!view.running.dynamic)}
+            disabled={Boolean(pendingActions.dynamic)}
+            aria-busy={Boolean(pendingActions.dynamic)}
+          >
             {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
           </button>
           {view.running.loaded && (
-            <button type="button" className="quiet" onClick={() => void unloadNow()}>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => void unloadNow()}
+              disabled={Boolean(pendingActions.unloadNow)}
+              aria-busy={Boolean(pendingActions.unloadNow)}
+            >
               Unload now
             </button>
           )}
         </div>
+        {note?.scope === "running" && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
+        )}
       </div>
       <div className="local-use" role="group" aria-label="Use Local AI">
-        <Toggle checked={view.localUse.on} onChange={(on) => void switchLocal(on)}>
+        <Toggle
+          checked={view.localUse.on}
+          disabled={Boolean(pendingActions.localUse)}
+          onChange={(on) => void switchLocal(on)}
+        >
           Use Local AI on this computer
         </Toggle>
         <p className="note">{view.localUse.hint}</p>
+        {note?.scope === "localUse" && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
+        )}
       </div>
       <div className="local-preferred" role="group" aria-label="Local model">
         <label>
           Local model
           <select
             aria-label="Local model"
-            value={config.preferredModel || ""}
-            disabled={!view.localUse.on && !config.preferredModel}
+            value={pendingPreferred ?? (config.preferredModel || "")}
+            disabled={(!view.localUse.on && !config.preferredModel) || switchingStep !== null}
             onChange={(e) => void pickModel(e.target.value)}
           >
             <option value="">Auto</option>
@@ -609,11 +799,31 @@ export function LocalAi({
           Auto keeps normal routing. Picking a model force-loads it and uses it
           everywhere instead of online models.
         </p>
-        {view.loadingModel && (
-          <p className="note local-preferred-loading" role="status">
-            Loading the selected local model…
-          </p>
-        )}
+        {(() => {
+          const activeLoadStep = liveLoadStep ?? switchingStep ?? view.loadingStep ?? null;
+          const isLoadingModel =
+            view.loadingModel ||
+            switchingStep !== null ||
+            (liveLoadStep !== null && liveLoadStep.phase !== "idle");
+          if (!isLoadingModel) return null;
+          const loadStatusText = activeLoadStep?.label
+            ? activeLoadStep.label.endsWith("…")
+              ? activeLoadStep.label
+              : `${activeLoadStep.label}…`
+            : "Loading the selected local model…";
+          return (
+            <div className="local-preferred-progress">
+              <GlowBar
+                frac={activeLoadStep?.phase === "unloading" ? 0.25 : 0.65}
+                label={loadStatusText}
+                tone="progress"
+              />
+              <p className="note local-preferred-loading" role="status">
+                {loadStatusText}
+              </p>
+            </div>
+          );
+        })()}
         {view.loadError && (
           <div className="local-preferred-error" role="alert">
             <p className="note error">{view.loadError}</p>
@@ -625,14 +835,24 @@ export function LocalAi({
         {view.forcedLabel && !view.loadError && (
           <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
             Local: {view.forcedLabel}
+            {view.running.loaded && view.status.model !== view.forcedLabel ? " (pending)" : ""}
           </p>
         )}
       </div>
       <div className="local-tidy" role="group" aria-label="Typo tidy">
-        <Toggle checked={view.tidy.on} disabled={!view.tidy.available && !view.tidy.on} onChange={(on) => void tidy(on)}>
+        <Toggle
+          checked={view.tidy.on}
+          disabled={(!view.tidy.available && !view.tidy.on) || Boolean(pendingActions.tidy)}
+          onChange={(on) => void tidy(on)}
+        >
           Tidy typos on this computer (can change wording)
         </Toggle>
         <p className="note">{view.tidy.hint}</p>
+        {note?.scope === "tidy" && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
+        )}
       </div>
       {view.limits.length > 0 && (
         <div className="local-limits">
@@ -663,9 +883,20 @@ export function LocalAi({
           </p>
         )}
         {engine.button && (
-          <button type="button" className="quiet get-engine" onClick={() => void getEngine()}>
+          <button
+            type="button"
+            className="quiet get-engine"
+            disabled={Boolean(pendingActions.engine)}
+            aria-busy={Boolean(pendingActions.engine)}
+            onClick={() => void getEngine()}
+          >
             {engine.button}
           </button>
+        )}
+        {note?.scope === "engine" && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
         )}
       </div>
       <Toggle checked={config.pauseForGames} onChange={(on) => void togglePauseForGames(on)}>
@@ -732,13 +963,13 @@ export function LocalAi({
             </button>
           </div>
           {notice && (
-            <div className="notice" role="alertdialog" aria-label="About this model">
+            <div ref={noticeBoxRef} className="notice" role="alertdialog" aria-label="About this model">
               <p>
                 <strong>{notice.name}</strong>
               </p>
               <p>{notice.thirdParty ? MODEL_NOTICE : ABLITERATED_NOTICE}</p>
               <div className="card-buttons">
-                <button type="button" className="accept" onClick={acceptNotice}>
+                <button ref={noticeAcceptRef} type="button" className="accept" onClick={acceptNotice}>
                   I understand
                 </button>
                 <button type="button" className="quiet" onClick={() => setNotice(null)}>
@@ -754,8 +985,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder="Auto"
-                value={manual.ngl ?? ""}
-                onChange={(e) => setManual({ ngl: numberOrNull(e.target.value) })}
+                value={nglText}
+                onChange={(e) => setNglText(e.target.value)}
               />
             </label>
             <label>
@@ -763,8 +994,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder="Auto"
-                value={manual.ctx ?? ""}
-                onChange={(e) => setManual({ ctx: numberOrNull(e.target.value) })}
+                value={ctxText}
+                onChange={(e) => setCtxText(e.target.value)}
               />
             </label>
             <label>
@@ -772,8 +1003,8 @@ export function LocalAi({
               <input
                 inputMode="numeric"
                 placeholder={`Auto (up to ${view.maxThreads})`}
-                value={manual.threads ?? ""}
-                onChange={(e) => setManual({ threads: numberOrNull(e.target.value) })}
+                value={threadsText}
+                onChange={(e) => setThreadsText(e.target.value)}
               />
             </label>
             <label>
@@ -788,9 +1019,9 @@ export function LocalAi({
               Unload after idle (minutes)
               <input
                 inputMode="numeric"
-                value={manual.idleMinutes}
+                value={idleText}
                 disabled={view.running.keptLoaded || manual.neverUnload}
-                onChange={(e) => setManual({ idleMinutes: numberOrNull(e.target.value) ?? 1 })}
+                onChange={(e) => setIdleText(e.target.value)}
               />
             </label>
           </div>
@@ -811,17 +1042,38 @@ export function LocalAi({
             <button type="button" className="save-local" onClick={save}>
               Save local AI
             </button>
-            <button type="button" className="quiet reset-local" onClick={reset}>
+            <button type="button" className="quiet reset-local" onClick={() => setConfirmReset(true)}>
               Reset Advanced
             </button>
           </div>
+          {confirmReset && (
+            <div
+              className="card-buttons reset-local-confirm"
+              role="group"
+              aria-label={RESET_ADVANCED_QUESTION}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setConfirmReset(false);
+              }}
+            >
+              <p className="note">{RESET_ADVANCED_QUESTION}</p>
+              <button type="button" className="danger" onClick={() => void reset()}>
+                Reset to defaults
+              </button>
+              <button type="button" className="quiet" autoFocus onClick={() => setConfirmReset(false)}>
+                Keep my values
+              </button>
+            </div>
+          )}
         </div>
       </details>
-      {note && (
-        <p className={noteClass} role="status">
-          {note.text}
-        </p>
-      )}
+      {note &&
+        (!note.scope ||
+          note.scope === "general" ||
+          (note.scope === "draft" && !(draftProgress || paused || draftOffer))) && (
+          <p className={noteClass} role="status">
+            {note.text}
+          </p>
+        )}
       <VoiceRouteSettings />
       <WakeWordSettings />
       {onOpenStore && (

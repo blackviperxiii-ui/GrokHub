@@ -18,6 +18,16 @@
   user-select: text;
 }
 
+.workboard.page-shell .board-columns[data-dragging="yes"],
+.workboard.page-shell .board-columns[data-dragging="yes"] * {
+  cursor: grabbing;
+}
+
+.workboard.page-shell :is(.board-notes, .board-report pre, .work-checkpoint) {
+  cursor: text;
+  user-select: text;
+}
+
 .workboard.page-shell .card.board-card:has(> .card-grip) .work-head {
   width: calc(100% - var(--space-32));
 }
@@ -61,6 +71,14 @@
     background: var(--hover);
     border-color: color-mix(in srgb, var(--border) 75%, transparent);
     box-shadow: none;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .workboard.page-shell .card-grip:hover:not(:disabled) {
+    opacity: 1;
+    color: var(--text);
+    background: var(--red-wash);
   }
 }
 

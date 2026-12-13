@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   exportWorkflow,
   getWorkflowLibrary,
@@ -14,7 +14,9 @@ import {
   type WorkflowLibraryRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
-import { StatusLine, useNote } from "./ui";
+import { errorText } from "./errorText";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
+import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
 export const WORKFLOWS_NOTE =
@@ -64,11 +66,20 @@ function blankGate(kind: GateKind): WorkflowGate {
   }
 }
 
-function blankStep(): WorkflowDefStep {
+/** A step in the editor: `kept` holds what was typed under each other Check
+ * kind, so switching back brings it back. It never leaves the editor. */
+type DraftStep = WorkflowDefStep & { kept?: Partial<Record<GateKind, WorkflowGate>> };
+type DraftDef = Omit<WorkflowDef, "step"> & { step: DraftStep[] };
+
+function plain(def: DraftDef): WorkflowDef {
+  return { ...def, step: def.step.map(({ name, done_when, gate }) => ({ name, done_when, gate })) };
+}
+
+function blankStep(): DraftStep {
   return { name: "", done_when: "", gate: blankGate("human") };
 }
 
-function blankWorkflow(): WorkflowDef {
+function blankWorkflow(): DraftDef {
   return {
     id: "",
     name: "",
@@ -79,6 +90,29 @@ function blankWorkflow(): WorkflowDef {
   };
 }
 
+const ID_MAX = 48;
+
+/** A new workflow's id from its name: lowercase words joined by -, with -2,
+ * -3 added when the id is taken. */
+export function newWorkflowId(name: string, taken: ReadonlySet<string>): string {
+  if (!name.trim()) return "";
+  const slug = (text: string, max: number) =>
+    text
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, max)
+      .replace(/^-+|-+$/g, "") || "workflow";
+  const base = slug(name, ID_MAX);
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const tail = `-${n}`;
+    const id = `${slug(base, ID_MAX - tail.length)}${tail}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
 function move<T>(list: T[], from: number, to: number): T[] {
   const next = [...list];
   const [item] = next.splice(from, 1);
@@ -86,7 +120,7 @@ function move<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
-function Field(props: { label: string; value: string; onChange: (v: string) => void; disabled?: boolean }) {
+function Field(props: { label: string; value: string; onChange?: (v: string) => void; disabled?: boolean }) {
   return (
     <label className="field">
       <span>{props.label}</span>
@@ -94,9 +128,43 @@ function Field(props: { label: string; value: string; onChange: (v: string) => v
         type="text"
         value={props.value}
         disabled={props.disabled}
-        onChange={(e) => props.onChange(e.target.value)}
+        onChange={(e) => props.onChange?.(e.target.value)}
       />
     </label>
+  );
+}
+
+function ClampedNumberInput({
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onChange: (n: number) => void;
+}) {
+  const [raw, setRaw] = useState<string | null>(null);
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={raw ?? String(value)}
+      onChange={(e) => {
+        const next = e.target.value;
+        if (next.trim() === "") {
+          setRaw("");
+          return;
+        }
+        const parsed = Number.parseInt(next, 10);
+        if (!Number.isFinite(parsed)) return;
+        setRaw(null);
+        onChange(Math.min(max, Math.max(min, parsed)));
+      }}
+      onBlur={() => setRaw(null)}
+    />
   );
 }
 
@@ -108,18 +176,17 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
         <>
           <Field label="Command" value={gate.run} onChange={(run) => onChange({ ...gate, run })} />
           <Field
-            label="Output must match (regex, optional)"
+            label="Output must match pattern (optional)"
             value={gate.expect ?? ""}
             onChange={(expect) => onChange({ ...gate, expect })}
           />
           <label className="field">
             <span>Still running after (seconds, 0 to wait for it to finish)</span>
-            <input
-              type="number"
+            <ClampedNumberInput
               min={0}
               max={600}
               value={gate.stays_up_s ?? 0}
-              onChange={(e) => onChange({ ...gate, stays_up_s: Number(e.target.value) })}
+              onChange={(stays_up_s) => onChange({ ...gate, stays_up_s })}
             />
           </label>
           <label className="check">
@@ -137,7 +204,7 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
     case "ci_green":
       return (
         <Field
-          label="Pull request or ref (owner/repo#123)"
+          label="Pull request link or owner/repo#123"
           value={gate.target}
           onChange={(target) => onChange({ ...gate, target })}
         />
@@ -149,12 +216,11 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
           <Field label="Reference" value={gate.reference} onChange={(reference) => onChange({ ...gate, reference })} />
           <label className="field">
             <span>Most pixels that may differ (%)</span>
-            <input
-              type="number"
+            <ClampedNumberInput
               min={0}
               max={100}
               value={gate.max_diff_pct}
-              onChange={(e) => onChange({ ...gate, max_diff_pct: Number(e.target.value) })}
+              onChange={(max_diff_pct) => onChange({ ...gate, max_diff_pct })}
             />
           </label>
         </>
@@ -172,20 +238,43 @@ function GateFields({ gate, onChange }: { gate: WorkflowGate; onChange: (g: Work
 }
 
 function Editor(props: {
-  draft: WorkflowDef;
+  draft: DraftDef;
+  /** The id it saves under: a new one's comes from its name. */
+  id: string;
   isNew: boolean;
   busy: boolean;
   error: string | null;
-  onChange: (d: WorkflowDef) => void;
+  /** Unsaved changes would be lost: ask before dropping them. */
+  asking: boolean;
+  onChange: (d: DraftDef) => void;
   onSave: () => void;
   onCancel: () => void;
+  onDiscard: () => void;
+  onKeep: () => void;
 }) {
   const { draft, onChange } = props;
   const steps = draft.step;
-  const setStep = (i: number, s: WorkflowDefStep) => onChange({ ...draft, step: steps.map((x, j) => (j === i ? s : x)) });
+  const setStep = (i: number, s: DraftStep) => onChange({ ...draft, step: steps.map((x, j) => (j === i ? s : x)) });
   const title = props.isNew ? "New workflow" : `Edit ${draft.name}`;
+  const [removed, setRemoved] = useState<{ step: DraftStep; at: number } | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const askRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    formRef.current?.scrollIntoView?.({ block: "nearest" });
+    titleRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!props.asking) return;
+    askRef.current?.scrollIntoView?.({ block: "nearest" });
+    askRef.current?.querySelector<HTMLButtonElement>("button.quiet")?.focus();
+  }, [props.asking]);
+
   return (
     <form
+      ref={formRef}
       className="card workflow-editor"
       aria-label={title}
       onSubmit={(e: FormEvent) => {
@@ -193,19 +282,20 @@ function Editor(props: {
         props.onSave();
       }}
     >
-      <div className="card-title">{title}</div>
+      <h3 ref={titleRef} className="card-title workflow-editor-title" tabIndex={-1}>
+        {title}
+      </h3>
       <p className="note">{WORKFLOW_EDITOR_NOTE}</p>
-      <Field label="Id" value={draft.id} disabled={!props.isNew} onChange={(id) => onChange({ ...draft, id })} />
       <Field label="Name" value={draft.name} onChange={(name) => onChange({ ...draft, name })} />
+      <Field label={props.isNew ? "Id (from the name)" : "Id"} value={props.id} disabled />
       <Field label="Summary" value={draft.summary} onChange={(summary) => onChange({ ...draft, summary })} />
       <label className="field">
         <span>Failed checks before the card is Blocked</span>
-        <input
-          type="number"
+        <ClampedNumberInput
           min={1}
           max={10}
           value={draft.retry.max}
-          onChange={(e) => onChange({ ...draft, retry: { ...draft.retry, max: Number(e.target.value) } })}
+          onChange={(max) => onChange({ ...draft, retry: { ...draft.retry, max } })}
         />
       </label>
       <ol className="workflow-steps" aria-label="Steps">
@@ -217,7 +307,11 @@ function Editor(props: {
               <span>Check</span>
               <select
                 value={s.gate.kind}
-                onChange={(e) => setStep(i, { ...s, gate: blankGate(e.target.value as GateKind) })}
+                onChange={(e) => {
+                  const kind = e.target.value as GateKind;
+                  const kept = { ...s.kept, [s.gate.kind]: s.gate };
+                  setStep(i, { ...s, gate: kept[kind] ?? blankGate(kind), kept });
+                }}
               >
                 {KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -248,7 +342,10 @@ function Editor(props: {
                 type="button"
                 className="quiet"
                 disabled={steps.length === 1}
-                onClick={() => onChange({ ...draft, step: steps.filter((_, j) => j !== i) })}
+                onClick={() => {
+                  setRemoved({ step: s, at: i });
+                  onChange({ ...draft, step: steps.filter((_, j) => j !== i) });
+                }}
               >
                 Remove step
               </button>
@@ -256,10 +353,40 @@ function Editor(props: {
           </li>
         ))}
       </ol>
+      {removed && (
+        <div className="card-buttons" aria-live="polite">
+          <span>Removed step {removed.at + 1}{removed.step.name ? `, ${removed.step.name}` : ""}.</span>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              const at = Math.min(removed.at, steps.length);
+              onChange({ ...draft, step: [...steps.slice(0, at), removed.step, ...steps.slice(at)] });
+              setRemoved(null);
+            }}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       <button type="button" className="quiet" onClick={() => onChange({ ...draft, step: [...steps, blankStep()] })}>
         Add step
       </button>
       {props.error && <p className="note warn">{props.error}</p>}
+      {props.asking && (
+        <div ref={askRef}>
+          <ConfirmRow
+            question="Discard changes?"
+            detail="Your edits to this workflow haven't been saved."
+            action="Discard"
+            onConfirm={props.onDiscard}
+            onCancel={() => {
+              props.onKeep();
+              titleRef.current?.focus();
+            }}
+          />
+        </div>
+      )}
       <div className="card-buttons">
         <button type="submit" className="wb-primary-btn" disabled={props.busy}>
           Save
@@ -272,10 +399,16 @@ function Editor(props: {
   );
 }
 
-function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, name: string) => void }) {
+function Importer(props: {
+  busy: boolean;
+  taken: ReadonlySet<string>;
+  onImported: (page: WorkflowLibrary, note: string) => void;
+}) {
   const [text, setText] = useState("");
   const [preview, setPreview] = useState<WorkflowImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const inFlight = useRef(false);
 
   // The file is checked as soon as it is pasted or opened, so its commands show without a button.
   useEffect(() => {
@@ -284,7 +417,7 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
     const timer = setTimeout(() => {
       previewWorkflowImport(text).then(
         (next) => live && setPreview(next),
-        (err) => live && setError(String(err)),
+        (err) => live && setError(errorText(err, "Couldn't check this file. Please try again.")),
       );
     }, 300);
     return () => {
@@ -293,19 +426,26 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
     };
   }, [text]);
 
-  async function bring() {
-    if (!preview) return;
+  async function bring(asCopy: boolean) {
+    if (!preview || inFlight.current) return;
+    inFlight.current = true;
+    setImporting(true);
     try {
-      const page = await importWorkflow(text);
-      props.onImported(page, preview.template.name);
+      const page = await importWorkflow(text, asCopy);
+      const name = preview.template.name;
+      props.onImported(page, asCopy ? `Imported ${name} as a copy.` : `Imported workflow ${name}.`);
       setText("");
       setPreview(null);
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err, "Not imported. Please try again."));
+    } finally {
+      inFlight.current = false;
+      setImporting(false);
     }
   }
 
   const runsCommands = (preview?.commands.length ?? 0) > 0;
+  const clash = preview !== null && props.taken.has(preview.template.id);
   return (
     <section className="card workflow-import" aria-label="Import a workflow">
       <div className="card-title">Import a workflow</div>
@@ -329,11 +469,14 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (!file) return;
-          void file.text().then((t) => {
-            setText(t);
-            setPreview(null);
-            setError(null);
-          });
+          file.text().then(
+            (t) => {
+              setText(t);
+              setPreview(null);
+              setError(null);
+            },
+            () => setError("Couldn't read that file. Try opening it again."),
+          );
         }}
       />
       {preview && (
@@ -353,9 +496,19 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
           ) : (
             <p className="note">It runs no commands.</p>
           )}
+          {clash && (
+            <p className="note">
+              You already have a workflow with the id {preview.template.id}. Import this one as a copy to keep both.
+            </p>
+          )}
           <div className="card-buttons">
-            <button type="button" className="wb-primary-btn" disabled={props.busy} onClick={() => void bring()}>
-              Import
+            <button
+              type="button"
+              className="wb-primary-btn"
+              disabled={props.busy || importing}
+              onClick={() => void bring(clash)}
+            >
+              {clash ? "Import as a copy" : "Import"}
             </button>
           </div>
         </div>
@@ -369,36 +522,127 @@ function Importer(props: { busy: boolean; onImported: (page: WorkflowLibrary, na
  * a step editor, and sharing as one file. */
 export function Workflows() {
   const [page, setPage] = useState<WorkflowLibrary | null>(null);
-  const [draft, setDraft] = useState<{ def: WorkflowDef; isNew: boolean } | null>(null);
+  const [draft, setDraft] = useState<{ def: DraftDef; isNew: boolean; saved: string; seq: number } | null>(null);
+  const [pending, setPending] = useState<{ kind: "close" } | { kind: "open"; def: WorkflowDef } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<{
+    template: WorkflowDef;
+    source: "yours" | "edited";
+  } | null>(null);
+  const [undoRemove, setUndoRemove] = useState<{ template: WorkflowDef; isNew: boolean } | null>(null);
+  const seq = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const { note, ok, fail } = useNote();
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+
+  const loadIntoState = (id: number) => {
+    void getWorkflowLibrary().then(
+      (next) => {
+        if (id !== loadSeqRef.current) return;
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (id !== loadSeqRef.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+  };
 
   useEffect(() => {
-    getWorkflowLibrary().then(setPage, fail);
-  }, [fail]);
+    const id = ++loadSeqRef.current;
+    void getWorkflowLibrary().then(
+      (next) => {
+        if (id !== loadSeqRef.current) return;
+        setPage(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (id !== loadSeqRef.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  function retryLoad() {
+    const id = ++loadSeqRef.current;
+    setLoading(true);
+    setLoadError(null);
+    loadIntoState(id);
+  }
 
   async function act(run: () => Promise<void>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await run();
     } catch (err) {
       fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
+  const dirty = draft !== null && JSON.stringify(plain(draft.def)) !== draft.saved;
+
+  function openDraft(def: DraftDef, isNew: boolean) {
+    seq.current += 1;
+    setError(null);
+    setPending(null);
+    setConfirmRemove(null);
+    setUndoRemove(null);
+    setDraft({ def, isNew, saved: JSON.stringify(plain(def)), seq: seq.current });
+  }
+
+  function edit(t: WorkflowDef) {
+    if (dirty) setPending({ kind: "open", def: t });
+    else openDraft(JSON.parse(JSON.stringify(t)) as WorkflowDef, false);
+  }
+
+  function close() {
+    if (dirty) setPending({ kind: "close" });
+    else discard();
+  }
+
+  function discard() {
+    const next = pending;
+    setPending(null);
+    setError(null);
+    if (next?.kind === "open") openDraft(JSON.parse(JSON.stringify(next.def)) as WorkflowDef, false);
+    else setDraft(null);
+  }
+
+  const draftId = draft
+    ? draft.isNew
+      ? newWorkflowId(draft.def.name, new Set(page?.rows.map((r) => r.template.id)))
+      : draft.def.id
+    : "";
+
   async function save() {
-    if (!draft || busy) return;
+    if (!draft || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
-      setPage(await saveWorkflow(draft.def));
+      setPage(await saveWorkflow({ ...plain(draft.def), id: draftId }, draft.isNew));
       ok(`Saved workflow ${draft.def.name}.`);
+      setUndoRemove(null);
       setDraft(null);
     } catch (err) {
       setError(String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -411,25 +655,54 @@ export function Workflows() {
       </div>
       <p className="note">{WORKFLOWS_NOTE}</p>
       <StatusLine note={note} />
+      {undoRemove && (
+        <div className="card-buttons" role="status">
+          <span>
+            {undoRemove.isNew
+              ? `Removed ${undoRemove.template.name}.`
+              : `Reset ${undoRemove.template.name}.`}
+          </span>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => {
+                const { template: restore, isNew } = undoRemove;
+                setPage(await saveWorkflow(restore, isNew));
+                setUndoRemove(null);
+                ok(`Restored ${restore.name}.`);
+              })
+            }
+          >
+            Undo
+          </button>
+        </div>
+      )}
       {draft ? (
         <Editor
+          key={draft.seq}
           draft={draft.def}
+          id={draftId}
           isNew={draft.isNew}
           busy={busy}
           error={error}
-          onChange={(def) => setDraft({ ...draft, def })}
+          asking={pending !== null}
+          onChange={(def) => {
+            setPending(null);
+            setDraft({ ...draft, def });
+          }}
           onSave={() => void save()}
-          onCancel={() => setDraft(null)}
+          onCancel={close}
+          onDiscard={discard}
+          onKeep={() => setPending(null)}
         />
       ) : (
         <div className="card-buttons">
           <button
             type="button"
             className="wb-primary-btn"
-            onClick={() => {
-              setError(null);
-              setDraft({ def: blankWorkflow(), isNew: true });
-            }}
+            onClick={() => openDraft(blankWorkflow(), true)}
           >
             New workflow
           </button>
@@ -440,7 +713,7 @@ export function Workflows() {
           Skipped {problem}
         </p>
       ))}
-      {page === null && !note && (
+      {page === null && loading && (
         <div className="wb-skel-grid" aria-busy="true">
           <span className="sr-only">Loading workflows…</span>
           {[0, 1].map((i) => (
@@ -451,6 +724,14 @@ export function Workflows() {
             </div>
           ))}
         </div>
+      )}
+      {page === null && !loading && loadError && (
+        <ErrorCard
+          message={loadError}
+          label="Workflows error"
+          retryLabel="Try again"
+          onRetry={retryLoad}
+        />
       )}
       {page && page.rows.length === 0 && (
         <div className="wb-empty-state">
@@ -474,10 +755,7 @@ export function Workflows() {
                   type="button"
                   className="quiet"
                   disabled={busy}
-                  onClick={() => {
-                    setError(null);
-                    setDraft({ def: JSON.parse(JSON.stringify(t)) as WorkflowDef, isNew: false });
-                  }}
+                  onClick={() => edit(t)}
                 >
                   {source === "shipped" ? "View / Edit" : "Edit"}
                 </button>
@@ -494,26 +772,49 @@ export function Workflows() {
                     type="button"
                     className="quiet"
                     disabled={busy}
-                    onClick={() =>
-                      void act(async () => {
-                        setPage(await resetWorkflow(t.id));
-                        ok(source === "yours" ? `Removed ${t.name}.` : `${t.name} is back to the built-in one.`);
-                      })
-                    }
+                    onClick={() => setConfirmRemove({ template: t, source })}
                   >
                     {source === "yours" ? "Remove" : "Reset"}
                   </button>
                 )}
               </div>
+              {confirmRemove?.template.id === t.id && (
+                <ConfirmRow
+                  question={
+                    confirmRemove.source === "yours"
+                      ? `Remove ${t.name}?`
+                      : `Reset ${t.name} to built-in?`
+                  }
+                  action={confirmRemove.source === "yours" ? "Remove" : "Reset"}
+                  busy={busy}
+                  onConfirm={() =>
+                    void act(async () => {
+                      const snapshot = JSON.parse(JSON.stringify(t)) as WorkflowDef;
+                      setPage(await resetWorkflow(t.id));
+                      setConfirmRemove(null);
+                      setUndoRemove({ template: snapshot, isNew: source === "yours" });
+                      ok(
+                        source === "yours"
+                          ? `Removed ${t.name}.`
+                          : `${t.name} is back to the built-in one.`,
+                      );
+                    })
+                  }
+                  onCancel={() => setConfirmRemove(null)}
+                />
+              )}
             </li>
           ))}
         </ul>
       )}
       <Importer
         busy={busy}
-        onImported={(next, name) => {
+        taken={new Set(page?.rows.map((r) => r.template.id))}
+        onImported={(next, note) => {
           setPage(next);
-          ok(`Imported workflow ${name}.`);
+          setConfirmRemove(null);
+          setUndoRemove(null);
+          ok(note);
         }}
       />
     </div>

@@ -78,8 +78,7 @@ mod tests {
         assert_eq!(
             stop_reason(&Elevated::Dismissed, "Delete old copies."),
             Some(
-                "You closed the admin prompt for \"Delete old copies\", so I stopped there."
-                    .into()
+                "You closed the admin prompt for \"Delete old copies\", so I stopped there.".into()
             )
         );
         assert_eq!(stop_reason(&Elevated::Done, "Clear the list."), None);

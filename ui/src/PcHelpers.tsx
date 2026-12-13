@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   forgetPcRhythm,
   getPcHelpers,
@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { PcFiles } from "./PcFiles";
 import { Toggle } from "./Toggle";
+import { ConfirmRow } from "./ui";
 
 export const FOCUS_NOTE =
   "When you come back, the first suggestion fits the app you left (Blender, a slicer, a game, an editor). Reads only that app's process name, once, never window titles or contents. Off by default.";
@@ -26,17 +27,27 @@ export const GAMES_NOTE = "Adds each game's last-played time from your Steam lib
 export function PcHelpers() {
   const [page, setPage] = useState<Shape | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [confirmForget, setConfirmForget] = useState(false);
 
   useEffect(() => {
     getPcHelpers().then(setPage, (err) => setNote(errorText(err)));
   }, []);
 
-  async function save(job: Promise<Shape>) {
+  async function save(job: () => Promise<Shape>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
     try {
-      setPage(await job);
+      setPage(await job());
+      setConfirmForget(false);
       setNote("Saved.");
     } catch (err) {
       setNote(errorText(err));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
   }
 
@@ -59,16 +70,16 @@ export function PcHelpers() {
       </div>
     );
   }
-  const flip = (key: PcHelperKey) => (on: boolean) => void save(setPcHelper(key, on));
+  const flip = (key: PcHelperKey, on: boolean) => void save(() => setPcHelper(key, on));
 
   return (
     <div className="behavior" role="group" aria-label="PC helpers">
-      <Toggle checked={page.focusHelp} onChange={flip("focusHelp")}>
+      <Toggle checked={page.focusHelp} disabled={busy} onChange={(on) => flip("focusHelp", on)}>
         Help with the app I was just in
       </Toggle>
       <p className="note">{FOCUS_NOTE}</p>
 
-      <Toggle checked={page.windDown} onChange={flip("windDown")}>
+      <Toggle checked={page.windDown} disabled={busy} onChange={(on) => flip("windDown", on)}>
         Sleep when idle
       </Toggle>
       <p className="note">{WIND_NOTE}</p>
@@ -81,7 +92,8 @@ export function PcHelpers() {
                 type="button"
                 className="chip"
                 aria-pressed={page.autoSleepMin === c.minutes}
-                onClick={() => void save(setPcAutoSleep(c.minutes))}
+                disabled={busy}
+                onClick={() => void save(() => setPcAutoSleep(c.minutes))}
               >
                 {c.label}
               </button>
@@ -91,21 +103,32 @@ export function PcHelpers() {
         </>
       )}
 
-      <Toggle checked={page.rhythm} onChange={flip("rhythm")}>
+      <Toggle checked={page.rhythm} disabled={busy} onChange={(on) => flip("rhythm", on)}>
         Learn my daily rhythm
       </Toggle>
       <p className="note">{RHYTHM_NOTE}</p>
       {page.rhythm && (
         <>
-          <Toggle checked={page.rhythmGames} onChange={flip("rhythmGames")}>
+          <Toggle checked={page.rhythmGames} disabled={busy} onChange={(on) => flip("rhythmGames", on)}>
             Count when I last played
           </Toggle>
           <p className="note">{GAMES_NOTE}</p>
           <p className="note">{page.rhythmSummary}</p>
           {page.rhythmMinutes > 0 && (
-            <button type="button" onClick={() => void save(forgetPcRhythm())}>
-              Forget my rhythm
-            </button>
+            <>
+              <button type="button" disabled={busy} onClick={() => setConfirmForget(true)}>
+                Forget my rhythm
+              </button>
+              {confirmForget && (
+                <ConfirmRow
+                  question="Forget your learned rhythm?"
+                  action="Forget"
+                  busy={busy}
+                  onConfirm={() => void save(() => forgetPcRhythm())}
+                  onCancel={() => setConfirmForget(false)}
+                />
+              )}
+            </>
           )}
         </>
       )}

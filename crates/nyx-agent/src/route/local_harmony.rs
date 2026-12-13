@@ -20,7 +20,8 @@ pub(crate) const PARSE_RETRY_PROMPT: &str = "Your previous tool call could not b
 pub(crate) const PARSE_RETRY_PROMPT_REQUIRED: &str = "Your previous tool call could not be parsed. Call one available tool with valid JSON arguments matching its schema, without raw tool markup.";
 
 /// What the caller reports when the retry also came back as unreadable markup.
-pub(crate) const UNREADABLE_TOOL_CALL: &str = "the on-device model produced an unreadable tool call";
+pub(crate) const UNREADABLE_TOOL_CALL: &str =
+    "the on-device model produced an unreadable tool call";
 
 const MAX_RETRY_TEMPERATURE: f64 = 0.2;
 

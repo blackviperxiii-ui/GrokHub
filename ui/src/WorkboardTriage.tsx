@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type KeyboardEvent } from "react";
 import { getPlaybooks, RECUR_CHOICES, type BoardAct, type BoardCard, type BoardLane, type PlaybookRow } from "./api";
 
 /** The priority chip's choices, as the shell stores them. */
@@ -51,6 +51,10 @@ export function CardTriage({
   lane,
   busy,
   desktop,
+  blocking: controlledBlocking,
+  onBlockingChange,
+  steps: controlledSteps,
+  onStepsChange,
   onAct,
   onWork,
   onPlaybook,
@@ -62,18 +66,53 @@ export function CardTriage({
   busy: boolean;
   /** Playbooks live on the computer; the web app leaves Start a flow out. */
   desktop: boolean;
+  blocking?: string | null;
+  onBlockingChange?: (next: string | null) => void;
+  steps?: string | null;
+  onStepsChange?: (next: string | null) => void;
   onAct: OnAct;
   onWork: () => void;
   onPlaybook: (id: string, name: string) => void;
   onRecur: (choice: number) => void;
   onError: (err: unknown) => void;
 }) {
-  const [blocking, setBlocking] = useState<string | null>(null);
-  const [steps, setSteps] = useState<string | null>(null);
+  const [localBlocking, setLocalBlocking] = useState<string | null>(null);
+  const [localSteps, setLocalSteps] = useState<string | null>(null);
+  const blocking = controlledBlocking !== undefined ? controlledBlocking : localBlocking;
+  const setBlocking = onBlockingChange ?? setLocalBlocking;
+  const steps = controlledSteps !== undefined ? controlledSteps : localSteps;
+  const setSteps = onStepsChange ?? setLocalSteps;
+
+  const savedDue = dueLocalValue(card.dueAt);
+  const [dueDraft, setDueDraft] = useState(savedDue);
+  const [prevSavedDue, setPrevSavedDue] = useState(savedDue);
+  if (savedDue !== prevSavedDue) {
+    setPrevSavedDue(savedDue);
+    setDueDraft(savedDue);
+  }
+
   const [playbooks, setPlaybooks] = useState<PlaybookRow[] | null>(null);
   const [pick, setPick] = useState("");
   const [recur, setRecur] = useState(0);
   const handOver = lane !== "done" && lane !== "blocked";
+
+  function commitDue(value = dueDraft) {
+    if (value === savedDue) return;
+    const nextMs = dueFromLocal(value);
+    if (value.trim() && nextMs === null) return;
+    void onAct(
+      { kind: "due", dueAt: nextMs },
+      nextMs !== null ? "Due time saved. Pulse can remind you." : "Due time cleared.",
+    );
+  }
+
+  function onDueKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitDue(event.currentTarget.value);
+    }
+  }
 
   async function block(event: FormEvent) {
     event.preventDefault();
@@ -157,14 +196,10 @@ export function CardTriage({
           <input
             type="datetime-local"
             aria-label="Due"
-            disabled={busy}
-            value={dueLocalValue(card.dueAt)}
-            onChange={(e) =>
-              void onAct(
-                { kind: "due", dueAt: dueFromLocal(e.target.value) },
-                e.target.value.trim() ? "Due time saved. Pulse can remind you." : "Due time cleared.",
-              )
-            }
+            value={dueDraft}
+            onChange={(e) => setDueDraft(e.target.value)}
+            onBlur={(e) => commitDue(e.currentTarget.value)}
+            onKeyDown={onDueKeyDown}
           />
         </label>
         {lane === "blocked" ? (
@@ -195,6 +230,14 @@ export function CardTriage({
             placeholder="What is it waiting on?"
             value={blocking}
             onChange={(e) => setBlocking(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                e.preventDefault();
+                setBlocking(null);
+              }
+            }}
           />
           <div className="card-buttons">
             <button type="submit" disabled={busy || !blocking.trim()}>
@@ -208,7 +251,20 @@ export function CardTriage({
       )}
       {steps !== null && (
         <form className="board-steps-edit" aria-label="Edit steps" onSubmit={(e) => void saveSteps(e)}>
-          <textarea aria-label="Steps" rows={4} value={steps} onChange={(e) => setSteps(e.target.value)} />
+          <textarea
+            aria-label="Steps"
+            rows={4}
+            value={steps}
+            onChange={(e) => setSteps(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                e.preventDefault();
+                setSteps(null);
+              }
+            }}
+          />
           <p className="card-status">{STEPS_HELP}</p>
           <div className="card-buttons">
             <button type="submit" disabled={busy}>

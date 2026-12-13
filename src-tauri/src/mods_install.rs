@@ -18,9 +18,7 @@ use nyx_core::mods::install::{
     self as engine, Installer, Layout, Manifest, ModInfo, Plan, Removal,
 };
 use nyx_core::mods::rail::{installed_mods, ModGame};
-use nyx_core::mods::{
-    archive, managers, Download, Entry, ModFile, ModSummary, Request, Source,
-};
+use nyx_core::mods::{archive, managers, Download, Entry, ModFile, ModSummary, Request, Source};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -886,12 +884,7 @@ fn game_of(game: &str) -> Result<ModGame, String> {
         .iter()
         .find(|g| g.entry.id == game)
         .cloned()
-        .ok_or_else(|| {
-            format!(
-                "{} doesn't mod that game.",
-                nyx_core::brand::product_name()
-            )
-        })
+        .ok_or_else(|| format!("{} doesn't mod that game.", nyx_core::brand::product_name()))
 }
 
 fn file_of(
