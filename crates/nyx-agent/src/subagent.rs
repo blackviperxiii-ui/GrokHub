@@ -354,11 +354,17 @@ impl AgentTask {
             _ if timed_out => TaskState::Failed,
             StopReason::EndTurn | StopReason::MaxTurns => TaskState::Completed,
             StopReason::Cancelled | StopReason::Halted => TaskState::Canceled,
-            StopReason::Error(_) => TaskState::Failed,
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => TaskState::Failed,
         };
         let text = crate::tools::fence::display_text(&done.text);
         match &done.stop {
             StopReason::Error(err) if text.trim().is_empty() => self.log(state, err),
+            StopReason::VerificationExhausted { command, attempts } if text.trim().is_empty() => {
+                self.log(
+                    state,
+                    &nyx_core::work_resume::verify_exhausted_blocker(command, *attempts),
+                )
+            }
             _ if timed_out => self.log(state, &format!("Timed out. {text}")),
             _ => self.log(state, &text),
         }
@@ -553,7 +559,9 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
             Outcome::Failed("the task was canceled".into())
         }
         // The error can hold a key or a path; the task log keeps it.
-        StopReason::Error(_) => Outcome::Failed(PEER_FAILED.into()),
+        StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+            Outcome::Failed(PEER_FAILED.into())
+        }
     }
 }
 
@@ -1841,6 +1849,9 @@ fn ended_of(stop: &StopReason) -> work::Ended {
         StopReason::Cancelled => work::Ended::Stopped,
         StopReason::Halted => work::Ended::Halted,
         StopReason::Error(err) => work::Ended::Failed(err.clone()),
+        StopReason::VerificationExhausted { command, attempts } => work::Ended::Failed(
+            nyx_core::work_resume::verify_exhausted_blocker(command, *attempts),
+        ),
     }
 }
 
@@ -1874,6 +1885,12 @@ fn status_line(stop: &StopReason) -> String {
         StopReason::Cancelled => "stopped (cancelled before it finished)".into(),
         StopReason::Halted => "stopped (Halt)".into(),
         StopReason::Error(err) => format!("failed ({})", err.trim()),
+        StopReason::VerificationExhausted { command, attempts } => {
+            format!(
+                "failed ({})",
+                crate::edit_verify::exhausted_banner(command, *attempts)
+            )
+        }
     }
 }
 

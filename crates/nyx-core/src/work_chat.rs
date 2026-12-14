@@ -133,12 +133,25 @@ pub fn start_queued_chat(
     Ok(CardSay { chat, message })
 }
 
+/// Stop-string prefix sent by the loop when edit verification exhausts retries.
+pub const VERIFICATION_EXHAUSTED_PREFIX: &str = "verification_exhausted:";
+
 /// How a card chat's turn ended, from the engine's stop reason: a halt or a
-/// cancel is a Stop, an error or `Err` a failure, anything else done.
+/// cancel is a Stop, an error, exhausted verification or `Err` a failure,
+/// anything else done.
 pub fn turn_end(stop: &Result<String, String>) -> RunEnd {
     match stop {
         Ok(s) if s == "halted" || s == "cancelled" => RunEnd::Stopped,
         Ok(s) if s == "error" => RunEnd::Failed("the turn hit an error".into()),
+        Ok(s) if s.starts_with(VERIFICATION_EXHAUSTED_PREFIX) => {
+            let reason = s[VERIFICATION_EXHAUSTED_PREFIX.len()..].trim();
+            let blocker = if reason.is_empty() {
+                "Verification failed.".to_string()
+            } else {
+                reason.to_string()
+            };
+            RunEnd::Failed(blocker)
+        }
         Ok(_) => RunEnd::Done,
         Err(why) => RunEnd::Failed(why.clone()),
     }
@@ -494,5 +507,34 @@ mod tests {
             Some("Queued work waits while you're gaming.")
         );
         assert_eq!(queue_game_wait(&GameGuard::default()), None);
+    }
+
+    #[test]
+    fn exhausted_verification_blocks_card_with_command_and_passing_turn_completes_it() {
+        let mut cards = vec![todo("a", "Fix failing check")];
+        say_on_card(&mut cards, "a", "", "shell-1", shell).expect("say");
+        let blocker = crate::work_resume::verify_exhausted_blocker("cargo test", 3);
+        let end = turn_end(&Ok(format!("{VERIFICATION_EXHAUSTED_PREFIX}{blocker}")));
+        assert_eq!(end, RunEnd::Failed(blocker.clone()));
+        assert_eq!(
+            settle_card_chat(&mut cards, "shell-1", &end, 10),
+            Some("a".to_string())
+        );
+        assert_eq!(cards[0].status, BoardStatus::Blocked);
+        assert_eq!(
+            cards[0].checkpoint.as_ref().map(|c| c.blocker.as_str()),
+            Some(
+                "Failed: Verification failed after 3 attempts (`cargo test`). Resume it yourself."
+            )
+        );
+
+        say_on_card(&mut cards, "a", "try again after fixing", "shell-2", shell).expect("resume");
+        assert_eq!(cards[0].status, BoardStatus::InProgress);
+        let pass = turn_end(&Ok("end_turn".into()));
+        assert_eq!(
+            settle_card_chat(&mut cards, "shell-1", &pass, 20),
+            Some("a".to_string())
+        );
+        assert_eq!(cards[0].status, BoardStatus::Done);
     }
 }

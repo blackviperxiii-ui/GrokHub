@@ -128,6 +128,61 @@ pub(super) fn handle_empty_reply(
         }
     }
 
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+        && state.edit_verify.exhausted()
+    {
+        let (command, output, attempts) = match state.edit_verify.last_outcome() {
+            Some(crate::edit_verify::VerifyOutcome::Exhausted {
+                command,
+                output,
+                attempts,
+            }) => (command.clone(), output.clone(), *attempts),
+            _ => (
+                "verification".to_string(),
+                String::new(),
+                state.edit_verify.attempts(),
+            ),
+        };
+        let banner = crate::edit_verify::exhausted_banner(&command, attempts);
+        if !last_assistant.trim_start().starts_with("NOT VERIFIED") {
+            let trimmed = last_assistant.trim();
+            let replacement = if trimmed.is_empty() {
+                banner
+            } else {
+                format!("{banner}\n\n{trimmed}")
+            };
+            drop_failed_draft(history, on_event, last_assistant);
+            on_event(LoopEvent::Text(replacement.clone()));
+            let updated_existing = history
+                .iter_mut()
+                .rev()
+                .find_map(|item| match item {
+                    InputItem::Message { role, content } if role == "assistant" => {
+                        *content = vec![ContentPart::InputText(replacement.clone())];
+                        Some(true)
+                    }
+                    InputItem::Message { .. } => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if !updated_existing {
+                history.push(InputItem::Message {
+                    role: "assistant".into(),
+                    content: vec![ContentPart::InputText(replacement)],
+                });
+            }
+        }
+        on_event(LoopEvent::Findings(
+            crate::edit_verify::exhausted_findings_card(&command, &output, attempts),
+        ));
+        return EmptyReplyOutcome::Finish(
+            StopReason::VerificationExhausted { command, attempts },
+            state.stop_hook_active,
+        );
+    }
+
     // A steer sent while the lint and tests ran goes to the next
     // model call, before the end checks below read a reply it may
     // change.
@@ -580,6 +635,14 @@ fn run_edit_verification(
                          attempts.",
                         lint.label
                     )));
+                    if !state.verify_exhausted_noted {
+                        state.verify_exhausted_noted = true;
+                        drop_failed_draft(history, on_event, last_assistant);
+                        history.push(cabin_note(&crate::edit_verify::exhausted_note(
+                            &command, &output, attempts,
+                        )));
+                        return VerifyStep::ContinueStep;
+                    }
                     // Exhausted without escalate: end the turn; do not run tests.
                     skip_test_after_lint = true;
                 }
@@ -678,6 +741,14 @@ fn run_edit_verification(
                     "Verification (`{}`) still failing after {attempts} attempts.",
                     cmd.label
                 )));
+                if !state.verify_exhausted_noted {
+                    state.verify_exhausted_noted = true;
+                    drop_failed_draft(history, on_event, last_assistant);
+                    history.push(cabin_note(&crate::edit_verify::exhausted_note(
+                        &command, &output, attempts,
+                    )));
+                    return VerifyStep::ContinueStep;
+                }
             }
         }
     }

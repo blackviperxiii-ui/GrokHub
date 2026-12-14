@@ -200,6 +200,42 @@ pub fn escalation_note(command: &str, output: &str, attempts: u8) -> String {
     )
 }
 
+/// Banner prepended to the final reply when verification retries are exhausted.
+pub fn exhausted_banner(command: &str, attempts: u8) -> String {
+    format!("NOT VERIFIED: {command} still failing after {attempts} attempts")
+}
+
+/// One-time cabin instruction injected when verification exhausts all retries.
+pub fn exhausted_note(command: &str, output: &str, attempts: u8) -> String {
+    let banner = exhausted_banner(command, attempts);
+    let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+    format!(
+        "Verification retries are exhausted. Lead your final reply with `{banner}` \
+         and summarize the unresolved failure cleanly without claiming verification passed.\n\
+         Command: `{command}`\n\
+         Last failure output:\n```\n{clipped}\n```"
+    )
+}
+
+/// Findings card body emitted when coding verification ends exhausted.
+pub fn exhausted_findings_card(command: &str, output: &str, attempts: u8) -> String {
+    let detail = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("verification check failed");
+    let detail = clip_output(detail, 240);
+    let card = nyx_core::findings::Findings {
+        items: vec![nyx_core::findings::Finding {
+            severity: nyx_core::findings::Severity::High,
+            text: format!("Verification failed (`{command}` after {attempts} attempts): {detail}"),
+        }],
+        fixes: Vec::new(),
+    };
+    card.to_body()
+}
+
 /// Returns `true` when `path` is a source code file or build/test manifest.
 pub fn is_code_path(path: &str) -> bool {
     let norm = path.trim().replace('\\', "/").to_ascii_lowercase();
