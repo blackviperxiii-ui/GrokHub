@@ -11632,6 +11632,8 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
 #[test]
 fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
     let dir = workspace("edit-verify-escalate-exhaust");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+    let _online = nyx_core::offline::force_for_thread(false);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
@@ -11644,7 +11646,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
         ToolOutput::err("error[E0308]: mismatched types")
     });
 
-    let script = Script {
+    let script = Arc::new(Script {
         turns: Mutex::new(vec![
             ScriptTurn::calls(
                 vec![call(
@@ -11704,7 +11706,44 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
         seen: Mutex::new(Vec::new()),
         cancel_on_text: false,
         steer: None,
-    };
+    });
+    struct LocalScript(Arc<Script>);
+    impl crate::route::local::LocalRuntime for LocalScript {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "label": labels.first().copied().unwrap_or("routine"),
+                "score": 1.0
+            }))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "noted" }))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.2 }))
+        }
+        fn chat_tools(
+            &self,
+            req: &ResponsesRequest,
+            _: &CancelToken,
+        ) -> Result<crate::TurnOutput, String> {
+            self.0.seen.lock().unwrap().push(req.input.clone());
+            let mut turns = self.0.turns.lock().unwrap();
+            let turn = if turns.is_empty() {
+                ScriptTurn::text("")
+            } else {
+                turns.remove(0)
+            };
+            Ok(crate::TurnOutput {
+                text: turn.text,
+                calls: turn.calls,
+                usage: turn.usage,
+                truncated: turn.truncated,
+                ..Default::default()
+            })
+        }
+    }
+    let _local =
+        crate::route::local::ForceOn::with(Some(Arc::new(LocalScript(Arc::clone(&script)))));
     let permits = Answer {
         answer: PermAnswer::Allow,
         asks: AtomicUsize::new(0),
@@ -11713,12 +11752,12 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
     let mut events = Vec::new();
     let out = run_loop(
         &LoopIn {
-            client: &script,
+            client: script.as_ref(),
             workspace: &dir,
             model: "local:qwen3-coder:30b",
             effort: None,
             system: "",
-            conversation_id: "",
+            conversation_id: "edit-verify-escalate-exhaust",
             depth: 0,
             max_turns: 20,
             usage_base: Usage::default(),
@@ -11741,10 +11780,15 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
         None,
         &mut |ev| events.push(ev),
     );
-    assert!(matches!(
+    assert!(
+        matches!(
+            out.stop,
+            StopReason::VerificationExhausted { attempts: 3, .. }
+        ),
+        "unexpected stop: {:?}, calls={}",
         out.stop,
-        StopReason::VerificationExhausted { attempts: 3, .. }
-    ));
+        calls.load(Ordering::SeqCst)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert_eq!(
         events
@@ -11775,6 +11819,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
 #[test]
 fn edit_verify_exhausted_empty_final_reply_preserves_history_and_appends_banner() {
     let dir = workspace("edit-verify-empty-final");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
@@ -11873,6 +11918,7 @@ fn edit_verify_exhausted_empty_final_reply_preserves_history_and_appends_banner(
 #[test]
 fn edit_verify_post_exhaustion_edit_re_verifies_and_accepts_fixed_code() {
     let dir = workspace("edit-verify-post-exhaust-fix");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
