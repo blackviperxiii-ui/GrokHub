@@ -2,10 +2,11 @@
 //! [`SPAN_KEEP_DAYS`] goes, then the oldest files go until the folder fits
 //! [`SPAN_CAP_BYTES`]. A chat's file goes when the chat is deleted
 //! ([`remove_session_spans`]). A file a live run still writes never goes, and
-//! neither do the traces in [`KEPT_TRACES`]: they hold standing choices
-//! ("Don't do this again"), not history. The other system traces that share
-//! the folder (model calls, self-review, model registry, heartbeat) are only
-//! history that nothing reads back as state, so they age out like a chat's.
+//! neither do the traces in [`KEPT_TRACES`]: the app reads them back as
+//! state (the "Don't do this again" choices, and the model-call records that
+//! routing learns sizing, budget and spend from). The other system traces that
+//! share the folder (self-review, model registry, heartbeat) are history that
+//! nothing reads back, so they age out like a chat's.
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use super::proactive::PROACTIVE_TRACE;
 use super::span::span_path;
+use crate::route::cabin::MODEL_TRACE;
 
 /// A span file not written for this many days is removed.
 pub const SPAN_KEEP_DAYS: u64 = 30;
@@ -22,7 +24,7 @@ pub const SPAN_CAP_BYTES: u64 = 1_073_741_824;
 /// The sweep runs once at app start, then once a day.
 pub const SPAN_SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Traces the sweep and a chat delete never remove.
-pub const KEPT_TRACES: &[&str] = &[PROACTIVE_TRACE];
+pub const KEPT_TRACES: &[&str] = &[PROACTIVE_TRACE, MODEL_TRACE];
 
 /// What one sweep did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

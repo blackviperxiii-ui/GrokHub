@@ -89,15 +89,17 @@ fn a_live_run_and_the_kept_traces_never_go() {
     let now = SystemTime::now();
     trace(&dir, "chat-live", 100, 90 * DAY, now);
     trace(&dir, PROACTIVE_TRACE, 100, 90 * DAY, now);
+    trace(&dir, MODEL_TRACE, 100, 90 * DAY, now);
     trace(&dir, "chat-done", 100, 90 * DAY, now);
     let live: HashSet<String> = ["chat-live".to_string()].into();
 
     let swept = sweep_spans(&dir, &live, SPAN_KEEP_DAYS, 0, now);
 
     assert_eq!(swept.removed, 1);
-    assert_eq!(swept.left_bytes, 200);
+    assert_eq!(swept.left_bytes, 300);
     assert!(span_path(&dir, "chat-live").exists());
     assert!(span_path(&dir, PROACTIVE_TRACE).exists());
+    assert!(span_path(&dir, MODEL_TRACE).exists());
     assert!(!span_path(&dir, "chat-done").exists());
     let _ = fs::remove_dir_all(&dir);
 }
