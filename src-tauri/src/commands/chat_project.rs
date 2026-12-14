@@ -10,6 +10,7 @@ use crate::{code_agent, drop_worker, off_main, ShellState};
 
 const CODE_TAB_SESSION: &str =
     "This chat is a Code tab session, so it already works in its own project.";
+const REPLY_RUNNING: &str = "Wait for the reply to finish, then change the project.";
 
 /// The project attached to the chat, with its branch and changed files.
 #[tauri::command]
@@ -73,14 +74,34 @@ pub(crate) async fn chat_project_detach(
     state: State<'_, ShellState>,
     conversation_id: String,
 ) -> Result<(), String> {
-    if state.code_sessions.holds(&conversation_id) {
+    detach_folder(&state, &conversation_id)
+}
+
+/// Refuses a change while the chat is a Code tab session, or while a reply
+/// runs: swapping the worker would cancel that reply mid-turn.
+fn may_change(state: &ShellState, conversation_id: &str) -> Result<(), String> {
+    if state.code_sessions.holds(conversation_id) {
         return Err(CODE_TAB_SESSION.into());
     }
-    chat::detach(&state.config_dir, &conversation_id);
+    let running = state
+        .chats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(conversation_id)
+        .is_some_and(|session| session.busy());
+    if running {
+        return Err(REPLY_RUNNING.into());
+    }
+    Ok(())
+}
+
+fn detach_folder(state: &ShellState, conversation_id: &str) -> Result<(), String> {
+    may_change(state, conversation_id)?;
+    chat::detach(&state.config_dir, conversation_id);
     // The next message starts a worker with the Chat rules again.
-    drop_worker(&state, &conversation_id);
-    code_agent::bind(&state.config_dir, &conversation_id, false);
-    nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, None);
+    drop_worker(state, conversation_id);
+    code_agent::bind(&state.config_dir, conversation_id, false);
+    nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
     Ok(())
 }
 
@@ -89,12 +110,14 @@ pub(crate) fn attach_folder(
     conversation_id: &str,
     folder: &Path,
 ) -> Result<ChatProject, String> {
-    if state.code_sessions.holds(conversation_id) {
-        return Err(CODE_TAB_SESSION.into());
-    }
+    may_change(state, conversation_id)?;
     let folder = chat::attach(&state.config_dir, conversation_id, folder)?;
     // The next message starts a worker with the coding rules and the folder.
     drop_worker(state, conversation_id);
     code_agent::bind_project(&state.config_dir, conversation_id);
     Ok(chat::status(&folder))
 }
+
+#[cfg(test)]
+#[path = "chat_project_tests.rs"]
+mod tests;

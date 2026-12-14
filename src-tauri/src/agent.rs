@@ -1103,6 +1103,11 @@ impl Session {
         self.busy.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_busy(&self, running: bool) {
+        self.busy.store(running, Ordering::SeqCst);
+    }
+
     /// Stops the running prompt. A tool that waits for an answer is cancelled
     /// and does not run.
     pub fn cancel(&self) {

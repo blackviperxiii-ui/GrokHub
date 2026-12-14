@@ -6795,7 +6795,7 @@ mod web_command_tests {
     }
 
     /// The app's state over `dir`, as `run` manages it.
-    fn state_at(dir: &std::path::Path) -> super::ShellState {
+    pub(crate) fn state_at(dir: &std::path::Path) -> super::ShellState {
         use std::collections::HashMap;
         use std::sync::Mutex;
         super::ShellState {

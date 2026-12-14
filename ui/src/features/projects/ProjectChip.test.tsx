@@ -96,11 +96,11 @@ describe("ProjectChip", () => {
 
   it("says why when attaching fails", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.chatProjectAttach).mockRejectedValue(new Error("That folder is open in the Code tab."));
+    vi.mocked(api.chatProjectAttach).mockRejectedValue(new Error("Wait for the reply to finish, then change the project."));
     render(<Harness />);
     await user.click(screen.getByRole("button", { name: CHIP_LABEL }));
     await user.click(await screen.findByRole("menuitem", { name: "demo-repo" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("That folder is open in the Code tab.");
+    expect((await screen.findByRole("alert")).textContent).toBe("Wait for the reply to finish, then change the project.");
   });
 
   it("can't change the project while a reply runs", () => {
