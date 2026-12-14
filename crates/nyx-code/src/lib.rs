@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod activity;
+pub mod chat_merge;
 pub mod chat_push;
 pub mod claude_import;
 pub mod commit;

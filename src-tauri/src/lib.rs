@@ -894,7 +894,7 @@ fn engine_op(
 ) -> Result<Option<slash::Effect>, String> {
     let notice = |text: String| Ok(Some(slash::Effect::Notice { text }));
     // Typed in a Code tab session, the work runs in that session's folder.
-    let own_folder = conversation_id.and_then(|id| state.code_sessions.of(id));
+    let own_folder = conversation_id.and_then(|id| own_folder(state, id));
     // Work started from a scratch chat runs as scratch too: no memory in, none out.
     let scratch = conversation_id.is_some_and(nyx_agent::scratch::is_scratch);
     match op {
@@ -1432,7 +1432,7 @@ pub(crate) async fn chat_turn(
     // reads no more than this when it is sent again.
     turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;
     let files = state.trays.take(&conversation_id, &attachments)?;
-    let own_folder = state.code_sessions.of(&conversation_id);
+    let own_folder = own_folder(state, &conversation_id);
     if files.is_empty() {
         let bench_cwd = own_folder
             .clone()
@@ -1479,8 +1479,14 @@ pub(crate) async fn chat_turn(
     // A Code tab session works in its own project's folder, not the app's.
     // Its agent pushes through the Code tab's push guard and codes with the
     // bundled skills always on.
+    // A Chat with a project attached codes in it the same way, and hands a
+    // merge into a protected branch to the person.
     let coding = own_folder.is_some();
-    code_agent::bind(&state.config_dir, &conversation_id, coding);
+    if coding && !state.code_sessions.holds(&conversation_id) {
+        code_agent::bind_project(&state.config_dir, &conversation_id);
+    } else {
+        code_agent::bind(&state.config_dir, &conversation_id, coding);
+    }
     nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
     if coding {
         let work = own_folder
@@ -2978,8 +2984,17 @@ fn deliver_report(app: &AppHandle, cwd: &Path, chat: &str, text: &str) {
 
 fn workspace_of(state: &ShellState, conversation_id: Option<&str>) -> PathBuf {
     conversation_id
-        .and_then(|id| state.code_sessions.of(id))
+        .and_then(|id| own_folder(state, id))
         .unwrap_or_else(|| workspace(state))
+}
+
+/// The folder a chat works in when it has one of its own: a Code tab
+/// session's folder, else the project attached to it in Chat.
+pub(crate) fn own_folder(state: &ShellState, conversation_id: &str) -> Option<PathBuf> {
+    state
+        .code_sessions
+        .of(conversation_id)
+        .or_else(|| projects::chat::folder(&state.config_dir, conversation_id))
 }
 
 /// What a Home or Objectives read takes from the window or a browser.
@@ -5484,6 +5499,10 @@ pub fn run() {
             commands::code::code_projects,
             commands::code::code_project_open,
             commands::code::code_project_pick,
+            commands::chat_project::chat_project_get,
+            commands::chat_project::chat_project_attach,
+            commands::chat_project::chat_project_pick,
+            commands::chat_project::chat_project_detach,
             commands::code::code_project_new,
             commands::code::code_project_link_remote,
             commands::code::code_project_set_branch,

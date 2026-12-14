@@ -3,6 +3,7 @@
 
 pub(crate) mod channels;
 pub(crate) mod chat_history;
+pub(crate) mod chat_project;
 pub(crate) mod code;
 pub(crate) mod connectors;
 #[cfg(desktop)]
