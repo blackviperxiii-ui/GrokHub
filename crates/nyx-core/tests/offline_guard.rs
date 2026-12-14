@@ -141,6 +141,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/auto_review/routine_git.rs", 2, "routine git verbs list"),
     ("crates/nyx-agent/src/harness/git_words.rs", 11, "push guard's git verb and transport-option lists"),
     ("crates/nyx-code/src/chat_push.rs", 2, "chat push guard's match on the fetch and pull verbs"),
+    ("crates/nyx-code/src/chat_merge.rs", 1, "chat merge guard's list of verbs that merge (merge, pull)"),
     ("crates/nyx-core/src/companion/wardrobe.rs", 1, "tool-title mood word list"),
     ("crates/nyx-agent/src/routine_draft.rs", 1, "saved-step tool label list (web_fetch is \"fetch\")"),
     ("crates/nyx-agent/src/file_checkpoint.rs", 1, "/rewind snapshot's list of git verbs that change the working tree"),

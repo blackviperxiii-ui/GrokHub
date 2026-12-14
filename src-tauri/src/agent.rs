@@ -3451,6 +3451,68 @@ mod tests {
         assert!(!user.contains("### file:mine.txt"), "{user}");
     }
 
+    /// A Chat with a project attached (AC-1) runs the Code-only repo tools
+    /// and commits on its turn path; the same tool in a plain Chat is still
+    /// turned back.
+    #[test]
+    fn a_chat_with_a_project_attached_runs_repo_tools_and_commits() {
+        let (root, config) = (temp_dir("chat-proj-ws"), temp_dir("chat-proj-cfg"));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "user@example.invalid"]);
+        git(&["config", "user.name", "user"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["checkout", "-q", "-b", "feature-x"]);
+        std::fs::write(root.join("notes.txt"), "hello\n").expect("seed");
+
+        let turn = |id: &'static str, tool: &'static str, args: serde_json::Value| {
+            let client = OneTool::new(tool, args);
+            let run = start_as(
+                Who { id, lead: false },
+                PermMode::Always,
+                false,
+                SessionMode::Chat,
+                Arc::clone(&client),
+                &root,
+                &config,
+            );
+            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+            client.tool_output().expect("tool output")
+        };
+
+        let plain = "chat-proj-plain";
+        crate::code_agent::bind(&config, plain, false);
+        let out = turn(plain, "repo_map", serde_json::json!({}));
+        assert!(out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED), "{out}");
+
+        let bound = "chat-proj-bound";
+        crate::projects::chat::attach(&config, bound, &root).expect("attach");
+        crate::code_agent::bind_project(&config, bound);
+        for tool in ["repo_map", "lsp", "merge_work"] {
+            let out = turn(bound, tool, serde_json::json!({}));
+            assert!(
+                !out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED),
+                "{tool}: {out}"
+            );
+        }
+        let out = turn(
+            bound,
+            "run_terminal_command",
+            serde_json::json!({
+                "command": "git add notes.txt && git commit -q -m from-chat && git log -1 --format=%s"
+            }),
+        );
+        assert!(out.contains("from-chat"), "{out}");
+        crate::code_agent::bind(&config, bound, false);
+    }
+
     #[test]
     fn a_personality_rides_after_the_safety_rules() {
         let ws = std::path::Path::new("/tmp");
