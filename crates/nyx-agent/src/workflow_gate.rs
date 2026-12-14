@@ -462,18 +462,10 @@ fn expect_match(expect: &str, output: &str) -> Result<(), String> {
 
 /// Returns the trimmed `git rev-parse HEAD` commit SHA in `cwd`, if available.
 fn git_head_sha(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut cmd = nyx_core::proc_util::command("git");
+    cmd.args(["rev-parse", "HEAD"]).current_dir(cwd);
+    let out = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(5), 256)?;
+    let sha = out.trim().to_string();
     (!sha.is_empty()).then_some(sha)
 }
 

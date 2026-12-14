@@ -664,6 +664,20 @@ gate = { kind = "human", ask = "Notes ready?" }
         Outcome::Finished
     );
     assert_eq!(cards[0].status, BoardStatus::Done);
+
+    // Re-running Build on the SAME artifact SHA B must not reset Test.
+    redo(&mut cards, "w1", 0, NOW + 60).unwrap();
+    let (same_out, same_reset) = record_with_invalidation(
+        &mut cards,
+        "w1",
+        0,
+        pass(GateKind::Command).with_artifact_version("sha-bbb222"),
+        NOW + 70,
+    )
+    .unwrap();
+    assert!(same_reset.is_empty(), "{same_reset:?}");
+    assert_eq!(same_out, Outcome::Finished);
+    assert_eq!(cards[0].status, BoardStatus::Done);
 }
 
 #[test]
@@ -672,7 +686,12 @@ fn ci_green_stale_after_new_push() {
         r#"
 id = "ci"
 name = "CI"
-summary = "Wait for CI on PR head."
+summary = "Build then wait for CI on PR head."
+
+[[step]]
+name = "Build"
+done_when = "Build passes."
+gate = { kind = "command", run = "cargo test" }
 
 [[step]]
 name = "CI"
@@ -691,19 +710,39 @@ gate = { kind = "ci_green", target = "acme/app#12" }
             &mut cards,
             "w1",
             0,
-            pass(GateKind::CiGreen).with_artifact_version("abc123"),
+            pass(GateKind::Command).with_artifact_version("abc123"),
             NOW,
+        )
+        .unwrap(),
+        Outcome::Advanced { next: 1 }
+    );
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            1,
+            pass(GateKind::CiGreen).with_artifact_version("abc123"),
+            NOW + 10,
         )
         .unwrap(),
         Outcome::Finished
     );
     assert_eq!(cards[0].status, BoardStatus::Done);
 
-    let reset = invalidate_stale_for_version(&mut cards, "w1", "def456", NOW + 100).unwrap();
+    redo(&mut cards, "w1", 0, NOW + 50).unwrap();
+    let (outcome, reset) = record_with_invalidation(
+        &mut cards,
+        "w1",
+        0,
+        pass(GateKind::Command).with_artifact_version("def456"),
+        NOW + 100,
+    )
+    .unwrap();
     assert_eq!(reset, vec!["CI".to_string()]);
-    assert_eq!(cards[0].steps[0].status, StepStatus::Doing);
+    assert_eq!(outcome, Outcome::Advanced { next: 1 });
+    assert_eq!(cards[0].steps[1].status, StepStatus::Doing);
     assert_eq!(cards[0].status, BoardStatus::InProgress);
-    assert_eq!(current(&cards[0]), Some(0));
+    assert_eq!(current(&cards[0]), Some(1));
 }
 
 #[test]

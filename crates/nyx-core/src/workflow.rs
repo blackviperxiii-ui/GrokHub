@@ -614,14 +614,32 @@ pub fn done_allowed_for_version(step: &WorkStep, current_version: Option<&str>) 
     ver == cur
 }
 
-fn latest_upstream_version(card: &BoardCard, before_step: usize) -> Option<&str> {
-    card.steps.iter().take(before_step).rev().find_map(|s| {
-        (s.status == StepStatus::Done).then(|| {
-            s.proof
-                .last()
-                .filter(|p| p.verdict == Verdict::Pass)
-                .and_then(|p| p.artifact_version.as_deref())
-        })?
+fn same_version_domain(a: Option<&Gate>, b: Option<&Gate>) -> bool {
+    match (a, b) {
+        (Some(Gate::Command { .. }), Some(Gate::Command { .. })) => true,
+        (Some(Gate::CiGreen { target: t1 }), Some(Gate::CiGreen { target: t2 })) => t1 == t2,
+        (Some(Gate::FileExists { path: p1 }), Some(Gate::FileExists { path: p2 })) => p1 == p2,
+        (
+            Some(Gate::ScreenshotDiff { shot: s1, .. }),
+            Some(Gate::ScreenshotDiff { shot: s2, .. }),
+        ) => s1 == s2,
+        (Some(Gate::Command { .. }), Some(Gate::CiGreen { .. }))
+        | (Some(Gate::CiGreen { .. }), Some(Gate::Command { .. })) => true,
+        _ => false,
+    }
+}
+
+fn latest_upstream_version(card: &BoardCard, step_idx: usize) -> Option<&str> {
+    let target_gate = card.steps.get(step_idx).and_then(|s| s.gate.as_ref());
+    card.steps.iter().take(step_idx).rev().find_map(|s| {
+        (s.status == StepStatus::Done && same_version_domain(s.gate.as_ref(), target_gate)).then(
+            || {
+                s.proof
+                    .last()
+                    .filter(|p| p.verdict == Verdict::Pass)
+                    .and_then(|p| p.artifact_version.as_deref())
+            },
+        )?
     })
 }
 
@@ -635,20 +653,26 @@ fn step_is_stale_for(step: &WorkStep, current_version: &str) -> bool {
         })
 }
 
-/// Resets downstream `Done` steps (`k > from_step`) whose newest passing proof
-/// targets an artifact version other than `current_version`. Returns their names.
+/// Resets downstream `Done` steps (`k > from_step`) when an upstream step produces
+/// a new artifact version (different from `prev_version`), or for steps sharing its
+/// version domain whose proof version differs from `current_version`. Returns their names.
 pub fn invalidate_stale_after(
     card: &mut BoardCard,
     from_step: usize,
     current_version: &str,
+    prev_version: Option<&str>,
 ) -> Vec<String> {
     let cur = current_version.trim();
-    if cur.is_empty() {
+    if cur.is_empty() || prev_version == Some(cur) {
         return Vec::new();
     }
+    let trigger_gate = card.steps.get(from_step).and_then(|s| s.gate.clone());
+    let version_changed = prev_version.is_some();
     let mut reset = Vec::new();
     for s in card.steps.iter_mut().skip(from_step.saturating_add(1)) {
-        if step_is_stale_for(s, cur) {
+        let relevant =
+            version_changed || same_version_domain(trigger_gate.as_ref(), s.gate.as_ref());
+        if relevant && step_is_stale_for(s, cur) {
             s.status = StepStatus::Planned;
             s.attempts = 0;
             s.retry_at_ms = 0;
@@ -657,48 +681,6 @@ pub fn invalidate_stale_after(
         }
     }
     reset
-}
-
-/// Resets any `Done` step whose newest passing proof does not match `current_version`
-/// (for instance when a new PR push invalidates `ci_green`).
-pub fn invalidate_stale_for_version(
-    cards: &mut [BoardCard],
-    id: &str,
-    current_version: &str,
-    now: u64,
-) -> Result<Vec<String>, String> {
-    let cur = current_version.trim();
-    if cur.is_empty() {
-        return Ok(Vec::new());
-    }
-    let i = find(cards, id)?;
-    let mut reset = Vec::new();
-    for s in &mut cards[i].steps {
-        if step_is_stale_for(s, cur) {
-            s.status = StepStatus::Planned;
-            s.attempts = 0;
-            s.retry_at_ms = 0;
-            s.parked_ms = 0;
-            reset.push(s.text.clone());
-        }
-    }
-    if !reset.is_empty() {
-        if cards[i].status == BoardStatus::Done {
-            place_card(cards, id, KanbanColumn::Doing, None, now);
-        }
-        if let Some(next_idx) = current(&cards[i]) {
-            if cards[i].steps[next_idx].status == StepStatus::Planned {
-                cards[i].steps[next_idx].status = StepStatus::Doing;
-            }
-            let next_text = cards[i].steps[next_idx].text.clone();
-            let c = &mut cards[i];
-            let cp = checkpoint(c);
-            cp.next = next_text;
-            cp.at_ms = now;
-        }
-        clean_card(&mut cards[i]);
-    }
-    Ok(reset)
 }
 
 /// Re-open step `step` of card `id` so it runs again against updated work.
@@ -913,6 +895,11 @@ pub fn record_with_invalidation(
     let reason = proof.reason.clone();
     let artifact_version = proof.artifact_version.clone();
     let s = &mut cards[i].steps[step];
+    let prev_pass_version = s
+        .proof
+        .last()
+        .filter(|p| p.verdict == Verdict::Pass)
+        .and_then(|p| p.artifact_version.clone());
     s.attempts = s.attempts.saturating_add(1);
     s.parked_ms = 0;
     s.proof.push(proof);
@@ -928,7 +915,8 @@ pub fn record_with_invalidation(
             s.status = StepStatus::Done;
             s.retry_at_ms = 0;
             if let Some(ref ver) = artifact_version {
-                reset = invalidate_stale_after(&mut cards[i], step, ver);
+                reset =
+                    invalidate_stale_after(&mut cards[i], step, ver, prev_pass_version.as_deref());
             }
             match current(&cards[i]) {
                 Some(next) => {
