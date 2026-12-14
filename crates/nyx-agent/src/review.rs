@@ -518,7 +518,9 @@ impl Run {
             StopReason::Cancelled | StopReason::Halted => {
                 return Err("the review was stopped".into())
             }
-            StopReason::Error(_) => return Err("the review helper failed".into()),
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+                return Err("the review helper failed".into())
+            }
         }
         let body = findings.ok_or("the helper reported no findings")?;
         let card = Findings::parse(body).ok_or("the findings could not be read")?;

@@ -493,7 +493,9 @@ fn deliver(
 /// reply. Runs for every chat event before it reaches the page.
 /// A turn the person stopped (Stop or Halt) gets no "Reply finished" notice.
 pub fn says_finished(stop: &str) -> bool {
-    stop != "cancelled" && stop != crate::agent::HALTED
+    stop != "cancelled"
+        && stop != crate::agent::HALTED
+        && nyx_core::work_chat::verification_exhausted_reason(stop).is_none()
 }
 
 pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
@@ -1069,6 +1071,7 @@ mod tests {
         assert!(says_finished("error"));
         assert!(!says_finished("cancelled"));
         assert!(!says_finished("halted"));
+        assert!(!says_finished("verification_exhausted:cargo test failed"));
     }
 
     #[test]

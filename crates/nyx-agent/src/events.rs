@@ -655,6 +655,11 @@ impl NativeEngine {
                 emit(AcpEvent::Err(message));
                 "error".into()
             }
+            StopReason::VerificationExhausted { command, attempts } => format!(
+                "{}{}",
+                nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX,
+                nyx_core::work_resume::verify_exhausted_blocker(&command, attempts)
+            ),
         };
         let used = crate::compact::estimate_input_tokens(&self.history);
         let dropped = self.watch_turn_cache(&delta, out.compacted);

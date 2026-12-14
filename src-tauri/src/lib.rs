@@ -1625,10 +1625,11 @@ pub(crate) async fn chat_turn(
         if let Some(watcher) = watcher {
             let _ = watcher.join();
         }
-        if stop
-            .as_deref()
-            .is_ok_and(|s| s != agent::HALTED && s != "error")
-        {
+        if stop.as_deref().is_ok_and(|s| {
+            s != agent::HALTED
+                && s != "error"
+                && nyx_core::work_chat::verification_exhausted_reason(s).is_none()
+        }) {
             // A chat's finished checklist moves the XP bar here too.
             let now = nyx_core::now_ms();
             let offset = clock.map_or(0, |c| c.at(now).utc_offset_min());
@@ -1658,7 +1659,13 @@ pub(crate) async fn chat_turn(
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
-            Ok(_) => None,
+            Ok(s) => nyx_core::work_chat::verification_exhausted_reason(s).map(|rest| {
+                if rest.is_empty() {
+                    code_keep::TURN_ERROR
+                } else {
+                    rest
+                }
+            }),
         };
         code_keep::record(&ended_dir, &ended_chat, why);
     }
