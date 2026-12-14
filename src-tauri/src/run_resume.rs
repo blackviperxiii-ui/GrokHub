@@ -285,6 +285,12 @@ pub fn run(
 fn end_of(done: &RunResult) -> RunEnd {
     match done.stop.as_str() {
         "cancelled" | "halted" => RunEnd::Stopped,
+        s if nyx_core::work_chat::verification_exhausted_reason(s).is_some() => {
+            match nyx_core::work_chat::verification_exhausted_reason(s) {
+                Some(reason) if !reason.is_empty() => RunEnd::Failed(reason.to_string()),
+                _ => RunEnd::Failed("verification failed".into()),
+            }
+        }
         _ if done.failed() => RunEnd::Failed(done.error.clone()),
         _ => RunEnd::Done,
     }

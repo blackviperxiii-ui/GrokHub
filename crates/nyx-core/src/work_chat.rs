@@ -136,6 +136,12 @@ pub fn start_queued_chat(
 /// Stop-string prefix sent by the loop when edit verification exhausts retries.
 pub const VERIFICATION_EXHAUSTED_PREFIX: &str = "verification_exhausted:";
 
+/// Extracts the blocker detail when `stop` carries a verification-exhausted prefix.
+pub fn verification_exhausted_reason(stop: &str) -> Option<&str> {
+    stop.strip_prefix(VERIFICATION_EXHAUSTED_PREFIX)
+        .map(str::trim)
+}
+
 /// How a card chat's turn ended, from the engine's stop reason: a halt or a
 /// cancel is a Stop, an error, exhausted verification or `Err` a failure,
 /// anything else done.
@@ -143,16 +149,11 @@ pub fn turn_end(stop: &Result<String, String>) -> RunEnd {
     match stop {
         Ok(s) if s == "halted" || s == "cancelled" => RunEnd::Stopped,
         Ok(s) if s == "error" => RunEnd::Failed("the turn hit an error".into()),
-        Ok(s) if s.starts_with(VERIFICATION_EXHAUSTED_PREFIX) => {
-            let reason = s[VERIFICATION_EXHAUSTED_PREFIX.len()..].trim();
-            let blocker = if reason.is_empty() {
-                "Verification failed.".to_string()
-            } else {
-                reason.to_string()
-            };
-            RunEnd::Failed(blocker)
-        }
-        Ok(_) => RunEnd::Done,
+        Ok(s) => match verification_exhausted_reason(s) {
+            Some("") => RunEnd::Failed("Verification failed.".to_string()),
+            Some(reason) => RunEnd::Failed(reason.to_string()),
+            None => RunEnd::Done,
+        },
         Err(why) => RunEnd::Failed(why.clone()),
     }
 }

@@ -1628,7 +1628,7 @@ pub(crate) async fn chat_turn(
         if stop.as_deref().is_ok_and(|s| {
             s != agent::HALTED
                 && s != "error"
-                && !s.starts_with(nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX)
+                && nyx_core::work_chat::verification_exhausted_reason(s).is_none()
         }) {
             // A chat's finished checklist moves the XP bar here too.
             let now = nyx_core::now_ms();
@@ -1659,16 +1659,13 @@ pub(crate) async fn chat_turn(
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
-            Ok(s) => s
-                .strip_prefix(nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX)
-                .map(|rest| {
-                    let rest = rest.trim();
-                    if rest.is_empty() {
-                        code_keep::TURN_ERROR
-                    } else {
-                        rest
-                    }
-                }),
+            Ok(s) => nyx_core::work_chat::verification_exhausted_reason(s).map(|rest| {
+                if rest.is_empty() {
+                    code_keep::TURN_ERROR
+                } else {
+                    rest
+                }
+            }),
         };
         code_keep::record(&ended_dir, &ended_chat, why);
     }

@@ -146,7 +146,7 @@ pub(super) fn handle_empty_reply(
             ),
         };
         let banner = crate::edit_verify::exhausted_banner(&command, attempts);
-        if !last_assistant.trim_start().starts_with("NOT VERIFIED") {
+        if !last_assistant.trim_start().starts_with(&banner) {
             let trimmed = last_assistant.trim();
             let replacement = if trimmed.is_empty() {
                 banner
