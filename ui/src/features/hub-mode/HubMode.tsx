@@ -16,9 +16,9 @@ export const HUB_MODE_LABEL = "Hub mode for this home";
 export const HUB_MODE_HELP =
   `Lets this PC run your smart-home devices. ${PRODUCT_NAME} checks your network first and works alongside any smart-home hub it finds. Off by default.`;
 export const SHARE_PLAN =
-  `Another smart-home hub is on your network, so ${PRODUCT_NAME} will share your devices with it. Your other app keeps working as before.`;
+  "Another smart-home hub is on your network. Devices you add with a code from that hub's app stay in that app too.";
 export const LEAD_PLAN =
-  `No other smart-home hub was found, so ${PRODUCT_NAME} will run your smart-home devices itself.`;
+  `No other smart-home hub was found on your network. Devices you add here are run by ${PRODUCT_NAME}.`;
 export const SERVICE_LABEL = "Run as a background service";
 export const SERVICE_HELP =
   "Keeps your home automations running when the app is closed. Unlocking a door, opening the garage and turning off the alarm still need you in the app.";
@@ -117,7 +117,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       </p>
       {view.enabled && (
         <>
-          <p className="note" aria-label="What Hub mode will do">
+          <p className="note" aria-label="What the network check found">
             {view.defaultOffer === "join" ? SHARE_PLAN : LEAD_PLAN}
           </p>
           <details className="note">

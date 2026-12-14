@@ -77,7 +77,7 @@ describe("HubMode", () => {
     );
   });
 
-  it("turning on with a hub found says it will share, with no fake choice", async () => {
+  it("turning on with a hub found says so, with no fake choice", async () => {
     const onNote = vi.fn();
     const { container } = render(<HubMode onNote={onNote} />);
     await userEvent.click(await screen.findByRole("switch", { name: HUB_MODE_LABEL }));
@@ -86,10 +86,9 @@ describe("HubMode", () => {
     expect(screen.queryByRole("button", { name: /multi-admin|primary controller/i })).toBeNull();
     expect(screen.getByText(/Matter fabrics on the LAN: AABB/)).not.toBeVisible();
     expect(screen.getByRole("switch", { name: SERVICE_LABEL })).toBeVisible();
-    const shown = [...container.querySelectorAll("p")]
-      .filter((p) => !p.closest("details"))
-      .map((p) => p.textContent ?? "")
-      .join(" ");
+    const visible = container.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll("details").forEach((d) => d.remove());
+    const shown = visible.textContent ?? "";
     expect(shown).not.toMatch(/fabric|commissionable|multi-admin|RCP|--automations/i);
   });
 
