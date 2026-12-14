@@ -4834,7 +4834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_deleted_mid_write_loses_its_span_file_too() {
+    fn a_chat_deleted_while_its_turns_are_written_leaves_no_file_behind() {
         use crate::harness::{append_span, span_path, AccessMode, Span};
         let cfg = crate::harness::test_dir("tomb-spans");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
@@ -4843,17 +4843,21 @@ mod tests {
         let span = Span::soft_allow(id, "click", "{}", "ok", "", AccessMode::Supervised, "x");
         append_span(&cfg, &span).unwrap();
 
-        remove_chat_files(id).unwrap();
+        let writer = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                let _guard = crate::perm::ConfigGuard::set(&cfg);
+                for _ in 0..200 {
+                    record_usage(id, "", "grok-4", &Usage::default(), "included").unwrap();
+                }
+            })
+        };
+        delete_session(id).unwrap();
+        writer.join().unwrap();
+
         assert!(!session_file(id).unwrap().exists());
         assert!(!span_path(&cfg, id).exists());
         assert_eq!(remove_chat_files(id), Ok(()));
-
-        // Every write path that finds its chat deleted mid-write cleans up
-        // through remove_chat_files, so none can leave a span file behind.
-        let src = include_str!("session.rs");
-        let body = &src[..src.find("#[cfg(test)]").unwrap()];
-        assert_eq!(body.matches("remove_chat_files(&id)?;").count(), 6);
-        assert_eq!(body.matches("fs::remove_file(session_file(").count(), 1);
         let _ = fs::remove_dir_all(&cfg);
     }
 
