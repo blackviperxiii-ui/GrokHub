@@ -2,20 +2,36 @@ import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
+import { ErrorCard } from "../page-boundary/ErrorCard";
 import { getMatterBridge, setMatterBridge, type MatterBridgeView } from "./api";
 
 export const BRIDGE_LABEL = "Matter bridge to Apple Home and Google Home";
 export const BRIDGE_HELP =
-  `Optional, off by default. Exposes selected ${PRODUCT_NAME} devices as a Matter bridge. Locks, garage/gate/door covers, and alarms are not offered by default.`;
+  `Optional, off by default. Lets Apple Home and Google Home control the ${PRODUCT_NAME} devices you tick below. Locks, garage doors, gates, doors and alarms start unticked.`;
 
 /** Optional Matter bridge toggle, device picker, certification notice, and QR. */
 export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
   const [view, setView] = useState<MatterBridgeView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getMatterBridge().then(setView, (err) => onNote(errorText(err)));
-  }, [onNote]);
+    let cancelled = false;
+    getMatterBridge().then(
+      (v) => {
+        if (cancelled) return;
+        setView(v);
+        setLoadError(null);
+      },
+      (err) => {
+        if (!cancelled) setLoadError(errorText(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt]);
 
   async function toggleBridge(enabled: boolean) {
     setBusy(true);
@@ -52,7 +68,19 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
     }
   }
 
-  if (!view) return null;
+  if (!view) {
+    return loadError ? (
+      <ErrorCard
+        message={`Couldn't load the Matter bridge. ${loadError}`}
+        label="Matter bridge error"
+        retryLabel="Try again"
+        onRetry={() => {
+          setLoadError(null);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : null;
+  }
 
   return (
     <div className="matter-bridge" role="group" aria-label="Matter bridge">
@@ -75,7 +103,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
                   onChange={(e) => void toggleDevice(dev.id, e.target.checked)}
                 />{" "}
                 {dev.name} ({dev.kind})
-                {!dev.offeredByDefault ? " — not offered by default" : ""}
+                {!dev.offeredByDefault ? ", unticked by default" : ""}
               </label>
             </li>
           ))}

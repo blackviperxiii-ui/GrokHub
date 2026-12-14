@@ -2,6 +2,7 @@ import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useRef, useState } from "react";
 import { Toggle } from "../../Toggle";
+import { ErrorCard } from "../page-boundary/ErrorCard";
 import { MatterBridge } from "./MatterBridge";
 import { ThreadOtbr } from "./ThreadOtbr";
 import {
@@ -13,16 +14,21 @@ import {
 
 export const HUB_MODE_LABEL = "Hub mode for this home";
 export const HUB_MODE_HELP =
-  `When no Matter hub is on the network, ${PRODUCT_NAME} becomes the primary controller. When one exists, it joins as multi-admin. Off by default.`;
+  `Lets this PC run your smart-home devices. ${PRODUCT_NAME} checks your network first and works alongside any smart-home hub it finds. Off by default.`;
+export const SHARE_PLAN =
+  `Another smart-home hub is on your network, so ${PRODUCT_NAME} will share your devices with it. Your other app keeps working as before.`;
+export const LEAD_PLAN =
+  `No other smart-home hub was found, so ${PRODUCT_NAME} will run your smart-home devices itself.`;
 export const SERVICE_LABEL = "Run as a background service";
 export const SERVICE_HELP =
-  "Installs the existing login service that runs with the app closed (`--automations`). Unlock, open garage, and disarm still need someone at the app.";
+  "Keeps your home automations running when the app is closed. Unlocking a door, opening the garage and turning off the alarm still need you in the app.";
 
 /** Settings → Your PC → PC helpers → Hub mode. */
 export function HubMode({ onNote }: { onNote: (text: string) => void }) {
   const [view, setView] = useState<HubModeView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [offer, setOffer] = useState<"join" | "primary">("primary");
   const onNoteRef = useRef(onNote);
 
   useEffect(() => {
@@ -30,21 +36,27 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
   }, [onNote]);
 
   useEffect(() => {
-    getHubMode()
-      .then((v) => {
+    let cancelled = false;
+    getHubMode().then(
+      (v) => {
+        if (cancelled) return;
         setView(v);
-        setOffer(v.defaultOffer === "join" ? "join" : "primary");
+        setLoadError(null);
         if (v.note) onNoteRef.current(v.note);
-      })
-      .catch((err) => onNoteRef.current(errorText(err)));
-  }, []);
+      },
+      (err) => {
+        if (!cancelled) setLoadError(errorText(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt]);
 
   async function flip(enabled: boolean) {
     setBusy(true);
     try {
-      const next = await setHubMode(enabled);
-      setView(next);
-      setOffer(next.defaultOffer === "join" ? "join" : "primary");
+      setView(await setHubMode(enabled));
       onNote(enabled ? "Hub mode on." : "Hub mode off.");
     } catch (err) {
       onNote(errorText(err));
@@ -71,7 +83,6 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
     try {
       const next = await getHubMode();
       setView(next);
-      setOffer(next.defaultOffer === "join" ? "join" : "primary");
       if (next.note) onNote(next.note);
     } catch (err) {
       onNote(errorText(err));
@@ -80,7 +91,19 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
     }
   }
 
-  if (!view) return null;
+  if (!view) {
+    return loadError ? (
+      <ErrorCard
+        message={`Couldn't load Hub mode. ${loadError}`}
+        label="Hub mode error"
+        retryLabel="Try again"
+        onRetry={() => {
+          setLoadError(null);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : null;
+  }
 
   return (
     <div className="hub-mode" role="group" aria-label="Hub mode">
@@ -94,7 +117,11 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
       </p>
       {view.enabled && (
         <>
-          <div className="note" aria-label="Hub detect">
+          <p className="note" aria-label="What Hub mode will do">
+            {view.defaultOffer === "join" ? SHARE_PLAN : LEAD_PLAN}
+          </p>
+          <details className="note">
+            <summary>Network details</summary>
             {view.fabrics.length > 0 ? (
               <p>Matter fabrics on the LAN: {view.fabrics.join(", ")}</p>
             ) : (
@@ -115,27 +142,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
             ) : (
               <p>No Thread RCP dongle detected.</p>
             )}
-          </div>
-          <div className="chip-group" role="group" aria-label="Hub offer">
-            <button
-              type="button"
-              className={offer === "join" ? "active" : undefined}
-              onClick={() => setOffer("join")}
-            >
-              Join as multi-admin
-            </button>
-            <button
-              type="button"
-              className={offer === "primary" ? "active" : undefined}
-              onClick={() => setOffer("primary")}
-            >
-              Become primary controller
-            </button>
-          </div>
-          <p className="note">
-            Default offer from the scan: {view.defaultOffer}
-            {offer !== view.defaultOffer ? ` (you chose ${offer})` : ""}.
-          </p>
+          </details>
           <Toggle
             checked={view.serviceInstalled}
             disabled={busy}
@@ -145,7 +152,7 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
           </Toggle>
           <p className="note">{SERVICE_HELP}</p>
           <button type="button" className="quiet" disabled={busy} onClick={() => void refresh()}>
-            Refresh detect
+            Check the network again
           </button>
           <ThreadOtbr onNote={onNote} />
           <MatterBridge onNote={onNote} />
