@@ -1,0 +1,1 @@
+- Marketplace → Plugins loads the saved or featured plugin catalog by itself when it opens, with Try again if it can't. A plugin with a newer version gets one Update button that brings it back untrusted and off, and Remove now asks first. The catalog link box moved under Other catalogs.
