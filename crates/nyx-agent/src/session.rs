@@ -587,6 +587,7 @@ pub(crate) fn record_turn_with(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
@@ -751,6 +752,7 @@ fn write_compaction(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
@@ -788,6 +790,7 @@ pub fn record_usage(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
@@ -4834,29 +4837,29 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_deleted_while_its_turns_are_written_leaves_no_file_behind() {
+    fn a_write_to_a_deleted_chat_removes_its_span_file() {
         use crate::harness::{append_span, span_path, AccessMode, Span};
         let cfg = crate::harness::test_dir("tomb-spans");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let id = "shell-tomb-spans";
-        say_hi(id);
-        let span = Span::soft_allow(id, "click", "{}", "ok", "", AccessMode::Supervised, "x");
-        append_span(&cfg, &span).unwrap();
-
-        let writer = {
-            let cfg = cfg.clone();
-            std::thread::spawn(move || {
-                let _guard = crate::perm::ConfigGuard::set(&cfg);
-                for _ in 0..200 {
-                    record_usage(id, "", "grok-4", &Usage::default(), "included").unwrap();
-                }
-            })
+        let late_span = || {
+            let span = Span::soft_allow(id, "click", "{}", "ok", "", AccessMode::Supervised, "x");
+            append_span(&cfg, &span).unwrap();
+            assert!(span_path(&cfg, id).exists());
         };
-        delete_session(id).unwrap();
-        writer.join().unwrap();
+        say_hi(id);
+        tombstone(id);
 
-        assert!(!session_file(id).unwrap().exists());
+        late_span();
+        record_usage(id, "", "grok-4", &Usage::default(), "included").unwrap();
         assert!(!span_path(&cfg, id).exists());
+        assert!(!session_file(id).unwrap().exists());
+
+        late_span();
+        say_hi(id);
+        assert!(!span_path(&cfg, id).exists());
+        assert!(!session_file(id).unwrap().exists());
+
         assert_eq!(remove_chat_files(id), Ok(()));
         let _ = fs::remove_dir_all(&cfg);
     }
