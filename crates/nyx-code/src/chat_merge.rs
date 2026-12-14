@@ -16,7 +16,8 @@
 //!   merges, so on a protected branch it is handed over too.
 //!
 //! A command with a part the reader can't follow that names a merge is
-//! handed over as well. Everything else is left to the push guard
+//! handed over as well, and so is a helper's work landing (`merge_work`)
+//! while a protected branch is checked out ([`landing`]). Everything else is left to the push guard
 //! (`crate::chat_push`) and the harness.
 
 use crate::ship::{self, Blocked, CodeShip};
@@ -40,17 +41,28 @@ pub fn onto(branch: &str) -> String {
     )
 }
 
+/// `Some(reason)` when a helper's work would land in `dir` while a
+/// protected branch is checked out there: `merge_work` merges into the
+/// checked-out branch, so on `main` it is the person's call too.
+pub fn landing(dir: &Path, cfg: &CodeShip) -> Option<String> {
+    let branch = ship::current_branch(dir)?;
+    let default = ship::default_branch(dir);
+    is_protected(cfg, &branch, default.as_deref()).then(|| onto(&branch))
+}
+
+fn is_protected(cfg: &CodeShip, branch: &str, default: Option<&str>) -> bool {
+    matches!(
+        ship::protected(cfg, branch, default),
+        Err(Blocked::DefaultBranch | Blocked::Protected)
+    )
+}
+
 /// `Some(reason)` when `command`, run in `dir`, merges into a protected
 /// branch or merges a pull request. `None` lets the command through.
 pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
     let shell = read_shell(command);
     let default = ship::default_branch(dir);
-    let is_protected = |branch: &str| {
-        matches!(
-            ship::protected(cfg, branch, default.as_deref()),
-            Err(Blocked::DefaultBranch | Blocked::Protected)
-        )
-    };
+    let is_protected = |branch: &str| is_protected(cfg, branch, default.as_deref());
     // The branch checked out at each point of the command: what git says now,
     // then whatever a `checkout` or `switch` earlier in the command names.
     // `None` once a switch can't be read.

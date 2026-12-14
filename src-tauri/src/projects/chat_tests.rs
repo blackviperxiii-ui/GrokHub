@@ -201,8 +201,17 @@ fn an_attached_chat_hands_merges_into_main_to_the_person() {
         guard(id, &work, "git merge feature-x"),
         Decision::Refuse(nyx_code::chat_merge::onto("main"))
     );
+    // A helper's work landing on main waits for the person too.
+    assert_eq!(
+        code_guard::apply(id, "merge_work", "{}", &work, None, Decision::Run),
+        Decision::Refuse(nyx_code::chat_merge::onto("main"))
+    );
     git(&work, &["checkout", "-q", "feature-x"]);
     assert_eq!(guard(id, &work, "git merge main"), Decision::Run);
+    assert_eq!(
+        code_guard::apply(id, "merge_work", "{}", &work, None, Decision::Run),
+        Decision::Run
+    );
     // The Code tab's own guard is unchanged: it reads pushes only.
     assert_eq!(
         crate::code_agent::check(

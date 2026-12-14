@@ -24,19 +24,24 @@ export function dirtyText(n: number): string {
 }
 
 /** The chat's attached project, read again when the chat changes and after
- * each reply (the agent may have switched branch or changed files). */
+ * each reply (the agent may have switched branch or changed files). Each
+ * answer is kept with the chat it is for, so another chat's project never
+ * shows, even when an answer comes back after the chat changed. */
 export function useChatProject(conversationId: string, busy: boolean, enabled = true) {
-  const [project, setProject] = useState<ChatProject | null>(null);
-  const [error, setError] = useState("");
+  const [held, setHeld] = useState<{ chat: string; project: ChatProject | null }>({
+    chat: "",
+    project: null,
+  });
+  const [failed, setFailed] = useState({ chat: "", error: "" });
   useEffect(() => {
     if (busy || !enabled) return;
     let cancelled = false;
     chatProjectGet(conversationId).then(
-      (p) => {
-        if (!cancelled) setProject(p);
+      (project) => {
+        if (!cancelled) setHeld({ chat: conversationId, project });
       },
       () => {
-        if (!cancelled) setProject(null);
+        if (!cancelled) setHeld({ chat: conversationId, project: null });
       },
     );
     return () => {
@@ -44,18 +49,19 @@ export function useChatProject(conversationId: string, busy: boolean, enabled = 
     };
   }, [conversationId, busy, enabled]);
   const run = (job: Promise<ChatProject | null | void>, keep: boolean) => {
-    setError("");
+    const chat = conversationId;
+    setFailed({ chat: "", error: "" });
     job.then(
       (p) => {
-        if (p) setProject(p);
-        else if (!keep) setProject(null);
+        if (p) setHeld({ chat, project: p });
+        else if (!keep) setHeld({ chat, project: null });
       },
-      (err) => setError(errorText(err)),
+      (err) => setFailed({ chat, error: errorText(err) }),
     );
   };
   return {
-    project,
-    error,
+    project: enabled && held.chat === conversationId ? held.project : null,
+    error: failed.chat === conversationId ? failed.error : "",
     attach: (path: string) => run(chatProjectAttach(conversationId, path), true),
     pick: () => run(chatProjectPick(conversationId), true),
     detach: () => run(chatProjectDetach(conversationId), false),

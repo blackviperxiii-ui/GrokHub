@@ -155,3 +155,22 @@ fn a_merge_the_reader_cannot_follow_waits() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_merge_in_another_folder_reads_that_folders_branch() {
+    let on_main = repo("c-main", "main");
+    let on_feature = repo("c-feature", "feature-x");
+    let command = format!("git -C {} merge feature-x", on_main.display());
+    assert_eq!(decide(&on_feature, &cfg(), &command), Some(onto("main")));
+    let command = format!("git -C {} merge main", on_feature.display());
+    assert_eq!(decide(&on_main, &cfg(), &command), None);
+}
+
+#[test]
+fn helper_work_lands_on_main_only_with_the_person() {
+    assert_eq!(
+        landing(&repo("land-main", "main"), &cfg()),
+        Some(onto("main"))
+    );
+    assert_eq!(landing(&repo("land-feature", "feature-x"), &cfg()), None);
+}

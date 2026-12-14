@@ -24,8 +24,8 @@ const DEMO: api.ChatProject = {
   isRepo: true,
 };
 
-function Harness({ busy = false }: { busy?: boolean }) {
-  const state = useChatProject("chat-1", busy);
+function Harness({ busy = false, chat = "chat-1" }: { busy?: boolean; chat?: string }) {
+  const state = useChatProject(chat, busy);
   return (
     <>
       <ProjectHeader state={state} />
@@ -106,5 +106,40 @@ describe("ProjectChip", () => {
   it("can't change the project while a reply runs", () => {
     render(<Harness busy />);
     expect((screen.getByRole("button", { name: CHIP_LABEL }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("never shows another chat's project after the chat changes", async () => {
+    vi.mocked(api.chatProjectGet).mockImplementation((id) => Promise.resolve(id === "chat-1" ? DEMO : null));
+    const { rerender } = render(<Harness />);
+    await screen.findByRole("status", { name: "Attached project" });
+    rerender(<Harness chat="chat-2" busy />);
+    expect(screen.queryByRole("status", { name: "Attached project" })).toBeNull();
+    rerender(<Harness chat="chat-2" />);
+    await waitFor(() => expect(api.chatProjectGet).toHaveBeenCalledWith("chat-2"));
+    expect(screen.queryByRole("status", { name: "Attached project" })).toBeNull();
+  });
+
+  it("keeps a late attach with the chat it started in", async () => {
+    const user = userEvent.setup();
+    let attached = false;
+    let finish: ((p: api.ChatProject) => void) | undefined;
+    vi.mocked(api.chatProjectGet).mockImplementation((id) =>
+      Promise.resolve(attached && id === "chat-1" ? DEMO : null),
+    );
+    vi.mocked(api.chatProjectAttach).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(<Harness />);
+    await user.click(screen.getByRole("button", { name: CHIP_LABEL }));
+    await user.click(await screen.findByRole("menuitem", { name: "demo-repo" }));
+    rerender(<Harness chat="chat-2" />);
+    attached = true;
+    finish?.(DEMO);
+    await waitFor(() => expect(api.chatProjectGet).toHaveBeenCalledWith("chat-2"));
+    expect(screen.queryByRole("status", { name: "Attached project" })).toBeNull();
+    rerender(<Harness chat="chat-1" />);
+    expect((await screen.findByRole("status", { name: "Attached project" })).textContent).toContain("feature-x");
   });
 });

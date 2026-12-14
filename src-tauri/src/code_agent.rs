@@ -123,6 +123,9 @@ pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     code_guard::set_chat_only(conversation_id, !coding);
 }
 
+/// The tools that land a helper's work in the checked-out branch.
+const MERGE_TOOLS: &[&str] = &["merge_work", "merge_subagent_work"];
+
 /// What the merge guard says about one tool call from a Chat with a project
 /// attached: `Some(Refuse)` when it merges into a protected branch or merges
 /// a pull request, which is the person's to do (`nyx_code::chat_merge`).
@@ -132,11 +135,14 @@ pub fn merge_check(
     arguments: &str,
     workspace: &Path,
 ) -> Option<Decision> {
+    let cfg = nyx_code::ship::load_from_shell_json(config_dir);
+    if MERGE_TOOLS.contains(&name) {
+        return nyx_code::chat_merge::landing(workspace, &cfg).map(Decision::Refuse);
+    }
     if !SHELL_TOOLS.contains(&name) {
         return None;
     }
     let command = command_of(arguments)?;
-    let cfg = nyx_code::ship::load_from_shell_json(config_dir);
     nyx_code::chat_merge::decide(workspace, &cfg, &command).map(Decision::Refuse)
 }
 
