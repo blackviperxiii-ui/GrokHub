@@ -73,6 +73,7 @@ fn gemma_12b(tokenizer: Option<String>) -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -97,6 +98,7 @@ fn gemma_e2b() -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
