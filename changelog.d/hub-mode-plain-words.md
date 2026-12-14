@@ -1,0 +1,1 @@
+- Hub mode: removed the "Join as multi-admin / Become primary controller" buttons, which changed nothing. Hub mode now says in plain words what the network check found, keeps the technical scan lines under Network details, and shows Try again when Hub mode, the Matter bridge or Thread fails to load.
