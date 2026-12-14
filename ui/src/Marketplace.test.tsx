@@ -181,7 +181,7 @@ describe("Marketplace plugins", () => {
 
     expect(marketCard("ship-kit").getByText("Installed")).toBeVisible();
     expect(marketCard("ship-kit").queryByRole("button")).toBeNull();
-    expect(marketCard("home-kit").getByText("Update")).toBeVisible();
+    expect(marketCard("home-kit").getByText("Update", { selector: ".badge" })).toBeVisible();
     expect(marketCard("home-kit").getByText(UPDATE_HINT)).toBeVisible();
     expect(marketCard("home-kit").getByRole("button", { name: "Update home-kit" })).toBeEnabled();
     expect(marketCard("deploy-kit").getByText("by Ana")).toBeVisible();
