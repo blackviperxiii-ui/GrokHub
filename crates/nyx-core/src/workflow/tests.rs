@@ -574,3 +574,178 @@ fn a_step_keeps_its_last_three_results() {
     assert_eq!(kept, ["fail 1", "fail 2", "looks right"]);
     assert_eq!(cards[0].steps[1].status, StepStatus::Done);
 }
+
+#[test]
+fn redo_at_new_sha_resets_only_stale_downstream_steps_and_blocks_finish() {
+    let t = parse(
+        r#"
+id = "build-test-notes"
+name = "Build, test, notes"
+summary = "Build and test on current artifact, keep legacy step."
+
+[[step]]
+name = "Build"
+done_when = "Build compiles."
+gate = { kind = "command", run = "cargo build" }
+
+[[step]]
+name = "Test"
+done_when = "Tests pass."
+gate = { kind = "command", run = "cargo test" }
+
+[[step]]
+name = "Notes"
+done_when = "Release notes confirmed."
+gate = { kind = "human", ask = "Notes ready?" }
+"#,
+    )
+    .unwrap();
+    let mut c = BoardCard::new("Fix the tray", "", "");
+    c.id = "w1".into();
+    c.status = BoardStatus::InProgress;
+    let mut cards = vec![c];
+    attach(&mut cards, "w1", &t, &BTreeMap::new(), NOW).unwrap();
+    record(
+        &mut cards,
+        "w1",
+        0,
+        pass(GateKind::Command).with_artifact_version("sha-aaa111"),
+        NOW,
+    )
+    .unwrap();
+    record(
+        &mut cards,
+        "w1",
+        1,
+        pass(GateKind::Command).with_artifact_version("sha-aaa111"),
+        NOW + 10,
+    )
+    .unwrap();
+    assert_eq!(
+        record(&mut cards, "w1", 2, pass(GateKind::Human), NOW + 20).unwrap(),
+        Outcome::Finished
+    );
+    assert_eq!(cards[0].status, BoardStatus::Done);
+
+    // Redo Build at SHA B: Test (versioned SHA A) resets, Notes (unversioned) stays Done.
+    redo(&mut cards, "w1", 0, NOW + 30).unwrap();
+    assert_eq!(cards[0].status, BoardStatus::InProgress);
+    assert_eq!(cards[0].steps[0].status, StepStatus::Doing);
+
+    let (outcome, reset) = record_with_invalidation(
+        &mut cards,
+        "w1",
+        0,
+        pass(GateKind::Command).with_artifact_version("sha-bbb222"),
+        NOW + 40,
+    )
+    .unwrap();
+    assert_eq!(reset, vec!["Test".to_string()]);
+    assert_eq!(outcome, Outcome::Advanced { next: 1 });
+    assert_eq!(cards[0].steps[0].status, StepStatus::Done);
+    assert_eq!(cards[0].steps[1].status, StepStatus::Doing);
+    assert_eq!(cards[0].steps[2].status, StepStatus::Done);
+    assert_ne!(cards[0].status, BoardStatus::Done);
+
+    // Cannot mark Test Done manually while its proof still points to SHA A.
+    let err = mark_done(&mut cards, "w1", 1, NOW + 45).unwrap_err();
+    assert!(err.contains("current artifact"), "{err}");
+
+    // Passing Test at SHA B finishes the card because Notes stayed Done.
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            1,
+            pass(GateKind::Command).with_artifact_version("sha-bbb222"),
+            NOW + 50,
+        )
+        .unwrap(),
+        Outcome::Finished
+    );
+    assert_eq!(cards[0].status, BoardStatus::Done);
+}
+
+#[test]
+fn ci_green_stale_after_new_push() {
+    let t = parse(
+        r#"
+id = "ci"
+name = "CI"
+summary = "Wait for CI on PR head."
+
+[[step]]
+name = "CI"
+done_when = "All checks green."
+gate = { kind = "ci_green", target = "acme/app#12" }
+"#,
+    )
+    .unwrap();
+    let mut c = BoardCard::new("PR CI check", "", "");
+    c.id = "w1".into();
+    c.status = BoardStatus::InProgress;
+    let mut cards = vec![c];
+    attach(&mut cards, "w1", &t, &BTreeMap::new(), NOW).unwrap();
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            0,
+            pass(GateKind::CiGreen).with_artifact_version("abc123"),
+            NOW,
+        )
+        .unwrap(),
+        Outcome::Finished
+    );
+    assert_eq!(cards[0].status, BoardStatus::Done);
+
+    let reset = invalidate_stale_for_version(&mut cards, "w1", "def456", NOW + 100).unwrap();
+    assert_eq!(reset, vec!["CI".to_string()]);
+    assert_eq!(cards[0].steps[0].status, StepStatus::Doing);
+    assert_eq!(cards[0].status, BoardStatus::InProgress);
+    assert_eq!(current(&cards[0]), Some(0));
+}
+
+#[test]
+fn legacy_proof_without_artifact_version_loads_and_behaves_as_unversioned() {
+    let legacy_json =
+        r#"{"kind":"command","verdict":"pass","reason":"exit 0","by":"shell","atMs":42}"#;
+    let proof: Proof = serde_json::from_str(legacy_json).expect("legacy proof deserializes");
+    assert_eq!(proof.artifact_version, None);
+    let roundtrip = serde_json::to_string(&proof).expect("serialize");
+    assert!(!roundtrip.contains("artifactVersion"), "{roundtrip}");
+
+    let mut step = crate::WorkStep {
+        text: "Test".into(),
+        status: StepStatus::Done,
+        gate: Some(Gate::Command {
+            run: "cargo test".into(),
+            expect: String::new(),
+            risky: false,
+            stays_up_s: 0,
+        }),
+        proof: vec![proof],
+        ..crate::WorkStep::default()
+    };
+    assert!(done_allowed_for_version(&step, Some("sha-bbb222")));
+
+    // A versioned proof that mismatches current version is refused.
+    step.proof[0].artifact_version = Some("sha-aaa111".into());
+    assert!(!done_allowed_for_version(&step, Some("sha-bbb222")));
+    assert!(done_allowed_for_version(&step, Some("sha-aaa111")));
+}
+
+#[test]
+fn stale_reset_log_text_names_steps_and_reason() {
+    assert_eq!(stale_reset_log_text("Build", "sha-bbb222", &[]), None);
+    assert_eq!(
+        stale_reset_log_text(
+            "Build",
+            "0123456789abcdef",
+            &["Test".into(), "Deploy".into()],
+        ),
+        Some(
+            "Reset Test, Deploy after Build updated artifact to 0123456789ab (stale proof)".into()
+        )
+    );
+}

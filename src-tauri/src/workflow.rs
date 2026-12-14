@@ -311,9 +311,16 @@ fn run_check(
             let shown = p.clone().clean();
             let line = wf::log_text(&j.name, &shown);
             let reason = shown.reason;
-            let (out, _) =
-                workboard::change(config_dir, |cards| wf::record(cards, id, j.step, p, now))?;
+            let version = shown.artifact_version.clone();
+            let ((out, reset), _) = workboard::change(config_dir, |cards| {
+                wf::record_with_invalidation(cards, id, j.step, p, now)
+            })?;
             log(config_dir, id, now, wf::LOG_KIND, &line);
+            if let Some(reset_line) =
+                wf::stale_reset_log_text(&j.name, version.as_deref().unwrap_or(""), &reset)
+            {
+                log(config_dir, id, now, wf::LOG_KIND, &reset_line);
+            }
             let end = match out {
                 Outcome::Advanced { .. } => CheckEnd::Advanced,
                 Outcome::Finished => CheckEnd::Finished,
