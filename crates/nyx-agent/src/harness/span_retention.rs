@@ -31,7 +31,7 @@ pub const KEPT_TRACES: &[&str] = &[PROACTIVE_TRACE, MODEL_TRACE];
 pub struct SpanSweep {
     pub removed: usize,
     pub freed_bytes: u64,
-    /// Bytes left in `spans/` after the sweep.
+    /// Bytes left in `spans/` after the sweep, not counting [`KEPT_TRACES`].
     pub left_bytes: u64,
 }
 
@@ -50,7 +50,8 @@ fn kept(config_dir: &Path, path: &Path) -> bool {
 
 /// Remove span files untouched for `keep_days`, then the least recently
 /// written ones until `spans/` fits `cap`. Files of the sessions in `live`
-/// and the [`KEPT_TRACES`] stay, though their bytes still count.
+/// and the [`KEPT_TRACES`] stay. A live run's bytes count toward `cap`; the
+/// kept traces' do not, so a large kept file can never push out a fresh chat.
 pub fn sweep_spans(
     config_dir: &Path,
     live: &HashSet<String>,
@@ -71,14 +72,13 @@ pub fn sweep_spans(
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for e in entries.flatten() {
         let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() {
+        let path = e.path();
+        if !meta.is_file() || kept(config_dir, &path) {
             continue;
         }
         total += meta.len();
-        let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("jsonl")
             || live.contains(&e.file_name())
-            || kept(config_dir, &path)
         {
             continue;
         }

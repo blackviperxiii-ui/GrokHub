@@ -96,7 +96,7 @@ fn a_live_run_and_the_kept_traces_never_go() {
     let swept = sweep_spans(&dir, &live, SPAN_KEEP_DAYS, 0, now);
 
     assert_eq!(swept.removed, 1);
-    assert_eq!(swept.left_bytes, 300);
+    assert_eq!(swept.left_bytes, 100);
     assert!(span_path(&dir, "chat-live").exists());
     assert!(span_path(&dir, PROACTIVE_TRACE).exists());
     assert!(span_path(&dir, MODEL_TRACE).exists());
@@ -180,5 +180,27 @@ fn safety_events_and_send_holds_outlive_the_sweep_and_a_chat_delete() {
         "{\"kind\":\"refused\"}\n"
     );
     assert_eq!(fs::read_to_string(&hold).unwrap(), "{}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_kept_trace_past_the_cap_does_not_push_out_a_fresh_chat() {
+    let dir = crate::harness::test_dir("span-ret-kept-cap");
+    let now = SystemTime::now();
+    trace(&dir, MODEL_TRACE, 500, 40 * DAY, now);
+    trace(&dir, "chat-today", 100, Duration::ZERO, now);
+
+    let swept = sweep_spans(&dir, &HashSet::new(), SPAN_KEEP_DAYS, 300, now);
+
+    assert_eq!(
+        swept,
+        SpanSweep {
+            removed: 0,
+            freed_bytes: 0,
+            left_bytes: 100
+        }
+    );
+    assert!(span_path(&dir, MODEL_TRACE).exists());
+    assert!(span_path(&dir, "chat-today").exists());
     let _ = fs::remove_dir_all(&dir);
 }
