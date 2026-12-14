@@ -3484,7 +3484,19 @@ mod tests {
                 &config,
             );
             assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            client.tool_output().expect("tool output")
+            // The chat's history carries earlier turns' outputs: read this one's.
+            let requests = client.requests.lock().expect("requests");
+            requests
+                .last()
+                .expect("a request")
+                .input
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
+                    _ => None,
+                })
+                .expect("tool output")
         };
 
         let plain = "chat-proj-plain";
