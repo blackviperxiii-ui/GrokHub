@@ -1,0 +1,1 @@
+- Chat traces: the tool-step trace files under `spans/` are now removed after 30 days, oldest first once the folder passes 1 GiB, and with their chat when the chat is deleted. A chat that is running keeps its trace, and safety events, send holds and "Don't do this again" choices stay.

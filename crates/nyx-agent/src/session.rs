@@ -602,7 +602,7 @@ pub(crate) fn record_turn_with(
         lines.push(b'\n');
     }
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     append_lines(&id, &lines)?;
@@ -610,7 +610,7 @@ pub(crate) fn record_turn_with(
         let _ = note_title(&id, user_text);
     }
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     bump_history();
@@ -755,7 +755,7 @@ fn write_compaction(
     }
     touch(&id, cwd, model)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     let mut lines = Vec::new();
@@ -770,7 +770,7 @@ fn write_compaction(
     }
     append_lines(&id, &lines)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     bump_history();
@@ -792,12 +792,12 @@ pub fn record_usage(
     }
     touch(&id, cwd, model)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     append_json(&id, &usage_json(usage, meter, None))?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     bump_history();
@@ -1028,7 +1028,32 @@ pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Cancel any run bound to this id, then remove the file.
+/// A deleted chat's session file and its span trace.
+fn remove_chat_files(id: &str) -> Result<(), String> {
+    let _ = fs::remove_file(session_file(id)?);
+    let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), id);
+    Ok(())
+}
+
+/// Every session with a run or a reply going now.
+pub fn live_session_ids() -> HashSet<String> {
+    let mut ids: HashSet<String> = runs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    ids.extend(
+        replying()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .cloned(),
+    );
+    ids
+}
+
+/// Cancel any run bound to this id, then remove the file and its span trace.
 pub fn delete_session(id: &str) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     let path = session_file(&id)?;
@@ -1059,6 +1084,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     if path.is_file() {
         fs::remove_file(&path).map_err(|err| err.to_string())?;
     }
+    let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
     drop(_lock);
     let media = sessions_dir().join(&id);
     if media.is_dir() {
@@ -4750,5 +4776,74 @@ mod tests {
         assert!(!crate::lead::lead_on(id));
         assert_eq!(crate::held::held_secrets(id), Vec::<String>::new());
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    fn say_hi(id: &str) {
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            &Usage::default(),
+            "included",
+            "hi",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn delete_session_takes_its_span_file_and_leaves_safety_records() {
+        use crate::harness::{append_span, span_path, AccessMode, Span};
+        let cfg = crate::harness::test_dir("del-spans");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-del-spans";
+        say_hi(id);
+        for chat in [id, "shell-keep-spans"] {
+            let span = Span::soft_allow(
+                chat,
+                "click",
+                "{}",
+                "ok",
+                "",
+                AccessMode::Supervised,
+                "grok_build",
+            );
+            append_span(&cfg, &span).unwrap();
+        }
+        let events = cfg.join(crate::harness::safety_events::EVENTS_FILE);
+        fs::write(&events, "e\n").unwrap();
+        let holds = cfg.join(crate::harness::send_hold::HOLDS_DIR);
+        fs::create_dir_all(&holds).unwrap();
+        fs::write(holds.join("h.json"), "{}").unwrap();
+
+        delete_session(id).unwrap();
+
+        assert!(!session_file(id).unwrap().exists());
+        assert!(!span_path(&cfg, id).exists());
+        assert!(span_path(&cfg, "shell-keep-spans").exists());
+        assert_eq!(fs::read_to_string(&events).unwrap(), "e\n");
+        assert_eq!(fs::read_to_string(holds.join("h.json")).unwrap(), "{}");
+
+        say_hi("shell-no-spans");
+        assert_eq!(delete_session("shell-no-spans"), Ok(()));
+        assert!(!session_file("shell-no-spans").unwrap().exists());
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn live_session_ids_lists_a_running_session_until_it_ends() {
+        let id = "shell-live-ids";
+        assert!(!live_session_ids().contains(id));
+        let run = attach_run(id, CancelToken::new());
+        assert!(live_session_ids().contains(id));
+        drop(run);
+        assert!(!live_session_ids().contains(id));
+        let reply = mark_replying(id);
+        assert!(live_session_ids().contains(id));
+        drop(reply);
+        assert!(!live_session_ids().contains(id));
     }
 }
