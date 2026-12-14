@@ -89,6 +89,7 @@ fn a_switch_to_main_earlier_in_the_command_counts() {
     for command in [
         "git checkout main && git merge feature-x",
         "git switch main; git merge feature-x",
+        "git checkout -B main && git merge feature-x",
     ] {
         assert_eq!(
             decide(&dir, &cfg(), command),
@@ -173,4 +174,48 @@ fn helper_work_lands_on_main_only_with_the_person() {
         Some(onto("main"))
     );
     assert_eq!(landing(&repo("land-feature", "feature-x"), &cfg()), None);
+}
+
+#[test]
+fn restoring_a_file_on_main_is_not_a_switch() {
+    let dir = repo("restore", "main");
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    for command in [
+        "git checkout README.md && git merge feature-x",
+        "git checkout HEAD README.md; git merge feature-x",
+        "git checkout feature-x README.md && git merge feature-x",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(onto("main")),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switch_that_may_fail_keeps_main_guarded() {
+    let dir = repo("failing-switch", "main");
+    for command in [
+        // No such branch or file: the switch fails and main stays out.
+        "git checkout no-such-thing; git merge feature-x",
+        "git switch no-such-thing; git merge feature-x",
+        // Creating a branch that already exists fails too.
+        "git checkout -b feature-x; git merge beta",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(UNREAD.to_string()),
+            "{command}"
+        );
+    }
+    // A real switch, or a new branch, leaves main behind.
+    for command in [
+        "git checkout feature-x && git merge beta",
+        "git switch -c feature-z && git merge beta",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

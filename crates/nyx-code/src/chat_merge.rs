@@ -90,7 +90,7 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
         if SWITCHES.contains(&verb) {
             // `checkout -- <file>` restores files and keeps the branch.
             if here.is_none() && !call.args.iter().any(|a| a == "--") {
-                onto_branch = switched_to(call.args);
+                onto_branch = switched_to(dir, call.args, onto_branch);
             }
             continue;
         }
@@ -141,24 +141,43 @@ fn git_dir(dir: &Path, options: &[(&str, Option<&str>)]) -> Option<PathBuf> {
         })
 }
 
-/// The branch a `checkout` or `switch` leaves checked out, `None` when it
-/// can't be read from the words.
-fn switched_to(args: &[String]) -> Option<String> {
+/// The branch a `checkout` or `switch` leaves checked out after `current`,
+/// `None` when it can't be told. Only an existing local branch, or one the
+/// command creates, is a switch: `checkout <file>` and `checkout <commit>
+/// <paths>` restore files and keep the branch, and any other word may be a
+/// switch that fails and leaves the branch as it was.
+fn switched_to(dir: &Path, args: &[String], current: Option<String>) -> Option<String> {
     let mut words = args.iter();
-    let mut name = None;
+    let mut names = Vec::new();
     while let Some(word) = words.next() {
         match word.as_str() {
-            "-b" | "-B" | "-c" | "-C" | "--orphan" => return words.next().cloned(),
+            "-B" | "-C" | "--orphan" => return words.next().cloned(),
+            // Creating a branch that already exists fails and stays put.
+            "-b" | "-c" => {
+                let name = words.next()?;
+                return (!name.contains(HIDDEN) && !is_branch(dir, name)).then(|| name.clone());
+            }
             w if w.contains(HIDDEN) => return None,
             w if w.starts_with('-') => {}
-            w => {
-                if name.is_none() {
-                    name = Some(w.to_string());
-                }
-            }
+            w => names.push(w),
         }
     }
-    name
+    match names.as_slice() {
+        [] => current,
+        [name] if is_branch(dir, name) => Some(name.to_string()),
+        [name] if dir.join(name).exists() => current,
+        [_] => None,
+        _ => current,
+    }
+}
+
+/// `name` is a local branch in `dir`.
+fn is_branch(dir: &Path, name: &str) -> bool {
+    let mut git = nyx_core::git_cmd::git();
+    git.args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{name}"))
+        .current_dir(dir);
+    git.output().is_ok_and(|out| out.status.success())
 }
 
 fn finishes(args: &[String]) -> bool {
