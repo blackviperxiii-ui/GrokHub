@@ -33,7 +33,13 @@ vi.mock("./Skills", () => ({
 vi.mock("./Connectors", () => ({ Connectors: () => <div>Connectors list</div> }));
 
 import {
+  CATALOG_FAILED,
   MARKET_EMPTY,
+  MARKET_HINT,
+  OFFICIAL_CATALOG_HINT,
+  OTHER_CATALOG_HINT,
+  OTHER_CATALOGS,
+  REMOVE_DETAIL,
   MARKET_NONE_MATCHED,
   OFFICIAL_CATALOG_LABEL,
   XAI_OFFICIAL_PRESET_ID,
@@ -45,6 +51,7 @@ import {
   UPDATE_HINT,
   compareVersions,
   entryStatus,
+  forgetCatalog,
   filterEntries,
   pageOutcome,
 } from "./Marketplace";
@@ -89,6 +96,12 @@ function entry(over: Partial<PluginEntry> = {}): PluginEntry {
   };
 }
 
+function emptyMarket(): PluginMarket {
+  return { entries: [], page: page([]), read: false };
+}
+
+const SHA = "8b2c4a6491fd388f63f5ec84e8a9e78def592e4f";
+
 function card(name: string) {
   const list = within(screen.getByRole("list", { name: "Installed plugins" }));
   return within(list.getByRole("listitem", { name }));
@@ -101,6 +114,9 @@ function marketCard(name: string) {
 
 beforeEach(() => {
   for (const fn of Object.values(api)) fn.mockReset();
+  forgetCatalog();
+  // The catalog loads by itself once the installed list is up.
+  api.fetchPluginMarket.mockResolvedValue(emptyMarket());
 });
 
 describe("Marketplace", () => {
@@ -167,7 +183,7 @@ describe("Marketplace plugins", () => {
     expect(marketCard("ship-kit").queryByRole("button")).toBeNull();
     expect(marketCard("home-kit").getByText("Update")).toBeVisible();
     expect(marketCard("home-kit").getByText(UPDATE_HINT)).toBeVisible();
-    expect(marketCard("home-kit").queryByRole("button")).toBeNull();
+    expect(marketCard("home-kit").getByRole("button", { name: "Update home-kit" })).toBeEnabled();
     expect(marketCard("deploy-kit").getByText("by Ana")).toBeVisible();
     expect(marketCard("deploy-kit").getByText("Ops")).toBeVisible();
     expect(marketCard("deploy-kit").getByRole("button", { name: "Install deploy-kit" })).toBeEnabled();
@@ -212,12 +228,13 @@ describe("Marketplace plugins", () => {
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
 
-  it("labels plugins a preview and says what to do when empty without auto-fetching featured", async () => {
+  it("labels plugins a preview, says what to do when empty, and loads featured plugins by itself", async () => {
     api.getPlugins.mockResolvedValue(page([]));
     render(<PluginsTab />);
     expect(await screen.findByText("No plugins installed")).toBeVisible();
     expect(screen.getByText(PLUGINS_EMPTY)).toBeVisible();
-    expect(api.fetchPluginMarket).not.toHaveBeenCalled();
+    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(1);
+    expect(api.fetchPluginMarket).toHaveBeenCalledWith(XAI_OFFICIAL_PRESET_ID);
     expect(screen.queryByText(/cabin/)).toBeNull();
     expect(
       screen.getByRole("heading", { name: "Plugins Preview" }),
@@ -233,11 +250,11 @@ describe("Marketplace plugins", () => {
         "Nothing runs on install. New plugins stay off and untrusted until you review them.",
       ),
     ).toBeVisible();
-    expect(
-      screen.getByText(
-        "An https catalog URL. Loading only lists plugins; installing is a separate step.",
-      ),
-    ).toBeVisible();
+    // The catalog link box waits under Other catalogs.
+    expect(screen.getByText(MARKET_HINT)).not.toBeVisible();
+    await userEvent.click(screen.getByText(OTHER_CATALOGS));
+    expect(screen.getByText(MARKET_HINT)).toBeVisible();
+    expect(screen.getByLabelText("Plugin catalog")).toBeVisible();
     expect(screen.queryByText(MARKET_EMPTY)).toBeNull();
   });
 
@@ -303,7 +320,7 @@ describe("Marketplace plugins", () => {
 
   it("says the index has no entries only after a fetch that found none", async () => {
     api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
-    api.fetchPluginMarket.mockResolvedValue({
+    api.fetchPluginMarket.mockResolvedValueOnce(emptyMarket()).mockResolvedValueOnce({
       entries: [],
       page: page([], "0 entries. Nothing was installed.", "https://example.com/index.json"),
       read: true,
@@ -333,6 +350,7 @@ describe("Marketplace plugins", () => {
   it("a fetch that is refused after an empty one drops the empty note", async () => {
     api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
     api.fetchPluginMarket
+      .mockResolvedValueOnce(emptyMarket())
       .mockResolvedValueOnce({
         entries: [],
         page: page([], "0 plugins listed. Nothing was installed.", "https://example.com/index.json"),
@@ -352,6 +370,7 @@ describe("Marketplace plugins", () => {
     api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
     let refuse: (err: Error) => void = () => {};
     api.fetchPluginMarket
+      .mockResolvedValueOnce(emptyMarket())
       .mockResolvedValueOnce({
         entries: [
           {
@@ -371,7 +390,7 @@ describe("Marketplace plugins", () => {
     await userEvent.click(loadCatalog);
     expect(await screen.findByText("Ship helpers")).toBeVisible();
     await userEvent.click(loadCatalog);
-    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(2);
+    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(3);
     expect(screen.getByRole("list", { name: "Marketplace" })).toBeVisible();
     await act(async () => refuse(new Error("Can't reach your computer.")));
     expect(await screen.findByText(/Can't reach your computer\./)).toBeVisible();
@@ -425,6 +444,9 @@ describe("Marketplace plugins", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Turned off ship-kit.");
 
     await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(api.pluginAct).toHaveBeenCalledTimes(3);
+    const ask = within(screen.getByRole("group", { name: "Remove ship-kit?" }));
+    await userEvent.click(ask.getByRole("button", { name: "Remove" }));
     expect(api.pluginAct).toHaveBeenLastCalledWith("ship-kit", "remove");
     expect(screen.getByText(PLUGINS_EMPTY)).toBeVisible();
   });
@@ -637,6 +659,115 @@ describe("Marketplace plugin notes", () => {
     expect(await screen.findByRole("list", { name: "Installed plugins" })).toBeVisible();
     expect(screen.queryByText("Can't read the plugin list.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});
+
+describe("Marketplace featured catalog, Update and Remove", () => {
+  const deployKit = entry({ name: "deploy-kit", description: "Deploy steps", source: "https://example.com/deploy-kit.git" });
+
+  it("shows featured plugins without a click and keeps them for the session", async () => {
+    api.getPlugins.mockResolvedValue(page([row()]));
+    api.fetchPluginMarket.mockResolvedValue({ entries: [deployKit], page: page([row()]), read: true });
+    const first = render(<PluginsTab />);
+    expect(await screen.findByRole("listitem", { name: "deploy-kit" })).toBeVisible();
+    expect(api.fetchPluginMarket).toHaveBeenCalledExactlyOnceWith(XAI_OFFICIAL_PRESET_ID);
+    expect(screen.getByText(OFFICIAL_CATALOG_HINT)).toBeVisible();
+    expect(api.installPlugin).not.toHaveBeenCalled();
+    first.unmount();
+
+    render(<PluginsTab />);
+    await screen.findByRole("list", { name: "Installed plugins" });
+    expect(marketCard("deploy-kit").getByText("Deploy steps")).toBeVisible();
+    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the catalog the user saved instead of the featured one", async () => {
+    api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
+    api.fetchPluginMarket.mockResolvedValue({
+      entries: [deployKit],
+      page: page([], "", "https://example.com/index.json"),
+      read: true,
+    });
+    render(<PluginsTab />);
+    expect(await screen.findByRole("listitem", { name: "deploy-kit" })).toBeVisible();
+    expect(api.fetchPluginMarket).toHaveBeenCalledExactlyOnceWith("https://example.com/index.json");
+    expect(screen.getByText(OTHER_CATALOG_HINT)).toBeVisible();
+  });
+
+  it("says when featured plugins can't load, keeps the installed list usable, and tries again", async () => {
+    api.getPlugins.mockResolvedValue(page([row()]));
+    api.fetchPluginMarket
+      .mockRejectedValueOnce(new Error("Can't reach the internet."))
+      .mockResolvedValueOnce({ entries: [deployKit], page: page([row()]), read: true });
+    render(<PluginsTab />);
+    const alert = within(await screen.findByRole("alert"));
+    expect(alert.getByText(CATALOG_FAILED)).toBeVisible();
+    expect(alert.getByText(/Can't reach the internet\./)).toBeVisible();
+    expect(card("ship-kit").getByRole("button", { name: "Trust" })).toBeEnabled();
+    expect(screen.queryByRole("list", { name: "Marketplace" })).toBeNull();
+
+    await userEvent.click(alert.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "deploy-kit" })).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(2);
+  });
+
+  it("updates a plugin in one step: remove, then install the pinned version, back untrusted and off", async () => {
+    api.getPlugins.mockResolvedValue(page([row({ trusted: true, enabled: true })]));
+    api.fetchPluginMarket.mockResolvedValue({
+      entries: [entry({ version: "1.3.0", sha: SHA })],
+      page: page([row({ trusted: true, enabled: true })]),
+      read: true,
+    });
+    api.pluginAct.mockResolvedValue(page([], "Removed ship-kit."));
+    api.installPlugin.mockResolvedValue(
+      page([row({ version: "1.3.0" })], "Installed ship-kit. It stays off until you trust it."),
+    );
+    render(<PluginsTab />);
+    expect(await screen.findByText(UPDATE_HINT)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Update ship-kit" }));
+
+    expect(api.pluginAct).toHaveBeenCalledExactlyOnceWith("ship-kit", "remove");
+    expect(api.installPlugin).toHaveBeenCalledExactlyOnceWith("https://example.com/ship-kit.git", SHA);
+    expect(api.pluginAct.mock.invocationCallOrder[0]).toBeLessThan(api.installPlugin.mock.invocationCallOrder[0]);
+    expect(card("ship-kit").getByText("Not trusted · off")).toBeVisible();
+    expect(card("ship-kit").getByText("ship-kit 1.3.0")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Updated ship-kit to 1.3.0. It stays off until you trust it again.",
+    );
+    expect(screen.getByRole("status")).toHaveClass("status--ok");
+    expect(marketCard("ship-kit").getByText("Installed")).toBeVisible();
+  });
+
+  it("says the old version is gone and offers Install when the new one fails", async () => {
+    api.getPlugins.mockResolvedValue(page([row()]));
+    api.fetchPluginMarket.mockResolvedValue({
+      entries: [entry({ version: "1.3.0" })],
+      page: page([row()]),
+      read: true,
+    });
+    api.pluginAct.mockResolvedValue(page([], "Removed ship-kit."));
+    api.installPlugin.mockResolvedValue(page([], { ok: false, note: "Clone failed." }));
+    render(<PluginsTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Update ship-kit" }));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "ship-kit was removed, but the new version didn't install: Clone failed. Press Install to try again.",
+    );
+    expect(screen.getByRole("status")).toHaveClass("status--error");
+    expect(marketCard("ship-kit").getByRole("button", { name: "Install ship-kit" })).toBeEnabled();
+  });
+
+  it("asks before Remove, and Keep sends nothing", async () => {
+    api.getPlugins.mockResolvedValue(page([row({ trusted: true })]));
+    render(<PluginsTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Remove" }));
+    const ask = within(screen.getByRole("group", { name: "Remove ship-kit?" }));
+    expect(ask.getByText(REMOVE_DETAIL)).toBeVisible();
+    await userEvent.click(ask.getByRole("button", { name: "Keep" }));
+    expect(api.pluginAct).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: "Remove ship-kit?" })).toBeNull();
+    expect(card("ship-kit").getByText("Trusted · off")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
   });
 });
 
