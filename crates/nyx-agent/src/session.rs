@@ -4834,6 +4834,30 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_deleted_mid_write_loses_its_span_file_too() {
+        use crate::harness::{append_span, span_path, AccessMode, Span};
+        let cfg = crate::harness::test_dir("tomb-spans");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-tomb-spans";
+        say_hi(id);
+        let span = Span::soft_allow(id, "click", "{}", "ok", "", AccessMode::Supervised, "x");
+        append_span(&cfg, &span).unwrap();
+
+        remove_chat_files(id).unwrap();
+        assert!(!session_file(id).unwrap().exists());
+        assert!(!span_path(&cfg, id).exists());
+        assert_eq!(remove_chat_files(id), Ok(()));
+
+        // Every write path that finds its chat deleted mid-write cleans up
+        // through remove_chat_files, so none can leave a span file behind.
+        let src = include_str!("session.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(body.matches("remove_chat_files(&id)?;").count(), 6);
+        assert_eq!(body.matches("fs::remove_file(session_file(").count(), 1);
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
     fn live_session_ids_lists_a_running_session_until_it_ends() {
         let id = "shell-live-ids";
         assert!(!live_session_ids().contains(id));

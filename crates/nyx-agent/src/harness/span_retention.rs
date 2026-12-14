@@ -3,7 +3,9 @@
 //! [`SPAN_CAP_BYTES`]. A chat's file goes when the chat is deleted
 //! ([`remove_session_spans`]). A file a live run still writes never goes, and
 //! neither do the traces in [`KEPT_TRACES`]: they hold standing choices
-//! ("Don't do this again"), not history.
+//! ("Don't do this again"), not history. The other system traces that share
+//! the folder (model calls, self-review, model registry, heartbeat) are only
+//! history that nothing reads back as state, so they age out like a chat's.
 
 use std::collections::HashSet;
 use std::fs;
