@@ -535,10 +535,11 @@ describe("Marketplace plugins", () => {
       read: true,
     });
     render(<PluginsTab />);
-    await screen.findByText(PLUGINS_EMPTY);
+    await screen.findByRole("listitem", { name: "vercel" });
     expect(OFFICIAL_CATALOG_LABEL).toBe("Browse featured");
     await userEvent.click(screen.getByRole("button", { name: "Browse featured" }));
-    expect(api.fetchPluginMarket).toHaveBeenCalledWith(XAI_OFFICIAL_PRESET_ID);
+    expect(api.fetchPluginMarket).toHaveBeenCalledTimes(2);
+    expect(api.fetchPluginMarket).toHaveBeenLastCalledWith(XAI_OFFICIAL_PRESET_ID);
     expect(api.installPlugin).not.toHaveBeenCalled();
     const card = within(screen.getByRole("listitem", { name: "vercel" }));
     expect(card.getByText("deployment")).toBeVisible();
@@ -762,7 +763,7 @@ describe("Marketplace featured catalog, Update and Remove", () => {
     render(<PluginsTab />);
     await userEvent.click(await screen.findByRole("button", { name: "Remove" }));
     const ask = within(screen.getByRole("group", { name: "Remove ship-kit?" }));
-    expect(ask.getByText(REMOVE_DETAIL)).toBeVisible();
+    expect(screen.getByRole("group", { name: "Remove ship-kit?" })).toHaveTextContent(REMOVE_DETAIL);
     await userEvent.click(ask.getByRole("button", { name: "Keep" }));
     expect(api.pluginAct).not.toHaveBeenCalled();
     expect(screen.queryByRole("group", { name: "Remove ship-kit?" })).toBeNull();

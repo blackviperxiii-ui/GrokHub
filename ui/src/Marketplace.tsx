@@ -73,7 +73,8 @@ export function forgetCatalog() {
 
 /** What an Update reports: the new version, or that the old one is gone and Install brings it back. */
 function updateResult(entry: PluginEntry, done: PluginPage, failure?: string): PluginPage {
-  const note = failure ?? (done.result?.ok ? null : done.result?.note || done.note || "Install failed.");
+  const outcome = pageOutcome(done);
+  const note = failure ?? (outcome && !outcome.ok ? outcome.note : null);
   return {
     ...done,
     result: note
@@ -207,6 +208,8 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const autoTried = useRef(sessionCatalog !== null);
+  /** Counts catalog loads, so only the newest one fills the list. */
+  const catalogSeq = useRef(0);
   /** The plugin whose Remove waits for a yes. */
   const [confirming, setConfirming] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -221,7 +224,8 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
     setFetched(market.read);
     setShownUrl(market.page.marketUrl);
     setCatalogError("");
-    rememberCatalog(market);
+    // Only a catalog that read cleanly is kept, so a failed load is tried again next visit.
+    rememberCatalog(market.read && pageOutcome(market.page)?.ok !== false ? market : null);
   }
 
   function dropCatalog() {
@@ -238,10 +242,12 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   }
 
   async function loadCatalog(url: string) {
+    const mine = ++catalogSeq.current;
     setCatalogLoading(true);
     setCatalogError("");
     try {
       const market = await fetchPluginMarket(url);
+      if (mine !== catalogSeq.current) return;
       const outcome = pageOutcome(market.page);
       if (outcome && !outcome.ok) {
         dropCatalog();
@@ -250,10 +256,11 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
         showCatalog(market);
       }
     } catch (err) {
+      if (mine !== catalogSeq.current) return;
       dropCatalog();
       setCatalogError(errorText(err));
     } finally {
-      setCatalogLoading(false);
+      if (mine === catalogSeq.current) setCatalogLoading(false);
     }
   }
 
@@ -319,16 +326,19 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   async function fetchList(event: FormEvent, url = marketUrl) {
     event.preventDefault();
     if (busy) return;
+    const mine = ++catalogSeq.current;
+    setCatalogLoading(false);
     setCatalogError("");
     const done = await run(async () => {
       const market = await fetchPluginMarket(url);
+      if (mine !== catalogSeq.current) return market.page;
       showCatalog(market);
       setMarketUrl(market.page.marketUrl);
       return market.page;
     }, "Loading catalog…");
     // A fetch that fails reads nothing, so it never keeps an earlier
     // "empty" or that list's entries. The list stays up while one runs.
-    if (done === null) dropCatalog();
+    if (done === null && mine === catalogSeq.current) dropCatalog();
     setCategory("");
   }
 
@@ -336,6 +346,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
    * comes back untrusted and off like any new install. */
   async function update(entry: PluginEntry) {
     if (busy) return;
+    setConfirming(null);
     await run(async () => {
       const removed = await pluginAct(entry.name, "remove");
       if (removed.result && !removed.result.ok) return removed;
@@ -504,7 +515,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
         </div>
       )}
       {entries.length > 0 && shown.length === 0 && <p className="empty">{MARKET_NONE_MATCHED}</p>}
-      {shown.length > 0 && (
+      {page && shown.length > 0 && (
         <ul className="rows" aria-label="Marketplace">
           {shown.map((entry) => {
             const status = page ? entryStatus(entry, page.rows) : "new";
