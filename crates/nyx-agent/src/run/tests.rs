@@ -11773,6 +11773,196 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
 }
 
 #[test]
+fn edit_verify_exhausted_empty_final_reply_preserves_history_and_appends_banner() {
+    let dir = workspace("edit-verify-empty-final");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+        ToolOutput::err("error[E0425]: broken")
+    });
+
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 1 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 2 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w3",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 3 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("still broken after edits"),
+            ScriptTurn::calls(
+                vec![call("r1", "read_file", r#"{"path":"src/bug.rs"}"#)],
+                Usage::default(),
+            ),
+            ScriptTurn::text(""),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        &dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    assert!(matches!(
+        out.stop,
+        StopReason::VerificationExhausted { attempts: 3, .. }
+    ));
+    assert!(events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let last_item_text = match history.last() {
+        Some(InputItem::Message { role, content }) if role == "assistant" => {
+            content.iter().find_map(|p| match p {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                _ => None,
+            })
+        }
+        other => panic!("expected final assistant message at history tail, got {other:?}"),
+    }
+    .expect("final assistant text");
+    assert!(
+        last_item_text.starts_with("NOT VERIFIED: "),
+        "{last_item_text}"
+    );
+    let earlier_try2_overwritten = history[..history.len() - 1].iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "assistant"
+                    && content.iter().any(|p| matches!(p, ContentPart::InputText(t) if t.starts_with("NOT VERIFIED")))
+        )
+    });
+    assert!(
+        !earlier_try2_overwritten,
+        "earlier assistant messages must not be overwritten when final reply is empty"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_post_exhaustion_edit_re_verifies_and_accepts_fixed_code() {
+    let dir = workspace("edit-verify-post-exhaust-fix");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        if n <= 3 {
+            ToolOutput::err("error[E0425]: broken")
+        } else {
+            ToolOutput::ok("all checks passed")
+        }
+    });
+
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 1 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 2 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w3",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 3 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 3"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w4",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 42 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("fixed now"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        &dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(!events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let final_reply = match history.last() {
+        Some(InputItem::Message { role, content }) if role == "assistant" => {
+            content.iter().find_map(|p| match p {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                _ => None,
+            })
+        }
+        other => panic!("expected final assistant message, got {other:?}"),
+    }
+    .expect("final reply");
+    assert_eq!(final_reply, "fixed now");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
     let dir = workspace("heavy-grounding-repro");
     let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));

@@ -1625,14 +1625,11 @@ pub(crate) async fn chat_turn(
         if let Some(watcher) = watcher {
             let _ = watcher.join();
         }
-        if stop
-            .as_deref()
-            .is_ok_and(|s| {
-                s != agent::HALTED
-                    && s != "error"
-                    && !s.starts_with(nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX)
-            })
-        {
+        if stop.as_deref().is_ok_and(|s| {
+            s != agent::HALTED
+                && s != "error"
+                && !s.starts_with(nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX)
+        }) {
             // A chat's finished checklist moves the XP bar here too.
             let now = nyx_core::now_ms();
             let offset = clock.map_or(0, |c| c.at(now).utc_offset_min());

@@ -88,6 +88,11 @@ impl EditVerifyState {
             self.edited_paths.push(trimmed.to_string());
         }
         self.edit_gen += 1;
+        // A later edit after exhaustion gets one fresh check so a post-exhaustion
+        // fix or steer is verified instead of reporting a stale command/output.
+        if self.attempts >= MAX_ATTEMPTS {
+            self.attempts = MAX_ATTEMPTS - 1;
+        }
     }
 
     /// Records a manual shell command executed by the model during the turn.

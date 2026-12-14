@@ -524,8 +524,8 @@ fn finish(
 ) -> LoopOut {
     if fire {
         let event = match &stop {
-            StopReason::EndTurn => "Stop",
-            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => "StopFailure",
+            StopReason::EndTurn | StopReason::VerificationExhausted { .. } => "Stop",
+            StopReason::Error(_) => "StopFailure",
             StopReason::Cancelled | StopReason::Halted | StopReason::MaxTurns => "StopCancelled",
         };
         let _ = crate::hooks::on_stop(input.conversation_id, input.workspace, event, true);

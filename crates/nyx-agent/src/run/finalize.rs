@@ -153,20 +153,19 @@ pub(super) fn handle_empty_reply(
             } else {
                 format!("{banner}\n\n{trimmed}")
             };
-            drop_failed_draft(history, on_event, last_assistant);
-            on_event(LoopEvent::Text(replacement.clone()));
-            let updated_existing = history
-                .iter_mut()
-                .rev()
-                .find_map(|item| match item {
-                    InputItem::Message { role, content } if role == "assistant" => {
+            let updated_existing = if trimmed.is_empty() {
+                false
+            } else {
+                drop_failed_draft(history, on_event, last_assistant);
+                match history.last_mut() {
+                    Some(InputItem::Message { role, content }) if role == "assistant" => {
                         *content = vec![ContentPart::InputText(replacement.clone())];
-                        Some(true)
+                        true
                     }
-                    InputItem::Message { .. } => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false);
+                    _ => false,
+                }
+            };
+            on_event(LoopEvent::Text(replacement.clone()));
             if !updated_existing {
                 history.push(InputItem::Message {
                     role: "assistant".into(),
