@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -50,17 +51,50 @@ RULES = """## Rules
 """
 
 
+# A GET is safe to repeat, so a transient server error, rate limit or network
+# drop gets a few more tries; writes (POST/PATCH) run once and fail loudly.
+GET_ATTEMPTS = 4
+BACKOFF_SECONDS = (2, 4, 8)
+MAX_RETRY_AFTER = 60
+sleep = time.sleep  # tests replace this
+
+
+def retry_delay(e, attempt):
+    """Seconds to wait before retrying a GET that failed with `e`, or None to give up."""
+    if attempt >= GET_ATTEMPTS - 1:
+        return None
+    if isinstance(e, urllib.error.HTTPError):
+        retry_after = e.headers.get("Retry-After", "") if e.headers else ""
+        rate_limited = e.code == 429 or (e.code == 403 and (
+            retry_after or (e.headers and e.headers.get("X-RateLimit-Remaining") == "0")))
+        if e.code < 500 and not rate_limited:
+            return None
+        if retry_after.isdigit():
+            return min(int(retry_after), MAX_RETRY_AFTER)
+    return BACKOFF_SECONDS[attempt]
+
+
 def req(url, method="GET", body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None
-    r = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-    if data is not None:
-        r.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(r, timeout=30) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"{method} {url} -> {e.code}: {e.read()[:400]!r}") from None
+    attempt = 0
+    while True:
+        r = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+        if data is not None:
+            r.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                raw = resp.read()
+                return json.loads(raw) if raw else {}
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            delay = retry_delay(e, attempt) if method == "GET" else None
+            if delay is None:
+                if not isinstance(e, urllib.error.HTTPError):
+                    raise
+                tries = f" after {attempt + 1} tries" if attempt else ""
+                raise RuntimeError(f"{method} {url} -> {e.code}{tries}: {e.read()[:400]!r}") from None
+            print(f"{method} {url} failed ({getattr(e, 'code', e)}); retrying in {delay}s")
+            sleep(delay)
+            attempt += 1
 
 
 def notion(path, method="GET", body=None):
