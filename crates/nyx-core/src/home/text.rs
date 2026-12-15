@@ -40,8 +40,6 @@ pub fn gpu_temp_text(temp_c: Option<i32>, thermal: Option<Thermal>) -> TileText 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WeekSpend {
     pub usd: f64,
-    /// Share of the weekly cap, when there is one.
-    pub pct: Option<u8>,
 }
 
 /// Today's tokens, plus this week's spend and the last
@@ -50,18 +48,13 @@ pub struct WeekSpend {
 pub fn usage_text(
     used: u64,
     week: Option<WeekSpend>,
-    week_cap_usd: u32,
     cache_pct: Option<u8>,
     cache_floor_pct: u8,
 ) -> TileText {
     let tone = if used == 0 { Tone::Quiet } else { Tone::Normal };
-    let spend = week.filter(|w| w.usd > 0.0 || w.pct.is_some()).map(|w| {
-        if week_cap_usd > 0 {
-            format!("${:.2} of ${week_cap_usd} this week", w.usd)
-        } else {
-            format!("${:.2} this week", w.usd)
-        }
-    });
+    let spend = week
+        .filter(|w| w.usd > 0.0)
+        .map(|w| format!("${:.2} this week", w.usd));
     let cache = cache_pct.map(|pct| {
         if pct < cache_floor_pct {
             format!("cache {pct}% (low)")
@@ -565,28 +558,19 @@ mod tests {
     }
 
     #[test]
-    fn usage_tile_shows_the_compact_token_count_without_a_cap() {
-        let tile = usage_text(1_234_567, None, 0, None, 50);
+    fn usage_tile_shows_the_compact_token_count_and_weekly_spend() {
+        let tile = usage_text(1_234_567, None, None, 50);
         assert_eq!(tile.big, "1.2M");
         assert_eq!(tile.caption, "Tokens today");
         assert_eq!(tile.detail, None);
         assert_eq!(tile.tone, Tone::Normal);
-        let quiet = usage_text(0, None, 0, None, 50);
+        let quiet = usage_text(0, None, None, 50);
         assert_eq!((quiet.big.as_str(), quiet.tone), ("0", Tone::Quiet));
-        let with_week = usage_text(
-            812_000,
-            Some(WeekSpend {
-                usd: 3.5,
-                pct: Some(14),
-            }),
-            25,
-            Some(40),
-            50,
-        );
+        let with_week = usage_text(812_000, Some(WeekSpend { usd: 3.5 }), Some(40), 50);
         assert_eq!(with_week.big, "812k");
         assert_eq!(
             with_week.detail.as_deref(),
-            Some("$3.50 of $25 this week · cache 40% (low)")
+            Some("$3.50 this week · cache 40% (low)")
         );
     }
 

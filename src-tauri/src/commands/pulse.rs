@@ -125,37 +125,26 @@ pub(crate) async fn pulse_live_current() -> Result<Option<pulse_live::LiveView>,
     pulse_live::current()
 }
 
-/// Start the live checklist: every step runs with no OK asked per step.
+/// The person ticked (or unticked) one row of the live checklist.
 #[tauri::command]
-pub(crate) async fn pulse_live_allow(
+pub(crate) async fn pulse_live_tick(
     state: State<'_, ShellState>,
+    index: usize,
+    done: bool,
 ) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::start(&dir, nyx_core::now_ms())).await?
+    off_main(move || pulse_live::tick(&dir, index, done, nyx_core::now_ms())).await?
 }
 
-/// Kept for the page: no step of a live fix waits for an OK.
+/// Ask Nyx Agent to help: the live fix's words in the card's own chat,
+/// carrying the card. Nothing runs until the person sends it.
 #[tauri::command]
-pub(crate) async fn pulse_live_deny() -> Result<pulse_live::LiveView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    pulse_live::deny()
-}
-
-/// Kept for the page: Start finishes before it returns, so nothing runs.
-#[tauri::command]
-pub(crate) async fn pulse_live_stop() -> Result<pulse_live::LiveView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    pulse_live::stop()
-}
-
-#[tauri::command]
-pub(crate) async fn pulse_live_undo(
-    state: State<'_, ShellState>,
-) -> Result<pulse_live::LiveView, String> {
+pub(crate) async fn pulse_live_ask(state: State<'_, ShellState>) -> Result<pulse::Seed, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::undo(&dir, nyx_core::now_ms())).await?
+    let seed = off_main(move || pulse_live::ask(&dir)).await??;
+    Ok(card_seed(&state, seed))
 }
 
 #[tauri::command]

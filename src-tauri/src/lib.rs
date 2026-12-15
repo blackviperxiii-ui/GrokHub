@@ -1625,10 +1625,11 @@ pub(crate) async fn chat_turn(
         if let Some(watcher) = watcher {
             let _ = watcher.join();
         }
-        if stop
-            .as_deref()
-            .is_ok_and(|s| s != agent::HALTED && s != "error")
-        {
+        if stop.as_deref().is_ok_and(|s| {
+            s != agent::HALTED
+                && s != "error"
+                && nyx_core::work_chat::verification_exhausted_reason(s).is_none()
+        }) {
             // A chat's finished checklist moves the XP bar here too.
             let now = nyx_core::now_ms();
             let offset = clock.map_or(0, |c| c.at(now).utc_offset_min());
@@ -1658,7 +1659,13 @@ pub(crate) async fn chat_turn(
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
-            Ok(_) => None,
+            Ok(s) => nyx_core::work_chat::verification_exhausted_reason(s).map(|rest| {
+                if rest.is_empty() {
+                    code_keep::TURN_ERROR
+                } else {
+                    rest
+                }
+            }),
         };
         code_keep::record(&ended_dir, &ended_chat, why);
     }
@@ -1706,14 +1713,13 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The budget card over the chat box, if one is up: 80% of the week, the
-/// ask at 100% or the upgrade nudge.
+/// The upgrade nudge card over the chat box, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the budget card.
+/// A click on the upgrade nudge card.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
@@ -1724,8 +1730,7 @@ async fn answer_budget_card(
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: this week's spend against the cap and the nudge's facts,
-/// for the budget card.
+/// Every minute: checks the upgrade nudge's facts for the budget card.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
@@ -3263,7 +3268,10 @@ async fn get_wake_word(
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::load(&dir)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 
@@ -3275,7 +3283,10 @@ async fn wake_word_act(
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::act(&dir, act)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 
@@ -3952,10 +3963,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "index")?,
         ))?),
         "pulse_live_current" => out(block_on(commands::pulse::pulse_live_current())?),
-        "pulse_live_allow" => out(block_on(commands::pulse::pulse_live_allow(state))?),
-        "pulse_live_deny" => out(block_on(commands::pulse::pulse_live_deny())?),
-        "pulse_live_stop" => out(block_on(commands::pulse::pulse_live_stop())?),
-        "pulse_live_undo" => out(block_on(commands::pulse::pulse_live_undo(state))?),
+        "pulse_live_tick" => out(block_on(commands::pulse::pulse_live_tick(
+            state,
+            arg(args, "index")?,
+            arg(args, "done")?,
+        ))?),
+        "pulse_live_ask" => out(block_on(commands::pulse::pulse_live_ask(state))?),
         "pulse_live_close" => out(block_on(commands::pulse::pulse_live_close())?),
         "pulse_remind" => out(block_on(commands::pulse::pulse_remind(
             state,
@@ -5614,10 +5627,8 @@ pub fn run() {
             commands::pulse::pulse_offer,
             commands::pulse::pulse_live_open,
             commands::pulse::pulse_live_current,
-            commands::pulse::pulse_live_allow,
-            commands::pulse::pulse_live_deny,
-            commands::pulse::pulse_live_stop,
-            commands::pulse::pulse_live_undo,
+            commands::pulse::pulse_live_tick,
+            commands::pulse::pulse_live_ask,
             commands::pulse::pulse_live_close,
             commands::pulse::pulse_remind,
             commands::pulse::pulse_why,
@@ -5656,12 +5667,10 @@ pub fn run() {
             commands::models::openrouter_sign_in_status,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
-            commands::models::save_ai_spend,
             commands::models::bench_ai_model,
             commands::models::unbench_ai_model,
             commands::models::save_web_search,
             commands::models::save_brave_key,
-            commands::models::revoke_ai_premium,
             commands::models::get_local_ai,
             commands::models::rescan_local_ai,
             commands::models::save_local_ai,

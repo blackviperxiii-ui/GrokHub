@@ -146,10 +146,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "pulse_offer",
     "pulse_live_open",
     "pulse_live_current",
-    "pulse_live_allow",
-    "pulse_live_deny",
-    "pulse_live_stop",
-    "pulse_live_undo",
+    "pulse_live_tick",
+    "pulse_live_ask",
     "pulse_live_close",
     "pulse_remind",
     "pulse_why",
@@ -560,6 +558,19 @@ pub struct WebAccess {
     sent_alerts: Mutex<HashSet<String>>,
 }
 
+/// This device's Tailscale MagicDNS name, when Tailscale runs. Phones have
+/// no Tailscale detection, so Web access there serves its own cert only.
+#[cfg(desktop)]
+fn tailscale_dns_name() -> Option<String> {
+    let ts = crate::fleet_remote::detect_tailscale();
+    ts.running.then_some(ts.self_dns_name).flatten()
+}
+
+#[cfg(mobile)]
+fn tailscale_dns_name() -> Option<String> {
+    None
+}
+
 impl WebAccess {
     pub fn set_companion_port(&self, port: Option<u16>) {
         *self
@@ -740,10 +751,7 @@ impl WebAccess {
                         let ts_cert = if bind.is_loopback() {
                             None
                         } else {
-                            let ts = crate::fleet_remote::detect_tailscale();
-                            ts.running
-                                .then_some(ts.self_dns_name)
-                                .flatten()
+                            tailscale_dns_name()
                                 .map(|s| s.trim().trim_end_matches('.').to_string())
                                 .filter(|s| crate::remote_tls::valid_magic_dns(s))
                                 .and_then(|dns| {
@@ -1793,10 +1801,8 @@ mod tests {
             "pulse_offer",
             "pulse_live_open",
             "pulse_live_current",
-            "pulse_live_allow",
-            "pulse_live_deny",
-            "pulse_live_stop",
-            "pulse_live_undo",
+            "pulse_live_tick",
+            "pulse_live_ask",
             "pulse_live_close",
             "pulse_remind",
             "pulse_why",
@@ -2051,7 +2057,7 @@ mod tests {
             "pulse_done_undo",
             "pulse_done_stop",
             "set_pulse_auto_pause",
-            // Provider keys, grants and spend limits stay on the computer.
+            // Provider keys and grants stay on the computer.
             "get_ai_models",
             "add_ai_provider",
             "start_openrouter_sign_in",
@@ -2060,12 +2066,10 @@ mod tests {
             "openrouter_sign_in_status",
             "allow_ai_provider",
             "remove_ai_provider",
-            "save_ai_spend",
             "bench_ai_model",
             "unbench_ai_model",
             "save_web_search",
             "save_brave_key",
-            "revoke_ai_premium",
             "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
@@ -2117,7 +2121,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 112] = [
+        const REVIEWED: [&str; 110] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2177,13 +2181,11 @@ mod tests {
             "pulse_discuss",
             "pulse_fix",
             "pulse_image",
-            "pulse_live_allow",
+            "pulse_live_ask",
             "pulse_live_close",
             "pulse_live_current",
-            "pulse_live_deny",
             "pulse_live_open",
-            "pulse_live_stop",
-            "pulse_live_undo",
+            "pulse_live_tick",
             "pulse_offer",
             "pulse_remind",
             "pulse_saved",

@@ -33,6 +33,7 @@ import {
   BLOCK,
   captionLine,
   openBrowserMic,
+  LEFT_WINDOW_NOTE,
   PAUSED_NOTE,
   toPcm16,
   useVoiceMode,
@@ -916,6 +917,62 @@ describe("voice banner removal, full teardown on off, and screen-reader announce
       expect(track.stop).toHaveBeenCalledTimes(1);
       unmount();
     }
+  });
+
+  it("keeps listening through the mic permission prompt's blur, then a window change turns it off with a note", async () => {
+    const track = { stop: vi.fn() };
+    let grant = () => {};
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(
+          () => new Promise((resolve) => (grant = () => resolve({ getTracks: () => [track] }))),
+        ),
+      },
+    });
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        sampleRate = 16000;
+        destination = {};
+        createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+        createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+        close = vi.fn(async () => {});
+      },
+    );
+    const notes: string[] = [];
+    const { result, unmount } = renderHook(() => useVoiceMode());
+    result.current.session.handlers(() => {}, (n) => notes.push(n));
+    let starting: Promise<void> = Promise.resolve();
+    await act(async () => {
+      starting = result.current.session.start();
+      await flush();
+    });
+    expect(result.current.state).toBe("listening");
+    // The permission prompt takes focus while the mic is still opening.
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await flush();
+    });
+    await act(async () => {
+      grant();
+      await starting;
+    });
+    expect(result.current.state).toBe("listening");
+    expect(track.stop).not.toHaveBeenCalled();
+    expect(notes).toEqual([]);
+    // With the mic open, leaving the window still tears it all down.
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await flush();
+    });
+    expect(result.current.state).toBe("off");
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(notes).toEqual([LEFT_WINDOW_NOTE]);
+    // A second leave before the listeners go says nothing more.
+    window.dispatchEvent(new Event("blur"));
+    await act(flush);
+    expect(notes).toEqual([LEFT_WINDOW_NOTE]);
+    unmount();
   });
 
   it("stops mic without leak if stop() races in-flight start()", async () => {

@@ -12,6 +12,6 @@ export const APPROVALS: Record<Approvals, { label: string; note: string }> = {
   },
   always: {
     label: "Run everything",
-    note: "Files change and commands run without asking. The rails still hold: spend caps, refusals, Undo and backups.",
+    note: "Files change and commands run without asking. The rails still hold: payment limits, refusals, Undo and backups.",
   },
 };

@@ -1,0 +1,1 @@
+- Router and Settings: finished removing dead in-app spend-cap, price-ceiling, and paid-upgrade gating residue across routing, shell cards, AI models IPC/UI, and `WeekSpend` text formatting while keeping server-quota failover, upgrade nudges, provider billing notes, VRAM budget allocation, and payment safety rails.

@@ -258,19 +258,6 @@ pub fn take_no_route() -> Option<(String, String, String)> {
     NO_ROUTE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// R2b: a premium route a call wanted, not yet asked about (its route key).
-static PREMIUM_ASK: Mutex<Option<String>> = Mutex::new(None);
-
-/// Take the newest premium route a call wanted, for the cabin's hard money card.
-pub fn take_premium_ask() -> Option<String> {
-    PREMIUM_ASK.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
-/// App-side weekly budgets never block chat turns.
-pub fn take_budget_ask() -> bool {
-    false
-}
-
 /// Count this call in its episode's turn; returns the steps so far.
 fn note_step(key: &str, turn: u64) -> u32 {
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -612,11 +599,6 @@ pub struct Decision {
     pub recover: bool,
     /// The class is in the table, so the router's effort is sent.
     pub live: bool,
-    /// R2b: the week's budget used, percent.
-    pub budget_pct: Option<u8>,
-    /// R2b: the budget paused this call (background over its share or at 100%,
-    /// or user-facing work at 100% before you said to go on). The message to return.
-    pub budget_pause: Option<&'static str>,
     /// R3a: the self-tuning mark for the route record (`canary:<id>`, `shadow:<id>`).
     pub tune: Option<String>,
     /// How long each step of this decision took (µs), for the route record.
@@ -635,9 +617,9 @@ impl Decision {
         }
     }
 
-    /// The router found no healthy, included model, or the budget stops it: pause instead of sending.
+    /// The router found no healthy, included model: pause instead of sending.
     pub fn paused(&self) -> bool {
-        self.live && MODEL_LIVE && (self.route.no_route || self.budget_pause.is_some())
+        self.live && MODEL_LIVE && self.route.no_route
     }
 
     /// The router sent this step to the on-device model (R3a; never while the flag is off).
@@ -652,25 +634,19 @@ impl Decision {
 
     /// What a paused call returns.
     pub fn pause_msg(&self) -> &'static str {
-        match self.budget_pause {
-            Some(m) => m,
-            None if self.route.rule_ids.iter().any(|r| r == "local:paused") => {
-                super::local::LOCAL_PAUSED_MSG
-            }
-            None if self.route.rule_ids.iter().any(|r| r == "offline:switch") => {
-                *nyx_core::offline::OFFLINE_MSG
-            }
-            None => *NO_ROUTE_MSG,
+        if self.route.rule_ids.iter().any(|r| r == "local:paused") {
+            super::local::LOCAL_PAUSED_MSG
+        } else if self.route.rule_ids.iter().any(|r| r == "offline:switch") {
+            *nyx_core::offline::OFFLINE_MSG
+        } else {
+            *NO_ROUTE_MSG
         }
     }
 
     /// What a paused call returns, with the reason the device can't take an offline turn.
     pub fn pause_text(&self) -> String {
         let rule = |id: &str| self.route.rule_ids.iter().any(|r| r == id);
-        if self.budget_pause.is_none()
-            && nyx_core::offline::enabled()
-            && rule("offline:local_unavailable")
-        {
+        if nyx_core::offline::enabled() && rule("offline:local_unavailable") {
             let why = super::local::unavailable_reason();
             return format!(
                 "{}: {why}. {}",
@@ -678,31 +654,25 @@ impl Decision {
                 *nyx_core::offline::OFFLINE_MSG
             );
         }
-        if self.budget_pause.is_none()
-            && self
-                .route
-                .rule_ids
-                .iter()
-                .any(|r| r == "offline:local_unavailable")
-        {
+        if rule("offline:local_unavailable") {
             return super::local::offline_pause_text(&super::local::unavailable_reason());
         }
-        if self.budget_pause.is_none() && rule("bench:all_benched") {
+        if rule("bench:all_benched") {
             return "All available models for this step are benched. Tell chat to use a model again or unbench one in Settings → AI models.".to_string();
         }
-        if self.budget_pause.is_none() && rule("voice:no_local") {
+        if rule("voice:no_local") {
             return "Voice routing is set to Local only, and no on-device model is ready. Download one in Settings → Local AI or switch Voice routing to Auto.".to_string();
         }
-        if self.budget_pause.is_none() && rule("code:no_local") {
+        if rule("code:no_local") {
             return "Local models only is on for this project, and no on-device model is ready. Enable Local AI in Settings → Local AI or turn off Local models only in Code → Settings.".to_string();
         }
-        if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
+        if rule("code:local_only:no_coding") {
             return super::local::no_coding_local_fail_reason();
         }
-        if self.budget_pause.is_none() && rule("chat:code_holds_local") {
+        if rule("chat:code_holds_local") {
             return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
         }
-        if self.budget_pause.is_none() && rule("auto:offline_gaming_hold") {
+        if rule("auto:offline_gaming_hold") {
             return super::auto_route::OFFLINE_GAMING_MSG.to_string();
         }
         // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
@@ -813,9 +783,7 @@ fn decide_inspect_inner(
     let (reg, profiles) = snapshot(config_dir);
     let reg = paced(config_dir, reg, now_ms);
     laps.mark("route:snapshot");
-    let settings = spend::spend_settings();
     let user_bench = super::user_bench::load(config_dir);
-    laps.mark("route:week_budget");
     // Inside an agent's turn (pinned to its home), the agent's profile: its
     // tier narrows the pick.
     let agent = nyx_core::agent_team::agent_turn(&crate::perm::config_dir()).map(|(_, p)| p);
@@ -970,8 +938,6 @@ fn decide_inspect_inner(
                 verify_ok,
                 // "That's wrong" or "try again": the next answer starts one rung up.
                 correction: is_correction(call.text) || super::ask::asks_redo(call.text),
-                // App-side budget caps never throttle effort.
-                budget_pct: None,
                 routine,
                 stage,
                 keep_start: super::capabilities::BaselineLane::of(r.class)
@@ -1110,8 +1076,6 @@ fn decide_inspect_inner(
     } else {
         note_step(&class_key, turn)
     };
-    let grants = spend::premium_grants(config_dir);
-    laps.mark("route:premium_grants");
     // R3b: a provider you added only with its key and a grant covering this call's data.
     let providers = if call.providers {
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive))
@@ -1124,10 +1088,8 @@ fn decide_inspect_inner(
         latency.waiting_live = true;
     }
     let spend = Spend {
-        settings,
         latency,
         background: !facing || spend::background_origin(origin),
-        grants,
         providers,
     };
     let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
@@ -1399,7 +1361,6 @@ fn decide_inspect_inner(
     }
     laps.mark("route:shadow");
     let live = POLICY_LIVE && row.is_some();
-    let budget_pause = None;
     // Item 34: between boundaries the segment's first effort is sent again.
     if live
         && !route.no_route
@@ -1425,9 +1386,6 @@ fn decide_inspect_inner(
             turn,
             route.base.as_deref().unwrap_or(&route.model),
         );
-    }
-    if let Some(ask) = &route.premium_ask {
-        *PREMIUM_ASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask.clone());
     }
     // No route answers at all, so nothing is falling back to the device either.
     super::local::note_fallback(
@@ -1467,10 +1425,9 @@ fn decide_inspect_inner(
             failed,
         ));
     }
-    if !route.no_route && budget_pause.is_none() {
+    if !route.no_route {
         note_send(config_dir, &route.model, now_ms);
     }
-    laps.mark("route:budget_check");
     let timing = laps.finish("route:decide");
     Decision {
         route,
@@ -1478,8 +1435,6 @@ fn decide_inspect_inner(
         holdout,
         recover,
         live,
-        budget_pct: None,
-        budget_pause,
         tune: tune_mark,
         timing,
         goal,
@@ -1629,7 +1584,6 @@ pub fn route_record(
             verify: verify.clone(),
             origin: Some(current_origin().as_str().to_string()),
             latency: (!done.batched).then_some(done.latency_ms),
-            budget_pct: decision.budget_pct,
             privacy: route
                 .rule_ids
                 .iter()
@@ -1840,7 +1794,6 @@ pub(crate) fn outage_stand_in(
     let (reg, profiles) = snapshot(config_dir);
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
-        settings: spend::spend_settings(),
         providers,
         ..Spend::default()
     };

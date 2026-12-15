@@ -492,13 +492,20 @@ pub struct Installed {
 
 /// The installed record, only while its entry file and every catalog shard/part are complete.
 pub fn installed(dir: &Path) -> Option<Installed> {
+    installed_in(dir, crate::local_setup::model_by_id)
+}
+
+fn installed_in<'m>(
+    dir: &Path,
+    catalog: impl Fn(&str) -> Option<&'m LocalModel>,
+) -> Option<Installed> {
     let rec: Installed =
         serde_json::from_str(&fs::read_to_string(dir.join(INSTALLED_FILE)).ok()?).ok()?;
     let len = fs::metadata(dir.join(&rec.file)).ok()?.len();
     if len != rec.bytes {
         return None;
     }
-    if crate::local_setup::model_by_id(&rec.id).is_some_and(|m| !complete(dir, m)) {
+    if catalog(&rec.id).is_some_and(|m| !complete(dir, m)) {
         return None;
     }
     Some(rec)
@@ -2491,20 +2498,42 @@ mod tests {
 
     #[test]
     fn installed_returns_none_when_a_catalog_shard_is_missing() {
+        use crate::local_setup::{ModelShard, ShardPlace};
+
         let dir = tmp("installed-incomplete-shard");
         fs::create_dir_all(&dir).unwrap();
-        let m = crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        let shards: &'static [ModelShard] = Box::leak(Box::new([
+            ModelShard {
+                file: "tiny-00001-of-00002.gguf",
+                sha256: "unused",
+                bytes: 7,
+                place: ShardPlace::Mem,
+            },
+            ModelShard {
+                file: "tiny-00002-of-00002.gguf",
+                sha256: "unused",
+                bytes: 5,
+                place: ShardPlace::Disk,
+            },
+        ]));
+        let m = LocalModel {
+            id: "tiny-sharded",
+            file: shards[0].file,
+            shards,
+            ..model()
+        };
+        let catalog = |id: &str| (id == m.id).then_some(&m);
         for s in m.shards {
-            fs::File::create(dir.join(s.file))
-                .unwrap()
-                .set_len(s.bytes)
-                .unwrap();
+            fs::write(dir.join(s.file), vec![0u8; s.bytes as usize]).unwrap();
         }
-        activate(&dir, m).unwrap();
-        assert_eq!(installed(&dir).map(|r| r.id), Some(m.id.to_string()));
+        activate(&dir, &m).unwrap();
+        assert_eq!(
+            installed_in(&dir, catalog).map(|r| r.id),
+            Some("tiny-sharded".to_string())
+        );
         fs::remove_file(dir.join(m.shards[1].file)).unwrap();
         assert!(
-            installed(&dir).is_none(),
+            installed_in(&dir, catalog).is_none(),
             "installed() must require complete() for sharded catalog models"
         );
         let _ = fs::remove_dir_all(dir);

@@ -509,7 +509,6 @@ fn an_expensive_model_routes_directly_without_asking_for_an_ok() {
             "{class}: {:?}",
             r.rule_ids
         );
-        assert!(r.premium_ask.is_none(), "{class}: {:?}", r.rule_ids);
     }
     // The same model actually down: the device is the last resort.
     reg.models.get_mut("grok-4.7").unwrap().state = ModelState::Quarantined;

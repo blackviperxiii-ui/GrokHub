@@ -1,7 +1,6 @@
-//! The router's money surfaces on the shell, as the cabin had them: the
-//! budget cards over the chat box (80% of the week once a week, the ask at
-//! 100%, the upgrade nudge) and Settings → Account's SuperGrok line (how
-//! much room the pool has, or that xAI's plan gate turned the sign-in away).
+//! The router's money surfaces on the shell: the upgrade nudge card over the
+//! chat box and Settings → Account's SuperGrok line (that xAI's plan gate
+//! turned the sign-in away).
 //!
 //! The shell has no path to credits, top-ups or plans: the nudge's details
 //! name grok.com and open nothing.
@@ -10,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use nyx_agent::plan_room;
-use nyx_agent::route::budget::{self, Budget, BudgetNotes, NudgeFacts, NudgeGate};
+use nyx_agent::route::budget::{self, BudgetNotes, NudgeFacts, NudgeGate};
 use nyx_core::model_registry::store::load_registry;
 use serde::Serialize;
 
@@ -45,8 +44,6 @@ pub struct CardView {
 pub struct Answered {
     /// One line for the page.
     pub status: String,
-    /// Open Settings → AI models.
-    pub open_ai_models: bool,
     /// The nudge's details, shown in place.
     pub details: Option<String>,
 }
@@ -90,16 +87,8 @@ pub fn current() -> Option<CardView> {
     c.card.as_ref().map(view)
 }
 
-/// A tally landed: the upgrade nudge when its rule allows. App-side 80%
-/// weekly budget cards are disabled.
-pub fn landed(
-    config_dir: &Path,
-    _b: &Budget,
-    facts: NudgeFacts,
-    gate: NudgeGate,
-    tier: Option<&str>,
-    now: u64,
-) {
+/// A tally landed: the upgrade nudge when its rule allows.
+pub fn landed(config_dir: &Path, facts: NudgeFacts, gate: NudgeGate, tier: Option<&str>, now: u64) {
     let mut c = cards();
     c.facts = facts.clone();
     if c.card.is_some() {
@@ -125,7 +114,6 @@ pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<A
     };
     let said = |status: &str| Answered {
         status: status.to_string(),
-        open_ai_models: false,
         details: None,
     };
     Ok(match (card, primary) {
@@ -145,16 +133,13 @@ pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<A
     })
 }
 
-/// One tally: this week's spend (no cap) and the nudge's facts.
+/// One tally: checks the nudge's facts for the upgrade card.
 pub fn tally(config_dir: &Path, gate: NudgeGate, now: u64) {
     let reg = load_registry(config_dir);
-    let week = budget::load_week(config_dir, &reg, now);
-    let b = Budget::of(&week, reg.entitlement.credential, 0.0);
     let records = budget::read_records(config_dir);
     let facts = budget::nudge_facts(&records, now);
     landed(
         config_dir,
-        &b,
         facts,
         gate,
         reg.entitlement.tier.as_deref(),

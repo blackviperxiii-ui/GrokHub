@@ -188,7 +188,7 @@ describe("the install sheet", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("never confirms from the keyboard, and Cancel writes nothing", async () => {
+  it("shows a click-to-confirm hint when activated from the keyboard, confirms on pointer click, and writes nothing on Cancel", async () => {
     const user = userEvent.setup();
     render(<Drawer />);
     const files = within(await screen.findByRole("region", { name: "Files" }));
@@ -197,10 +197,20 @@ describe("the install sheet", () => {
     // A key press on the button arrives as a click with no pointer.
     fireEvent.click(sheet.getByRole("button", { name: "Install" }), { detail: 0 });
     expect(inst.modsConfirm).not.toHaveBeenCalled();
+    expect(sheet.getByRole("status")).toHaveTextContent(
+      "Click or tap this button to confirm. Keys can't approve changes to game files.",
+    );
     await user.click(sheet.getByRole("button", { name: "Cancel" }));
     expect(inst.modsCancel).toHaveBeenCalledWith(7);
     expect(inst.modsConfirm).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    inst.modsPlanInstall.mockResolvedValueOnce({ ...INSTALL_SHEET, token: 8 });
+    await user.click(files.getByRole("button", { name: "Install" }));
+    const nextSheet = within(await screen.findByRole("dialog"));
+    expect(nextSheet.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.click(nextSheet.getByRole("button", { name: "Install" }), { detail: 1 });
+    await waitFor(() => expect(inst.modsConfirm).toHaveBeenCalledWith(8));
   });
 
   it("a browser file opens the site and waits for the download", async () => {

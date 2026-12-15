@@ -46,6 +46,10 @@ pub struct GgufMeta {
     /// Total bytes of MoE routed-expert tensors (`ffn_*_exps`) in the tensor table;
     /// 0 when absent.
     pub expert_bytes: u64,
+    /// Interval between full-attention layers in hybrid linear/full architectures
+    /// (e.g. `4` for Qwen3.5/Qwen3.6 where every 4th layer keeps full KV cache);
+    /// `0` when all layers use standard attention or `swa_pattern`.
+    pub full_attention_interval: u32,
 }
 
 impl GgufMeta {
@@ -85,7 +89,8 @@ impl GgufMeta {
 
     /// Cached K + V values for `ctx` tokens: each layer's KV heads times its
     /// key and value widths, a full layer at `ctx` and a sliding-window layer
-    /// at `swa_cells` (at most `ctx`).
+    /// at `swa_cells` (at most `ctx`). Hybrid linear/full architectures only
+    /// hold growing KV cache on full-attention layers.
     pub fn kv_values(&self, ctx: u64, swa_cells: u64) -> u64 {
         let max_heads = u64::from(if self.head_count_kv > 0 {
             self.head_count_kv
@@ -97,9 +102,21 @@ impl GgufMeta {
             (0, 0) => width,
             (k, v) => u64::from(if k > 0 { k } else { v }) + u64::from(if v > 0 { v } else { k }),
         };
+        let interval = usize::try_from(self.full_attention_interval).unwrap_or(usize::MAX);
+        let per_layer_zero = self.kv_heads.contains(&0);
         (0..self.block_count as usize)
             .map(|il| {
-                let heads = self.kv_heads.get(il).map_or(max_heads, |h| u64::from(*h));
+                let heads = if let Some(&h) = self.kv_heads.get(il) {
+                    if interval > 0 && !per_layer_zero && (il + 1) % interval != 0 {
+                        0
+                    } else {
+                        u64::from(h)
+                    }
+                } else if interval > 0 && (il + 1) % interval != 0 {
+                    0
+                } else {
+                    max_heads
+                };
                 let swa = self.sliding_window > 0 && self.swa_pattern.get(il) == Some(&true);
                 if swa {
                     heads * swa_width * ctx.min(swa_cells)
@@ -108,6 +125,14 @@ impl GgufMeta {
                 }
             })
             .sum()
+    }
+}
+
+/// Default `full_attention_interval` for hybrid architectures when omitted.
+fn known_full_attention_interval(arch: &str) -> u32 {
+    match arch {
+        "qwen35" | "qwen35moe" | "qwen3next" => 4,
+        _ => 0,
     }
 }
 
@@ -568,6 +593,10 @@ fn parse_inner(
     } else {
         Vec::new()
     };
+    let full_attention_interval = match get("full_attention_interval") {
+        0 => known_full_attention_interval(&arch),
+        n => n,
+    };
     let meta = GgufMeta {
         block_count,
         context_length: get("context_length"),
@@ -590,6 +619,7 @@ fn parse_inner(
         value_length_swa: get("attention.value_length_swa"),
         arch,
         expert_bytes,
+        full_attention_interval,
     };
     Ok(GgufScanInfo {
         meta,
@@ -854,6 +884,7 @@ mod tests {
                 key_length_swa: 0,
                 value_length_swa: 0,
                 expert_bytes: 0,
+                full_attention_interval: 0,
             }
         );
         assert_eq!(
@@ -1236,5 +1267,63 @@ mod tests {
         assert_eq!(meta.file_mb, expected_bytes / (1_024 * 1_024));
         assert_eq!(meta.expert_bytes, 1_024 * 144);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_attention_header_sizes_kv_for_full_layers_only() {
+        // 40 layers, every 4th full attention (10 full layers), 2 KV heads, 256+256 widths.
+        let h = Header::new()
+            .text("general.architecture", "qwen35moe")
+            .u32("qwen35moe.block_count", 40)
+            .u32("qwen35moe.attention.head_count", 16)
+            .u32("qwen35moe.attention.head_count_kv", 2)
+            .u32("qwen35moe.attention.key_length", 256)
+            .u32("qwen35moe.attention.value_length", 256)
+            .u32("qwen35moe.full_attention_interval", 4);
+        let meta = parse_meta(&mut h.bytes().as_slice(), 0).unwrap();
+        assert_eq!(meta.full_attention_interval, 4);
+        // 10 * 2 * (256 + 256) * 32,768 values; at f16 (2 B/value) = 640 MiB (not 2,560 MiB).
+        let values = meta.kv_values(32_768, 0);
+        assert_eq!(values, 10 * 2 * 512 * 32_768);
+        assert_eq!(values * 2 / (1_024 * 1_024), 640);
+
+        // Same calculation when a GGUF omits full_attention_interval on qwen35moe.
+        let implicit = Header::new()
+            .text("general.architecture", "qwen35moe")
+            .u32("qwen35moe.block_count", 40)
+            .u32("qwen35moe.attention.head_count", 16)
+            .u32("qwen35moe.attention.head_count_kv", 2)
+            .u32("qwen35moe.attention.key_length", 256)
+            .u32("qwen35moe.attention.value_length", 256);
+        let implicit_meta = parse_meta(&mut implicit.bytes().as_slice(), 0).unwrap();
+        assert_eq!(implicit_meta.full_attention_interval, 4);
+        assert_eq!(implicit_meta.kv_values(32_768, 0), values);
+
+        // Per-layer head counts with 0 on linear layers also yield 640 MiB at 32K f16.
+        let mut heads = vec![0i32; 40];
+        for i in (3..40).step_by(4) {
+            heads[i] = 2;
+        }
+        let per_layer = Header::new()
+            .text("general.architecture", "qwen35")
+            .u32("qwen35.block_count", 40)
+            .u32("qwen35.attention.head_count", 16)
+            .i32_array("qwen35.attention.head_count_kv", &heads)
+            .u32("qwen35.attention.key_length", 256)
+            .u32("qwen35.attention.value_length", 256);
+        let per_layer_meta = parse_meta(&mut per_layer.bytes().as_slice(), 0).unwrap();
+        assert_eq!(per_layer_meta.kv_values(32_768, 0), values);
+
+        // A dense model of the same width stays at 2,560 MiB.
+        let dense = Header::new()
+            .text("general.architecture", "llama")
+            .u32("llama.block_count", 40)
+            .u32("llama.attention.head_count", 16)
+            .u32("llama.attention.head_count_kv", 2)
+            .u32("llama.attention.key_length", 256)
+            .u32("llama.attention.value_length", 256);
+        let dense_meta = parse_meta(&mut dense.bytes().as_slice(), 0).unwrap();
+        assert_eq!(dense_meta.full_attention_interval, 0);
+        assert_eq!(dense_meta.kv_values(32_768, 0) * 2 / (1_024 * 1_024), 2_560);
     }
 }

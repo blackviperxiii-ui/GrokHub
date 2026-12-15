@@ -190,3 +190,49 @@ fn advance_restarts_a_blocked_workflow() {
     assert_eq!(p.log.last().unwrap().text, "On Test");
     assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::InProgress);
 }
+
+#[test]
+fn redoing_step_at_new_version_logs_stale_reset_reason() {
+    let dir = temp_dir("stale-log");
+    let t = nyx_core::workflow::parse(
+        r#"
+id = "two-file"
+name = "Build and bundle"
+summary = "File proofs bind to content hashes."
+
+[[step]]
+name = "Build"
+done_when = "dist built."
+gate = { kind = "file_exists", path = "dist.bin" }
+
+[[step]]
+name = "Package"
+done_when = "bundle exists."
+gate = { kind = "file_exists", path = "bundle.zip" }
+"#,
+    )
+    .unwrap();
+    workflow_store::save(&dir, t).unwrap();
+    workboard::add(&dir, "Ship binary", "").unwrap();
+    let id = cards(&dir).unwrap()[0].id.clone();
+    attach(&dir, &id, "two-file", &BTreeMap::new(), NOW).unwrap();
+    std::fs::write(dir.join("dist.bin"), b"build-v1").unwrap();
+    std::fs::write(dir.join("bundle.zip"), b"pkg-v1").unwrap();
+
+    assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
+    assert_eq!(check(&dir, &id, None, NOW + 10).end, CheckEnd::Finished);
+
+    // Rebuild dist.bin and redo Build: Package had hash of pkg-v1, which differs from build-v2 hash.
+    std::fs::write(dir.join("dist.bin"), b"build-v2").unwrap();
+    workboard::change(&dir, |cards| wf::redo(cards, &id, 0, NOW + 20)).unwrap();
+    let v = check(&dir, &id, None, NOW + 30);
+    assert_eq!(v.end, CheckEnd::Advanced);
+    assert_eq!(v.pipeline.steps[1].status, StepStatus::Doing);
+    let last_log = v.pipeline.log.last().expect("reset log entry");
+    assert!(
+        last_log
+            .text
+            .starts_with("Reset Package after Build updated artifact to "),
+        "{last_log:?}"
+    );
+}

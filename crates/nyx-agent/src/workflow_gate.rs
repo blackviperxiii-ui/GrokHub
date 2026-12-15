@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use nyx_core::workflow::{Gate, GateKind, Proof, Template, Verdict};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::board_github::{GhCall, GithubCall};
 use crate::harness::{GateOutcome, HardHit, Step, APPROVAL_TTL};
@@ -224,11 +225,11 @@ pub fn run_gate(step: &str, gate: &Gate, ctx: &GateCtx) -> GateRun {
                 0 => COMMAND_TIMEOUT,
                 s => Duration::from_secs(u64::from(*s)),
             };
-            GateRun::Done(command_proof(
-                &run_shell(run, ctx.cwd, timeout),
-                expect,
-                *stays_up_s,
-            ))
+            let mut proof = command_proof(&run_shell(run, ctx.cwd, timeout), expect, *stays_up_s);
+            if let Some(sha) = git_head_sha(ctx.cwd) {
+                proof = proof.with_artifact_version(sha);
+            }
+            GateRun::Done(proof)
         }
         Gate::FileExists { path } => GateRun::Done(file_proof(&resolve(ctx.cwd, path))),
         Gate::CiGreen { target } => ci_green(ctx.github, target),
@@ -459,16 +460,36 @@ fn expect_match(expect: &str, output: &str) -> Result<(), String> {
     }
 }
 
+/// Returns the trimmed `git rev-parse HEAD` commit SHA in `cwd`, if available.
+fn git_head_sha(cwd: &Path) -> Option<String> {
+    let mut cmd = nyx_core::proc_util::command("git");
+    cmd.args(["rev-parse", "HEAD"]).current_dir(cwd);
+    let out = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(5), 256)?;
+    let sha = out.trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// Computes lowercase hex SHA-256 of the file bytes at `path`.
+fn file_sha256(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn file_proof(path: &Path) -> Proof {
     let shown = path.display().to_string();
     if path.exists() {
-        Proof::new(
+        let mut proof = Proof::new(
             GateKind::FileExists,
             Verdict::Pass,
             "the file is there",
             "disk",
         )
-        .with_evidence(vec![shown])
+        .with_evidence(vec![shown]);
+        if let Some(hash) = file_sha256(path) {
+            proof = proof.with_artifact_version(hash);
+        }
+        proof
     } else {
         Proof::new(
             GateKind::FileExists,
@@ -547,12 +568,12 @@ pub fn ci_green(github: &dyn GithubCall, target: &str) -> GateRun {
     match get(format!(
         "/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"
     )) {
-        Ok(v) => ci_proof(&v, target),
+        Ok(v) => ci_proof(&v, target, &sha),
         Err(e) => GateRun::Wait { reason: e },
     }
 }
 
-fn ci_proof(runs: &Value, target: &str) -> GateRun {
+fn ci_proof(runs: &Value, target: &str, head_sha: &str) -> GateRun {
     let list = runs["check_runs"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         return GateRun::Wait {
@@ -603,7 +624,11 @@ fn ci_proof(runs: &Value, target: &str) -> GateRun {
     };
     let mut evidence = vec![target.to_string()];
     evidence.extend(failed.into_iter().take(3));
-    GateRun::Done(proof.with_evidence(evidence))
+    GateRun::Done(
+        proof
+            .with_evidence(evidence)
+            .with_artifact_version(head_sha),
+    )
 }
 
 /// `shot` against `reference`: the share of pixels where any channel moved by
@@ -641,7 +666,7 @@ pub fn screenshot_proof(shot: &Path, reference: &Path, max_diff_pct: u8) -> Proo
     } else {
         Verdict::Fail
     };
-    Proof::new(
+    let mut proof = Proof::new(
         GateKind::ScreenshotDiff,
         verdict,
         &format!("{reason} (at most {max_diff_pct}%)"),
@@ -650,7 +675,11 @@ pub fn screenshot_proof(shot: &Path, reference: &Path, max_diff_pct: u8) -> Proo
     .with_evidence(vec![
         shot.display().to_string(),
         format!("{differ} of {total} pixels"),
-    ])
+    ]);
+    if let Some(hash) = file_sha256(shot) {
+        proof = proof.with_artifact_version(hash);
+    }
+    proof
 }
 
 #[cfg(test)]

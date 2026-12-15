@@ -472,3 +472,100 @@ fn reviewer_and_human_gates_are_not_run_here() {
         GateRun::Refused("This check is run by a reviewer or by you.".into())
     );
 }
+
+#[test]
+fn ci_green_stamps_pr_head_sha_and_new_push_changes_version() {
+    struct PushingGithub {
+        head: Mutex<&'static str>,
+    }
+    impl GithubCall for PushingGithub {
+        fn call(&self, req: &GhCall) -> Result<Value, String> {
+            let head = *self.head.lock().unwrap();
+            if req.path == "/repos/acme/app/pulls/12" {
+                return Ok(json!({ "head": { "sha": head } }));
+            }
+            if req.path == format!("/repos/acme/app/commits/{head}/check-runs?per_page=100") {
+                return Ok(json!({
+                    "check_runs": [{ "name": "ci-gate", "status": "completed", "conclusion": "success" }]
+                }));
+            }
+            Err(format!("unexpected {}", req.path))
+        }
+    }
+    let dir = temp("ci-ver");
+    let gh = PushingGithub {
+        head: Mutex::new("sha-111111"),
+    };
+    let gate = Gate::CiGreen {
+        target: "acme/app#12".into(),
+    };
+    let GateRun::Done(first) = run_gate("CI", &gate, &ctx(&dir, &gh)) else {
+        panic!("expected GateRun::Done");
+    };
+    assert_eq!(first.verdict, Verdict::Pass);
+    assert_eq!(first.artifact_version.as_deref(), Some("sha-111111"));
+
+    *gh.head.lock().unwrap() = "sha-222222";
+    let GateRun::Done(second) = run_gate("CI", &gate, &ctx(&dir, &gh)) else {
+        panic!("expected GateRun::Done after push");
+    };
+    assert_eq!(second.verdict, Verdict::Pass);
+    assert_eq!(second.artifact_version.as_deref(), Some("sha-222222"));
+    assert_ne!(first.artifact_version, second.artifact_version);
+}
+
+#[test]
+fn file_and_command_gates_stamp_artifact_versions() {
+    let dir = temp("artifact-ver");
+    let artifact = dir.join("out.txt");
+    std::fs::write(&artifact, b"v1").unwrap();
+    let p1 = file_proof(&artifact);
+    std::fs::write(&artifact, b"v2").unwrap();
+    let p2 = file_proof(&artifact);
+    let h1 = p1.artifact_version.expect("hash v1");
+    let h2 = p2.artifact_version.expect("hash v2");
+    assert_eq!(h1.len(), 64);
+    assert_ne!(h1, h2);
+
+    // Command gate stamps git HEAD SHA in a git repo.
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+            "-q"
+        ])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let expected_sha = git_head_sha(&dir).expect("git HEAD SHA");
+    let GateRun::Done(cmd_proof) = run_gate(
+        "Echo",
+        &Gate::Command {
+            run: echo_line("ok"),
+            expect: String::new(),
+            risky: false,
+            stays_up_s: 0,
+        },
+        &ctx(&dir, &NoGithub),
+    ) else {
+        panic!("expected command proof");
+    };
+    assert_eq!(cmd_proof.verdict, Verdict::Pass);
+    assert_eq!(
+        cmd_proof.artifact_version.as_deref(),
+        Some(expected_sha.as_str())
+    );
+}
