@@ -45,7 +45,7 @@
 use nyx_core::local_governor::Level;
 use nyx_core::model_registry::probe::DAY_MS;
 use nyx_core::model_registry::quota::{utc_day_key, QuotaLedger};
-use nyx_core::model_registry::{Credential, ModelRecord, Registry, Route};
+use nyx_core::model_registry::{Credential, ModelCard, ModelRecord, Registry, Route};
 
 use super::goal::Goal;
 use super::policy;
@@ -215,11 +215,23 @@ fn unmet_need(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
     None
 }
 
+/// The card [`quality`] and [`speed`] weigh. A local model's registry card
+/// now carries its catalog priors and bench speed for the hybrid router,
+/// but this scorer doesn't weigh them yet: a local card still scores as
+/// unknown, so local picks rank as they did before those scores existed.
+fn weighed_card(rec: &ModelRecord) -> std::borrow::Cow<'_, ModelCard> {
+    if rec.route() == Route::Local {
+        std::borrow::Cow::Owned(ModelCard::default())
+    } else {
+        std::borrow::Cow::Borrowed(&rec.meta.card)
+    }
+}
+
 /// Quality for this task's needs: the card's capability scores weighted
 /// toward what the task asks for. An unknown axis counts as middling —
 /// a model nobody has scored yet is not a bad model.
 fn quality(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
-    let caps = &rec.meta.card.caps;
+    let caps = &weighed_card(rec).caps;
     // chat, code, tools, reasoning, long_context, vision, audio.
     let mut w: [f64; 7] = [1.0, 1.0, 0.6, 0.8, 0.4, 0.2, 0.1];
     if let Some(size) = ctx.size {
@@ -338,7 +350,7 @@ fn is_flagship_lane(lane: &str) -> bool {
 /// Speed: the card's tokens-per-second (a prior until measurement
 /// replaces it), tempered by a slow first token. Unknown is middling.
 fn speed(rec: &ModelRecord) -> f64 {
-    let card = &rec.meta.card;
+    let card = weighed_card(rec);
     let Some(tps) = card.speed_tps else {
         return 0.5;
     };

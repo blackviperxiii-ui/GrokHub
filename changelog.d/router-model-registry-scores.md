@@ -1,0 +1,1 @@
+- Router: the model registry holds a search score and gives local models capability scores from the catalog, readable for any model through one accessor (hybrid router 1/9).

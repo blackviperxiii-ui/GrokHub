@@ -34,6 +34,8 @@ pub struct Caps {
     pub long_context: Option<u8>,
     pub vision: Option<u8>,
     pub audio: Option<u8>,
+    /// Web search and research.
+    pub search: Option<u8>,
 }
 
 /// The Grok lane picker's seed scores (`route::capabilities`): set on the
@@ -327,6 +329,7 @@ impl Profile {
                 long_context: c.long_context,
                 vision: c.vision,
                 audio: c.audio,
+                search: c.search,
             },
             roles: self.roles.clone().unwrap_or_default(),
             data_policy: DataPolicy {
@@ -463,6 +466,9 @@ impl Profile {
             }
             if oc.audio.is_some() {
                 dc.audio = oc.audio;
+            }
+            if oc.search.is_some() {
+                dc.search = oc.search;
             }
         }
         if let Some(ol) = &o.lane {

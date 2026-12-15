@@ -17,7 +17,7 @@ Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-son
 | `tier` | `frontier`, `flagship`, `workhorse`, `fast`, `paid` or `free` |
 | `intelligence` | Artificial Analysis Intelligence Index (0-100) |
 | `roles` | Purpose tags the scorer reads (`long`, `free_code`, `never_default`, …) |
-| `caps` | Capability priors, 0-100: chat, code, tools, reasoning, long_context, vision, audio |
+| `caps` | Capability priors, 0-100: chat, code, tools, reasoning, long_context, vision, audio, search (web search and research; no bundled row sets it yet, an override can) |
 | `lane` | Grok lane picker seeds (set on the derived lane caps; `speed_floor` only raises speed) |
 | `prompt`, `cached`, `cache_write`, `completion` | USD cents per 100M tokens ($1 per 1M = 10_000) |
 | `prompt_long`, `completion_long`, `long_threshold` | The long-prompt price step |
@@ -76,3 +76,12 @@ python3 .github/scripts/local_profiles.py check   # what CI runs
 ```
 
 Raise the catalog's `version` with any change, so a newer signed catalog reaches older apps.
+
+## Comparing cloud and local models
+
+`Registry::scores(id)` returns the same six figures for any model in the registry: `speed_tps`, `intelligence`, `reasoning`, `code`, `search` and `chat`. Each is `None` when nothing is known, never 0.
+
+- **Cloud models** take them from the card the profile filled: `caps`, `intelligence` and `speed_tps`.
+- **Local models** take them from the catalog's `skills`: chat → `chat`, code → `code`, reason → `reasoning`, long → `long_context`, quality → `intelligence`. The live local tier also carries the last speed test's tok/s and first-token time (`speed_tps`, `ttft_ms`). `search` stays unknown, and a local tier id with no catalog row has no scores.
+
+The route scorer doesn't weigh a local card's scores yet, so local picks rank as they did before.
