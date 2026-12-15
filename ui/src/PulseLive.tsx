@@ -8,12 +8,13 @@ import {
   type LiveView,
   type PulseSeed,
 } from "./api";
+import { PRODUCT_NAME } from "./brand";
 import { useModalFocus } from "./ui";
 import "./features/workboard/Workboard.css";
 
-export const ASK_HELP = "Ask Nyx Agent to help";
+export const ASK_HELP = `Ask ${PRODUCT_NAME} to help`;
 /** Shown until every row is ticked: the list is the person's to do. */
-export const HOW_TO = "Do each step yourself, then tick it off. Nyx Agent runs nothing from this list.";
+export const HOW_TO = `Do each step yourself, then tick it off. ${PRODUCT_NAME} runs nothing from this list.`;
 
 /** Words for a checklist row's mark. */
 export function markWords(mark: LiveStepMark): string {
@@ -21,7 +22,7 @@ export function markWords(mark: LiveStepMark): string {
 }
 
 /** The live fix dialog: a checklist the person ticks off as they do each
- * step, and Ask Nyx Agent to help, which hands the fix to the card's chat. */
+ * step, and an Ask button that hands the fix to the card's chat. */
 export function LiveWindow({
   initial,
   onClose,

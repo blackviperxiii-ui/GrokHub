@@ -50,6 +50,7 @@ vi.mock("./external", async (importOriginal) => ({
 }));
 
 import { emojiImage, Snippet } from "./FeedCard";
+import { ASK_HELP } from "./PulseLive";
 import {
   ADD_INTERESTS,
   DAY_END,
@@ -998,9 +999,11 @@ describe("Pulse", () => {
 
     // Ask Nyx Agent to help puts the fix in the card's chat, unsent.
     api.pulseLiveAsk.mockResolvedValue({ conversationId: "pulse-fans-1", text: "Save each fan, set full speed, then check." });
-    await userEvent.click(screen.getByRole("button", { name: "Ask Nyx Agent to help" }));
+    await userEvent.click(screen.getByRole("button", { name: ASK_HELP }));
     expect(onRun).toHaveBeenCalledWith("Save each fan, set full speed, then check.", "pulse-fans-1");
-    expect(screen.queryByRole("dialog", { name: "Run the fans at full speed" })).toBeNull();
+    await vi.waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Run the fans at full speed" })).toBeNull(),
+    );
   });
 
   it("Pause it on a failing automation's card pauses it here and never opens a chat", async () => {
