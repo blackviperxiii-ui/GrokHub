@@ -658,6 +658,47 @@ describe("Pulse", () => {
     }
   });
 
+  it.each(["Escape", "Cancel", "toolbar"] as const)(
+    "keeps an unsaved feed instructions draft when closed via %s, and clears it after saving",
+    async (close) => {
+      api.getPulse.mockResolvedValue(PAGE);
+      const original = { text: "Default text", isDefault: true, note: "" };
+      const saved = { text: "Rust draft", isDefault: false, note: "" };
+      api.getFeedPrompt.mockResolvedValue(original);
+      api.saveFeedPrompt.mockImplementation(async () => {
+        api.getFeedPrompt.mockResolvedValue(saved);
+        return saved;
+      });
+      render(<Pulse onRun={() => {}} />);
+
+      const toolbar = await screen.findByRole("button", { name: "Edit feed instructions" });
+      await userEvent.click(toolbar);
+      const box = screen.getByRole("textbox", { name: "What should your feed cover?" });
+      await vi.waitFor(() => expect(box).toHaveValue(original.text));
+      await userEvent.clear(box);
+      await userEvent.type(box, saved.text);
+
+      if (close === "Escape") await userEvent.keyboard("{Escape}");
+      else if (close === "Cancel") await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      else await userEvent.click(toolbar);
+      expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+      expect(api.saveFeedPrompt).not.toHaveBeenCalled();
+
+      await userEvent.click(toolbar);
+      expect(screen.getByRole("textbox", { name: "What should your feed cover?" })).toHaveValue(saved.text);
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.saveFeedPrompt).toHaveBeenCalledWith(saved.text);
+      expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+
+      const refreshed = { ...saved, text: "New saved value" };
+      api.getFeedPrompt.mockResolvedValue(refreshed);
+      await userEvent.click(toolbar);
+      await vi.waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "What should your feed cover?" })).toHaveValue(refreshed.text),
+      );
+    },
+  );
+
   it("opens the feed instructions when the saved prompt comes back empty", async () => {
     api.getPulse.mockResolvedValue(PAGE);
     api.getFeedPrompt.mockResolvedValue(null as unknown as FeedPrompt);
