@@ -649,10 +649,8 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let model = nyx_core::local_setup::local_models()
-            .iter()
-            .find(|m| m.kind == nyx_core::local_setup::ModelKind::Image)
-            .unwrap();
+        let model = nyx_core::local_setup::model_by_id("z-image-turbo-q4_k")
+            .expect("Z-Image Turbo stays in the image kit");
         let kit = Kit {
             cli,
             models_dir: root.clone(),

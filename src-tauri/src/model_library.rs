@@ -121,25 +121,29 @@ pub struct RetiredFile {
 /// row that took each one's place. An old file is a different build, so it
 /// is listed for removal and never run as the new row.
 const RETIRED: &[(&str, &str)] = &[
+    // Cut rows stay listed so leftover files from older catalogs can still
+    // be removed. `replaced_by` must be a live catalog id so dir_of resolves.
     (
         "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf",
-        "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m",
+        "ibm-granite4.2-3b-heretic-q4_k_m",
     ),
     (
         "granite-4.2-8b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-8b-heretic-q4_k_m",
+        "ibm-granite4.2-3b-heretic-q4_k_m",
     ),
     (
         "Phi-4-mini-instruct-heretic-Q4_K_M.gguf",
-        "microsoft-phi4-mini-3.8b-heretic-q4_k_m",
+        "ibm-granite4.2-3b-heretic-q4_k_m",
     ),
     (
         "granite-4.2-3b-heretic-Q4_K_M.gguf",
         "ibm-granite4.2-3b-heretic-q4_k_m",
     ),
     (
+        // Old drafter-folder copy of the same filename; point at a live
+        // drafter so delete_retired still sweeps the drafts directory.
         "granite-4.2-3b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-drafter-q4_k_m",
+        "qwen3-0.6b-heretic-drafter-q4_k_m",
     ),
 ];
 
@@ -1333,32 +1337,33 @@ mod tests {
         let ids = |v: Vec<&'static LocalModel>| v.iter().map(|m| m.id).collect::<Vec<_>>();
         let pick = |id: &str| ls::model_by_id(id).unwrap();
         let asked = vec![
-            pick("qwen3.5-9b-heretic-q4_k_m"),
-            pick("qwen3.5-4b-heretic-q4_k_m"),
+            pick("qwen3.8-flash-next-abliterated-iq4_xs"),
+            pick("gemma-4-e4b-it-abliterated-q4_k"),
             pick("z-image-turbo-q4_k"),
         ];
         let none_on_disk = |m: &LocalModel| m.drafter.and_then(ls::model_by_id);
         assert_eq!(
             ids(with_drafters(asked.clone(), none_on_disk)),
             [
-                "qwen3.5-9b-heretic-q4_k_m",
+                "qwen3.8-flash-next-abliterated-iq4_xs",
                 "qwen3.5-0.8b-heretic-drafter-q4_k_m",
-                "qwen3.5-4b-heretic-q4_k_m",
+                "gemma-4-e4b-it-abliterated-q4_k",
+                "gemma-4-e4b-it-abliterated-mtp",
                 "z-image-turbo-q4_k"
             ]
         );
         assert_eq!(
             ids(with_drafters(asked, |_| None)),
             [
-                "qwen3.5-9b-heretic-q4_k_m",
-                "qwen3.5-4b-heretic-q4_k_m",
+                "qwen3.8-flash-next-abliterated-iq4_xs",
+                "gemma-4-e4b-it-abliterated-q4_k",
                 "z-image-turbo-q4_k"
             ]
         );
     }
 
-    const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
-    const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
+    const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    const MID_DRAFT: &str = "gemma-4-e4b-it-abliterated-mtp";
 
     fn pc() -> Profile {
         Profile {
@@ -1519,7 +1524,7 @@ mod tests {
         let st = status_of(&s);
         assert_eq!(
             st.message.as_deref(),
-            Some("Gemma 4 12B didn't download. Its row says why.")
+            Some("Gemma 4 E4B didn't download. Its row says why.")
         );
         // The reason is keyed by the model, so the page shows it on that row.
         let json = serde_json::to_value(&st).unwrap();
@@ -1542,7 +1547,7 @@ mod tests {
         // A model that finishes drops any reason it had.
         s.errors
             .insert(MID, lib::row_error(mid, &Outcome::BadChecksum).unwrap());
-        settle(&mut s, mid, Ok("Downloaded Gemma 4 12B.".into()));
+        settle(&mut s, mid, Ok("Downloaded Gemma 4 E4B.".into()));
         assert!(s.errors.is_empty());
     }
 
@@ -1593,10 +1598,10 @@ mod tests {
             None
         );
         assert_eq!(read.get(), 1);
-        // Another task has its own offer.
+        // Another task has its own offer (best reasoning row that still fits).
         assert_eq!(
             offer_with(&dir, TaskKind::Reason, 3_000, on(&[MID]), pc_rows).map(|(_, yes)| yes),
-            Some("/download qwen3.8-27b-heretic-q4_k_m".to_string())
+            Some("/download nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m".to_string())
         );
         // Kept on disk, so a restart doesn't ask again.
         let kept = read_offers(&dir);
@@ -1654,8 +1659,9 @@ mod tests {
 
     #[test]
     fn a_refused_task_with_no_local_model_offers_one_that_fits_once() {
-        // The best everyday chat model that fits this 12 GB GPU well.
-        const PICK: &str = "qwen3.8-27b-heretic-q4_k_m";
+        // Best everyday chat model that still fits this 12 GB GPU well.
+        const PICK: &str = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m";
+        const BIG: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
         let dir = config("offer-refused");
         let read = std::cell::Cell::new(0);
         let pc_rows = || {
@@ -1666,16 +1672,17 @@ mod tests {
         assert_eq!(refusal_offer_with(&dir, 1_000, on(&[MID]), pc_rows), None);
         assert_eq!(read.get(), 0);
         // A big chat model counts as one too.
-        assert_eq!(
-            refusal_offer_with(&dir, 1_000, on(&["gpt-oss-120b-heretic-v2-mxfp4"]), pc_rows),
-            None
-        );
+        assert_eq!(refusal_offer_with(&dir, 1_000, on(&[BIG]), pc_rows), None);
         assert_eq!(read.get(), 0);
+        let pick = ls::model_by_id(PICK).expect("Lightning stays in catalog");
         assert_eq!(
             refusal_offer_with(&dir, 1_000, on(&[]), pc_rows),
             Some((
-                "Qwen3.8 27B can do tasks like this on this computer. Download it? (15.8 GB)"
-                    .to_string(),
+                format!(
+                    "{} can do tasks like this on this computer. Download it? ({})",
+                    pick.name,
+                    ls::size_label(pick.download_mb)
+                ),
                 format!("/download {PICK}"),
             ))
         );

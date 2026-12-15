@@ -2564,15 +2564,15 @@ mod tests {
         };
         let up = lm::upgrade(
             &gpu24,
-            "gemma-4-12b-it-abliterated-q4_k",
+            "gemma-4-e4b-it-abliterated-q4_k",
             &BenchCache::new(),
         )
-        .expect("the 31B fits")
+        .expect("the 26B fits")
         .card(5);
         let p = post(&d.config, &up, &[], &[], NOW);
-        assert_eq!(p.model, "gemma-4-31b-it-abliterated-q4_k");
+        assert_eq!(p.model, "gemma-4-26b-a4b-it-abliterated-q4_k");
         assert_eq!(p.link, "");
-        assert_eq!(p.title, "Gemma 4 31B fits this PC");
+        assert_eq!(p.title, "Gemma 4 26B-A4B fits this PC");
         assert_eq!(p.source, "Local models");
 
         let release = Suggestion::Release {

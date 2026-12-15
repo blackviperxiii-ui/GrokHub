@@ -6,7 +6,8 @@ use super::*;
 
 /// The pinned model: a catalog chat model split in three shards.
 fn split_model() -> &'static LocalModel {
-    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").expect("catalog row");
+    let m = nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
+        .expect("catalog row");
     assert_eq!(m.shards.len(), 3);
     m
 }

@@ -4,7 +4,6 @@ const E2B: &str = "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.g
 const G12B: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
 const G26B: &str = "Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
 const G26B_MTP: &str = "Huihui-gemma-4-26B-A4B-it-abliterated-MTP-BF16.gguf";
-const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
 
 /// Lines of llama.cpp b11602's `llama-server --help` (pinned before b12017).
 const B11602_HELP: &str = "\
@@ -272,23 +271,20 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .filter(|p| p.target.id.starts_with("qwen3.6-"))
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
-    // Thirteen small same-vocabulary drafters, plus six Qwen builds that
-    // draft with MTP heads (the uncensored Qwen4 with the official heads).
-    assert_eq!(others.len(), 19, "{others:?}");
-    assert_eq!(simple.len(), 13, "{others:?}");
+    // Curated non-Gemma pairs: Simple same-vocab drafters plus Qwen4 MTP.
+    assert_eq!(others.len(), 7, "{others:?}");
+    assert_eq!(simple.len(), 6, "{others:?}");
+    let qwen4_mtp: Vec<(&str, &str)> = pairs()
+        .iter()
+        .filter(|p| p.target.id.starts_with("qwen4-35b-a3b-"))
+        .map(|p| (p.target.id, p.drafter.id))
+        .collect();
     assert_eq!(
-        mtp,
-        vec![
-            ("qwen3.6-35b-a3b-heretic-q4_k_m", "qwen3.6-35b-a3b-mtp"),
-            ("qwen3.6-35b-a3b-abliterated-q2_k", "qwen3.6-35b-a3b-mtp")
-        ]
+        qwen4_mtp,
+        vec![("qwen4-35b-a3b-uncensored-q4_k_m", "qwen4-35b-a3b-mtp")]
     );
-    assert_eq!(
-        pair_for_file("Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.gguf")
-            .map(|p| p.kind),
-        Some(DraftKind::Mtp)
-    );
-    let want: Vec<(&str, &str, DraftKind)> = ["31b", "26b-a4b", "12b", "e4b", "e2b"]
+    assert_eq!(mtp, Vec::<(&str, &str)>::new());
+    let want: Vec<(&str, &str, DraftKind)> = ["26b-a4b", "e4b", "e2b"]
         .iter()
         .map(|s| {
             let t = format!("gemma-4-{s}-it-abliterated-q4_k").leak() as &str;
@@ -297,7 +293,7 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         })
         .collect();
     assert_eq!(got, want);
-    assert_eq!(pair_for_file(G12B).map(|p| p.drafter.file), Some(G12B_MTP));
+    assert_eq!(pair_for_file(G12B), None);
     let e2b = pair_for_file(E2B).expect("even the smallest drafts");
     assert_eq!(
         pair_for_file(e2b.drafter.file),
@@ -499,19 +495,28 @@ fn decide_checks_engine_then_tokenizer_then_the_verdict_then_room() {
 #[test]
 fn a_pair_needs_the_model_and_its_drafter_when_it_launches_with_it() {
     let m = |id: &str| local_setup::model_by_id(id).expect("catalog model");
-    let g12b = m("gemma-4-12b-it-abliterated-q4_k");
-    assert_eq!(pair_mb(g12b, false), 8_399);
-    assert_eq!(pair_mb(g12b, true), 9_477);
+    let g26 = m("gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(pair_mb(g26, false), 17_400);
+    assert_eq!(
+        pair_mb(g26, true),
+        17_400 + m("gemma-4-26b-a4b-it-abliterated-mtp").run_mb
+    );
     let e4b = m("gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!((pair_mb(e4b, false), pair_mb(e4b, true)), (5_868, 6_288));
     let e2b = m("gemma-4-e2b-it-abliterated-q4_k");
     assert_eq!((pair_mb(e2b, false), pair_mb(e2b, true)), (3_888, 4_307));
-    // The shared Qwen 3.5 0.8B drafter adds its 953 MB.
-    let qwen = m("qwen3.5-4b-heretic-q4_k_m");
-    assert_eq!(pair_mb(qwen, true), 4_392);
-    // Qwen3.6's MTP heads add their 1391 MB.
-    let q36 = m("qwen3.6-35b-a3b-heretic-q4_k_m");
-    assert_eq!((pair_mb(q36, false), pair_mb(q36, true)), (22_071, 23_462));
+    // The shared Qwen 3.5 0.8B drafter adds its 953 MB to Flash-Next.
+    let flash = m("qwen3.8-flash-next-abliterated-iq4_xs");
+    assert_eq!(
+        pair_mb(flash, true),
+        flash.run_mb + m("qwen3.5-0.8b-heretic-drafter-q4_k_m").run_mb
+    );
+    // Qwen4 Uncensored's MTP heads add their run_mb.
+    let q4u = m("qwen4-35b-a3b-uncensored-q4_k_m");
+    assert_eq!(
+        (pair_mb(q4u, false), pair_mb(q4u, true)),
+        (q4u.run_mb, q4u.run_mb + m("qwen4-35b-a3b-mtp").run_mb)
+    );
     // No drafter in the catalog: the model alone either way.
     let solo = m("nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m");
     assert_eq!(
@@ -686,23 +691,25 @@ fn concurrent_verdict_saves_keep_all_entries() {
 
 #[test]
 fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
-    for (shard, mtp, mtp_mb) in [
-        (
-            "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
-            "qwen4-35b-a3b-mtp",
-            1_251,
-        ),
-        (
-            "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf",
-            "qwen4-35b-a3b-miniplus-mtp",
-            1_405,
-        ),
-    ] {
-        let pair = pair_for_file(shard).expect("the first shard names the pair");
-        assert_eq!((pair.drafter.id, pair.kind), (mtp, DraftKind::Mtp));
-        assert_eq!(pair_mb(pair.target, true), pair.target.run_mb + mtp_mb);
-        assert_eq!(pair_mb(pair.target, false), pair.target.run_mb);
-    }
+    let uncensored = local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    let pair = pair_for_file(uncensored.file).expect("uncensored names the pair");
+    assert_eq!(
+        (pair.drafter.id, pair.kind),
+        ("qwen4-35b-a3b-mtp", DraftKind::Mtp)
+    );
+    assert_eq!(
+        pair_mb(pair.target, true),
+        pair.target.run_mb
+            + local_setup::model_by_id("qwen4-35b-a3b-mtp")
+                .unwrap()
+                .run_mb
+    );
+    assert_eq!(pair_mb(pair.target, false), pair.target.run_mb);
+    assert!(pair_for_file("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").is_none());
+    assert!(
+        pair_for_file("Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf")
+            .is_none()
+    );
     let mtp_engine = parse_help(
         "-md,   --model-draft FNAME   draft model\n\
          --spec-type none,draft-simple,draft-mtp   speculative type\n",
@@ -712,19 +719,13 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
     assert!(!old_engine.supports(DraftKind::Mtp));
 }
 
-/// Every Chat-tab model (26 chat + 5 big): its draft model, or why it has none.
+/// Every curated Chat-tab model (12 chat + 2 big): its draft model, or why not.
 const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
-    (
-        "gpt-oss-120b-heretic-v2-mxfp4",
-        "gpt-oss",
-        Err("no draft model shares its vocabulary"),
-    ),
     (
         "qwen3.8-flash-next-abliterated-iq4_xs",
         "qwen3.5",
         Ok("qwen3.5-0.8b-heretic-drafter-q4_k_m"),
     ),
-    ("qwen4-35b-a3b-q8_0", "qwen3.5", Ok("qwen4-35b-a3b-mtp")),
     (
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "qwen3.5",
@@ -735,16 +736,10 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         "nemotron3.5",
         Err("no draft model shares its vocabulary"),
     ),
-    ("qwen4-35b-a3b-q4_k_m", "qwen3.5", Ok("qwen4-35b-a3b-mtp")),
     (
-        "qwen3.6-35b-a3b-heretic-q4_k_m",
-        "qwen3.5",
-        Ok("qwen3.6-35b-a3b-mtp"),
-    ),
-    (
-        "gemma-4-31b-it-abliterated-q4_k",
-        "gemma4",
-        Ok("gemma-4-31b-it-abliterated-mtp"),
+        "hermes-4.3-36b-heretic-i1-iq4_xs",
+        "qwen3",
+        Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
         "qwen3-coder-30b-a3b-heretic-q4_k_m",
@@ -752,14 +747,9 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m",
-        "glm4.7",
+        "muse-glimmer-30b-heretic-q4_k_m",
+        "muse-glimmer",
         Err("no draft model shares its vocabulary"),
-    ),
-    (
-        "qwen3.8-27b-heretic-q4_k_m",
-        "qwen3.5",
-        Ok("qwen3.5-0.8b-heretic-drafter-q4_k_m"),
     ),
     (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
@@ -767,29 +757,9 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("gemma-4-26b-a4b-it-abliterated-mtp"),
     ),
     (
-        "qwen4-35b-a3b-miniplus-abliterated",
-        "qwen3.5",
-        Ok("qwen4-35b-a3b-miniplus-mtp"),
-    ),
-    (
-        "mistral-small3.2-24b-heretic-q4_k_m",
-        "mistral-tekken",
-        Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
-    ),
-    (
         "devstral-small2-24b-abliterated-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
-    ),
-    (
-        "qwen3.6-35b-a3b-abliterated-q2_k",
-        "qwen3.5",
-        Ok("qwen3.6-35b-a3b-mtp"),
-    ),
-    (
-        "openai-gpt-oss-20b-heretic-mxfp4_moe",
-        "gpt-oss",
-        Err("no draft model shares its vocabulary"),
     ),
     (
         "nous-hermes4-14b-abliterated-q4_k_m",
@@ -802,26 +772,6 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
-        "gemma-4-12b-it-abliterated-q4_k",
-        "gemma4",
-        Ok("gemma-4-12b-it-abliterated-mtp"),
-    ),
-    (
-        "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m",
-        "qwen3",
-        Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
-    ),
-    (
-        "ibm-granite4.2-8b-heretic-q4_k_m",
-        "granite4",
-        Ok("ibm-granite4.2-3b-heretic-drafter-q4_k_m"),
-    ),
-    (
-        "qwen3.5-9b-heretic-q4_k_m",
-        "qwen3.5",
-        Ok("qwen3.5-0.8b-heretic-drafter-q4_k_m"),
-    ),
-    (
         "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
         "nemotron3.5-bolt",
         Err("no draft model shares its vocabulary"),
@@ -832,39 +782,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("gemma-4-e4b-it-abliterated-mtp"),
     ),
     (
-        "qwen2.5-coder-7b-heretic-q4_k_m",
-        "qwen2.5",
-        Ok("qwen2.5-coder-0.5b-heretic-drafter-q4_k_m"),
-    ),
-    (
-        "microsoft-phi4-mini-3.8b-heretic-q4_k_m",
-        "phi4-mini",
-        Err("no draft model shares its vocabulary"),
-    ),
-    (
         "gemma-4-e2b-it-abliterated-q4_k",
         "gemma4",
         Ok("gemma-4-e2b-it-abliterated-mtp"),
     ),
     (
-        "mistral-ministral3-3b-reasoning-heretic-q4_k_m",
-        "mistral-tekken",
-        Err("no draft model with its vocabulary is smaller than it"),
-    ),
-    (
-        "qwen3.5-4b-heretic-q4_k_m",
-        "qwen3.5",
-        Ok("qwen3.5-0.8b-heretic-drafter-q4_k_m"),
-    ),
-    (
-        "meta-llama3.2-3b-heretic-q4_k_m",
-        "llama3",
-        Ok("meta-llama3.2-1b-heretic-drafter-q4_k_m"),
-    ),
-    (
         "ibm-granite4.2-3b-heretic-q4_k_m",
         "granite4",
-        Err("no draft model with its vocabulary is smaller than it"),
+        Err("no draft model shares its vocabulary"),
     ),
 ];
 
@@ -872,7 +797,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 32);
+    assert_eq!(chat.len(), 14);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {
@@ -894,42 +819,41 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 24);
+    assert_eq!(pairs().len(), 10);
 }
 
 #[test]
 fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason() {
     let m = |id| local_setup::model_by_id(id).unwrap();
-    let coder7 = m("qwen2.5-coder-7b-heretic-q4_k_m");
+    let coder = m("qwen3-coder-30b-a3b-heretic-q4_k_m");
     let qwen3_06 = m("qwen3-0.6b-heretic-drafter-q4_k_m");
-    assert_eq!(compatible(coder7, qwen3_06), Err(Mismatch::OtherVocab));
+    assert_eq!(compatible(coder, qwen3_06), Ok(()));
     assert_eq!(Mismatch::OtherVocab.reason(), "it uses another vocabulary");
     assert_eq!(
-        compatible(coder7, m("qwen2.5-coder-0.5b-heretic-drafter-q4_k_m")),
-        Ok(())
+        compatible(coder, m("gemma-4-e2b-it-abliterated-mtp")),
+        Err(Mismatch::OtherVocab)
     );
-    // The 3B drafter is the 3B chat model's own file.
-    let tiny = m("mistral-ministral3-3b-reasoning-heretic-q4_k_m");
+    // The 3B drafter is not smaller than itself when paired as a chat.
     let tiny_draft = m("mistral-ministral3-3b-heretic-drafter-q4_k_m");
-    assert_eq!(compatible(tiny, tiny_draft), Err(Mismatch::NotSmaller));
+    let as_chat = LocalModel {
+        kind: crate::local_setup::ModelKind::Chat,
+        ..*tiny_draft
+    };
+    assert_eq!(compatible(&as_chat, tiny_draft), Err(Mismatch::NotSmaller));
     assert_eq!(
-        compatible(m("mistral-small3.2-24b-heretic-q4_k_m"), tiny_draft),
+        compatible(m("devstral-small2-24b-abliterated-q4_k_m"), tiny_draft),
         Ok(())
     );
     // MTP heads only fit the weights they were trained on.
-    let q8 = m("qwen4-35b-a3b-q8_0");
-    assert_eq!(compatible(q8, m("qwen4-35b-a3b-mtp")), Ok(()));
+    let q4u = m("qwen4-35b-a3b-uncensored-q4_k_m");
+    assert_eq!(compatible(q4u, m("qwen4-35b-a3b-mtp")), Ok(()));
     assert_eq!(
-        compatible(q8, m("qwen4-35b-a3b-miniplus-mtp")),
-        Err(Mismatch::OtherModelsHeads)
-    );
-    assert_eq!(
-        compatible(q8, m("gemma-4-e2b-it-abliterated-mtp")),
+        compatible(q4u, m("gemma-4-e2b-it-abliterated-mtp")),
         Err(Mismatch::OtherVocab)
     );
     assert_eq!(
-        compatible(q8, m("qwen3.5-4b-heretic-q4_k_m")),
-        Err(Mismatch::NotADrafter)
+        compatible(q4u, m("qwen3.5-0.8b-heretic-drafter-q4_k_m")),
+        Ok(())
     );
 }
 
@@ -938,9 +862,9 @@ fn a_catalog_row_without_a_drafter_gets_the_best_compatible_one() {
     let mut rows: Vec<LocalModel> = local_setup::local_models().to_vec();
     let at = |rows: &[LocalModel], id: &str| rows.iter().position(|m| m.id == id).unwrap();
     let hermes = at(&rows, "nous-hermes4-14b-abliterated-q4_k_m");
-    let miniplus = at(&rows, "qwen4-35b-a3b-miniplus-abliterated");
-    let glm = at(&rows, "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m");
-    for i in [hermes, miniplus, glm] {
+    let uncensored = at(&rows, "qwen4-35b-a3b-uncensored-q4_k_m");
+    let muse = at(&rows, "muse-glimmer-30b-heretic-q4_k_m");
+    for i in [hermes, uncensored, muse] {
         rows[i].drafter = None;
     }
     auto_pair(&mut rows);
@@ -948,9 +872,9 @@ fn a_catalog_row_without_a_drafter_gets_the_best_compatible_one() {
         rows[hermes].drafter,
         Some("qwen3-0.6b-heretic-drafter-q4_k_m")
     );
-    // Its own heads beat the shared ones and the small Qwen3.5 model.
-    assert_eq!(rows[miniplus].drafter, Some("qwen4-35b-a3b-miniplus-mtp"));
-    assert_eq!(rows[glm].drafter, None);
+    // Its own heads beat the shared Qwen3.5 Simple drafter.
+    assert_eq!(rows[uncensored].drafter, Some("qwen4-35b-a3b-mtp"));
+    assert_eq!(rows[muse].drafter, None);
     // A row with no vocabulary drafts with nothing.
     rows[hermes].vocab = None;
     assert_eq!(

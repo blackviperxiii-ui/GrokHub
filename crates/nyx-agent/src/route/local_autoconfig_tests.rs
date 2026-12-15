@@ -580,12 +580,9 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
 
     assert_eq!(
         next_smaller("gemma-4-26b-a4b-it-abliterated-q4_k").map(|m| m.name),
-        Some("Gemma 4 12B")
+        Some("Gemma 4 E4B")
     );
-    assert_eq!(
-        next_smaller("gemma-4-31b-it-abliterated-q4_k").map(|m| m.name),
-        Some("Gemma 4 26B-A4B")
-    );
+    assert_eq!(next_smaller("gemma-4-31b-it-abliterated-q4_k"), None);
     assert_eq!(next_smaller("gemma-4-e2b-it-abliterated-q4_k"), None);
     assert_eq!(
         catalog_model_for(Path::new(
@@ -1103,12 +1100,12 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
     assert_eq!(load_tuned(&dir).get("c"), Some(&crashed));
 }
 
-/// The 12B's file and its catalog MTP heads, as they sit on disk (for the
+/// The E4B's file and its catalog MTP heads, as they sit on disk (for the
 /// unix-only pair rig).
 #[cfg(unix)]
-const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
+const G12B_FILE: &str = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
 #[cfg(unix)]
-const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+const G12B_MTP: &str = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf";
 
 /// An NVIDIA card with `free_vram_mb` free and `free_ram_mb` of RAM free.
 #[cfg(unix)]
@@ -1199,7 +1196,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         (17, 17, 8_192, KvType::Q8, None)
     );
     let no_room = (
-        "Gemma 4 12B draft model".to_string(),
+        "Gemma 4 E4B draft model".to_string(),
         Decision::Off("the draft model doesn't fit beside the model on this computer"),
     );
     assert_eq!(local_spec::draft_status(), Some(no_room.clone()));
@@ -1257,7 +1254,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     );
     assert_eq!(
         local_spec::draft_status(),
-        Some(("Gemma 4 12B draft model".to_string(), Decision::NeedsTest))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
     );
     // An older out-of-memory record capped the layers: a pair ignores the
     // cap (it would refuse it on every launch) but keeps the context cap.
@@ -1283,7 +1280,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     assert_eq!(
         local_spec::draft_status(),
         Some((
-            "Gemma 4 12B draft model".to_string(),
+            "Gemma 4 E4B draft model".to_string(),
             Decision::Off("the GPU layers override keeps part of the model off the GPU")
         ))
     );
@@ -1562,7 +1559,7 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let file = root.join("mmproj-Huihui-gemma-4-12B-it-abliterated-BF16.gguf");
+    let file = root.join("mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf");
     std::fs::File::create(&file)
         .unwrap()
         .set_len(mb * 1024 * 1024)
@@ -1790,12 +1787,13 @@ fn coding_model_respects_throttle_and_manual_overrides() {
 #[test]
 fn is_coding_model_matches_catalog_coding_models() {
     assert!(is_coding_model(Path::new(
-        "Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q2_K.gguf"
-    )));
-    assert!(is_coding_model(Path::new(
         "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
     )));
     assert!(is_coding_model(Path::new(
+        "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
+    )));
+    // Cut coding / non-coding filenames stay unrecognized.
+    assert!(!is_coding_model(Path::new(
         "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
     )));
     assert!(!is_coding_model(Path::new(

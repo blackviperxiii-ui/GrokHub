@@ -46,12 +46,12 @@ fn settled<'a>(
 const CHAT_MODELS: [&str; 4] = [
     "gemma-4-e4b-it-abliterated-q4_k",
     "ibm-granite4.2-3b-heretic-q4_k_m",
-    "qwen2.5-coder-7b-heretic-q4_k_m",
-    "gemma-4-12b-it-abliterated-q4_k",
+    "gemma-4-e2b-it-abliterated-q4_k",
+    "gemma-4-26b-a4b-it-abliterated-q4_k",
 ];
 const CODE_MODELS: [&str; 3] = [
     "qwen3-coder-30b-a3b-heretic-q4_k_m",
-    "openai-gpt-oss-20b-heretic-mxfp4_moe",
+    "devstral-small2-24b-abliterated-q4_k_m",
     "ibm-granite4.2-3b-heretic-q4_k_m",
 ];
 
@@ -232,11 +232,11 @@ fn a_code_reload_picks_the_lightest_coding_model_that_fits() {
     assert_eq!(
         decide(&plenty),
         Decision::Load {
-            model: path("openai-gpt-oss-20b-heretic-mxfp4_moe"),
+            model: path("devstral-small2-24b-abliterated-q4_k_m"),
             mode: SidecarHolder::Code,
         }
     );
-    // gpt-oss-20b needs 12917 + 2048 = 14965 MB, so 18_707 MB free.
+    // Devstral needs 16190 + headroom, so 18_000 MB free RAM is still too tight.
     let tight = settled(&disk, Some(room(18_000, Some(8_000))), recent);
     assert_eq!(decide(&tight), Decision::Hold(Hold::NoRoom));
 }
@@ -265,8 +265,8 @@ fn a_model_already_loaded_is_left_alone() {
 #[test]
 fn the_notices_are_short_and_name_the_model() {
     assert_eq!(
-        loaded_notice(SidecarHolder::Code, "gpt-oss 20B"),
-        "Your game has finished loading, so a light coding model (gpt-oss 20B) is back beside it."
+        loaded_notice(SidecarHolder::Code, "Devstral Small 2 24B"),
+        "Your game has finished loading, so a light coding model (Devstral Small 2 24B) is back beside it."
     );
     assert_eq!(
         UNLOAD_NOTICE,

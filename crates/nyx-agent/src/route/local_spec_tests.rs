@@ -375,8 +375,8 @@ impl Drop for Rig {
     }
 }
 
-const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
-const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+const G12B_FILE: &str = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
+const G12B_MTP: &str = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf";
 
 #[test]
 fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_test() {
@@ -397,7 +397,7 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
     assert_eq!(first.decision, Decision::NeedsTest);
     assert_eq!(first.draft, Some(heads.clone()));
     assert_eq!(first.key.as_deref(), Some(key));
-    assert_eq!(first.name.as_deref(), Some("Gemma 4 12B draft model"));
+    assert_eq!(first.name.as_deref(), Some("Gemma 4 E4B draft model"));
     let keep = Verdict {
         keep: true,
         acceptance: 0.6,
@@ -721,7 +721,7 @@ fn a_drafter_in_another_download_folder_still_pairs() {
     );
     let p = rig.plan(GovState::Normal);
     assert_eq!(p.decision, Decision::NeedsTest);
-    assert_eq!(p.name.as_deref(), Some("Gemma 4 12B draft model"));
+    assert_eq!(p.name.as_deref(), Some("Gemma 4 E4B draft model"));
 }
 
 #[test]
@@ -744,7 +744,7 @@ fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
     launched(&on, &rig.dir);
     assert_eq!(
         draft_status(),
-        Some(("Gemma 4 12B draft model".to_string(), Decision::On))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::On))
     );
     let poor = Timing {
         tok_s: 30.0,

@@ -792,7 +792,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        7
+        3
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -834,25 +834,25 @@ fn only_a_start_the_projector_alone_stopped_blames_the_projector() {
 fn a_picture_start_steps_down_only_to_a_smaller_model_that_can_see_it() {
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (g26, g12b, mistral, e2b) = (
+    let (g26, e4b, blind, e2b) = (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
-        "gemma-4-12b-it-abliterated-q4_k",
-        "mistral-small3.2-24b-heretic-q4_k_m",
+        "gemma-4-e4b-it-abliterated-q4_k",
+        "nous-hermes4-14b-abliterated-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
     );
-    let disk: Vec<_> = [g26, mistral, g12b, e2b]
+    let disk: Vec<_> = [g26, blind, e4b, e2b]
         .iter()
         .map(|id| (m(id), file(id)))
         .collect();
-    let seeing = [g26, g12b, e2b];
+    let seeing = [g26, e4b, e2b];
     assert_eq!(
         next_seeing(&file(g26), &disk, &seeing, false),
-        Some(file(g12b)),
+        Some(file(e4b)),
         "past the model that can't see"
     );
     assert_eq!(
-        next_seeing(&file(mistral), &disk, &seeing, false),
-        Some(file(g12b))
+        next_seeing(&file(blind), &disk, &seeing, false),
+        Some(file(e4b))
     );
     assert_eq!(next_seeing(&file(e2b), &disk, &seeing, false), None);
     // Keep loaded or a forced file: the pick only.
@@ -1187,15 +1187,12 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (g12b, e4b, e2b) = (
-        "gemma-4-12b-it-abliterated-q4_k",
+    let (g26, e4b, e2b) = (
+        "gemma-4-26b-a4b-it-abliterated-q4_k",
         "gemma-4-e4b-it-abliterated-q4_k",
         "gemma-4-e2b-it-abliterated-q4_k",
     );
-    let disk: Vec<_> = [g12b, e4b, e2b]
-        .iter()
-        .map(|id| (m(id), file(id)))
-        .collect();
+    let disk: Vec<_> = [g26, e4b, e2b].iter().map(|id| (m(id), file(id))).collect();
     // Out of memory steps once; a second one ends the walk.
     let drafted = LaunchArgs {
         draft: Some(Box::new(super::super::local_spec::DraftArgs {
@@ -1208,7 +1205,7 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
     };
     let oom = oom_error(&drafted, "");
     assert_eq!(
-        next_step(&oom, &file(g12b), &disk, false),
+        next_step(&oom, &file(g26), &disk, false),
         Some((file(e4b), StandIn::OutOfMemory))
     );
     assert_eq!(next_step(&oom, &file(e4b), &disk, true), None);
@@ -1223,7 +1220,7 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
         "local model server stopped before it was ready",
         "there isn't room for the model and its draft model together",
     ] {
-        assert_eq!(next_step(err, &file(g12b), &disk, false), None, "{err}");
+        assert_eq!(next_step(err, &file(g26), &disk, false), None, "{err}");
     }
 }
 
@@ -1232,23 +1229,23 @@ fn a_stand_in_is_labelled_smaller_only_when_it_is_smaller_than_the_pick() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (moe, g12b, e4b) = (
+    let (moe, mid, small) = (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
-        "gemma-4-12b-it-abliterated-q4_k",
         "gemma-4-e4b-it-abliterated-q4_k",
+        "gemma-4-e2b-it-abliterated-q4_k",
     );
     let perf = Some(StandIn::Performance);
     let tight = Some(StandIn::Tight);
-    assert_eq!(stand_in_label(&file(e4b), &file(g12b), None, tight), tight);
+    assert_eq!(stand_in_label(&file(small), &file(mid), None, tight), tight);
     // A refused step up that lands on the pick runs the pick.
-    assert_eq!(stand_in_label(&file(g12b), &file(g12b), perf, tight), None);
+    assert_eq!(stand_in_label(&file(mid), &file(mid), perf, tight), None);
     assert_eq!(
-        stand_in_label(&file(g12b), &file(g12b), perf, Some(StandIn::OutOfMemory)),
+        stand_in_label(&file(mid), &file(mid), perf, Some(StandIn::OutOfMemory)),
         None
     );
     // One still bigger than the pick is still the step up.
-    assert_eq!(stand_in_label(&file(moe), &file(e4b), perf, tight), perf);
-    assert_eq!(stand_in_label(&file(e4b), &file(g12b), perf, None), perf);
+    assert_eq!(stand_in_label(&file(moe), &file(small), perf, tight), perf);
+    assert_eq!(stand_in_label(&file(small), &file(mid), perf, None), perf);
 }
 
 #[test]
@@ -1742,7 +1739,8 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
     // A tiny added file can beat a slow catalog download on merit.
-    let slow = nyx_core::local_setup::model_by_id("qwen3.8-27b-heretic-q4_k_m")
+    // Flash-Next is capable but slow (tok_s ~20); E4B wins on quality×speed^0.75.
+    let slow = nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
         .expect("slow catalog model");
     let fast = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k")
         .expect("fast capable catalog model");
@@ -2344,7 +2342,8 @@ fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
 
-    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
+    let big =
+        nyx_core::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26b");
     let small = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
     let big_path = nyx_core::model_download::final_path(&models, big);
     let small_path = nyx_core::model_download::final_path(&models, small);
@@ -2468,7 +2467,7 @@ fn unified_ladder_selection_and_loading_note_share_one_path() {
     std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
 
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-    let standard = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let standard = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
     let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let standard_path = nyx_core::model_download::final_path(&models, standard);
@@ -2529,7 +2528,7 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let big = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let big_path = nyx_core::model_download::final_path(&models, big);
     std::fs::write(&light_path, b"light").unwrap();
@@ -2694,6 +2693,39 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     )
     .unwrap();
     assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_persisted_cut_catalog_selection_still_loads_by_file() {
+    // AC-5: installed.json still names a curated-out id; the GGUF on disk
+    // remains the Auto home path even though model_by_id returns None.
+    let dir = crate::harness::test_dir("cut-catalog-installed-file");
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let id = "gemma-4-12b-it-abliterated-q4_k";
+    let file = "gemma-4-12B-it-abliterated-Q4_K.gguf";
+    let bytes = 64u64;
+    let path = models.join(file);
+    std::fs::write(&path, vec![9u8; bytes as usize]).unwrap();
+    assert!(nyx_core::local_setup::model_by_id(id).is_none());
+    std::fs::write(
+        models.join(nyx_core::model_download::INSTALLED_FILE),
+        serde_json::json!({
+            "id": id,
+            "file": file,
+            "sha256": "cut-row-sha",
+            "bytes": bytes,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    let loaded = nyx_core::model_download::installed(&models).expect("cut-row install");
+    assert_eq!(loaded.id, id);
+    assert_eq!(loaded.file, file);
+    assert_eq!(loaded.bytes, bytes);
+    assert_eq!(find_model(&dir).as_deref(), Some(path.as_path()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

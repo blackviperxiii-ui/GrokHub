@@ -550,24 +550,24 @@ describe("Pulse", () => {
   it("a model card's Open in Settings opens the model library on it, and nothing downloads", async () => {
     const model = post({
       source: "Local models",
-      title: "Gemma 4 31B fits this PC",
+      title: "Gemma 4 26B-A4B fits this PC",
       link: "",
-      model: "gemma-4-31b-it-abliterated-q4_k",
+      model: "gemma-4-26b-a4b-it-abliterated-q4_k",
     });
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [model] });
     api.pulseAct.mockResolvedValue(PAGE);
     const onOpenModel = vi.fn();
     const { unmount } = render(<Pulse onRun={() => {}} onOpenModel={onOpenModel} />);
-    const card = await screen.findByRole("listitem", { name: "Gemma 4 31B fits this PC" });
+    const card = await screen.findByRole("listitem", { name: "Gemma 4 26B-A4B fits this PC" });
     expect(within(card).queryByRole("button", { name: "Read it" })).not.toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: "Open in Settings" }));
-    expect(onOpenModel).toHaveBeenCalledWith("gemma-4-31b-it-abliterated-q4_k");
+    expect(onOpenModel).toHaveBeenCalledWith("gemma-4-26b-a4b-it-abliterated-q4_k");
     expect(api.pulseAct).toHaveBeenCalledWith("post-1", "opened");
     unmount();
 
     // Where local models don't run, the card has no Open in Settings.
     render(<Pulse onRun={() => {}} />);
-    const bare = await screen.findByRole("listitem", { name: "Gemma 4 31B fits this PC" });
+    const bare = await screen.findByRole("listitem", { name: "Gemma 4 26B-A4B fits this PC" });
     expect(within(bare).queryByRole("button", { name: "Open in Settings" })).not.toBeInTheDocument();
   });
 

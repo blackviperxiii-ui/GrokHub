@@ -901,26 +901,26 @@ mod tests {
         let offer = offer_for_dirs(
             &dir,
             &dirs,
-            ls::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap(),
+            ls::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap(),
         )
         .expect("offer");
-        assert_eq!(offer.id, "gemma-4-12b-it-abliterated-mtp");
+        assert_eq!(offer.id, "gemma-4-e4b-it-abliterated-mtp");
         assert!(offer.button.starts_with("Install and run draft model"));
         assert!(offer
             .line
-            .contains("Gemma 4 12B draft model makes Gemma 4 12B's replies come faster"));
+            .contains("Gemma 4 E4B draft model makes Gemma 4 E4B's replies come faster"));
         // A stock Gemma 4 id from the older catalog is offered nothing.
         assert!(ls::model_by_id("gemma-4-12b-it-q4_k_m")
             .and_then(|m| offer_for_dirs(&dir, &dirs, m))
             .is_none());
-        let mtp = ls::model_by_id("gemma-4-12b-it-abliterated-mtp").unwrap();
+        let mtp = ls::model_by_id("gemma-4-e4b-it-abliterated-mtp").unwrap();
         // A drafter left in the older config folder still counts as installed.
         let dest = legacy_drafters_dir(&dir);
         std::fs::write(dest.join(mtp.file), b"x").unwrap();
         assert!(offer_for_dirs(
             &dir,
             &dirs,
-            ls::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap(),
+            ls::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap(),
         )
         .is_none());
         let _ = std::fs::remove_dir_all(dir);
@@ -1040,7 +1040,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let d = ls::model_by_id("gemma-4-12b-it-abliterated-mtp").unwrap();
+        let d = ls::model_by_id("gemma-4-e4b-it-abliterated-mtp").unwrap();
         let full = ls::disk_needed_mb(d);
         assert_eq!(md::space_needed_mb(&dir, d), full);
         let part = dir.join(format!("{}.part", d.file));
