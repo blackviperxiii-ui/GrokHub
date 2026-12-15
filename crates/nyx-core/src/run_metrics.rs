@@ -299,6 +299,242 @@ impl DomainRow {
     }
 }
 
+/// Rolling 24h window in milliseconds for cost-per-accepted "Today" lines.
+pub const COST_DAY_MS: u64 = DAY_MS;
+/// Rolling 7-day window in milliseconds for cost-per-accepted "7d" lines.
+pub const COST_WEEK_MS: u64 = 7 * DAY_MS;
+const UNKNOWN_KEY: &str = "unknown";
+
+/// Cost per accepted result over a window of finished runs.
+///
+/// Accepted means [`OutcomeResult::Success`], or a [`OutcomeResult::Pending`]
+/// run past [`crate::outcome::UNDO_WINDOW_MS`] (no undo). Pending runs still
+/// inside that window are never accepted; their count and cost sit in
+/// `pending` / `pending_cost_usd` and in `pending_share`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AcceptedCost {
+    pub runs: usize,
+    pub accepted: usize,
+    pub pending: usize,
+    pub total_cost_usd: f64,
+    pub pending_cost_usd: f64,
+    /// `None` when there are no accepted runs (no division by zero).
+    pub cost_per_accepted: Option<f64>,
+    /// Failures per accepted run. `None` when there are no accepted runs.
+    pub retries_per_accepted: Option<f64>,
+    /// `pending / runs`, or `0.0` when there are no runs.
+    pub pending_share: f64,
+}
+
+/// One group key (class or model) and its [`AcceptedCost`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptedCostGroup {
+    pub key: String,
+    pub stats: AcceptedCost,
+}
+
+/// Rolling 24h ("Today") and 7-day totals, plus the same windows by class and model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AcceptedCostReport {
+    pub today: AcceptedCost,
+    pub week: AcceptedCost,
+    pub by_class_today: Vec<AcceptedCostGroup>,
+    pub by_model_today: Vec<AcceptedCostGroup>,
+    pub by_class_week: Vec<AcceptedCostGroup>,
+    pub by_model_week: Vec<AcceptedCostGroup>,
+}
+
+fn group_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        UNKNOWN_KEY.into()
+    } else {
+        t.into()
+    }
+}
+
+/// True when the run counts as an accepted result as of `now`.
+pub fn run_is_accepted(m: &RunMetrics, now: u64) -> bool {
+    match m.result {
+        OutcomeResult::Success => true,
+        OutcomeResult::Pending
+            if now.saturating_sub(m.finished_at) >= crate::outcome::UNDO_WINDOW_MS =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn run_is_pending(m: &RunMetrics, now: u64) -> bool {
+    m.result == OutcomeResult::Pending
+        && now.saturating_sub(m.finished_at) < crate::outcome::UNDO_WINDOW_MS
+}
+
+fn in_window(m: &RunMetrics, now: u64, window_ms: u64) -> bool {
+    m.finished_at <= now && now.saturating_sub(m.finished_at) <= window_ms
+}
+
+/// Fold `runs` into one [`AcceptedCost`] for `[now - window_ms, now]`.
+pub fn accepted_cost(runs: &[RunMetrics], now: u64, window_ms: u64) -> AcceptedCost {
+    let mut s = AcceptedCost::default();
+    let mut failures = 0usize;
+    for m in runs.iter().filter(|m| in_window(m, now, window_ms)) {
+        s.runs += 1;
+        s.total_cost_usd += m.cost_usd;
+        if run_is_accepted(m, now) {
+            s.accepted += 1;
+        } else if run_is_pending(m, now) {
+            s.pending += 1;
+            s.pending_cost_usd += m.cost_usd;
+        } else {
+            failures += 1;
+        }
+    }
+    s.pending_share = if s.runs == 0 {
+        0.0
+    } else {
+        s.pending as f64 / s.runs as f64
+    };
+    if s.accepted > 0 {
+        s.cost_per_accepted = Some(s.total_cost_usd / s.accepted as f64);
+        s.retries_per_accepted = Some(failures as f64 / s.accepted as f64);
+    }
+    s
+}
+
+fn group_accepted(
+    runs: &[RunMetrics],
+    now: u64,
+    window_ms: u64,
+    key_of: impl Fn(&RunMetrics) -> String,
+) -> Vec<AcceptedCostGroup> {
+    let mut keys: Vec<String> = Vec::new();
+    for m in runs.iter().filter(|m| in_window(m, now, window_ms)) {
+        let k = key_of(m);
+        if !keys.iter().any(|x| x == &k) {
+            keys.push(k);
+        }
+    }
+    keys.sort();
+    keys.into_iter()
+        .map(|key| {
+            let subset: Vec<RunMetrics> =
+                runs.iter().filter(|m| key_of(m) == key).cloned().collect();
+            AcceptedCostGroup {
+                key,
+                stats: accepted_cost(&subset, now, window_ms),
+            }
+        })
+        .collect()
+}
+
+/// Rolling 24h ("Today") and 7-day cost per accepted, overall and by class / model.
+/// Empty `class` or `model` folds into `"unknown"`.
+pub fn accepted_cost_report(runs: &[RunMetrics], now: u64) -> AcceptedCostReport {
+    AcceptedCostReport {
+        today: accepted_cost(runs, now, COST_DAY_MS),
+        week: accepted_cost(runs, now, COST_WEEK_MS),
+        by_class_today: group_accepted(runs, now, COST_DAY_MS, |m| group_key(&m.class)),
+        by_model_today: group_accepted(runs, now, COST_DAY_MS, |m| group_key(&m.model)),
+        by_class_week: group_accepted(runs, now, COST_WEEK_MS, |m| group_key(&m.class)),
+        by_model_week: group_accepted(runs, now, COST_WEEK_MS, |m| group_key(&m.model)),
+    }
+}
+
+fn usd_label(usd: f64) -> String {
+    if usd == 0.0 {
+        "$0".into()
+    } else if usd >= 0.01 {
+        format!("${usd:.2}")
+    } else {
+        // Match the chat usage style for sub-cent amounts.
+        format!("${usd:.4}")
+    }
+}
+
+impl AcceptedCost {
+    /// One compact line: cost per accepted, or "no accepted runs".
+    pub fn line(&self, label: &str) -> String {
+        match self.cost_per_accepted {
+            None if self.runs == 0 => format!("{label}: no runs"),
+            None => {
+                let mut s = format!("{label}: no accepted runs · {} run", self.runs);
+                if self.runs != 1 {
+                    s.push('s');
+                }
+                if self.pending > 0 {
+                    s.push_str(&format!(
+                        " · {} pending ({:.0}%)",
+                        self.pending,
+                        self.pending_share * 100.0
+                    ));
+                }
+                s
+            }
+            Some(cpa) => {
+                let mut s = format!(
+                    "{label}: {} / accepted · {} accepted",
+                    usd_label(cpa),
+                    self.accepted
+                );
+                if self.pending > 0 {
+                    s.push_str(&format!(
+                        " · {} pending ({:.0}%)",
+                        self.pending,
+                        self.pending_share * 100.0
+                    ));
+                }
+                if let Some(r) = self.retries_per_accepted {
+                    if r > 0.0 {
+                        s.push_str(&format!(" · {r:.1} retries/accepted"));
+                    }
+                }
+                s
+            }
+        }
+    }
+
+    /// Short fragment for the Home usage tile detail.
+    pub fn tile_fragment(&self) -> String {
+        match self.cost_per_accepted {
+            Some(cpa) => format!("{} / accepted (7d)", usd_label(cpa)),
+            None if self.runs == 0 => String::new(),
+            None => "no accepted runs (7d)".into(),
+        }
+    }
+}
+
+impl AcceptedCostReport {
+    /// Lines for `/usage`: today, 7d, then class and model groups for 7d.
+    pub fn usage_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.today.line("Today"), self.week.line("7d")];
+        if !self.by_class_week.is_empty() {
+            let parts: Vec<String> = self
+                .by_class_week
+                .iter()
+                .map(|g| match g.stats.cost_per_accepted {
+                    Some(c) => format!("{} {}", g.key, usd_label(c)),
+                    None => format!("{} no accepted runs", g.key),
+                })
+                .collect();
+            lines.push(format!("by class (7d): {}", parts.join(" · ")));
+        }
+        if !self.by_model_week.is_empty() {
+            let parts: Vec<String> = self
+                .by_model_week
+                .iter()
+                .map(|g| match g.stats.cost_per_accepted {
+                    Some(c) => format!("{} {}", g.key, usd_label(c)),
+                    None => format!("{} no accepted runs", g.key),
+                })
+                .collect();
+            lines.push(format!("by model (7d): {}", parts.join(" · ")));
+        }
+        lines
+    }
+}
+
 /// One row per domain the runs name, in the Brief's domain order (unknown
 /// names after, by name). Runs without a Brain record (older lines) name no
 /// domain and are skipped.
@@ -572,5 +808,179 @@ mod tests {
             domain_rows(&runs[7..]).is_empty(),
             "old lines alone give no rows"
         );
+    }
+
+    fn priced(
+        run: &str,
+        result: OutcomeResult,
+        cost_usd: f64,
+        finished_at: u64,
+        class: &str,
+        model: &str,
+    ) -> RunMetrics {
+        RunMetrics {
+            run: run.into(),
+            class: class.into(),
+            result,
+            cost_usd,
+            finished_at,
+            at: finished_at,
+            model: model.into(),
+            verified: result == OutcomeResult::Success,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cost_per_accepted_divides_total_by_successes_and_shows_pending_apart() {
+        // AC-1: 2 Success, 1 Failure, 1 Pending; costs 10/20/30/40 → total/2.
+        let now = 10_000 * DAY_MS;
+        let runs = vec![
+            priced("a:1", OutcomeResult::Success, 10.0, now, "skill:a", "m1"),
+            priced("a:2", OutcomeResult::Success, 20.0, now, "skill:a", "m1"),
+            priced("a:3", OutcomeResult::Failure, 30.0, now, "skill:a", "m1"),
+            priced("a:4", OutcomeResult::Pending, 40.0, now, "skill:a", "m1"),
+        ];
+        let s = accepted_cost(&runs, now, COST_DAY_MS);
+        assert_eq!((s.runs, s.accepted, s.pending), (4, 2, 1));
+        assert_eq!(s.total_cost_usd, 100.0);
+        assert_eq!(s.pending_cost_usd, 40.0);
+        assert_eq!(s.cost_per_accepted, Some(50.0));
+        assert_eq!(s.retries_per_accepted, Some(0.5));
+        assert_eq!(s.pending_share, 0.25);
+        let line = s.line("Today");
+        assert!(line.contains("$50.00 / accepted"), "{line}");
+        assert!(line.contains("1 pending (25%)"), "{line}");
+    }
+
+    #[test]
+    fn zero_accepted_runs_says_so_instead_of_dividing() {
+        // AC-2
+        let now = 5_000 * DAY_MS;
+        let runs = vec![
+            priced("b:1", OutcomeResult::Failure, 10.0, now, "skill:x", "m"),
+            priced("b:2", OutcomeResult::Pending, 5.0, now, "skill:x", "m"),
+        ];
+        let s = accepted_cost(&runs, now, COST_DAY_MS);
+        assert_eq!(s.accepted, 0);
+        assert_eq!(s.cost_per_accepted, None);
+        assert_eq!(s.retries_per_accepted, None);
+        assert_eq!(
+            s.line("Today"),
+            "Today: no accepted runs · 2 runs · 1 pending (50%)"
+        );
+        assert_eq!(AcceptedCost::default().line("Today"), "Today: no runs");
+    }
+
+    #[test]
+    fn groups_by_class_and_model_and_empty_keys_are_unknown() {
+        // AC-3
+        let now = 8_000 * DAY_MS;
+        let runs = vec![
+            priced("c:1", OutcomeResult::Success, 4.0, now, "skill:a", "fast"),
+            priced("c:2", OutcomeResult::Success, 6.0, now, "skill:a", ""),
+            priced("c:3", OutcomeResult::Success, 10.0, now, "", "fast"),
+            priced(
+                "c:4",
+                OutcomeResult::Failure,
+                2.0,
+                now - DAY_MS - 1,
+                "skill:b",
+                "slow",
+            ),
+        ];
+        let report = accepted_cost_report(&runs, now);
+        let class_today: Vec<(&str, Option<f64>)> = report
+            .by_class_today
+            .iter()
+            .map(|g| (g.key.as_str(), g.stats.cost_per_accepted))
+            .collect();
+        assert_eq!(
+            class_today,
+            vec![
+                ("skill:a", Some(5.0)), // (4+6)/2
+                ("unknown", Some(10.0)),
+            ]
+        );
+        let model_today: Vec<(&str, Option<f64>)> = report
+            .by_model_today
+            .iter()
+            .map(|g| (g.key.as_str(), g.stats.cost_per_accepted))
+            .collect();
+        assert_eq!(
+            model_today,
+            vec![("fast", Some(7.0)), ("unknown", Some(6.0))] // (4+10)/2, 6/1
+        );
+        // The failure just outside today is still in the week window.
+        assert_eq!(report.today.accepted, 3);
+        assert_eq!(report.today.runs, 3);
+        assert_eq!(report.week.accepted, 3);
+        assert_eq!(report.week.runs, 4);
+        assert_eq!(report.week.cost_per_accepted, Some(22.0 / 3.0));
+        assert!(
+            report
+                .by_class_week
+                .iter()
+                .any(|g| g.key == "skill:b" && g.stats.cost_per_accepted.is_none()),
+            "{:?}",
+            report.by_class_week
+        );
+        let lines = report.usage_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("by class (7d):")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("unknown")), "{lines:?}");
+    }
+
+    #[test]
+    fn cost_per_accepted_only_sees_runs_still_on_disk_after_prune() {
+        // AC-5: follows runs.jsonl retention / prune.
+        let d = dir("cost-retain");
+        let now = 2_000 * DAY_MS;
+        append_run(
+            &d,
+            &priced(
+                "old:1",
+                OutcomeResult::Success,
+                100.0,
+                now - 40 * DAY_MS,
+                "skill:old",
+                "m",
+            ),
+            30,
+        )
+        .unwrap();
+        append_run(
+            &d,
+            &priced("new:1", OutcomeResult::Success, 10.0, now, "skill:new", "m"),
+            30,
+        )
+        .unwrap();
+        // The second write drops the 40-day-old line (retention 30).
+        let runs = read_runs(&d);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run, "new:1");
+        let s = accepted_cost(&runs, now, COST_WEEK_MS);
+        assert_eq!(s.accepted, 1);
+        assert_eq!(s.total_cost_usd, 10.0);
+        assert_eq!(s.cost_per_accepted, Some(10.0));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pending_run_past_the_undo_window_counts_as_accepted() {
+        let now = 3_000 * DAY_MS;
+        let runs = vec![priced(
+            "p:1",
+            OutcomeResult::Pending,
+            8.0,
+            now - crate::outcome::UNDO_WINDOW_MS,
+            "skill:x",
+            "m",
+        )];
+        let s = accepted_cost(&runs, now, COST_DAY_MS);
+        assert_eq!((s.accepted, s.pending), (1, 0));
+        assert_eq!(s.cost_per_accepted, Some(8.0));
     }
 }

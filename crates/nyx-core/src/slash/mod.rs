@@ -673,7 +673,7 @@ pub const SLASH_COMMANDS: &[SlashDef] = &[
     },
     SlashDef {
         cmd: "/usage",
-        hint: "Today's usage + model spend",
+        hint: "Chat tokens, spend, cost per accepted",
         insert: "/usage",
         run_on_pick: true,
     },
