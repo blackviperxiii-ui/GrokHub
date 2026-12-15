@@ -4959,6 +4959,7 @@ pub fn run() {
             steam_checks::start(config_dir.clone());
             catalog_refresh::start(config_dir.clone());
             router_upkeep::start(config_dir.clone());
+            nyx_agent::harness::span_retention::start(config_dir.clone());
             vstack_sync::start(config_dir.clone());
             local_model_checks::start(config_dir.clone());
             pc_health::start(config_dir.clone());
