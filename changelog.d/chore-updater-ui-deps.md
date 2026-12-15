@@ -1,0 +1,1 @@
+- UI dependencies: bump `vite` to `8.4.2`, `lucide-react` to `1.89.0`, `@vitejs/plugin-react` to `6.3.1`, `@types/react` to `19.3.3`, and `oxc-transform-react` to `0.158.0`.
