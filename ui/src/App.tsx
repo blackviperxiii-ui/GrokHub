@@ -927,7 +927,10 @@ export function App() {
               onOpen={openView}
               onOpenChat={openSaved}
               onAsk={ask}
-              onSettings={(section) => run({ kind: "settings", section })}
+              onSettings={(section, failure) => {
+                if (failure) notify("error", failure, undefined, "Home");
+                run({ kind: "settings", section });
+              }}
               onOpenChannels={() => {
                 setChannelsFocus((n) => n + 1);
                 openView("connectors");

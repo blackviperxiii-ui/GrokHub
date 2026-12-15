@@ -50,7 +50,7 @@ export interface HomeRoutes {
   onOpenChat: (id: string) => void;
   /** Puts the text in the chat box; nothing is sent. */
   onAsk: (text: string) => void;
-  onSettings: (section: Section) => void;
+  onSettings: (section: Section, failure?: string) => void;
   /** Opens Phone and chat apps inside Connectors. */
   onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
@@ -111,34 +111,42 @@ export function runAction(
       if (remote) return go.onSettings("playbooks");
       void homeRunPlaybook(a.id).then(
         (work) => go.onAsk(work.prompt),
-        () => go.onSettings("playbooks"),
+        (err) => {
+          const failure = errorText(err, "Couldn't start the playbook. Check Playbook settings.");
+          say(failure);
+          go.onSettings("playbooks", failure);
+        },
       );
       return;
     case "review":
       return go.onOpen("workboard");
     case "turnOn":
       if (!remote && TURN_ON_HERE.has(a.feature)) {
-        void homeTurnOn(a.feature).then(reload, () => go.onSettings(FEATURE_SECTION[a.feature] ?? "general"));
+        void homeTurnOn(a.feature).then(reload, (err) => {
+          const failure = errorText(err, "Couldn't turn this feature on. Check its settings.");
+          say(failure);
+          go.onSettings(FEATURE_SECTION[a.feature] ?? "general", failure);
+        });
         return;
       }
       return go.onSettings(FEATURE_SECTION[a.feature] ?? "general");
     case "toggle":
       return go.onSettings(FEATURE_SECTION[a.feature] ?? "general");
     case "openUrl":
-      if (remote) void openExternal(a.url).catch(() => {});
-      else void openUrl(a.url).catch(() => {});
+      if (remote) void openExternal(a.url).catch((err) => say(errorText(err, "Couldn't open the link.")));
+      else void openUrl(a.url).catch((err) => say(errorText(err, "Couldn't open the link.")));
       return;
     case "play":
-      if (!remote) void libraryPlay(a.appId).catch(() => {});
+      if (!remote) void libraryPlay(a.appId).catch((err) => say(errorText(err, "Couldn't start the game. Is Steam installed?")));
       return;
     case "openClip":
-      if (!remote) void homeOpenClip(a.index).catch(() => {});
+      if (!remote) void homeOpenClip(a.index).catch((err) => say(errorText(err, "Couldn't open the clip.")));
       return;
     case "steamFriends":
-      if (!remote) void libraryFriends().catch(() => {});
+      if (!remote) void libraryFriends().catch((err) => say(errorText(err, "Couldn't open Steam Friends.")));
       return;
     case "steamSettings":
-      if (!remote) void librarySteamSettings().catch(() => {});
+      if (!remote) void librarySteamSettings().catch((err) => say(errorText(err, "Couldn't open Steam settings.")));
       return;
     case "setup":
       // The OS prompt shows on the computer, so a paired browser can't run it.

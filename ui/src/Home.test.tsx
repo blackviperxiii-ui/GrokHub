@@ -30,7 +30,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
-import { Home, SETUP_COPIED, pollSecs, staleLabel } from "./Home";
+import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
 import { NO_STEPS, grouped } from "./xp";
 
 const XP: Xp = {
@@ -603,6 +603,35 @@ describe("Home", () => {
     render(<Home {...routes()} remote={false} />);
     await userEvent.click(within(await screen.findByRole("listitem", { name: "What To Play" })).getByRole("button", { name: "Play" }));
     expect(api.libraryPlay).toHaveBeenCalledWith(620);
+  });
+
+  it("carries a failed playbook message into the Settings fallback", async () => {
+    api.homeRunPlaybook.mockRejectedValueOnce(new Error("Playbook is unavailable."));
+    const go = routes();
+    const say = vi.fn();
+    runAction({ kind: "runPlaybook", id: "linux_repair" }, go, false, vi.fn(), say);
+    await waitFor(() => expect(go.onSettings).toHaveBeenCalledWith("playbooks", "Playbook is unavailable."));
+    expect(say).toHaveBeenCalledWith("Playbook is unavailable.");
+  });
+
+  it("shows a status when Play or opening a link fails", async () => {
+    api.libraryPlay.mockRejectedValueOnce(new Error("Steam is not running."));
+    api.openUrl.mockRejectedValueOnce(new Error("Browser is unavailable."));
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: [slot({
+        slot: "medium-1", size: "medium", module: "news", name: "News",
+        tile: { kind: "view", view: view({ buttons: [
+          { label: "Play", action: { kind: "play", appId: 620 }, primary: true },
+          { label: "Read", action: { kind: "openUrl", url: "https://example.com" }, primary: false },
+        ] }) },
+      })],
+    });
+    render(<Home {...routes()} remote={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Play" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Steam is not running.");
+    await userEvent.click(screen.getByRole("button", { name: "Read" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Browser is unavailable."));
   });
 
   it("on a paired browser a tile link opens a web page in a new tab, and nothing else", async () => {
