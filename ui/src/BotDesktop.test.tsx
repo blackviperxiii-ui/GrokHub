@@ -23,6 +23,27 @@ describe("Bot Desktop setting", () => {
     api.botDesktopFrame.mockResolvedValue(null);
   });
 
+  it("shows a load error and retries the read", async () => {
+    api.getBotDesktop.mockRejectedValueOnce(new Error("Unavailable"));
+    api.getBotDesktop.mockResolvedValueOnce(off);
+    render(<BotDesktop />);
+    expect((await screen.findByRole("alert")).textContent).toBe("Couldn't read Bot Desktop settings.");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(api.getBotDesktop).toHaveBeenCalledTimes(2);
+  });
+
+  it("formats a rejected toggle's error without the Error prefix", async () => {
+    api.getBotDesktop.mockResolvedValue(off);
+    api.setBotDesktop.mockRejectedValue(new Error("Could not start the screen."));
+    render(<BotDesktop />);
+    const toggle = await screen.findByRole("switch");
+    await userEvent.click(toggle);
+    expect(await screen.findByText("Could not start the screen.")).toBeTruthy();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
   it("stays hidden where it can't run", async () => {
     api.getBotDesktop.mockResolvedValue({ ...off, supported: false });
     const { container } = render(<BotDesktop />);

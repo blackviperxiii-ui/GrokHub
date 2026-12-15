@@ -1,0 +1,1 @@
+- Fixed: Pulse and Bot Desktop settings show a message and a Try again button when they fail to load.
