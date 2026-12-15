@@ -742,14 +742,17 @@ impl HttpLocalRuntime {
                 if !context_overflow(&status.body) {
                     return Err(status_outcome(&status));
                 }
-                let real_ctx = parse_available_ctx(&status.body)
+                let parsed_ctx = parse_available_ctx(&status.body);
+                if let Some(real) = parsed_ctx {
+                    let cache_key = (self.base_url.clone(), self.model.clone());
+                    props_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(cache_key, (Some(real), std::time::Instant::now()));
+                }
+                let real_ctx = parsed_ctx
                     .or_else(|| self.context_tokens())
                     .unwrap_or(4_096);
-                let cache_key = (self.base_url.clone(), self.model.clone());
-                props_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, (Some(real_ctx), std::time::Instant::now()));
                 let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
                     || trim_body_for_ctx(body, real_ctx);
                 if !trimmed {
@@ -864,6 +867,43 @@ fn parse_available_ctx(body: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|&n| n >= 256)
 }
 
+/// Next oldest removable message range in `messages`, dropping whole user
+/// turns or `[assistant, tool...]` sequences atomically so tool-call /
+/// tool-result pairs are never orphaned and the opening active user turn stays
+/// intact when only one user message exists.
+fn oldest_trimmable_span(messages: &[Value]) -> Option<std::ops::Range<usize>> {
+    let first_non_sys = messages
+        .iter()
+        .position(|m| m.get("role").and_then(Value::as_str) != Some("system"))?;
+    let role = messages[first_non_sys].get("role").and_then(Value::as_str);
+    let has_later_user = messages[first_non_sys + 1..]
+        .iter()
+        .any(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+    let (start, mut end) = if role == Some("user") && !has_later_user {
+        // Keep the only user ask intact; trim the oldest intermediate step after it.
+        (first_non_sys + 1, first_non_sys + 2)
+    } else {
+        (first_non_sys, first_non_sys + 1)
+    };
+    if end >= messages.len() {
+        return None;
+    }
+    if role == Some("user") && has_later_user {
+        while end < messages.len()
+            && messages[end].get("role").and_then(Value::as_str) != Some("user")
+        {
+            end += 1;
+        }
+    } else {
+        while end < messages.len()
+            && messages[end].get("role").and_then(Value::as_str) == Some("tool")
+        {
+            end += 1;
+        }
+    }
+    (end < messages.len()).then_some(start..end)
+}
+
 /// Trim tool results, optional tools, and oldest non-system turns once so a
 /// retry fits inside `n_ctx`. Returns `true` if the payload shrank.
 fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
@@ -891,23 +931,15 @@ fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
         if body_tokens(body) <= budget {
             break;
         }
-        let remove_idx = body
+        let remove_range = body
             .get("messages")
             .and_then(Value::as_array)
-            .and_then(|messages| {
-                let non_system: Vec<usize> = messages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.get("role").and_then(Value::as_str) != Some("system"))
-                    .map(|(i, _)| i)
-                    .collect();
-                (non_system.len() > 1).then(|| non_system[0])
-            });
-        let Some(idx) = remove_idx else {
+            .and_then(|messages| oldest_trimmable_span(messages));
+        let Some(range) = remove_range else {
             break;
         };
         if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            messages.remove(idx);
+            messages.drain(range);
             changed = true;
         }
     }
@@ -3016,5 +3048,47 @@ mod tests {
         );
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs.last().unwrap()["content"], "latest question");
+    }
+
+    #[test]
+    fn trim_body_for_ctx_drops_tool_pairs_atomically_without_orphaning() {
+        let big_user = "old ask ".repeat(2_000);
+        let big_tool = "result ".repeat(2_000);
+        let mut body = json!({
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": big_user},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": big_tool},
+                {"role": "user", "content": "ask 2"}
+            ]
+        });
+        assert!(trim_body_for_ctx(&mut body, 4_096));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "expected [system, ask 2], got {msgs:?}");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "ask 2");
+
+        // Single-user multi-step tool loop keeps user1 intact and drops [assistant1, tool1] together.
+        let mut chain = json!({
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "only ask"},
+                {"role": "assistant", "content": "working ".repeat(2_000), "tool_calls": [{"id": "c1"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2"}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "small"}
+            ]
+        });
+        assert!(trim_body_for_ctx(&mut chain, 4_096));
+        let msgs = chain["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            4,
+            "expected [system, user, c2, tool2], got {msgs:?}"
+        );
+        assert_eq!(msgs[1]["content"], "only ask");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c2");
+        assert_eq!(msgs[3]["tool_call_id"], "c2");
     }
 }
