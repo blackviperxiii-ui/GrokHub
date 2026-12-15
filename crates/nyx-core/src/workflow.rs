@@ -493,6 +493,17 @@ pub struct CardWorkflow {
     pub backoff_s: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// The newest time a passed check re-opened later steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<ResetNote>,
+}
+
+/// Which step changed the work and the later steps that must run again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetNote {
+    pub by: String,
+    pub steps: Vec<String>,
 }
 
 impl CardWorkflow {
@@ -549,6 +560,7 @@ pub fn attach(
         retry_max: t.retry.max,
         backoff_s: t.retry.backoff_s,
         vars: BTreeMap::new(),
+        reset: None,
     };
     w.set_vars(&t.vars, vars)?;
     c.steps = t
@@ -683,7 +695,8 @@ pub fn invalidate_stale_after(
     reset
 }
 
-/// Re-open step `step` of card `id` so it runs again against updated work.
+/// Run finished step `step` of card `id` again: it re-opens with no tries and
+/// must pass its check again, and a Done or Blocked card goes back to Doing.
 pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<(), String> {
     let i = find(cards, id)?;
     if cards[i].workflow.is_none() {
@@ -693,6 +706,9 @@ pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<
         .steps
         .get_mut(step)
         .ok_or_else(|| "That step is gone.".to_string())?;
+    if s.status != StepStatus::Done {
+        return Err(format!("\"{}\" has not finished yet.", s.text));
+    }
     s.status = StepStatus::Doing;
     s.attempts = 0;
     s.retry_at_ms = 0;
@@ -709,26 +725,35 @@ pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<
     Ok(())
 }
 
-/// Single-line log message naming reset downstream steps and the version change reason.
-pub fn stale_reset_log_text(
-    trigger: &str,
-    new_version: &str,
-    reset_steps: &[String],
-) -> Option<String> {
-    if reset_steps.is_empty() {
-        return None;
-    }
-    let steps = reset_steps.join(", ");
-    let short_ver: String = new_version.trim().chars().take(12).collect();
-    if short_ver.is_empty() {
-        Some(format!(
-            "Reset {steps} after {trigger} changed the artifact (stale proof)"
-        ))
+/// Why later steps re-opened, in one plain sentence:
+/// "Test will run again because Build changed the work after it passed."
+pub fn reset_text(trigger: &str, steps: &[String]) -> Option<String> {
+    let (last, rest) = steps.split_last()?;
+    let (names, it) = if rest.is_empty() {
+        (last.clone(), "it")
     } else {
-        Some(format!(
-            "Reset {steps} after {trigger} updated artifact to {short_ver} (stale proof)"
-        ))
-    }
+        (format!("{} and {last}", rest.join(", ")), "they")
+    };
+    Some(format!(
+        "{names} will run again because {trigger} changed the work after {it} passed."
+    ))
+}
+
+/// The card face's reset line: the newest reset, naming only the steps that
+/// have not passed again. None once they all have.
+pub fn reset_line(card: &BoardCard) -> Option<String> {
+    let note = card.workflow.as_ref()?.reset.as_ref()?;
+    let open: Vec<String> = note
+        .steps
+        .iter()
+        .filter(|name| {
+            card.steps
+                .iter()
+                .any(|s| &s.text == *name && s.status != StepStatus::Done)
+        })
+        .cloned()
+        .collect();
+    reset_text(&note.by, &open)
 }
 
 /// Mark step `step` of card `id` Done by hand: refused for a gated step
@@ -917,6 +942,14 @@ pub fn record_with_invalidation(
             if let Some(ref ver) = artifact_version {
                 reset =
                     invalidate_stale_after(&mut cards[i], step, ver, prev_pass_version.as_deref());
+            }
+            if !reset.is_empty()
+                && let Some(w) = cards[i].workflow.as_mut()
+            {
+                w.reset = Some(ResetNote {
+                    by: name.clone(),
+                    steps: reset.clone(),
+                });
             }
             match current(&cards[i]) {
                 Some(next) => {

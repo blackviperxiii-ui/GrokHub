@@ -222,17 +222,47 @@ gate = { kind = "file_exists", path = "bundle.zip" }
     assert_eq!(check(&dir, &id, None, NOW).end, CheckEnd::Advanced);
     assert_eq!(check(&dir, &id, None, NOW + 10).end, CheckEnd::Finished);
 
-    // Rebuild dist.bin and redo Build: Package had hash of pkg-v1, which differs from build-v2 hash.
+    // Rebuild dist.bin and run Build again: Package's proof hashed the old build.
     std::fs::write(dir.join("dist.bin"), b"build-v2").unwrap();
-    workboard::change(&dir, |cards| wf::redo(cards, &id, 0, NOW + 20)).unwrap();
+    let p = redo(&dir, &id, 0, NOW + 20).unwrap();
+    assert_eq!(p.current, Some(0));
+    assert_eq!(p.steps[0].attempts, 0);
+    assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::InProgress);
     let v = check(&dir, &id, None, NOW + 30);
     assert_eq!(v.end, CheckEnd::Advanced);
     assert_eq!(v.pipeline.steps[1].status, StepStatus::Doing);
-    let last_log = v.pipeline.log.last().expect("reset log entry");
+    let reset = &v.pipeline.log.last().expect("reset log entry").text;
+    for jargon in ["artifact", "stale proof"] {
+        assert!(!reset.contains(jargon), "{reset}");
+    }
     assert!(
-        last_log
-            .text
-            .starts_with("Reset Package after Build updated artifact to "),
-        "{last_log:?}"
+        !reset.split_whitespace().any(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit())),
+        "{reset}"
     );
+    let face = crate::workboard::load(&dir).unwrap();
+    let card = face.columns.iter().flat_map(|c| &c.cards).find(|c| c.id == id).unwrap();
+    assert_eq!(card.workflow.as_ref().and_then(|w| w.reset.as_deref()), Some(reset.as_str()));
+
+    // Package passes on the new build: the card finishes and the line goes.
+    std::fs::write(dir.join("bundle.zip"), b"pkg-v2").unwrap();
+    assert_eq!(check(&dir, &id, None, NOW + 40).end, CheckEnd::Finished);
+    let face = crate::workboard::load(&dir).unwrap();
+    let card = face.columns.iter().flat_map(|c| &c.cards).find(|c| c.id == id).unwrap();
+    assert_eq!(card.workflow.as_ref().and_then(|w| w.reset.clone()), None);
+}
+
+#[test]
+fn run_again_refuses_a_step_not_finished_and_logs_one_that_is() {
+    let (dir, id) = started("run-again", "true");
+    assert!(redo(&dir, &id, 1, NOW + 1).is_err());
+    assert_eq!(cards(&dir).unwrap()[0].steps[1].status, StepStatus::Planned);
+    workboard::change(&dir, |cards| {
+        cards[0].steps[1].status = StepStatus::Done;
+        cards[0].steps[1].attempts = 2;
+        Ok(())
+    })
+    .unwrap();
+    let p = redo(&dir, &id, 1, NOW + 2).unwrap();
+    assert_eq!((p.steps[1].status, p.steps[1].attempts), (StepStatus::Doing, 0));
+    assert_eq!(p.log.last().unwrap().text, "Running Build again");
 }

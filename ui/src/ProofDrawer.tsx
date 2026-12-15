@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getWorkboard,
   workflowEvidenceImage,
   workflowPipeline,
+  workflowRedo,
   workflowRunGate,
   type BoardPage,
   type WorkflowPipeline,
@@ -114,6 +115,8 @@ export function WorkflowDetail({
   const refreshError = refreshErrorState?.cardId === card.id ? refreshErrorState.text : null;
   const setAsking = (step: number | null) =>
     setAskingState(step === null ? null : { cardId: card.id, step });
+  const [redoing, setRedoing] = useState<number | null>(null);
+  const redoingRef = useRef(false);
 
   useEffect(() => {
     let live = true;
@@ -148,6 +151,21 @@ export function WorkflowDetail({
       onError(err);
     } finally {
       onChecking(null);
+    }
+  }
+
+  async function runAgain(step: number) {
+    if (busy || checking !== null || redoingRef.current) return;
+    redoingRef.current = true;
+    setRedoing(step);
+    try {
+      setPipeState({ cardId: card.id, pipe: await workflowRedo(card.id, step) });
+      onPage(await getWorkboard());
+    } catch (err) {
+      onError(err);
+    } finally {
+      redoingRef.current = false;
+      setRedoing(null);
     }
   }
 
@@ -188,6 +206,17 @@ export function WorkflowDetail({
                     onClick={() => void check(i)}
                   >
                     Check this step
+                  </button>
+                )}
+                {step.status === "done" && (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={busy || checking !== null || redoing !== null}
+                    aria-busy={redoing === i}
+                    onClick={() => void runAgain(i)}
+                  >
+                    {redoing === i ? "Starting…" : "Run this step again"}
                   </button>
                 )}
               </div>

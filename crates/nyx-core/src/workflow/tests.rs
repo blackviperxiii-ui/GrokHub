@@ -775,16 +775,134 @@ fn legacy_proof_without_artifact_version_loads_and_behaves_as_unversioned() {
 }
 
 #[test]
-fn stale_reset_log_text_names_steps_and_reason() {
-    assert_eq!(stale_reset_log_text("Build", "sha-bbb222", &[]), None);
+fn reset_text_says_in_plain_words_which_steps_run_again() {
+    assert_eq!(reset_text("Build", &[]), None);
     assert_eq!(
-        stale_reset_log_text(
-            "Build",
-            "0123456789abcdef",
-            &["Test".into(), "Deploy".into()],
-        ),
-        Some(
-            "Reset Test, Deploy after Build updated artifact to 0123456789ab (stale proof)".into()
-        )
+        reset_text("Build", &["Test".into()]).as_deref(),
+        Some("Test will run again because Build changed the work after it passed.")
     );
+    let many = reset_text("Build", &["Test".into(), "Lint".into(), "Deploy".into()]).unwrap();
+    assert!(
+        many.starts_with("Test, Lint and Deploy will run again"),
+        "{many}"
+    );
+    assert!(many.ends_with("after they passed."), "{many}");
+}
+
+#[test]
+fn a_reset_shows_on_the_card_until_its_steps_pass_again() {
+    let mut cards = build_test_notes_done();
+    assert_eq!(reset_line(&cards[0]), None);
+    redo(&mut cards, "w1", 0, NOW + 30).unwrap();
+    record_with_invalidation(
+        &mut cards,
+        "w1",
+        0,
+        pass(GateKind::Command).with_artifact_version("sha-bbb222"),
+        NOW + 40,
+    )
+    .unwrap();
+    let line = reset_line(&cards[0]).expect("a reset line after the invalidation");
+    for jargon in ["sha-bbb222", "artifact", "stale proof"] {
+        assert!(!line.contains(jargon), "{line}");
+    }
+    assert!(line.starts_with("Test "), "{line}");
+    record(
+        &mut cards,
+        "w1",
+        1,
+        pass(GateKind::Command).with_artifact_version("sha-bbb222"),
+        NOW + 50,
+    )
+    .unwrap();
+    assert_eq!(reset_line(&cards[0]), None);
+}
+
+#[test]
+fn run_again_reopens_a_finished_step_which_must_pass_its_check_again() {
+    let mut cards = build_test_notes_done();
+    assert_eq!(cards[0].status, BoardStatus::Done);
+    assert!(cards[0].steps[1].attempts > 0);
+
+    redo(&mut cards, "w1", 1, NOW + 30).unwrap();
+    let s = &cards[0].steps[1];
+    assert_eq!((s.status, s.attempts), (StepStatus::Doing, 0));
+    assert_eq!(cards[0].status, BoardStatus::InProgress);
+    assert_eq!(current(&cards[0]), Some(1));
+
+    let out = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "red"),
+        NOW + 40,
+    )
+    .unwrap();
+    assert!(matches!(out, Outcome::Retry { attempt: 1, .. }), "{out:?}");
+    assert_ne!(cards[0].status, BoardStatus::Done);
+    assert_eq!(
+        record(
+            &mut cards,
+            "w1",
+            1,
+            pass(GateKind::Command).with_artifact_version("sha-aaa111"),
+            NOW + 1_000_000,
+        )
+        .unwrap(),
+        Outcome::Finished
+    );
+    assert_eq!(cards[0].status, BoardStatus::Done);
+}
+
+#[test]
+fn only_a_finished_step_runs_again() {
+    let mut cards = board(&three_step());
+    let err = redo(&mut cards, "w1", 1, NOW).unwrap_err();
+    assert!(err.contains("not finished"), "{err}");
+    assert_eq!(cards[0].steps[1].status, StepStatus::Planned);
+    assert!(redo(&mut cards, "w1", 9, NOW).is_err());
+}
+
+/// The Build, Test, Notes workflow with every step passed at sha-aaa111.
+fn build_test_notes_done() -> Vec<BoardCard> {
+    let t = parse(
+        r#"
+id = "build-test-notes"
+name = "Build, test, notes"
+summary = "Build and test."
+
+[[step]]
+name = "Build"
+done_when = "Build compiles."
+gate = { kind = "command", run = "cargo build" }
+
+[[step]]
+name = "Test"
+done_when = "Tests pass."
+gate = { kind = "command", run = "cargo test" }
+
+[[step]]
+name = "Notes"
+done_when = "Release notes confirmed."
+gate = { kind = "human", ask = "Notes ready?" }
+"#,
+    )
+    .unwrap();
+    let mut c = BoardCard::new("Fix the tray", "", "");
+    c.id = "w1".into();
+    c.status = BoardStatus::InProgress;
+    let mut cards = vec![c];
+    attach(&mut cards, "w1", &t, &BTreeMap::new(), NOW).unwrap();
+    for step in 0..2 {
+        record(
+            &mut cards,
+            "w1",
+            step,
+            pass(GateKind::Command).with_artifact_version("sha-aaa111"),
+            NOW,
+        )
+        .unwrap();
+    }
+    record(&mut cards, "w1", 2, pass(GateKind::Human), NOW).unwrap();
+    cards
 }
