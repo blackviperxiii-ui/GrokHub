@@ -318,8 +318,21 @@ function measureInPage() {
   return issues;
 }
 
+/** The rail button for a view. Work, Make and PC sit behind More on the lean
+ * rail (since 6909eb7), so open More first when the button is not on the rail. */
+export async function navButton(page, label) {
+  const nav = page.getByRole("navigation", { name: "Views" });
+  await nav.waitFor({ timeout: 15_000 });
+  const btn = nav.getByRole("button", { name: label, exact: true });
+  if ((await btn.count()) === 0) {
+    const more = nav.locator("button.rail-more[aria-expanded='false']");
+    if ((await more.count()) > 0) await more.click({ timeout: 15_000 });
+  }
+  return btn;
+}
+
 async function openView(page, label) {
-  const btn = page.getByRole("navigation", { name: "Views" }).getByRole("button", { name: label, exact: true });
+  const btn = await navButton(page, label);
   await btn.click({ timeout: 15_000 });
   await page
     .waitForFunction(

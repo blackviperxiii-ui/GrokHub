@@ -1,0 +1,1 @@
+- CI: the nightly screenshot sweep opens More before clicking Work, Make and PC views on the lean rail, and the Linux smoke's Home check counts only the three slot tiles, not the phone tile.
