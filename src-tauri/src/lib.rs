@@ -3268,7 +3268,10 @@ async fn get_wake_word(
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::load(&dir)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 
@@ -3280,7 +3283,10 @@ async fn wake_word_act(
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::act(&dir, act)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 

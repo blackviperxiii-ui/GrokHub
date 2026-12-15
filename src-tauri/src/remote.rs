@@ -558,6 +558,19 @@ pub struct WebAccess {
     sent_alerts: Mutex<HashSet<String>>,
 }
 
+/// This device's Tailscale MagicDNS name, when Tailscale runs. Phones have
+/// no Tailscale detection, so Web access there serves its own cert only.
+#[cfg(desktop)]
+fn tailscale_dns_name() -> Option<String> {
+    let ts = crate::fleet_remote::detect_tailscale();
+    ts.running.then_some(ts.self_dns_name).flatten()
+}
+
+#[cfg(mobile)]
+fn tailscale_dns_name() -> Option<String> {
+    None
+}
+
 impl WebAccess {
     pub fn set_companion_port(&self, port: Option<u16>) {
         *self
@@ -738,10 +751,7 @@ impl WebAccess {
                         let ts_cert = if bind.is_loopback() {
                             None
                         } else {
-                            let ts = crate::fleet_remote::detect_tailscale();
-                            ts.running
-                                .then_some(ts.self_dns_name)
-                                .flatten()
+                            tailscale_dns_name()
                                 .map(|s| s.trim().trim_end_matches('.').to_string())
                                 .filter(|s| crate::remote_tls::valid_magic_dns(s))
                                 .and_then(|dns| {

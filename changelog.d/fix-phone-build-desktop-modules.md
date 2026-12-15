@@ -1,0 +1,1 @@
+- Phone builds: the Android and iOS shell compiles again; Web access, the local AI badge, the wake-word tray and the Code tab picker no longer reach desktop-only code on phones.
