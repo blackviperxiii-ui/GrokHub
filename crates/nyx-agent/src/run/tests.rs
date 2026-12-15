@@ -5257,7 +5257,9 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
     let dir = workspace("fail-again");
     let conv = "fail-again-ac4";
     crate::perm::clear_conversation(conv);
-    let args = r#"{"command":"false"}"#;
+    // A shell builtin in both bash and PowerShell. `false` resolved to Git's
+    // msys false.exe on Windows, which can't start on the CI runner.
+    let args = r#"{"command":"exit 1"}"#;
     let script = script_calls(vec![
         vec![call("fail-1", "run_terminal_command", args)],
         vec![call("fail-2", "run_terminal_command", args)],
@@ -5270,7 +5272,7 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
         &script,
         &dir,
         conv,
-        "run false",
+        "run exit 1",
         chat(gate::PermMode::Auto, true, false),
         None,
         &permits,
