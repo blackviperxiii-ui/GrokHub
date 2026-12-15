@@ -1515,7 +1515,7 @@ export type SlashEffect =
   /** `/download <model>`: that model's download starts on this computer. */
   | { kind: "downloadModel"; id: string; name: string }
   /** `/sh <line>` or `$ <line>`: the Command page's checks on the line. */
-  | { kind: "shell"; check: CommandBoxVerdict };
+  | { kind: "shell"; check: ShellLineVerdict };
 
 export function slashHits(
   draft: string,
@@ -2423,70 +2423,6 @@ export function journalToMission(
   conversationId: string,
 ): Promise<JournalMission> {
   return invoke<JournalMission>("journal_to_mission", { id, conversationId });
-}
-
-/** One meeting transcript line (src-tauri/src/meetings.rs). */
-export interface MeetingLine {
-  id: string;
-  atMs: number;
-  kind: string;
-  speaker: string;
-  text: string;
-}
-
-export interface MeetingActionItem {
-  owner: string;
-  action: string;
-  due: string;
-  sourceQuote: string;
-}
-
-export interface MeetingRow {
-  id: string;
-  title: string;
-  status: string;
-  startedMs: number;
-  endedMs: number | null;
-  liveNotes: string;
-  transcript: MeetingLine[];
-  actionItems?: MeetingActionItem[];
-}
-
-export interface MeetingHit {
-  meetingId: string;
-  meetingTitle: string;
-  lineId: string;
-  kind: string;
-  speaker: string;
-  text: string;
-  atMs: number;
-}
-
-export interface MeetingsPage {
-  consent: { join: boolean; record: boolean; redactPii: boolean };
-  live: MeetingRow | null;
-  past: MeetingRow[];
-  hits: MeetingHit[];
-  query: string;
-}
-
-export type MeetingsAct =
-  | { kind: "setJoin"; on: boolean }
-  | { kind: "setRecord"; on: boolean }
-  | { kind: "setRedactPii"; on: boolean }
-  | { kind: "start"; title: string }
-  | { kind: "followNotes"; notes: string }
-  | { kind: "talk"; text: string }
-  | { kind: "speech"; speaker: string; text: string }
-  | { kind: "end" }
-  | { kind: "search"; query: string };
-
-export function getMeetings(query = ""): Promise<MeetingsPage> {
-  return invoke<MeetingsPage>("get_meetings", { query });
-}
-
-export function meetingsAct(act: MeetingsAct, query = ""): Promise<MeetingsPage> {
-  return invoke<MeetingsPage>("meetings_act", { act, query });
 }
 
 /** Sessions board (src-tauri/src/sessions_board.rs): conversations by rules/pins. */
@@ -6517,29 +6453,11 @@ export function codeTestRun(command: string, conversationId?: string): Promise<C
   return invoke<CodeTestResult>("code_test_run", { command, conversationId: conversationId ?? null });
 }
 
-/** The Command page: the project folder's name and the lines it remembers. */
-export interface CommandBoxView {
-  project: string;
-  remembered: string[];
-}
-
-/** What the Command page does with a line: queue it to the agent now, or
- * refuse it. */
-export type CommandBoxVerdict =
+/** What Chat's `/sh` and `$ ` lines do with a line: queue it to the agent
+ * now, or refuse it. */
+export type ShellLineVerdict =
   | { verdict: "queue"; command: string; prompt: string }
   | { verdict: "blocked"; command: string; message: string };
-
-export function commandBoxView(): Promise<CommandBoxView> {
-  return invoke<CommandBoxView>("command_box_view");
-}
-
-export function commandBoxCheck(line: string): Promise<CommandBoxVerdict> {
-  return invoke<CommandBoxVerdict>("command_box_check", { line });
-}
-
-export function commandBoxForget(): Promise<CommandBoxView> {
-  return invoke<CommandBoxView>("command_box_forget");
-}
 
 export function onCodeRun(
   handler: (chunk: CodeRunChunk) => void,

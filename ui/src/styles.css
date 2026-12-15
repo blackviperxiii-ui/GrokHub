@@ -1486,7 +1486,6 @@ span.profile-avatar {
   /* These scroll the window on wider screens; here they scroll inside the
      page so their end clears the bar. */
   .journal,
-  .meetings,
   .workboard,
   .settings-page {
     flex: 1;
@@ -3488,7 +3487,6 @@ button.danger:not(:disabled)::before {
 .memory,
 .connectors,
 .journal,
-.meetings,
 .code,
 .workboard,
 .history,
@@ -3512,14 +3510,12 @@ button.danger:not(:disabled)::before {
 .memory,
 .connectors,
 .journal,
-.meetings,
 .history,
 .devices,
 .agents,
 .team,
 .skills,
 .imagine,
-.command-box,
 .updates-page {
   width: 100%;
   max-width: 880px;
@@ -3544,8 +3540,8 @@ button.danger:not(:disabled)::before {
 
 /* An empty or loading line sits under what it describes, not adrift
    mid-page, so what follows it (Hooks, Routines) stays in reach. */
-:is(.automations, .memory, .connectors, .journal, .meetings, .history, .devices, .agents, .team, .skills,
-  .imagine, .command-box, .updates-page, .workboard, .mods) .empty {
+:is(.automations, .memory, .connectors, .journal, .history, .devices, .agents, .team, .skills,
+  .imagine, .updates-page, .workboard, .mods) .empty {
   margin: 0;
 }
 
@@ -9418,34 +9414,6 @@ button.primary:not(.quick-chip) {
   margin-top: 8px;
 }
 
-/* Command line: a `$` before the box, and short lists of past lines. */
-.code-test-row .command-box-line {
-  flex: 1 1 16rem;
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-}
-
-.code-test-row .command-box-line input {
-  flex: 1;
-  font-family: ui-monospace, monospace;
-}
-
-.command-box-prompt {
-  font-family: ui-monospace, monospace;
-  color: var(--muted);
-}
-
-.command-box-list {
-  list-style: none;
-  margin: 0 0 8px;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .code-settings .toggle-row {
   margin: 8px 0;
 }
@@ -11472,7 +11440,6 @@ fieldset.channel label {
 .automations.page-shell,
 .agents.page-shell,
 .team.page-shell,
-.command-box.page-shell,
 .objectives.page-shell,
 .workboard.page-shell {
   max-width: none;
@@ -11510,18 +11477,6 @@ fieldset.channel label {
   max-width: min(100%, 72ch);
 }
 
-.command-box.page-shell .code-test-row {
-  flex-wrap: wrap;
-}
-
-.command-box.page-shell .command-box-line {
-  flex: 1 1 240px;
-  width: 100%;
-  min-width: 0;
-}
-
-.command-box.page-shell pre,
-.command-box.page-shell .command-box-list,
 .automations.page-shell pre,
 .agents.page-shell pre {
   max-width: 100%;
@@ -11532,8 +11487,7 @@ fieldset.channel label {
 .automations.page-shell .card,
 .agents.page-shell .card,
 .team.page-shell .card,
-.objectives.page-shell .card,
-.command-box.page-shell .card {
+.objectives.page-shell .card {
   max-width: 100%;
   min-width: 0;
 }
@@ -11661,7 +11615,6 @@ fieldset.channel label {
 .memory.page-shell,
 .pulse.page-shell,
 .journal.page-shell,
-.meetings.page-shell,
 .history.page-shell,
 .devices.page-shell,
 .fleet.page-shell,
@@ -11686,7 +11639,6 @@ fieldset.channel label {
 .memory.page-shell .card,
 .pulse.page-shell .card,
 .journal.page-shell .card,
-.meetings.page-shell .card,
 .history.page-shell .card,
 .devices.page-shell .card,
 .fleet.page-shell .card,
@@ -11708,15 +11660,13 @@ fieldset.channel label {
 }
 
 .pulse.page-shell .feed-body,
-.journal.page-shell .note,
-.meetings.page-shell .note {
+.journal.page-shell .note {
   max-width: min(100%, 72ch);
 }
 
 .memory.page-shell pre,
 .pulse.page-shell pre,
 .journal.page-shell pre,
-.meetings.page-shell pre,
 .history.page-shell pre,
 .devices.page-shell pre,
 .updates-page.page-shell pre,
@@ -11728,7 +11678,6 @@ fieldset.channel label {
 @container page (min-width: 960px) {
   .memory.page-shell .rows,
   .journal.page-shell .rows,
-  .meetings.page-shell .rows,
   .history.page-shell .rows,
   .devices.page-shell .rows,
   .fleet.page-shell .rows,

@@ -474,7 +474,7 @@ describe("Chat", () => {
     expect(box).toHaveValue("keep me in the box");
   });
 
-  it("a send prefill (the Command line's run) goes as a chat message, leaving the box alone", async () => {
+  it("a send prefill (a page's ask-now run) goes as a chat message, leaving the box alone", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });

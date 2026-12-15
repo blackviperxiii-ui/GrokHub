@@ -1107,8 +1107,6 @@ export function initScript(theme = "ops-dark") {
             { id: "task-2", from: { agent: "planner" }, to: "researcher", state: "TASK_STATE_COMPLETED", asked: "Which router has the best range for a two-floor house?", reply: "A mesh kit with two units, one on each floor.", started_ms: Date.now() - 120_000, ended_ms: Date.now() - 90_000 },
             { id: "task-1", from: "person", to: "front-desk", state: "TASK_STATE_REJECTED", asked: "Book a table for Friday.", reply: "Front desk only answers; it can't start a booking.", started_ms: Date.now() - 600_000, ended_ms: Date.now() - 599_000 },
           ];
-        case "get_meetings":
-          return { consent: { join: false, record: false }, live: null, past: [], hits: [], query: "" };
         case "list_automations":
         case "list_automation_blueprints":
         case "list_suggested_automations":

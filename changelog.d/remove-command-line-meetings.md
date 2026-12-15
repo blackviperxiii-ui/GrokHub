@@ -1,0 +1,1 @@
+- The Command line and Meetings pages are gone from the rail, the palette and the code behind them. Chat's `/sh` and `$ ` lines still run one shell line with the same checks. A saved pin for either page is dropped on load. Dictation keeps the Redact PII setting the Meetings switch carried over, and `meetings.json` is left where it is.

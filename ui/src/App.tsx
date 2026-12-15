@@ -128,9 +128,7 @@ const Fleet = retryableLazy(VIEW_LOADERS.fleet);
 const History = retryableLazy(VIEW_LOADERS.history);
 const Home = retryableLazy(VIEW_LOADERS.home);
 const Journal = retryableLazy(VIEW_LOADERS.journal);
-const Meetings = retryableLazy(VIEW_LOADERS.meetings);
 const Code = retryableLazy(VIEW_LOADERS.code);
-const CommandBox = retryableLazy(VIEW_LOADERS.command);
 const Library = retryableLazy(VIEW_LOADERS.library);
 const Memory = retryableLazy(VIEW_LOADERS.memory);
 const Mods = retryableLazy(VIEW_LOADERS.mods);
@@ -999,12 +997,6 @@ export function App() {
             />
           </PageBoundary>
         ) : null;
-      case "command":
-        return opened.has("command") && !caps.remote ? (
-          <Page key="command" shown={shown}>
-            <CommandBox onRun={askNow} />
-          </Page>
-        ) : null;
       case "journal":
         return opened.has("journal") && !caps.remote ? (
           <Page key="journal" shown={shown}>
@@ -1020,12 +1012,6 @@ export function App() {
         return opened.has("team") && !caps.remote ? (
           <Page key="team" shown={shown}>
             <Team shown={shown} />
-          </Page>
-        ) : null;
-      case "meetings":
-        return opened.has("meetings") && !caps.remote ? (
-          <Page key="meetings" shown={shown}>
-            <Meetings />
           </Page>
         ) : null;
       case "history":
