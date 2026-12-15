@@ -30,7 +30,6 @@
 - A skill with no recorded successful run can't be patched: the replay has nothing to replay, so it refuses.
 - Revert builds its `UndoAsk` from the click in apply_self_review_card; the source-scan test lists that one site.
 - The 6a card budget isn't in the base yet; the pass keeps its own cap of five and skips a source that already has a live card.
-- Pending past `UNDO_WINDOW_MS` counts as accepted; fresh Pending is shown separately and never in the per-accepted divisor.
-- Cost figures only see what `read_runs` still has after retention prune of `runs.jsonl`.
+- Pending past `UNDO_WINDOW_MS` counts as accepted; fresh Pending is shown separately and never in the divisor. Cost figures only see what `read_runs` still has after retention prune of `runs.jsonl`.
 ## See also
 - [harness](harness.md), [heartbeat](heartbeat.md), [slash](slash.md), app-module, [nyx-core](nyx-core.md)

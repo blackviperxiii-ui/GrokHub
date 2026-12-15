@@ -930,12 +930,8 @@ fn usage_view(config_dir: &Path, now: u64) -> TileView {
     .map(|s| s.pct);
     let share = nyx_agent::route::frontier_usage::week_from_disk(config_dir, now).detail();
     let runs = nyx_core::run_metrics::read_runs(config_dir);
-    let cpa = nyx_core::run_metrics::accepted_cost(
-        &runs,
-        now,
-        nyx_core::run_metrics::COST_WEEK_MS,
-    )
-    .tile_fragment();
+    let cpa = nyx_core::run_metrics::accepted_cost(&runs, now, nyx_core::run_metrics::COST_WEEK_MS)
+        .tile_fragment();
     usage_from(
         week.spent_usd,
         cache,

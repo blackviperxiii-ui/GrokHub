@@ -154,8 +154,7 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
                 &info.meter,
             );
             let runs = nyx_core::run_metrics::read_runs(cx.config_dir);
-            let report =
-                nyx_core::run_metrics::accepted_cost_report(&runs, nyx_core::now_ms());
+            let report = nyx_core::run_metrics::accepted_cost_report(&runs, nyx_core::now_ms());
             let mut lines = Vec::new();
             if chat_line.is_empty() {
                 lines.push("No usage recorded for this chat yet.".to_string());
