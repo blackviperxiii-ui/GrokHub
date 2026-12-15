@@ -283,7 +283,7 @@ vi.mock("./Pulse", () => ({
     <div>
       <p>Pulse page</p>
       {onOpenModel && (
-        <button type="button" onClick={() => onOpenModel("gemma-4-31b-it-abliterated-q4_k")}>
+        <button type="button" onClick={() => onOpenModel("gemma-4-26b-a4b-it-abliterated-q4_k")}>
           Open in Settings
         </button>
       )}
@@ -803,7 +803,7 @@ describe("App", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     await userEvent.click(await screen.findByRole("button", { name: "Open in Settings" }));
     expect(
-      await screen.findByText("Settings for a desktop at localAi on gemma-4-31b-it-abliterated-q4_k"),
+      await screen.findByText("Settings for a desktop at localAi on gemma-4-26b-a4b-it-abliterated-q4_k"),
     ).toBeVisible();
   });
 

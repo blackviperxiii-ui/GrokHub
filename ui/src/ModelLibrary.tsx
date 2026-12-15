@@ -78,7 +78,7 @@ export function lineupSummary(line: string): string {
   return m?.[1] ?? line;
 }
 
-/** Model name from a role line like "Everyday: Gemma 4 12B (downloaded)". */
+/** Model name from a role line like "Everyday: Gemma 4 E4B (downloaded)". */
 export function lineupRoleName(role: string): string {
   const body = role.replace(/^[^:]+:\s*/, "");
   return body.replace(/\s*\([^)]*\)\s*$/, "").trim();

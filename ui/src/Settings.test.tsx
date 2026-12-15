@@ -290,9 +290,9 @@ describe("Settings", () => {
 
   it("a Pulse model card opens Local AI on its model; the palette opens it plain", async () => {
     const { rerender } = render(
-      <Settings caps={DESKTOP} goTo={{ section: "localAi", n: 1, model: "gemma-4-31b-it-abliterated-q4_k" }} />,
+      <Settings caps={DESKTOP} goTo={{ section: "localAi", n: 1, model: "gemma-4-26b-a4b-it-abliterated-q4_k" }} />,
     );
-    expect(await screen.findByText("Local AI panel on gemma-4-31b-it-abliterated-q4_k (1)")).toBeInTheDocument();
+    expect(await screen.findByText("Local AI panel on gemma-4-26b-a4b-it-abliterated-q4_k (1)")).toBeInTheDocument();
     // Another section and back: the card's model isn't shown again.
     await openSection("Pulse");
     await openSection("Local AI");
@@ -301,8 +301,8 @@ describe("Settings", () => {
     rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 2 }} />);
     expect(await screen.findByText("Local AI panel")).toBeInTheDocument();
     // A second card opens on its model again.
-    rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 3, model: "gemma-4-12b-it-abliterated-q4_k" }} />);
-    expect(await screen.findByText("Local AI panel on gemma-4-12b-it-abliterated-q4_k (3)")).toBeInTheDocument();
+    rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 3, model: "gemma-4-e4b-it-abliterated-q4_k" }} />);
+    expect(await screen.findByText("Local AI panel on gemma-4-e4b-it-abliterated-q4_k (3)")).toBeInTheDocument();
   });
 
   it("Pulse offers the Local models source only where local models run", async () => {

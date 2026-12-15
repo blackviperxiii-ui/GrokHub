@@ -319,6 +319,7 @@ mod tests {
             }
         );
         assert_eq!(
+            // Size heuristic only (not a catalog lookup): ids containing 31b/70b/…
             sample_for("gemma-4-31b-it-abliterated-q4_k"),
             Sample {
                 repetition_penalty: 1.1,

@@ -221,8 +221,8 @@ mod tests {
     use std::sync::Arc;
 
     const CHAT_LIGHT: &str = "gemma-4-e2b-it-abliterated-q4_k";
-    const CHAT_STANDARD: &str = "gemma-4-12b-it-abliterated-q4_k";
-    const CODE_LIGHT: &str = "openai-gpt-oss-20b-heretic-mxfp4_moe";
+    const CHAT_STANDARD: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    const CODE_LIGHT: &str = "devstral-small2-24b-abliterated-q4_k_m";
     const CODE_STANDARD: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const CLOUD_MODEL: &str = "grok-4.7";
 
@@ -645,8 +645,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const QWEN4: &str = "qwen4-35b-a3b-q4_k_m";
-    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-miniplus-abliterated";
+    const QWEN4: &str = "qwen3.8-flash-next-abliterated-iq4_xs";
+    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-uncensored-q4_k_m";
 
     fn install(models: &Path, id: &str) {
         let m = nyx_core::local_setup::model_by_id(id).unwrap();
@@ -703,7 +703,8 @@ mod tests {
         );
         assert!(!fits_surface(LocalSurface::Code, QWEN4));
         assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mtp"));
-        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mmproj"));
+        assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
+        assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-mmproj").is_none());
 
         install(&models, QWEN4_UNRESTRICTED);
         let ids = listed_ids();
