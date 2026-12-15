@@ -2574,8 +2574,9 @@ export interface BoardCard {
   stepsText: string;
   /** When this card is due, as unix ms. Missing when it has no due time. */
   dueAt?: number | null;
-  /** The workflow attached to it; a plain card has none. */
-  workflow?: { name: string; retryMax: number };
+  /** The workflow attached to it; a plain card has none. `reset` says why
+   * later steps re-opened, until they pass again. */
+  workflow?: { name: string; retryMax: number; reset?: string };
 }
 
 export interface BoardColumn {
@@ -2746,6 +2747,11 @@ export function workflowAttach(
 /** Retry a blocked card: its failed step starts over at try 0. */
 export function workflowAdvance(id: string): Promise<WorkflowPipeline> {
   return invoke<WorkflowPipeline>("workflow_advance", { id });
+}
+
+/** Run finished step `step` again: it re-opens with no tries and must pass its check again. */
+export function workflowRedo(id: string, step: number): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_redo", { id, step });
 }
 
 /** Run the current step's check; `answer` is your yes or no to a waiting one. */

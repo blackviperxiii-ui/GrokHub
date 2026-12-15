@@ -119,6 +119,9 @@ pub struct StepCheck {
 pub struct WorkflowFace {
     pub name: String,
     pub retry_max: u32,
+    /// Why later steps re-opened, until they pass again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -447,6 +450,7 @@ fn card(c: &BoardCard, all: &[BoardCard], outcomes: &crate::mission::Outcomes) -
         workflow: c.workflow.as_ref().map(|w| WorkflowFace {
             name: w.name.clone(),
             retry_max: w.retry_max.max(1),
+            reset: nyx_core::workflow::reset_line(c),
         }),
     }
 }
@@ -2521,6 +2525,7 @@ mod tests {
             Some(WorkflowFace {
                 name: "Plan, build, test, verify".into(),
                 retry_max: 3,
+                reset: None,
             })
         );
         assert_eq!(

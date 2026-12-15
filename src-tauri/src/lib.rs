@@ -5594,6 +5594,7 @@ pub fn run() {
             workflow::workflow_templates,
             workflow::workflow_attach,
             workflow::workflow_advance,
+            workflow::workflow_redo,
             workflow::workflow_run_gate,
             workflow::workflow_pipeline,
             workflow_library::workflow_library,

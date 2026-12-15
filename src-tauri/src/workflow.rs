@@ -167,6 +167,25 @@ pub fn advance(config_dir: &Path, id: &str, now: u64) -> Result<Pipeline, String
     pipeline(config_dir, id)
 }
 
+/// Run finished step `step` again: it re-opens with no tries and must pass
+/// its check again.
+pub fn redo(config_dir: &Path, id: &str, step: usize, now: u64) -> Result<Pipeline, String> {
+    workboard::change(config_dir, |cards| wf::redo(cards, id, step, now))?;
+    let text = pipeline(config_dir, id)?
+        .steps
+        .get(step)
+        .map(|s| s.text.clone())
+        .unwrap_or_default();
+    log(
+        config_dir,
+        id,
+        now,
+        "workflow",
+        &format!("Running {text} again"),
+    );
+    pipeline(config_dir, id)
+}
+
 /// The step a check runs for, read once from the board.
 struct Job {
     title: String,
@@ -311,14 +330,11 @@ fn run_check(
             let shown = p.clone().clean();
             let line = wf::log_text(&j.name, &shown);
             let reason = shown.reason;
-            let version = shown.artifact_version.clone();
             let ((out, reset), _) = workboard::change(config_dir, |cards| {
                 wf::record_with_invalidation(cards, id, j.step, p, now)
             })?;
             log(config_dir, id, now, wf::LOG_KIND, &line);
-            if let Some(reset_line) =
-                wf::stale_reset_log_text(&j.name, version.as_deref().unwrap_or(""), &reset)
-            {
+            if let Some(reset_line) = wf::reset_text(&j.name, &reset) {
                 log(config_dir, id, now, wf::LOG_KIND, &reset_line);
             }
             let end = match out {
@@ -395,6 +411,16 @@ pub(crate) async fn workflow_advance(
 ) -> Result<Pipeline, String> {
     let dir = state.config_dir.clone();
     crate::off_main(move || advance(&dir, &id, nyx_core::now_ms())).await?
+}
+
+#[tauri::command]
+pub(crate) async fn workflow_redo(
+    state: tauri::State<'_, crate::ShellState>,
+    id: String,
+    step: usize,
+) -> Result<Pipeline, String> {
+    let dir = state.config_dir.clone();
+    crate::off_main(move || redo(&dir, &id, step, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
