@@ -176,7 +176,13 @@ pub fn redo(config_dir: &Path, id: &str, step: usize, now: u64) -> Result<Pipeli
         .get(step)
         .map(|s| s.text.clone())
         .unwrap_or_default();
-    log(config_dir, id, now, "workflow", &format!("Running {text} again"));
+    log(
+        config_dir,
+        id,
+        now,
+        "workflow",
+        &format!("Running {text} again"),
+    );
     pipeline(config_dir, id)
 }
 

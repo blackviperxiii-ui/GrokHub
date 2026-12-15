@@ -236,18 +236,33 @@ gate = { kind = "file_exists", path = "bundle.zip" }
         assert!(!reset.contains(jargon), "{reset}");
     }
     assert!(
-        !reset.split_whitespace().any(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit())),
+        !reset
+            .split_whitespace()
+            .any(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit())),
         "{reset}"
     );
     let face = crate::workboard::load(&dir).unwrap();
-    let card = face.columns.iter().flat_map(|c| &c.cards).find(|c| c.id == id).unwrap();
-    assert_eq!(card.workflow.as_ref().and_then(|w| w.reset.as_deref()), Some(reset.as_str()));
+    let card = face
+        .columns
+        .iter()
+        .flat_map(|c| &c.cards)
+        .find(|c| c.id == id)
+        .unwrap();
+    assert_eq!(
+        card.workflow.as_ref().and_then(|w| w.reset.as_deref()),
+        Some(reset.as_str())
+    );
 
     // Package passes on the new build: the card finishes and the line goes.
     std::fs::write(dir.join("bundle.zip"), b"pkg-v2").unwrap();
     assert_eq!(check(&dir, &id, None, NOW + 40).end, CheckEnd::Finished);
     let face = crate::workboard::load(&dir).unwrap();
-    let card = face.columns.iter().flat_map(|c| &c.cards).find(|c| c.id == id).unwrap();
+    let card = face
+        .columns
+        .iter()
+        .flat_map(|c| &c.cards)
+        .find(|c| c.id == id)
+        .unwrap();
     assert_eq!(card.workflow.as_ref().and_then(|w| w.reset.clone()), None);
 }
 
@@ -263,6 +278,9 @@ fn run_again_refuses_a_step_not_finished_and_logs_one_that_is() {
     })
     .unwrap();
     let p = redo(&dir, &id, 1, NOW + 2).unwrap();
-    assert_eq!((p.steps[1].status, p.steps[1].attempts), (StepStatus::Doing, 0));
+    assert_eq!(
+        (p.steps[1].status, p.steps[1].attempts),
+        (StepStatus::Doing, 0)
+    );
     assert_eq!(p.log.last().unwrap().text, "Running Build again");
 }
