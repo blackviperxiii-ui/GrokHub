@@ -1521,6 +1521,9 @@ function wasInView(row: Element, log: Element, shrunk: number): boolean {
   return r.bottom >= l.top && r.top <= l.bottom + Math.max(shrunk, 0);
 }
 
+/** How long after a wheel or touch move its scroll events still count as the user's. */
+const USER_SCROLL_MS = 400;
+
 /** Whether the log is scrolled to (within a few pixels of) its end. */
 function atLogEnd(log: HTMLElement): boolean {
   return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
@@ -2945,15 +2948,20 @@ function ChatInner({
   const [following, setFollowing] = useState(true);
   const lastLogHeight = useRef(0);
   const snapping = useRef(false);
-  /** Wheel / touch: only these un-pin. Layout snaps must not look like scroll-away. */
-  const userScrollIntent = useRef(false);
+  /**
+   * When the last wheel or touch move happened. Only a recent one un-pins:
+   * a tick at the end long ago must not let a later layout snap read as
+   * the user scrolling away.
+   */
+  const userScrollAt = useRef(0);
+  const userScrolledJustNow = () => performance.now() - userScrollAt.current < USER_SCROLL_MS;
   const skipNextResize = useRef(false);
   const followRaf = useRef(0);
   function setFollowingLatest(next: boolean) {
     followingRef.current = next;
     logAtEnd.current = next;
     if (next) {
-      userScrollIntent.current = false;
+      userScrollAt.current = 0;
     } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
       // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
       cancelAnimationFrame(followRaf.current);
@@ -3021,7 +3029,7 @@ function ChatInner({
         snapping.current = false;
         // A wheel/touch during the settle window un-pins once snapping ends.
         if (
-          userScrollIntent.current &&
+          userScrolledJustNow() &&
           again &&
           !atLogEnd(again) &&
           followingRef.current
@@ -4117,16 +4125,16 @@ function ChatInner({
         aria-live="polite"
         tabIndex={0}
         onWheel={() => {
-          userScrollIntent.current = true;
+          userScrollAt.current = performance.now();
         }}
         onTouchMove={() => {
-          userScrollIntent.current = true;
+          userScrollAt.current = performance.now();
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
           // A wheel or touch scroll counts even mid-snap: the settle frames
           // must not swallow it and pull the log back to its end.
-          if (snapping.current && !userScrollIntent.current) return;
+          if (snapping.current && !userScrolledJustNow()) return;
           if (el.clientHeight === 0 && el.scrollHeight === 0) return;
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
@@ -4141,7 +4149,7 @@ function ChatInner({
             return;
           }
           // Only a real user scroll un-pins; content growth re-snaps instead.
-          if (userScrollIntent.current) {
+          if (userScrolledJustNow()) {
             setFollowingLatest(false);
           } else if (followingRef.current) {
             runFollowSnap();
