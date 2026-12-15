@@ -59,6 +59,24 @@ describe("Edit Home", () => {
     api.setHomeLayout.mockReset().mockResolvedValue();
   });
 
+  it("can retry a failed catalog load and edit the returned slots", async () => {
+    api.homeCatalog.mockRejectedValueOnce(new Error("Tile catalog unavailable."));
+    render(<HomeEdit onDone={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Tile catalog unavailable.");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("combobox", { name: "Big tile" })).toHaveValue("objectives");
+    expect(api.homeCatalog).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("lets a mouse user cancel after a failed catalog load", async () => {
+    api.homeCatalog.mockRejectedValueOnce(new Error("Tile catalog unavailable."));
+    const onDone = vi.fn();
+    render(<HomeEdit onDone={onDone} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(onDone).toHaveBeenCalledWith(false);
+  });
+
   it("moves a module to its new slot instead of showing it twice", () => {
     const moved = place(MISSION, "small-1", "up_next");
     expect(moved.small).toEqual([null, "up_next", null, null]);
