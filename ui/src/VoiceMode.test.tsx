@@ -968,6 +968,10 @@ describe("voice banner removal, full teardown on off, and screen-reader announce
     expect(result.current.state).toBe("off");
     expect(track.stop).toHaveBeenCalledTimes(1);
     expect(notes).toEqual([LEFT_WINDOW_NOTE]);
+    // A second leave before the listeners go says nothing more.
+    window.dispatchEvent(new Event("blur"));
+    await act(flush);
+    expect(notes).toEqual([LEFT_WINDOW_NOTE]);
     unmount();
   });
 

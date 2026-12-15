@@ -626,16 +626,18 @@ export function useVoiceMode() {
         void session.stop();
       }
     };
-    const onVisibility = () => {
-      if (document.hidden) void session.stop(LEFT_WINDOW_NOTE);
-    };
+    // Hide then blur can both land before this effect is cleaned up: the
+    // note shows once, and never for a session already off.
     const onWindowLeave = () => {
-      void session.stop(LEFT_WINDOW_NOTE);
+      if (session.state !== "off") void session.stop(LEFT_WINDOW_NOTE);
+    };
+    const onVisibility = () => {
+      if (document.hidden) onWindowLeave();
     };
     // The mic permission prompt takes focus while the mic opens, so a blur
     // then is the prompt, not them leaving. Hiding the page still counts.
     const onBlur = () => {
-      if (!session.opening) void session.stop(LEFT_WINDOW_NOTE);
+      if (!session.opening) onWindowLeave();
     };
     window.addEventListener("keydown", onKeyDown);
     document.addEventListener("visibilitychange", onVisibility);
