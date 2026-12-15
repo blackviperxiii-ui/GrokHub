@@ -60,6 +60,35 @@ fn a_late_answer_is_dropped_at_the_cap() {
     );
 }
 
+/// Reads the whole request, headers and body. Closing a socket with request
+/// bytes still unread makes Windows reset the connection, and the client then
+/// loses the reply it was sent.
+fn read_request(conn: &mut std::net::TcpStream) {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 8192];
+    let head_end = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+    let body_len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while got.len() < head_end + body_len {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
 fn serve_once(reply: Option<&'static str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -67,8 +96,7 @@ fn serve_once(reply: Option<&'static str>) -> String {
         let Ok((mut conn, _)) = listener.accept() else {
             return;
         };
-        let mut buf = [0u8; 8192];
-        let _ = conn.read(&mut buf);
+        read_request(&mut conn);
         match reply {
             Some(body) => {
                 let _ = write!(
@@ -76,6 +104,8 @@ fn serve_once(reply: Option<&'static str>) -> String {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                let _ = conn.flush();
+                let _ = conn.shutdown(std::net::Shutdown::Write);
             }
             None => std::thread::sleep(Duration::from_secs(3)),
         }
