@@ -52,6 +52,7 @@ export function voiceStep(state: VoiceState, event: VoiceEvent): VoiceState {
 /** 100 ms at 16 kHz: what the page sends at a time. */
 export const BLOCK = WAV_RATE / 10;
 export const PAUSED_NOTE = "Voice mode paused after a quiet minute.";
+export const LEFT_WINDOW_NOTE = "Voice mode turned off when you left the window.";
 
 /** Float samples as 16-bit little-endian PCM. */
 export function toPcm16(samples: Float32Array): Uint8Array {
@@ -129,6 +130,11 @@ export class VoiceSession {
   private starting = false;
 
   private deps: VoiceDeps;
+
+  /** Still waiting on the mic, as while a first-use permission prompt is up. */
+  get opening(): boolean {
+    return this.starting;
+  }
 
   constructor(deps: VoiceDeps) {
     this.deps = deps;
@@ -621,20 +627,25 @@ export function useVoiceMode() {
       }
     };
     const onVisibility = () => {
-      if (document.hidden) void session.stop();
+      if (document.hidden) void session.stop(LEFT_WINDOW_NOTE);
     };
     const onWindowLeave = () => {
-      void session.stop();
+      void session.stop(LEFT_WINDOW_NOTE);
+    };
+    // The mic permission prompt takes focus while the mic opens, so a blur
+    // then is the prompt, not them leaving. Hiding the page still counts.
+    const onBlur = () => {
+      if (!session.opening) void session.stop(LEFT_WINDOW_NOTE);
     };
     window.addEventListener("keydown", onKeyDown);
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onWindowLeave);
-    window.addEventListener("blur", onWindowLeave);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onWindowLeave);
-      window.removeEventListener("blur", onWindowLeave);
+      window.removeEventListener("blur", onBlur);
     };
   }, [session, state]);
   useEffect(
