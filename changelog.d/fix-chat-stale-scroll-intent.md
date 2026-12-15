@@ -1,0 +1,1 @@
+- The chat log keeps following new replies after you nudge the mouse wheel while already at the bottom. Only a wheel or touch scroll from the last moment counts as you scrolling away.

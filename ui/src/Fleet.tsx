@@ -282,9 +282,15 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   const [bad, setBad] = useState(false);
   const editBtn = useRef<HTMLButtonElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
+  /** Set when the form closes, so focus goes back to the button once it is on screen again. */
+  const focusEditBtn = useRef(false);
 
   useEffect(() => {
     if (editing) firstField.current?.focus();
+    else if (focusEditBtn.current) {
+      focusEditBtn.current = false;
+      editBtn.current?.focus();
+    }
   }, [editing]);
 
   function edit() {
@@ -296,9 +302,9 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   }
 
   function cancel() {
+    focusEditBtn.current = true;
     setEditing(false);
     setBad(false);
-    window.requestAnimationFrame(() => editBtn.current?.focus());
   }
 
   async function save() {
@@ -311,8 +317,8 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
     setBad(false);
     // Stay open on a failed save, so what was typed is still there to try again.
     if (await onSave({ ...row, windowPct: shortPct, periodPct: longPct, periodResetsAtMs: dayMs(periodDay) })) {
+      focusEditBtn.current = true;
       setEditing(false);
-      window.requestAnimationFrame(() => editBtn.current?.focus());
     }
   }
 

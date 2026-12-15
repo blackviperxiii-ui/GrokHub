@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
-import { runLayoutSweep } from "./layout-sweep.mjs";
+import { navButton, runLayoutSweep } from "./layout-sweep.mjs";
 import { runWorkflowBoardShots } from "./workflow-board-shot.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -191,10 +191,7 @@ function startVite() {
 }
 
 async function openTab(page, label) {
-  const tab = page.getByRole("navigation", { name: "Views" }).getByRole("button", {
-    name: label,
-    exact: true,
-  });
+  const tab = await navButton(page, label);
   await tab.click({ timeout: 15_000 });
   await sleep(400);
 }
@@ -310,6 +307,9 @@ async function run() {
           const shot = new Set(VIEWS.map((v) => (v === "settings" ? "Settings" : v[0].toUpperCase() + v.slice(1))));
           const slug = (label) => `${theme.label}_${vp.name}_${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
           const rail = page.getByRole("navigation", { name: "Views" });
+          // Open More so the pages behind it are swept too.
+          const more = rail.locator("button.rail-more[aria-expanded='false']");
+          if ((await more.count()) > 0) await more.click({ timeout: 15_000 });
           const labels = await rail
             .getByRole("button")
             .evaluateAll((buttons) =>

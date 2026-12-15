@@ -82,6 +82,7 @@ mod self_improve;
 mod self_manage;
 pub mod send_hold;
 mod span;
+pub mod span_retention;
 mod span_search;
 mod span_tail;
 mod spend_log;

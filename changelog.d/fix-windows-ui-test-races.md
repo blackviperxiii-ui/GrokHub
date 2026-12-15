@@ -1,0 +1,1 @@
+- After you save or cancel a Fleet coding-plan edit, focus goes back to its Update button every time, also on a slow machine. A wheel or touch scroll right after the chat log snaps to its end now stops it following, instead of being pulled back down.
