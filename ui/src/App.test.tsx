@@ -382,7 +382,6 @@ describe("App", () => {
       "Personal",
       "Pulse",
       "Journal",
-      "Meetings",
       "History",
       "Settings",
     ]);
@@ -397,7 +396,6 @@ describe("App", () => {
       "Personal",
       "Pulse",
       "Journal",
-      "Meetings",
       "History",
       "Workboard",
       "Automations",
@@ -600,7 +598,6 @@ describe("App", () => {
       "Chat",
       "Personal",
       "Journal",
-      "Meetings",
       "History",
       "Settings",
     ]);
@@ -610,7 +607,6 @@ describe("App", () => {
       "Chat",
       "Personal",
       "Journal",
-      "Meetings",
       "History",
       "Workboard",
       "Automations",

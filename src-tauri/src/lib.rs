@@ -126,7 +126,6 @@ mod local_use;
 mod mcp_app_frame;
 #[cfg(test)]
 mod md_fixtures;
-pub mod meetings;
 pub mod memory;
 mod mission;
 pub mod model_library;
@@ -820,7 +819,6 @@ fn run_slash_line(
             return Err("/sh works on your computer.".into());
         }
         let check = command_box::check(
-            &state.config_dir,
             &workspace_of(state, conversation_id),
             line,
             current(state).code_ship,
@@ -3256,27 +3254,6 @@ async fn get_journal(state: State<'_, ShellState>) -> Result<journal::Page, Stri
 }
 
 #[tauri::command]
-async fn get_meetings(
-    state: State<'_, ShellState>,
-    query: Option<String>,
-) -> Result<meetings::Page, String> {
-    let dir = state.config_dir.clone();
-    let q = query.unwrap_or_default();
-    off_main(move || meetings::load(&dir, &q)).await?
-}
-
-#[tauri::command]
-async fn meetings_act(
-    state: State<'_, ShellState>,
-    act: meetings::Act,
-    query: Option<String>,
-) -> Result<meetings::Page, String> {
-    let dir = state.config_dir.clone();
-    let q = query.unwrap_or_default();
-    off_main(move || meetings::act(&dir, act, &q)).await?
-}
-
-#[tauri::command]
 async fn get_wake_word(
     app: AppHandle,
     state: State<'_, ShellState>,
@@ -5478,9 +5455,6 @@ pub fn run() {
             commands::code::code_test_plan,
             commands::code::code_test_run,
             commands::code::code_run_stop,
-            commands::code::command_box_view,
-            commands::code::command_box_check,
-            commands::code::command_box_forget,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
@@ -5541,8 +5515,6 @@ pub fn run() {
             team_remove_team,
             get_agent_tasks,
             clear_agent_tasks,
-            get_meetings,
-            meetings_act,
             get_wake_word,
             wake_word_act,
             wake_word_feed_local,

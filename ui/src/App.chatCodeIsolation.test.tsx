@@ -142,10 +142,8 @@ vi.mock("./Settings", () => ({ Settings: () => null }));
 vi.mock("./Library", () => ({ Library: () => null }));
 vi.mock("./Mods", () => ({ Mods: () => null }));
 vi.mock("./UpdatesDrivers", () => ({ UpdatesDrivers: () => null }));
-vi.mock("./CommandBox", () => ({ CommandBox: () => null }));
 vi.mock("./Fleet", () => ({ Fleet: () => null }));
 vi.mock("./Team", () => ({ Team: () => null }));
-vi.mock("./Meetings", () => ({ Meetings: () => null }));
 vi.mock("./Marketplace", () => ({ Marketplace: () => null }));
 vi.mock("./ChatSide", () => ({
   ChatLeft: () => null,

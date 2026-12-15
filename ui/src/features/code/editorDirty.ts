@@ -1,5 +1,5 @@
-/** Shared dirty registry for window-close prompts across pages (Code, Memory,
- * Meetings). CodeEditor keeps its localStorage draft and `"code"` slot helpers
+/** Shared dirty registry for window-close prompts across pages (Code and
+ * Memory). CodeEditor keeps its localStorage draft and `"code"` slot helpers
  * while other pages register via `setDirtySource`. */
 
 export const CODE_DIRTY_SOURCE = "code";

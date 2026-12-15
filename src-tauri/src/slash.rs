@@ -480,8 +480,8 @@ pub enum Effect {
     /// `/download <model>`: queue that catalog model's download on this
     /// computer (the Yes of the card that offers a better model for a task).
     DownloadModel { id: String, name: String },
-    /// `/sh <line>` or `$ <line>`: the Command page's checks on the line. A
-    /// queued line goes to the agent at once.
+    /// `/sh <line>` or `$ <line>`: the host checks on the line. A queued
+    /// line goes to the agent at once.
     Shell { check: crate::command_box::Verdict },
 }
 

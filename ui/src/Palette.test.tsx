@@ -60,7 +60,6 @@ describe("paletteRows", () => {
       "History",
       "Pulse",
       "Journal",
-      "Meetings",
       "Automations",
       "Running now",
       "Agents",
@@ -100,7 +99,6 @@ describe("paletteRows", () => {
       "Chat",
       "History",
       "Journal",
-      "Meetings",
       "Automations",
       "Running now",
       "Agents",
@@ -143,12 +141,11 @@ describe("paletteRows", () => {
     expect(labels(DESKTOP, "")).not.toContain("Settings: Code");
   });
 
-  it("opens the Command line right after Code, on the desktop only", () => {
-    const rows = labels({ ...DESKTOP, code: true }, "");
-    expect(rows.slice(rows.indexOf("Code"), rows.indexOf("Code") + 3)).toEqual(["Code", "Command line", "History"]);
-    expect(labels(DESKTOP, "")).not.toContain("Command line");
-    expect(labels({ ...WEB, code: true }, "")).not.toContain("Command line");
-    expect(labels({ ...DESKTOP, code: true }, "command")).toContain("Command line");
+  it("has no Command line or Meetings page on any shell", () => {
+    for (const shell of [DESKTOP, { ...DESKTOP, code: true }, WEB, PHONE]) {
+      expect(labels(shell, "")).not.toContain("Command line");
+      expect(labels(shell, "")).not.toContain("Meetings");
+    }
   });
 
   it("puts the commands this shell can run after the pages", () => {
@@ -284,7 +281,6 @@ describe("paletteRows", () => {
         "automations": "Automations",
         "chat": "Chat",
         "code": "Code",
-        "command": "Command line",
         "connectors": "Connectors",
         "devices": "Devices",
         "fleet": "Fleet",
@@ -293,7 +289,6 @@ describe("paletteRows", () => {
         "journal": "Journal",
         "library": "Library",
         "marketplace": "Marketplace",
-        "meetings": "Meetings",
         "memory": "Personal",
         "mods": "Mods",
         "objectives": "Objectives",
@@ -363,7 +358,6 @@ describe("the grouped rail", () => {
       "history",
       "pulse",
       "journal",
-      "meetings",
       "automations",
       "agents",
       "team",
@@ -402,11 +396,9 @@ describe("the grouped rail", () => {
       "objectives",
       "chat",
       "code",
-      "command",
       "history",
       "pulse",
       "journal",
-      "meetings",
       "agents",
       "team",
       "memory",
@@ -432,7 +424,6 @@ describe("the grouped rail", () => {
       "agents",
       "team",
       "objectives",
-      "command",
     ]);
   });
 

@@ -1884,8 +1884,6 @@ mod tests {
             "journal_add",
             "journal_act",
             "journal_to_mission",
-            "get_meetings",
-            "meetings_act",
             // Wake word mic opt-in and on-device feed stay on this computer.
             "get_wake_word",
             "wake_word_act",
@@ -2254,7 +2252,6 @@ mod tests {
         for name in [
             "episode_answer",
             "pc_tidy_trash",
-            "command_box_check",
             "diagnostics_save",
             "start_share",
             "delete_all_chats",

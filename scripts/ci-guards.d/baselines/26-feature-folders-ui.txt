@@ -103,8 +103,6 @@ ui/src/CodeShip.tsx
 ui/src/CodeTerminal.test.tsx
 ui/src/CodeTerminal.tsx
 ui/src/colors.test.ts
-ui/src/CommandBox.test.tsx
-ui/src/CommandBox.tsx
 ui/src/composerGhost.test.ts
 ui/src/composerGhost.ts
 ui/src/ConnectorAdd.test.tsx
@@ -207,8 +205,6 @@ ui/src/mcpConnectorsNav.test.ts
 ui/src/md.fixtures.json
 ui/src/md.test.ts
 ui/src/md.ts
-ui/src/Meetings.test.tsx
-ui/src/Meetings.tsx
 ui/src/Memory.test.tsx
 ui/src/Memory.tsx
 ui/src/MemoryMap.test.tsx

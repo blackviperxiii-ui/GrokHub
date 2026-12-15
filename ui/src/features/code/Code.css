@@ -147,7 +147,6 @@
 @media (prefers-reduced-motion: no-preference) {
   .code-tab.page-shell .code-side-tabs [role="tab"],
   .code-tab.page-shell .code-file,
-  .command-box .code-file,
   .code-skill,
   .code-switch,
   .code-seg > button,
@@ -331,8 +330,7 @@
    4. Changed Files, Diffs, Logs & Commands
    ========================================================================== */
 
-.code-tab.page-shell .code-file,
-.command-box .code-file {
+.code-tab.page-shell .code-file {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -349,14 +347,8 @@
   overflow-wrap: anywhere;
 }
 
-.command-box.page-shell .command-box-list {
-  padding: var(--space-4);
-  margin: calc(var(--space-4) * -1) calc(var(--space-4) * -1) var(--space-8);
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .code-tab.page-shell .code-file:hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]),
-  .command-box .code-file:hover:not(:disabled):not([aria-pressed="true"]) {
+  .code-tab.page-shell .code-file:hover:not(:disabled):not([aria-pressed="true"]):not([aria-selected="true"]) {
     background: var(--hover);
     box-shadow: none;
   }
@@ -376,8 +368,7 @@
   box-shadow: inset 3px 0 0 var(--red);
 }
 
-.code-tab.page-shell .code-file:focus-visible,
-.command-box .code-file:focus-visible {
+.code-tab.page-shell .code-file:focus-visible {
   outline: 2px solid var(--red);
   outline-offset: 1px;
 }
@@ -1158,7 +1149,6 @@
 @media (prefers-reduced-motion: reduce) {
   .code-tab.page-shell .code-side-tabs [role="tab"],
   .code-tab.page-shell .code-file,
-  .command-box .code-file,
   .code-skill,
   .code-switch,
   .code-seg > button,
@@ -1182,7 +1172,6 @@
 
 :root[data-reduce-motion="true"] .code-tab.page-shell .code-side-tabs [role="tab"],
 :root[data-reduce-motion="true"] .code-tab.page-shell .code-file,
-:root[data-reduce-motion="true"] .command-box .code-file,
 :root[data-reduce-motion="true"] .code-skill,
 :root[data-reduce-motion="true"] .code-switch,
 :root[data-reduce-motion="true"] .code-seg > button,

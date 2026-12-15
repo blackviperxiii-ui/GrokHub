@@ -6,8 +6,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     code, code_activity, code_deploy, code_files, code_keep, code_range, code_runs, code_secrets,
-    code_ship, code_term, command_box, current, fleet, lead, off_main, projects, settings,
-    ship_gate, turns, vstack_sync, workspace, workspace_of, ShellSettings, ShellState,
+    code_ship, code_term, current, fleet, lead, off_main, projects, settings, ship_gate, turns,
+    vstack_sync, workspace, workspace_of, ShellSettings, ShellState,
 };
 
 /// Code tab: the project list and which project is open.
@@ -474,43 +474,6 @@ pub(crate) async fn code_test_run(
 #[tauri::command]
 pub(crate) async fn code_run_stop() -> Result<bool, String> {
     off_main(code_runs::stop).await
-}
-
-/// Command page: the project folder's name and the lines it remembers.
-#[tauri::command]
-pub(crate) async fn command_box_view(
-    state: State<'_, ShellState>,
-) -> Result<command_box::View, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || command_box::view(&config, &dir)).await
-}
-
-/// Command page: whether a line goes to the agent now or is refused (forbidden, outside the project, or stopped by the push guard).
-#[tauri::command]
-pub(crate) async fn command_box_check(
-    state: State<'_, ShellState>,
-    line: String,
-    conversation_id: Option<String>,
-) -> Result<command_box::Verdict, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
-    let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || command_box::check(&config, &dir, &line, ship)).await
-}
-
-/// Command page: forget this repo's remembered lines.
-#[tauri::command]
-pub(crate) async fn command_box_forget(
-    state: State<'_, ShellState>,
-) -> Result<command_box::View, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || {
-        command_box::forget(&config, &command_box::repo_key(&dir))?;
-        Ok(command_box::view(&config, &dir))
-    })
-    .await?
 }
 
 /// Code tab: what a push or "Open PR into" would run, or why it won't.
