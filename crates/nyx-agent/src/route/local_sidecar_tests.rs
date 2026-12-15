@@ -1192,10 +1192,7 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
         "gemma-4-e4b-it-abliterated-q4_k",
         "gemma-4-e2b-it-abliterated-q4_k",
     );
-    let disk: Vec<_> = [g26, e4b, e2b]
-        .iter()
-        .map(|id| (m(id), file(id)))
-        .collect();
+    let disk: Vec<_> = [g26, e4b, e2b].iter().map(|id| (m(id), file(id))).collect();
     // Out of memory steps once; a second one ends the walk.
     let drafted = LaunchArgs {
         draft: Some(Box::new(super::super::local_spec::DraftArgs {
@@ -2345,7 +2342,8 @@ fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
 
-    let big = nyx_core::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26b");
+    let big =
+        nyx_core::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26b");
     let small = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
     let big_path = nyx_core::model_download::final_path(&models, big);
     let small_path = nyx_core::model_download::final_path(&models, small);
@@ -2695,6 +2693,39 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     )
     .unwrap();
     assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_persisted_cut_catalog_selection_still_loads_by_file() {
+    // AC-5: installed.json still names a curated-out id; the GGUF on disk
+    // remains the Auto home path even though model_by_id returns None.
+    let dir = crate::harness::test_dir("cut-catalog-installed-file");
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let id = "gemma-4-12b-it-abliterated-q4_k";
+    let file = "gemma-4-12B-it-abliterated-Q4_K.gguf";
+    let bytes = 64u64;
+    let path = models.join(file);
+    std::fs::write(&path, vec![9u8; bytes as usize]).unwrap();
+    assert!(nyx_core::local_setup::model_by_id(id).is_none());
+    std::fs::write(
+        models.join(nyx_core::model_download::INSTALLED_FILE),
+        serde_json::json!({
+            "id": id,
+            "file": file,
+            "sha256": "cut-row-sha",
+            "bytes": bytes,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    let loaded = nyx_core::model_download::installed(&models).expect("cut-row install");
+    assert_eq!(loaded.id, id);
+    assert_eq!(loaded.file, file);
+    assert_eq!(loaded.bytes, bytes);
+    assert_eq!(find_model(&dir).as_deref(), Some(path.as_path()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

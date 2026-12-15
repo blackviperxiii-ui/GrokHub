@@ -234,7 +234,7 @@ needs_avx2 = true
 drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 18432, unified = 22528, cpu = 22528 }
 tok_s = { gpu = 28, unified = 14, cpu = 5 }
-tok_s_tier = { T3 = 22, T4 = 40 }
+tok_s_tier = { T4 = 30 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 
@@ -300,7 +300,7 @@ needs_avx2 = true
 min_llama_build = 12_233
 min_budget = { gpu = 16384, unified = 20480, cpu = 20480 }
 tok_s = { gpu = 35, unified = 18, cpu = 7 }
-tok_s_tier = { T3 = 28, T4 = 48 }
+tok_s_tier = { T4 = 35 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 

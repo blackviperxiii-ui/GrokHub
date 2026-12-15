@@ -699,14 +699,17 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
     );
     assert_eq!(
         pair_mb(pair.target, true),
-        pair.target.run_mb + local_setup::model_by_id("qwen4-35b-a3b-mtp").unwrap().run_mb
+        pair.target.run_mb
+            + local_setup::model_by_id("qwen4-35b-a3b-mtp")
+                .unwrap()
+                .run_mb
     );
     assert_eq!(pair_mb(pair.target, false), pair.target.run_mb);
     assert!(pair_for_file("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").is_none());
-    assert!(pair_for_file(
-        "Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf"
-    )
-    .is_none());
+    assert!(
+        pair_for_file("Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-00001-of-00002.gguf")
+            .is_none()
+    );
     let mtp_engine = parse_help(
         "-md,   --model-draft FNAME   draft model\n\
          --spec-type none,draft-simple,draft-mtp   speculative type\n",

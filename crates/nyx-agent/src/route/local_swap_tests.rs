@@ -2399,7 +2399,8 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
 #[test]
 fn sharded_catalog_for_with_own_and_on_disk_require_complete_shards() {
     let dir = crate::harness::test_dir("swap-sharded-complete");
-    let m_qwen4 = nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
+    let m_qwen4 =
+        nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
     let s1 = dir.join(m_qwen4.shards[0].file);
 
     assert_eq!(catalog_for(&s1).map(|m| m.id), Some(m_qwen4.id));

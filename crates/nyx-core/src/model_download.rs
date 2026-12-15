@@ -1981,8 +1981,7 @@ mod tests {
     #[test]
     fn a_masked_hash_with_a_catalog_pin_is_the_checksum_and_the_download_is_verified() {
         assert_eq!(STARS.len(), 64);
-        let granite =
-            *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
+        let granite = *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
         let pin = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be";
         assert_eq!(granite.sha256, pin);
         assert!(granite.parts.is_empty());
@@ -1995,11 +1994,15 @@ mod tests {
         );
         let bare = format!(r#"[{{"type":"file","path":"{}"}}]"#, granite.file);
         assert_eq!(
-            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((bare.clone(), None))).as_deref(),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((
+                bare.clone(),
+                None
+            )))
+            .as_deref(),
             Ok(pin)
         );
-        let bolt = crate::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
-            .unwrap();
+        let bolt =
+            crate::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").unwrap();
         let bpin = bolt.sha256;
         assert_eq!(
             sha256_lookup(bolt.repo, bolt.file, &mut |_| {
@@ -2056,7 +2059,9 @@ mod tests {
             },
         };
         let mut seen = Vec::new();
-        let out = download(&dir, &granite, &srv, &Control::default(), &mut |p| seen.push(p));
+        let out = download(&dir, &granite, &srv, &Control::default(), &mut |p| {
+            seen.push(p)
+        });
         assert_eq!(out, Outcome::BadChecksum);
         assert!(seen.contains(&Progress::Verifying));
         assert_eq!(*srv.opens.lock().unwrap(), 1);
@@ -2099,8 +2104,7 @@ mod tests {
 
     #[test]
     fn a_real_listed_hash_that_disagrees_with_the_pin_still_refuses() {
-        let granite =
-            *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
+        let granite = *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
         let listed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_ne!(listed, granite.sha256);
         let tree = format!(
@@ -2108,7 +2112,11 @@ mod tests {
             granite.file
         );
         assert_eq!(
-            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((tree.clone(), None))).as_deref(),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((
+                tree.clone(),
+                None
+            )))
+            .as_deref(),
             Ok(listed)
         );
         let xet = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -2117,8 +2125,11 @@ mod tests {
             granite.file
         );
         assert_eq!(
-            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((xet_tree.clone(), None)))
-                .as_deref(),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((
+                xet_tree.clone(),
+                None
+            )))
+            .as_deref(),
             Ok(xet)
         );
         let dir = tmp("real-drift");
@@ -2546,13 +2557,16 @@ mod tests {
         // through installed()/path APIs even when model_by_id returns None.
         let dir = tmp("installed-cut-row");
         fs::create_dir_all(&dir).unwrap();
+        let id = "gemma-4-12b-it-abliterated-q4_k";
         let file = "gemma-4-12B-it-abliterated-Q4_K.gguf";
         let bytes = 42u64;
-        fs::write(dir.join(file), vec![7u8; bytes as usize]).unwrap();
+        let sha256 = "aa";
+        let path = dir.join(file);
+        fs::write(&path, vec![7u8; bytes as usize]).unwrap();
         let rec = Installed {
-            id: "gemma-4-12b-it-abliterated-q4_k".into(),
+            id: id.into(),
             file: file.into(),
-            sha256: "aa".into(),
+            sha256: sha256.into(),
             bytes,
         };
         fs::write(
@@ -2560,11 +2574,22 @@ mod tests {
             serde_json::to_string_pretty(&rec).unwrap(),
         )
         .unwrap();
-        assert!(crate::local_setup::model_by_id(&rec.id).is_none());
+        assert!(
+            crate::local_setup::model_by_id(id).is_none(),
+            "cut id must not remain in the live catalog"
+        );
+        assert!(
+            downloaded(&dir).iter().all(|m| m.id != id),
+            "downloaded() only lists live catalog rows"
+        );
         let loaded = installed(&dir).expect("cut-row install still resolves");
-        assert_eq!(loaded.id, rec.id);
+        assert_eq!(loaded.id, id);
         assert_eq!(loaded.file, file);
-        assert_eq!(dir.join(&loaded.file).metadata().unwrap().len(), bytes);
+        assert_eq!(loaded.sha256, sha256);
+        assert_eq!(loaded.bytes, bytes);
+        assert_eq!(dir.join(&loaded.file), path);
+        assert_eq!(path.metadata().unwrap().len(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), vec![7u8; bytes as usize]);
         let _ = fs::remove_dir_all(dir);
     }
 

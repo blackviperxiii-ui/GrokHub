@@ -1255,7 +1255,10 @@ mod tests {
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
         assert_eq!(all.len(), 30, "catalog parsed");
+        // Literal floor: count() == CAP alone would pass for any matching pair.
+        assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
+        assert_eq!(chat.len(), 12, "exactly twelve standard chat models");
         assert_eq!(
             chat.len(),
             STANDARD_MODEL_CAP,
@@ -1909,6 +1912,8 @@ place = "disk"
         );
 
         // AC-2: curated Big rows stay outside STANDARD_MODEL_CAP and pass TRUSTED_UPLOADERS.
+        assert_eq!(STANDARD_MODEL_CAP, 12);
+        assert_eq!(standard_models().count(), 12);
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
         assert_eq!(big_models().count(), 2);
         for big in big_models() {
@@ -1949,7 +1954,7 @@ place = "disk"
         assert_eq!(q4u.evidence, Evidence::Published);
         assert!(q4u.optional);
 
-        // AC-3: Muse + Hermes stay after b12977 load check (Beast).
+        // AC-3: Muse + Hermes stay after b12977 load check on Windows host.
         assert_eq!(
             model_by_id("muse-glimmer-30b-heretic-q4_k_m").map(|m| m.repo),
             Some("0bserverx/Muse-Glimmer-30B-Heretic-Uncensored-GGUF")
@@ -2012,6 +2017,7 @@ place = "disk"
 
     #[test]
     fn curated_chat_and_big_ids_match_the_keep_list() {
+        assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
             "qwen3.8-flash-next-abliterated-iq4_xs",
             "qwen4-35b-a3b-uncensored-q4_k_m",
@@ -2034,6 +2040,12 @@ place = "disk"
             .map(|m| m.id)
             .collect();
         assert_eq!(got, KEEP);
+        assert_eq!(
+            got.iter()
+                .filter(|id| model_by_id(id).is_some_and(|m| m.kind == ModelKind::Chat))
+                .count(),
+            12
+        );
         for id in KEEP {
             let m = model_by_id(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(!m.repo.is_empty(), "{id}");

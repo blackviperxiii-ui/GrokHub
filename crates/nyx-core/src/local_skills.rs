@@ -169,7 +169,13 @@ mod tests {
         // T4, tools badge, 32k context — resolved skills stay in 1..=100.
         let got = resolved(&bare);
         for v in [
-            got.quality, got.chat, got.code, got.reason, got.write, got.long, got.adult,
+            got.quality,
+            got.chat,
+            got.code,
+            got.reason,
+            got.write,
+            got.long,
+            got.adult,
         ] {
             assert!((1..=100).contains(&v), "{v}");
         }

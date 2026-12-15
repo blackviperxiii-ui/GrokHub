@@ -2,11 +2,7 @@ use super::*;
 use std::path::PathBuf;
 use Bucket::{Fast as R, Ok as K, Slow as S, TooSlow as TS, WontFit as H};
 
-const ALL: [&str; 3] = [
-    "Gemma 4 26B-A4B",
-    "Gemma 4 E4B",
-    "Gemma 4 E2B",
-];
+const ALL: [&str; 3] = ["Gemma 4 26B-A4B", "Gemma 4 E4B", "Gemma 4 E2B"];
 
 fn profile(gpus: &[u64], unified: bool, ram_mb: u64) -> Profile {
     Profile {
@@ -799,10 +795,7 @@ fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
         .find(|p| p.model.id == "qwen3.8-flash-next-abliterated-iq4_xs")
         .expect("qwen3.8-flash-next present");
     assert_eq!(flash_32.bucket, H);
-    assert_eq!(
-        flash_32.reason,
-        "Needs 51 GB of memory; this PC has 42 GB."
-    );
+    assert_eq!(flash_32.reason, "Needs 51 GB of memory; this PC has 42 GB.");
 
     // Engine new enough for Qwen4 MoE + Flash-Next; 12+48 GB clears mem floors.
     let mut pc_48 = gpu(&[12_288], 49_152);
