@@ -2433,3 +2433,53 @@ fn hybrid_attention_picks_longer_ctx_or_fewer_cpu_experts_on_16gb_gpu() {
         full_cpu
     );
 }
+
+#[test]
+fn autoconfig_floors_context_to_prompt_floor_when_gguf_metadata_omits_or_exceeds_it() {
+    let ample = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4090",
+            24_576,
+            Some(23_500),
+        )],
+        65_536,
+        Some(48_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let missing_ctx = GgufMeta {
+        context_length: 0,
+        ..dense_12b()
+    };
+    let plan_missing = autoconfig(
+        &ample,
+        &missing_ctx,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        plan_missing.ctx >= PROMPT_FLOOR_CTX,
+        "missing GGUF context_length should floor to at least {PROMPT_FLOOR_CTX}, got {}",
+        plan_missing.ctx
+    );
+
+    let big_ctx = GgufMeta {
+        context_length: 32_768,
+        ..dense_12b()
+    };
+    let plan_big = autoconfig(
+        &ample,
+        &big_ctx,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        plan_big.ctx >= PROMPT_FLOOR_CTX && plan_big.ctx <= 32_768,
+        "32K GGUF on ample VRAM should pick at least {PROMPT_FLOOR_CTX}, got {}",
+        plan_big.ctx
+    );
+}

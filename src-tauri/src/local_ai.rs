@@ -276,6 +276,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 /// A preferred model keeps Keep loaded on across restarts of this process.
 pub fn apply(config: &LocalAiConfig) {
     local_autoconfig::set_overrides(config.overrides());
+    local_perf::set_ctx_override(config.manual.ctx.map(u64::from));
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);

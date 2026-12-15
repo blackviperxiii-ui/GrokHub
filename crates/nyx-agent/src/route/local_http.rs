@@ -31,6 +31,10 @@ pub struct HttpLocalRuntime {
     in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// The server loaded its vision projector, so it reads pictures.
     sees_pictures: bool,
+    /// True when talking to a router-mode server (`--models-preset`).
+    routed: bool,
+    /// Friendly model name used in plain-English overflow messages.
+    display_name: Option<String>,
 }
 
 impl std::fmt::Debug for HttpLocalRuntime {
@@ -57,6 +61,8 @@ impl HttpLocalRuntime {
             unified: false,
             in_flight: None,
             sees_pictures: false,
+            routed: false,
+            display_name: None,
         }
     }
 
@@ -64,6 +70,18 @@ impl HttpLocalRuntime {
     /// [`LocalRuntime::sees_pictures`]).
     pub fn with_sight(mut self, sees_pictures: bool) -> Self {
         self.sees_pictures = sees_pictures;
+        self
+    }
+
+    /// Mark whether the server runs in `--models-preset` router mode.
+    pub fn with_routed(mut self, routed: bool) -> Self {
+        self.routed = routed;
+        self
+    }
+
+    /// Set a human-readable model name for plain-English context errors.
+    pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
         self
     }
 
@@ -409,12 +427,26 @@ impl Lean {
 /// How long a `/props` answer (or its absence) is trusted before asking again.
 const PROPS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+type PropsCacheKey = (String, String);
+
 type PropsCache =
-    std::sync::Mutex<std::collections::HashMap<String, (Option<u64>, std::time::Instant)>>;
+    std::sync::Mutex<std::collections::HashMap<PropsCacheKey, (Option<u64>, std::time::Instant)>>;
 
 fn props_cache() -> &'static PropsCache {
     static CACHE: std::sync::OnceLock<PropsCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `n_ctx` from a llama-server `/props` body: the per-slot window.
@@ -426,6 +458,32 @@ fn n_ctx_from_props(v: &Value) -> Option<u64> {
 }
 
 impl HttpLocalRuntime {
+    fn model_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.model)
+    }
+
+    fn context_overflow_error(&self) -> String {
+        format!(
+            "This prompt is too large for {}'s current context window. Raise Context size in Settings → Local AI, or pick a smaller model.",
+            self.model_label()
+        )
+    }
+
+    fn props_url(&self) -> String {
+        if self.routed {
+            format!(
+                "{}/props?model={}",
+                self.base_url,
+                encode_query_component(&self.model)
+            )
+        } else {
+            format!("{}/props", self.base_url)
+        }
+    }
+
     fn fetch_n_ctx(&self) -> Option<u64> {
         if !self.loopback_ok() {
             return None;
@@ -436,7 +494,7 @@ impl HttpLocalRuntime {
             ..Default::default()
         });
         let v: Value = agent
-            .get(&format!("{}/props", self.base_url))
+            .get(&self.props_url())
             .header("Authorization", &format!("Bearer {}", self.token))
             .call()
             .ok()?
@@ -555,10 +613,11 @@ impl LocalRuntime for HttpLocalRuntime {
 
     fn context_tokens(&self) -> Option<u64> {
         let now = std::time::Instant::now();
+        let cache_key = (self.base_url.clone(), self.model.clone());
         if let Some((n, at)) = props_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&self.base_url)
+            .get(&cache_key)
         {
             if now.duration_since(*at) < PROPS_TTL {
                 return n.map(|n| self.share_of(n));
@@ -568,7 +627,7 @@ impl LocalRuntime for HttpLocalRuntime {
         props_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.base_url.clone(), (n, now));
+            .insert(cache_key, (n, now));
         n.map(|n| self.share_of(n))
     }
 
@@ -680,21 +739,32 @@ impl HttpLocalRuntime {
                 if let Some(why) = super::local_sidecar::cut_reason() {
                     return Err(why.to_string());
                 }
-                // One shorter try. The bytes/4 budget can still be over the
-                // server's real token count, and a result already at the floor
-                // is sent once more so the server can accept it.
-                let again = context_overflow(&status.body) && budget > 0;
-                if !again {
+                if !context_overflow(&status.body) {
                     return Err(status_outcome(&status));
                 }
-                compact_old_tool_results(body, budget / 2);
+                let real_ctx = parse_available_ctx(&status.body)
+                    .or_else(|| self.context_tokens())
+                    .unwrap_or(4_096);
+                let cache_key = (self.base_url.clone(), self.model.clone());
+                props_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, (Some(real_ctx), std::time::Instant::now()));
+                let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
+                    || trim_body_for_ctx(body, real_ctx);
+                if !trimmed {
+                    return Err(self.context_overflow_error());
+                }
                 match self.send_tools(body, stop, cancel)? {
                     Ok(resp) => resp,
-                    Err(status) => {
+                    Err(status2) => {
                         if let Some(why) = super::local_sidecar::cut_reason() {
                             return Err(why.to_string());
                         }
-                        return Err(status_outcome(&status));
+                        if context_overflow(&status2.body) {
+                            return Err(self.context_overflow_error());
+                        }
+                        return Err(status_outcome(&status2));
                     }
                 }
             }
@@ -772,6 +842,76 @@ const CONTEXT_FULL: &str = "The on-device context is full.";
 fn context_overflow(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("exceeds the available context size") || lower.contains("exceed_context_size")
+}
+
+/// Extract the reported available context size from llama.cpp's overflow body,
+/// e.g. `request (6030 tokens) exceeds the available context size (4096 tokens)`
+/// or JSON `{"error":{"n_ctx":4096,...}}`.
+fn parse_available_ctx(body: &str) -> Option<u64> {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(n) = v
+            .pointer("/error/n_ctx")
+            .or_else(|| v.get("n_ctx"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n >= 256)
+    {
+        return Some(n);
+    }
+    let lower = body.to_ascii_lowercase();
+    let idx = lower.find("available context size (")?;
+    let after = &lower[idx + "available context size (".len()..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&n| n >= 256)
+}
+
+/// Trim tool results, optional tools, and oldest non-system turns once so a
+/// retry fits inside `n_ctx`. Returns `true` if the payload shrank.
+fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
+    let budget = n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx));
+    let mut changed = compact_old_tool_results(body, budget);
+    if body_tokens(body) <= budget {
+        return changed;
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        tools.retain(|t| {
+            let name = t
+                .pointer("/function/name")
+                .or_else(|| t.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            !super::local_fit::SPARE_TOOLS.contains(&name)
+        });
+        changed |= tools.len() != before;
+    }
+    if body_tokens(body) <= budget {
+        return changed;
+    }
+    loop {
+        if body_tokens(body) <= budget {
+            break;
+        }
+        let remove_idx = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| {
+                let non_system: Vec<usize> = messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.get("role").and_then(Value::as_str) != Some("system"))
+                    .map(|(i, _)| i)
+                    .collect();
+                (non_system.len() > 1).then(|| non_system[0])
+            });
+        let Some(idx) = remove_idx else {
+            break;
+        };
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            messages.remove(idx);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn status_message(code: u16, body: &str) -> String {
@@ -1212,7 +1352,12 @@ pub fn from_global_sidecar(busy: super::local_sidecar::Busy) -> Option<Arc<dyn L
     let mut rt = HttpLocalRuntime::new(end.base_url, end.token)
         .with_thinking(end.thinking)
         .with_slots(end.slots, end.unified, end.in_flight)
-        .with_sight(end.sees_pictures);
+        .with_sight(end.sees_pictures)
+        .with_routed(end.routed)
+        .with_display_name(end.model_name);
+    if end.routed {
+        rt = rt.with_model(super::local_preset::SLOT_CHAT);
+    }
     rt.busy = Some(Arc::new(busy));
     Some(Arc::new(rt))
 }
@@ -2326,10 +2471,15 @@ mod tests {
     }
 
     #[test]
-    fn a_local_http_error_includes_the_server_body_on_every_call() {
-        let exact = CONTEXT_400;
-        let (base, server) = http_hits(1, move |_, _| (400, exact.into()));
-        let rt = HttpLocalRuntime::new(&base, "t");
+    fn context_overflow_without_trimmable_room_returns_plain_english_and_non_overflow_keeps_server_body(
+    ) {
+        let (base, server) = http_hits(1, |_, _| {
+            (
+                400,
+                "request (6030 tokens) exceeds the available context size (4096 tokens), try increasing it".into(),
+            )
+        });
+        let rt = HttpLocalRuntime::new(&base, "t").with_display_name("Qwen3.8-Flash-Next");
         let err = rt
             .chat_tools(
                 &ResponsesRequest {
@@ -2345,13 +2495,12 @@ mod tests {
                 &CancelToken::new(),
             )
             .unwrap_err();
-        assert!(
-            err.contains(
-                r#"{"error":{"message":"the request exceeds the available context size"}}"#
-            ),
-            "{err}"
+        assert_eq!(
+            err,
+            "This prompt is too large for Qwen3.8-Flash-Next's current context window. Raise Context size in Settings → Local AI, or pick a smaller model."
         );
-        assert!(err.contains("local model HTTP 400:"), "{err}");
+        assert!(!err.contains("request ("), "{err}");
+        assert!(!err.contains("local model HTTP 400"), "{err}");
         server.join().unwrap();
 
         let (base, server) = http_hits(1, |_, _| (400, "stream broke".into()));
@@ -2459,33 +2608,90 @@ mod tests {
     }
 
     #[test]
-    fn a_context_rejection_that_still_does_not_fit_says_the_context_is_full() {
+    fn a_context_rejection_that_still_does_not_fit_returns_plain_english_guidance() {
         let (base, server) = http_hits(3, |path, _| {
             if path.contains("GET /props") {
                 return (200, r#"{"n_ctx":4096}"#.into());
             }
-            (400, CONTEXT_400.into())
+            (
+                400,
+                "request (6030 tokens) exceeds the available context size (4096 tokens), try increasing it".into(),
+            )
         });
-        let rt = HttpLocalRuntime::new(&base, "t");
+        let rt = HttpLocalRuntime::new(&base, "t").with_display_name("Qwen3.8-Flash-Next");
         let req = tool_followup(vec![
             ("cargo", large_read()),
             ("mcp", large_read()),
             ("idem", large_read()),
         ]);
         let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
-        assert!(err.contains("The on-device context is full."), "{err}");
-        assert!(
-            err.contains(
-                r#"{"error":{"message":"the request exceeds the available context size"}}"#
-            ),
-            "{err}"
+        assert_eq!(
+            err,
+            "This prompt is too large for Qwen3.8-Flash-Next's current context window. Raise Context size in Settings → Local AI, or pick a smaller model."
         );
+        assert!(!err.contains("request ("), "{err}");
+        assert!(!err.contains("local model HTTP 400"), "{err}");
         let hits = server.join().unwrap();
         let posts = hits
             .iter()
             .filter(|(path, _)| path.contains("POST /v1/chat/completions"))
             .count();
         assert_eq!(posts, 2);
+    }
+
+    #[test]
+    fn router_child_props_window_differs_from_parent_and_6k_prompt_succeeds_at_16k() {
+        let (base, server) = http_hits(3, |path, body| {
+            if path.starts_with("GET /props?model=chat") {
+                return (
+                    200,
+                    r#"{"default_generation_settings":{"n_ctx":4096}}"#.into(),
+                );
+            }
+            if path.starts_with("GET /props") {
+                return (
+                    200,
+                    r#"{"default_generation_settings":{"n_ctx":16384}}"#.into(),
+                );
+            }
+            let est_tokens = body.len() / 4;
+            if est_tokens > 16_384 {
+                return (
+                    400,
+                    format!(
+                        "request ({est_tokens} tokens) exceeds the available context size (16384 tokens)"
+                    ),
+                );
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#.into(),
+            )
+        });
+        let routed = HttpLocalRuntime::new(&base, "t")
+            .with_model("chat")
+            .with_routed(true);
+        assert_eq!(routed.context_tokens(), Some(4_096));
+
+        let big = HttpLocalRuntime::new(&base, "t");
+        assert_eq!(big.context_tokens(), Some(16_384));
+        // ~6K tokens (~24K bytes) succeeds when the server runs a 16K window.
+        let req = ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: vec![crate::client::InputItem::Message {
+                role: "user".into(),
+                content: vec![crate::client::ContentPart::InputText("x".repeat(24_000))],
+            }],
+            conversation_id: "c-6k".into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let out = big.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.text, "ok");
+        server.join().unwrap();
     }
 
     #[test]
@@ -2749,5 +2955,66 @@ mod tests {
             .chat_tools(&tool_followup(Vec::new()), &CancelToken::new())
             .expect_err("unpinned LAN must fail closed");
         assert!(err_pin.contains("fingerprint"), "{err_pin}");
+    }
+
+    #[test]
+    fn context_overflow_without_tool_results_trims_history_and_recovers() {
+        use crate::client::{ContentPart, InputItem};
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, server) = http_hits(2, move |_, _| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return (
+                    400,
+                    "request (6030 tokens) exceeds the available context size (4096 tokens), try increasing it"
+                        .into(),
+                );
+            }
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"recovered"}}]}"#.into(),
+            )
+        });
+        let req = ResponsesRequest {
+            model: "local".into(),
+            effort: None,
+            input: vec![
+                InputItem::Message {
+                    role: "system".into(),
+                    content: vec![ContentPart::InputText("You are Nyx.".into())],
+                },
+                InputItem::Message {
+                    role: "user".into(),
+                    content: vec![ContentPart::InputText("old question ".repeat(800))],
+                },
+                InputItem::Message {
+                    role: "assistant".into(),
+                    content: vec![ContentPart::InputText("old reply ".repeat(800))],
+                },
+                InputItem::Message {
+                    role: "user".into(),
+                    content: vec![ContentPart::InputText("latest question".into())],
+                },
+            ],
+            conversation_id: "c".into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let rt = HttpLocalRuntime::new(&base, "t");
+        let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
+        assert_eq!(out.text, "recovered");
+        let hits = server.join().unwrap();
+        assert_eq!(hits.len(), 2);
+        let retry_body: Value = serde_json::from_str(&hits[1].1).unwrap();
+        let msgs = retry_body["messages"].as_array().unwrap();
+        assert!(
+            msgs.len() < 4,
+            "expected oldest history to trim before retry, got {} msgs",
+            msgs.len()
+        );
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs.last().unwrap()["content"], "latest question");
     }
 }

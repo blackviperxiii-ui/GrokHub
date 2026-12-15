@@ -1752,15 +1752,13 @@ pub(super) fn serve_request_streaming(
     // The device window is often 4k to 16k: send only what fits, with room to
     // answer. With or without tools, so a long chat is trimmed on the way
     // (the oldest turns first) instead of being refused for its length.
+    let launched_ctx = super::local_sidecar::loaded()
+        .and_then(|l| l.launch)
+        .map(|a| u64::from(a.ctx))
+        .filter(|&c| c > 0);
     let n_ctx = rt
         .context_tokens()
-        .or_else(|| {
-            super::local_sidecar::loaded()
-                .and_then(|l| l.launch)
-                .map(|a| u64::from(a.ctx))
-                .filter(|&c| c > 0)
-        })
-        .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+        .unwrap_or_else(|| launched_ctx.map_or(4_096, |c| c.min(4_096)));
     super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).

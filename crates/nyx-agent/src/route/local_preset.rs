@@ -75,9 +75,16 @@ impl RouterPreset {
                     None => (None, None),
                 };
                 let ngl = if l.cpu_only { Some(0) } else { Some(l.ngl) };
-                (dm, dmax, None, ngl, Some(l.ctx))
+                let ctx = super::local_perf::ctx_override()
+                    .map(|c| c as u32)
+                    .unwrap_or(l.ctx)
+                    .max(4_096);
+                (dm, dmax, None, ngl, Some(ctx))
             }
-            None => (None, None, None, None, None),
+            None => {
+                let ctx = (super::local_perf::effective_ctx() as u32).max(4_096);
+                (None, None, None, None, Some(ctx))
+            }
         };
 
         let mut extra = Vec::new();
@@ -428,5 +435,26 @@ mod tests {
             "  --models-preset PATH  router presets"
         ));
         assert!(!supports_router_mode("  -m, --model FILE  model path"));
+    }
+
+    #[test]
+    fn preset_always_sets_ctx_size_and_honors_manual_ctx_override() {
+        let _perf_guard = super::super::local_perf::test_lock();
+        let dir = std::env::temp_dir().join(format!("nyx-preset-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chat = dir.join("chat.gguf");
+        std::fs::write(&chat, b"GGUF").unwrap();
+
+        super::super::local_perf::set_ctx_override(None);
+        let unplanned = RouterPreset::from_sidecar_plan(&chat, None, Some(&dir));
+        let ini_unplanned = unplanned.render_ini();
+        assert!(ini_unplanned.contains("ctx-size = "), "{ini_unplanned}");
+
+        super::super::local_perf::set_ctx_override(Some(24_576));
+        let overridden = RouterPreset::from_sidecar_plan(&chat, None, Some(&dir));
+        assert!(overridden.render_ini().contains("ctx-size = 24576\n"));
+        super::super::local_perf::set_ctx_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

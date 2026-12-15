@@ -441,6 +441,9 @@ pub fn launch_threads(p_cores: u32, state: GovState, cpu_only: bool) -> u32 {
 const CTX_STEPS: [u32; 6] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096];
 /// Target context window for local coding models in [`GovState::Normal`].
 pub const CODING_CTX_TARGET: u32 = 65_536;
+/// Minimum context target to hold the system prompt, tool schemas, reply
+/// reserve, and initial conversation headroom when the model and memory allow.
+pub const PROMPT_FLOOR_CTX: u32 = 16_384;
 /// The smallest context worth keeping q8 KV for; below it q4 buys room.
 const Q8_FLOOR_CTX: u32 = 8_192;
 /// Share of MoE weights that are experts (and may stay in RAM).
@@ -519,7 +522,7 @@ fn ctx_steps(
     let model_max = if meta.context_length > 0 {
         meta.context_length
     } else {
-        4_096
+        PROMPT_FLOOR_CTX
     };
     let cap = state
         .ctx_cap_for(coding)

@@ -66,6 +66,8 @@ pub struct Sidecar {
     pub model: PathBuf,
     /// Managed local embeddings slot model ID (router mode), when resident.
     pub embedding_model: Option<String>,
+    /// True when launched in `--models-preset` router mode.
+    pub routed: bool,
     restarts: AtomicU64,
     /// Unix seconds of the last successful use (idle unload).
     last_used_secs: AtomicU64,
@@ -379,6 +381,15 @@ impl Sidecar {
 
     fn endpoint(&self) -> Endpoint {
         let slots = self.launch.as_ref().map(|l| &l.run.slots);
+        let model_name = autoconfig::catalog_model_for(&self.model)
+            .map(|m| m.name.to_string())
+            .or_else(|| {
+                self.model
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local model".to_string());
         Endpoint {
             base_url: self.base_url(),
             token: self.token.clone(),
@@ -387,6 +398,8 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
+            routed: self.routed,
+            model_name,
         }
     }
 
@@ -494,7 +507,9 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// goes on the command line: `llama_command` passes it as `LLAMA_API_KEY`
 /// in the child's environment, out of the process list.
 pub fn llama_args(model: &Path, host: &str, port: u16) -> Vec<String> {
-    llama_args_with_perf(model, host, port, &super::local_perf::current_defaults())
+    let mut perf = super::local_perf::current_defaults();
+    perf.ctx = super::local_perf::effective_ctx();
+    llama_args_with_perf(model, host, port, &perf)
 }
 
 /// Same as [`llama_args`] with an explicit [`super::local_perf::RuntimeDefaults`].
@@ -1087,6 +1102,7 @@ fn start_planned(
             binary: paths.binary.clone(),
             model: paths.model.clone(),
             embedding_model,
+            routed,
             restarts: AtomicU64::new(0),
             last_used_secs: AtomicU64::new(unix_secs()),
             idle_unload_secs: idle,
@@ -3830,6 +3846,10 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
+    /// True when launched in router mode (`--models-preset`).
+    pub routed: bool,
+    /// Friendly name or file stem of the loaded chat model.
+    pub model_name: String,
 }
 
 /// Two paths name one model file. Equal paths match even when the file is
