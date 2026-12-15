@@ -929,11 +929,15 @@ fn usage_view(config_dir: &Path, now: u64) -> TileView {
     )
     .map(|s| s.pct);
     let share = nyx_agent::route::frontier_usage::week_from_disk(config_dir, now).detail();
+    let runs = nyx_core::run_metrics::read_runs(config_dir);
+    let cpa = nyx_core::run_metrics::accepted_cost(&runs, now, nyx_core::run_metrics::COST_WEEK_MS)
+        .tile_fragment();
     usage_from(
         week.spent_usd,
         cache,
         nyx_agent::cache_watch::FLOOR_PCT,
         share,
+        if cpa.is_empty() { None } else { Some(cpa) },
     )
 }
 
@@ -942,6 +946,7 @@ pub fn usage_from(
     cache_pct: Option<u8>,
     floor: u8,
     local_share: Option<String>,
+    cost_per_accepted: Option<String>,
 ) -> TileView {
     let cache = cache_pct.map(|pct| {
         if pct < floor {
@@ -950,9 +955,15 @@ pub fn usage_from(
             format!("Prompt cache {pct}%")
         }
     });
-    let detail = match (local_share, cache) {
-        (Some(share), Some(c)) => Some(format!("{share} · {c}")),
-        (share, c) => share.or(c),
+    let detail = [local_share, cache, cost_per_accepted]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let detail = if detail.is_empty() {
+        None
+    } else {
+        Some(detail)
     };
     let text = TileText {
         big: format!("${week_usd:.2}"),

@@ -1671,7 +1671,53 @@ mod tests {
         let text = applied_text(run(Op::Context, &ctx(&config, id)).expect("context"));
         assert!(text.starts_with("1 turn · "), "{text}");
         assert!(text.contains(" tokens · ") && text.ends_with('%'), "{text}");
-        assert!(!applied_text(run(Op::Usage, &ctx(&config, id)).expect("usage")).is_empty());
+        let now = nyx_core::now_ms();
+        nyx_core::run_metrics::append_run(
+            &config,
+            &nyx_core::run_metrics::RunMetrics {
+                run: "shell-history-ctx:1".into(),
+                class: "skill:colour".into(),
+                result: nyx_core::outcome::OutcomeResult::Success,
+                verified: true,
+                cost_usd: 2.0,
+                finished_at: now,
+                at: now,
+                model: "grok-test".into(),
+                ..Default::default()
+            },
+            90,
+        )
+        .expect("metrics");
+        nyx_core::run_metrics::append_run(
+            &config,
+            &nyx_core::run_metrics::RunMetrics {
+                run: "shell-history-ctx:2".into(),
+                class: "skill:colour".into(),
+                result: nyx_core::outcome::OutcomeResult::Pending,
+                cost_usd: 1.0,
+                finished_at: now,
+                at: now,
+                model: "grok-test".into(),
+                ..Default::default()
+            },
+            90,
+        )
+        .expect("metrics");
+        let usage = applied_text(run(Op::Usage, &ctx(&config, id)).expect("usage"));
+        // Total cost includes the pending run; accepted divisor excludes it.
+        assert!(
+            usage.contains("Today:") && usage.contains("$3.00 / accepted"),
+            "{usage}"
+        );
+        assert!(usage.contains("1 pending (50%)"), "{usage}");
+        assert!(
+            usage.contains("by class (7d):") && usage.contains("skill:colour $3.00"),
+            "{usage}"
+        );
+        assert!(
+            usage.contains("by model (7d):") && usage.contains("grok-test $3.00"),
+            "{usage}"
+        );
         let mine = |c: &str| c == id;
         let browser = Ctx {
             config_dir: &config,

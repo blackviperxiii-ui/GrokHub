@@ -113,7 +113,11 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         ..row("/compact", "Summarize older turns to free room", "/compact")
     },
     row("/context", "How full this chat's context is", "/context"),
-    row("/usage", "Tokens and cost in this chat", "/usage"),
+    row(
+        "/usage",
+        "Tokens and cost in this chat, plus cost per accepted result",
+        "/usage",
+    ),
     ShellCmd {
         desktop_only: true,
         ..row("/rewind", "Look back at the agent's file edits", "/rewind")
