@@ -479,9 +479,9 @@ mod tests {
         rows.iter().find(|r| r.model.id == id).unwrap()
     }
 
-    const BIG: &str = "gemma-4-31b-it-abliterated-q4_k";
-    const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
-    const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
+    const BIG: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
+    const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    const MID_DRAFT: &str = "gemma-4-e4b-it-abliterated-mtp";
 
     #[test]
     fn every_row_is_on_its_tab_and_a_draft_model_fits_as_its_chat_model_does() {
@@ -491,17 +491,17 @@ mod tests {
         let draft = by_id(&rows, MID_DRAFT);
         assert_eq!(draft.tab(), ModelTab::Drafts);
         assert_eq!(draft.fit, by_id(&rows, MID).fit);
-        assert_eq!(draft.why, "Comes with Gemma 4 12B.");
-        assert_eq!(good_for(draft.model), "Makes Gemma 4 12B reply faster.");
+        assert_eq!(draft.why, "Comes with Gemma 4 E4B.");
+        assert_eq!(good_for(draft.model), "Makes Gemma 4 E4B reply faster.");
         assert!(row_line(by_id(&rows, MID)).contains(" · Uncensored · "));
         // A vision projector fits as its chat model does too, under Other.
-        let eyes = by_id(&rows, "gemma-4-12b-it-abliterated-mmproj");
+        let eyes = by_id(&rows, "gemma-4-e4b-it-abliterated-mmproj");
         assert_eq!(eyes.tab(), ModelTab::Other);
         assert_eq!(eyes.fit, by_id(&rows, MID).fit);
-        assert_eq!(eyes.why, "Comes with Gemma 4 12B.");
+        assert_eq!(eyes.why, "Comes with Gemma 4 E4B.");
         assert_eq!(
             good_for(eyes.model),
-            "Lets Gemma 4 12B see pictures on this PC."
+            "Lets Gemma 4 E4B see pictures on this PC."
         );
         // It only reads pictures: it has no refusals to remove.
         assert!(!row_line(eyes).contains("Uncensored"), "{}", row_line(eyes));
@@ -515,10 +515,10 @@ mod tests {
         assert_eq!(good_for(video.model), "Makes short videos on this PC.");
         assert!(row_line(video).contains(" · Video gen"));
         assert!(
-            row_line(by_id(&rows, "qwen2.5-coder-7b-heretic-q4_k_m")).contains(" · General chat")
+            row_line(by_id(&rows, "muse-glimmer-30b-heretic-q4_k_m")).contains(" · General chat")
         );
         assert!(
-            row_line(by_id(&rows, "openai-gpt-oss-20b-heretic-mxfp4_moe")).contains(" · Coding")
+            row_line(by_id(&rows, "qwen3-coder-30b-a3b-heretic-q4_k_m")).contains(" · Coding")
         );
         assert!(empty_tab_line(ModelTab::Image).starts_with("No image models yet"));
     }
@@ -555,9 +555,11 @@ mod tests {
         let mid = ids.iter().position(|i| *i == MID).unwrap();
         assert_eq!(ids[mid + 1], MID_DRAFT, "{ids:?}");
         assert_eq!(ids.iter().filter(|i| **i == MID_DRAFT).count(), 1);
-        // The 0.8B drafter three Qwen3.5-vocabulary models share comes once.
+        // The shared Qwen3.5 0.8B drafter only pairs with Flash-Next, which
+        // needs more memory than this PC has — so Download all omits it.
         let shared = "qwen3.5-0.8b-heretic-drafter-q4_k_m";
-        assert_eq!(ids.iter().filter(|i| **i == shared).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|i| **i == shared).count(), 0, "{ids:?}");
+        assert!(!ids.contains(&"qwen3.8-flash-next-abliterated-iq4_xs"));
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -570,11 +572,11 @@ mod tests {
                 assert!(ids[..at].contains(&chat), "{id} before {chat}: {ids:?}");
             }
         }
-        let big_eyes = "gemma-4-31b-it-abliterated-mmproj";
+        let big_eyes = "gemma-4-26b-a4b-it-abliterated-mmproj";
         assert_eq!(
             ids.contains(&big_eyes),
             ids.contains(&BIG),
-            "the 31B's projector comes only with the 31B: {ids:?}"
+            "the 26B's projector comes only with the 26B: {ids:?}"
         );
         let first_tight = ids.iter().position(|i| by_id(&rows, i).fit == Fit::Tight);
         let last_yes = ids
@@ -607,18 +609,18 @@ mod tests {
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .map(|m| m.id)
             .collect();
-        assert_eq!(eyes, ["gemma-4-12b-it-abliterated-mmproj"]);
+        assert_eq!(eyes, ["gemma-4-e4b-it-abliterated-mmproj"]);
         assert_eq!(queue_line(&[]), "Everything that fits is downloaded.");
         assert!(queue_line(&q).contains(" in all") || q.len() < 2);
     }
     #[test]
     fn a_failed_download_says_which_step_and_space_says_free_and_needed() {
-        let m = ls::model_by_id("gemma-4-31b-it-abliterated-q4_k").unwrap();
+        let m = ls::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").unwrap();
         let space = space_error(m, 3_174, 20_890);
         assert_eq!(space.step, "free space");
         assert_eq!(
             space.message,
-            "Not enough free space for Gemma 4 31B. To make room, remove a downloaded model you don't use with the Remove button on its row, then download this one again."
+            "Not enough free space for Gemma 4 26B-A4B. To make room, remove a downloaded model you don't use with the Remove button on its row, then download this one again."
         );
         assert_eq!(
             space.detail,
@@ -719,20 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn official_builds_rank_above_uncensored_reuploads_and_unsafe_rows_suggest_alternatives() {
+    fn uncensored_qwen4_stays_curated_and_unsafe_rows_suggest_alternatives() {
         let rows = rows(&pc(16_384, 500_000), &BenchCache::new(), |_| false);
-        let official_pos = rows
+        assert!(rows
             .iter()
-            .position(|r| r.model.id == "qwen4-35b-a3b-q4_k_m")
-            .unwrap();
-        let uncensored_pos = rows
-            .iter()
-            .position(|r| r.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
-            .unwrap();
-        assert!(
-            official_pos < uncensored_pos,
-            "official build ({official_pos}) must rank above uncensored re-upload ({uncensored_pos})"
-        );
+            .any(|r| r.model.id == "qwen4-35b-a3b-uncensored-q4_k_m"));
+        assert!(rows.iter().all(|r| r.model.id != "qwen4-35b-a3b-q4_k_m"));
 
         let flash = ls::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
         let err = row_error(
@@ -751,11 +745,8 @@ mod tests {
         let alt = suggested_alternative_for(flash, &rows, &[flash.id]).unwrap();
         assert_ne!(alt.id, flash.id);
 
-        // Uncensored Qwen4-35B-A3B has a verified official build of the same model.
+        // Official Qwen4 stock was curated out; Uncensored has no verified twin.
         let uncensored_qwen4 = ls::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
-        assert_eq!(
-            ls::verified_build_for(uncensored_qwen4).map(|m| m.id),
-            Some("qwen4-35b-a3b-q4_k_m")
-        );
+        assert_eq!(ls::verified_build_for(uncensored_qwen4).map(|m| m.id), None);
     }
 }
