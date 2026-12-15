@@ -94,8 +94,19 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 type Tab = "feed" | "ideas" | "saved";
 
 /** The Feed instructions sheet: one free-text box, Cancel and Save. */
-function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
-  const [text, setText] = useState<string | null>(null);
+function Instructions({
+  draft,
+  onDraft,
+  onClose,
+  onSaved,
+}: {
+  draft: string | null;
+  onDraft: (text: string) => void;
+  onClose: () => void;
+  onSaved: (text: string) => void;
+}) {
+  const [savedText, setSavedText] = useState<string | null>(null);
+  const text = draft ?? savedText;
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -121,7 +132,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
       (p) => {
         if (!live) return;
         setError(null);
-        setText((now) => now ?? p?.text ?? "");
+        setSavedText(p?.text ?? "");
       },
       (err) => {
         if (live) setError(errorText(err));
@@ -137,7 +148,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
     fetchPrompt();
   }
 
-  // Runs each time Pulse shows; text typed here and not saved stays.
+  // Reload the saved prompt for each opening; a draft in Pulse takes precedence.
   useEffect(() => fetchPrompt(), []);
 
   async function save() {
@@ -145,7 +156,7 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
     setSaving(true);
     try {
       await saveFeedPrompt(text);
-      onSaved();
+      onSaved(text);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -166,8 +177,8 @@ function Instructions({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         id="feed-prompt"
         rows={8}
         value={text ?? ""}
-        disabled={text === null}
-        onChange={(e) => setText(e.target.value)}
+        disabled={saving || text === null}
+        onChange={(e) => onDraft(e.target.value)}
       />
       {error && (
         <p className="status status--error" role="alert">
@@ -280,6 +291,7 @@ export function Pulse({
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [instructionsDraft, setInstructionsDraft] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paged, setPaged] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState<{ id: string; index: number } | null>(null);
@@ -691,8 +703,11 @@ export function Pulse({
       </div>
       {editing && tab === "feed" && (
         <Instructions
+          draft={instructionsDraft}
+          onDraft={setInstructionsDraft}
           onClose={() => setEditing(false)}
-          onSaved={() => {
+          onSaved={(saved) => {
+            setInstructionsDraft((draft) => (draft === saved ? null : draft));
             setEditing(false);
             ok(SAVED_NOTE);
             watchForPost();
