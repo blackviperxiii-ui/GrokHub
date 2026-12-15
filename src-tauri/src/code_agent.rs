@@ -123,6 +123,42 @@ pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     code_guard::set_chat_only(conversation_id, !coding);
 }
 
+/// The tools that land a helper's work in the checked-out branch.
+const MERGE_TOOLS: &[&str] = &["merge_work", "merge_subagent_work"];
+
+/// What the merge guard says about one tool call from a Chat with a project
+/// attached: `Some(Refuse)` when it merges into a protected branch or merges
+/// a pull request, which is the person's to do (`nyx_code::chat_merge`).
+pub fn merge_check(
+    config_dir: &Path,
+    name: &str,
+    arguments: &str,
+    workspace: &Path,
+) -> Option<Decision> {
+    let cfg = nyx_code::ship::load_from_shell_json(config_dir);
+    if MERGE_TOOLS.contains(&name) {
+        return nyx_code::chat_merge::landing(workspace, &cfg).map(Decision::Refuse);
+    }
+    if !SHELL_TOOLS.contains(&name) {
+        return None;
+    }
+    let command = command_of(arguments)?;
+    nyx_code::chat_merge::decide(workspace, &cfg, &command).map(Decision::Refuse)
+}
+
+/// Gives a Chat with a project attached a Code tab session's power: the
+/// coding rules and tools, and git writes through the push guard. Merges
+/// into a protected branch stay with the person.
+pub fn bind_project(config_dir: &Path, conversation_id: &str) {
+    let dir: PathBuf = config_dir.to_path_buf();
+    let guard = Arc::new(move |name: &str, arguments: &str, workspace: &Path| {
+        merge_check(&dir, name, arguments, workspace)
+            .or_else(|| check(&dir, name, arguments, workspace))
+    }) as code_guard::Guard;
+    code_guard::set(conversation_id, Some(guard));
+    code_guard::set_chat_only(conversation_id, false);
+}
+
 #[cfg(test)]
 #[path = "code_agent_tests.rs"]
 mod tests;

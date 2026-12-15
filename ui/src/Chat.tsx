@@ -74,6 +74,7 @@ import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chip
 import { ChatTabs } from "./ChatTabs";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
+import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
 import {
   type Cut,
   cutFor,
@@ -1908,6 +1909,7 @@ function ChatInner({
   const touched = useRef(false);
 
   const [busy, setBusy] = useState(false);
+  const project = useChatProject(conversationId, busy, !remote && !embedded);
   /** The chat whose reply is running. Another chat opened meanwhile (Clear
    * chat, or deleting the open one) shows Send, and its messages wait. */
   const [runIn, setRunIn] = useState<string>();
@@ -4058,6 +4060,7 @@ function ChatInner({
           onError={setError}
         />
       )}
+      {!remote && !embedded && <ProjectHeader state={project} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
@@ -4374,6 +4377,7 @@ function ChatInner({
         {!remote && (
           <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
         )}
+        {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
         <div className="composer-ghost-wrap">
           {ghost ? (
             <div className="composer-ghost" aria-hidden="true">

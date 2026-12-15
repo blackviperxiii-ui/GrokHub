@@ -1,0 +1,221 @@
+use super::*;
+use std::process::Command;
+
+/// A fresh repository with one commit, checked out on `branch`, plus a
+/// `feature-x` branch.
+fn repo(tag: &str, branch: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("chat-merge-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "user@example.invalid"],
+        vec!["config", "user.name", "user"],
+        vec!["commit", "-q", "--allow-empty", "-m", "first"],
+        vec!["branch", "feature-x"],
+        vec!["branch", "beta"],
+        vec!["checkout", "-q", branch],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    dir
+}
+
+fn cfg() -> CodeShip {
+    CodeShip::default()
+}
+
+#[test]
+fn every_pull_request_merge_waits_for_the_person() {
+    let dir = repo("gh", "feature-x");
+    for command in [
+        "gh pr merge 12 --squash",
+        "gh pr merge --auto --merge",
+        "GH_TOKEN=x gh pr merge 12",
+        "/usr/bin/gh pr merge 12",
+        "git push origin feature-x && gh pr merge 12 --squash",
+        "bash -c 'gh pr merge 12'",
+        "gh api -X PUT repos/o/r/pulls/12/merge",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command).as_deref(),
+            Some(PR_MERGE),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reading_a_pull_request_is_not_a_merge() {
+    let dir = repo("ghread", "feature-x");
+    for command in [
+        "gh pr view 12",
+        "gh pr create --base beta --title x --body y",
+        "gh pr checks 12 --watch",
+        "gh api repos/o/r/pulls/12",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_git_merge_onto_main_waits_for_the_person() {
+    let dir = repo("onmain", "main");
+    for command in [
+        "git merge feature-x",
+        "git merge --no-ff feature-x",
+        "git pull origin feature-x",
+        "git -c core.editor=true merge feature-x",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(onto("main")),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switch_to_main_earlier_in_the_command_counts() {
+    let dir = repo("switch", "feature-x");
+    for command in [
+        "git checkout main && git merge feature-x",
+        "git switch main; git merge feature-x",
+        "git checkout -B main && git merge feature-x",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(onto("main")),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_merge_into_a_branch_of_its_own_runs() {
+    let dir = repo("feature", "feature-x");
+    for command in [
+        "git merge beta",
+        "git pull origin beta",
+        "git checkout -b feature-y && git merge beta",
+        "git checkout -- README.md && git merge beta",
+        "git status && git log --oneline -3",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finishing_or_undoing_a_merge_on_main_runs() {
+    let dir = repo("abort", "main");
+    for command in ["git merge --abort", "git merge --continue", "git status"] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_branch_protected_in_settings_counts_like_main() {
+    let dir = repo("extra", "beta");
+    let mut ship = cfg();
+    ship.extra_protected.push("beta".into());
+    assert_eq!(
+        decide(&dir, &ship, "git merge feature-x"),
+        Some(onto("beta"))
+    );
+    assert_eq!(decide(&dir, &cfg(), "git merge feature-x"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_word_that_may_be_an_alias_on_main_waits() {
+    let dir = repo("alias", "main");
+    assert_eq!(
+        decide(&dir, &cfg(), "git mrg feature-x"),
+        Some(onto("main"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_merge_the_reader_cannot_follow_waits() {
+    let dir = repo("hidden", "feature-x");
+    assert_eq!(
+        decide(&dir, &cfg(), "$(echo git) merge main").as_deref(),
+        Some(UNREAD)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_merge_in_another_folder_reads_that_folders_branch() {
+    let on_main = repo("c-main", "main");
+    let on_feature = repo("c-feature", "feature-x");
+    let command = format!("git -C {} merge feature-x", on_main.display());
+    assert_eq!(decide(&on_feature, &cfg(), &command), Some(onto("main")));
+    let command = format!("git -C {} merge main", on_feature.display());
+    assert_eq!(decide(&on_main, &cfg(), &command), None);
+}
+
+#[test]
+fn helper_work_lands_on_main_only_with_the_person() {
+    assert_eq!(
+        landing(&repo("land-main", "main"), &cfg()),
+        Some(onto("main"))
+    );
+    assert_eq!(landing(&repo("land-feature", "feature-x"), &cfg()), None);
+}
+
+#[test]
+fn restoring_a_file_on_main_is_not_a_switch() {
+    let dir = repo("restore", "main");
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    for command in [
+        "git checkout README.md && git merge feature-x",
+        "git checkout HEAD README.md; git merge feature-x",
+        "git checkout feature-x README.md && git merge feature-x",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(onto("main")),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switch_that_may_fail_keeps_main_guarded() {
+    let dir = repo("failing-switch", "main");
+    for command in [
+        // No such branch or file: the switch fails and main stays out.
+        "git checkout no-such-thing; git merge feature-x",
+        "git switch no-such-thing; git merge feature-x",
+        // Creating a branch that already exists fails too.
+        "git checkout -b feature-x; git merge beta",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command),
+            Some(UNREAD.to_string()),
+            "{command}"
+        );
+    }
+    // A real switch, or a new branch, leaves main behind.
+    for command in [
+        "git checkout feature-x && git merge beta",
+        "git switch -c feature-z && git merge beta",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
