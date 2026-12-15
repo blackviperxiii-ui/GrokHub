@@ -696,7 +696,8 @@ pub fn invalidate_stale_after(
 }
 
 /// Run finished step `step` of card `id` again: it re-opens with no tries and
-/// must pass its check again, and a Done or Blocked card goes back to Doing.
+/// must pass its check again, later unfinished steps wait for it, and a Done
+/// or Blocked card goes back to Doing.
 pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<(), String> {
     let i = find(cards, id)?;
     if cards[i].workflow.is_none() {
@@ -714,6 +715,17 @@ pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<
     s.retry_at_ms = 0;
     s.parked_ms = 0;
     let step_text = s.text.clone();
+    for later in cards[i].steps.iter_mut().skip(step + 1) {
+        if matches!(later.status, StepStatus::Doing | StepStatus::Failed) {
+            later.status = StepStatus::Planned;
+            later.attempts = 0;
+            later.retry_at_ms = 0;
+            later.parked_ms = 0;
+        }
+    }
+    if let Some(w) = cards[i].workflow.as_mut() {
+        w.reset = None;
+    }
     if matches!(cards[i].status, BoardStatus::Done | BoardStatus::Blocked) {
         place_card(cards, id, KanbanColumn::Doing, None, now);
     }

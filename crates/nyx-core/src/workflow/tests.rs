@@ -816,6 +816,35 @@ fn a_reset_shows_on_the_card_until_its_steps_pass_again() {
     )
     .unwrap();
     assert_eq!(reset_line(&cards[0]), None);
+
+    // Running Test again later changed nothing yet: no old reason comes back.
+    redo(&mut cards, "w1", 1, NOW + 60).unwrap();
+    assert_eq!(reset_line(&cards[0]), None);
+}
+
+#[test]
+fn run_again_on_a_blocked_card_lets_the_failed_step_run_after_it() {
+    let mut cards = build_test_notes_done();
+    cards[0].steps[2].status = StepStatus::Failed;
+    cards[0].steps[2].attempts = 3;
+    place_card(&mut cards, "w1", KanbanColumn::Blocked, None, NOW + 20);
+    assert_eq!(cards[0].status, BoardStatus::Blocked);
+
+    redo(&mut cards, "w1", 1, NOW + 30).unwrap();
+    assert_eq!(cards[0].status, BoardStatus::InProgress);
+    let notes = &cards[0].steps[2];
+    assert_eq!((notes.status, notes.attempts), (StepStatus::Planned, 0));
+
+    let out = record(
+        &mut cards,
+        "w1",
+        1,
+        pass(GateKind::Command).with_artifact_version("sha-aaa111"),
+        NOW + 40,
+    )
+    .unwrap();
+    assert_eq!(out, Outcome::Advanced { next: 2 });
+    assert_eq!(cards[0].steps[2].status, StepStatus::Doing);
 }
 
 #[test]
