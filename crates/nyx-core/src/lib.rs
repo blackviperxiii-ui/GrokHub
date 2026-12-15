@@ -150,6 +150,7 @@ pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
 pub mod local_governor;
+pub mod local_hw_fit;
 pub mod local_model_news;
 pub mod local_picker;
 pub mod local_profile;

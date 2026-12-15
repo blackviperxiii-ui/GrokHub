@@ -307,6 +307,48 @@ pub fn hw_tier(config_dir: &std::path::Path) -> Option<&'static str> {
     super::local_autoconfig::catalog_model_for(&paths.model).map(|m| m.tier)
 }
 
+/// Catalog and added-GGUF hardware fits for this machine. Builds the picker
+/// profile and bench cache the way the Local AI page does. Nothing consumes
+/// the result yet (router card 5).
+pub fn hardware_fits(config_dir: &std::path::Path) -> Vec<nyx_core::local_hw_fit::HwFit> {
+    let Some(lp) = super::local_autoconfig::profile() else {
+        return Vec::new();
+    };
+    let build = nyx_core::runtime_download::manifest_for_host()
+        .and_then(|m| nyx_core::local_picker::build_number(&m.version));
+    let profile = lp.picker_profile(build);
+    let machine = super::local_bench::machine_key_for_profile(&lp);
+    let bench = nyx_core::local_picker::BenchCache::load_for(config_dir, &machine);
+    let own = own_uncatalogued_files(config_dir);
+    nyx_core::local_hw_fit::fits(
+        &profile,
+        nyx_core::local_setup::local_models(),
+        &bench,
+        &own,
+    )
+}
+
+fn own_uncatalogued_files(config_dir: &std::path::Path) -> Vec<nyx_core::local_picker::AutoFile> {
+    super::local_sidecar::own_files(config_dir)
+        .into_iter()
+        .filter_map(|path| {
+            if !path.is_file() {
+                return None;
+            }
+            if super::local_swap::catalog_for(&path).is_some_and(|m| m.is_chat()) {
+                return None;
+            }
+            let bytes = nyx_core::gguf::model_bytes(&path);
+            Some(nyx_core::local_picker::AutoFile {
+                path,
+                model: None,
+                bytes,
+                measured: None,
+            })
+        })
+        .collect()
+}
+
 /// Settings → Local AI's status notes: whether the on-device model can take
 /// work, the governor's level and reason, the hardware tier, the heavy-step
 /// queue, and the log. They name no model.

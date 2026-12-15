@@ -1,0 +1,1 @@
+- Router: pure hardware-fit helper for local models (bucket + estimated tok/s); unused until routing wires it.
