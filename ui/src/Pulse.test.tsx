@@ -21,10 +21,8 @@ const api = vi.hoisted(() => ({
   pulseDiscuss: vi.fn<(id: string) => Promise<PulseSeed>>(),
   pulseOffer: vi.fn<(id: string, index: number) => Promise<PulseSeed>>(),
   pulseLiveOpen: vi.fn<(id: string, index: number) => Promise<LiveView>>(),
-  pulseLiveAllow: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveDeny: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveStop: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveUndo: vi.fn<() => Promise<LiveView>>(),
+  pulseLiveTick: vi.fn<(index: number, done: boolean) => Promise<LiveView>>(),
+  pulseLiveAsk: vi.fn<() => Promise<PulseSeed>>(),
   pulseLiveClose: vi.fn<() => Promise<void>>(),
   pulseRemind: vi.fn<(id: string) => Promise<PulseReminded>>(),
   pulseWhy: vi.fn<(id: string) => Promise<string>>(),
@@ -961,7 +959,7 @@ describe("Pulse", () => {
     expect(onRun).toHaveBeenLastCalledWith("Read bluetoothd's crash history.", "pulse-crash-1");
   });
 
-  it("a Live offer chip opens the checklist dialog, not chat", async () => {
+  it("a Live offer chip opens the checklist dialog, and Ask hands it to the card's chat", async () => {
     const liveCard = post({
       id: "fans-1",
       title: "GPU hit 87°C in the last session",
@@ -983,9 +981,6 @@ describe("Pulse", () => {
       ],
       phase: "ready",
       result: null,
-      canUndo: false,
-      primary: "Start fix",
-      stop: null,
     };
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [liveCard] });
     api.pulseLiveOpen.mockResolvedValue(liveView);
@@ -998,7 +993,14 @@ describe("Pulse", () => {
     expect(api.pulseOffer).not.toHaveBeenCalled();
     expect(onRun).not.toHaveBeenCalled();
     expect(await screen.findByRole("dialog", { name: "Run the fans at full speed" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Start fix" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Save each fan's setting." })).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "Start fix" })).toBeNull();
+
+    // Ask Nyx Agent to help puts the fix in the card's chat, unsent.
+    api.pulseLiveAsk.mockResolvedValue({ conversationId: "pulse-fans-1", text: "Save each fan, set full speed, then check." });
+    await userEvent.click(screen.getByRole("button", { name: "Ask Nyx Agent to help" }));
+    expect(onRun).toHaveBeenCalledWith("Save each fan, set full speed, then check.", "pulse-fans-1");
+    expect(screen.queryByRole("dialog", { name: "Run the fans at full speed" })).toBeNull();
   });
 
   it("Pause it on a failing automation's card pauses it here and never opens a chat", async () => {

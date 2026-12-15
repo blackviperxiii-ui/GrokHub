@@ -1233,16 +1233,6 @@
   background: color-mix(in srgb, var(--raised) 65%, var(--panel));
 }
 
-.fix-backdrop .live-steps li[data-mark="needsOk"] {
-  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
-  background: color-mix(in srgb, var(--amber-wash) 60%, var(--panel));
-}
-
-.fix-backdrop .live-steps li[data-mark="failed"] {
-  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
-  background: color-mix(in srgb, var(--red-wash) 60%, var(--panel));
-}
-
 .fix-backdrop .live-steps li[data-mark="done"] {
   border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
 }

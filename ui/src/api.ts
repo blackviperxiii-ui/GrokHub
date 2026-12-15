@@ -1992,14 +1992,8 @@ export interface PulseChip {
   mode?: "chat" | "live" | "background" | "";
 }
 
-/** Where one step of a live fix stands. */
-export type LiveStepMark =
-  | "pending"
-  | "running"
-  | "needsOk"
-  | "done"
-  | "failed"
-  | "skipped";
+/** Where one step of a live fix stands: the person ticked it, or not yet. */
+export type LiveStepMark = "pending" | "done";
 
 /** One line of a live fix checklist. */
 export interface LiveStep {
@@ -2014,11 +2008,9 @@ export interface LiveView {
   title: string;
   summary: string;
   steps: LiveStep[];
-  phase: "ready" | "running" | "awaiting" | "done" | "stopped";
+  /** "done" once every row is ticked. */
+  phase: "ready" | "done";
   result: string | null;
-  canUndo: boolean;
-  primary: string | null;
-  stop: string | null;
 }
 
 /** What a card puts in the chat: its own conversation and the words for the
@@ -2200,21 +2192,15 @@ export function pulseLiveCurrent(): Promise<LiveView | null> {
   return invoke<LiveView | null>("pulse_live_current");
 }
 
-/** Start the checklist, or Allow the step waiting for an OK. */
-export function pulseLiveAllow(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_allow");
+/** Tick (or untick) one row of the live checklist. */
+export function pulseLiveTick(index: number, done: boolean): Promise<LiveView> {
+  return invoke<LiveView>("pulse_live_tick", { index, done });
 }
 
-export function pulseLiveDeny(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_deny");
-}
-
-export function pulseLiveStop(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_stop");
-}
-
-export function pulseLiveUndo(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_undo");
+/** Ask Nyx Agent to help: the live fix's words in the card's own chat.
+ * Nothing runs until sent. */
+export function pulseLiveAsk(): Promise<PulseSeed> {
+  return invoke<PulseSeed>("pulse_live_ask");
 }
 
 export function pulseLiveClose(): Promise<void> {

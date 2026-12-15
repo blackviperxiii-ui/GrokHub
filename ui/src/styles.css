@@ -8087,28 +8087,18 @@ button.primary:not(.quick-chip) {
   display: grid;
   grid-template-columns: 1.25rem 1fr auto;
   gap: 8px;
-  align-items: baseline;
+  align-items: center;
   padding: 8px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
 }
 
-.live-steps li[data-mark="needsOk"],
-.live-steps li[data-mark="running"] {
-  border-color: var(--amber);
-  background: var(--amber-wash);
+.live-steps input[type="checkbox"] {
+  margin: 0;
 }
 
-.live-steps li[data-mark="done"] .live-mark {
-  color: var(--warn-text);
-}
-
-.live-steps li[data-mark="failed"] .live-mark {
-  color: var(--danger-text);
-}
-
-.live-mark {
-  font-weight: 600;
+.live-plain {
+  cursor: pointer;
 }
 
 .live-status {

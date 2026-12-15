@@ -1,58 +1,43 @@
 import { errorText } from "./errorText";
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import {
-  pulseLiveAllow,
+  pulseLiveAsk,
   pulseLiveClose,
-  pulseLiveDeny,
-  pulseLiveStop,
-  pulseLiveUndo,
+  pulseLiveTick,
   type LiveStepMark,
   type LiveView,
+  type PulseSeed,
 } from "./api";
 import { useModalFocus } from "./ui";
 import "./features/workboard/Workboard.css";
 
-export const START_FIX = "Start fix";
-export const STOP_FIX = "Stop fix";
-export const UNDO_FIX = "Undo fix";
-export const ALLOW = "Allow";
-export const DENY = "Deny";
+export const ASK_HELP = "Ask Nyx Agent to help";
+/** Shown until every row is ticked: the list is the person's to do. */
+export const HOW_TO = "Do each step yourself, then tick it off. Nyx Agent runs nothing from this list.";
 
 /** Words for a checklist row's mark. */
 export function markWords(mark: LiveStepMark): string {
-  switch (mark) {
-    case "pending":
-      return "not started";
-    case "running":
-      return "running";
-    case "needsOk":
-      return "waiting for your OK";
-    case "done":
-      return "done";
-    case "failed":
-      return "didn't work";
-    case "skipped":
-      return "didn't run";
-    default: {
-      const _exhaustive: never = mark;
-      return _exhaustive;
-    }
-  }
+  return mark === "done" ? "done" : "to do";
 }
 
-/** The live fix dialog: checklist, Start / Allow, Stop fix, Undo fix. */
+/** The live fix dialog: a checklist the person ticks off as they do each
+ * step, and Ask Nyx Agent to help, which hands the fix to the card's chat. */
 export function LiveWindow({
   initial,
   onClose,
+  onAsk,
 }: {
   initial: LiveView;
   onClose: () => void;
+  /** The fix's words for the card's own chat, unsent. */
+  onAsk: (seed: PulseSeed) => void;
 }) {
   const [view, setView] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  const rowId = useId();
   useModalFocus(box);
 
   const dismiss = useCallback(async () => {
@@ -78,11 +63,11 @@ export function LiveWindow({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  async function run(act: () => Promise<LiveView>) {
+  async function tick(index: number, done: boolean) {
     setBusy(true);
     setError(null);
     try {
-      setView(await act());
+      setView(await pulseLiveTick(index, done));
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -90,8 +75,20 @@ export function LiveWindow({
     }
   }
 
-  const awaiting = view.phase === "awaiting";
-  const primaryLabel = awaiting ? ALLOW : (view.primary ?? START_FIX);
+  async function ask() {
+    setBusy(true);
+    setError(null);
+    try {
+      const seed = await pulseLiveAsk();
+      await pulseLiveClose().catch(() => {});
+      onAsk(seed);
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  const finished = view.phase === "done";
 
   return (
     <div className="fix-backdrop" onClick={() => void dismiss()}>
@@ -117,6 +114,7 @@ export function LiveWindow({
         </div>
         <div className="fix-title">{view.title}</div>
         {view.summary && <p className="live-summary">{view.summary}</p>}
+        {!finished && <p className="live-summary">{HOW_TO}</p>}
         {error && (
           <p className="error" role="alert">
             {error}
@@ -125,55 +123,26 @@ export function LiveWindow({
         <ol className="live-steps" aria-label="Fix steps">
           {view.steps.map((step, i) => (
             <li key={i} data-mark={step.mark}>
-              <span className="live-mark" aria-hidden="true">
-                {step.mark === "done"
-                  ? "✓"
-                  : step.mark === "failed"
-                    ? "×"
-                    : step.mark === "skipped"
-                      ? "–"
-                      : step.mark === "pending"
-                        ? "·"
-                        : "→"}
-              </span>
-              <span className="live-plain">{step.plain}</span>
+              <input
+                id={`${rowId}-${i}`}
+                type="checkbox"
+                checked={step.mark === "done"}
+                disabled={busy}
+                onChange={(e) => void tick(i, e.currentTarget.checked)}
+              />
+              <label className="live-plain" htmlFor={`${rowId}-${i}`}>
+                {step.plain}
+              </label>
               <span className="live-status">{markWords(step.mark)}</span>
             </li>
           ))}
         </ol>
         {view.result && <p className="live-result">{view.result}</p>}
         <div className="card-buttons live-actions">
-          {awaiting && (
-            <button
-              type="button"
-              className="quiet"
-              disabled={busy}
-              onClick={() => void run(() => pulseLiveDeny())}
-            >
-              {DENY}
-            </button>
-          )}
-          {view.stop && (
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => void run(() => pulseLiveStop())}
-            >
-              {view.stop}
-            </button>
-          )}
-          {view.primary && view.primary === UNDO_FIX && (
-            <button type="button" className="quiet" disabled={busy} onClick={() => void run(() => pulseLiveUndo())}>
-              {UNDO_FIX}
-            </button>
-          )}
-          {(view.phase === "ready" || awaiting) && (
-            <button type="button" className="wb-primary-btn" disabled={busy} onClick={() => void run(() => pulseLiveAllow())}>
-              {primaryLabel}
-            </button>
-          )}
-          {(view.phase === "done" || view.phase === "stopped") && (
+          <button type="button" className="quiet" disabled={busy} onClick={() => void ask()}>
+            {ASK_HELP}
+          </button>
+          {finished && (
             <button type="button" className="wb-primary-btn" onClick={() => void dismiss()}>
               Done
             </button>
