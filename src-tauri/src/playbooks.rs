@@ -136,16 +136,23 @@ mod tests {
         // The PC-fix family counts this computer's steps (CI runs Linux, Windows and macOS).
         let fix = find(&page, "pc-fix");
         assert_eq!(fix.fits, "Fits repair · system · linux, windows, macos");
+        let (linux, windows, macos) = (26, 16, 17);
+        let here = if cfg!(windows) {
+            windows
+        } else if cfg!(target_os = "macos") {
+            macos
+        } else {
+            linux
+        };
         assert_eq!(
             fix.steps,
-            if cfg!(windows) {
-                "16 steps, up to Risky, may be refused"
-            } else if cfg!(target_os = "macos") {
-                "13 steps, up to Risky, may be refused"
-            } else {
-                "26 steps, up to Risky, may be refused"
-            }
+            format!("{here} steps, up to Risky, may be refused")
         );
+        // Every OS's count is pinned on every host, so a change to one OS's
+        // steps fails here even when that OS's CI job is not running.
+        let plan = pb::parse(&fix.text).expect("shipped pc-fix parses");
+        let per_os = ["linux", "windows", "macos"].map(|os| plan.for_os(os).steps().count());
+        assert_eq!(per_os, [linux, windows, macos]);
         assert!(files.text.contains("id = \"files\""));
         assert_eq!(page.problems, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&cfg);
