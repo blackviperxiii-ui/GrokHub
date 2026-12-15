@@ -1,0 +1,1 @@
+- Pulse: the shell's Live fix docs now describe the tick-it-yourself checklist, and a tick whose card receipt fails to save no longer leaves the row ticked behind the scenes.

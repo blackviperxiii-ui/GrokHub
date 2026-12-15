@@ -175,13 +175,17 @@ pub fn tick(config_dir: &Path, index: usize, done: bool, now_ms: u64) -> Result<
         let step = run.steps.get_mut(index).ok_or_else(|| {
             "That step is gone from the checklist. Open the fix again from the card.".to_string()
         })?;
+        let before = step.mark;
         step.mark = if done {
             StepMark::Done
         } else {
             StepMark::Pending
         };
         if run.finished() && !run.receipted {
-            write_receipt(config_dir, run, now_ms)?;
+            if let Err(e) = write_receipt(config_dir, run, now_ms) {
+                run.steps[index].mark = before;
+                return Err(e);
+            }
             run.receipted = true;
         }
         Ok(view_of(run))
