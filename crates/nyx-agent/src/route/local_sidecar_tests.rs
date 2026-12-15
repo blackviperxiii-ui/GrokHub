@@ -127,6 +127,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         binary: PathBuf::from("llama-server"),
         model: PathBuf::from("m.gguf"),
         embedding_model: None,
+        routed: false,
         restarts: AtomicU64::new(0),
         last_used_secs: AtomicU64::new(last_used_secs),
         idle_unload_secs,
@@ -2934,4 +2935,16 @@ fn ensure_preferred_drains_background_work_and_defers_cleanly_while_reply_runs()
     clear_paths_cache();
     local_gov::reset_for_test();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn llama_args_honors_manual_ctx_override_and_clears() {
+    let _perf_guard = crate::route::local_perf::test_lock();
+    crate::route::local_perf::set_ctx_override(Some(24_576));
+    let args = llama_args(Path::new("/m.gguf"), "127.0.0.1", 4711);
+    assert!(
+        args.windows(2).any(|w| w == ["-c", "24576"]),
+        "expected -c 24576 in {args:?}"
+    );
+    crate::route::local_perf::set_ctx_override(None);
 }

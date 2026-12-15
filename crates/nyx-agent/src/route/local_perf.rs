@@ -87,11 +87,17 @@ pub fn set_ctx_override(ctx: Option<u64>) {
 
 static CTX_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn ctx_override() -> Option<u64> {
+pub fn ctx_override() -> Option<u64> {
     match CTX_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
         0 => None,
         c => Some(c),
     }
+}
+
+/// Active context window: manual Settings → Local AI override when set, else
+/// the stored hardware/CPU default.
+pub fn effective_ctx() -> u64 {
+    ctx_override().unwrap_or_else(|| current_defaults().ctx)
 }
 
 /// Current stored defaults (CPU-safe floor until a probe runs).
@@ -230,6 +236,14 @@ pub fn apply_hardware(hw: &Hardware) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nyx_core::local_setup::Hardware;
@@ -303,6 +317,7 @@ mod tests {
 
     #[test]
     fn apply_hardware_raises_ctx_cap() {
+        let _guard = test_lock();
         apply_hardware(&hw("AMD", 16_384, 32_768));
         assert_eq!(super::super::local::ctx_cap(), 16_384);
         assert_eq!(current_defaults().n_gpu_layers, 99);
@@ -313,6 +328,7 @@ mod tests {
 
     #[test]
     fn a_picked_context_size_outlives_the_hardware_probe() {
+        let _guard = test_lock();
         set_ctx_override(Some(32_768));
         assert_eq!(current_defaults().ctx, 32_768);
         apply_hardware(&hw("NVIDIA GeForce RTX 3070", 8_192, 16_384));
