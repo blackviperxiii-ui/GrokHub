@@ -961,6 +961,7 @@ pub struct LocalAiView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
+    #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
 }
@@ -1409,6 +1410,7 @@ fn view_with(
         load_error,
         loading_model,
         loading_step,
+        #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }
