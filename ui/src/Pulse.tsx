@@ -832,6 +832,10 @@ export function Pulse({
             setLive(null);
             getPulse().then(setPage, () => {});
           }}
+          onAsk={(seed) => {
+            setLive(null);
+            onRun(seed.text, seed.conversationId);
+          }}
         />
       )}
       {shortcutsOpen && (

@@ -1,48 +1,25 @@
 //! Pulse ActionMode::Live: a card-fix dialog with a guided checklist.
 //!
-//! Opening a Live offer shows every step as not started. Start runs them all
-//! in one go, with no OK asked per step, and leaves a receipt on the card;
-//! Undo fix records that the person asked to reverse it. Nothing is ever in
-//! flight, so Stop and Deny have nothing to act on.
+//! Nyx Agent runs nothing here. Each row is a step the person does and ticks
+//! off. "Finished" and the card's receipt come only once every row is ticked,
+//! in words that say the person did the steps. Ask Nyx Agent to help hands the
+//! fix to the card's own chat, where nothing runs until the person sends it.
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
-use nyx_core::card_report::{add_receipt, card_headline, CardReceipt, FixOffer};
+use nyx_core::card_report::{add_receipt, card_context, card_headline, CardReceipt, FixOffer};
 use serde::Serialize;
 
 use crate::pulse;
 
-/// The live dialog's button while a fix is running (never shown: Start
-/// finishes before it returns). Kept for the page.
-pub const STOP_FIX: &str = "Stop fix";
-/// The live dialog's button once a fix finished (or was stopped).
-pub const UNDO_FIX: &str = "Undo fix";
-/// The live dialog's primary before anything has run.
-pub const START_FIX: &str = "Start fix";
-
-/// Where one checklist row stands.
+/// Where one checklist row stands: the person ticked it, or not yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepMark {
     Pending,
-    Running,
     Done,
-    Failed,
-    Skipped,
-}
-
-impl StepMark {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-        }
-    }
 }
 
 /// One line of the live checklist.
@@ -62,12 +39,9 @@ pub struct LiveView {
     pub title: String,
     pub summary: String,
     pub steps: Vec<LiveStep>,
-    /// "ready" or "done".
+    /// "done" once every row is ticked, else "ready".
     pub phase: &'static str,
     pub result: Option<String>,
-    pub can_undo: bool,
-    pub primary: Option<&'static str>,
-    pub stop: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,29 +50,21 @@ struct LiveRun {
     label: String,
     title: String,
     summary: String,
-    what: String,
     steps: Vec<LiveStep>,
-    phase: Phase,
-    result: Option<String>,
-    undone: bool,
+    /// The card got its receipt in this dialog; unticking and ticking again
+    /// does not add a second one.
+    receipted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Ready,
-    Done,
-}
-
-impl Phase {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Done => "done",
-        }
+impl LiveRun {
+    fn finished(&self) -> bool {
+        self.steps.iter().all(|s| s.mark == StepMark::Done)
     }
 }
 
 static RUN: Mutex<Option<LiveRun>> = Mutex::new(None);
+
+const CLOSED: &str = "That live fix closed. Open it again from the card.";
 
 fn with_run<T>(f: impl FnOnce(&mut Option<LiveRun>) -> Result<T, String>) -> Result<T, String> {
     let mut guard = RUN
@@ -133,32 +99,26 @@ fn steps_for(offer: &FixOffer) -> Vec<String> {
         .collect()
 }
 
+/// The result line, and the receipt's last line, once every row is ticked.
+fn finished_line(label: &str) -> String {
+    format!("Finished \"{label}\": you did every step and ticked it off.")
+}
+
 fn view_of(run: &LiveRun) -> LiveView {
-    let (primary, stop) = match run.phase {
-        Phase::Ready => (Some(START_FIX), None),
-        Phase::Done => {
-            if run.undone {
-                (None, None)
-            } else {
-                (Some(UNDO_FIX), None)
-            }
-        }
-    };
+    let finished = run.finished();
     LiveView {
         card_id: run.card_id.clone(),
         label: run.label.clone(),
         title: run.title.clone(),
         summary: run.summary.clone(),
         steps: run.steps.clone(),
-        phase: run.phase.as_str(),
-        result: run.result.clone(),
-        can_undo: run.phase == Phase::Done && !run.undone,
-        primary,
-        stop,
+        phase: if finished { "done" } else { "ready" },
+        result: finished.then(|| finished_line(&run.label)),
     }
 }
 
-/// Open the live dialog for a Live offer. Replaces any unfinished run.
+/// Open the live dialog for a Live offer, every row unticked. Replaces any
+/// open dialog.
 pub fn open(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<LiveView, String> {
     let card = pulse::find(config_dir, id)?;
     let offer = card
@@ -186,7 +146,6 @@ pub fn open(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<Li
         label: offer.label.trim().to_string(),
         title: card_headline(&card),
         summary: offer.prompt.trim().to_string(),
-        what: offer.label.trim().to_string(),
         steps: steps
             .into_iter()
             .map(|plain| LiveStep {
@@ -194,9 +153,7 @@ pub fn open(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<Li
                 mark: StepMark::Pending,
             })
             .collect(),
-        phase: Phase::Ready,
-        result: None,
-        undone: false,
+        receipted: false,
     };
     let view = view_of(&run);
     with_run(|slot| {
@@ -210,64 +167,53 @@ pub fn current() -> Result<Option<LiveView>, String> {
     with_run(|slot| Ok(slot.as_ref().map(view_of)))
 }
 
-/// What Deny answers: no step of a live fix waits for an OK.
-pub const NOTHING_WAITS: &str = "Nothing waits for an OK: Start runs every step of a live fix.";
-/// What Stop answers: Start finishes before it returns.
-pub const NOT_RUNNING: &str = "That fix is not running.";
-
-/// Start the checklist: every step runs, with no OK asked per step, and the
-/// card gets its receipt.
-pub fn start(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
+/// The person ticked (or unticked) one row. Ticking the last open row
+/// finishes the checklist and leaves the card its receipt, once per dialog.
+pub fn tick(config_dir: &Path, index: usize, done: bool, now_ms: u64) -> Result<LiveView, String> {
     with_run(|slot| {
-        let run = slot
-            .as_mut()
-            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        if run.phase == Phase::Done {
-            return Err("That fix already finished. Use Undo fix, or close the dialog.".into());
+        let run = slot.as_mut().ok_or_else(|| CLOSED.to_string())?;
+        let step = run.steps.get_mut(index).ok_or_else(|| {
+            "That step is gone from the checklist. Open the fix again from the card.".to_string()
+        })?;
+        step.mark = if done {
+            StepMark::Done
+        } else {
+            StepMark::Pending
+        };
+        if run.finished() && !run.receipted {
+            write_receipt(config_dir, run, now_ms)?;
+            run.receipted = true;
         }
-        for step in &mut run.steps {
-            step.mark = StepMark::Done;
-        }
-        run.phase = Phase::Done;
-        run.result = Some(format!(
-            "Finished \"{}\". Each step is on the checklist. Undo fix if you need to reverse it.",
-            run.what
-        ));
-        write_receipt(config_dir, run, now_ms, false)?;
         Ok(view_of(run))
     })
 }
 
-/// Deny: kept for the page until it drops the button; nothing waits.
-pub fn deny() -> Result<LiveView, String> {
-    Err(NOTHING_WAITS.into())
-}
-
-/// Stop fix: kept for the page until it drops the button; nothing runs.
-pub fn stop() -> Result<LiveView, String> {
-    Err(NOT_RUNNING.into())
-}
-
-/// Undo fix: leave a receipt that the person asked to reverse the run.
-pub fn undo(config_dir: &Path, now_ms: u64) -> Result<LiveView, String> {
-    with_run(|slot| {
-        let run = slot
-            .as_mut()
-            .ok_or_else(|| "That live fix closed. Open it again from the card.".to_string())?;
-        if run.phase != Phase::Done || run.undone {
-            return Err("Undo fix is only on a finished run that has not been undone yet.".into());
-        }
-        run.undone = true;
-        run.result = Some(format!(
-            "Undone. Reverse any leftover change from \"{}\" by hand if something still looks off.",
-            run.what
-        ));
-        write_receipt(config_dir, run, now_ms, true)?;
-        Ok(view_of(run))
+/// Ask Nyx Agent to help: the fix's words in the card's own chat, with the
+/// card's report. Nothing runs until the person sends it.
+pub fn ask(config_dir: &Path) -> Result<pulse::Seed, String> {
+    let (card_id, text) = with_run(|slot| {
+        let run = slot.as_ref().ok_or_else(|| CLOSED.to_string())?;
+        let text = if run.summary.is_empty() {
+            run.steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}. {}", i + 1, s.plain))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            run.summary.clone()
+        };
+        Ok((run.card_id.clone(), text))
+    })?;
+    let card = pulse::find(config_dir, &card_id)?;
+    Ok(pulse::Seed {
+        conversation_id: pulse::card_chat_id(&card.id),
+        text,
+        carry: card_context(&card),
     })
 }
 
-/// Close the dialog without clearing a finished receipt.
+/// Close the dialog. A receipt the card already got stays.
 pub fn close() -> Result<(), String> {
     with_run(|slot| {
         *slot = None;
@@ -275,35 +221,13 @@ pub fn close() -> Result<(), String> {
     })
 }
 
-fn write_receipt(config_dir: &Path, run: &LiveRun, now_ms: u64, undo: bool) -> Result<(), String> {
-    let lines: Vec<String> = if undo {
-        vec![run.result.clone().unwrap_or_else(|| "Undone.".into())]
-    } else {
-        let mut out: Vec<String> = run
-            .steps
-            .iter()
-            .map(|s| match s.mark {
-                StepMark::Done => format!("✓ {}", s.plain),
-                StepMark::Failed => format!("× {} (didn't work)", s.plain.trim_end_matches('.')),
-                StepMark::Skipped => format!("– {} (didn't run)", s.plain.trim_end_matches('.')),
-                StepMark::Running => format!("→ {}", s.plain),
-                StepMark::Pending => format!("· {}", s.plain),
-            })
-            .collect();
-        if let Some(result) = &run.result {
-            out.push(result.clone());
-        }
-        out
-    };
-    let what = if undo {
-        format!("Undid {}", run.what)
-    } else {
-        run.what.clone()
-    };
+fn write_receipt(config_dir: &Path, run: &LiveRun, now_ms: u64) -> Result<(), String> {
+    let mut result: Vec<String> = run.steps.iter().map(|s| format!("✓ {}", s.plain)).collect();
+    result.push(finished_line(&run.label));
     let receipt = CardReceipt {
         at_ms: now_ms,
-        what,
-        result: lines,
+        what: run.label.clone(),
+        result,
     };
     let id = run.card_id.clone();
     pulse::edit_cards(config_dir, &mut |cards| {
@@ -366,60 +290,86 @@ mod tests {
         card.id
     }
 
+    fn receipts(d: &Path, id: &str) -> Vec<CardReceipt> {
+        let card = pulse::find(d, id).expect("card");
+        card.pulse.report.expect("report").receipts
+    }
+
     #[test]
-    fn a_live_offer_opens_a_checklist_and_start_runs_every_step_with_no_ok() {
-        let d = dir("walk");
+    fn rows_stay_unticked_until_the_person_ticks_them_and_finished_needs_every_row() {
+        let d = dir("tick");
         let id = live_card(&d);
         let view = open(&d, &id, 0, 1_000).expect("open");
         assert_eq!(view.phase, "ready");
-        assert_eq!(view.primary, Some(START_FIX));
+        assert_eq!(view.result, None);
         assert_eq!(view.steps.len(), 3);
         assert!(view.steps.iter().all(|s| s.mark == StepMark::Pending));
 
-        let view = start(&d, 1_001).expect("start");
-        assert_eq!(view.phase, "done");
-        assert_eq!(view.primary, Some(UNDO_FIX));
-        assert_eq!(view.stop, None);
-        assert!(view.can_undo);
-        assert!(view.steps.iter().all(|s| s.mark == StepMark::Done));
-        let card = pulse::find(&d, &id).expect("card");
-        let receipts = &card.pulse.report.as_ref().expect("report").receipts;
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[0].what, "Run the fans at full speed");
+        // One tick marks one row, nothing else, and leaves no receipt.
+        let view = tick(&d, 0, true, 1_001).expect("tick 0");
+        let marks: Vec<StepMark> = view.steps.iter().map(|s| s.mark).collect();
         assert_eq!(
-            receipts[0].result,
+            marks,
+            [StepMark::Done, StepMark::Pending, StepMark::Pending]
+        );
+        assert_eq!(view.phase, "ready");
+        assert_eq!(view.result, None);
+        assert!(receipts(&d, &id).is_empty());
+
+        tick(&d, 1, true, 1_002).expect("tick 1");
+        let view = tick(&d, 2, true, 1_003).expect("tick 2");
+        assert_eq!(view.phase, "done");
+        assert_eq!(
+            view.result.as_deref(),
+            Some("Finished \"Run the fans at full speed\": you did every step and ticked it off.")
+        );
+        let got = receipts(&d, &id);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].what, "Run the fans at full speed");
+        assert_eq!(got[0].at_ms, 1_003);
+        assert_eq!(
+            got[0].result,
             vec![
                 "✓ Save each fan's setting.".to_string(),
                 "✓ Set every fan to full speed.".to_string(),
                 "✓ Check the fans read full speed.".to_string(),
-                "Finished \"Run the fans at full speed\". Each step is on the checklist. Undo fix if you need to reverse it.".to_string(),
+                "Finished \"Run the fans at full speed\": you did every step and ticked it off."
+                    .to_string(),
             ]
         );
+
+        // Unticking a row takes Finished away; ticking it again adds no
+        // second receipt.
+        let view = tick(&d, 1, false, 1_004).expect("untick");
+        assert_eq!(view.phase, "ready");
+        assert_eq!(view.result, None);
+        assert_eq!(tick(&d, 1, true, 1_005).expect("retick").phase, "done");
+        assert_eq!(receipts(&d, &id).len(), 1);
+
         assert_eq!(
-            start(&d, 1_002).expect_err("twice"),
-            "That fix already finished. Use Undo fix, or close the dialog."
+            tick(&d, 9, true, 1_006).expect_err("no row 9"),
+            "That step is gone from the checklist. Open the fix again from the card."
         );
         close().expect("close");
+        assert_eq!(tick(&d, 0, true, 1_007).expect_err("closed"), CLOSED);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn stop_and_deny_have_nothing_to_act_on_and_chat_offers_still_refuse_live() {
-        let d = dir("stop");
+    fn ask_hands_the_fix_to_the_cards_chat_and_chat_offers_still_refuse_live() {
+        let d = dir("ask");
         let id = live_card(&d);
         open(&d, &id, 0, 2_000).expect("open");
-        assert_eq!(stop().expect_err("stop"), "That fix is not running.");
-        assert_eq!(
-            deny().expect_err("deny"),
-            "Nothing waits for an OK: Start runs every step of a live fix."
-        );
-        start(&d, 2_001).expect("start");
-        assert_eq!(stop().expect_err("stop"), "That fix is not running.");
-
-        let err = open(&d, &id, 0, 2_003);
-        // Re-open is fine after a run; chat-shaped offers are what refuse.
-        assert!(err.is_ok(), "{err:?}");
+        let seed = ask(&d).expect("ask");
+        assert_eq!(seed.conversation_id, pulse::card_chat_id(&id));
+        assert_eq!(seed.text, "Save each fan, set full speed, then check.");
+        assert!(seed.carry.is_some(), "the card's report rides along");
+        // Asking runs nothing and ticks nothing.
+        let view = current().expect("current").expect("open");
+        assert!(view.steps.iter().all(|s| s.mark == StepMark::Pending));
+        assert!(receipts(&d, &id).is_empty());
         close().expect("close");
+        assert_eq!(ask(&d).expect_err("closed"), CLOSED);
 
         let mut card = nyx_core::suggestion_card("pulse:chat", "t", "b", 1);
         card.id = "chat-1".into();
