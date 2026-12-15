@@ -4124,7 +4124,10 @@ function ChatInner({
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
-          if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+          // A wheel or touch scroll counts even mid-snap: the settle frames
+          // must not swallow it and pull the log back to its end.
+          if (snapping.current && !userScrollIntent.current) return;
+          if (el.clientHeight === 0 && el.scrollHeight === 0) return;
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
           if (shrank && followingRef.current) {
