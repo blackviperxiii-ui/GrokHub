@@ -72,7 +72,7 @@ describe("Defaults", () => {
     expect(screen.queryByText("Ask me first")).toBeNull();
     expect(
       screen.getByText(
-        "Files change and commands run without asking. The rails still hold: spend caps, refusals, Undo and backups.",
+        "Files change and commands run without asking. The rails still hold: payment limits, refusals, Undo and backups.",
       ),
     ).toHaveClass("warn");
     await userEvent.selectOptions(pick, "auto");

@@ -31,8 +31,6 @@ pub struct RouteSignals {
     pub origin: Option<String>,
     /// This call's wall time, ms.
     pub latency: Option<u64>,
-    /// The week's budget used, percent (R2b), or `null` with no cap and no limit hit.
-    pub budget_pct: Option<u8>,
     /// `local_only` when sensitive data with no cloud grant kept the step on the device (R3a; off by default).
     pub privacy: Option<String>,
 }
@@ -287,5 +285,14 @@ mod tests {
         );
         // A call from before this turn started is not this turn's.
         assert_eq!(turn_route(&records, "shell-a", 101), (None, None));
+    }
+
+    #[test]
+    fn legacy_route_record_with_budget_pct_loads_and_keeps_cost_usd() {
+        let legacy = r#"{"episode":"ep-1","class":"chat:default","signals":{"failures":0,"verify":null,"origin":"user","latency":120,"budget_pct":85,"privacy":null},"outcome":{"ok":true,"tokens":{"in":100,"cached":0,"out":50,"reasoning":0},"cost_usd":0.42}}"#;
+        let parsed: RouteRecord = serde_json::from_str(legacy).expect("legacy route record loads");
+        assert_eq!(parsed.episode, "ep-1");
+        assert_eq!(parsed.signals.origin.as_deref(), Some("user"));
+        assert!((parsed.outcome.expect("outcome").cost_usd - 0.42).abs() < 1e-9);
     }
 }
