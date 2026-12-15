@@ -1357,8 +1357,8 @@ mod tests {
         );
     }
 
-    const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
-    const MID_DRAFT: &str = "gemma-4-12b-it-abliterated-mtp";
+    const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
+    const MID_DRAFT: &str = "gemma-4-e4b-it-abliterated-mtp";
 
     fn pc() -> Profile {
         Profile {
@@ -1519,7 +1519,7 @@ mod tests {
         let st = status_of(&s);
         assert_eq!(
             st.message.as_deref(),
-            Some("Gemma 4 12B didn't download. Its row says why.")
+            Some("Gemma 4 E4B didn't download. Its row says why.")
         );
         // The reason is keyed by the model, so the page shows it on that row.
         let json = serde_json::to_value(&st).unwrap();
@@ -1542,7 +1542,7 @@ mod tests {
         // A model that finishes drops any reason it had.
         s.errors
             .insert(MID, lib::row_error(mid, &Outcome::BadChecksum).unwrap());
-        settle(&mut s, mid, Ok("Downloaded Gemma 4 12B.".into()));
+        settle(&mut s, mid, Ok("Downloaded Gemma 4 E4B.".into()));
         assert!(s.errors.is_empty());
     }
 

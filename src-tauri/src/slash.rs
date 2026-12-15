@@ -2140,13 +2140,13 @@ mod tests {
             parse("/plugins", true),
             Err("/plugins works on your computer.".into())
         );
-        let mid = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+        let mid = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
         let get = Ok(Action::Effect(Effect::DownloadModel {
             id: mid.id.into(),
             name: mid.name.into(),
         }));
         assert_eq!(
-            parse("/download gemma-4-12b-it-abliterated-q4_k", false),
+            parse("/download gemma-4-e4b-it-abliterated-q4_k", false),
             get
         );
         assert_eq!(
@@ -2162,7 +2162,7 @@ mod tests {
             Err("nope-7b isn't in the model list. /download alone opens Download models.".into())
         );
         assert_eq!(
-            parse("/download gemma-4-12b-it-abliterated-q4_k", true),
+            parse("/download gemma-4-e4b-it-abliterated-q4_k", true),
             Err("/download works on your computer.".into())
         );
         assert_eq!(parse("/resume", false), Ok(Action::Op(Op::Sessions)));

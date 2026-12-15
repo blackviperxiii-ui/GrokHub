@@ -1,0 +1,1 @@
+- Download models: narrow the local catalog to a variety set (Qwen, Nemotron, Gemma, Hermes, Muse) with super-small picks and Qwen3.8-Flash-Next as the biggest; Muse Glimmer 30B and Hermes 4.3 36B added after a llama.cpp b12977 load check.

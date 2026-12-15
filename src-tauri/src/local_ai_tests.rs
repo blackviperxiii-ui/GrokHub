@@ -73,9 +73,7 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         [
             ("Gemma 4 E2B", "ok"),
             ("Gemma 4 E4B", "slow"),
-            ("Gemma 4 31B", "wontFit"),
             ("Gemma 4 26B-A4B", "wontFit"),
-            ("Gemma 4 12B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e2b-it-abliterated-q4_k");
@@ -84,8 +82,8 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow."
     );
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 8.2 GB of memory; this PC has 6 GB."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 6 GB."
     );
     let e2b = picker
         .models
@@ -106,35 +104,31 @@ fn an_8_gb_gpu_preselects_e4b() {
         [
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 31B", "slow"),
             ("Gemma 4 26B-A4B", "slow"),
-            ("Gemma 4 12B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 10 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 15 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow."
     );
 }
 
 #[test]
-fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
+fn a_16_gb_gpu_preselects_the_26b_a4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RX 9070 XT", 16_304)], 59_392));
     assert_eq!(
         named(&order),
         [
             ("Gemma 4 26B-A4B", "fast"),
-            ("Gemma 4 12B", "fast"),
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 31B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 31B"),
-        "Needs 20 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Fits in 15.9 GB of GPU memory, about 60 tok/s."
     );
 }
 
@@ -146,9 +140,7 @@ fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 31B", "fast"),
             ("Gemma 4 26B-A4B", "fast"),
-            ("Gemma 4 12B", "fast"),
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
         ]
@@ -158,8 +150,8 @@ fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
         "the optional makers show too"
     );
     assert_eq!(
-        why(&picker, "Gemma 4 31B"),
-        "Fits in 24 GB of GPU memory, about 35 tok/s."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Fits in 24 GB of GPU memory, about 60 tok/s."
     );
 }
 
@@ -172,15 +164,13 @@ fn an_apple_16_gb_mac_preselects_e4b_on_unified_memory() {
         [
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 12B", "slow"),
-            ("Gemma 4 31B", "wontFit"),
             ("Gemma 4 26B-A4B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 14 GB."
     );
     let s = status(
         &m.profile(),
@@ -647,7 +637,7 @@ fn an_old_manual_pick_becomes_an_added_file_and_old_auto_drops_its_tuning() {
     assert_eq!(c.manual.deny_apps, ["blender"]);
     // Auto never applied the tuning, so it must not start applying now; a
     // catalog id is no file and is dropped.
-    let auto = r#"{"mode":"auto","localModel":{"selected":"gemma-4-12b-it-abliterated-q4_k"},
+    let auto = r#"{"mode":"auto","localModel":{"selected":"gemma-4-e4b-it-abliterated-q4_k"},
         "manual":{"ngl":20,"ctx":8192,"kv":"q8","denyApps":["blender"]}}"#;
     std::fs::write(dir.join(FILE), auto).unwrap();
     let c = load(&dir);
