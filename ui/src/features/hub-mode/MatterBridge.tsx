@@ -2,6 +2,7 @@ import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useState } from "react";
 import { Toggle } from "../../Toggle";
+import { ConfirmRow } from "../../ui";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { getMatterBridge, setMatterBridge, type MatterBridgeView } from "./api";
 
@@ -15,6 +16,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [pendingConfirmId, setPendingConfirmId] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -22,6 +24,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
       (v) => {
         if (cancelled) return;
         setView(v);
+        setPendingConfirmId(null);
         setLoadError(null);
       },
       (err) => {
@@ -34,6 +37,7 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
   }, [attempt]);
 
   async function toggleBridge(enabled: boolean) {
+    setPendingConfirmId(null);
     setBusy(true);
     try {
       const next = await setMatterBridge(enabled);
@@ -100,11 +104,35 @@ export function MatterBridge({ onNote }: { onNote: (text: string) => void }) {
                   type="checkbox"
                   checked={dev.exposed}
                   disabled={busy}
-                  onChange={(e) => void toggleDevice(dev.id, e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    if (checked && !dev.offeredByDefault) {
+                      setPendingConfirmId(dev.id);
+                      return;
+                    }
+                    if (pendingConfirmId === dev.id) {
+                      setPendingConfirmId(null);
+                    }
+                    void toggleDevice(dev.id, checked);
+                  }}
                 />{" "}
                 {dev.name} ({dev.kind})
                 {!dev.offeredByDefault ? ", unticked by default" : ""}
               </label>
+              {pendingConfirmId === dev.id && !dev.exposed && (
+                <ConfirmRow
+                  question={`Share ${dev.name}?`}
+                  detail={`Apple Home and Google Home will be able to unlock/open/disarm this without asking ${PRODUCT_NAME}. Share it?`}
+                  action="Share"
+                  cancelLabel="Cancel"
+                  busy={busy}
+                  onConfirm={() => {
+                    setPendingConfirmId(null);
+                    void toggleDevice(dev.id, true);
+                  }}
+                  onCancel={() => setPendingConfirmId(null)}
+                />
+              )}
             </li>
           ))}
         </ul>
