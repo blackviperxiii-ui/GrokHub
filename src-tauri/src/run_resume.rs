@@ -285,8 +285,10 @@ pub fn run(
 fn end_of(done: &RunResult) -> RunEnd {
     match done.stop.as_str() {
         "cancelled" | "halted" => RunEnd::Stopped,
-        _ if done.failed() => RunEnd::Failed(done.error.clone()),
-        _ => RunEnd::Done,
+        _ => match done.failure_reason() {
+            Some(reason) => RunEnd::Failed(reason.to_string()),
+            None => RunEnd::Done,
+        },
     }
 }
 

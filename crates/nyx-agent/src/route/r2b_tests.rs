@@ -1,8 +1,6 @@
-//! Router R2b acceptance: no premium or extra-spend route without your grant,
-//! Grok 4.7 Fast only while you wait (never background, automation or
-//! proactive, never with the toggle off, back to Grok 4.7 when the budget is
-//! tight), revoking a grant stops the next premium route, and the week's
-//! budget pauses background and asks before user-facing work at 100%.
+//! Router R2b acceptance: Grok 4.7 Fast only while you wait (never background,
+//! automation or proactive, never with the toggle off), and high weekly spend
+//! never throttles or blocks user-facing or background work.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +11,7 @@ use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry,
 
 use super::budget::{self};
 use super::live::{self, RouteCall, RouteDone};
-use super::spend::{self, fast_verdict, Latency, Spend, SpendSettings};
+use super::spend::{self, fast_verdict, Latency, Spend};
 use super::table::{table_path, ClassTable, RoutingTable, SpeedQuality, TableRow};
 use super::{RouteInput, Router};
 use crate::client::Usage;
@@ -198,7 +196,6 @@ fn fast_is_never_chosen_for_background_automation_or_proactive() {
     save_registry(&dir, &fleet(Credential::Plan)).unwrap();
     std::fs::create_dir_all(table_path(&dir).parent().unwrap()).unwrap();
     std::fs::write(table_path(&dir), serde_json::to_string(&table()).unwrap()).unwrap();
-    spend::set_spend(SpendSettings::default());
     let call = |class: &'static str, ep: &'static str| RouteCall {
         provider: "xai",
         class,
@@ -297,14 +294,12 @@ fn no_money_gate_or_price_ceiling_blocks_routable_models_over_random_signals() {
         let reg = fleet(cred);
         let current = *rng.pick(&models);
         let spend = Spend {
-            settings: SpendSettings::default(),
             latency: Latency {
                 waiting_live: rng.coin(),
                 chain_latency_bound: rng.coin(),
                 time_box_at_risk: rng.coin(),
             },
             background: rng.coin(),
-            grants: Vec::new(),
             providers: Vec::new(),
         };
         let provider = if rng.next().is_multiple_of(4) {
@@ -332,7 +327,6 @@ fn no_money_gate_or_price_ceiling_blocks_routable_models_over_random_signals() {
             "{input:?} → {} {:?} {:?}",
             r.model, r.cost_class, r.rule_ids
         );
-        assert!(r.premium_ask.is_none(), "{why}");
         assert!(
             !matches!(r.cost_class, CostClass::ExtraSpend | CostClass::NewProvider),
             "{why}"
@@ -390,8 +384,6 @@ fn expensive_models_route_directly_without_a_grant_or_ask_card() {
         .prices
         .completion = Some(750_000);
     save_registry(&dir, &reg).unwrap();
-    spend::set_spend(SpendSettings::default());
-    let _ = live::take_premium_ask();
     let call = |episode| RouteCall {
         provider: "xai",
         class: "chat:default",
@@ -412,24 +404,21 @@ fn expensive_models_route_directly_without_a_grant_or_ask_card() {
     assert!(!picked
         .rule_ids
         .contains(&"cost:premium_ungranted".to_string()));
-    assert_eq!(picked.premium_ask, None);
-    assert_eq!(live::take_premium_ask(), None);
     assert!(super::in_auto_pool(&reg, "grok-heavy"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn spending_over_weekly_cap_and_legacy_config_never_blocks_chat_or_background() {
+fn high_weekly_spend_and_legacy_config_never_block_chat_or_background() {
     let dir = crate::harness::test_dir("r2b-budget");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet(Credential::ApiKey)).unwrap();
     std::fs::write(
         dir.join(super::host::APP_JSON),
-        r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true,"priceCeilingUsdPerM":12}"#,
+        r#"{"legacySpendCap":25,"pauseOverBudget":true,"legacyCeiling":12}"#,
     )
     .unwrap();
-    let synced = super::host::sync(&dir);
-    assert_eq!(synced.spend, SpendSettings::default());
+    let _synced = super::host::sync(&dir);
     budget::forget_week();
     let now = nyx_core::now_ms();
     let call = |class: &'static str| RouteCall {
@@ -451,23 +440,19 @@ fn spending_over_weekly_cap_and_legacy_config_never_blocks_chat_or_background() 
         ..RouteDone::default()
     };
     let d = live::decide(&dir, &call("chat:default"), now);
-    live::route_log(&dir, &call("chat:default"), &d, &spent(25.0));
+    live::route_log(&dir, &call("chat:default"), &d, &spent(500.0));
     budget::forget_week();
+    assert!(budget::load_week(&dir, &fleet(Credential::ApiKey), now).spent_usd >= 500.0);
     let d = live::decide(&dir, &call("chat:default"), now);
-    assert_eq!((d.budget_pct, d.paused()), (None, false));
+    assert!(!d.paused() && !d.route.no_route);
     let rec = live::route_log(&dir, &call("chat:default"), &d, &spent(10.0));
-    assert_eq!(
-        (rec.signals.budget_pct, rec.cost_class.as_str()),
-        (None, "included")
-    );
+    assert_eq!(rec.cost_class.as_str(), "included");
     budget::forget_week();
-    let _ = live::take_budget_ask();
     let bg = live::decide(&dir, &call("background:summarize"), now);
-    assert_eq!((bg.budget_pct, bg.paused()), (None, false));
+    assert!(!bg.paused() && !bg.route.no_route);
     assert_eq!(bg.route.effort.as_deref(), Some("low"));
     let chat = live::decide(&dir, &call("chat:default"), now);
-    assert!(!chat.paused());
-    assert!(!live::take_budget_ask());
+    assert!(!chat.paused() && !chat.route.no_route);
     assert_eq!(live::take_no_route(), None);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -536,7 +521,6 @@ fn stall_step_four_hold_steers_the_rest_of_the_turn_and_ends_with_it() {
     let dir = crate::harness::test_dir("r2b-stall-hold");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet(Credential::ApiKey)).unwrap();
-    spend::set_spend(SpendSettings::default());
     let call = RouteCall {
         provider: "xai",
         class: "chat:default",

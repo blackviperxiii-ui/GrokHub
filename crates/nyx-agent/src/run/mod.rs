@@ -73,6 +73,7 @@ pub enum StopReason {
     Halted,
     MaxTurns,
     Error(String),
+    VerificationExhausted { command: String, attempts: u8 },
 }
 
 /// Cut-off replies in a row before the run stops instead of asking again.
@@ -362,6 +363,7 @@ struct TurnState {
     written_handled: bool,
     edit_verify: crate::edit_verify::EditVerifyState,
     verify_escalated: bool,
+    verify_exhausted_noted: bool,
     read_ledger: crate::grounding::ReadLedger,
     heavy_skill_active: bool,
     brief: Option<crate::brain::Brief>,
@@ -488,6 +490,7 @@ impl TurnState {
             written_handled: false,
             edit_verify: crate::edit_verify::EditVerifyState::default(),
             verify_escalated: false,
+            verify_exhausted_noted: false,
             read_ledger: crate::grounding::ReadLedger::default(),
             heavy_skill_active: !chat_only_turn
                 && crate::skills::heavy_skill_in_prompt(input.workspace, user_text).is_some(),
@@ -521,7 +524,7 @@ fn finish(
 ) -> LoopOut {
     if fire {
         let event = match &stop {
-            StopReason::EndTurn => "Stop",
+            StopReason::EndTurn | StopReason::VerificationExhausted { .. } => "Stop",
             StopReason::Error(_) => "StopFailure",
             StopReason::Cancelled | StopReason::Halted | StopReason::MaxTurns => "StopCancelled",
         };

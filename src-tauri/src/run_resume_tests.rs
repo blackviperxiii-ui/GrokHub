@@ -542,3 +542,24 @@ fn a_card_a_browser_wrote_resumes_without_the_desktop() {
         [(RunOrigin::Browser, false), (RunOrigin::Window, true)]
     );
 }
+
+#[test]
+fn end_of_treats_verification_exhausted_as_failure_with_reason() {
+    let exhausted = RunResult {
+        text: "NOT VERIFIED: cargo test still failing after 3 attempts".into(),
+        error: String::new(),
+        stop: "verification_exhausted:Verification failed after 3 attempts (`cargo test`).".into(),
+        delivery: nyx_core::Delivery::NoDestination,
+    };
+    assert_eq!(
+        end_of(&exhausted),
+        RunEnd::Failed("Verification failed after 3 attempts (`cargo test`).".into())
+    );
+    let passed = RunResult {
+        text: "done".into(),
+        error: String::new(),
+        stop: "end_turn".into(),
+        delivery: nyx_core::Delivery::NoDestination,
+    };
+    assert_eq!(end_of(&passed), RunEnd::Done);
+}

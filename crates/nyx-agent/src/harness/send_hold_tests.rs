@@ -23,6 +23,21 @@ fn held(id: &str) -> HeldSend {
     }
 }
 
+/// Presses Undo once the hold is waiting. A fixed sleep raced the hold's
+/// record write, which is slow on Windows, and the Undo came too late.
+fn undo_when_waiting(id: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !live()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(id)
+    {
+        assert!(Instant::now() < deadline, "hold {id} never started waiting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    undo(id, UndoAsk::from_click())
+}
+
 const DRAFT: &str = r#"{"to":"test@example.com","body":"See you at 3"}"#;
 
 #[test]
@@ -220,12 +235,9 @@ fn cancelled_holds_release_their_rate_limit_reservation() {
     for i in 0..PER_MINUTE {
         let id = format!("call-cancel-{i}");
         let id_clone = id.clone();
-        let undoer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
-            let _ = undo(&id_clone, UndoAsk::from_click());
-        });
+        let undoer = std::thread::spawn(move || undo_when_waiting(&id_clone));
         assert_eq!(hold(&dir, &held(&id), WINDOW, &|| false), HoldState::Undone);
-        undoer.join().unwrap();
+        assert_eq!(undoer.join().unwrap(), Ok(()));
         assert_eq!(
             hold(&dir, &held(&format!("call-stop-{i}")), WINDOW, &|| true),
             HoldState::Stopped

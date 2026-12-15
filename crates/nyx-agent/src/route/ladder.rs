@@ -1,12 +1,11 @@
 //! Router R1 effort ladder (§14.3). Each class has a start, a floor and a
 //! ceiling on [`EFFORT_LADDER`]. A step starts at the class start (moved one
 //! rung by difficulty or by the user's own words), then climbs one rung at a
-//! time on trouble (E1–E5) and comes down on clean work (DE1–DE3). The plan
-//! calls the de-escalation rules D1–D3; they are `DE1`–`DE3` here so they are
-//! not confused with the owner decisions D1–D3.
+//! time on trouble (E1–E5) and comes down on clean work (DE1–DE2). The plan
+//! calls the de-escalation rules D1–D2; they are `DE1`–`DE2` here so they are
+//! not confused with the owner decisions D1–D2.
 //!
-//! Background classes never move on their own: they run at their start (the
-//! same effort they sent before R1) and only DE3 can lower them.
+//! Background classes never move on their own: they run at their start.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -191,8 +190,6 @@ pub struct Obs {
     pub verify_ok: bool,
     /// The newest user text reads as a correction or an undo.
     pub correction: bool,
-    /// Spend budget used, percent. `None` while no budget exists.
-    pub budget_pct: Option<u8>,
     /// DE2: the rung this task's signature is known to succeed at ([`routine_rung`]).
     pub routine: Option<usize>,
     /// A4 and E14: what the agent loop saw since the last call ([`note_tool_run`]).
@@ -309,7 +306,7 @@ pub fn advance(
     advance_holding(prev, class, band, start, obs, false)
 }
 
-/// [`advance`]. `hold_drops` skips DE1 and DE2. A budget drop (DE3) still runs.
+/// [`advance`]. `hold_drops` skips DE1 and DE2.
 pub fn advance_holding(
     prev: Option<&EffortState>,
     class: &str,
@@ -449,20 +446,6 @@ pub fn advance_holding(
         st.clean = 0;
         st.moved = Move::Down;
         rules.push("DE1".into());
-    }
-    if !hard && obs.budget_pct.is_some_and(|p| p >= 80) {
-        // Below a floor would need an ask card, so DE3 stops at the floor.
-        let target = if user {
-            band.start
-        } else {
-            rung("low").unwrap_or(0)
-        }
-        .max(band.floor);
-        if target < st.rung {
-            st.rung = target;
-            st.moved = Move::Down;
-            rules.push("DE3".into());
-        }
     }
     st.rung = st.rung.clamp(band.floor, band.ceiling.max(band.floor));
     if st.rung != entry {
@@ -882,7 +865,7 @@ mod tests {
             assert_eq!(name(pick.rung), "medium");
             assert!(!pick.rules.iter().any(|rule| rule == "DE1"));
         }
-        let (raised, up) = advance_holding(
+        let (_, up) = advance_holding(
             Some(&state),
             "chat:default",
             chat,
@@ -897,19 +880,6 @@ mod tests {
             true,
         );
         assert_eq!(name(up.rung), "high");
-        let (_, budget) = advance_holding(
-            Some(&raised),
-            "chat:default",
-            chat,
-            start,
-            &Obs {
-                budget_pct: Some(80),
-                ..step_obs()
-            },
-            true,
-        );
-        assert_eq!(name(budget.rung), "medium");
-        assert!(budget.rules.iter().any(|rule| rule == "DE3"));
         let plan = band("plan");
         assert_eq!(
             name(start_holding(plan, 0.0, Steer::None, true, false).0),
@@ -1302,56 +1272,9 @@ mod tests {
         )
         .0;
         assert_eq!(name(s.rung), "xhigh");
-        let (_, p) = go(
-            Some(&s),
-            "chat:default",
-            Obs {
-                budget_pct: Some(85),
-                ..step_obs()
-            },
-        );
-        assert_eq!(
-            (name(p.rung), p.rules.clone()),
-            ("medium", vec!["DE3".to_string()])
-        );
-        let (_, p) = go(
-            Some(&s),
-            "chat:default",
-            Obs {
-                budget_pct: Some(79),
-                ..step_obs()
-            },
-        );
+        let (_, p) = go(Some(&s), "chat:default", step_obs());
         assert_eq!(name(p.rung), "xhigh");
-        let judge = EffortState {
-            rung: rung("high").unwrap(),
-            ..EffortState::default()
-        };
-        let (_, p) = go(
-            Some(&judge),
-            "background:judge",
-            Obs {
-                budget_pct: Some(90),
-                ..step_obs()
-            },
-        );
-        assert_eq!(
-            (name(p.rung), p.rules.clone()),
-            ("low", vec!["DE3".to_string()])
-        );
-        let hard = EffortState {
-            rung: rung("xhigh").unwrap(),
-            ..EffortState::default()
-        };
-        let (_, p) = go(
-            Some(&hard),
-            PREPARE_HARD,
-            Obs {
-                budget_pct: Some(99),
-                ..step_obs()
-            },
-        );
-        assert_eq!(name(p.rung), "xhigh", "prepare:hard ignores DE3");
+        assert!(!p.rules.iter().any(|rule| rule == "DE3"), "{:?}", p.rules);
     }
 
     const DAY: u64 = 24 * 60 * 60 * 1000;

@@ -5257,7 +5257,9 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
     let dir = workspace("fail-again");
     let conv = "fail-again-ac4";
     crate::perm::clear_conversation(conv);
-    let args = r#"{"command":"false"}"#;
+    // A shell builtin in both bash and PowerShell. `false` resolved to Git's
+    // msys false.exe on Windows, which can't start on the CI runner.
+    let args = r#"{"command":"exit 1"}"#;
     let script = script_calls(vec![
         vec![call("fail-1", "run_terminal_command", args)],
         vec![call("fail-2", "run_terminal_command", args)],
@@ -5270,7 +5272,7 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
         &script,
         &dir,
         conv,
-        "run false",
+        "run exit 1",
         chat(gate::PermMode::Auto, true, false),
         None,
         &permits,
@@ -11444,7 +11446,7 @@ fn edit_verify_retries_failing_check_then_finishes_when_fixed() {
         answer: PermAnswer::Allow,
         asks: AtomicUsize::new(0),
     };
-    let (out, _history, events) = once_for(
+    let (out, history, events) = once_for(
         &script,
         &dir,
         chat(gate::PermMode::Always, true, false),
@@ -11453,6 +11455,21 @@ fn edit_verify_retries_failing_check_then_finishes_when_fixed() {
         10,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(!events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let final_reply = history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.as_str()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("final assistant message");
+    assert!(!final_reply.starts_with("NOT VERIFIED"), "{final_reply}");
 
     let verify_statuses: Vec<&str> = events
         .iter()
@@ -11535,7 +11552,7 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
         answer: PermAnswer::Allow,
         asks: AtomicUsize::new(0),
     };
-    let (out, _history, events) = once_for(
+    let (out, history, events) = once_for(
         &script,
         &dir,
         chat(gate::PermMode::Always, true, false),
@@ -11543,7 +11560,17 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
         &permits,
         10,
     );
-    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(
+        matches!(
+            out.stop,
+            StopReason::VerificationExhausted {
+                ref command,
+                attempts: 3,
+            } if command.contains("rustc")
+        ),
+        "{:?}",
+        out.stop
+    );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         usize::from(crate::edit_verify::MAX_ATTEMPTS)
@@ -11563,6 +11590,422 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
         ev,
         LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
     )));
+    let final_reply = history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.as_str()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("final assistant message");
+    assert!(
+        final_reply.starts_with("NOT VERIFIED: "),
+        "final reply must lead with NOT VERIFIED: {final_reply}"
+    );
+    assert!(
+        final_reply.contains("rustc"),
+        "final reply must name failing command: {final_reply}"
+    );
+    let findings_body = events
+        .iter()
+        .find_map(|ev| match ev {
+            LoopEvent::Findings(body) => Some(body.as_str()),
+            _ => None,
+        })
+        .expect("Findings event emitted on exhausted verification");
+    let parsed = nyx_core::findings::Findings::parse(findings_body)
+        .expect("Findings event body parses as a findings card");
+    assert_eq!(parsed.items.len(), 1);
+    assert_eq!(parsed.items[0].severity, nyx_core::findings::Severity::High);
+    assert!(
+        parsed.items[0].text.contains("rustc") && parsed.items[0].text.contains("still broken"),
+        "{:?}",
+        parsed.items[0].text
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
+    let dir = workspace("edit-verify-escalate-exhaust");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+    let _online = nyx_core::offline::force_for_thread(false);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        ToolOutput::err("error[E0308]: mismatched types")
+    });
+
+    let script = Arc::new(Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 1 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 2 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w3",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 3 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 3"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w4",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 4 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("frontier 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w5",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 5 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("frontier 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w6",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 6 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("still stuck"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    });
+    struct LocalScript(Arc<Script>);
+    impl crate::route::local::LocalRuntime for LocalScript {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "label": labels.first().copied().unwrap_or("routine"),
+                "score": 1.0
+            }))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "noted" }))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.2 }))
+        }
+        fn chat_tools(
+            &self,
+            req: &ResponsesRequest,
+            _: &CancelToken,
+        ) -> Result<crate::TurnOutput, String> {
+            self.0.seen.lock().unwrap().push(req.input.clone());
+            let mut turns = self.0.turns.lock().unwrap();
+            let turn = if turns.is_empty() {
+                ScriptTurn::text("")
+            } else {
+                turns.remove(0)
+            };
+            Ok(crate::TurnOutput {
+                text: turn.text,
+                calls: turn.calls,
+                usage: turn.usage,
+                truncated: turn.truncated,
+                ..Default::default()
+            })
+        }
+    }
+    let _local =
+        crate::route::local::ForceOn::with(Some(Arc::new(LocalScript(Arc::clone(&script)))));
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let mut history = vec![user_message("fix bug", None)];
+    let mut events = Vec::new();
+    let out = run_loop(
+        &LoopIn {
+            client: script.as_ref(),
+            workspace: &dir,
+            model: "local:qwen3-coder:30b",
+            effort: None,
+            system: "",
+            conversation_id: "edit-verify-escalate-exhaust",
+            depth: 0,
+            max_turns: 20,
+            usage_base: Usage::default(),
+            context_length: 0,
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: chat(gate::PermMode::Always, true, false),
+            desktop: None,
+            permits: &permits,
+            perms: None,
+            tasks: None,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        },
+        &mut history,
+        "fix bug",
+        None,
+        &mut |ev| events.push(ev),
+    );
+    assert!(
+        matches!(
+            out.stop,
+            StopReason::VerificationExhausted { attempts: 3, .. }
+        ),
+        "unexpected stop: {:?}, calls={}",
+        out.stop,
+        calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t.contains("escalating to frontier model")))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let final_reply = history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.as_str()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("final assistant message");
+    assert!(final_reply.starts_with("NOT VERIFIED: "), "{final_reply}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_exhausted_empty_final_reply_preserves_history_and_appends_banner() {
+    let dir = workspace("edit-verify-empty-final");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+        ToolOutput::err("error[E0425]: broken")
+    });
+
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 1 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 2 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w3",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 3 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("still broken after edits"),
+            ScriptTurn::calls(
+                vec![call("r1", "read_file", r#"{"path":"src/bug.rs"}"#)],
+                Usage::default(),
+            ),
+            ScriptTurn::text(""),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        &dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    assert!(matches!(
+        out.stop,
+        StopReason::VerificationExhausted { attempts: 3, .. }
+    ));
+    assert!(events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let last_item_text = match history.last() {
+        Some(InputItem::Message { role, content }) if role == "assistant" => {
+            content.iter().find_map(|p| match p {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                _ => None,
+            })
+        }
+        other => panic!("expected final assistant message at history tail, got {other:?}"),
+    }
+    .expect("final assistant text");
+    assert!(
+        last_item_text.starts_with("NOT VERIFIED: "),
+        "{last_item_text}"
+    );
+    let earlier_try2_overwritten = history[..history.len() - 1].iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "assistant"
+                    && content.iter().any(|p| matches!(p, ContentPart::InputText(t) if t.starts_with("NOT VERIFIED")))
+        )
+    });
+    assert!(
+        !earlier_try2_overwritten,
+        "earlier assistant messages must not be overwritten when final reply is empty"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_post_exhaustion_edit_re_verifies_and_accepts_fixed_code() {
+    let dir = workspace("edit-verify-post-exhaust-fix");
+    let _cfg = crate::perm::ConfigGuard::set(dir.join("cfg"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("src/bug.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+    std::fs::write(dir.join("tests/check.rs"), "#[test] fn t() {}\n").unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+        let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        if n <= 3 {
+            ToolOutput::err("error[E0425]: broken")
+        } else {
+            ToolOutput::ok("all checks passed")
+        }
+    });
+
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 1 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 1"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 2 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 2"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w3",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 3 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("try 3"),
+            ScriptTurn::calls(
+                vec![call(
+                    "w4",
+                    "write",
+                    r#"{"path":"src/bug.rs","content":"pub fn answer() -> i32 { 42 }\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("fixed now"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        &dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(!events.iter().any(|ev| matches!(ev, LoopEvent::Findings(_))));
+    let final_reply = match history.last() {
+        Some(InputItem::Message { role, content }) if role == "assistant" => {
+            content.iter().find_map(|p| match p {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                _ => None,
+            })
+        }
+        other => panic!("expected final assistant message, got {other:?}"),
+    }
+    .expect("final reply");
+    assert_eq!(final_reply, "fixed now");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

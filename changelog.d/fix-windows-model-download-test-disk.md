@@ -1,0 +1,1 @@
+- Tests: the missing-shard installed() test uses a tiny sharded model, so Windows CI no longer writes multi-GB shard files and runs out of disk.

@@ -414,6 +414,16 @@ pub fn give_up_blocker() -> String {
     format!("Auto-resume stopped after {AUTO_RESUME_PER_DAY} tries today. Resume it yourself.")
 }
 
+/// The blocker left on a card when coding verification exhausts its retries.
+pub fn verify_exhausted_blocker(command: &str, attempts: u8) -> String {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        format!("Verification failed after {attempts} attempts. Resume it yourself.")
+    } else {
+        format!("Verification failed after {attempts} attempts (`{cmd}`). Resume it yourself.")
+    }
+}
+
 /// The card leaves Blocked for Doing on resume. The interruption is cleared;
 /// the run hooks start a new attempt on it.
 pub fn begin_resume(card: &mut BoardCard, now: u64) {
@@ -789,5 +799,14 @@ mod tests {
         assert!(!resume_touches_desktop(&c, false));
         c.kind = WorkKind::Episode;
         assert!(resume_touches_desktop(&c, false));
+    }
+
+    #[test]
+    fn verify_exhausted_blocker_names_command_and_attempts() {
+        let msg = verify_exhausted_blocker("cargo test -p app", 3);
+        assert_eq!(
+            msg,
+            "Verification failed after 3 attempts (`cargo test -p app`). Resume it yourself."
+        );
     }
 }

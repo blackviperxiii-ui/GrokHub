@@ -190,11 +190,12 @@ export function StatusLine({ note, className = "status" }: { note: Note; classNa
   );
 }
 
-/** Ask before a destructive action: the question, then the action and Keep. */
+/** Ask before a destructive action: the question, then the action and Keep (or custom cancelLabel). */
 export function ConfirmRow({
   question,
   detail,
   action,
+  cancelLabel = "Keep",
   busy = false,
   onConfirm,
   onCancel,
@@ -202,6 +203,7 @@ export function ConfirmRow({
   question: string;
   detail?: ReactNode;
   action: string;
+  cancelLabel?: string;
   busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -216,7 +218,7 @@ export function ConfirmRow({
         {action}
       </button>
       <button type="button" className="quiet" onClick={onCancel}>
-        Keep
+        {cancelLabel}
       </button>
     </div>
   );

@@ -965,8 +965,8 @@ pub fn usage_from(
         },
     };
     TileView::ready(text)
-        .button("Budget", TileAction::settings("defaults"))
-        .on_tap(TileAction::settings("defaults"))
+        .button("AI models", TileAction::settings("aiModels"))
+        .on_tap(TileAction::settings("aiModels"))
 }
 
 /// `on` is the Use Local AI switch; `ready` is the router's view (on, set up

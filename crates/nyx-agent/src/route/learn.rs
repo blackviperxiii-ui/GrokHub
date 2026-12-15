@@ -26,7 +26,7 @@ use super::policy::{
     approved, class_row, expected_cost_usd, fits_any_cost, is_new_provider, Fit, CLASS_TABLE,
 };
 use super::signals::{OutcomeSource, VerifySource};
-use super::spend::{premium_grants, spend_settings, Spend};
+use super::spend::Spend;
 use super::table::{load_table, profiles_hash};
 use super::trust::{self, Trust};
 use super::tune::{
@@ -655,11 +655,7 @@ pub fn tick_under(
         let filters = RegistryFilters {
             reg: &reg,
             profiles: &profiles,
-            spend: Spend {
-                settings: spend_settings(),
-                grants: premium_grants(config_dir),
-                ..Spend::default()
-            },
+            spend: Spend::default(),
             now_ms,
         };
         let p = tune::propose(&cards, &log.steps, &state, &top, &bands, &filters, now_ms);

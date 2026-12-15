@@ -1,18 +1,9 @@
-//! Router R2b: the weekly budget (§14.5, §14.6) and the upgrade nudge (§14.9).
+//! Router R2b: weekly spend tracking (§14.5) and the upgrade nudge (§14.9).
 //!
 //! Spend is summed per day and per week (weeks start Monday 00:00 UTC) from
 //! the route records in `spans/model-calls.jsonl`: `usage.cost_in_usd_ticks`
-//! when xAI reported it, else registry list prices × tokens. With an API key
-//! the week's cap is the Settings weekly $ cap. On the plan pool GrokHub can't
-//! see a pool percentage (R0 Step-0), so a 429 `free-usage-exhausted` this
-//! week reads as 100%.
-//!
-//! What the router does with it (DE3 in R1's ladder):
-//! - 80% or more: background goes to low effort, user-facing work stays at its
-//!   class start, a Fast variant falls back to its plain model, and one card a
-//!   week says so ([`EIGHTY_CARD`]).
-//! - 100%: background pauses and user-facing work asks first ([`BUDGET_ASK`]).
-//! - Background never takes more than [`BACKGROUND_SHARE`] of the weekly cap.
+//! when reported, else registry list prices × tokens. No in-app usage cap,
+//! pause, or downgrade applies on spend.
 //!
 //! Everything here is pure (the clock is an argument) except [`load_week`] and
 //! [`BudgetNotes`], which read and write `models/budget_notes.json`.
@@ -24,16 +15,12 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use nyx_core::model_registry::store::{read_json, write_json};
-use nyx_core::model_registry::{Credential, Registry};
+use nyx_core::model_registry::Registry;
 
 use super::log::{route_records, with_route_records, RouteRecord};
 
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const WEEK_MS: u64 = 7 * DAY_MS;
-/// At this share of the week the budget is tight (DE3, the 80% card, Fast falls back).
-pub const BUDGET_TIGHT_PCT: u8 = 80;
-/// Background work may use at most this share of the weekly cap.
-pub const BACKGROUND_SHARE: f64 = 0.15;
 /// The upgrade nudge shows at most once in this long, and "Not now" mutes it this long.
 pub const NUDGE_EVERY_MS: u64 = 30 * DAY_MS;
 /// Tasks in 7 days where a model outside your plan would have been picked.
@@ -45,20 +32,6 @@ pub const BUDGET_SCAN_LINES: usize = 20_000;
 /// The budget snapshot is re-read at most this often.
 pub const BUDGET_EVERY_MS: u64 = 60 * 1000;
 const NOTES_FILE: &str = "budget_notes.json";
-
-/// The 80% card (once a week).
-pub const EIGHTY_CARD: &str =
-    "You've used 80% of this week's usage. I'll keep chats at normal quality and move background work to cheaper settings. OK?";
-/// The 100% ask on user-facing work.
-pub const BUDGET_ASK: &str = "You've used this week's budget. Keep chatting this week anyway?";
-/// What a paused call returns at 100%, or when background used its share.
-pub static BUDGET_PAUSE_MSG: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
-    nyx_core::brand::filled(
-        "This week's budget is used up, so {product} paused this step. Home has your options.",
-    )
-});
-pub const BACKGROUND_PAUSE_MSG: &str =
-    "Background work used its share of this week's budget, so it waits until next week.";
 
 /// The week number (weeks start Monday 00:00 UTC; 1970-01-01 was a Thursday).
 pub fn week_of(ms: u64) -> u64 {
@@ -145,53 +118,10 @@ pub fn tally(calls: &[CallCost], now_ms: u64) -> Week {
     w
 }
 
-/// What the router reads from the week.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Budget {
-    pub week: u64,
-    /// Percent of the week used (capped at 100). `None` with no cap and no limit hit.
-    pub pct: Option<u8>,
-    /// Background spend's share of the cap, percent.
-    pub background_pct: Option<f64>,
-    pub cap_usd: f64,
-    pub background_usd: f64,
-}
-
-impl Budget {
-    pub fn of(week: &Week, _cred: Credential, _cap_usd: f64) -> Self {
-        Self {
-            week: week.week,
-            pct: None,
-            background_pct: None,
-            cap_usd: 0.0,
-            background_usd: week.background_usd,
-        }
-    }
-
-    pub fn tight(&self) -> bool {
-        false
-    }
-
-    pub fn used_up(&self) -> bool {
-        false
-    }
-
-    /// Background calls are never throttled or paused by an app-side cap.
-    pub fn admits_background(&self, _est_usd: f64) -> bool {
-        true
-    }
-}
-
-/// What the cabin remembers about budget cards. Written only by the cabin
-/// (a shown card or your click), read by the router.
+/// Upgrade-nudge note timestamps stored in `models/budget_notes.json`.
+/// Unknown legacy fields from earlier versions (`eighty_week`, `go_on_week`) are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetNotes {
-    /// The week the 80% card last showed.
-    #[serde(default)]
-    pub eighty_week: u64,
-    /// The week you said to keep chatting past 100%.
-    #[serde(default)]
-    pub go_on_week: u64,
     #[serde(default)]
     pub nudge_shown_ms: u64,
     #[serde(default)]
@@ -209,16 +139,6 @@ impl BudgetNotes {
 
     pub fn save(&self, config_dir: &Path) {
         let _ = write_json(&notes_path(config_dir), self);
-    }
-
-    /// App-side 80% weekly budget cards are removed.
-    pub fn eighty_due(&self, _b: &Budget) -> bool {
-        false
-    }
-
-    /// App-side 100% weekly budget Ask cards are removed.
-    pub fn must_ask(&self, _b: &Budget) -> bool {
-        false
     }
 }
 
@@ -351,7 +271,8 @@ pub fn load_week(config_dir: &Path, reg: &Registry, now_ms: u64) -> Week {
     w
 }
 
-/// Forget the cached week (a test, or the cabin after Settings changed the cap).
+/// Clears the cached weekly spend snapshot (for tests).
+#[allow(dead_code)]
 pub fn forget_week() {
     *WEEK.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -398,106 +319,25 @@ mod tests {
     }
 
     #[test]
-    fn a_key_reads_against_its_cap_and_the_plan_reads_the_limit_signal() {
-        let w = Week {
-            week: 1,
-            spent_usd: 8.5,
-            background_usd: 1.0,
-            ..Week::default()
-        };
-        let b = Budget::of(&w, Credential::ApiKey, 10.0);
-        assert_eq!((b.pct, b.tight(), b.used_up()), (None, false, false));
+    fn legacy_budget_notes_with_eighty_and_go_on_week_load_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("nyx-budget-notes-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(
+            notes_path(&dir),
+            r#"{"eighty_week":42,"go_on_week":43,"nudge_shown_ms":1234,"nudge_muted_until_ms":5678}"#,
+        )
+        .unwrap();
+        let notes = BudgetNotes::load(&dir);
         assert_eq!(
-            Budget::of(&w, Credential::ApiKey, 0.0).pct,
-            None,
-            "no cap, no percentage"
-        );
-        assert_eq!(
-            Budget::of(&w, Credential::Plan, 10.0).pct,
-            None,
-            "the plan pool isn't dollars"
-        );
-        let hit = Week {
-            limit_hit: true,
-            ..w.clone()
-        };
-        assert_eq!(Budget::of(&hit, Credential::Plan, 0.0).pct, None);
-        assert_eq!(
-            Budget::of(
-                &Week {
-                    spent_usd: 30.0,
-                    ..w
-                },
-                Credential::ApiKey,
-                10.0
-            )
-            .pct,
-            None,
-            "app-side weekly cap never populates a blocking percentage"
-        );
-    }
-
-    #[test]
-    fn no_app_side_eighty_card_or_pause_ask_even_at_100_percent() {
-        let notes = BudgetNotes::default();
-        let tight = Budget {
-            week: 7,
-            pct: Some(81),
-            ..Budget::default()
-        };
-        assert!(!tight.tight());
-        assert!(!notes.eighty_due(&tight));
-
-        let full = Budget {
-            week: 7,
-            pct: Some(100),
-            cap_usd: 10.0,
-            background_usd: 9.0,
-            ..Budget::default()
-        };
-        assert!(!full.used_up());
-        assert!(!notes.must_ask(&full));
-        assert!(full.admits_background(5.0));
-
-        let hit = Week {
-            week: 7,
-            spent_usd: 30.0,
-            background_usd: 10.0,
-            limit_hit: true,
-            ..Week::default()
-        };
-        let b = Budget::of(&hit, Credential::Plan, 10.0);
-        assert_eq!((b.pct, b.tight(), b.used_up()), (None, false, false));
-        assert!(b.admits_background(5.0));
-        assert!(!notes.eighty_due(&b));
-        assert!(!notes.must_ask(&b));
-    }
-
-    /// No self-imposed weekly cap or background share throttles calls over a week.
-    #[test]
-    fn background_is_not_throttled_by_app_side_cap_over_a_fixture_week() {
-        let cap = 20.0;
-        let mut calls: Vec<CallCost> = Vec::new();
-        let mut paused = 0;
-        for i in 0..700u64 {
-            let at = MON + (i * WEEK_MS / 700);
-            let background = i % 7 < 4;
-            let usd = if background { 1.0 / 128.0 } else { 0.02 };
-            let b = Budget::of(&tally(&calls, at), Credential::ApiKey, cap);
-            if background && !b.admits_background(usd) {
-                paused += 1;
-                continue;
+            notes,
+            BudgetNotes {
+                nudge_shown_ms: 1234,
+                nudge_muted_until_ms: 5678,
             }
-            calls.push(CallCost {
-                ts_ms: at,
-                usd,
-                background,
-                limit: false,
-            });
-        }
-        let w = tally(&calls, MON + WEEK_MS - 1);
-        assert_eq!(paused, 0);
-        assert_eq!(Budget::of(&w, Credential::ApiKey, cap).background_pct, None);
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn rec(episode: &str, rules: &[&str], verify: Option<&str>, limit: bool) -> RouteRecord {

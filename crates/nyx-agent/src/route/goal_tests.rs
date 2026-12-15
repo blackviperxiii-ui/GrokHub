@@ -58,7 +58,6 @@ fn the_goal_changes_the_effort_for_the_same_class_and_the_reason_is_logged() {
     let dir = crate::harness::test_dir("brain2-goal");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
-    let _ = (live::take_premium_ask(), live::take_budget_ask());
     for ep in [
         "g2-ep-none",
         "g2-ep-q1",
@@ -149,9 +148,6 @@ fn the_goal_changes_the_effort_for_the_same_class_and_the_reason_is_logged() {
     );
     assert_eq!(steered, "xhigh", "{rules:?}");
     assert!(!rules.iter().any(|r| r.starts_with("goal:")), "{rules:?}");
-    // No prompt: neither a premium nor a budget ask was raised.
-    assert_eq!(live::take_premium_ask(), None);
-    assert!(!live::take_budget_ask());
     let _ = std::fs::remove_dir_all(dir);
 }
 

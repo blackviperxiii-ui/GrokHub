@@ -1,0 +1,1 @@
+- Tests: the failed-command test runs the shell builtin `exit 1` instead of `false`, so Windows CI no longer depends on Git's msys false.exe.

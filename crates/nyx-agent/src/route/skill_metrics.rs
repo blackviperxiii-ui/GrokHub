@@ -27,6 +27,7 @@ pub fn stop_reason_label(stop: &crate::StopReason) -> &'static str {
         crate::StopReason::Cancelled => "cancelled",
         crate::StopReason::Halted => "halted",
         crate::StopReason::Error(_) => "error",
+        crate::StopReason::VerificationExhausted { .. } => "verification_exhausted",
     }
 }
 

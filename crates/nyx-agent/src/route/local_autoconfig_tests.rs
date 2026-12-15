@@ -65,6 +65,7 @@ fn dense_12b() -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -1687,6 +1688,7 @@ fn coding_36l(file_mb: u64) -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -1926,6 +1928,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     };
     let a = autoconfig(
         &p,
@@ -2373,4 +2376,60 @@ fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
         "changing shard 2 size must invalidate tune_key"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hybrid_attention_picks_longer_ctx_or_fewer_cpu_experts_on_16gb_gpu() {
+    let p = amd_16gb_desktop();
+    let full = GgufMeta {
+        arch: "qwen35moe".into(),
+        block_count: 40,
+        context_length: 262_144,
+        embedding_length: 2_048,
+        head_count: 16,
+        head_count_kv: 2,
+        key_length: 256,
+        value_length: 256,
+        expert_count: 128,
+        expert_bytes: 10_000 * 1_024 * 1_024,
+        file_mb: 12_633,
+        full_attention_interval: 0,
+        ..dense_12b()
+    };
+    let hybrid = GgufMeta {
+        full_attention_interval: 4,
+        ..full.clone()
+    };
+    assert_eq!(kv_mb(&hybrid, 32_768, KvType::Q8), 340);
+    assert_eq!(kv_mb(&hybrid, 32_768, KvType::Q4), 180);
+    assert_eq!(kv_mb(&full, 32_768, KvType::Q8), 1_360);
+
+    let hybrid_plan = autoconfig(
+        &p,
+        &hybrid,
+        Backend::Vulkan,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let full_plan = autoconfig(
+        &p,
+        &full,
+        Backend::Vulkan,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let hybrid_cpu = hybrid_plan.n_cpu_moe.unwrap_or(0);
+    let full_cpu = full_plan.n_cpu_moe.unwrap_or(0);
+    assert!(
+        hybrid_plan.ctx > full_plan.ctx || hybrid_cpu < full_cpu,
+        "expected hybrid plan ({:?}, ctx={}, cpu_moe={}) to improve over full-attn ({:?}, ctx={}, cpu_moe={})",
+        hybrid_plan.kv,
+        hybrid_plan.ctx,
+        hybrid_cpu,
+        full_plan.kv,
+        full_plan.ctx,
+        full_cpu
+    );
 }

@@ -104,7 +104,7 @@ pub(crate) async fn code_project_pick(
     #[cfg(mobile)]
     {
         let _ = app;
-        Err(attach::NO_PICKER.into())
+        Err(crate::attach::NO_PICKER.into())
     }
 }
 

@@ -515,14 +515,32 @@ fn run_on_board(
 }
 
 impl RunResult {
+    /// Returns the failure detail when a run failed or exhausted code verification.
+    pub fn failure_reason(&self) -> Option<&str> {
+        if !self.error.is_empty() {
+            Some(self.error.as_str())
+        } else if let Some(reason) = nyx_core::work_chat::verification_exhausted_reason(&self.stop)
+        {
+            Some(if reason.is_empty() {
+                "verification failed"
+            } else {
+                reason
+            })
+        } else if self.stop == "error" {
+            Some("")
+        } else {
+            None
+        }
+    }
+
     pub fn failed(&self) -> bool {
-        self.stop == "error" || !self.error.is_empty()
+        self.failure_reason().is_some()
     }
 }
 
 fn settle(a: Automation, result: &RunResult) -> Automation {
-    if result.failed() {
-        nyx_core::mark_automation_failed(a, &result.error)
+    if let Some(reason) = result.failure_reason() {
+        nyx_core::mark_automation_failed(a, reason)
     } else {
         nyx_core::mark_automation_ok(a, result.delivery)
     }
@@ -1792,5 +1810,33 @@ mod tests {
         assert_eq!(status, BoardStatus::FollowUp);
         assert_eq!(marks(), marked(4, 2));
         assert_eq!(card_origin(&dir, &mine), RunOrigin::Window);
+    }
+
+    #[test]
+    fn exhausted_verification_stop_marks_run_result_and_automation_failed() {
+        let dir = temp_dir("exhausted-fail");
+        let list = add(&dir, "every day at 7am check build", tuesday_8am()).expect("a");
+        let job = nyx_core::mark_automation_ran(list[0].clone(), 5_000);
+        let result = RunResult {
+            text: "NOT VERIFIED: cargo test still failing after 3 attempts".into(),
+            error: String::new(),
+            stop: "verification_exhausted:Verification failed after 3 attempts (`cargo test`)."
+                .into(),
+            delivery: nyx_core::Delivery::Lost,
+        };
+        assert!(result.failed());
+        assert_eq!(
+            result.failure_reason(),
+            Some("Verification failed after 3 attempts (`cargo test`).")
+        );
+        let settled = settle(job, &result);
+        let health = rows(&[settled], tuesday_8am())[0]
+            .health
+            .clone()
+            .expect("failed health summary");
+        assert!(
+            health.contains("Verification failed after 3 attempts (`cargo test`)."),
+            "{health}"
+        );
     }
 }
