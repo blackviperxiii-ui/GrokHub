@@ -169,16 +169,6 @@ fn multi_agent_effort_is_four_agents_unless_a_granted_flagship_turn_climbs_to_hi
         effort("plan", Spend::default()),
         (Some("high".to_string()), Some("multi_agent:16".to_string()))
     );
-    let granted = Spend {
-        grants: vec!["premium:grok-4.20-multi-agent+agents16".into()],
-        ..Spend::default()
-    };
-    assert_eq!(
-        effort("plan", granted.clone()),
-        (Some("high".to_string()), Some("multi_agent:16".to_string()))
-    );
-    // The grant alone doesn't lift an everyday turn.
-    assert_eq!(effort("chat:default", granted), four);
     // Any other model keeps the ladder's effort.
     let r = Router::choose(
         &ask("plan", "grok-4.7", 0),

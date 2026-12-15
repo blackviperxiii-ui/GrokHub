@@ -96,10 +96,15 @@ fn an_offline_turn_with_no_local_model_resumes_with_the_reconnect_note() {
 }
 
 #[test]
-fn a_budget_pause_or_other_failure_is_not_a_wait() {
+fn non_wait_failure_does_not_open_a_wait_card() {
     let (_g, dir) = fresh("not-a-wait");
-    let budget = *nyx_agent::route::budget::BUDGET_PAUSE_MSG;
-    assert!(!turn_failed(&dir.0, "chat-1", "hi", budget, NOW));
+    assert!(!turn_failed(
+        &dir.0,
+        "chat-1",
+        "hi",
+        "daily plan limit reached",
+        NOW
+    ));
     assert!(!turn_failed(
         &dir.0,
         "chat-1",

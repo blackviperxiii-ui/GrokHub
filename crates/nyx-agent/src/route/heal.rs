@@ -60,10 +60,7 @@ pub(super) fn candidates<'a>(
                 profiles,
                 id,
                 Fit::default(),
-                &super::spend::Spend {
-                    settings: super::spend::spend_settings(),
-                    ..Default::default()
-                },
+                &super::spend::Spend::default(),
                 now_ms,
             )
         })

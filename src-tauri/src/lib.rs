@@ -1713,14 +1713,13 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The budget card over the chat box, if one is up: 80% of the week, the
-/// ask at 100% or the upgrade nudge.
+/// The upgrade nudge card over the chat box, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the budget card.
+/// A click on the upgrade nudge card.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
@@ -1731,8 +1730,7 @@ async fn answer_budget_card(
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: this week's spend against the cap and the nudge's facts,
-/// for the budget card.
+/// Every minute: checks the upgrade nudge's facts for the budget card.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
@@ -5662,12 +5660,10 @@ pub fn run() {
             commands::models::openrouter_sign_in_status,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
-            commands::models::save_ai_spend,
             commands::models::bench_ai_model,
             commands::models::unbench_ai_model,
             commands::models::save_web_search,
             commands::models::save_brave_key,
-            commands::models::revoke_ai_premium,
             commands::models::get_local_ai,
             commands::models::rescan_local_ai,
             commands::models::save_local_ai,

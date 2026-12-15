@@ -1,9 +1,9 @@
-// The router's budget card over the chat box: 80% of the week, the ask at
-// 100% and the upgrade nudge. Click only; nothing answers it on its own.
+// The router's upgrade nudge card over the chat box. Click only; nothing
+// answers it on its own.
 import { call } from "./transport";
 
 export interface BudgetCardData {
-  key: "eighty" | "ask" | "nudge";
+  key: "nudge";
   eyebrow: string;
   title: string;
   note: string;
@@ -13,8 +13,6 @@ export interface BudgetCardData {
 
 export interface BudgetAnswered {
   status: string;
-  /** Change cap: Settings opens. */
-  openAiModels: boolean;
   /** The nudge's Details, shown in place. */
   details: string | null;
 }

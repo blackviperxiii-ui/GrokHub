@@ -4439,7 +4439,7 @@ function ChatInner({
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
       ) : null}
-      {!remote && <BudgetCard busy={busy} onOpenSettings={onOpenSettings} />}
+      {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}

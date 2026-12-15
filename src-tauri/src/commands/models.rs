@@ -119,21 +119,6 @@ pub(crate) async fn remove_ai_provider(
 }
 
 #[tauri::command]
-pub(crate) async fn save_ai_spend(
-    state: State<'_, ShellState>,
-    cap: u32,
-    ceiling: u32,
-) -> Result<ai_models::AiModelsView, String> {
-    capabilities::needs(capabilities::current().local_ai, "AI models")?;
-    let dir = state.config_dir.clone();
-    off_main(move || {
-        ai_models::save_spend(&dir, cap, ceiling)?;
-        Ok::<_, String>(ai_models::view(&dir, "Saved."))
-    })
-    .await?
-}
-
-#[tauri::command]
 pub(crate) async fn bench_ai_model(
     state: State<'_, ShellState>,
     target: String,
@@ -178,16 +163,6 @@ pub(crate) async fn save_brave_key(
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
     off_main(move || ai_models::save_brave_key(&dir, &key)).await?
-}
-
-#[tauri::command]
-pub(crate) async fn revoke_ai_premium(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<ai_models::AiModelsView, String> {
-    capabilities::needs(capabilities::current().local_ai, "AI models")?;
-    let dir = state.config_dir.clone();
-    off_main(move || ai_models::revoke_premium(&dir, &id)).await?
 }
 
 #[tauri::command]

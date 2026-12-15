@@ -391,13 +391,6 @@ const EMPTY_LEARNED = {
 };
 const EMPTY_AI_MODELS = {
   providers: [],
-  spend: {
-    weeklyCapUsd: 0,
-    priceCeilingUsdPerM: 15,
-    caps: [0, 5, 10, 25, 50, 100],
-    ceilings: [5, 15, 30, 60],
-  },
-  premium: [],
   benched: [],
   table: [],
   tableBuiltAt: 0,
@@ -856,10 +849,8 @@ export function initScript(theme = "ops-dark") {
         case "add_ai_provider":
         case "allow_ai_provider":
         case "remove_ai_provider":
-        case "save_ai_spend":
         case "save_web_search":
         case "save_brave_key":
-        case "revoke_ai_premium":
           return fix.aiModels;
         case "get_local_ai":
         case "save_local_ai":

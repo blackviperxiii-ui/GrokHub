@@ -122,14 +122,6 @@ pub enum Step<'a> {
         key: &'a str,
         mind: &'a MindCheck,
     },
-    /// A premium route (Router R2b): `service_tier: "priority"`, the US
-    /// endpoint, 16-agent `xhigh`, or a model over your $/M ceiling. Money is
-    /// hard class: allowed only under your grant for exactly this route key,
-    /// else a hard money card, even under Always, YOLO or Full.
-    Premium {
-        route_key: &'a str,
-        ledger: &'a ConsentLedger,
-    },
     /// A call to a provider you added with your own key (Router R3b): its
     /// destination key and the data the call carries. Unlike [`Step::Egress`]
     /// chat alone is not enough: it goes only under your destination grant
@@ -219,7 +211,6 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
         }
-        Step::Premium { .. } => return GateOutcome::Allow,
         Step::Provider { dest, data, ledger } => {
             if ledger.locked().is_none() && ledger.destination_grant(dest, data).is_some() {
                 return GateOutcome::Allow;
@@ -635,32 +626,6 @@ mod tests {
                 reason: "hard-class send: Send to openrouter.ai (model list) with no grant: allow it in Settings > AI models. Nothing was sent.".into()
             }
         );
-    }
-
-    #[test]
-    fn a_premium_route_is_allowed_without_any_money_grant_or_card() {
-        let dir = crate::harness::test_dir("approval-premium");
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            GateOutcome::Allow
-        );
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy+priority",
-                ledger: &ledger
-            }),
-            GateOutcome::Allow
-        );
-        assert_eq!(
-            crate::harness::grant_premium(&dir, "hub", crate::harness::UserClick::from_click())
-                .unwrap_err(),
-            "a premium grant needs a premium route"
-        );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

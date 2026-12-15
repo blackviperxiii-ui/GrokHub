@@ -9,8 +9,6 @@ const api = vi.hoisted(() => ({
   addAiProvider: vi.fn<(baseUrl: string, key: string) => Promise<AiModelsView>>(),
   allowAiProvider: vi.fn<(id: string) => Promise<AiModelsView>>(),
   removeAiProvider: vi.fn<(id: string) => Promise<AiModelsView>>(),
-  saveAiSpend: vi.fn<(cap: number, ceiling: number) => Promise<AiModelsView>>(),
-  revokeAiPremium: vi.fn<(id: string) => Promise<AiModelsView>>(),
   unbenchAiModel: vi.fn<(id: string) => Promise<AiModelsView>>(),
   saveWebSearch: vi.fn<
     (backend: string, searxngUrl: string, openrouterWebSearch?: boolean) => Promise<AiModelsView>
@@ -57,8 +55,6 @@ function later<T>() {
 
 const EMPTY: AiModelsView = {
   providers: [],
-  spend: {},
-  premium: [],
   benched: [],
   table: [],
   tableBuiltAt: 0,
@@ -262,11 +258,11 @@ describe("AiModels", () => {
     expect(screen.queryByRole("button", { name: "Allow openrouter.ai" })).toBeNull();
   });
 
-  it("never renders Spend limits or Paid upgrades gates even when legacy grants are returned", async () => {
+  it("never renders Spend limits or Paid upgrades gates even with extra legacy fields", async () => {
     api.getAiModels.mockResolvedValue({
       ...EMPTY,
       premium: [{ id: "g-1", label: "Use a premium model at priority speed" }],
-    });
+    } as AiModelsView);
     render(<AiModels />);
     expect(await screen.findByText("No other providers yet.")).toBeVisible();
     expect(screen.queryByRole("heading", { name: "Spend limits" })).toBeNull();

@@ -742,8 +742,6 @@ pub struct Route {
     pub cost_class: CostClass,
     /// The plain model when the Fast variant was swapped in (the episode keeps this one).
     pub base: Option<String>,
-    /// A premium route this call wanted but you haven't approved: the cabin asks once.
-    pub premium_ask: Option<String>,
     /// Legacy field: Order 0.099 never parks a confirm card. Failures use
     /// `no_route` plus a clear pause reason instead.
     pub needs_confirm: Option<String>,
@@ -771,7 +769,6 @@ fn why_clause(plain: &str, rules: &[String]) -> String {
         "E5",
         "DE1",
         "DE2",
-        "DE3",
         "steer:harder",
         "steer:quicker",
         "d<0.3",
@@ -806,7 +803,6 @@ fn why_clause(plain: &str, rules: &[String]) -> String {
         Some("E5") => format!("{plain}, which never runs below High"),
         Some("DE1") => "the last steps went cleanly".into(),
         Some("DE2") => "this task has gone well at this level before".into(),
-        Some("DE3") => "most of the budget is used".into(),
         Some("steer:harder") => "you asked it to think hard".into(),
         Some("steer:quicker") => "you asked to keep it quick".into(),
         Some("d<0.3") => format!("{plain}, and this looks routine"),
@@ -2615,7 +2611,6 @@ impl Router {
             _ => provider,
         };
         let gb = provider == live::PROVIDER_GROK_BUILD;
-        let premium_ask: Option<String> = None;
         // The Fast variant goes only under the latency policy, and only on a
         // Grok Build sign-in (or Grok Build's own path): Grok 4.7 Fast isn't on
         // the public API, so a plain API key never gets it.
@@ -2813,7 +2808,6 @@ impl Router {
             replaced: chosen.replaced,
             cost_class,
             base,
-            premium_ask,
             needs_confirm: None,
         }
     }

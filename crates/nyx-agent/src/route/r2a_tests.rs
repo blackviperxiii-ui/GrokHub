@@ -324,10 +324,7 @@ fn fallback_never_picks_a_route_that_is_not_included() {
         ),
         ("grok-4.5", "key:keep", None)
     );
-    assert_eq!(
-        (r.cost_class, r.premium_ask.as_deref()),
-        (CostClass::Included, None)
-    );
+    assert_eq!(r.cost_class, CostClass::Included);
     // A $75/M model is in Auto's pool and chosen with no ask card.
     keyed
         .models
@@ -345,12 +342,8 @@ fn fallback_never_picks_a_route_that_is_not_included() {
         NOW,
     );
     assert_eq!(
-        (
-            r.model.as_str(),
-            r.rule_ids[0].as_str(),
-            r.premium_ask.clone()
-        ),
-        ("grok-4.5", "key:keep", None)
+        (r.model.as_str(), r.rule_ids[0].as_str()),
+        ("grok-4.5", "key:keep")
     );
     // No sign-in: nothing native is included, the call keeps its own model.
     keyed.entitlement.credential = Credential::None;
@@ -465,7 +458,6 @@ fn a_replan_steps_up_one_model_for_the_call_and_the_episode_drops_back_after() {
         "{:?}",
         up.rule_ids
     );
-    assert!(up.premium_ask.is_none(), "no prompt");
     // The episode's own model never moved, so the next plain call is back on it.
     i.pick = None;
     assert_eq!(

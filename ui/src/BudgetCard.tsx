@@ -7,9 +7,9 @@ import { answerBudgetCard, budgetCard, type BudgetCardData } from "./spendApi";
 /** How often an idle chat looks for a new budget card. */
 const LOOK_MS = 60_000;
 
-/** The budget card over the chat box. It looks when the chat goes idle and
- * once a minute; a chat that paused at 100% raises the ask at its next look. */
-export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSettings: () => void }) {
+/** The upgrade nudge card over the chat box. It looks when the chat goes idle and
+ * once a minute. */
+export function BudgetCard({ busy }: { busy: boolean }) {
   const [card, setCard] = useState<BudgetCardData | null>(null);
   const [said, setSaid] = useState<string | null>(null);
   const [details, setDetails] = useState<string | null>(null);
@@ -42,7 +42,6 @@ export function BudgetCard({ busy, onOpenSettings }: { busy: boolean; onOpenSett
     try {
       const done = await answerBudgetCard(card.key, primary);
       setCard(null);
-      if (done.openAiModels) onOpenSettings();
       setDetails(done.details);
       setSaid(done.status || null);
     } catch (err) {

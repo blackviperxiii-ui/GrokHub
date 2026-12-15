@@ -2051,7 +2051,7 @@ mod tests {
             "pulse_done_undo",
             "pulse_done_stop",
             "set_pulse_auto_pause",
-            // Provider keys, grants and spend limits stay on the computer.
+            // Provider keys and grants stay on the computer.
             "get_ai_models",
             "add_ai_provider",
             "start_openrouter_sign_in",
@@ -2060,12 +2060,10 @@ mod tests {
             "openrouter_sign_in_status",
             "allow_ai_provider",
             "remove_ai_provider",
-            "save_ai_spend",
             "bench_ai_model",
             "unbench_ai_model",
             "save_web_search",
             "save_brave_key",
-            "revoke_ai_premium",
             "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
