@@ -195,6 +195,21 @@ export function Mods() {
   const [opened, setOpened] = useState<ModRow | null>(null);
   const install = useInstall();
   const ask = useRef(0);
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  function openMod(m: ModRow) {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setOpened(m);
+  }
+
+  function closeMod() {
+    setOpened(null);
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (opener?.isConnected) {
+      queueMicrotask(() => opener.focus({ preventScroll: true }));
+    }
+  }
 
   function loadRail() {
     modsGames().then(
@@ -408,7 +423,7 @@ export function Mods() {
                     className={opened ? "mods-browse has-drawer" : "mods-browse"}
                     // Escape closes the drawer from the list or from inside it.
                     onKeyDown={(e) => {
-                      if (e.key === "Escape" && opened) setOpened(null);
+                      if (e.key === "Escape" && opened) closeMod();
                     }}
                   >
                     <div>
@@ -418,7 +433,7 @@ export function Mods() {
                     {page && page.mods.length > 0 && (
                       <ul className="mods-list" aria-label="Mods">
                         {page.mods.map((m) => (
-                          <Row key={m.id} mod={m} open={m.id === opened?.id} onView={() => setOpened(m)} />
+                          <Row key={m.id} mod={m} open={m.id === opened?.id} onView={() => openMod(m)} />
                         ))}
                       </ul>
                     )}
@@ -444,7 +459,7 @@ export function Mods() {
                         mod={opened}
                         offline={view.offline}
                         install={install}
-                        onClose={() => setOpened(null)}
+                        onClose={closeMod}
                       />
                     )}
                   </div>

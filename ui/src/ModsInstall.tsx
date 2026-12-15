@@ -133,7 +133,11 @@ function pointer(e: MouseEvent) {
 /** The sheet: every file it adds, replaces, deletes or puts back. */
 export function InstallSheet({ install }: { install: Install }) {
   const box = useRef<HTMLDivElement | null>(null);
+  const [keyHint, setKeyHint] = useState(false);
   const sheet = install.step?.kind === "ready" ? install.step.sheet : null;
+  useEffect(() => {
+    setKeyHint(false);
+  }, [sheet?.token]);
   useModalFocus(box, sheet !== null);
   if (!sheet) return null;
   return (
@@ -171,10 +175,22 @@ export function InstallSheet({ install }: { install: Install }) {
             {n}
           </p>
         ))}
+        {keyHint && (
+          <p className="note" role="status">
+            Click or tap this button to confirm. Keys can't approve changes to game files.
+          </p>
+        )}
         <div className="first-run-foot">
           <button
             type="button"
-            onClick={(e) => pointer(e) && install.confirm(sheet)}
+            onClick={(e) => {
+              if (pointer(e)) {
+                setKeyHint(false);
+                void install.confirm(sheet);
+              } else {
+                setKeyHint(true);
+              }
+            }}
           >
             {sheet.primary}
           </button>
@@ -507,10 +523,16 @@ export function ModDrawerPanel({
     };
   }, [game.id, source, mod.id, mod.summary, key]);
   const drawer = got?.key === key ? got.drawer : null;
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+  }, [mod.id]);
   return (
     <aside className="card mods-drawer" aria-label={`${mod.name} details`}>
       <div className="mods-head">
-        <h3>{mod.name}</h3>
+        <h3 ref={headingRef} tabIndex={-1}>
+          {mod.name}
+        </h3>
         <button type="button" className="quiet" onClick={onClose}>
           Close
         </button>

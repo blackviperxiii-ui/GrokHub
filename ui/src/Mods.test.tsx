@@ -286,21 +286,29 @@ describe("Mods", () => {
     expect(screen.queryByText(/Couldn't read the games/)).not.toBeInTheDocument();
   });
 
-  it("puts the drawer beside the list, closes it with Escape and when the source changes", async () => {
+  it("puts the drawer beside the list, focuses its heading, restores focus on Escape and Close, and closes when the source changes", async () => {
     const user = userEvent.setup();
     install.modsFiles.mockResolvedValue(DRAWER);
     const { container } = render(<Mods />);
     const list = within(await screen.findByRole("list", { name: "Mods" }));
     expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse");
-    await user.click(list.getAllByRole("button", { name: "View" })[0]);
-    await screen.findByRole("complementary", { name: "Sodium details" });
+    const viewBtn = list.getAllByRole("button", { name: "View" })[0];
+    await user.click(viewBtn);
+    const drawer = await screen.findByRole("complementary", { name: "Sodium details" });
+    expect(drawer.contains(document.activeElement)).toBe(true);
     expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse has-drawer");
     expect(container.querySelector(".mods-browse")?.getAttribute("style")).toBeNull();
-    expect(list.getAllByRole("button", { name: "View" })[0]).toHaveAttribute("aria-expanded", "true");
+    expect(viewBtn).toHaveAttribute("aria-expanded", "true");
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
     expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse");
-    await user.click(list.getAllByRole("button", { name: "View" })[0]);
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
+    await user.click(viewBtn);
+    const reopened = await screen.findByRole("complementary", { name: "Sodium details" });
+    await user.click(within(reopened).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
+    await user.click(viewBtn);
     await screen.findByRole("complementary", { name: "Sodium details" });
     await user.click(within(screen.getByRole("group", { name: "Source" })).getByRole("button", { name: "CurseForge" }));
     expect(screen.queryByRole("complementary", { name: "Sodium details" })).not.toBeInTheDocument();
