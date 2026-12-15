@@ -110,7 +110,7 @@ function ModIcon({ iconUrl }: { iconUrl: string | null }) {
 
 /** One mod row: name, author, summary, counts, Open page, and View, which
  * opens its drawer with the files to install. */
-function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: () => void }) {
+function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: (opener: HTMLElement) => void }) {
   const link = useOpenUrl(mod.pageUrl);
   return (
     <li className="mods-row card" aria-current={open || undefined}>
@@ -128,7 +128,7 @@ function Row({ mod, open, onView }: { mod: ModRow; open: boolean; onView: () => 
         <button type="button" onClick={() => void link.open()}>
           Open page
         </button>
-        <button type="button" aria-expanded={open} onClick={onView}>
+        <button type="button" aria-expanded={open} onClick={(e) => onView(e.currentTarget)}>
           View
         </button>
       </div>
@@ -197,8 +197,8 @@ export function Mods() {
   const ask = useRef(0);
   const openerRef = useRef<HTMLElement | null>(null);
 
-  function openMod(m: ModRow) {
-    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  function openMod(m: ModRow, opener: HTMLElement) {
+    openerRef.current = opener;
     setOpened(m);
   }
 
@@ -433,7 +433,7 @@ export function Mods() {
                     {page && page.mods.length > 0 && (
                       <ul className="mods-list" aria-label="Mods">
                         {page.mods.map((m) => (
-                          <Row key={m.id} mod={m} open={m.id === opened?.id} onView={() => openMod(m)} />
+                          <Row key={m.id} mod={m} open={m.id === opened?.id} onView={(el) => openMod(m, el)} />
                         ))}
                       </ul>
                     )}

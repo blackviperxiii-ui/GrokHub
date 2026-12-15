@@ -295,7 +295,7 @@ describe("Mods", () => {
     const viewBtn = list.getAllByRole("button", { name: "View" })[0];
     await user.click(viewBtn);
     const drawer = await screen.findByRole("complementary", { name: "Sodium details" });
-    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(within(drawer).getByRole("heading", { name: "Sodium", level: 3 }));
     expect(container.querySelector(".mods-browse")?.className).toBe("mods-browse has-drawer");
     expect(container.querySelector(".mods-browse")?.getAttribute("style")).toBeNull();
     expect(viewBtn).toHaveAttribute("aria-expanded", "true");

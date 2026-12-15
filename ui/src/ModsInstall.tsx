@@ -133,11 +133,9 @@ function pointer(e: MouseEvent) {
 /** The sheet: every file it adds, replaces, deletes or puts back. */
 export function InstallSheet({ install }: { install: Install }) {
   const box = useRef<HTMLDivElement | null>(null);
-  const [keyHint, setKeyHint] = useState(false);
+  const [hintToken, setHintToken] = useState<number | null>(null);
   const sheet = install.step?.kind === "ready" ? install.step.sheet : null;
-  useEffect(() => {
-    setKeyHint(false);
-  }, [sheet?.token]);
+  const keyHint = sheet !== null && hintToken === sheet.token;
   useModalFocus(box, sheet !== null);
   if (!sheet) return null;
   return (
@@ -149,7 +147,10 @@ export function InstallSheet({ install }: { install: Install }) {
         aria-modal="true"
         aria-labelledby="mods-sheet-title"
         onKeyDown={(e) => {
-          if (e.key === "Escape") install.cancel(sheet);
+          if (e.key === "Escape") {
+            setHintToken(null);
+            install.cancel(sheet);
+          }
         }}
       >
         <h2 id="mods-sheet-title">{sheet.title}</h2>
@@ -185,10 +186,10 @@ export function InstallSheet({ install }: { install: Install }) {
             type="button"
             onClick={(e) => {
               if (pointer(e)) {
-                setKeyHint(false);
+                setHintToken(null);
                 void install.confirm(sheet);
               } else {
-                setKeyHint(true);
+                setHintToken(sheet.token);
               }
             }}
           >
@@ -197,7 +198,10 @@ export function InstallSheet({ install }: { install: Install }) {
           <button
             type="button"
             className="quiet"
-            onClick={() => install.cancel(sheet)}
+            onClick={() => {
+              setHintToken(null);
+              void install.cancel(sheet);
+            }}
           >
             Cancel
           </button>

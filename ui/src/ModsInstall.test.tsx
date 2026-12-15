@@ -205,10 +205,12 @@ describe("the install sheet", () => {
     expect(inst.modsConfirm).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
+    inst.modsPlanInstall.mockResolvedValueOnce({ ...INSTALL_SHEET, token: 8 });
     await user.click(files.getByRole("button", { name: "Install" }));
     const nextSheet = within(await screen.findByRole("dialog"));
+    expect(nextSheet.queryByRole("status")).not.toBeInTheDocument();
     fireEvent.click(nextSheet.getByRole("button", { name: "Install" }), { detail: 1 });
-    await waitFor(() => expect(inst.modsConfirm).toHaveBeenCalledWith(7));
+    await waitFor(() => expect(inst.modsConfirm).toHaveBeenCalledWith(8));
   });
 
   it("a browser file opens the site and waits for the download", async () => {
