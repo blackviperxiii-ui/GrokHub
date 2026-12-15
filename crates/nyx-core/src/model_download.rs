@@ -1981,39 +1981,39 @@ mod tests {
     #[test]
     fn a_masked_hash_with_a_catalog_pin_is_the_checksum_and_the_download_is_verified() {
         assert_eq!(STARS.len(), 64);
-        let phi =
-            *crate::local_setup::model_by_id("microsoft-phi4-mini-3.8b-heretic-q4_k_m").unwrap();
-        let pin = "bcab8b877bfe32f7dc5df11ac36b733d37c91f5855d51ed2c96afa37bd30c49a";
-        assert_eq!(phi.sha256, pin);
-        assert!(phi.parts.is_empty());
-        assert_eq!(
-            sha256_lookup(phi.repo, phi.file, &mut |_| {
-                Ok((masked_tree(phi.file), None))
-            })
-            .as_deref(),
-            Ok(pin)
-        );
-        let bare = format!(r#"[{{"type":"file","path":"{}"}}]"#, phi.file);
-        assert_eq!(
-            sha256_lookup(phi.repo, phi.file, &mut |_| Ok((bare.clone(), None))).as_deref(),
-            Ok(pin)
-        );
-        let granite = crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
-        let gpin = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be";
-        assert_eq!(granite.sha256, gpin);
+        let granite =
+            *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
+        let pin = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be";
+        assert_eq!(granite.sha256, pin);
+        assert!(granite.parts.is_empty());
         assert_eq!(
             sha256_lookup(granite.repo, granite.file, &mut |_| {
                 Ok((masked_tree(granite.file), None))
             })
             .as_deref(),
-            Ok(gpin)
+            Ok(pin)
+        );
+        let bare = format!(r#"[{{"type":"file","path":"{}"}}]"#, granite.file);
+        assert_eq!(
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((bare.clone(), None))).as_deref(),
+            Ok(pin)
+        );
+        let bolt = crate::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
+            .unwrap();
+        let bpin = bolt.sha256;
+        assert_eq!(
+            sha256_lookup(bolt.repo, bolt.file, &mut |_| {
+                Ok((masked_tree(bolt.file), None))
+            })
+            .as_deref(),
+            Ok(bpin)
         );
         // The path is not in the listing, so the catalog pin is not a checksum.
         assert_eq!(
-            sha256_lookup(phi.repo, phi.file, &mut |_| Ok(("[]".into(), None))),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok(("[]".into(), None))),
             Err(format!(
                 "Hugging Face lists no checksum for {} in {}.",
-                phi.file, phi.repo
+                granite.file, granite.repo
             ))
         );
 
@@ -2047,21 +2047,21 @@ mod tests {
 
         // The shell's lookup has no extra pin argument: the catalog supplies it,
         // the stand-in bytes are not that file, and verify rejects them.
-        let dir = tmp("phi-mask");
+        let dir = tmp("granite-mask");
         let srv = TreeFetch {
-            tree: masked_tree(phi.file),
+            tree: masked_tree(granite.file),
             opens: Mutex::new(0),
             lookup: |repo: &str, file: &str, tree: String| {
                 sha256_lookup(repo, file, &mut |_| Ok((tree.clone(), None)))
             },
         };
         let mut seen = Vec::new();
-        let out = download(&dir, &phi, &srv, &Control::default(), &mut |p| seen.push(p));
+        let out = download(&dir, &granite, &srv, &Control::default(), &mut |p| seen.push(p));
         assert_eq!(out, Outcome::BadChecksum);
         assert!(seen.contains(&Progress::Verifying));
         assert_eq!(*srv.opens.lock().unwrap(), 1);
-        assert!(!dir.join(phi.file).exists());
-        assert!(partial_bytes(&dir, &phi).is_none());
+        assert!(!dir.join(granite.file).exists());
+        assert!(partial_bytes(&dir, &granite).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2099,25 +2099,26 @@ mod tests {
 
     #[test]
     fn a_real_listed_hash_that_disagrees_with_the_pin_still_refuses() {
-        let phi =
-            *crate::local_setup::model_by_id("microsoft-phi4-mini-3.8b-heretic-q4_k_m").unwrap();
+        let granite =
+            *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
         let listed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert_ne!(listed, phi.sha256);
+        assert_ne!(listed, granite.sha256);
         let tree = format!(
             r#"[{{"path":"{}","lfs":{{"oid":"{listed}"}},"xetHash":"{STARS}"}}]"#,
-            phi.file
+            granite.file
         );
         assert_eq!(
-            sha256_lookup(phi.repo, phi.file, &mut |_| Ok((tree.clone(), None))).as_deref(),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((tree.clone(), None))).as_deref(),
             Ok(listed)
         );
         let xet = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let xet_tree = format!(
             r#"[{{"path":"{}","lfs":{{"oid":"{STARS}"}},"xetHash":"{xet}"}}]"#,
-            phi.file
+            granite.file
         );
         assert_eq!(
-            sha256_lookup(phi.repo, phi.file, &mut |_| Ok((xet_tree.clone(), None))).as_deref(),
+            sha256_lookup(granite.repo, granite.file, &mut |_| Ok((xet_tree.clone(), None)))
+                .as_deref(),
             Ok(xet)
         );
         let dir = tmp("real-drift");
@@ -2128,16 +2129,16 @@ mod tests {
                 sha256_lookup(repo, file, &mut |_| Ok((tree.clone(), None)))
             },
         };
-        let out = download(&dir, &phi, &srv, &Control::default(), &mut |_| {});
+        let out = download(&dir, &granite, &srv, &Control::default(), &mut |_| {});
         assert_eq!(
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: "Hugging Face now lists a different file for Microsoft Phi-4-mini 3.8B than the one Nyx Agent pinned, so it wasn't downloaded.".into(),
+                why: "Hugging Face now lists a different file for IBM Granite 4.2 3B than the one Nyx Agent pinned, so it wasn't downloaded.".into(),
             }
         );
         assert_eq!(*srv.opens.lock().unwrap(), 0);
-        assert!(partial_bytes(&dir, &phi).is_none());
+        assert!(partial_bytes(&dir, &granite).is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2536,6 +2537,34 @@ mod tests {
             installed_in(&dir, catalog).is_none(),
             "installed() must require complete() for sharded catalog models"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_removed_catalog_row_file_still_loads_via_installed_without_a_live_row() {
+        // AC-5: a GGUF left over from a curated-out catalog id stays loadable
+        // through installed()/path APIs even when model_by_id returns None.
+        let dir = tmp("installed-cut-row");
+        fs::create_dir_all(&dir).unwrap();
+        let file = "gemma-4-12B-it-abliterated-Q4_K.gguf";
+        let bytes = 42u64;
+        fs::write(dir.join(file), vec![7u8; bytes as usize]).unwrap();
+        let rec = Installed {
+            id: "gemma-4-12b-it-abliterated-q4_k".into(),
+            file: file.into(),
+            sha256: "aa".into(),
+            bytes,
+        };
+        fs::write(
+            dir.join(INSTALLED_FILE),
+            serde_json::to_string_pretty(&rec).unwrap(),
+        )
+        .unwrap();
+        assert!(crate::local_setup::model_by_id(&rec.id).is_none());
+        let loaded = installed(&dir).expect("cut-row install still resolves");
+        assert_eq!(loaded.id, rec.id);
+        assert_eq!(loaded.file, file);
+        assert_eq!(dir.join(&loaded.file).metadata().unwrap().len(), bytes);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -804,9 +804,9 @@ fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
         "Needs 51 GB of memory; this PC has 42 GB."
     );
 
-    // Qwen4 Uncensored needs b12969; Flash-Next only needs b12233.
+    // Engine new enough for Qwen4 MoE + Flash-Next; 12+48 GB clears mem floors.
     let mut pc_48 = gpu(&[12_288], 49_152);
-    pc_48.llama_build = Some(12_969);
+    pc_48.llama_build = Some(12_977);
     let picks_48 = score(&pc_48, local_models(), &BenchCache::new());
     let flash_48 = picks_48
         .iter()
@@ -821,7 +821,11 @@ fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
         .iter()
         .find(|p| p.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
         .expect("qwen4 uncensored present");
-    assert_ne!(uncensored.bucket, H, "{:?}", uncensored);
+    assert_ne!(
+        uncensored.bucket, H,
+        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b12977: {:?}",
+        uncensored
+    );
 }
 
 #[test]

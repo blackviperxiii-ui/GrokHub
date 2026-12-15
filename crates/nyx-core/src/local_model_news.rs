@@ -451,36 +451,41 @@ mod tests {
     }
 
     #[test]
-    fn a_24_gb_gpu_running_the_12b_is_offered_the_31b() {
+    fn a_24_gb_gpu_running_the_e4b_is_offered_the_26b() {
         let up = upgrade(
             &gpu(24_576),
-            "gemma-4-12b-it-abliterated-q4_k",
+            "gemma-4-e4b-it-abliterated-q4_k",
             &BenchCache::new(),
         )
         .unwrap();
-        assert_eq!(up.title(), "Gemma 4 31B fits this PC");
+        assert_eq!(up.title(), "Gemma 4 26B-A4B fits this PC");
         assert_eq!(
             up.body(),
-            "A bigger model than Gemma 4 12B for local tasks. 17.4 GB download. Fits in 24 GB of GPU memory, about 35 tok/s."
+            "A bigger model than Gemma 4 E4B for local tasks. 15.6 GB download. Fits in 24 GB of GPU memory, about 60 tok/s."
         );
         let card = up.card(5);
         assert!(is_upgrade_card(&card));
         assert_eq!(
             card.action,
             Some(crate::UpdateAction::DeepLink {
-                href: "grokhub://local-model/gemma-4-31b-it-abliterated-q4_k".into()
+                href: "grokhub://local-model/gemma-4-26b-a4b-it-abliterated-q4_k".into()
             })
         );
         assert_eq!(
+            picker_link_id("grokhub://local-model/gemma-4-26b-a4b-it-abliterated-q4_k"),
+            Some("gemma-4-26b-a4b-it-abliterated-q4_k")
+        );
+        // Cut ids still parse as link text, but are not in the curated catalog.
+        assert_eq!(
             picker_link_id("grokhub://local-model/gemma-4-31b-it-abliterated-q4_k"),
-            Some("gemma-4-31b-it-abliterated-q4_k")
+            None
         );
         assert_eq!(picker_link_id("grokhub://local-model/not-a-model"), None);
     }
 
     #[test]
     fn no_upgrade_when_nothing_bigger_fits_or_nothing_is_installed() {
-        // 8 GB: the 12B and up need more GPU memory, the E4B is already running.
+        // 8 GB: the 26B needs more GPU memory, the E4B is already running.
         assert_eq!(
             upgrade(
                 &gpu(8_192),
@@ -489,11 +494,11 @@ mod tests {
             ),
             None
         );
-        // Already on the biggest.
+        // Already on the biggest standard chat model.
         assert_eq!(
             upgrade(
                 &gpu(24_576),
-                "gemma-4-31b-it-abliterated-q4_k",
+                "gemma-4-26b-a4b-it-abliterated-q4_k",
                 &BenchCache::new()
             ),
             None
@@ -691,7 +696,7 @@ mod tests {
         let up = || {
             upgrade(
                 &gpu(24_576),
-                "gemma-4-12b-it-abliterated-q4_k",
+                "gemma-4-e4b-it-abliterated-q4_k",
                 &BenchCache::new(),
             )
         };

@@ -832,13 +832,15 @@ mod optional_slow_tests {
 
     #[test]
     fn optional_models_carry_the_optional_note_in_every_slow_branch() {
-        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
         assert!(opt.optional);
         let expected_tail = crate::brand::filled(" Optional: {product} never picks it for you.");
 
         // Arm 1: `Some(min) if budget < min` -> `Bucket::Slow` with `{optional}` suffix.
-        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need 23_552 MB),
-        // while GPU budget = 6 GB (< min_budget.gpu 8_192 MB).
+        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need for a reduced run_mb),
+        // while GPU budget = 6 GB (< min_budget.gpu).
+        opt.run_mb = 20_000;
+        opt.min_budget.gpu = Some(8_192);
         let p_under_min = Profile {
             gpus_vram_mb: vec![6_144],
             unified: false,

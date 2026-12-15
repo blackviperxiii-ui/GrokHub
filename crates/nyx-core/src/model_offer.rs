@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     const SMALL: &str = "gemma-4-e4b-it-abliterated-q4_k";
-    const MID: &str = "gemma-4-12b-it-abliterated-q4_k";
+    const MID: &str = "gemma-4-e2b-it-abliterated-q4_k";
 
     fn m(id: &str) -> &'static LocalModel {
         ls::model_by_id(id).expect(id)
@@ -111,28 +111,26 @@ mod tests {
 
     #[test]
     fn a_better_coder_is_offered_best_first_over_the_one_on_disk() {
-        // Gemma 4 12B codes at 58, so the bar is 70.
+        // E2B codes at 38, so the bar is 50; curated coding rows lead.
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| x.id == MID);
         assert_eq!(
-            ids(&w[..3]),
+            ids(&w[..2]),
             [
                 "qwen3-coder-30b-a3b-heretic-q4_k_m",
                 "devstral-small2-24b-abliterated-q4_k_m",
-                "qwen3.6-35b-a3b-heretic-q4_k_m",
             ]
         );
         assert!(w
             .iter()
-            .all(|x| local_skills::skill(x, TaskKind::Code) >= 70));
+            .all(|x| local_skills::skill(x, TaskKind::Code) >= 50));
         assert!(!ids(&w).contains(&MID));
         assert!(!ids(&w).contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
-        // Three models code at 74: the lightest of them comes first.
-        let at74: Vec<_> = w
-            .iter()
-            .filter(|x| local_skills::skill(x, TaskKind::Code) == 74)
-            .map(|x| x.id)
-            .collect();
-        assert_eq!(at74[0], "openai-gpt-oss-20b-heretic-mxfp4_moe");
+        assert_eq!(
+            w.iter()
+                .find(|x| local_skills::skill(x, TaskKind::Code) == 90)
+                .map(|x| x.id),
+            Some("qwen3-coder-30b-a3b-heretic-q4_k_m")
+        );
     }
 
     #[test]
@@ -145,9 +143,9 @@ mod tests {
 
     #[test]
     fn nothing_is_offered_when_the_disk_already_has_a_strong_one() {
-        // Qwen 3.6 35B codes at 85; nothing in the catalog reaches 97.
+        // Coder codes at 90; nothing in the catalog reaches 102.
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| {
-            x.id == "qwen3.6-35b-a3b-heretic-q4_k_m"
+            x.id == "qwen3-coder-30b-a3b-heretic-q4_k_m"
         });
         assert!(w.is_empty(), "{:?}", ids(&w));
     }
@@ -156,14 +154,14 @@ mod tests {
     fn the_offer_is_the_best_one_that_fits_this_pc_well() {
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| x.id == MID);
         let rows = [
-            row("qwen3.6-35b-a3b-heretic-q4_k_m", Fit::No),
-            row("qwen3.8-27b-heretic-q4_k_m", Fit::Tight),
-            row("openai-gpt-oss-20b-heretic-mxfp4_moe", Fit::Yes),
-            row("gemma-4-31b-it-abliterated-q4_k", Fit::Yes),
+            row("qwen3-coder-30b-a3b-heretic-q4_k_m", Fit::No),
+            row("muse-glimmer-30b-heretic-q4_k_m", Fit::Tight),
+            row("devstral-small2-24b-abliterated-q4_k_m", Fit::Yes),
+            row("gemma-4-26b-a4b-it-abliterated-q4_k", Fit::Yes),
         ];
         assert_eq!(
             first_fitting(&w, &rows).map(|x| x.id),
-            Some("openai-gpt-oss-20b-heretic-mxfp4_moe")
+            Some("devstral-small2-24b-abliterated-q4_k_m")
         );
         assert_eq!(first_fitting(&w, &rows[..2]), None);
     }

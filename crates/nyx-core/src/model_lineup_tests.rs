@@ -32,7 +32,6 @@ fn id(s: &Slot) -> Option<&'static str> {
 const E2B: &str = "gemma-4-e2b-it-abliterated-q4_k";
 const E4B: &str = "gemma-4-e4b-it-abliterated-q4_k";
 const G26: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
-const G31: &str = "gemma-4-31b-it-abliterated-q4_k";
 
 #[test]
 fn an_8gb_gpu_gets_a_quick_model_an_everyday_one_a_step_up_and_pictures() {
@@ -97,16 +96,20 @@ fn the_queue_puts_the_everyday_model_first_and_each_draft_model_after_its_chat_m
 }
 
 #[test]
-fn a_big_gpu_runs_the_fast_moe_every_day_and_steps_up_to_the_31b() {
+fn a_big_gpu_runs_the_fast_moe_every_day_and_has_no_stronger_standard_step_up() {
     let p = pc(&[24_576], 65_536, 500_000);
     let l = lineup_for(&p, &[], None);
-    // Speed first: the 26B-A4B MoE (about 60 tok/s) is the everyday model,
-    // and the dense 31B (about 35 tok/s) is what hard tasks step up to.
+    // Speed first: the 26B-A4B MoE is the everyday model; curated optional
+    // rows above it never auto-lineup, so Performance stays empty.
     assert_eq!(
         id(slot(&l, Goal::Everyday)),
         Some("gemma-4-26b-a4b-it-abliterated-q4_k")
     );
-    assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
+    assert!(slot(&l, Goal::Performance).pick.is_none());
+    assert_eq!(
+        slot(&l, Goal::Performance).note,
+        "Everyday is already the strongest model that runs well here."
+    );
     let speed = slot(&l, Goal::Speed).pick.unwrap();
     assert!(speed.run_mb < slot(&l, Goal::Everyday).pick.unwrap().run_mb);
 }
@@ -212,15 +215,15 @@ fn named_pc(
 
 #[test]
 fn tier_fixtures_pick_literal_performance_and_video() {
-    // 16 GB AMD desktop: Everyday is the fast MoE; Performance steps up to 31B.
+    // 16 GB AMD desktop: Everyday is the fast MoE; no stronger standard step-up.
     let amd = named_pc(&[16_384], 65_536, "AMD Radeon RX 9070 XT", false, false);
     let l = lineup_for(&amd, &[], None);
     assert_eq!(id(slot(&l, Goal::Everyday)), Some(G26));
-    assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
+    assert!(slot(&l, Goal::Performance).pick.is_none());
     assert_eq!(id(slot(&l, Goal::Video)), Some("wan2.2-ti2v-5b-q4_k_m"));
     assert_eq!(
         l.reason,
-        "Picked Gemma 4 31B for AMD Radeon RX 9070 XT (16 GB VRAM)."
+        "Picked Gemma 4 26B-A4B for AMD Radeon RX 9070 XT (16 GB VRAM)."
     );
 
     // 8 GB NVIDIA: Everyday E4B, Performance MoE, video fits.
@@ -237,10 +240,11 @@ fn tier_fixtures_pick_literal_performance_and_video() {
     assert!(slot(&l, Goal::Video).pick.is_none());
     assert_eq!(slot(&l, Goal::Video).note, "No video model fits this PC.");
 
-    // Apple unified 32 GB: video + Performance use unified budget.
+    // Apple unified 32 GB: Everyday is already the 26B; no denser step-up.
     let apple = named_pc(&[], 32_768, "Apple GPU", false, true);
     let l = lineup_for(&apple, &[], None);
-    assert!(slot(&l, Goal::Performance).pick.is_some());
+    assert_eq!(id(slot(&l, Goal::Everyday)), Some(G26));
+    assert!(slot(&l, Goal::Performance).pick.is_none());
     assert_eq!(id(slot(&l, Goal::Video)), Some("wan2.2-ti2v-5b-q4_k_m"));
     assert!(l.reason.contains("Apple unified memory"), "{}", l.reason);
 }
@@ -249,7 +253,8 @@ fn tier_fixtures_pick_literal_performance_and_video() {
 fn amd_windows_video_fits_but_isnt_supported_yet() {
     let amd = named_pc(&[16_384], 65_536, "AMD Radeon RX 9070 XT", true, false);
     let l = lineup_for(&amd, &[], None);
-    assert_eq!(id(slot(&l, Goal::Performance)), Some(G31));
+    assert_eq!(id(slot(&l, Goal::Everyday)), Some(G26));
+    assert!(slot(&l, Goal::Performance).pick.is_none());
     assert!(slot(&l, Goal::Video).pick.is_none());
     assert_eq!(
         slot(&l, Goal::Video).note,
