@@ -2235,7 +2235,7 @@ async function main() {
         });
         const slots = await wd("POST", `${s}/elements`, {
           using: "css selector",
-          value: ".home .home-tile",
+          value: ".home .home-grid > .home-tile",
         });
         if (heading.length > 0 && slots.length === 3) return true;
         return null;
