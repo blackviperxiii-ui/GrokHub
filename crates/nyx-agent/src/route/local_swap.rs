@@ -63,6 +63,7 @@ impl RefLatch {
 thread_local! {
     static CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NON_CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEEP_PICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn latch_set(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>, on: bool) {
@@ -179,6 +180,33 @@ impl Drop for NonCodingOnlyGuard {
     fn drop(&mut self) {
         if self.0 {
             latch_release(&NON_CODING_ONLY);
+        }
+    }
+}
+
+/// A light chat turn the router sent to the loaded pick as it is
+/// (`route:light_chat_local`): it runs there, with no light start, battery or
+/// power-saving step down for it.
+pub fn keep_pick() -> bool {
+    latch_get(&KEEP_PICK)
+}
+
+/// Holds [`keep_pick`] for the turn; cleared when dropped.
+pub struct KeepPickGuard(bool);
+
+impl KeepPickGuard {
+    pub fn arm(on: bool) -> Self {
+        if on {
+            latch_arm(&KEEP_PICK);
+        }
+        Self(on)
+    }
+}
+
+impl Drop for KeepPickGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            latch_release(&KEEP_PICK);
         }
     }
 }
@@ -529,6 +557,9 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
 pub fn plan(n: Now<'_>) -> Plan {
     // Background work rides on what is loaded; it never swaps a model.
     if n.need == Need::Background && n.loaded.is_some() {
+        return Plan::Keep;
+    }
+    if keep_pick() && n.loaded == Some((n.home, None)) {
         return Plan::Keep;
     }
     let (target, stand_in) = target(&n);

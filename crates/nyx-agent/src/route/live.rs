@@ -2523,6 +2523,13 @@ pub fn stream_routed(
                 )));
             }
             let mut fleet_streamed = false;
+            let _keep_pick = super::local_swap::KeepPickGuard::arm(
+                active_decision
+                    .route
+                    .rule_ids
+                    .iter()
+                    .any(|r| r == super::ask::RULE_LIGHT_CHAT_LOCAL),
+            );
             let step_out =
                 super::local::serve_request_streaming(class, &sent, cancel, &mut |ev| match ev {
                     None => {
