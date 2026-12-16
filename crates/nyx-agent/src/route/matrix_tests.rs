@@ -19,7 +19,7 @@ use crate::harness::{grant_destination, test_dir, UserClick};
 const NOW: u64 = 1_000_000;
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
 
-struct Rt;
+pub(super) struct Rt;
 impl LocalRuntime for Rt {
     fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
         Ok(json!({ "label": l[0], "score": 0.9 }))
@@ -95,7 +95,7 @@ const GROK: &[&str] = &[
     "grok-code-fast-1",
 ];
 
-fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::PathBuf {
+pub(super) fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::PathBuf {
     let dir = test_dir(label);
     providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
     let mut reg = Registry::default();
@@ -142,20 +142,20 @@ fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::
 }
 
 /// One routed ask: the model, the effort and the rules that fired.
-struct Picked {
-    model: String,
+pub(super) struct Picked {
+    pub(super) model: String,
     effort: Option<String>,
-    rules: Vec<String>,
+    pub(super) rules: Vec<String>,
 }
 
 impl Picked {
-    fn has(&self, rule: &str) -> bool {
+    pub(super) fn has(&self, rule: &str) -> bool {
         self.rules.iter().any(|r| r == rule)
     }
 }
 
 /// Route `text` once in a fresh episode the accuracy guard leaves alone.
-fn pick(
+pub(super) fn pick(
     dir: &std::path::Path,
     grok: bool,
     label: &str,
