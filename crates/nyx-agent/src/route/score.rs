@@ -195,7 +195,8 @@ pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str>
 /// calls, the context window; this is the card's own word on top.)
 fn unmet_need(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
     let size = ctx.size?;
-    let caps = &rec.meta.card.caps;
+    let card = weighed_card(rec);
+    let caps = &card.caps;
     let needs = &size.needs;
     if needs.tools && caps.tools == Some(0) && rec.meta.tool_calling != Some(true) {
         return Some("score:need:tools");
@@ -215,7 +216,7 @@ fn unmet_need(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
     None
 }
 
-/// The card [`quality`] and [`speed`] weigh. A local model's registry card
+/// The card [`quality`], [`speed`] and [`unmet_need`] weigh. A local model's registry card
 /// now carries its catalog priors and bench speed for the hybrid router,
 /// but this scorer doesn't weigh them yet: a local card still scores as
 /// unknown, so local picks rank as they did before those scores existed.
