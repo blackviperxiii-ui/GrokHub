@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
   rescanLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   saveLocalAi: vi.fn<(config: LocalAiConfig) => Promise<LocalAiView>>(),
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
+  resetReasoningWherePref: vi.fn<() => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -450,6 +451,27 @@ describe("LocalAi", () => {
     expect(api.setLocalDynamic).toHaveBeenCalledWith(false);
     expect(await within(rows).findByRole("button", { name: "Turn on Dynamic" })).toBeInTheDocument();
     expect(rows).toHaveTextContent("Off: your pick answers every task.");
+  });
+
+  it("shows the saved online/offline preference and Reset clears it", async () => {
+    const v = {
+      ...PROFILES["16 GB GPU"],
+      reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
+    };
+    api.getLocalAi.mockResolvedValue(v);
+    api.resetReasoningWherePref.mockResolvedValue({
+      ...PROFILES["16 GB GPU"],
+      reasoningWhere: null,
+    });
+    render(<LocalAi />);
+    const group = await screen.findByRole("group", { name: "Reasoning preference" });
+    expect(group).toHaveTextContent("Saved choice: Offline");
+    await userEvent.click(within(group).getByRole("button", { name: "Reset" }));
+    expect(api.resetReasoningWherePref).toHaveBeenCalled();
+    expect(
+      await screen.findByText("Cleared the saved online/offline preference."),
+    ).toBeInTheDocument();
+    expect(group).toHaveTextContent("No saved online/offline choice");
   });
 
   it("turns Local AI off at once and pauses the tidy, without saving the page", async () => {

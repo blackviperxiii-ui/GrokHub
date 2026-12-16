@@ -344,6 +344,11 @@ pub enum UiEvent {
         cloud_model: Option<String>,
         prompt: String,
     },
+    /// Long-reasoning turn with both online and offline options and no saved preference.
+    ReasoningWhereConfirm {
+        id: String,
+        prompt: String,
+    },
 }
 
 /// One finding on a findings card.

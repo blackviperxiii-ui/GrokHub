@@ -222,6 +222,20 @@ pub(crate) async fn set_local_dynamic(
     off_main(move || local_ai::set_dynamic(&dir, on)).await?
 }
 
+/// Settings → Local AI → Reset the saved online/offline reasoning preference.
+#[tauri::command]
+pub(crate) async fn reset_reasoning_where_pref(
+    state: State<'_, ShellState>,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::route::prefs::clear_reasoning_where(&dir)?;
+        Ok(local_ai::refreshed(&dir))
+    })
+    .await?
+}
+
 /// Settings → Local AI → Use Local AI on this computer.
 #[tauri::command]
 pub(crate) async fn set_local_use(

@@ -11,6 +11,7 @@ src-tauri/src/commands/channels.rs:allow_email_sender # todo(io-batch-2): email 
 src-tauri/src/lib.rs:allow_routine # todo(io-batch-2): routine permission write
 src-tauri/src/lib.rs:answer_elicit # in-memory: delivers reply over oneshot channel
 src-tauri/src/lib.rs:answer_heavy_skill_confirm # in-memory: delivers confirmation to waiting run
+src-tauri/src/lib.rs:answer_reasoning_where_confirm # in-memory: delivers confirmation to waiting run
 src-tauri/src/lib.rs:answer_inbox # in-memory: resolves inbox prompt channel
 src-tauri/src/commands/memory.rs:apply_memory_raw_tidy # todo(io-batch-2): memory raw tidy file write
 src-tauri/src/lib.rs:apply_routine_fix # todo(io-batch-2): routine fix file write

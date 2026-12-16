@@ -965,6 +965,28 @@ pub struct LocalAiView {
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
+    /// Saved online/offline preference for long reasoning, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_where: Option<ReasoningWherePref>,
+}
+
+/// Saved online/offline preference shown on the Local AI page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningWherePref {
+    /// `online` or `offline`.
+    #[serde(rename = "where")]
+    pub where_: String,
+    /// Unix ms when it was saved.
+    pub saved_at: u64,
+}
+
+fn reasoning_where_pref(config_dir: &Path) -> Option<ReasoningWherePref> {
+    let prefs = nyx_agent::route::prefs::read(config_dir);
+    Some(ReasoningWherePref {
+        where_: prefs.reasoning_where?.as_str().to_string(),
+        saved_at: prefs.saved_at.unwrap_or(0),
+    })
 }
 
 /// The running-model rows and their two controls.
@@ -1413,6 +1435,7 @@ fn view_with(
         loading_step,
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
+        reasoning_where: reasoning_where_pref(config_dir),
     }
 }
 
