@@ -739,6 +739,19 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
         .flatten()
 }
 
+/// Light chat on the chat surface may take the warm device model only when
+/// Code doesn't hold it and the loaded model is the user's own pick: a
+/// stand-in (18+, battery, gaming, a best-for swap) goes back on its own
+/// schedule instead of staying on to answer chat. `loaded_stand_in` is
+/// `None` when no sidecar is loaded.
+fn chat_may_use_warm(
+    light_chat: bool,
+    code_holds_local: bool,
+    loaded_stand_in: Option<Option<super::local_swap::StandIn>>,
+) -> bool {
+    light_chat && !code_holds_local && loaded_stand_in.is_none_or(|s| s.is_none())
+}
+
 pub(crate) fn is_chat_surface(
     class: &str,
     session: &str,
@@ -1205,7 +1218,12 @@ fn decide_inspect_inner(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: (!chat_online_first || (light_chat && !code_holds_local))
+        local_warm: (!chat_online_first
+            || chat_may_use_warm(
+                light_chat,
+                code_holds_local,
+                super::local_sidecar::loaded().map(|l| l.stand_in),
+            ))
             && !gaming_guard
             && super::local::warm_runtime().is_some(),
         light_chat,
@@ -3501,5 +3519,25 @@ mod card_964_tests {
         crate::providers::grok_cli_proxy::clear_pause();
         crate::providers::grok_cli_proxy::set_enabled(true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chat_warm_tests {
+    use super::chat_may_use_warm;
+    use crate::route::local_swap::StandIn;
+
+    #[test]
+    fn light_chat_takes_only_the_users_own_loaded_pick() {
+        assert!(chat_may_use_warm(true, false, Some(None)));
+        assert!(chat_may_use_warm(true, false, None));
+        assert!(!chat_may_use_warm(false, false, Some(None)));
+        assert!(!chat_may_use_warm(true, true, Some(None)));
+        assert!(!chat_may_use_warm(
+            true,
+            false,
+            Some(Some(StandIn::LowBattery))
+        ));
+        assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
     }
 }
