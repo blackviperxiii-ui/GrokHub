@@ -702,6 +702,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     });
     let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
     let (reg, profiles) = crate::route::live::snapshot(&cfg_dir);
+    let bench = crate::route::user_bench::load(&cfg_dir);
+    let loaded = crate::route::local_sidecar::loaded()
+        .and_then(|l| crate::route::local_swap::catalog_for(&l.model))
+        .map(|m| m.id);
     let worker = crate::subagent_policy::worker_model(
         &cfg_dir,
         &crate::subagent_policy::WorkerAsk {
@@ -713,10 +717,13 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             local_only: crate::code_panel::call_code_local_only(call.session, "")
                 || crate::code_panel::app_wide_local_only(&cfg_dir)
                 || nyx_core::offline::enabled(),
+            loaded,
+            bench: &bench,
         },
         &reg,
         &profiles,
     );
+    crate::subagent_policy::log_worker(call.session, &worker);
     let child_model = worker.model;
     let id = match tasks.register_agent(
         call.agent_id.map(str::to_string),
@@ -7020,18 +7027,24 @@ mod tests {
         lead: Vec<String>,
         online: Vec<String>,
         task_model: Option<String>,
+        /// What the lead's next turn read back from the helper.
+        lead_saw: String,
     }
 
     fn helper_run(dir: &Path, cfg: &Path, tag: &str) -> HelperRun {
         let sid = session(tag);
         let parent = sid.clone();
-        let seen: Arc<Mutex<(Vec<String>, Vec<String>)>> = Arc::default();
+        type Seen = (Vec<String>, Vec<String>, String);
+        let seen: Arc<Mutex<Seen>> = Arc::default();
         let rec = Arc::clone(&seen);
         let client = fake(&sid, move |req, _cancel, n| {
             let depth = depth_of(&parent, &req.conversation_id);
             let mut g = rec.lock().unwrap();
             if depth == 0 {
                 g.0.push(req.model.clone());
+                if n > 0 {
+                    g.2 = format!("{:?}", req.input);
+                }
                 return Ok(if n == 0 {
                     calls_turn(
                         vec![call(
@@ -7058,11 +7071,12 @@ mod tests {
             &CancelToken::new(),
             &mut |_| {},
         );
-        let (lead, online) = seen.lock().unwrap().clone();
+        let (lead, online, lead_saw) = seen.lock().unwrap().clone();
         HelperRun {
             lead,
             online,
             task_model: crate::tasks::hub_for(&sid).agent_model("s1"),
+            lead_saw,
         }
     }
 
@@ -7070,7 +7084,7 @@ mod tests {
     fn general_helper_runs_on_the_worker_pick_and_the_lead_keeps_its_model() {
         use nyx_core::model_registry::store::save_registry;
         use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
-        const CODER: &str = "worker-coder-30b";
+        const CODER: &str = "qwen3-coder-30b";
         let dir = scratch("worker-pick");
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -7108,6 +7122,13 @@ mod tests {
             r.online
         );
         assert_eq!(r.task_model.as_deref(), Some(CODER));
+        // The helper went down the on-device path: this test has no
+        // runtime, so it stops there and says so.
+        assert!(
+            r.lead_saw.contains(crate::route::local::NO_RUNTIME_MSG),
+            "{}",
+            r.lead_saw
+        );
 
         // AC-2: Dynamic off and no workerModel, the helper stays on the lead's model.
         crate::route::local_task::set_dynamic(&cfg, false).unwrap();

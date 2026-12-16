@@ -95,6 +95,10 @@ pub struct WorkerAsk<'a> {
     pub device_ready: bool,
     /// Local only or offline: an online model is never picked.
     pub local_only: bool,
+    /// The on-device model loaded now, by catalog id.
+    pub loaded: Option<&'a str>,
+    /// Models and providers the user said not to use.
+    pub bench: &'a crate::route::user_bench::UserBench,
 }
 
 /// The model a helper runs on and the rule that chose it.
@@ -105,61 +109,93 @@ pub struct WorkerPick {
 }
 
 /// Pick a helper's model: `exploreModel` for an Explore helper, then
-/// `workerModel`, then (Dynamic on) the most capable on-device model for the
-/// helper's work when the device can run one, else the lead's own model. Under local only a setting that
-/// names an online model is skipped.
+/// `workerModel`, then (Dynamic on, an online lead and the device ready) the
+/// most capable on-device model for the helper's work, else the lead's own
+/// model. A setting is skipped when it names a model the user benched, an
+/// online model under local only, or an on-device model that can't run now.
 pub fn worker_model(
     config_dir: &Path,
     ask: &WorkerAsk<'_>,
     reg: &nyx_core::model_registry::Registry,
     profiles: &BTreeMap<String, nyx_core::model_registry::profile::ModelProfile>,
 ) -> WorkerPick {
-    let allowed = |m: &str| !ask.local_only || crate::route::local::is_local_model(reg, m);
+    use crate::route::local::{is_local, is_local_model};
+    let runs = |m: &str| {
+        if ask.bench.matches_model(m) {
+            return false;
+        }
+        if !is_local_model(reg, m) {
+            return !ask.local_only;
+        }
+        ask.device_ready
+            && !ask.bench.blocks_local()
+            && (is_local(m) || reg.get(m).is_some_and(live_on_device))
+    };
     let pick = |model: String, rule| WorkerPick { model, rule };
     if ask.explore
-        && let Some(m) = setting(config_dir, EXPLORE_MODEL_KEY).filter(|m| allowed(m))
+        && let Some(m) = setting(config_dir, EXPLORE_MODEL_KEY).filter(|m| runs(m))
     {
         return pick(m, "worker:explore_model");
     }
-    if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| allowed(m)) {
+    if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| runs(m)) {
         return pick(m, "worker:setting");
     }
+    // The router never moves an on-device lead's helpers to another model:
+    // one model runs at a time, so another would swap it out mid-turn. A
+    // setting the user chose still wins above.
     if ask.dynamic
         && ask.device_ready
-        && let Some(m) = capable_local(reg, profiles, ask.code)
+        && !ask.bench.blocks_local()
+        && !is_local_model(reg, ask.parent)
+        && let Some(m) = capable_local(reg, profiles, ask)
     {
         return pick(m, "worker:capable_local");
     }
     pick(ask.parent.to_string(), "worker:parent")
 }
 
-/// The on-device model best at the helper's work: listed and live, calls
-/// tools natively, and scores at least [`WORKER_MIN_SKILL`] for code or chat.
-/// A model with no known score is never picked.
+fn live_on_device(r: &nyx_core::model_registry::ModelRecord) -> bool {
+    use nyx_core::model_registry::{ModelState, SourceKind};
+    r.sources.contains(&SourceKind::Local)
+        && matches!(r.state, ModelState::Live | ModelState::Degraded)
+}
+
+/// The on-device model best at the helper's work: listed and live, fits the
+/// surface (a coder for code), calls tools natively, isn't benched, and
+/// scores at least [`WORKER_MIN_SKILL`] for code or chat. A model with no
+/// known score is never picked. The loaded model wins a tie on score, so a
+/// helper swaps nothing in when the model already running can do the work.
 fn capable_local(
     reg: &nyx_core::model_registry::Registry,
     profiles: &BTreeMap<String, nyx_core::model_registry::profile::ModelProfile>,
-    code: bool,
+    ask: &WorkerAsk<'_>,
 ) -> Option<String> {
-    use crate::route::local::{
-        is_local, is_local_model, local_capability_rank, native_tool_support,
+    use crate::route::local::{is_local, local_capability_rank, native_tool_support};
+    use crate::route::local_ladder::{fits_surface, LocalSurface};
+    let surface = if ask.code {
+        LocalSurface::Code
+    } else {
+        LocalSurface::Chat
     };
-    use nyx_core::model_registry::ModelState;
     reg.models
         .iter()
         .filter(|(id, r)| {
-            is_local_model(reg, id)
-                && !is_local(id)
-                && matches!(r.state, ModelState::Live | ModelState::Degraded)
+            !is_local(id)
+                && live_on_device(r)
+                && fits_surface(surface, id)
+                && !ask.bench.matches_model(id)
                 && native_tool_support(profiles.get(id.as_str()), Some(&r.meta))
         })
         .filter_map(|(id, r)| {
             let caps = &r.meta.card.caps;
-            let skill = if code { caps.code } else { caps.chat }?;
+            let skill = if ask.code { caps.code } else { caps.chat }?;
             (skill >= WORKER_MIN_SKILL).then_some((id, r, skill))
         })
         .max_by(|(a, ra, sa), (b, rb, sb)| {
             sa.cmp(sb)
+                .then_with(|| {
+                    (ask.loaded == Some(a.as_str())).cmp(&(ask.loaded == Some(b.as_str())))
+                })
                 .then_with(|| {
                     local_capability_rank(a, profiles.get(a.as_str()), Some(&ra.meta)).cmp(
                         &local_capability_rank(b, profiles.get(b.as_str()), Some(&rb.meta)),
@@ -498,6 +534,20 @@ fn log(ask: &Ask<'_>, facts: &Facts, verdict: &Verdict) {
         "tokens_this_turn": facts.tokens_this_turn,
         "running_here": facts.running_here,
         "running_in_app": facts.running_in_app,
+    });
+    let _ = append(&crate::perm::config_dir().join("subagents"), &line);
+}
+
+/// Appends the helper's model and the rule that picked it to the spawn log.
+pub fn log_worker(session: &str, pick: &WorkerPick) {
+    if cfg!(test) && !crate::perm::config_pinned() {
+        return;
+    }
+    let line = serde_json::json!({
+        "ts_ms": nyx_core::now_ms(),
+        "session": session,
+        "worker_model": pick.model,
+        "worker_rule": pick.rule,
     });
     let _ = append(&crate::perm::config_dir().join("subagents"), &line);
 }
@@ -903,6 +953,9 @@ mod tests {
             reg
         }
 
+        static NO_BENCH: std::sync::LazyLock<crate::route::user_bench::UserBench> =
+            std::sync::LazyLock::new(Default::default);
+
         fn ask(dynamic: bool, local_only: bool) -> WorkerAsk<'static> {
             WorkerAsk {
                 parent: "grok-4.7",
@@ -911,6 +964,8 @@ mod tests {
                 dynamic,
                 device_ready: true,
                 local_only,
+                loaded: None,
+                bench: &NO_BENCH,
             }
         }
 
@@ -924,19 +979,37 @@ mod tests {
         #[test]
         fn dynamic_on_picks_the_best_capable_local_model() {
             let r = reg(vec![
-                local("small-coder-7b", Some(70), Some(true)),
-                local("big-coder-30b", Some(88), Some(true)),
-                local("no-tools-32b", Some(95), Some(false)),
+                local("devstral-small2", Some(70), Some(true)),
+                local("qwen3-coder-30b", Some(88), Some(true)),
+                local("qwen3-coder-30b-a3b", Some(95), Some(false)),
+                local("muse-glimmer-30b", Some(95), Some(true)),
             ]);
             let p = worker_model(&cfg("ac1"), &ask(true, false), &r, &BTreeMap::new());
-            assert_eq!(p.model, "big-coder-30b");
+            assert_eq!(p.model, "qwen3-coder-30b");
             assert_eq!(p.rule, "worker:capable_local");
+            // A capable model already loaded wins a tie, so nothing swaps in.
+            let r = reg(vec![
+                local("qwen3-coder-30b", Some(88), Some(true)),
+                local("devstral-small2-24b", Some(88), Some(true)),
+            ]);
+            let mut warm = ask(true, false);
+            warm.loaded = Some("devstral-small2-24b");
+            let p = worker_model(&cfg("ac1b"), &warm, &r, &BTreeMap::new());
+            assert_eq!(p.model, "devstral-small2-24b");
+            // An on-device lead keeps its helpers on its own model.
+            let mut on_device = ask(true, false);
+            on_device.parent = "devstral-small2-24b";
+            let p = worker_model(&cfg("ac1c"), &on_device, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("devstral-small2-24b", "worker:parent")
+            );
         }
 
         #[test]
         fn dynamic_off_keeps_the_parent_and_honors_worker_model() {
             let dir = cfg("ac2");
-            let r = reg(vec![local("big-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
             let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
             nyx_core::app_json::patch(
@@ -954,17 +1027,55 @@ mod tests {
         #[test]
         fn no_capable_local_model_falls_back_to_the_parent() {
             let r = reg(vec![
-                local("tiny-2b", Some(40), Some(true)),
-                local("unscored-14b", None, Some(true)),
-                local("no-tools-32b", Some(90), Some(false)),
+                local("devstral-small2", Some(40), Some(true)),
+                local("devstral", None, Some(true)),
+                local("qwen3-coder-30b-a3b", Some(90), Some(false)),
+                local("muse-glimmer-30b", Some(90), Some(true)),
             ]);
             let p = worker_model(&cfg("ac3"), &ask(true, false), &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
-            let r = reg(vec![local("big-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
             let mut paused = ask(true, false);
             paused.device_ready = false;
             let p = worker_model(&cfg("ac3b"), &paused, &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+            let mut bench = crate::route::user_bench::UserBench::default();
+            bench.bench("local".into(), "the local model".into(), 1);
+            let mut benched = ask(true, false);
+            benched.bench = &bench;
+            let p = worker_model(&cfg("ac3c"), &benched, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+        }
+
+        #[test]
+        fn a_setting_that_cant_run_now_is_skipped() {
+            let dir = cfg("unrunnable");
+            nyx_core::app_json::patch(
+                &dir,
+                &[(WORKER_MODEL_KEY, serde_json::json!("qwen3-coder-30b"))],
+            )
+            .unwrap();
+            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
+            let mut paused = ask(false, false);
+            paused.device_ready = false;
+            let p = worker_model(&dir, &paused, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+            let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("qwen3-coder-30b", "worker:setting")
+            );
+            // A catalog model that isn't downloaded has no live row, so it's skipped.
+            nyx_core::app_json::patch(
+                &dir,
+                &[(
+                    WORKER_MODEL_KEY,
+                    serde_json::json!("qwen3-coder-30b-a3b-heretic-q4_k_m"),
+                )],
+            )
+            .unwrap();
+            let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
+            assert_eq!(p.rule, "worker:parent");
         }
 
         #[test]
@@ -978,11 +1089,11 @@ mod tests {
                 ],
             )
             .unwrap();
-            let r = reg(vec![local("big-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
             let mut a = ask(true, true);
             a.explore = true;
             let p = worker_model(&dir, &a, &r, &BTreeMap::new());
-            assert_eq!(p.model, "big-coder-30b");
+            assert_eq!(p.model, "qwen3-coder-30b");
             assert!(crate::route::local::is_local_model(&r, &p.model));
             let p = worker_model(&dir, &ask(true, false), &r, &BTreeMap::new());
             assert_eq!(p.model, "grok-4-fast");
