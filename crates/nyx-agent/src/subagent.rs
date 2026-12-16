@@ -701,11 +701,30 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         }
     });
     let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
-    let child_model = if spec.explore && !spec.review {
-        crate::subagent_policy::explore_model_for(&cfg_dir, call.model)
-    } else {
-        call.model.to_string()
-    };
+    let (reg, profiles) = crate::route::live::snapshot(&cfg_dir);
+    let bench = crate::route::user_bench::load(&cfg_dir);
+    let loaded = crate::route::local_sidecar::loaded()
+        .and_then(|l| crate::route::local_swap::catalog_for(&l.model))
+        .map(|m| m.id);
+    let worker = crate::subagent_policy::worker_model(
+        &cfg_dir,
+        &crate::subagent_policy::WorkerAsk {
+            parent: call.model,
+            explore: spec.explore && !spec.review,
+            code: !chat_only,
+            dynamic: crate::route::local_task::dynamic(&cfg_dir),
+            device_ready: crate::subagent_policy::device_ready(),
+            local_only: crate::code_panel::call_code_local_only(call.session, "")
+                || crate::code_panel::app_wide_local_only(&cfg_dir)
+                || nyx_core::offline::enabled(),
+            loaded,
+            bench: &bench,
+        },
+        &reg,
+        &profiles,
+    );
+    crate::subagent_policy::log_worker(call.session, &worker);
+    let child_model = worker.model;
     let id = match tasks.register_agent(
         call.agent_id.map(str::to_string),
         &spec.description,
@@ -777,8 +796,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     };
     // A plain general child of the chat forks it: same system, tools and
     // history, so its first request reuses the chat's cached prefix. An
-    // explore child (other tools), a persona or a worktree starts fresh.
+    // explore child (other tools), a persona, a worktree or a child on
+    // another model (no shared cache) starts fresh.
     let fork = (call.depth == 0
+        && child_model == call.model
         && !briefed
         && !spec.explore
         && spec.persona.trim().is_empty()
@@ -6995,6 +7016,147 @@ mod tests {
             assert!(!seen.is_empty());
             assert!(seen.iter().all(|m| m == "grok-4-fast"), "{seen:?}");
         }
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What one general helper run under `cfg` saw: the models the lead
+    /// called, the models the helper called online, and the model its task
+    /// records.
+    struct HelperRun {
+        lead: Vec<String>,
+        online: Vec<String>,
+        task_model: Option<String>,
+        /// What the lead's next turn read back from the helper.
+        lead_saw: String,
+    }
+
+    fn helper_run(dir: &Path, cfg: &Path, tag: &str) -> HelperRun {
+        let sid = session(tag);
+        let parent = sid.clone();
+        type Seen = (Vec<String>, Vec<String>, String);
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let rec = Arc::clone(&seen);
+        let client = fake(&sid, move |req, _cancel, n| {
+            let depth = depth_of(&parent, &req.conversation_id);
+            let mut g = rec.lock().unwrap();
+            if depth == 0 {
+                g.0.push(req.model.clone());
+                if n > 0 {
+                    g.2 = format!("{:?}", req.input);
+                }
+                return Ok(if n == 0 {
+                    calls_turn(
+                        vec![call(
+                            "g1",
+                            "spawn_subagent",
+                            &spawn_args("sum the list", "general", false, "none"),
+                        )],
+                        Usage::default(),
+                    )
+                } else {
+                    text_turn("parent done", Usage::default())
+                });
+            }
+            g.1.push(req.model.clone());
+            Ok(text_turn("the sum is 6", Usage::default()))
+        });
+        let _cfg_guard = crate::perm::ConfigGuard::set(cfg);
+        let _ = run_parent(
+            &client,
+            dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let (lead, online, lead_saw) = seen.lock().unwrap().clone();
+        HelperRun {
+            lead,
+            online,
+            task_model: crate::tasks::hub_for(&sid).agent_model("s1"),
+            lead_saw,
+        }
+    }
+
+    #[test]
+    fn general_helper_runs_on_the_worker_pick_and_the_lead_keeps_its_model() {
+        use nyx_core::model_registry::store::save_registry;
+        use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
+        const CODER: &str = "qwen3-coder-30b";
+        let dir = scratch("worker-pick");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut reg = Registry::default();
+        let mut meta = ModelMeta::bare(CODER);
+        meta.tool_calling = Some(true);
+        meta.card.caps.code = Some(85);
+        reg.models.insert(
+            CODER.into(),
+            ModelRecord {
+                meta,
+                sources: vec![SourceKind::Local],
+                state: ModelState::Live,
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&cfg, &reg).unwrap();
+        let lead_only =
+            |r: &HelperRun| !r.lead.is_empty() && r.lead.iter().all(|m| m == "grok-4.7");
+
+        // AC-1: Dynamic on with a capable local model, the helper is sent to
+        // it (never online) and the lead stays on its own model.
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let r = {
+            // The pick runs on the lead's thread, where the device is ready.
+            crate::subagent_policy::DEVICE_READY.with(|d| d.set(Some(true)));
+            let r = helper_run(&dir, &cfg, "worker-dyn-on");
+            crate::subagent_policy::DEVICE_READY.with(|d| d.set(None));
+            r
+        };
+        assert!(lead_only(&r), "{:?}", r.lead);
+        assert!(
+            r.online.is_empty(),
+            "the helper called online: {:?}",
+            r.online
+        );
+        assert_eq!(r.task_model.as_deref(), Some(CODER));
+        // The helper went down the on-device path: this test has no
+        // runtime, so it stops there and says so.
+        assert!(
+            r.lead_saw.contains(crate::route::local::NO_RUNTIME_MSG),
+            "{}",
+            r.lead_saw
+        );
+
+        // AC-2: Dynamic off and no workerModel, the helper stays on the lead's model.
+        crate::route::local_task::set_dynamic(&cfg, false).unwrap();
+        let r = helper_run(&dir, &cfg, "worker-dyn-off");
+        assert!(lead_only(&r), "{:?}", r.lead);
+        assert!(
+            !r.online.is_empty() && r.online.iter().all(|m| m == "grok-4.7"),
+            "{:?}",
+            r.online
+        );
+        assert_eq!(r.task_model.as_deref(), Some("grok-4.7"));
+
+        // AC-2: workerModel set is honored with Dynamic off.
+        nyx_core::app_json::patch(
+            &cfg,
+            &[(
+                crate::subagent_policy::WORKER_MODEL_KEY,
+                json!("grok-4-fast"),
+            )],
+        )
+        .unwrap();
+        let r = helper_run(&dir, &cfg, "worker-setting");
+        assert!(
+            !r.online.is_empty() && r.online.iter().all(|m| m == "grok-4-fast"),
+            "{:?}",
+            r.online
+        );
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
     }
