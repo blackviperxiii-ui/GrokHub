@@ -1026,10 +1026,23 @@ pub fn running(config_dir: &Path, on: bool) -> Running {
     }
 }
 
-/// Dynamic on or off, then the page again.
+/// Dynamic on or off, then the page again. Turning it on returns a manual
+/// pick to Auto so the pin cannot silently override the switch.
 pub fn set_dynamic(config_dir: &Path, on: bool) -> Result<LocalAiView, String> {
+    set_dynamic_with(config_dir, on, local_sidecar::ensure_preferred, refreshed)
+}
+
+fn set_dynamic_with(
+    config_dir: &Path,
+    on: bool,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    if on && !load(config_dir).preferred_model.trim().is_empty() {
+        return set_preferred_with(config_dir, "", ensure, refresh);
+    }
     local_task::set_dynamic(config_dir, on)?;
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
 }
 
 /// Keep loaded / Let it unload, then the page again.

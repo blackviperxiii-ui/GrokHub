@@ -1,0 +1,1 @@
+- Turning on Dynamic in Local AI returns a manually pinned model to Auto without loading or unloading a model.

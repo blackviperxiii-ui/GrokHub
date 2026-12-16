@@ -1244,6 +1244,65 @@ fn picking_a_model_turns_dynamic_off_and_auto_turns_it_on_across_a_relaunch() {
 }
 
 #[test]
+fn enabling_dynamic_with_a_pin_restores_auto_without_loading() {
+    let dir = test_dir("dynamic-restores-auto");
+    let other = test_dir("dynamic-restores-auto-relaunch");
+    let pick = "qwen3.8-flash-next";
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: pick.into(),
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    local_task::set_dynamic(&dir, false).unwrap();
+
+    let no_load = |_: &Path| panic!("changing Dynamic must not load a model");
+    let off = set_dynamic_with(&dir, false, no_load, view_isolated).unwrap();
+    assert_eq!(off.config.preferred_model, pick);
+    assert_eq!(load(&dir).preferred_model, pick);
+    assert!(!off.running.dynamic);
+
+    set_manual_load_error(Some("stale load failure".into()));
+    let auto = set_dynamic_with(&dir, true, no_load, view_isolated).unwrap();
+    assert!(auto.config.preferred_model.is_empty());
+    assert!(load(&dir).preferred_model.is_empty());
+    assert!(auto.running.dynamic);
+    assert_eq!(auto.load_error, None);
+    assert_eq!(take_manual_load_error(), None);
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("local_routing.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted, serde_json::json!({ "dynamic": true }));
+    local_task::dynamic(&other);
+    assert!(local_task::dynamic(&dir));
+
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
+fn dynamic_without_a_pin_only_changes_the_routing_flag() {
+    let dir = test_dir("dynamic-no-pin");
+    save(&dir, &LocalAiConfig::default()).unwrap();
+    let path = dir.join(FILE);
+    let original = std::fs::read(&path).unwrap();
+    let no_load = |_: &Path| panic!("changing Dynamic must not load a model");
+
+    for on in [true, false] {
+        let v = set_dynamic_with(&dir, on, no_load, view_isolated).unwrap();
+        assert!(v.config.preferred_model.is_empty());
+        assert_eq!(v.running.dynamic, on);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(local_task::dynamic(&dir), on);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_measured_speed_shows_one_decimal() {
     let p = machine(vec![gpu("RTX 4090", 24_576)], 65_536).profile();
     let m = ls::local_models().iter().find(|m| m.is_chat()).unwrap();
