@@ -1,0 +1,95 @@
+//! Model choices and decision rules for the fixed catalog in matrix_tests.
+
+use std::fmt::Write;
+use std::sync::Arc;
+
+use super::local::ForceOn;
+use super::matrix_tests::{pick, setup, Rt};
+use crate::perm::ConfigGuard;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelClass {
+    LightLocal,
+    CheapOnline,
+    StrongOnline,
+}
+
+impl ModelClass {
+    // Deliberately independent of the router scorer and catalog price data.
+    // Unknown fixture model IDs fail rather than silently matching a class.
+    fn of(model: &str) -> Option<Self> {
+        match model {
+            "local:small" => Some(Self::LightLocal),
+            "grok-4.20-0309-reasoning" | "grok-4.20-0309-non-reasoning" | "grok-code-fast-1" => {
+                Some(Self::CheapOnline)
+            }
+            "grok-4.3" | "grok-4.7" => Some(Self::StrongOnline),
+            _ => None,
+        }
+    }
+}
+
+type Expected = (ModelClass, &'static str);
+const CHAT_ONLINE: Expected = (ModelClass::CheapOnline, "route:light_chat_online");
+const CHAT_WARM: Expected = (ModelClass::LightLocal, "route:light_chat_local");
+const RESEARCH: Expected = (ModelClass::CheapOnline, "route:research_online");
+const CODE: Expected = (ModelClass::StrongOnline, "route:code_online");
+const FALLBACK: Expected = (ModelClass::LightLocal, "local:no_keys");
+
+// Columns: plan only, plan with warm local, local only (no plan or key).
+const CASES: &[(&str, &str, [Expected; 3])] = &[
+    ("greeting", "hi", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
+    ("quick_fact", "what's the capital of France?", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
+    ("chat", "Grabbing some coffee, what a long day", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
+    ("creative", "write me a short story about a dragon who learns to cook", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
+    ("research", "What are the patch notes for today's update?", [RESEARCH, RESEARCH, FALLBACK]),
+    ("debug", "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable", [CODE, CODE, FALLBACK]),
+    ("code_multi", "Rename the Config struct across every file in the crate and update all the call sites", [CODE, CODE, FALLBACK]),
+    ("plan", "Make me a plan to get to Diamond in ranked this season, step by step", [CODE, CODE, FALLBACK]),
+    ("design", "design a database schema and API for a multiplayer game lobby with matchmaking", [CODE, CODE, FALLBACK]),
+];
+
+#[test]
+fn golden_routes_cover_the_three_catalog_setups() {
+    let mut failures = String::new();
+    for (index, (name, plan, warm)) in [
+        ("plan", true, false),
+        ("warm", true, true),
+        ("local", false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = setup(&format!("route-golden-{name}"), plan, false, warm);
+        {
+            let _cfg = ConfigGuard::set(&dir);
+            let _runtime = warm.then(|| ForceOn::with(Some(Arc::new(Rt))));
+            for &(kind, prompt, expected) in CASES {
+                let picked = pick(
+                    &dir,
+                    plan,
+                    &format!("golden-{name}-{kind}"),
+                    prompt,
+                    2_000,
+                    false,
+                );
+                let class = ModelClass::of(&picked.model);
+                let (want_class, want_rule) = expected[index];
+                let ask_rule = format!("ask:{kind}");
+                if class != Some(want_class) || !picked.has(want_rule) || !picked.has(&ask_rule) {
+                    writeln!(
+                        failures,
+                        "{name} | {prompt:?} | {want_class:?}, {want_rule}, {ask_rule} | {class:?} ({}) | {}",
+                        picked.model,
+                        picked.rules.join(", ")
+                    ).unwrap();
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(
+        failures.is_empty(),
+        "setup | prompt | expected class and rules | actual class/model | actual rules\n{failures}"
+    );
+}

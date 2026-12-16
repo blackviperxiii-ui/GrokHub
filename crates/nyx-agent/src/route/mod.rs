@@ -2919,6 +2919,8 @@ mod r2b_tests;
 mod matrix_tests;
 #[cfg(test)]
 mod r3b_tests;
+#[cfg(test)]
+mod route_golden_tests;
 
 #[cfg(test)]
 mod sizing_tests;
