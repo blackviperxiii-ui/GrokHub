@@ -2176,6 +2176,59 @@ fn a_warm_big_model_stays_through_the_grace_window_then_steps_down() {
 }
 
 #[test]
+fn a_light_chat_sent_to_the_loaded_pick_stays_on_it() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let idle = Now {
+        loaded: Some((&big, None)),
+        start: Some(light(0)),
+        secs_since_use: 10_000,
+        need: Need::Light,
+        ..now(&big, &disk)
+    };
+    let battery = Now {
+        low_battery: true,
+        ..idle
+    };
+    let saving = Now {
+        scale: Scale {
+            saving: true,
+            ..Scale::default()
+        },
+        ..idle
+    };
+    assert_ne!(
+        plan(idle),
+        Plan::Keep,
+        "without the guard the light start steps down"
+    );
+    {
+        let _keep = KeepPickGuard::arm(true);
+        assert_eq!(plan(idle), Plan::Keep, "light start");
+        assert_eq!(plan(battery), Plan::Keep, "low battery");
+        assert_eq!(plan(saving), Plan::Keep, "power saving");
+        assert_eq!(
+            ask_outcome(&Now {
+                chat: Some((local_scale::SpeedQuality::Speed, local_scale::Source::Words)),
+                ..idle
+            }),
+            None,
+            "a tier ask gets no line claiming a switch"
+        );
+        assert_ne!(
+            plan(Now {
+                home: &small,
+                ..idle
+            }),
+            Plan::Keep,
+            "a turn sent to another model still loads it"
+        );
+    }
+    assert_ne!(plan(idle), Plan::Keep, "the guard ends with the turn");
+}
+
+#[test]
 fn a_lighter_warm_model_stays_for_a_light_turn() {
     let disk = disk();
     let big = file(BIG);

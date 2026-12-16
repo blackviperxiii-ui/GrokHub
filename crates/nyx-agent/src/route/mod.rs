@@ -678,6 +678,9 @@ pub struct RouteInput<'a> {
     /// at stake. Not research (it needs the web), code or reasoning. Only
     /// such a turn may take the warm-local default online.
     pub light_chat: bool,
+    /// What the typed chat asks for, when the ask reader read the turn.
+    /// Research, debugging, multi-file code, plans and designs stay online.
+    pub ask_kind: Option<ask::AskKind>,
     /// Failover PR 3's quota ledger, as last detected: the scorer's hard
     /// filters read it, so a closed, spent or benched route is never
     /// picked in the first place (failover PR 6).
@@ -1169,6 +1172,31 @@ impl Router {
             .copied()
             .filter(|id| !id.starts_with("openrouter/"))
             .collect();
+        if input.ask_kind == Some(ask::AskKind::Research) {
+            // Research needs the web: the cloud model with the best known
+            // search score takes it. Unknown scores never exclude a model,
+            // they only leave the pick to the usual order below.
+            let searchers: Vec<&str> = cloud_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    reg.get(id).is_none_or(|r| {
+                        r.meta.tool_calling != Some(false) && r.meta.card.caps.tools != Some(0)
+                    })
+                })
+                .collect();
+            let search = |id: &str| reg.scores(id).and_then(|s| s.search);
+            if let Some(best) = searchers.iter().filter_map(|id| search(id)).max() {
+                let top: Vec<&str> = searchers
+                    .iter()
+                    .copied()
+                    .filter(|id| search(id) == Some(best))
+                    .collect();
+                if let Some(pick) = try_subset(&top, ask::RULE_RESEARCH_BY_SEARCH, rules) {
+                    return pick;
+                }
+            }
+        }
         if is_light {
             let picked = if input.quota.openrouter.is_free_tier != Some(false) {
                 try_subset(&openrouter_free, "chat:openrouter_light", rules)
@@ -1660,8 +1688,8 @@ impl Router {
                 .pick
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
-        let warm_chat = !input.chat_online_first
-            && input.local_warm
+        let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
+        let warm_chat = input.local_warm
             && input.light_chat
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
@@ -1669,6 +1697,7 @@ impl Router {
             && local::fits_by_trimming(input.class)
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled);
         let coding_first = !input.chat_online_first
+            && !online_ask
             && input.local_coding_first
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
@@ -2048,14 +2077,23 @@ impl Router {
         // A cloud candidate must exist for the default to be a choice at
         // all: with no cloud route the device is a fallback, and the
         // fallback paths below own the pick (and its cabin note).
-        let warm_local = if !input.chat_online_first
+        let warm_local = if (!input.chat_online_first || input.light_chat)
+            && !online_ask
             && input.local_warm
             && input.episode_model.is_none()
             && calm
             && ids.iter().any(|id| !local::is_local_model(reg, id))
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled)
         {
-            if is_background || !has_named_local_models {
+            if input.chat_online_first && has_named_local_models {
+                // Light chat on the chat surface uses the model already
+                // loaded, never a swap: a load would cost the turn its speed
+                // and step past Dynamic OFF or a model the user named.
+                loaded_local.filter(|m| {
+                    ids.contains(m)
+                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, m)
+                })
+            } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()
             } else {
                 let pool = match surface {
@@ -2497,7 +2535,7 @@ impl Router {
                     }
                 },
             }
-        } else if input.fleet_gpu_available && !input.adult {
+        } else if input.fleet_gpu_available && !input.adult && !online_ask {
             rules.push("local:fleet_gpu".into());
             ModelPick {
                 model: local::FLEET_GPU_ROUTE_ID.to_string(),
@@ -2644,6 +2682,13 @@ impl Router {
         } else {
             chosen
         };
+        if !chosen.no_route {
+            let on_device =
+                local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model);
+            if let Some(rule) = ask::route_rule(input.light_chat, input.ask_kind, on_device) {
+                rules.push(rule.into());
+            }
+        }
         let provider = match split_provider_model(&chosen.model) {
             _ if (local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model))
                 && !chosen.no_route =>
@@ -3021,6 +3066,80 @@ mod tests {
             d,
             ..RouteInput::default()
         }
+    }
+
+    fn research_input<'a>() -> RouteInput<'a> {
+        RouteInput {
+            chat_online_first: true,
+            ask_kind: Some(ask::AskKind::Research),
+            ..input("chat:default", "grok-4.5", 0.5)
+        }
+    }
+
+    #[test]
+    fn research_takes_the_best_known_searcher_that_can_use_tools() {
+        let mut reg = listed(&["grok-4.5", "grok-4.7", "grok-4.3"]);
+        let set = |reg: &mut Registry, id: &str, search: u8, tools: Option<u8>| {
+            let card = &mut reg.models.get_mut(id).unwrap().meta.card;
+            card.caps.search = Some(search);
+            card.caps.tools = tools;
+        };
+        set(&mut reg, "grok-4.7", 80, None);
+        // The best search score, but it can't call tools: never picked for research.
+        set(&mut reg, "grok-4.3", 95, Some(0));
+        let none = BTreeMap::new();
+        let r = Router::choose(&research_input(), &reg, &none, &no_table(), 10);
+        assert_eq!(r.model, "grok-4.7", "{:?}", r.rule_ids);
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_BY_SEARCH));
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_ONLINE));
+    }
+
+    #[test]
+    fn research_with_unknown_search_scores_excludes_nobody() {
+        let reg = listed(&["grok-4.5", "grok-4.7"]);
+        let none = BTreeMap::new();
+        let plain = Router::choose(
+            &RouteInput {
+                ask_kind: None,
+                ..research_input()
+            },
+            &reg,
+            &none,
+            &no_table(),
+            10,
+        );
+        let r = Router::choose(&research_input(), &reg, &none, &no_table(), 10);
+        assert!(!r.no_route, "{:?}", r.rule_ids);
+        assert_eq!(r.model, plain.model, "{:?}", r.rule_ids);
+        assert_eq!(r.candidates_n, plain.candidates_n);
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_ONLINE));
+        assert!(!r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_BY_SEARCH));
+    }
+
+    #[test]
+    fn route_rule_names_each_ask_and_where_it_went() {
+        use ask::{route_rule, AskKind as K};
+        assert_eq!(
+            route_rule(true, Some(K::Greeting), true),
+            Some(ask::RULE_LIGHT_CHAT_LOCAL)
+        );
+        assert_eq!(
+            route_rule(true, Some(K::Chat), false),
+            Some(ask::RULE_LIGHT_CHAT_ONLINE)
+        );
+        assert_eq!(
+            route_rule(false, Some(K::Research), false),
+            Some(ask::RULE_RESEARCH_ONLINE)
+        );
+        for k in [K::Debug, K::CodeMulti, K::Plan, K::Design] {
+            assert_eq!(
+                route_rule(false, Some(k), false),
+                Some(ask::RULE_CODE_ONLINE)
+            );
+        }
+        assert_eq!(route_rule(false, Some(K::CodeSmall), false), None);
+        assert_eq!(route_rule(false, Some(K::Math), false), None);
+        assert_eq!(route_rule(false, None, false), None);
     }
 
     #[test]

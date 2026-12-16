@@ -739,6 +739,19 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
         .flatten()
 }
 
+/// Light chat on the chat surface may take the warm device model only when
+/// Code doesn't hold it and the loaded model is the user's own pick: a
+/// stand-in (18+, battery, gaming, a best-for swap) goes back on its own
+/// schedule instead of staying on to answer chat. `loaded_stand_in` is
+/// `None` when no sidecar is loaded.
+fn chat_may_use_warm(
+    light_chat: bool,
+    code_holds_local: bool,
+    loaded_stand_in: Option<Option<super::local_swap::StandIn>>,
+) -> bool {
+    light_chat && !code_holds_local && loaded_stand_in.is_none_or(|s| s.is_none())
+}
+
 pub(crate) fn is_chat_surface(
     class: &str,
     session: &str,
@@ -1164,6 +1177,7 @@ fn decide_inspect_inner(
             })
     });
     let code_holds_local = super::local_sidecar::code_holds_sidecar();
+    let light_chat = ask.as_ref().is_some_and(|a| a.light_chat());
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
@@ -1205,8 +1219,16 @@ fn decide_inspect_inner(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: !chat_online_first && !gaming_guard && super::local::warm_runtime().is_some(),
-        light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
+        local_warm: (!chat_online_first
+            || chat_may_use_warm(
+                light_chat,
+                code_holds_local,
+                super::local_sidecar::loaded().map(|l| l.stand_in),
+            ))
+            && !gaming_guard
+            && super::local::warm_runtime().is_some(),
+        light_chat,
+        ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
             && !gaming_guard
@@ -2544,6 +2566,13 @@ pub fn stream_routed(
                 )));
             }
             let mut fleet_streamed = false;
+            let _keep_pick = super::local_swap::KeepPickGuard::arm(
+                active_decision
+                    .route
+                    .rule_ids
+                    .iter()
+                    .any(|r| r == super::ask::RULE_LIGHT_CHAT_LOCAL),
+            );
             let step_out =
                 super::local::serve_request_streaming(class, &sent, cancel, &mut |ev| match ev {
                     None => {
@@ -3540,5 +3569,25 @@ mod card_964_tests {
         crate::providers::grok_cli_proxy::clear_pause();
         crate::providers::grok_cli_proxy::set_enabled(true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chat_warm_tests {
+    use super::chat_may_use_warm;
+    use crate::route::local_swap::StandIn;
+
+    #[test]
+    fn light_chat_takes_only_the_users_own_loaded_pick() {
+        assert!(chat_may_use_warm(true, false, Some(None)));
+        assert!(chat_may_use_warm(true, false, None));
+        assert!(!chat_may_use_warm(false, false, Some(None)));
+        assert!(!chat_may_use_warm(true, true, Some(None)));
+        assert!(!chat_may_use_warm(
+            true,
+            false,
+            Some(Some(StandIn::LowBattery))
+        ));
+        assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
     }
 }

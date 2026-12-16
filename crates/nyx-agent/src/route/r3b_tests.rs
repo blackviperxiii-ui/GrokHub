@@ -4523,22 +4523,18 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "explicit turn must not leak online: {b3}"
     );
 
-    // Turn 4 (casual): classified fresh as chat, stays online-first even with a warm local model.
+    // Turn 4 (casual): classified fresh as chat. Light chat now takes the
+    // warm device model (router 5/9 replaced online-first for light chat
+    // only), so it stays off the wire and is not explicit.
     let (t4_text, t4) = send("Grabbing some coffee, what a long day");
-    assert_eq!(t4_text, "hello from the provider");
-    assert_eq!(t4.used.model, OR_MODEL);
+    assert_eq!(t4_text, "local here");
     assert!(
         t4.rule_ids.iter().any(|r| r == "ask:chat"),
         "{:?}",
         t4.rule_ids
     );
     assert!(
-        t4.rule_ids.iter().any(|r| r == "chat:online_first"),
-        "{:?}",
-        t4.rule_ids
-    );
-    assert!(
-        !t4.rule_ids.iter().any(|r| r == "size:warm_local"),
+        t4.rule_ids.iter().any(|r| r == "route:light_chat_local"),
         "{:?}",
         t4.rule_ids
     );
@@ -4547,7 +4543,7 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t4.rule_ids
     );
-    assert_eq!(wire.n(), 3);
+    assert_eq!(wire.n(), 2);
 
     assert_eq!(xai.0.lock().unwrap().len(), 0);
     let _ = std::fs::remove_dir_all(dir);
