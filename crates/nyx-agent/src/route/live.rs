@@ -1170,6 +1170,7 @@ fn decide_inspect_inner(
     if gaming_guard {
         super::local_prewarm::cancel();
     }
+    let reasoning_where = super::prefs::effective(config_dir, override_key, code_local_only);
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1257,9 +1258,16 @@ fn decide_inspect_inner(
             && !call.adult
             && !gaming_guard
             && super::fleet_compute::client_should_use_fleet_gpu(),
+        reasoning_where,
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    if let Some(where_) = reasoning_where {
+        let tag = where_.rule_id();
+        if !route.rule_ids.iter().any(|r| r == tag) {
+            route.rule_ids.push(tag.into());
+        }
+    }
     let is_offline = matches!(
         super::connectivity::state(),
         super::connectivity::NetState::Offline
@@ -1461,6 +1469,41 @@ pub fn heavy_skill_preflight(
     _prompt: &str,
 ) -> Option<HeavySkillPreflight> {
     None
+}
+
+/// True when a cloud route can answer: network is not offline and there is a
+/// signed-in plan, API key, or an added provider with a key and grant.
+pub fn online_usable(config_dir: &Path) -> bool {
+    if matches!(
+        super::connectivity::state(),
+        super::connectivity::NetState::Offline
+    ) {
+        return false;
+    }
+    let (reg, _) = snapshot(config_dir);
+    if reg.entitlement.credential != nyx_core::model_registry::Credential::None {
+        return true;
+    }
+    !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
+}
+
+/// Long-reasoning online/offline confirm when both sides are usable and no
+/// preference is saved yet.
+pub fn reasoning_where_preflight(
+    config_dir: &Path,
+    conversation_id: &str,
+    text: &str,
+) -> Option<super::prefs::ReasoningWherePreflight> {
+    let code_local_only = crate::code_panel::session_local_only(conversation_id)
+        || crate::code_panel::app_wide_local_only(config_dir);
+    super::prefs::reasoning_where_preflight(
+        config_dir,
+        conversation_id,
+        text,
+        super::local::available(),
+        online_usable(config_dir),
+        code_local_only,
+    )
 }
 
 /// A shadow candidate computed next to the live pick, logged only:

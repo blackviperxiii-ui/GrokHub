@@ -79,6 +79,7 @@ pub mod local_warm;
 pub mod log;
 pub mod match_ask;
 pub mod policy;
+pub mod prefs;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
@@ -712,6 +713,10 @@ pub struct RouteInput<'a> {
     pub loaded_local_model: Option<&'a str>,
     /// True when this weak client (`T0`/`T1`) can borrow an online paired `T2+` Fleet host's GPU.
     pub fleet_gpu_available: bool,
+    /// Learned or one-shot online/offline preference for long reasoning
+    /// ([`prefs`]). `None` when Local only, Dynamic OFF or a preferred model
+    /// wins, or when nothing is saved.
+    pub reasoning_where: Option<prefs::ReasoningWhere>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -2120,6 +2125,45 @@ impl Router {
             Self::pick_chat_online_first(
                 input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
             )
+        } else if matches!(input.reasoning_where, Some(prefs::ReasoningWhere::Online))
+            && !cloud_ids.is_empty()
+            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms)
+        {
+            // Learned / one-shot "online" preference for long reasoning.
+            rules.push(prefs::ReasoningWhere::Online.rule_id().into());
+            if input.chat_online_first {
+                Self::pick_chat_online_first(
+                    input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
+                )
+            } else {
+                Self::pick_model(
+                    input, reg, profiles, &cloud_ids, table, e2, stronger, now_ms, &mut rules,
+                )
+            }
+        } else if matches!(input.reasoning_where, Some(prefs::ReasoningWhere::Offline))
+            && (local_id.is_some()
+                || loaded_local.is_some_and(|loaded| !input.user_bench.matches_model(loaded)))
+        {
+            // Learned / one-shot "offline" preference for long reasoning.
+            rules.push(prefs::ReasoningWhere::Offline.rule_id().into());
+            if let Some(loaded) =
+                loaded_local.filter(|loaded| !input.user_bench.matches_model(loaded))
+            {
+                rules.push("local:reuse_loaded".into());
+                ModelPick {
+                    model: loaded.to_string(),
+                    no_route: false,
+                    replaced: None,
+                }
+            } else if let Some(id) = local_id {
+                ModelPick {
+                    model: id.to_string(),
+                    no_route: false,
+                    replaced: None,
+                }
+            } else {
+                local_paused(&mut rules)
+            }
         } else if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline

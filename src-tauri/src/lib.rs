@@ -1525,6 +1525,35 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
+    if let Some(pf) = nyx_agent::route::live::reasoning_where_preflight(
+        &state.config_dir,
+        &conversation_id,
+        &text,
+    ) {
+        let confirm_ev = agent::UiEvent::ReasoningWhereConfirm {
+            id: format!("reason-{}", nyx_core::now_ms()),
+            prompt: pf.prompt,
+        };
+        inbox::note(&conversation_id, &confirm_ev);
+        let _ = app.emit(
+            CHAT_EVENT,
+            ChatEvent {
+                conversation_id: &conversation_id,
+                event: &confirm_ev,
+            },
+        );
+        let stop = "needs_confirm".to_string();
+        let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+        inbox::note(&conversation_id, &done_ev);
+        let _ = app.emit(
+            CHAT_EVENT,
+            ChatEvent {
+                conversation_id: &conversation_id,
+                event: &done_ev,
+            },
+        );
+        return Ok(stop);
+    }
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
     let scratch = nyx_agent::scratch::is_scratch(&conversation_id);
@@ -1658,6 +1687,7 @@ pub(crate) async fn chat_turn(
         local_ai::maybe_invalidate_on_load_error(&ended_dir, err);
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, nyx_core::now_ms());
     }
+    let _ = nyx_agent::route::prefs::take_override(&ended_chat);
     if coding {
         let _ = nyx_agent::code_panel::take_heavy_override(&ended_chat);
         let why = match &stop {
@@ -1706,6 +1736,38 @@ fn answer_heavy_skill_confirm(
             Ok(false)
         }
         other => Err(format!("unknown heavy skill confirm choice: {other}")),
+    }
+}
+
+#[tauri::command]
+fn answer_reasoning_where_confirm(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    choice: String,
+    remember: bool,
+) -> Result<bool, String> {
+    use nyx_agent::route::prefs::{
+        set_override, set_reasoning_where, take_override, ReasoningWhere, ReasoningWhereOverride,
+    };
+    match choice.trim() {
+        "online" | "offline" => {
+            let where_ = ReasoningWhere::parse(choice.trim())
+                .ok_or_else(|| format!("unknown reasoning where choice: {choice}"))?;
+            let ov = match where_ {
+                ReasoningWhere::Online => ReasoningWhereOverride::OnlineOnce,
+                ReasoningWhere::Offline => ReasoningWhereOverride::OfflineOnce,
+            };
+            set_override(&conversation_id, ov);
+            if remember {
+                set_reasoning_where(&state.config_dir, where_, nyx_core::now_ms())?;
+            }
+            Ok(true)
+        }
+        "cancel" => {
+            let _ = take_override(&conversation_id);
+            Ok(false)
+        }
+        other => Err(format!("unknown reasoning where confirm choice: {other}")),
     }
 }
 
@@ -5466,6 +5528,8 @@ pub fn run() {
             code_panel_cmd::code_panel_settings_save,
             code_panel_cmd::code_panel_backup_restore,
             answer_heavy_skill_confirm,
+            answer_reasoning_where_confirm,
+            commands::models::reset_reasoning_where_pref,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,

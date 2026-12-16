@@ -1,0 +1,1 @@
+- Ask Online or Offline for long reasoning when both are available, with an optional Remember my choice saved under Settings → Local AI.

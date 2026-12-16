@@ -311,6 +311,12 @@ export type ChatEvent =
       cloudModel?: string | null;
       prompt: string;
     }
+  /** Long-reasoning turn with both online and offline options and no saved preference. */
+  | {
+      kind: "reasoningWhereConfirm";
+      id: string;
+      prompt: string;
+    }
   | {
       kind: "todos";
       todos: TodoWire[];
@@ -544,6 +550,8 @@ export function toggleMessageReaction(
 
 export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
 
+export type ReasoningWhereConfirmChoice = "online" | "offline" | "cancel";
+
 export function answerHeavySkillConfirm(
   conversationId: string,
   choice: HeavySkillConfirmChoice,
@@ -553,6 +561,18 @@ export function answerHeavySkillConfirm(
     conversationId,
     choice,
     cloudModel: cloudModel ?? null,
+  });
+}
+
+export function answerReasoningWhereConfirm(
+  conversationId: string,
+  choice: ReasoningWhereConfirmChoice,
+  remember: boolean,
+): Promise<boolean> {
+  return invoke<boolean>("answer_reasoning_where_confirm", {
+    conversationId,
+    choice,
+    remember,
   });
 }
 
@@ -3312,6 +3332,14 @@ export interface LocalAiView {
   loadingStep?: LocalModelLoadEvent | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
+  /** Saved online/offline preference for long reasoning, when set. */
+  reasoningWhere?: ReasoningWherePref | null;
+}
+
+/** Saved online/offline preference shown on the Local AI page. */
+export interface ReasoningWherePref {
+  where: "online" | "offline" | string;
+  savedAt: number;
 }
 
 /** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
@@ -3381,6 +3409,11 @@ export function saveLocalAi(config: LocalAiConfig): Promise<LocalAiView> {
 
 export function resetLocalAi(): Promise<LocalAiView> {
   return invoke<LocalAiView>("reset_local_ai");
+}
+
+/** Clears the saved online/offline preference for long reasoning. */
+export function resetReasoningWherePref(): Promise<LocalAiView> {
+  return invoke<LocalAiView>("reset_reasoning_where_pref");
 }
 
 export function checkModelFile(path: string): Promise<LocalFileRow> {

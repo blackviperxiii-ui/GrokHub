@@ -21,7 +21,9 @@ import {
   answerElicit,
   codeSessionPlan,
   answerHeavySkillConfirm,
+  answerReasoningWhereConfirm,
   type HeavySkillConfirmChoice,
+  type ReasoningWhereConfirmChoice,
   cancelChat,
   chatMedia,
   chatPicture,
@@ -258,6 +260,10 @@ export type Item =
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
+  | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & {
+      answered?: string;
+      remember?: boolean;
+    })
   /** An approved send waiting out its Undo window. `since` is when the bar
    * appeared, for the countdown. */
   | SendHoldItem
@@ -625,6 +631,8 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     }
     case "heavySkillConfirm":
       return [...items, { ...event }];
+    case "reasoningWhereConfirm":
+      return [...items, { ...event, remember: false }];
     case "sendHold":
       return items.some((it) => it.kind === "sendHold" && it.id === event.id)
         ? items.map((it) =>
@@ -1286,6 +1294,8 @@ function LogItem({
   onFix,
   onChipPick,
   onAnswerHeavySkill,
+  onAnswerReasoningWhere,
+  onToggleReasoningRemember,
   nyxUrl,
   thoughtsFolded,
   onFold,
@@ -1323,6 +1333,12 @@ function LogItem({
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
   ) => void;
+  /** Decision on a long-reasoning online/offline confirmation card. */
+  onAnswerReasoningWhere: (
+    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
+    choice: ReasoningWhereConfirmChoice,
+  ) => void;
+  onToggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -1494,6 +1510,60 @@ function LogItem({
                 Cancel
               </button>
             </div>
+          )}
+        </div>
+      );
+    case "reasoningWhereConfirm":
+      return (
+        <div
+          className="card notice confirm-window"
+          role="group"
+          aria-label="Choose online or offline for this reasoning ask"
+        >
+          <span className="card-title">Online or offline?</span>
+          <p className="card-detail-line plain">
+            This looks like a longer reasoning ask. Run it online or on this computer?
+          </p>
+          {item.answered ? (
+            <p className="note">{item.answered}</p>
+          ) : (
+            <>
+              <label className="card-detail-line plain">
+                <input
+                  type="checkbox"
+                  checked={Boolean(item.remember)}
+                  disabled={busy}
+                  onChange={() => onToggleReasoningRemember(item)}
+                />{" "}
+                Remember my choice
+              </label>
+              <div className="card-buttons">
+                <button
+                  type="button"
+                  className="cta"
+                  disabled={busy}
+                  onClick={() => onAnswerReasoningWhere(item, "online")}
+                >
+                  Online
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => onAnswerReasoningWhere(item, "offline")}
+                >
+                  Offline
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => onAnswerReasoningWhere(item, "cancel")}
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
           )}
         </div>
       );
@@ -1682,6 +1752,11 @@ type VirtualRowHandlers = {
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
   ) => void;
+  answerReasoningWhere: (
+    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
+    choice: ReasoningWhereConfirmChoice,
+  ) => void;
+  toggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 };
 
 const MemoToolsGroupRow = memo(
@@ -1798,6 +1873,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onPanelDismiss={() => handlers.dismissPanel(index)}
         onChipPick={handlers.chipPick}
         onAnswerHeavySkill={handlers.answerHeavySkill}
+        onAnswerReasoningWhere={handlers.answerReasoningWhere}
+        onToggleReasoningRemember={handlers.toggleReasoningRemember}
       />
     </>
   );
@@ -3365,6 +3442,47 @@ function ChatInner({
     }
   }
 
+  function toggleReasoningRemember(item: Extract<Item, { kind: "reasoningWhereConfirm" }>) {
+    setItems((now) =>
+      now.map((it) =>
+        it.kind === "reasoningWhereConfirm" && it.id === item.id
+          ? { ...it, remember: !it.remember }
+          : it,
+      ),
+    );
+  }
+
+  async function answerReasoningWhere(
+    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
+    choice: ReasoningWhereConfirmChoice,
+  ) {
+    const remember = Boolean(item.remember);
+    const label =
+      choice === "online"
+        ? remember
+          ? "Using online, and remembering."
+          : "Using online for this ask."
+        : choice === "offline"
+          ? remember
+            ? "Using offline, and remembering."
+            : "Using offline for this ask."
+          : "Cancelled.";
+    setItems((now) =>
+      now.map((it) =>
+        it.kind === "reasoningWhereConfirm" && it.id === item.id ? { ...it, answered: label } : it,
+      ),
+    );
+    if (choice === "cancel") return;
+    try {
+      const shouldSend = await answerReasoningWhereConfirm(conversationId, choice, remember);
+      if (shouldSend) {
+        await deliver(item.prompt, [], false, undefined, true);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   async function answerCard(item: ElicitItem, action: ElicitAction, value: string, field?: string) {
     const mark = (from: ElicitAction | null, to: ElicitAction | null) =>
       setItems((now) =>
@@ -3915,6 +4033,10 @@ function ChatInner({
     answerHeavySkill: (it, choice) => {
       void answerHeavySkill(it, choice);
     },
+    answerReasoningWhere: (it, choice) => {
+      void answerReasoningWhere(it, choice);
+    },
+    toggleReasoningRemember,
   });
   useLayoutEffect(() => {
     rawRowHandlersRef.current = {
@@ -3946,6 +4068,10 @@ function ChatInner({
       answerHeavySkill: (it, choice) => {
         void answerHeavySkill(it, choice);
       },
+      answerReasoningWhere: (it, choice) => {
+        void answerReasoningWhere(it, choice);
+      },
+      toggleReasoningRemember,
     };
   });
   const stableFoldTools = useCallback((key: string, fold: Fold) => {
@@ -3996,6 +4122,18 @@ function ChatInner({
     },
     [],
   );
+  const stableAnswerReasoningWhere = useCallback(
+    (it: Extract<Item, { kind: "reasoningWhereConfirm" }>, choice: ReasoningWhereConfirmChoice) => {
+      rawRowHandlersRef.current.answerReasoningWhere(it, choice);
+    },
+    [],
+  );
+  const stableToggleReasoningRemember = useCallback(
+    (it: Extract<Item, { kind: "reasoningWhereConfirm" }>) => {
+      rawRowHandlersRef.current.toggleReasoningRemember(it);
+    },
+    [],
+  );
   const rowHandlers = useMemo<VirtualRowHandlers>(
     () => ({
       foldThought: stableFoldThought,
@@ -4012,6 +4150,8 @@ function ChatInner({
       dismissPanel: stableDismissPanel,
       chipPick: stableChipPick,
       answerHeavySkill: stableAnswerHeavySkill,
+      answerReasoningWhere: stableAnswerReasoningWhere,
+      toggleReasoningRemember: stableToggleReasoningRemember,
     }),
     [
       stableFoldThought,
@@ -4028,6 +4168,8 @@ function ChatInner({
       stableDismissPanel,
       stableChipPick,
       stableAnswerHeavySkill,
+      stableAnswerReasoningWhere,
+      stableToggleReasoningRemember,
     ],
   );
 
@@ -4101,6 +4243,8 @@ function ChatInner({
               void answerCard(item, approve ? "accept" : "cancel", "", item.fieldName ?? undefined);
             } else if (item.kind === "heavySkillConfirm" && !approve) {
               void answerHeavySkill(item, "cancel");
+            } else if (item.kind === "reasoningWhereConfirm" && !approve) {
+              void answerReasoningWhere(item, "cancel");
             }
           }}
         />

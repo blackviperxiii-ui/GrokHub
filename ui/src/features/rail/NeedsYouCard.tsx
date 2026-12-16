@@ -31,6 +31,13 @@ export function collectNeedsYou(items: readonly Item[]): NeedsYouNotice[] {
         kind: "confirm",
         title: `Confirm: ${item.skill || "action"}`,
       });
+    } else if (item.kind === "reasoningWhereConfirm" && !item.answered) {
+      out.push({
+        id: item.id,
+        index,
+        kind: "confirm",
+        title: "Confirm: online or offline",
+      });
     }
   });
   return out;

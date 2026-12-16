@@ -10,6 +10,7 @@ import {
   onLocalModelLoad,
   rescanLocalAi,
   resetLocalAi,
+  resetReasoningWherePref,
   runLocalSpeedTest,
   saveLocalAi,
   setLocalDynamic,
@@ -56,7 +57,14 @@ export const ABLITERATED_NOTICE =
   "This build's safety training was removed, so it answers what a stock model would refuse. Check its license before you use it. You are responsible for what you do with it.";
 
 /** A line under the panel: what just happened, or what went wrong. */
-type NoteScope = "running" | "localUse" | "tidy" | "engine" | "draft" | "general";
+type NoteScope =
+  | "running"
+  | "localUse"
+  | "tidy"
+  | "engine"
+  | "draft"
+  | "reasoningWhere"
+  | "general";
 
 interface Note {
   text: string;
@@ -836,6 +844,45 @@ export function LocalAi({
           <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
             Local: {view.forcedLabel}
             {view.running.loaded && view.status.model !== view.forcedLabel ? " (pending)" : ""}
+          </p>
+        )}
+      </div>
+      <div className="local-reasoning-where" role="group" aria-label="Reasoning preference">
+        <h3>Long reasoning</h3>
+        {view.reasoningWhere ? (
+          <>
+            <p className="note">
+              Saved choice: {view.reasoningWhere.where === "online" ? "Online" : "Offline"}.
+              Long Plan, Design, Math and Debug asks use that side without asking again.
+            </p>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() =>
+                void runAction("reasoningWhere", async () => {
+                  try {
+                    setView(await resetReasoningWherePref());
+                    tell("Cleared the saved online/offline preference.", "reasoningWhere");
+                  } catch (err) {
+                    fail(cleanBlockedText(err), "reasoningWhere");
+                  }
+                })
+              }
+              disabled={Boolean(pendingActions.reasoningWhere)}
+              aria-busy={Boolean(pendingActions.reasoningWhere)}
+            >
+              Reset
+            </button>
+          </>
+        ) : (
+          <p className="note">
+            No saved online/offline choice. When both are available, a long reasoning ask will
+            ask once.
+          </p>
+        )}
+        {note?.scope === "reasoningWhere" && (
+          <p className={noteClass} role="status">
+            {note.text}
           </p>
         )}
       </div>

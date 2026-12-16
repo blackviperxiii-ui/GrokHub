@@ -208,7 +208,7 @@ impl AskRead {
 const NONE: usize = 0;
 pub(crate) const LOW: usize = 2;
 const MEDIUM: usize = 3;
-const HIGH: usize = 4;
+pub(crate) const HIGH: usize = 4;
 pub(crate) const XHIGH: usize = 5;
 
 fn rung_name(r: usize) -> &'static str {
