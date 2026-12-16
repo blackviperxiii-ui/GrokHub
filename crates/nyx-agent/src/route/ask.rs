@@ -205,6 +205,43 @@ impl AskRead {
     }
 }
 
+impl AskKind {
+    /// Research needs the web, and code investigation and orchestration
+    /// need the stronger model: these never go to a device model.
+    pub fn online_only(self) -> bool {
+        matches!(
+            self,
+            AskKind::Research
+                | AskKind::Debug
+                | AskKind::CodeMulti
+                | AskKind::Plan
+                | AskKind::Design
+        )
+    }
+}
+
+pub const RULE_LIGHT_CHAT_LOCAL: &str = "route:light_chat_local";
+pub const RULE_LIGHT_CHAT_ONLINE: &str = "route:light_chat_online";
+pub const RULE_RESEARCH_ONLINE: &str = "route:research_online";
+pub const RULE_RESEARCH_BY_SEARCH: &str = "route:research_by_search";
+pub const RULE_CODE_ONLINE: &str = "route:code_online";
+
+/// The per-message rule a routed typed-chat turn records: which ask it was
+/// and where it went. `None` when the ask has no per-message rule.
+pub fn route_rule(
+    light_chat: bool,
+    kind: Option<AskKind>,
+    on_device: bool,
+) -> Option<&'static str> {
+    match (light_chat, kind, on_device) {
+        (true, _, true) => Some(RULE_LIGHT_CHAT_LOCAL),
+        (true, _, false) => Some(RULE_LIGHT_CHAT_ONLINE),
+        (false, Some(AskKind::Research), false) => Some(RULE_RESEARCH_ONLINE),
+        (false, Some(k), false) if k.online_only() => Some(RULE_CODE_ONLINE),
+        _ => None,
+    }
+}
+
 const NONE: usize = 0;
 pub(crate) const LOW: usize = 2;
 const MEDIUM: usize = 3;

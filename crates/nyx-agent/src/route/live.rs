@@ -1164,6 +1164,7 @@ fn decide_inspect_inner(
             })
     });
     let code_holds_local = super::local_sidecar::code_holds_sidecar();
+    let light_chat = ask.as_ref().is_some_and(|a| a.light_chat());
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
@@ -1204,8 +1205,11 @@ fn decide_inspect_inner(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: !chat_online_first && !gaming_guard && super::local::warm_runtime().is_some(),
-        light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
+        local_warm: (!chat_online_first || (light_chat && !code_holds_local))
+            && !gaming_guard
+            && super::local::warm_runtime().is_some(),
+        light_chat,
+        ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
             && !gaming_guard
