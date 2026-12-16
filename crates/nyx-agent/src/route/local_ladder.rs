@@ -576,6 +576,91 @@ mod tests {
     }
 
     #[test]
+    fn light_chat_uses_the_loaded_chat_model_and_never_swaps() {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let reg = catalog_registry(true, true);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let light = |loaded: Option<&'static str>| {
+            let mut inp = base_input(
+                "chat:default",
+                false,
+                "hi",
+                0.1,
+                LocalGate::now(false, false, false),
+            );
+            inp.light_chat = true;
+            inp.ask_kind = Some(super::super::ask::AskKind::Greeting);
+            inp.local_warm = true;
+            inp.loaded_local_model = loaded;
+            inp.size = Some(super::super::sizing::SizeEstimate {
+                size: super::super::sizing::TaskSize::Tiny,
+                ..Default::default()
+            });
+            inp
+        };
+        // The standard chat model is loaded: "hi" stays on it, not the light one.
+        let r = Router::choose(&light(Some(CHAT_STANDARD)), &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("local", CHAT_STANDARD)
+        );
+        assert!(
+            r.rule_ids.contains(&"route:light_chat_local".into()),
+            "{:?}",
+            r.rule_ids
+        );
+        // Nothing loaded: online, no load.
+        let r = Router::choose(&light(None), &reg, &profiles, &table, 20);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
+        assert!(
+            r.rule_ids.contains(&"route:light_chat_online".into()),
+            "{:?}",
+            r.rule_ids
+        );
+        // A cloud model the user named wins over the loaded device model.
+        let mut named = light(Some(CHAT_STANDARD));
+        named.named_model = Some(CLOUD_MODEL);
+        let r = Router::choose(&named, &reg, &profiles, &table, 30);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
+    }
+
+    #[test]
+    fn online_only_asks_skip_the_fleet_gpu() {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let reg = catalog_registry(true, true);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let mut inp = base_input(
+            "chat:default",
+            false,
+            "What are the patch notes for today's update?",
+            0.4,
+            LocalGate::now(false, false, false),
+        );
+        inp.ask_kind = Some(super::super::ask::AskKind::Research);
+        inp.fleet_gpu_available = true;
+        let r = Router::choose(&inp, &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL),
+            "{:?}",
+            r.rule_ids
+        );
+        assert!(
+            r.rule_ids.contains(&"route:research_online".into()),
+            "{:?}",
+            r.rule_ids
+        );
+    }
+
+    #[test]
     fn non_coding_only_guard_excludes_coding_catalog_models_in_local_swap() {
         assert!(!local_swap::non_coding_only());
         {

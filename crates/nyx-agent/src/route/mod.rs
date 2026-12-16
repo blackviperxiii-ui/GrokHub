@@ -2080,7 +2080,15 @@ impl Router {
             && ids.iter().any(|id| !local::is_local_model(reg, id))
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled)
         {
-            if is_background || !has_named_local_models {
+            if input.chat_online_first && has_named_local_models {
+                // Light chat on the chat surface uses the model already
+                // loaded, never a swap: a load would cost the turn its speed
+                // and step past Dynamic OFF or a model the user named.
+                loaded_local.filter(|m| {
+                    ids.contains(m)
+                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, m)
+                })
+            } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()
             } else {
                 let pool = match surface {
@@ -2483,7 +2491,7 @@ impl Router {
                     }
                 },
             }
-        } else if input.fleet_gpu_available && !input.adult {
+        } else if input.fleet_gpu_available && !input.adult && !online_ask {
             rules.push("local:fleet_gpu".into());
             ModelPick {
                 model: local::FLEET_GPU_ROUTE_ID.to_string(),
