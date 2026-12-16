@@ -37,7 +37,9 @@ use serde_json::Value;
 use nyx_core::local_governor::Level;
 use nyx_core::local_skills::TaskKind;
 use nyx_core::model_registry::profile::ModelProfile;
-use nyx_core::model_registry::{CatalogSource, Listing, ModelMeta, Prices, SourceKind};
+use nyx_core::model_registry::{
+    CapabilityScores, CatalogSource, Listing, ModelCard, ModelMeta, Prices, SourceKind,
+};
 
 use super::ladder::PREPARE_HARD;
 use super::policy::class_row;
@@ -1109,8 +1111,38 @@ pub fn escalate_note_with_reason(
 /// The registry source for local tiers. Lists nothing (a no-op) while the flag is off.
 pub struct LocalSource;
 
+/// A catalog chat model's card: its resolved skills as capability scores
+/// and its overall quality as the intelligence score. Search stays
+/// unknown; a non-chat model or an id with no catalog row gets no scores.
+fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
+    let Some(m) = m.filter(|m| m.is_chat()) else {
+        return ModelCard::default();
+    };
+    let s = nyx_core::local_skills::resolved(m);
+    ModelCard {
+        caps: CapabilityScores {
+            chat: Some(s.chat),
+            code: Some(s.code),
+            reasoning: Some(s.reason),
+            long_context: Some(s.long),
+            ..CapabilityScores::default()
+        },
+        intelligence: Some(s.quality),
+        ..ModelCard::default()
+    }
+}
+
 pub fn tier_meta(id: &str) -> ModelMeta {
     let c = caps();
+    let mut card = catalog_card(nyx_core::local_setup::model_by_id(id));
+    // The bench measured the model the live tier runs, not the other tier.
+    if id == live_tier() {
+        card.speed_tps = c
+            .tokens_per_sec
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t.round() as u64);
+        card.ttft_ms = c.first_token_ms;
+    }
     let mut notice = None;
     if let Some(tps) = c.tokens_per_sec {
         let ft = c.first_token_ms.unwrap_or(0);
@@ -1138,6 +1170,7 @@ pub fn tier_meta(id: &str) -> ModelMeta {
             ..Prices::default()
         },
         notice,
+        card,
         ..ModelMeta::default()
     }
 }
@@ -1155,6 +1188,7 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
             completion: Some(0),
             ..Prices::default()
         },
+        card: catalog_card(Some(m)),
         ..ModelMeta::default()
     }
 }

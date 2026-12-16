@@ -258,6 +258,10 @@ pub struct CapabilityScores {
     pub vision: Option<u8>,
     #[serde(default)]
     pub audio: Option<u8>,
+    /// Web search and research. Left out of the JSON when unknown, so a
+    /// registry saved before it existed reads back unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<u8>,
 }
 
 impl CapabilityScores {
@@ -271,6 +275,7 @@ impl CapabilityScores {
             (&mut self.long_context, other.long_context),
             (&mut self.vision, other.vision),
             (&mut self.audio, other.audio),
+            (&mut self.search, other.search),
         ] {
             if a.is_none() {
                 *a = b;
@@ -402,6 +407,31 @@ impl ModelCard {
             self.tier.clone_from(&other.tier);
         }
     }
+
+    /// The scores the hybrid router compares across routes, read the same
+    /// way for a cloud card and a local one.
+    pub fn router_scores(&self) -> RouterScores {
+        RouterScores {
+            speed_tps: self.speed_tps,
+            intelligence: self.intelligence,
+            reasoning: self.caps.reasoning,
+            code: self.caps.code,
+            search: self.caps.search,
+            chat: self.caps.chat,
+        }
+    }
+}
+
+/// One model's comparable scores, cloud or local: speed in tokens per
+/// second, the rest 0–100. `None` where nothing is known, never 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RouterScores {
+    pub speed_tps: Option<u64>,
+    pub intelligence: Option<u8>,
+    pub reasoning: Option<u8>,
+    pub code: Option<u8>,
+    pub search: Option<u8>,
+    pub chat: Option<u8>,
 }
 
 /// How a model has actually answered lately: the passive health window

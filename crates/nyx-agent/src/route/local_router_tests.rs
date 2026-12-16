@@ -782,3 +782,122 @@ fn a_local_turn_stopped_before_the_server_teaches_the_registry_nothing() {
     )
     .is_some());
 }
+
+#[test]
+fn a_catalog_models_registry_card_carries_its_skills_and_a_bare_tier_has_none() {
+    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
+        .expect("catalog model");
+    let s = nyx_core::local_skills::resolved(qwen);
+    let card = local::catalog_model_meta(qwen).card;
+    assert_eq!(
+        (
+            card.caps.chat,
+            card.caps.code,
+            card.caps.reasoning,
+            card.caps.long_context,
+            card.intelligence,
+        ),
+        (
+            Some(s.chat),
+            Some(s.code),
+            Some(s.reason),
+            Some(s.long),
+            Some(s.quality),
+        )
+    );
+    // The catalog says what a coder is for: its code score leads its chat.
+    assert!(card.caps.code > card.caps.chat, "{:?}", card.caps);
+    assert_eq!((card.caps.search, card.caps.tools), (None, None));
+
+    // A tier id has no catalog row: no scores, not zeros.
+    let tier = local::tier_meta("local:tiny").card;
+    assert_eq!(
+        tier.caps,
+        nyx_core::model_registry::CapabilityScores::default()
+    );
+    assert_eq!(tier.intelligence, None);
+}
+
+#[test]
+fn bench_speed_lands_on_the_live_tiers_card_only() {
+    local::set_caps(TierCaps {
+        context: 8_192,
+        eval_pass_rate: 1.0,
+        tokens_per_sec: Some(41.6),
+        first_token_ms: Some(350),
+    });
+    let live = local::live_tier();
+    let other = local::TIERS
+        .iter()
+        .find(|t| **t != live)
+        .expect("two tiers");
+    let live_card = local::tier_meta(live).card;
+    let other_card = local::tier_meta(other).card;
+    local::set_caps(TierCaps::default());
+    assert_eq!(
+        (live_card.speed_tps, live_card.ttft_ms),
+        (Some(42), Some(350))
+    );
+    assert_eq!((other_card.speed_tps, other_card.ttft_ms), (None, None));
+}
+
+#[test]
+fn one_registry_gives_the_same_score_fields_for_a_cloud_and_a_local_model() {
+    use nyx_core::model_registry::{CapabilityScores, ModelCard, RouterScores};
+    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
+        .expect("catalog model");
+    let s = nyx_core::local_skills::resolved(qwen);
+    let cloud = ModelMeta {
+        card: ModelCard {
+            caps: CapabilityScores {
+                chat: Some(88),
+                code: Some(91),
+                reasoning: Some(95),
+                search: Some(72),
+                ..CapabilityScores::default()
+            },
+            intelligence: Some(70),
+            speed_tps: Some(110),
+            ..ModelCard::default()
+        },
+        ..ModelMeta::bare("acme/cloud-scored")
+    };
+    let mut reg = Registry::default();
+    reg.apply_refresh(
+        &[
+            Listing::new(SourceKind::OpenAiCompatible, vec![cloud]),
+            Listing::new(
+                SourceKind::Local,
+                vec![
+                    local::catalog_model_meta(qwen),
+                    local::tier_meta("local:tiny"),
+                ],
+            ),
+        ],
+        &[],
+        1_000,
+    );
+    assert_eq!(
+        reg.scores("acme/cloud-scored"),
+        Some(RouterScores {
+            speed_tps: Some(110),
+            intelligence: Some(70),
+            reasoning: Some(95),
+            code: Some(91),
+            search: Some(72),
+            chat: Some(88),
+        })
+    );
+    assert_eq!(
+        reg.scores(qwen.id),
+        Some(RouterScores {
+            speed_tps: None,
+            intelligence: Some(s.quality),
+            reasoning: Some(s.reason),
+            code: Some(s.code),
+            search: None,
+            chat: Some(s.chat),
+        })
+    );
+    assert_eq!(reg.scores("local:tiny"), Some(RouterScores::default()));
+}

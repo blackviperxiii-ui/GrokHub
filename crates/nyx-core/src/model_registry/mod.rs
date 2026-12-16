@@ -32,7 +32,7 @@ pub use health::{classify_status, CallStatus, Observation};
 pub use profile::is_native_tool_allowlisted;
 pub use record::{
     model_id_stem, Breaker, CapabilityScores, DataPolicy, ModelCard, ModelMeta, ModelRecord,
-    ModelState, Notice, Prices, Reliability, Route, SourceKind,
+    ModelState, Notice, Prices, Reliability, Route, RouterScores, SourceKind,
 };
 
 pub const REGISTRY_SCHEMA: u32 = 1;
@@ -204,6 +204,11 @@ impl Registry {
     /// alias when `id` itself isn't listed (a pin on `grok-4.7-latest`).
     pub fn get(&self, id: &str) -> Option<&ModelRecord> {
         self.models.get(self.canonical(id))
+    }
+
+    /// The comparable router scores for `id`, cloud or local alike.
+    pub fn scores(&self, id: &str) -> Option<RouterScores> {
+        self.get(id).map(|r| r.meta.card.router_scores())
     }
 
     /// `id`, or the listed model that names it as an alias.
@@ -1292,5 +1297,156 @@ mod tests {
         let ds = reg.get("deepseek/deepseek-chat").unwrap();
         assert_eq!(ds.state, ModelState::Live);
         assert_eq!(ds.absent_since_ms, 0);
+    }
+
+    fn temp_config(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("grokhub-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(store::models_dir(&dir)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_card_saved_before_the_search_score_reads_back_with_search_unknown() {
+        // The card JSON as builds before the search score wrote it.
+        let old = r#"{"route":"xai","caps":{"chat":80,"code":70,"tools":null,
+            "reasoning":90,"long_context":null,"vision":null,"audio":null},
+            "roles":["code"],"data_policy":{},"expires":null,"hosts":null,
+            "probation":false,"speed_tps":120,"ttft_ms":null}"#;
+        let card: ModelCard = serde_json::from_str(old).unwrap();
+        assert_eq!(card.caps.search, None);
+        assert_eq!(
+            (card.caps.chat, card.caps.code, card.caps.reasoning),
+            (Some(80), Some(70), Some(90))
+        );
+        // An unknown search score is left out of what is saved, so a saved
+        // registry keeps the shape (and content hash) older builds read.
+        assert!(!serde_json::to_string(&card).unwrap().contains("search"));
+
+        let dir = temp_config("registry-search");
+        let mut reg = Registry::default();
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::OpenAiCompatible,
+                vec![ModelMeta {
+                    card: card.clone(),
+                    ..ModelMeta::bare("acme/saved-before")
+                }],
+            )],
+            &[],
+            1_000,
+        );
+        store::save_registry(&dir, &reg).unwrap();
+        let text = std::fs::read_to_string(store::registry_path(&dir)).unwrap();
+        assert!(!text.contains("\"search\""), "{text}");
+        // Read the file back directly: loading would reinstall the profile
+        // overrides that the override test below sets.
+        let back: Registry = store::read_json(&store::registry_path(&dir)).unwrap();
+        let caps = back.get("acme/saved-before").unwrap().meta.card.caps;
+        assert_eq!(caps, card.caps);
+        assert_eq!(caps.search, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_fills_the_search_score_only_when_unknown() {
+        let prior = CapabilityScores {
+            search: Some(60),
+            chat: Some(90),
+            ..CapabilityScores::default()
+        };
+        let mut unknown = CapabilityScores {
+            chat: Some(40),
+            ..CapabilityScores::default()
+        };
+        unknown.merge_from(&prior);
+        assert_eq!((unknown.search, unknown.chat), (Some(60), Some(40)));
+        let mut known = CapabilityScores {
+            search: Some(25),
+            ..CapabilityScores::default()
+        };
+        known.merge_from(&prior);
+        assert_eq!(known.search, Some(25));
+    }
+
+    #[test]
+    fn an_override_search_score_reaches_the_card_and_bundled_rows_have_none() {
+        let dir = temp_config("override-search");
+        std::fs::write(
+            builtin::override_path(&dir),
+            "schema = 1\n[[model]]\nkey = \"search-scout\"\nprovider = \"openrouter\"\n\
+             [model.caps]\nsearch = 88\nchat = 70\n",
+        )
+        .unwrap();
+        let mut reg = store::load_registry(&dir);
+        assert_eq!(builtin::override_error(), None);
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::OpenAiCompatible,
+                vec![
+                    ModelMeta::bare("search-scout"),
+                    ModelMeta::bare("claude-sonnet-5.5"),
+                ],
+            )],
+            &[],
+            1_000,
+        );
+        let scout = &reg.get("search-scout").unwrap().meta.card.caps;
+        assert_eq!((scout.search, scout.chat), (Some(88), Some(70)));
+        assert_eq!(reg.scores("search-scout").unwrap().search, Some(88));
+        // A bundled row that names no search score leaves it unknown.
+        let sonnet = &reg.get("claude-sonnet-5.5").unwrap().meta.card.caps;
+        assert!(sonnet.chat.is_some());
+        assert_eq!(sonnet.search, None);
+        // Back to the bundled rows alone for the tests that follow.
+        let _ = std::fs::remove_dir_all(&dir);
+        builtin::install_overrides(&dir);
+        assert_eq!(builtin::get("search-scout"), None);
+    }
+
+    #[test]
+    fn scores_read_the_same_fields_from_any_card() {
+        let mut reg = Registry::default();
+        let card = ModelCard {
+            caps: CapabilityScores {
+                chat: Some(81),
+                code: Some(77),
+                reasoning: Some(93),
+                search: Some(66),
+                vision: Some(50),
+                ..CapabilityScores::default()
+            },
+            intelligence: Some(64),
+            speed_tps: Some(140),
+            ttft_ms: Some(900),
+            ..ModelCard::default()
+        };
+        reg.apply_refresh(
+            &[Listing::new(
+                SourceKind::OpenAiCompatible,
+                vec![
+                    ModelMeta {
+                        card,
+                        ..ModelMeta::bare("acme/scored")
+                    },
+                    ModelMeta::bare("acme/unscored"),
+                ],
+            )],
+            &[],
+            1_000,
+        );
+        assert_eq!(
+            reg.scores("acme/scored"),
+            Some(RouterScores {
+                speed_tps: Some(140),
+                intelligence: Some(64),
+                reasoning: Some(93),
+                code: Some(77),
+                search: Some(66),
+                chat: Some(81),
+            })
+        );
+        assert_eq!(reg.scores("acme/unscored"), Some(RouterScores::default()));
+        assert_eq!(reg.scores("acme/not-listed"), None);
     }
 }
