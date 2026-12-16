@@ -6,7 +6,7 @@ import type {
   ChatEvent,
   ReasoningWhereConfirmChoice,
   Settings,
-} from "./api";
+} from "../../api";
 
 const api = vi.hoisted(() => ({
   handler: null as ((envelope: ChatEnvelope) => void) | null,
@@ -23,9 +23,9 @@ const api = vi.hoisted(() => ({
   >(),
 }));
 
-vi.mock("./api", async (load) => {
-  const real = await load<typeof import("./api")>();
-  const { chatTabApiStubs } = await import("./chatTabApiStubs");
+vi.mock("../../api", async (load) => {
+  const real = await load<typeof import("../../api")>();
+  const { chatTabApiStubs } = await import("../../chatTabApiStubs");
   return {
     ...real,
     ...chatTabApiStubs(),
@@ -63,7 +63,7 @@ vi.mock("./api", async (load) => {
   };
 });
 
-import { Chat } from "./Chat";
+import { Chat } from "../../Chat";
 
 function emit(conversationId: string, event: ChatEvent) {
   act(() => {
