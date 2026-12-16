@@ -1150,6 +1150,10 @@ pub enum AskOutcome {
 /// the model: their own line says why.
 pub fn ask_outcome(n: &Now<'_>) -> Option<AskOutcome> {
     let (tier, source) = n.chat?;
+    // The turn stays on the loaded pick (see `plan`): no tier line claims a switch.
+    if keep_pick() && n.loaded == Some((n.home, None)) {
+        return None;
+    }
     if n.forced {
         return Some(AskOutcome::Refused(tier, Refused::Forced));
     }

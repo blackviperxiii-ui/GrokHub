@@ -2208,6 +2208,14 @@ fn a_light_chat_sent_to_the_loaded_pick_stays_on_it() {
         assert_eq!(plan(idle), Plan::Keep, "light start");
         assert_eq!(plan(battery), Plan::Keep, "low battery");
         assert_eq!(plan(saving), Plan::Keep, "power saving");
+        assert_eq!(
+            ask_outcome(&Now {
+                chat: Some((local_scale::SpeedQuality::Speed, local_scale::Source::Words)),
+                ..idle
+            }),
+            None,
+            "a tier ask gets no line claiming a switch"
+        );
         assert_ne!(
             plan(Now {
                 home: &small,
