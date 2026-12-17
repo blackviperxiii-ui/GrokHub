@@ -449,5 +449,8 @@ pub(crate) async fn workflow_pipeline(
     crate::off_main(move || pipeline(&dir, &id)).await?
 }
 
+#[cfg(desktop)]
+pub(crate) mod drive;
+
 #[cfg(test)]
 mod tests;

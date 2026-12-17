@@ -173,7 +173,8 @@ pub fn interrupt_failed(card: &mut BoardCard, end: &RunEnd, now: u64) -> bool {
 
 /// Startup: every Doing card `host` ran that has no live run is Interrupted
 /// (the app restarted under it). Cards another host runs, cards no run ever
-/// started on, and cards in `live_ids` are left alone. Returns their ids.
+/// started on, cards in `live_ids` and workflow cards (their controller goes
+/// on) are left alone. Returns their ids.
 pub fn interrupt_orphans(
     cards: &mut [BoardCard],
     host: &str,
@@ -186,7 +187,14 @@ pub fn interrupt_orphans(
         let live = live_ids
             .iter()
             .any(|l| *l == c.id || c.thread_id.as_deref() == Some(l.as_str()));
-        if c.status != BoardStatus::InProgress || c.run_state.host != host || !started || live {
+        // A workflow card's controller goes on from the card after a restart.
+        let driven = c.workflow.is_some();
+        if c.status != BoardStatus::InProgress
+            || c.run_state.host != host
+            || !started
+            || live
+            || driven
+        {
             continue;
         }
         if interrupt_card(c, InterruptCause::Restart, now) {
