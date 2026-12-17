@@ -107,7 +107,7 @@ function later() {
 /** Let go of a hold. */
 function letGo(button: HTMLElement) {
   later();
-  letGo(button);
+  fireEvent.pointerUp(button);
 }
 
 /** The page hides (minimized, sent to the tray, another tab). */
