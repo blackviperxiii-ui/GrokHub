@@ -4685,7 +4685,7 @@ function ChatInner({
         )}
       </form>
       {goalAsk && !busy ? (
-        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
+        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />
       ) : null}
       {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (

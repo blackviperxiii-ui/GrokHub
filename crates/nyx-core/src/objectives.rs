@@ -209,6 +209,8 @@ pub enum AddError {
     NoText,
     /// The player is already at or past the target.
     AlreadyThere,
+    Duplicate,
+    NotTracking,
 }
 
 impl AddError {
@@ -216,6 +218,8 @@ impl AddError {
         match self {
             Self::NoText => "Say what you want to do first.",
             Self::AlreadyThere => "You're already there. Pick a target past where you are.",
+            Self::Duplicate => "That goal is already on Objectives.",
+            Self::NotTracking => "That goal is no longer being tracked.",
         }
     }
 }
@@ -399,6 +403,46 @@ impl Objectives {
         let id = goal.id.clone();
         self.goals.push(goal);
         Ok(id)
+    }
+
+    /// Correct a tracked goal without replacing its identity or progress.
+    /// Refuse targets already reached: editing must never silently finish a
+    /// goal or pay XP. A duplicate cannot merge two independent histories.
+    pub fn edit(&mut self, id: &str, new: NewGoal, now: u64) -> Result<(), AddError> {
+        let replacement = self.build(new, GoalState::Tracking, now)?;
+        let g = self
+            .goals
+            .iter()
+            .find(|g| g.id == id && g.state == GoalState::Tracking)
+            .ok_or(AddError::NotTracking)?;
+        if replacement.target <= g.current.max(g.start) {
+            return Err(AddError::AlreadyThere);
+        }
+        let key = same_key(&replacement.game.name, &replacement.text);
+        if self
+            .goals
+            .iter()
+            .any(|other| other.id != id && same_key(&other.game.name, &other.text) == key)
+        {
+            return Err(AddError::Duplicate);
+        }
+        let g = self.find(id).ok_or(AddError::NotTracking)?;
+        if g.game == replacement.game
+            && g.text == replacement.text
+            && g.kind == replacement.kind
+            && g.target == replacement.target
+        {
+            return Ok(());
+        }
+        // The prior reading belongs to the old wording; retain its number and
+        // marks, but no longer claim the edited goal has been checked.
+        g.checked = false;
+        g.game = replacement.game;
+        g.text = replacement.text;
+        g.kind = replacement.kind;
+        g.target = replacement.target;
+        g.updated_ms = now;
+        Ok(())
     }
 
     /// Puts a goal in the tray. Nothing is suggested when the same goal is

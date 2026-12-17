@@ -3120,6 +3120,8 @@ export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
   title: string;
+  /** Editable goal words, including its game. */
+  editText?: string;
   /** "93 / 99 · 6 levels to 99". */
   detail: string;
   frac: number;
@@ -3171,6 +3173,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
+  | { act: "edit"; id: string; text: string }
   | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {

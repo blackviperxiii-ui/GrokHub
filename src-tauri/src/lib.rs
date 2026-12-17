@@ -3197,7 +3197,7 @@ async fn get_goals(
     off_main(move || goals::board(&dir, now, clock.at(now).utc_offset_min())).await
 }
 
-/// Objectives → add a goal, +1, Done, Drop, Track or Not now. A paired
+/// Objectives → add or edit a goal, +1, Done, Drop, Track or Not now. A paired
 /// phone may do these too: goals are the player's own list.
 #[tauri::command]
 async fn goal_act(
@@ -3208,10 +3208,13 @@ async fn goal_act(
     let dir = state.config_dir.clone();
     let now = nyx_core::now_ms();
     off_main(move || {
-        let library = if acts
-            .iter()
-            .any(|a| matches!(a, nyx_core::objectives::GoalAct::Add { .. }))
-        {
+        let library = if acts.iter().any(|a| {
+            matches!(
+                a,
+                nyx_core::objectives::GoalAct::Add { .. }
+                    | nyx_core::objectives::GoalAct::Edit { .. }
+            )
+        }) {
             goals::library()
         } else {
             Vec::new()
