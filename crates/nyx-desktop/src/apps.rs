@@ -76,6 +76,19 @@ pub(crate) fn no_recycle_bin(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Windows `SHFileOperationW` wants backslashes. Chat and Pulse often emit
+/// forward-slash paths (`C:/Users/...`); normalize before the Recycle Bin call.
+pub(crate) fn win_trash_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if drive && raw.contains('/') {
+        std::path::PathBuf::from(raw.replace('/', "\\"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn open_app(_app: &str) -> Result<(), String> {
     Err(APPS_MSG.into())
@@ -914,6 +927,23 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_trash_path_turns_forward_slashes_into_backslashes() {
+        assert_eq!(
+            win_trash_path(std::path::Path::new(r"C:/Users/user/Downloads/a.zip")),
+            std::path::PathBuf::from(r"C:\Users\user\Downloads\a.zip")
+        );
+        assert_eq!(
+            win_trash_path(std::path::Path::new(r"C:\Users\user\Downloads\a.zip")),
+            std::path::PathBuf::from(r"C:\Users\user\Downloads\a.zip")
+        );
+        assert_eq!(
+            win_trash_path(std::path::Path::new("/home/user/Downloads/a.zip")),
+            std::path::PathBuf::from("/home/user/Downloads/a.zip"),
+            "Unix paths stay as they are"
+        );
+    }
 
     #[test]
     fn a_turned_off_recycle_bin_reads_as_none() {
