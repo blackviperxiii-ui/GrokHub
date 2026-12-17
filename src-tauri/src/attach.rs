@@ -3,7 +3,7 @@
 //!
 //! Each one is checked with the cabin's rules (`nyx_core::attach`) and
 //! copied into `{config}/sessions/<id>/attach/`, readable only by this user.
-//! On send, the first picture goes to the model as image input; every other
+//! On send, every picture goes to the model as image input; every other
 //! file goes in as a line that names its path, for the agent to read.
 
 use std::collections::HashMap;
@@ -52,6 +52,13 @@ pub struct Staged {
     pub label: String,
     /// The cabin's note when the chat's model can't read it; it won't send.
     pub status: Option<String>,
+    /// The copy's size, for the chip.
+    #[serde(default)]
+    pub bytes: u64,
+    /// A small PNG of a picture as a data URL, for the chip and the sent
+    /// message.
+    #[serde(default)]
+    pub thumb: Option<String>,
 }
 
 /// One picked or dropped file: staged, or why not.
@@ -77,12 +84,12 @@ impl From<Result<Staged, String>> for Outcome {
     }
 }
 
-/// The message the engine gets: the text with its send lines, and the
-/// first picture as a data URL.
+/// The message the engine gets: the text with its send lines, and every
+/// picture as a data URL, in the order they were attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composed {
     pub text: String,
-    pub image: Option<String>,
+    pub images: Vec<String>,
 }
 
 /// `name: file is too large`, in the cabin's words.
@@ -189,6 +196,22 @@ pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
             .into_dimensions()
             .ok(),
     }
+}
+
+/// Long edge of a chip's picture, in pixels.
+const THUMB_EDGE: u32 = 96;
+
+/// A small PNG of a picture as a data URL; `None` when it won't decode.
+fn thumb(bytes: &[u8]) -> Option<String> {
+    let small = image::load_from_memory(bytes)
+        .ok()?
+        .thumbnail(THUMB_EDGE, THUMB_EDGE);
+    let mut png = std::io::Cursor::new(Vec::new());
+    small.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
 }
 
 /// The type and size rules, before anything is read: what the file is, or
@@ -324,6 +347,7 @@ impl Trays {
         name: &str,
         kind: Kind,
         path: PathBuf,
+        bytes: &[u8],
         model_mods: &[&str],
     ) -> Result<Staged, String> {
         let staged = Staged {
@@ -332,6 +356,8 @@ impl Trays {
             kind,
             label: label(kind, name),
             status: model_note(kind, model_mods),
+            bytes: bytes.len() as u64,
+            thumb: (kind == Kind::Image).then(|| thumb(bytes)).flatten(),
         };
         let mut trays = self.lock();
         let tray = trays.entry(conversation_id.to_string()).or_default();
@@ -362,7 +388,7 @@ impl Trays {
         let kind = check_meta(&name, bytes.len() as u64)?;
         check_bytes(&name, kind, bytes)?;
         let path = write_copy(&dir, &name, bytes)?;
-        self.keep(conversation_id, &name, kind, path, model_mods)
+        self.keep(conversation_id, &name, kind, path, bytes, model_mods)
     }
 
     /// [`Trays::stage`] for base64 from the UI.
@@ -410,7 +436,7 @@ impl Trays {
         let kind = check_meta(&name, bytes.len() as u64).and(Ok(kind))?;
         check_bytes(&name, kind, &bytes)?;
         let copy = write_copy(&dir, &name, &bytes)?;
-        self.keep(conversation_id, &name, kind, copy, model_mods)
+        self.keep(conversation_id, &name, kind, copy, &bytes, model_mods)
     }
 
     /// The chip's ×: forgets the file and deletes its copy.
@@ -481,25 +507,22 @@ fn data_url(item: &Staged) -> Result<String, String> {
 pub fn compose(text: &str, items: &[Staged], model_mods: &[String]) -> Result<Composed, String> {
     let mods = refs(model_mods);
     let mut out = text.trim_end().to_string();
-    let mut image = None;
+    let mut images = Vec::new();
     for item in items {
         if let Some(note) = model_note(item.kind, &mods) {
             return Err(format!("{}: {note}", item.name));
         }
         let line = match item.kind {
-            Kind::Image if image.is_none() => {
-                image = Some(data_url(item)?);
+            Kind::Image => {
+                images.push(data_url(item)?);
                 attach_send_line(AttachKind::Image, &item.name, &item.path)
             }
-            // One picture per message goes to the model, as in the cabin; the
-            // rest are named with their paths.
-            Kind::Image => attach_send_line(AttachKind::Other, &item.name, &item.path),
             Kind::Text => attach_send_line(AttachKind::Text, &item.name, &item.path),
             Kind::Document => attach_send_line(AttachKind::Doc, &item.name, &item.path),
         };
         out = append_composer(&out, &line);
     }
-    Ok(Composed { text: out, image })
+    Ok(Composed { text: out, images })
 }
 
 #[cfg(test)]
@@ -712,37 +735,73 @@ mod tests {
     }
 
     #[test]
-    fn compose_sends_the_first_picture_as_image_input_and_names_the_rest() {
+    fn compose_sends_every_picture_as_image_input_in_order() {
         let config = temp_dir("compose");
         let trays = Trays::default();
         let shot = trays
             .stage(&config, "shell-a11", "shot.png", &png(2, 2), BOTH)
             .expect("shot");
         let second = trays
-            .stage(&config, "shell-a11", "two.png", &png(2, 2), BOTH)
+            .stage(&config, "shell-a11", "two.png", &png(3, 1), BOTH)
             .expect("two");
         let notes = trays
             .stage(&config, "shell-a11", "notes.md", b"hi", BOTH)
             .expect("notes");
+        let third = trays
+            .stage(&config, "shell-a11", "three.png", &png(1, 3), BOTH)
+            .expect("three");
         let mods = vec!["text".to_string(), "image".to_string()];
         let out = compose(
             "what is this",
-            &[shot.clone(), second.clone(), notes.clone()],
+            &[shot.clone(), second.clone(), notes.clone(), third.clone()],
             &mods,
         )
         .expect("composed");
-        let expected_image = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(png(2, 2))
+        let url = |bytes: Vec<u8>| {
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        assert_eq!(
+            out.images,
+            vec![url(png(2, 2)), url(png(3, 1)), url(png(1, 3))]
         );
-        assert_eq!(out.image.as_deref(), Some(expected_image.as_str()));
         assert_eq!(
             out.text,
             format!(
-                "what is this\nfrom reference shot.png\nFile two.png is on this computer at {}. Read it yourself. Do not ask for the contents to be pasted.\nFile notes.md is on this computer at {}. Read it yourself. Do not ask for the contents to be pasted.",
-                second.path, notes.path
+                "what is this\nfrom reference shot.png\nfrom reference two.png\nFile notes.md is on this computer at {}. Read it yourself. Do not ask for the contents to be pasted.\nfrom reference three.png",
+                notes.path
             )
         );
+    }
+
+    #[test]
+    fn a_picture_carries_its_size_and_a_small_png_and_a_file_does_not() {
+        let config = temp_dir("thumb");
+        let trays = Trays::default();
+        let mut wide = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(400, 100)
+            .write_to(&mut wide, image::ImageFormat::Png)
+            .expect("encode");
+        let wide = wide.into_inner();
+        let shot = trays
+            .stage(&config, "shell-thumb", "wide.png", &wide, BOTH)
+            .expect("shot");
+        assert_eq!(shot.bytes, wide.len() as u64);
+        let data = shot
+            .thumb
+            .as_deref()
+            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+            .expect("a png data url");
+        let small = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .expect("base64");
+        assert_eq!(image_size(&small), Some((96, 24)));
+        let notes = trays
+            .stage(&config, "shell-thumb", "notes.md", b"hi", BOTH)
+            .expect("notes");
+        assert_eq!((notes.bytes, notes.thumb), (2, None));
     }
 
     #[test]

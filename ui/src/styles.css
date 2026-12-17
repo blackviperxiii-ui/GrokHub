@@ -2643,10 +2643,39 @@ button.md-copy {
   max-width: 100%;
 }
 
-.chip.attach > span:first-child {
+.chip.attach .attach-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.attach-thumb {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+  flex: none;
+}
+
+/* Files dragged over the chat: the whole lane takes the drop. */
+.chat.dropping {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
+/* Small copies of the pictures that went with a sent message. */
+.sent-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.sent-picture {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
 }
 
 .chip.attach.warn {

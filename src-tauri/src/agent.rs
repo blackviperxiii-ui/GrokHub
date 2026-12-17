@@ -1479,8 +1479,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // Where the engine starts; the router picks each step's provider,
         // model and effort, as in the cabin.
         let (model, effort) = nyx_agent::route::host::chat_start();
-        // The first picture goes as image input; a file the model can't
-        // read stops the send with the cabin's note.
+        // Every picture goes as image input; a file the model can't read
+        // stops the send with the cabin's note.
         let mods = crate::attach::modalities(&config_dir, &model);
         let message = match crate::attach::compose(&text, &attachments, &mods) {
             Ok(message) => message,
@@ -1500,7 +1500,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             } else {
                 message.text
             },
-            image: message.image,
+            images: message.images,
         };
         // "From now on, use Claude" moves the chat onto the plan from this
         // turn on, and "stop using Claude" moves it back; there is no switch.
@@ -1703,7 +1703,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         } else {
             0
         };
-        let ran = engine.prompt(&message.text, message.image.as_deref(), &mut |event| {
+        let pictures: Vec<&str> = message.images.iter().map(String::as_str).collect();
+        let ran = engine.prompt_pictures(&message.text, &pictures, &mut |event| {
             let Some(mut ui) = ui_event(event) else {
                 return;
             };
