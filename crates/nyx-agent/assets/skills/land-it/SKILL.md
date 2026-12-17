@@ -68,6 +68,6 @@ For each finding give where it is, why it misses, the smallest fix, and how to v
 
 Then act:
 
-- A safe, small fix goes in a PR into **beta**, verified in the real UI.
+- A safe, small fix goes in a PR into the project's integration branch (its default branch when it names none), verified in the real UI.
 - Anything that changes product behavior or scope goes under **Needs decision** with options and your recommendation.
 - Ship, security and test findings go to **qa-walkthrough**. Visual craft goes to **elevate**.

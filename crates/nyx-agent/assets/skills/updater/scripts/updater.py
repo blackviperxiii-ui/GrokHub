@@ -196,7 +196,7 @@ class Finding:
     area: str
     surface: str
     severity: str
-    action: str  # auto, card, manual, watch, guarded
+    action: str  # auto, ticket, manual, watch, guarded
     current: str = ""
     latest: str = ""
     note: str = ""
@@ -444,15 +444,8 @@ def miss_reason(exc: BaseException) -> str:
 
 
 def run_cmd(args: list[str], cwd: Path, timeout: int = 300) -> tuple[int, str]:
-    extra = (
-        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-        if sys.platform == "win32"
-        else {}
-    )
     try:
-        p = subprocess.run(
-            args, cwd=cwd, capture_output=True, text=True, timeout=timeout, **extra
-        )
+        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, str(exc)
@@ -513,7 +506,7 @@ def check_versions(f: Fetcher, surfaces: list[Surface], kind: str, latest_of) ->
         if caret_ok:
             sev, action, note = "info", "auto", "inside the requirement; a lockfile refresh picks it up"
         elif kind_ == "major":
-            sev, action, note = "medium", "card", "breaking upgrade; read the changelog and migrate"
+            sev, action, note = "medium", "ticket", "breaking upgrade; read the changelog and migrate"
         else:
             sev, action, note = "low", "auto", f"{kind_} bump"
         out.append(Finding("deps", f"{kind}:{s.name}", sev, action, s.current, newest, note, s.files[:3]))
@@ -605,9 +598,9 @@ def _advisory_finding(adv_id, name, version, patched, title, informational, lock
     cur = parse_version(version) or (0, 0, 0)
     compatible = [p for p in patched if req_base(p) and bump_kind(cur, req_base(p)) in ("patch", "minor", "none")]
     if informational:
-        sev, action = "medium", "card"
+        sev, action = "medium", "ticket"
     else:
-        sev, action = "critical", "auto" if compatible else "card"
+        sev, action = "critical", "auto" if compatible else "ticket"
     note = f"{adv_id}: {title}".strip().rstrip(":")
     if informational:
         note += f" ({informational})"
@@ -683,7 +676,7 @@ def check_npm_audit(repo: Path, surfaces: list[Surface]) -> list[Finding]:
             if major:
                 titles.append(f"fix needs {fix.get('name')} {fix.get('version')} (semver major)")
             out.append(Finding("security", f"npm:{name}", sev_map.get(vuln.get("severity"), "medium"),
-                               "auto" if fix and not major else "card", vuln.get("range", ""),
+                               "auto" if fix and not major else "ticket", vuln.get("range", ""),
                                (f"{fix.get('name')} {fix.get('version')}" if isinstance(fix, dict) else ("fix available" if fix else "none")),
                                "; ".join(dict.fromkeys(t for t in titles if t))[:160] or "advisory", [s.name]))
     return dedupe(out)
@@ -742,7 +735,7 @@ def check_actions(f: Fetcher, repo: Path, surfaces: list[Surface]) -> list[Findi
                 continue
             cur = parse_version(ref)
             if cur and newest[0] > cur[0]:
-                out.append(Finding("ci", f"action:{s.name}", "low", "card", ref, f"v{newest[0]}",
+                out.append(Finding("ci", f"action:{s.name}", "low", "ticket", ref, f"v{newest[0]}",
                                    "new major; check inputs and runner requirements", s.files[:3]))
     return out
 
@@ -762,7 +755,7 @@ def check_toolchains(f: Fetcher, surfaces: list[Surface]) -> list[Finding]:
             if not stable or not cur:
                 continue
             if s.kind == "rust-toolchain" and bump_kind(cur, parse_version(stable)) != "none":
-                out.append(Finding("toolchain", "rust toolchain pin", "low", "card", s.current, stable,
+                out.append(Finding("toolchain", "rust toolchain pin", "low", "ticket", s.current, stable,
                                    "pinned toolchain behind stable; new lints may fire", s.files))
             elif s.kind == "rust-msrv" and parse_version(stable)[1] - cur[1] > 12:
                 out.append(Finding("toolchain", "rust-version (MSRV)", "info", "watch", s.current, stable,
@@ -781,7 +774,7 @@ def check_toolchains(f: Fetcher, surfaces: list[Surface]) -> list[Finding]:
                 continue
             latest = parse_version(lts["version"])
             if s.kind == "node-pin" and latest[0] > cur[0]:
-                out.append(Finding("toolchain", "node pin", "low", "card", s.current, lts["version"],
+                out.append(Finding("toolchain", "node pin", "low", "ticket", s.current, lts["version"],
                                    f"newer LTS line ({lts['lts']})", s.files))
             elif s.kind == "node-engine" and latest[0] - cur[0] >= 2:
                 out.append(Finding("toolchain", "node engines", "info", "watch", s.current, lts["version"],
@@ -838,7 +831,7 @@ def check_minecraft(f: Fetcher, surfaces: list[Surface]) -> list[Finding]:
     out = []
     for s in mc:
         if s.kind == "minecraft-mod" and s.current and release not in s.current:
-            out.append(Finding("addons", f"minecraft:{s.name}", "medium", "card", s.current, release,
+            out.append(Finding("addons", f"minecraft:{s.name}", "medium", "ticket", s.current, release,
                                "mod's minecraft range may not cover the latest release", s.files))
         elif s.kind == "launcher":
             out.append(Finding("integrations", "Minecraft", "info", "watch", "", release,
@@ -931,7 +924,7 @@ def check_watch(f: Fetcher, surfaces: list[Surface], probe_mods: bool) -> list[F
                 for k, have in keys.items():
                     gap = len(want - set(have))
                     if k != base and gap:
-                        out.append(Finding("i18n", k, "low", "card", f"{len(have)} keys", f"{len(want)} keys",
+                        out.append(Finding("i18n", k, "low", "ticket", f"{len(have)} keys", f"{len(want)} keys",
                                            f"{gap} strings missing versus {base}", [k]))
     for host, s in sorted(hosts.items()):
         versions = sorted(v for v in s.current.split(" | ") if v)
@@ -949,7 +942,7 @@ def rank(findings: list[Finding]) -> list[Finding]:
 def render(findings: list[Finding], surfaces: list[Surface], misses: dict[str, str], repo: Path, limit: int,
            used: dict[str, int] | None = None) -> str:
     ranked = rank(findings)
-    actionable = [x for x in ranked if x.action in ("auto", "card", "manual") and x.severity != "info"]
+    actionable = [x for x in ranked if x.action in ("auto", "ticket", "manual") and x.severity != "info"]
     lines = [f"# Updater report: {repo.name}", ""]
     counts: dict[str, int] = {}
     for s in surfaces:
@@ -991,18 +984,11 @@ def render(findings: list[Finding], surfaces: list[Surface], misses: dict[str, s
     if misses:
         lines += ["", "Unchecked sources (fetch elsewhere, save under fetched/<file>, rerun):"]
         for url, why in sorted(misses.items()):
-            lines.append(f"- {url} ({why}) -> {fetched_name(url + ('.tags' if is_github_repo_url(url) else ''))}")
+            lines.append(f"- {url} ({why}) -> {fetched_name(url + ('.tags' if url.count('/') == 4 and 'github.com' in url else ''))}")
     if used:
         lines += ["", "Saved bodies used (fetched/):"]
         lines += [f"- {name} ({size} bytes)" for name, size in sorted(used.items())]
     return "\n".join(lines) + "\n"
-
-
-def is_github_repo_url(url: str) -> bool:
-    """True only when `url` targets github.com directly with owner/repo path."""
-    parsed = urllib.parse.urlparse(url)
-    parts = [p for p in parsed.path.split("/") if p]
-    return (parsed.hostname or "").lower() == "github.com" and len(parts) == 2
 
 
 def _cut(text: str, n: int = 40) -> str:
@@ -1046,7 +1032,7 @@ def lock_review(before: set[tuple[str, str]], after: set[tuple[str, str]]) -> li
         if len(ms) > 1 and ms != was.get(name, set()) and len(ms) > len(was.get(name, set())):
             vers = ", ".join(sorted(v for n, v in after if n == name))
             out.append(f"duplicate majors {name} ({vers}); hold the crate that pulls the new one in"
-                       f" (cargo update -p <crate>@<new> --precise <old>) and card it")
+                       f" (cargo update -p <crate>@<new> --precise <old>) and ticket it")
     return out
 
 
@@ -1108,7 +1094,7 @@ def bump(repo: Path, out: Path, area: str) -> list[str]:
                 p.write_text(new, encoding="utf-8")
                 changed.append(toc)
     else:
-        raise SystemExit(f"no safe bump for area {area!r}; card it instead")
+        raise SystemExit(f"no safe bump for area {area!r}; ticket it instead")
     return sorted(set(changed))
 
 

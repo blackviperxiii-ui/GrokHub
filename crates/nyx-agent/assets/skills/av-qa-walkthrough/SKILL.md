@@ -5,7 +5,7 @@ description: AV ship gate. Playback, sync, codecs, devices; ffprobe/ffmpeg; ship
 
 # AV QA Walkthrough
 
-The ship gate for audio and video. Use it before promoting beta to main, or after any change to a pipeline, player, codec, clock or device path. UI and general code go to **qa-walkthrough**. Cite **viper-mode**.
+The ship gate for audio and video. Use it before promoting to the stable branch or cutting a release, or after any change to a pipeline, player, codec, clock or device path. UI and general code go to **qa-walkthrough**. Cite **viper-mode**.
 
 Ears and eyes miss what a measurement catches, and a measurement misses what a person hears. Do both. Every claim carries a measured value and the command that produced it. If you could not test on real hardware, the report says **not hand-tested on device** in its first line, and names which checks that leaves open.
 
@@ -63,6 +63,6 @@ Findings ranked critical, high, medium and low, each with the evidence that show
 
 End with **ship** or **no-ship** and the blockers.
 
-- A clear, safe fix goes in a small PR into **beta** with its test.
-- A finding that needs a human decision goes under **Needs decision**, with options and a recommendation, and is raised on the decision card only. Start the recommended option meanwhile when it is reversible.
+- A clear, safe fix goes in a small PR into the project's integration branch (its default branch when it names none) with its test.
+- A finding that needs a human decision goes under **Needs decision**, with options and a recommendation, and is raised in that one place only. Start the recommended option meanwhile when it is reversible.
 - Redesigns go in the report only.

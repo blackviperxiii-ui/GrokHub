@@ -55,7 +55,7 @@ After the user submits the secret, you do not see the value. The value is in tha
 
 Store `{url, key}` in that UI's own directory. Buttons POST to this local server. The local server, not the browser, POSTs to the Grok Bot webhook.
 
-Bind local web UIs to `127.0.0.1:<port>` by default so fresh launches do not trigger Windows Firewall prompts. Only bind `0.0.0.0:<port>` when the user explicitly opts in to LAN/Tailscale access.
+Bind the server to `0.0.0.0:<port>`, not `127.0.0.1`. Tailscale peers cannot reach a localhost-only bind.
 
 The server POSTs to the webhook URL with:
 

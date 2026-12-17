@@ -1,7 +1,7 @@
 # Built-in vstack skills: credit and license
 
 Bundled from [vstack](https://github.com/blackviperxiii-ui/vstack) release
-[`v1.8.1`](https://github.com/blackviperxiii-ui/vstack/releases/tag/v1.8.1) (commit `8ec6c01297dfdc0cc85695ca905739bdc54a9736`).
+[`v1.10.0`](https://github.com/blackviperxiii-ui/vstack/releases/tag/v1.10.0) (commit `2f389841ad8a69f603c325a4105048fd5838c869`).
 `.github/scripts/vstack_sync.py` writes this file, the skill folders and
 `../../src/builtin_skills.rs` from `vstack.json`; edit that list, not these files.
 
@@ -95,4 +95,4 @@ Left out:
 
 Do not install these as a Cursor plugin from this tree; they are app built-ins.
 
-Bundle SHA-256: `49d0416785e51f679f8a42ab6313a20a24741d2edcd2a9a566b8637941fd564f`
+Bundle SHA-256: `886175158b4732908a3c8b39a7c1de7a24cdb192b91dca8433464b6214635fc5`

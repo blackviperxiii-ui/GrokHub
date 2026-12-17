@@ -20,9 +20,9 @@ Keep one entry per task with these fields:
 - last progress (what changed, and when)
 - next check
 
-Use the host's todo list or board when it has one. Otherwise write `follow-through-ledger.md` at the repo root or under `.cursor/`, and name the path once so the user can find it.
+Use the host's todo list or board when it has one. Otherwise write `follow-through-ledger.md` at the repo root or in the host's own config folder (such as `.cursor/`), and name the path once so the user can find it.
 
-One **doing** task per agent. If the project prefers one card or thread at a time, honor it. Do not start a second worker on files that are shared (CHANGELOG, README, tokens) while another PR that touches them is open. Queue the work or wait.
+One **doing** task per agent. If the project prefers one task or thread at a time, honor it. Do not start a second worker on files that are shared (CHANGELOG, README, tokens) while another PR that touches them is open. Queue the work or wait.
 
 Write the entry when you accept the task, not when you start it. A task you accepted and did not record is the one that gets lost.
 
@@ -73,4 +73,4 @@ Before you yield or the session ends, every open task is in one of three states:
 
 Nothing is left unowned.
 
-Run `python3 <this skill>/scripts/closeout.py` on every PR the run opened. It refuses **done** unless each PR is merged or is named with `--pending` and its blocker.
+Run `python3 <this skill>/scripts/closeout.py` on every PR the run opened. It refuses **done** unless each PR is merged or is named with `--pending` and its blocker. It reads GitHub through `gh`. On another forge, read each change's state with that forge's own tool and hold the same bar: merged, or named as pending with its blocker.

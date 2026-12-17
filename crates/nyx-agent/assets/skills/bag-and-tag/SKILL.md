@@ -8,7 +8,7 @@ aliases:
 
 # Bag and Tag
 
-Promote ritual for this repo: **beta → main**, version bump, annotated tag, release artifacts, install verify. Not day-to-day beta PRs (**viper-mode** / **qa-walkthrough**). Do not start a promotion unless the user clearly asked in this turn.
+Promote ritual: integration branch to stable branch (**beta → main** here), version bump, annotated tag, release artifacts, install verify. The branch names, version files and release workflow below are vstack's own. In another project, read its release doc first and use its branch names, version files and release tool. A step with no equivalent there is skipped with a one-line note. Not day-to-day beta PRs (**viper-mode** / **qa-walkthrough**). Do not start a promotion unless the user clearly asked in this turn.
 
 **Read `GUIDE.md` in this folder** for preflight, reconcile, bump files, tag, and verify.
 
