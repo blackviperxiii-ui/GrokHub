@@ -8328,7 +8328,19 @@ fn an_edit_then_stop_is_pushed_back_until_it_is_checked() {
         turn("Done.", Vec::new()),
         turn(
             "",
-            vec![call("r1", "read_file", r#"{"target_file":"notes.txt"}"#)],
+            vec![
+                call("r1", "read_file", r#"{"target_file":"notes.txt"}"#),
+                call(
+                    "t1",
+                    "todo_write",
+                    r#"{"todos":[{"id":"d","content":"Names the release date","status":"completed"},{"id":"l","content":"Cites a source link","status":"completed"}]}"#,
+                ),
+                call(
+                    "f1",
+                    "report_findings",
+                    r#"{"findings":[{"severity":"low","text":"release is March 3"}]}"#,
+                ),
+            ],
         ),
         turn("Checked: it says hi.", Vec::new()),
     ]);
@@ -9100,10 +9112,15 @@ fn a_careful_repair_must_cover_its_brief_done_list_or_end_naming_it() {
             ],
         ),
         turn("Both checked.", Vec::new()),
+        // The independent judge grades the two done items and passes both.
+        ScriptTurn::text(
+            r#"{"criteria":[{"id":1,"pass":true,"reason":""},{"id":2,"pass":true,"reason":""}]}"#,
+        ),
     ]);
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(script.seen.lock().unwrap().len(), 4);
+    assert_eq!(script.seen.lock().unwrap().len(), 5);
+    assert_eq!(judge_texts(&script.seen.lock().unwrap()).len(), 1);
     assert_eq!(
         user_texts(&history)[1],
         "This ask is done only when it shows \"the error is gone\", \"it works again\". Put each in your checklist (todo_write) and mark it completed once a tool result shows it, or cancelled with the reason it is blocked. \
@@ -13581,4 +13598,382 @@ fn local_only_stall_with_one_local_model_skips_step_four_and_blocks() {
     assert_eq!(rung, 5);
     assert_eq!(step_model, None);
     assert_eq!(held, None);
+}
+
+// Independent judge (crate::judge): a careful Brief's done list is graded by
+// a fresh-context call at the end of a run that wrote no code.
+
+const JUDGE_DATE: &str = "Names the release date";
+const JUDGE_LINK: &str = "Cites a source link";
+
+fn judge_texts(seen: &[Vec<InputItem>]) -> Vec<String> {
+    let text = |item: &InputItem| match item {
+        InputItem::Message { content, .. } => match content.first() {
+            Some(ContentPart::InputText(t)) => t.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    seen.iter()
+        .filter(|input| input.len() == 2 && text(&input[0]) == crate::judge::JUDGE_SYSTEM)
+        .map(|input| text(&input[1]))
+        .collect()
+}
+
+fn verdict(date: bool, link: bool) -> ScriptTurn {
+    ScriptTurn::text(
+        serde_json::json!({"criteria": [
+            {"id": 1, "pass": date, "reason": if date { "" } else { "no date" }},
+            {"id": 2, "pass": link, "reason": if link { "" } else { "no link" }},
+        ]})
+        .to_string(),
+    )
+}
+
+fn last_reply(history: &[InputItem]) -> String {
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => match content.first() {
+                Some(ContentPart::InputText(t)) => Some(t.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// A careful research Brief, set for `conv`, with a scratch config folder.
+fn judged(tag: &str, care: crate::brain::Care) -> (std::path::PathBuf, String) {
+    let dir = workspace(tag);
+    let conv = format!("{tag}-judge");
+    crate::perm::clear_conversation(&conv);
+    crate::checkpoint::set_turn_brief(
+        &conv,
+        brief(
+            crate::brain::Intent::Research,
+            care,
+            &[JUDGE_DATE, JUDGE_LINK],
+        ),
+    );
+    (dir, conv)
+}
+
+#[test]
+fn a_research_answer_missing_a_done_item_goes_back_with_that_item_and_ends_satisfied() {
+    let (dir, conv) = judged("judge-ac1", crate::brain::Care::Careful);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let fixed = "The release is on March 3 (source: https://example.org/notes).";
+    let script = scripted(vec![
+        turn("The release is on March 3.", Vec::new()),
+        verdict(true, false),
+        turn(fixed, Vec::new()),
+        verdict(true, true),
+    ]);
+    let (out, history, events) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(judge_texts(&seen).len(), 2, "{seen:?}");
+    let sent_back: Vec<String> = user_texts(&history)
+        .into_iter()
+        .filter(|t| t.contains("independent check of the done list"))
+        .collect();
+    assert_eq!(sent_back.len(), 1, "{:?}", user_texts(&history));
+    assert!(
+        sent_back[0].contains("- Cites a source link (no link)"),
+        "{}",
+        sent_back[0]
+    );
+    assert!(!sent_back[0].contains(JUDGE_DATE), "{}", sent_back[0]);
+    assert_eq!(last_reply(&history), fixed);
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::Text(t) if t.starts_with("NOT MET"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_judge_sees_only_the_criteria_receipts_and_final_reply_and_is_routed_as_the_judge() {
+    let (dir, conv) = judged("judge-ac2", crate::brain::Care::Careful);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::write(dir.join("notes.txt"), "release notes body\n").unwrap();
+    let script = scripted(vec![
+        turn(
+            "Planning aloud: PRODUCER-PLAN-7",
+            vec![
+                call("r1", "read_file", r#"{"target_file":"notes.txt"}"#),
+                call(
+                    "t1",
+                    "todo_write",
+                    r#"{"todos":[{"id":"d","content":"Names the release date","status":"completed"},{"id":"l","content":"Cites a source link","status":"completed"}]}"#,
+                ),
+                call(
+                    "f1",
+                    "report_findings",
+                    r#"{"findings":[{"severity":"low","text":"release is March 3"}]}"#,
+                ),
+            ],
+        ),
+        turn("The release is on March 3, per the notes file.", Vec::new()),
+        verdict(true, true),
+    ]);
+    let (out, _, _) = run_asked(&script, &dir, &conv, "when does it ship");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let seen = script.seen.lock().unwrap().clone();
+    let judge = judge_texts(&seen);
+    assert_eq!(judge.len(), 1, "{seen:?}");
+    assert!(judge[0].starts_with(
+        "Criteria:\n1. Names the release date\n2. Cites a source link\nWork this run"
+    ));
+    assert!(judge[0].ends_with("Final reply:\nThe release is on March 3, per the notes file."));
+    // No user ask, no earlier step, no tool output: only the end state.
+    for absent in [
+        "when does it ship",
+        "PRODUCER-PLAN-7",
+        "release notes body",
+        "sys",
+    ] {
+        assert!(
+            !judge[0].contains(absent),
+            "judge saw {absent:?}: {}",
+            judge[0]
+        );
+    }
+    let spans = crate::harness::read_spans(&dir, crate::route::cabin::MODEL_TRACE).unwrap();
+    let classes: Vec<String> = spans
+        .iter()
+        .filter_map(|span| span.route.as_ref().map(|r| r.class.clone()))
+        .collect();
+    assert_eq!(
+        classes.iter().filter(|c| *c == "background:judge").count(),
+        1,
+        "{classes:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_judge_stops_after_three_rounds_and_names_the_unmet_criteria() {
+    let (dir, conv) = judged("judge-ac3", crate::brain::Care::Careful);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let script = scripted(vec![
+        turn("It ships soon.", Vec::new()),
+        verdict(false, false),
+        turn("It ships in March.", Vec::new()),
+        verdict(false, false),
+        turn("It ships on March 3.", Vec::new()),
+        verdict(true, false),
+        turn("unused", Vec::new()),
+    ]);
+    let (out, history, _) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(judge_texts(&seen).len(), 3);
+    assert_eq!(seen.len(), 6, "the producer answered three times");
+    assert_eq!(
+        last_reply(&history),
+        "NOT MET after 3 independent checks of the done list:\n- Cites a source link (no link)\n\nIt ships on March 3."
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn judge_toml_sets_the_rounds() {
+    let (dir, conv) = judged("judge-cap", crate::brain::Care::Careful);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    std::fs::write(dir.join(crate::judge::JUDGE_CONFIG), "max_rounds = 1\n").unwrap();
+    let script = scripted(vec![
+        turn("It ships soon.", Vec::new()),
+        verdict(false, true),
+        turn("unused", Vec::new()),
+    ]);
+    let (_, history, _) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(judge_texts(&seen).len(), 1);
+    assert_eq!(
+        last_reply(&history),
+        "NOT MET after 1 independent checks of the done list:\n- Names the release date (no date)\n\nIt ships soon."
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_low_care_brief_or_a_chat_only_turn_never_calls_the_judge() {
+    let (dir, conv) = judged("judge-casual", crate::brain::Care::Casual);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let script = scripted(vec![turn("It ships soon.", Vec::new())]);
+    let (out, _, _) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (dir, conv) = judged("judge-chat-only", crate::brain::Care::Critical);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    crate::code_guard::set_chat_only(&conv, true);
+    let script = scripted(vec![turn("It ships soon.", Vec::new())]);
+    let (out, _, _) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    crate::code_guard::set_chat_only(&conv, false);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs one turn at depth 0 on `ask`, so a judge test controls the ask.
+fn run_asked(
+    client: &dyn ModelClient,
+    dir: &std::path::Path,
+    conv: &str,
+    ask: &str,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+    let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+    let input = LoopIn {
+        client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: conv,
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
+    (out, history, events)
+}
+
+/// Fails the judge's call; every other call goes to the script.
+struct JudgeDown(Script);
+
+impl ModelClient for JudgeDown {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        if req.text_format.as_ref().map(|f| f.name) == Some("judge_report") {
+            return Err(ClientError::Transport("connection reset".into()));
+        }
+        self.0.stream(req, cancel, sink)
+    }
+}
+
+#[test]
+fn a_judge_that_errors_or_answers_garbage_lets_the_turn_end_and_says_so() {
+    for (tag, down) in [("judge-garbage", false), ("judge-error", true)] {
+        let (dir, conv) = judged(tag, crate::brain::Care::Careful);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let script = scripted(vec![
+            turn("It ships on March 3.", Vec::new()),
+            turn("not a verdict", Vec::new()),
+        ]);
+        let wrapped = JudgeDown(script);
+        let client: &dyn ModelClient = if down { &wrapped } else { &wrapped.0 };
+        let (out, history, events) = run_asked(client, &dir, &conv, "when does it ship");
+        assert_eq!(out.stop, StopReason::EndTurn, "{tag}");
+        assert_eq!(last_reply(&history), "It ships on March 3.", "{tag}");
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, LoopEvent::Thought(t) if t == super::finalize::JUDGE_SKIPPED_LINE)
+            ),
+            "{tag}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn the_judges_tokens_count_in_the_runs_usage() {
+    let (dir, conv) = judged("judge-usage", crate::brain::Care::Careful);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let mut judge = verdict(true, true);
+    judge.usage = Usage {
+        input_tokens: 400,
+        output_tokens: 30,
+        ..Usage::default()
+    };
+    let mut answer = turn(
+        "It ships on March 3, per https://example.org/notes.",
+        Vec::new(),
+    );
+    answer.usage = Usage {
+        input_tokens: 1000,
+        output_tokens: 50,
+        ..Usage::default()
+    };
+    let script = scripted(vec![answer, judge]);
+    let (out, _, _) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, false),
+    );
+    assert_eq!(judge_texts(&script.seen.lock().unwrap()).len(), 1);
+    assert_eq!(out.usage.input_tokens, 1400);
+    assert_eq!(out.usage.output_tokens, 80);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_work_orders_judge_checks_grade_its_helper_while_bound() {
+    let order = crate::work_order::parse(&serde_json::json!({
+        "goal": "Summarize the release notes",
+        "acceptance": [
+            {"kind": "file", "path": "notes.md"},
+            {"kind": "judge", "ask": "The summary names every breaking change"}
+        ],
+        "report": {"format": "markdown"},
+        "target": {"writes": [], "reads": ["notes.txt"]}
+    }))
+    .unwrap();
+    let session = "judge-order/helper-1";
+    {
+        let _bound = crate::judge::bind_rubric(session, crate::judge::order_rubric(&order));
+        assert_eq!(
+            crate::judge::criteria(None, session),
+            vec!["The summary names every breaking change".to_string()]
+        );
+    }
+    assert!(crate::judge::criteria(None, session).is_empty());
 }

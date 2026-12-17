@@ -1349,10 +1349,17 @@ mod tests {
     impl ModelClient for CacheWarm {
         fn stream(
             &self,
-            _req: &crate::ResponsesRequest,
+            req: &crate::ResponsesRequest,
             _cancel: &CancelToken,
             _sink: &mut dyn FnMut(crate::StreamEvent),
         ) -> Result<crate::TurnOutput, crate::ClientError> {
+            // The done-list judge is not one of the prompts being measured.
+            if crate::judge::is_judge_request(req) {
+                return Ok(crate::TurnOutput {
+                    text: crate::judge::passing_verdict(req),
+                    ..Default::default()
+                });
+            }
             let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::TurnOutput {
                 text: "ok".into(),
@@ -1656,7 +1663,10 @@ mod tests {
                 .input
                 .iter()
                 .any(|item| crate::compact::message_text(item) == crate::brain::BRIEF_PROMPT);
-            let text = if brief {
+            let verdict = crate::judge::passing_verdict(req);
+            let text = if crate::judge::is_judge_request(req) {
+                verdict.as_str()
+            } else if brief {
                 self.briefs
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 r#"{"intent":"task","care":"careful","mood":"calm","domain":"files"}"#

@@ -146,33 +146,7 @@ pub(super) fn handle_empty_reply(
             ),
         };
         let banner = crate::edit_verify::exhausted_banner(&command, attempts);
-        if !last_assistant.trim_start().starts_with(&banner) {
-            let trimmed = last_assistant.trim();
-            let replacement = if trimmed.is_empty() {
-                banner
-            } else {
-                format!("{banner}\n\n{trimmed}")
-            };
-            let updated_existing = if trimmed.is_empty() {
-                false
-            } else {
-                drop_failed_draft(history, on_event, last_assistant);
-                match history.last_mut() {
-                    Some(InputItem::Message { role, content }) if role == "assistant" => {
-                        *content = vec![ContentPart::InputText(replacement.clone())];
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            on_event(LoopEvent::Text(replacement.clone()));
-            if !updated_existing {
-                history.push(InputItem::Message {
-                    role: "assistant".into(),
-                    content: vec![ContentPart::InputText(replacement)],
-                });
-            }
-        }
+        prepend_banner(history, on_event, last_assistant, banner);
         on_event(LoopEvent::Findings(
             crate::edit_verify::exhausted_findings_card(&command, &output, attempts),
         ));
@@ -492,6 +466,14 @@ pub(super) fn handle_empty_reply(
     if take_steers(input, history, &mut state.repeats) {
         return EmptyReplyOutcome::ContinueStep;
     }
+    // Last of the checks that can send the run back, so it grades the
+    // answer that would go out.
+    if !state.judge_done {
+        if let Some(outcome) = run_judge(input, history, last_assistant, kept, state, drive_blocked, on_event)
+        {
+            return outcome;
+        }
+    }
     if unread_line {
         stop_with_note(
             history,
@@ -510,6 +492,112 @@ pub(super) fn handle_empty_reply(
         );
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
+}
+
+/// The line a run shows when its done list went out unchecked.
+pub(super) const JUDGE_SKIPPED_LINE: &str =
+    "The independent check of the done list could not run, so this answer went out unchecked.";
+
+/// Grades a run that wrote no code and drove no desktop against its done
+/// list ([`crate::judge`]). `None` lets the turn go on to end; unmet criteria
+/// send the run back until the rounds run out, then head the reply.
+#[allow(clippy::too_many_arguments)]
+fn run_judge(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    last_assistant: &str,
+    kept: &super::Kept,
+    state: &mut super::TurnState,
+    blocked: bool,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Option<EmptyReplyOutcome> {
+    let criteria = crate::judge::criteria(state.brief.as_ref(), input.conversation_id);
+    if blocked
+        || criteria.is_empty()
+        || crate::code_guard::is_chat_only(input.conversation_id)
+        || !crate::judge::applies(&kept.ran, &kept.modified_paths)
+    {
+        state.judge_done = true;
+        return None;
+    }
+    let verdict = crate::judge::grade(&mut crate::judge::JudgeIn {
+        criteria: &criteria,
+        model: input.model,
+        client: input.client,
+        cancel: input.cancel,
+        conversation_id: input.conversation_id,
+        last_assistant,
+        ran: &kept.ran,
+        written: &kept.modified_paths,
+        usage: &mut state.usage,
+    });
+    state.judge_rounds += 1;
+    match verdict {
+        crate::judge::Verdict::Satisfied => {
+            state.judge_done = true;
+            None
+        }
+        crate::judge::Verdict::Cancelled => {
+            Some(EmptyReplyOutcome::Finish(StopReason::Cancelled, true))
+        }
+        crate::judge::Verdict::Failed(why) => {
+            state.judge_done = true;
+            eprintln!("grokhub judge: {why}; the turn ends unchecked");
+            on_event(LoopEvent::Thought(JUDGE_SKIPPED_LINE.into()));
+            None
+        }
+        crate::judge::Verdict::Unmet(unmet)
+            if state.judge_rounds >= crate::judge::max_rounds(&crate::perm::config_dir()) =>
+        {
+            state.judge_done = true;
+            let banner = crate::judge::unmet_banner(&unmet, state.judge_rounds);
+            prepend_banner(history, on_event, last_assistant, banner);
+            None
+        }
+        crate::judge::Verdict::Unmet(unmet) => {
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&crate::judge::send_back_note(&unmet)));
+            Some(EmptyReplyOutcome::ContinueStep)
+        }
+    }
+}
+
+/// Puts `banner` at the head of the run's last reply, once.
+fn prepend_banner(
+    history: &mut Vec<InputItem>,
+    on_event: &mut dyn FnMut(LoopEvent),
+    last_assistant: &str,
+    banner: String,
+) {
+    if last_assistant.trim_start().starts_with(&banner) {
+        return;
+    }
+    let trimmed = last_assistant.trim();
+    let replacement = if trimmed.is_empty() {
+        banner
+    } else {
+        format!("{banner}\n\n{trimmed}")
+    };
+    let updated_existing = if trimmed.is_empty() {
+        false
+    } else {
+        drop_failed_draft(history, on_event, last_assistant);
+        match history.last_mut() {
+            Some(InputItem::Message { role, content }) if role == "assistant" => {
+                *content = vec![ContentPart::InputText(replacement.clone())];
+                true
+            }
+            _ => false,
+        }
+    };
+    on_event(LoopEvent::Text(replacement.clone()));
+    if !updated_existing {
+        history.push(InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(replacement)],
+        });
+    }
 }
 
 /// Names on the tool list this turn actually sent.

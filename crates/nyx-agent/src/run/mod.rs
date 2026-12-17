@@ -360,6 +360,10 @@ struct TurnState {
     close_continued: bool,
     close_steps: Vec<String>,
     close_surfaced: bool,
+    /// Grading rounds the independent judge ran ([`crate::judge`]).
+    judge_rounds: u32,
+    /// The judge is satisfied, gave up, could not run, or does not apply.
+    judge_done: bool,
     written_handled: bool,
     edit_verify: crate::edit_verify::EditVerifyState,
     verify_escalated: bool,
@@ -487,6 +491,8 @@ impl TurnState {
             close_continued: false,
             close_steps: Vec::new(),
             close_surfaced: false,
+            judge_rounds: 0,
+            judge_done: false,
             written_handled: false,
             edit_verify: crate::edit_verify::EditVerifyState::default(),
             verify_escalated: false,

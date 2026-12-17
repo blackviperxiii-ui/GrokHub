@@ -1341,6 +1341,9 @@ impl ModelClient for Scripted {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
+        if crate::judge::is_judge_request(req) {
+            return Ok(text_turn(&crate::judge::passing_verdict(req)));
+        }
         let n = self.n.fetch_add(1, Ordering::SeqCst);
         if matches!(self.kind, Kind::Compact) && is_summary(req) {
             return Ok(text_turn("<summary>kept the plan</summary>"));
