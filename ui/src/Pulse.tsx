@@ -13,6 +13,8 @@ import {
   pulseRemind,
   pulseReviewApply,
   pulseReviewIssue,
+  pulseTidyMove,
+  pulseTidyPreview,
   pulseWhy,
   saveFeedPrompt,
   type LiveView,
@@ -21,6 +23,7 @@ import {
   type PulseIdea,
   type PulsePage,
   type PulseReviewDone,
+  type PulseTidyPreview,
 } from "./api";
 import { copyText } from "./features/clipboard/copyText";
 import { dialogOpen } from "./chatKeys";
@@ -300,6 +303,11 @@ export function Pulse({
   const [fixing, setFixing] = useState<PulseIdea | null>(null);
   /** A Live offer's checklist dialog. */
   const [live, setLive] = useState<LiveView | null>(null);
+  /** Downloads tidy approve dialog before a native Recycle Bin move. */
+  const [tidyAsk, setTidyAsk] = useState<
+    (PulseTidyPreview & { id: string; index: number }) | null
+  >(null);
+  const [tidyBusy, setTidyBusy] = useState(false);
   const end = useRef<HTMLLIElement>(null);
   const feedList = useRef<HTMLUListElement>(null);
   const polls = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -519,9 +527,10 @@ export function Pulse({
     }
   }
 
-  /** A chip under a post: a Live fix opens the checklist dialog, other fixes
-   * go to the card's own chat (nothing runs until sent), Ignore for now hides
-   * it, Remind me later brings it back at a time that fits the day. */
+  /** A chip under a post: a Live fix opens the checklist dialog, Downloads
+   * tidy opens an approve-then-Recycle-Bin dialog, other fixes go to the
+   * card's own chat (nothing runs until sent), Ignore for now hides it,
+   * Remind me later brings it back at a time that fits the day. */
   async function chip(id: string, c: PulseChip) {
     if (c.act === "ignore") {
       await act(id, "ignore", IGNORED_NOTE);
@@ -538,6 +547,11 @@ export function Pulse({
           setLive(await pulseLiveOpen(id, c.index));
           return;
         }
+        if (c.mode === "tidy") {
+          const preview = await pulseTidyPreview(id, c.index);
+          setTidyAsk({ ...preview, id, index: c.index });
+          return;
+        }
         const seed = await pulseOffer(id, c.index);
         onRun(seed.text, seed.conversationId);
       } else if (c.act === "remind") {
@@ -547,6 +561,21 @@ export function Pulse({
       }
     } catch (err) {
       fail(err);
+    }
+  }
+
+  async function approveTidy() {
+    if (!tidyAsk) return;
+    setTidyBusy(true);
+    try {
+      const done = await pulseTidyMove(tidyAsk.id, tidyAsk.index);
+      setTidyAsk(null);
+      ok(done.note);
+      getPulse().then(setPage, () => {});
+    } catch (err) {
+      fail(err);
+    } finally {
+      setTidyBusy(false);
     }
   }
 
@@ -585,13 +614,25 @@ export function Pulse({
     if (isTypingTarget(event.target)) return;
 
     if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      if (!shortcutsOpen && (editing || fixing !== null || live !== null || dialogOpen())) return;
+      if (
+        !shortcutsOpen &&
+        (editing || fixing !== null || live !== null || tidyAsk !== null || dialogOpen())
+      )
+        return;
       event.preventDefault();
       setShortcutsOpen((o) => !o);
       return;
     }
 
-    if (shortcutsOpen || editing || fixing !== null || live !== null || dialogOpen()) return;
+    if (
+      shortcutsOpen ||
+      editing ||
+      fixing !== null ||
+      live !== null ||
+      tidyAsk !== null ||
+      dialogOpen()
+    )
+      return;
     if (event.target instanceof Element && event.target.closest('[role="menu"]')) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
 
@@ -852,6 +893,47 @@ export function Pulse({
             onRun(seed.text, seed.conversationId);
           }}
         />
+      )}
+      {tidyAsk && (
+        <div className="fix-backdrop" onClick={() => !tidyBusy && setTidyAsk(null)}>
+          <div
+            className="card fix-window"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="Approve the list"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="fix-head">
+              <h2>{tidyAsk.label}</h2>
+              <button
+                type="button"
+                className="quiet icon-button"
+                aria-label="Close"
+                disabled={tidyBusy}
+                onClick={() => setTidyAsk(null)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="note">
+              Move {tidyAsk.names.length} {tidyAsk.names.length === 1 ? "file" : "files"} to the
+              Recycle Bin. Nothing is deleted for good.
+            </p>
+            <ul className="list" aria-label="Files to move">
+              {(tidyAsk.paths.length > 0 ? tidyAsk.paths : tidyAsk.names).map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
+            <div className="card-buttons">
+              <button type="button" className="wb-primary-btn" disabled={tidyBusy} onClick={() => void approveTidy()}>
+                Move to Recycle Bin
+              </button>
+              <button type="button" className="quiet" disabled={tidyBusy} onClick={() => setTidyAsk(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {shortcutsOpen && (
         <Shortcuts

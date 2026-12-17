@@ -153,7 +153,8 @@ pub enum HookRun {
 }
 
 /// The only subjects these events fire with: `on_session_start` from
-/// events.rs, `on_compact`, `on_stop` (StopFailure, StopCancelled),
+/// events.rs, `on_compact`, `on_run_end` (StopFailure, StopCancelled: the
+/// run's `EndCause::as_str`),
 /// `on_pre_llm_call`, `on_hold_stream`, and `on_session_delete` from run.rs /
 /// session.rs. Keep in step with those callers. Notification's one subject
 /// was a permission prompt, and nothing prompts any more.
@@ -165,8 +166,25 @@ const FIXED_SUBJECTS: &[(&str, &[&str])] = &[
     ("PreLlmCall", &[""]),
     ("HoldStream", &[""]),
     ("Notification", &["permission_prompt"]),
-    ("StopFailure", &[""]),
-    ("StopCancelled", &[""]),
+    ("StopFailure", &["error", "verification_exhausted"]),
+    (
+        "StopCancelled",
+        &[
+            "turn_cap",
+            "stalled",
+            "stall_blocked",
+            "repeat_cut",
+            "cut_off_streak",
+            "bad_arguments",
+            "edit_missed",
+            "denial_breaker",
+            "schema_gave_up",
+            "search_gave_up",
+            "out_of_time",
+            "cancelled",
+            "halted",
+        ],
+    ),
 ];
 
 fn run_state(hook: &Loaded, attached: bool) -> HookRun {
@@ -503,6 +521,13 @@ pub fn on_stop(
     stop_hook_active: bool,
 ) -> Option<String> {
     fire_stop(session, workspace, event, stop_hook_active, "")
+}
+
+/// [`on_stop`] at a run's end with its cause (`stalled`, `repeat_cut`) as the
+/// matcher subject, so a `StopCancelled` hook can match one cause. Never asks
+/// for more: the run is already over.
+pub fn on_run_end(session: &str, workspace: &Path, event: &str, cause: &str) -> Option<String> {
+    fire_stop(session, workspace, event, true, cause)
 }
 
 pub fn on_compact(session: &str, workspace: &Path, pre: bool) {

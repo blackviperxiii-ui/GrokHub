@@ -52,7 +52,7 @@ impl SkillTurnTracker {
             return;
         }
         let stop_reason = crate::route::skill_metrics::stop_reason_label(&out.stop);
-        let passed = matches!(out.stop, StopReason::EndTurn);
+        let passed = out.cause.is_finish();
         let output_tokens = out
             .usage
             .output_tokens
