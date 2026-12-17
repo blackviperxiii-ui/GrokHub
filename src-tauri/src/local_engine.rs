@@ -246,15 +246,21 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         })
     });
 
-    if ready && !downloading {
+    // An installed engine stays ready while a newer pin downloads in the
+    // background so chat is not blocked on the upgrade.
+    if ready {
         let (manifest, note) = host_manifest();
         let version = manifest
-            .map(|m| m.version)
+            .as_ref()
+            .map(|m| m.version.clone())
             .unwrap_or_else(|| "installed".into());
         let mut hint = format!(
             "llama-server is ready at {}",
             rd::server_path(config_dir).display()
         );
+        if downloading {
+            hint.push_str(" · updating engine in the background");
+        }
         if let Some(note) = note {
             hint.push_str(" · ");
             hint.push_str(note);
@@ -265,7 +271,7 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             size_label: String::new(),
             hint,
             button: String::new(),
-            progress: None,
+            progress,
             error: None,
         };
     }
@@ -627,12 +633,22 @@ fn claim_drafter_job(
     Ok(())
 }
 
+/// True when the app's own `{config}/bin` engine is older than the pinned
+/// build for this host and should download in the background.
+fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
+    rd::own_engine_below_pin(config_dir, &manifest.version)
+}
+
 pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, String> {
-    if rd::engine_binary_available(&config_dir) {
+    let (manifest_opt, note) = host_manifest();
+    let available = rd::engine_binary_available(&config_dir);
+    let upgrade = manifest_opt
+        .as_ref()
+        .is_some_and(|m| should_background_upgrade(&config_dir, m));
+    if available && !upgrade {
         return Ok(engine_info(&config_dir));
     }
-    let (manifest, note) = host_manifest();
-    let manifest = manifest.ok_or_else(|| {
+    let manifest = manifest_opt.ok_or_else(|| {
         "There's no llama.cpp build for this computer. Install llama-server and put it on PATH, or set GROKHUB_LLAMA_SERVER to its path.".to_string()
     })?;
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
@@ -641,10 +657,15 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let ctl = Arc::new(Control::default());
     let done = rd::partial_bytes(&rd::bin_dir(&config_dir), &manifest.asset).unwrap_or(0);
     claim_engine_job(state(), &manifest, &ctl, done)?;
+    let event_state = if upgrade {
+        "ready"
+    } else {
+        "downloading"
+    };
     let _ = app.emit(
         ENGINE_EVENT,
         EngineEvent {
-            state: "downloading".into(),
+            state: event_state.into(),
             progress: Some(EngineProgress {
                 done,
                 total: Some(manifest.asset.size),
@@ -698,7 +719,11 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             let _ = app2.emit(
                 ENGINE_EVENT,
                 EngineEvent {
-                    state: "downloading".into(),
+                    state: if upgrade {
+                        "ready".into()
+                    } else {
+                        "downloading".into()
+                    },
                     progress,
                     error: None,
                     message: None,
@@ -712,9 +737,20 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 ("ready", None)
             }
             EngineOutcome::Failed(_) | EngineOutcome::BadChecksum => {
-                ("missing", Some(message.clone()))
+                // A failed pin upgrade leaves the old binary usable.
+                if upgrade {
+                    ("ready", Some(message.clone()))
+                } else {
+                    ("missing", Some(message.clone()))
+                }
             }
-            EngineOutcome::Paused { .. } | EngineOutcome::Cancelled => ("missing", None),
+            EngineOutcome::Paused { .. } | EngineOutcome::Cancelled => {
+                if upgrade {
+                    ("ready", None)
+                } else {
+                    ("missing", None)
+                }
+            }
         };
         if let Ok(mut s) = state().lock() {
             s.engine = None;
@@ -1028,6 +1064,41 @@ mod tests {
         let info = engine_info(&dir);
         assert_eq!(info.state, "ready");
         assert!(info.button.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_upgrade_is_only_for_an_own_engine_below_the_pin() {
+        let dir = std::env::temp_dir().join(format!("gh-shell-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = rd::bin_dir(&dir);
+        std::fs::create_dir_all(&bin).unwrap();
+        let pin = rd::manifest_for_key("linux-x86_64").expect("linux pin");
+        assert!(
+            !should_background_upgrade(&dir, &pin),
+            "no binary → not an upgrade"
+        );
+        std::fs::write(rd::server_path(&dir), b"fake").unwrap();
+        assert!(
+            !should_background_upgrade(&dir, &pin),
+            "unmarked install is left alone"
+        );
+        std::fs::write(
+            bin.join("engine.json"),
+            format!("{{\"version\":\"b12977\"}}"),
+        )
+        .unwrap();
+        assert!(
+            should_background_upgrade(&dir, &pin),
+            "b12977 must background-fetch {}",
+            pin.version
+        );
+        std::fs::write(
+            bin.join("engine.json"),
+            format!("{{\"version\":\"{}\"}}", pin.version),
+        )
+        .unwrap();
+        assert!(!should_background_upgrade(&dir, &pin));
         let _ = std::fs::remove_dir_all(dir);
     }
 

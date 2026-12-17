@@ -20,9 +20,13 @@ const B11602_HELP: &str = "\
 const B12017_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
+/// The whole `llama-server --help` of llama.cpp b12963 (pinned before b13368 /
+/// v1.2.0; b12977 printed the same text).
 const B12963_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
+/// The pinned engine's `llama-server --help` (b13368 / llama.cpp v1.2.0).
+const B13368_HELP: &str =
+    include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
 
 fn nvidia(vram_mb: u64, free: u64) -> Gpu {
     Gpu {
@@ -594,7 +598,7 @@ fn not_live(help: &str, args: &[String]) -> Vec<String> {
 
 #[test]
 fn every_launch_flag_is_live_in_the_pinned_engine() {
-    for help in [B12963_HELP, B12017_HELP] {
+    for help in [B13368_HELP, B12963_HELP, B12017_HELP] {
         every_launch_flag_is_live_in(help);
     }
 }
@@ -690,10 +694,11 @@ fn the_flags_b12017_removed_never_go_out() {
     // ...and b12017 would refuse the draft length (`--model-draft` is still
     // an alias there).
     assert_eq!(not_live(B12017_HELP, &legacy.to_args()), ["--draft-max"]);
-    // So would the pinned b12963.
+    // So would b12963 and the pinned b13368.
     assert_eq!(not_live(B12963_HELP, &legacy.to_args()), ["--draft-max"]);
+    assert_eq!(not_live(B13368_HELP, &legacy.to_args()), ["--draft-max"]);
     // The names read from each build's own help are all live there.
-    for help in [B12017_HELP, B12963_HELP] {
+    for help in [B12017_HELP, B12963_HELP, B13368_HELP] {
         let pinned = DraftArgs {
             flags: ld::parse_help(help),
             ..legacy.clone()

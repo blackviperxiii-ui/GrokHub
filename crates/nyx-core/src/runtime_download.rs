@@ -42,6 +42,10 @@ pub struct PlatformAsset {
     pub size: u64,
     pub sha256: String,
     pub format: String,
+    /// When set, this platform stays on a different pin than the file-level
+    /// [`ManifestFile::version`] (Intel Macs keep b12977; b13368 dropped x64).
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,8 +143,12 @@ pub fn manifest_for_key(key: &str) -> Option<Manifest> {
     let asset = file.platforms.get(key)?.clone();
     asset.archive_format()?;
     pinned_url_ok(&asset.url)?;
+    let version = asset
+        .version
+        .clone()
+        .unwrap_or_else(|| file.version.clone());
     Some(Manifest {
-        version: file.version,
+        version,
         asset,
         platform_key: key.to_string(),
         extras: Vec::new(),
@@ -161,9 +169,13 @@ pub fn variant_for_key(key: &str, backend: &str) -> Option<(Manifest, u32)> {
         pinned_url_ok(&a.url)?;
     }
     let (asset, extras) = v.assets.split_first()?;
+    let version = asset
+        .version
+        .clone()
+        .unwrap_or_else(|| file.version.clone());
     Some((
         Manifest {
-            version: file.version,
+            version,
             asset: asset.clone(),
             platform_key: key.to_string(),
             extras: extras.to_vec(),
@@ -342,6 +354,22 @@ pub fn installed_build(config_dir: &Path) -> Option<u32> {
     installed_version(config_dir)
         .and_then(|v| engine_build(&v))
         .or_else(|| manifest_for_host().and_then(|m| engine_build(&m.version)))
+}
+
+/// True when `{config}/bin` has the app's own `llama-server` marked below
+/// `pinned` (a `bNNNNN` tag). Unmarked installs and PATH/env engines are
+/// left alone. Used to background-upgrade without blocking chat.
+pub fn own_engine_below_pin(config_dir: &Path, pinned: &str) -> bool {
+    if !server_path(config_dir).is_file() {
+        return false;
+    }
+    let Some(have) = installed_version(config_dir).and_then(|v| engine_build(&v)) else {
+        return false;
+    };
+    let Some(want) = engine_build(pinned) else {
+        return false;
+    };
+    have < want
 }
 
 /// `llama-server` is available from env, `{config}/bin`, or `PATH`.
@@ -933,11 +961,11 @@ mod tests {
         let _off = crate::offline::force_for_thread(true);
         assert_eq!(
             manifest_for_key("linux-x86_64").map(|m| m.version),
-            Some("b12977".to_string())
+            Some("b13368".to_string())
         );
         assert_eq!(
             variant_for_key("linux-x86_64", "cuda").map(|(m, _)| m.version),
-            Some("b12977".to_string())
+            Some("b13368".to_string())
         );
         // Downloading it is still refused.
         let m = manifest_for_key("linux-x86_64").unwrap();
@@ -956,21 +984,22 @@ mod tests {
     fn manifest_parses_and_every_url_is_https_and_allowlisted() {
         validate_manifest_urls().expect("manifest");
         let m = manifest_for_key("linux-x86_64").expect("linux asset");
-        assert_eq!(m.version, "b12977");
+        assert_eq!(m.version, "b13368");
         assert!(m.asset.url.starts_with("https://github.com/"));
-        assert_eq!(m.asset.size, 36_505_403);
+        assert_eq!(m.asset.size, 29_003_767);
         // x86_64 gets the Vulkan build (GPU when a driver loads, CPU otherwise).
         assert_eq!(
             m.asset.archive_file_name(),
-            "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"
+            "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
         );
         let w = manifest_for_key("windows-x86_64").expect("windows asset");
         assert_eq!(
             w.asset.archive_file_name(),
-            "llama-b12977-bin-win-vulkan-x64.zip"
+            "llama-b13368-bin-win-vulkan-x64.zip"
         );
-        assert_eq!(w.asset.size, 38_599_391);
-        // Arm gets the Vulkan builds too; Macs get Metal (Apple Silicon) or CPU (Intel).
+        assert_eq!(w.asset.size, 30_696_248);
+        // Arm gets the Vulkan builds too; Apple Silicon gets Metal; Intel Mac
+        // stays on b12977 (no macos-x64 asset from b13368 onward).
         let names: Vec<String> = [
             "linux-aarch64",
             "windows-aarch64",
@@ -983,33 +1012,54 @@ mod tests {
         assert_eq!(
             names,
             [
-                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
-                "llama-b12977-bin-win-vulkan-arm64.zip",
-                "llama-b12977-bin-macos-arm64.tar.gz",
+                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b13368-bin-win-vulkan-arm64.zip",
+                "llama-b13368-bin-macos-arm64.tar.gz",
                 "llama-b12977-bin-macos-x64.tar.gz",
             ]
         );
     }
 
     #[test]
-    fn every_platform_and_variant_is_pinned_to_the_b12977_release_files() {
-        for (key, file) in [
-            ("windows-x86_64", "llama-b12977-bin-win-vulkan-x64.zip"),
-            ("windows-aarch64", "llama-b12977-bin-win-vulkan-arm64.zip"),
-            ("linux-x86_64", "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"),
+    fn every_platform_and_variant_is_pinned_to_the_b13368_release_files() {
+        for (key, version, file) in [
+            (
+                "windows-x86_64",
+                "b13368",
+                "llama-b13368-bin-win-vulkan-x64.zip",
+            ),
+            (
+                "windows-aarch64",
+                "b13368",
+                "llama-b13368-bin-win-vulkan-arm64.zip",
+            ),
+            (
+                "linux-x86_64",
+                "b13368",
+                "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
+            ),
             (
                 "linux-aarch64",
-                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
+                "b13368",
+                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
             ),
-            ("macos-aarch64", "llama-b12977-bin-macos-arm64.tar.gz"),
-            ("macos-x86_64", "llama-b12977-bin-macos-x64.tar.gz"),
+            (
+                "macos-aarch64",
+                "b13368",
+                "llama-b13368-bin-macos-arm64.tar.gz",
+            ),
+            (
+                "macos-x86_64",
+                "b12977",
+                "llama-b12977-bin-macos-x64.tar.gz",
+            ),
         ] {
             let m = manifest_for_key(key).expect(key);
-            assert_eq!(m.version, "b12977", "{key}");
+            assert_eq!(m.version, version, "{key}");
             assert_eq!(m.asset.archive_file_name(), file, "{key}");
             assert_eq!(
                 m.asset.url,
-                format!("https://github.com/ggml-org/llama.cpp/releases/download/b12977/{file}")
+                format!("https://github.com/ggml-org/llama.cpp/releases/download/{version}/{file}")
             );
         }
         for (key, backend, files) in [
@@ -1017,7 +1067,7 @@ mod tests {
                 "windows-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12977-bin-win-cuda-12.4-x64.zip",
+                    "llama-b13368-bin-win-cuda-12.4-x64.zip",
                     "cudart-llama-bin-win-cuda-12.4-x64.zip",
                 ],
             ),
@@ -1025,21 +1075,59 @@ mod tests {
                 "linux-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                    "cudart-llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
                 ],
             ),
             (
                 "windows-x86_64",
                 "rocm",
-                vec!["llama-b12977-bin-win-rocm-10.0-x64.zip"],
+                vec!["llama-b13368-bin-win-rocm-10.0-x64.zip"],
             ),
         ] {
             let (m, _) = variant_for_key(key, backend).expect(backend);
-            assert_eq!(m.version, "b12977", "{key} {backend}");
+            assert_eq!(m.version, "b13368", "{key} {backend}");
             let names: Vec<String> = m.assets().map(|a| a.archive_file_name()).collect();
             assert_eq!(names, files, "{key} {backend}");
         }
+    }
+
+    #[test]
+    fn intel_mac_keeps_an_explicit_b12977_pin() {
+        let m = manifest_for_key("macos-x86_64").expect("macos-x86_64");
+        assert_eq!(m.version, "b12977");
+        assert_eq!(m.asset.version.as_deref(), Some("b12977"));
+        assert_eq!(m.asset.size, 12_780_508);
+        assert_eq!(
+            m.asset.sha256,
+            "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f"
+        );
+        let global = parse_manifest().expect("manifest").version;
+        assert_eq!(global, "b13368");
+        assert_ne!(m.version, global);
+    }
+
+    #[test]
+    fn own_engine_below_pin_detects_an_older_mark() {
+        let dir = tmp("below-pin");
+        fs::create_dir_all(bin_dir(&dir)).unwrap();
+        fs::write(server_path(&dir), b"x").unwrap();
+        assert!(!own_engine_below_pin(&dir, "b13368"), "no mark → leave alone");
+        let mark = |v: &str| {
+            fs::write(
+                bin_dir(&dir).join(ENGINE_MARK),
+                format!("{{\"version\":\"{v}\"}}"),
+            )
+            .unwrap()
+        };
+        mark("b12977");
+        assert!(own_engine_below_pin(&dir, "b13368"));
+        assert!(!own_engine_below_pin(&dir, "b12977"));
+        mark("b13368");
+        assert!(!own_engine_below_pin(&dir, "b13368"));
+        mark("b11995");
+        assert!(own_engine_below_pin(&dir, "b13368"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1050,9 +1138,9 @@ mod tests {
             Err("This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string())
         );
         assert_eq!(engine_ok("b11996"), Ok(()));
-        assert_eq!(engine_ok("b12977"), Ok(()));
+        assert_eq!(engine_ok("b13368"), Ok(()));
         assert_eq!(
-            engine_ok(&manifest_for_host().map_or("b12977".into(), |m| m.version)),
+            engine_ok(&manifest_for_host().map_or("b13368".into(), |m| m.version)),
             Ok(())
         );
         // What `llama-server --version` prints, old and new layouts.
@@ -1086,7 +1174,7 @@ mod tests {
         mark("b11602");
         assert!(!engine_installed(&dir));
         assert_eq!(find_engine(&dir).filter(|p| p.starts_with(&dir)), None);
-        mark("b12977");
+        mark("b13368");
         assert!(engine_installed(&dir));
         assert!(find_engine(&dir).is_some());
         let _ = fs::remove_dir_all(dir);
@@ -1343,6 +1431,7 @@ mod tests {
                 size: body.len() as u64,
                 sha256: model_download::sha256_hex(body),
                 format: format.into(),
+                version: None,
             },
             extras: Vec::new(),
             variant: None,
@@ -1389,6 +1478,7 @@ mod tests {
             size: body.len() as u64,
             sha256: model_download::sha256_hex(body),
             format: "tar.gz".into(),
+            version: None,
         }
     }
 

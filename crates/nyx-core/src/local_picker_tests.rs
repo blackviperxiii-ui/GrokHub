@@ -816,7 +816,7 @@ fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
         .expect("qwen4 uncensored present");
     assert_ne!(
         uncensored.bucket, H,
-        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b12977: {:?}",
+        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b13368: {:?}",
         uncensored
     );
 }
@@ -971,7 +971,7 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b12977");
+    assert_eq!(pinned, "b13368");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)
