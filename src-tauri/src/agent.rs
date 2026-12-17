@@ -1570,6 +1570,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // Where a lead session began: a review reads its change from here.
         if lead_turn {
             nyx_agent::review::note_base(&conversation_id, &route.workspace);
+        } else if crate::projects::chat::folder(&config_dir, &conversation_id).as_deref()
+            == Some(route.workspace.as_path())
+        {
+            // A chat with a project attached: its review and its Commit and
+            // Push read the change from here, as a lead session's do.
+            nyx_agent::review::note_chat_base(&conversation_id, &route.workspace);
         }
         crate::helper_asks::turn_started(&conversation_id);
         // A side answer on a lead session moves its tasks' state too.

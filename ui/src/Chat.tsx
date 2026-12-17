@@ -78,6 +78,9 @@ import { ChatTabs } from "./ChatTabs";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
+import { chatTurnMark } from "./features/chat-actions/api";
+import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/chatActions";
 import {
   type Cut,
   cutFor,
@@ -245,6 +248,8 @@ export type Item =
   | { kind: "halted" }
   /** What a slash command did. It stays in the log and never reaches the model. */
   | { kind: "slash"; command: string; text: string }
+  /** Changes, Review, Test or Ship in a chat with a project attached. */
+  | ({ kind: "chatAction" } & ChatActionItem)
   /** `/export` saved this chat; the card opens or shows the file. */
   | { kind: "saved"; saved: SavedFile }
   /** A destructive slash command asks first; Yes runs `yes`. */
@@ -1476,6 +1481,8 @@ function LogItem({
           <p className="card-detail-line plain">{item.text}</p>
         </div>
       );
+    case "chatAction":
+      return <ChatActionCard item={item} />;
     case "confirm":
       return (
         <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
@@ -2022,6 +2029,17 @@ function ChatInner({
 
   const [busy, setBusy] = useState(false);
   const project = useChatProject(conversationId, busy, !remote && !embedded);
+  const bound = project.project;
+  const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;
+  const wasBusy = useRef(false);
+  const reviewTurn = useRef(false);
+  useEffect(() => {
+    if (busy && !wasBusy.current) {
+      if (actionsIn && !reviewTurn.current) void chatTurnMark(actionsIn).catch(() => {});
+      reviewTurn.current = false;
+    }
+    wasBusy.current = busy;
+  }, [busy, actionsIn]);
   /** The chat whose reply is running. Another chat opened meanwhile (Clear
    * chat, or deleting the open one) shows Send, and its messages wait. */
   const [runIn, setRunIn] = useState<string>();
@@ -3640,9 +3658,23 @@ function ChatInner({
     setNextUp((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, as: "chat", shown: `$ ${line}` }));
   }
 
+  function runChatAction(action: ChatAction, chatId: string) {
+    const at = Date.now();
+    setItems((now) => [...now, { kind: "chatAction", action, run: `${action}-${at}`, conversationId: chatId, at }]);
+    if (action !== "review") return;
+    reviewTurn.current = true;
+    void deliver(REVIEW_ASK, [], false, "chat");
+  }
+
   /** Runs a slash line and applies what it did. `box` is what the box held
    * when the line was sent, and `files` what was attached to it. */
   async function slash(line: string, box = line, files: typeof attach.files = []) {
+    const action = actionsIn ? chatActionOf(line) : null;
+    if (action && actionsIn) {
+      setDraft((now) => (now.trim() === box.trim() ? "" : now));
+      runChatAction(action, actionsIn);
+      return;
+    }
     if (slashing.current.has(line)) {
       setAck(SLASH_RUNNING);
       return;
@@ -4260,6 +4292,7 @@ function ChatInner({
         />
       )}
       {!remote && !embedded && <ProjectHeader state={project} />}
+      {actionsIn && <ChatActionBar busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
