@@ -12,6 +12,7 @@
 
 use super::builtin::{self, Profile};
 use super::record::{route_for, ModelCard, ModelMeta, Prices, SourceKind};
+use super::search_scores;
 
 /// Fill `a` from `b` when `a` is unknown, or always when the field is pinned.
 fn take<T: Clone>(a: &mut Option<T>, b: &Option<T>, pinned: bool) {
@@ -123,6 +124,8 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
     if prob_pinned {
         meta.card.probation = card.probation;
     }
+    // Sourced search scores fill only when listing/pin/profile left search unknown.
+    search_scores::fill_search(&mut meta.card.caps.search, &meta.id);
 }
 
 /// The profile's card for a registry id, before any fill: a test and
@@ -320,6 +323,31 @@ mod tests {
         }
         assert_eq!(bundled_card("openrouter/openrouter/auto"), None);
         assert_eq!(bundled_card("grok-4.7-fast"), None);
+    }
+
+    #[test]
+    fn search_scores_fill_when_unknown_and_yield_to_a_listing() {
+        let mut bare = ModelMeta::bare("claude-sonnet-5.5");
+        fill(&mut bare, &[SourceKind::Anthropic]);
+        assert_eq!(bare.card.caps.search, Some(93));
+
+        let mut listed = ModelMeta {
+            id: "claude-sonnet-5.5".into(),
+            card: ModelCard {
+                caps: super::super::record::CapabilityScores {
+                    search: Some(11),
+                    ..Default::default()
+                },
+                ..ModelCard::default()
+            },
+            ..ModelMeta::default()
+        };
+        fill(&mut listed, &[SourceKind::Anthropic]);
+        assert_eq!(listed.card.caps.search, Some(11), "listing wins");
+
+        let mut unknown = ModelMeta::bare("acme/no-search-row");
+        fill(&mut unknown, &[SourceKind::OpenAiCompatible]);
+        assert_eq!(unknown.card.caps.search, None);
     }
 
     #[test]
