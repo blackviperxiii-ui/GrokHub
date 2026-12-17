@@ -433,7 +433,7 @@ fn judge_prompt(
 /// commands with how each ended, its last test run, and its subagent and
 /// connector calls. Every item is cleaned and on one line, so neither a path
 /// nor a command can add a line of its own.
-fn work_lines(ran: &[Ran], written: &[String]) -> Vec<String> {
+pub(crate) fn work_lines(ran: &[Ran], written: &[String]) -> Vec<String> {
     let mut lines = vec!["Work this run (from the tool calls, not the reply):".to_string()];
     let files: Vec<String> = written
         .iter()
@@ -512,12 +512,12 @@ fn other_call(ran: &[Ran], at: usize) -> Option<String> {
 
 /// `text` as the judge may read it: keys, tokens, passwords and personal
 /// details masked.
-fn cleaned(text: &str) -> String {
+pub(crate) fn cleaned(text: &str) -> String {
     nyx_core::redact_pii(&nyx_core::redact_for_share(text)).0
 }
 
 /// [`cleaned`] `text` on one line, clipped.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let flat = cleaned(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -527,7 +527,7 @@ fn one_line(text: &str) -> String {
 
 const INTENTION_CLIP: usize = 160;
 
-fn json_object(text: &str) -> Option<Value> {
+pub(crate) fn json_object(text: &str) -> Option<Value> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     if end < start {

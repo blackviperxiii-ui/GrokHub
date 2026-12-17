@@ -1098,6 +1098,10 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
                 .with_tool("todo_write"),
         )
     });
+    // A work order's judge checks grade the helper's run like a done list.
+    let _rubric = job.order.as_ref().map(|order| {
+        crate::judge::bind_rubric(&job.conversation_id, crate::judge::order_rubric(order))
+    });
     let mut done = run_child_retrying(&job, &tx);
     // The language servers the helper started end with it, before its
     // worktree is sealed or removed.

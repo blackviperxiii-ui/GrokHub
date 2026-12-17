@@ -45,6 +45,7 @@ pub mod identity;
 mod image_budget;
 pub mod imagine_keychain;
 pub mod indexers;
+mod judge;
 pub mod keyring_blob;
 mod lead;
 mod loopback;

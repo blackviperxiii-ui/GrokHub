@@ -9,6 +9,7 @@
 - `cargo test -p nyx-agent subagent::`
 ## Key files
 - `crates/nyx-agent/src/work_order.rs`: `WorkOrder`, `parse`, `missing`, `schema`, `render` (the helper's whole task), `Check::gate`, `result_block`.
+- `crates/nyx-agent/src/judge.rs`: `order_rubric` and `bind_rubric` turn an order's `judge` checks into the done list the independent judge grades the helper against.
 - `crates/nyx-agent/src/subagent.rs`: `spawn_schema`, `parse_spec`, `spawn`, `run_job` (appends the result block), `status_kind`, `format_result`.
 - `crates/nyx-agent/src/code_guard.rs`: `set_project_chat` / `is_project_chat`, set by `bind_project` in `src-tauri/src/code_agent.rs`.
 ## Change recipe
