@@ -30,14 +30,20 @@ export function Tooltip({
   children,
   placement = "top",
   touchHold = true,
+  disabled = false,
 }: {
   label: string;
   children: ReactElement<TriggerProps>;
   placement?: Placement;
   /** Press-and-hold on touch. Off when the trigger already owns a long press. */
   touchHold?: boolean;
+  /** Keep the trigger and layout, but suppress the tooltip. */
+  disabled?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [requestedOpen, setOpen] = useState(false);
+  // Drop an open tip on disable so it cannot reappear on re-enable.
+  if (disabled && requestedOpen) setOpen(false);
+  const open = !disabled && requestedOpen;
   const tipId = useId();
   const holdTimer = useRef<number | null>(null);
   const pointerKind = useRef<"mouse" | "pen" | "touch" | null>(null);
@@ -59,8 +65,8 @@ export function Tooltip({
   }, []);
 
   const show = useCallback(() => {
-    setOpen(true);
-  }, []);
+    if (!disabled) setOpen(true);
+  }, [disabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -87,7 +93,7 @@ export function Tooltip({
     };
   }, [open, floating.refs, hide]);
 
-  useEffect(() => () => clearHold(), []);
+  useEffect(() => () => clearHold(), [disabled]);
 
   const child = Children.only(children);
   if (!isValidElement(child)) return children as ReactNode;
@@ -108,7 +114,7 @@ export function Tooltip({
   }
 
   function onPointerDown(e: ReactPointerEvent<HTMLSpanElement>) {
-    if (!touchHold || e.pointerType !== "touch") return;
+    if (disabled || !touchHold || e.pointerType !== "touch") return;
     pointerKind.current = "touch";
     clearHold();
     holdTimer.current = window.setTimeout(() => show(), TOUCH_HOLD_MS);
