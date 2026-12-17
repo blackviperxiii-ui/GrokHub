@@ -103,7 +103,7 @@ pub fn drain_side_events() -> Vec<SideEvent> {
 /// The `spawn_subagent` description in normal Chat, which has no explore,
 /// review or worktree helpers.
 const CHAT_SPAWN_DESCRIPTION: &str =
-    "Start a helper; do small or sequential work yourself. general: your permissions. background: task id.";
+    "Start a helper; do small or sequential work yourself. general: your permissions. background: task id. work_order instead of prompt: a typed brief; the helper starts fresh with only it.";
 
 /// Why normal Chat refuses this helper.
 fn chat_helper_refusal(spec: &Spec) -> String {
@@ -126,7 +126,7 @@ pub fn spawn_schema() -> Value {
     let description = if crate::tools::registry::bound_chat_only() {
         CHAT_SPAWN_DESCRIPTION
     } else {
-        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id."
+        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id. work_order instead of prompt: a typed brief; the helper starts fresh with only it and the project rules."
     };
     json!({
         "type": "function",
@@ -143,9 +143,9 @@ pub fn spawn_schema() -> Value {
                 "background": {"type": "boolean"},
                 "run_in_background": {"type": "boolean"},
                 "isolation": {"type": "string"},
-                "redo": {"type": "string"}
+                "redo": {"type": "string"},
+                "work_order": crate::work_order::schema()
             },
-            "required": ["prompt"],
             "additionalProperties": false
         }
     })
@@ -289,6 +289,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ticket,
         work: None,
         review: None,
+        order: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -510,6 +511,7 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         ticket,
         work: None,
         review: None,
+        order: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -605,6 +607,8 @@ struct Spec {
     worktree: bool,
     /// The key of the helper work this worktree helper redoes.
     redo: Option<String>,
+    /// A typed brief. `prompt` is then its rendered text.
+    order: Option<crate::work_order::WorkOrder>,
 }
 
 fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
@@ -656,21 +660,18 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             );
         }
     }
-    // Item 34: with boundary routing on, a general helper needs a brief and
-    // runs fresh on the cheap lane rather than forking the chat.
-    let briefed = !spec.explore
-        && !spec.worktree
-        && spec.persona.trim().is_empty()
-        && crate::route::boundary::enabled(&crate::perm::app_config_dir());
-    if briefed {
-        let missing = crate::route::boundary::missing_brief(&spec.prompt);
-        if !missing.is_empty() {
-            return (
-                ToolOutput::err(crate::route::boundary::brief_refusal(&missing)),
-                Usage::default(),
-            );
-        }
+    // In an orchestrated chat (boundary routing on) or a Chat with a project
+    // attached, a general helper needs a typed work order. With routing on it
+    // runs on the cheap lane.
+    let general = !spec.explore && !spec.worktree && spec.persona.trim().is_empty();
+    let orchestrated = crate::route::boundary::enabled(&crate::perm::app_config_dir());
+    if general
+        && spec.order.is_none()
+        && (orchestrated || crate::code_guard::is_project_chat(call.session))
+    {
+        return (ToolOutput::err(order_refusal()), Usage::default());
     }
+    let briefed = general && orchestrated;
     // The harness decides: the model only proposed this helper.
     let ticket = match crate::subagent_policy::admit(&crate::subagent_policy::Ask {
         session: root_session(call.session),
@@ -801,6 +802,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     let fork = (call.depth == 0
         && child_model == call.model
         && !briefed
+        && spec.order.is_none()
         && !spec.explore
         && spec.persona.trim().is_empty()
         && job_work.is_none())
@@ -814,7 +816,13 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             Some(note) => format!("{}\n\n{note}", spec.prompt),
             None => spec.prompt,
         };
-        match parent_request(call.session).and_then(|req| known_context(&req.input)) {
+        // A work order is the whole brief: nothing of the chat rides along.
+        let known = spec
+            .order
+            .is_none()
+            .then(|| parent_request(call.session).and_then(|req| known_context(&req.input)))
+            .flatten();
+        match known {
             Some(known) => format!("{task}\n\n{known}"),
             None => task,
         }
@@ -889,6 +897,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ticket,
         work: job_work,
         review,
+        order: spec.order,
     };
     if spec.background {
         thread::spawn(move || run_job(job, None));
@@ -1044,6 +1053,7 @@ struct ChildJob {
     work: Option<(Work, work::Live)>,
     /// A review helper's run, ended when the helper does.
     review: Option<crate::review::Run>,
+    order: Option<crate::work_order::WorkOrder>,
 }
 
 struct ChildDone {
@@ -1157,6 +1167,19 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
             done.text.push('\n');
         }
         done.text.push_str(&line);
+    }
+    // A work order's helper ends with its machine-readable result block.
+    if let Some(order) = &job.order {
+        let block = crate::work_order::result_block(
+            order,
+            &job.agent_id,
+            status_kind(&done.stop),
+            &done.said,
+        );
+        if !done.text.is_empty() {
+            done.text.push('\n');
+        }
+        done.text.push_str(&block);
     }
     let cancelled = matches!(done.stop, StopReason::Cancelled | StopReason::Halted);
     job.tasks.note_end(&job.agent_id, &done.usage);
@@ -1472,16 +1495,33 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
     if value.as_object().is_none() {
         return Err("arguments must be a JSON object".into());
     }
-    let prompt = text_field(&value, &["prompt"]);
-    if prompt.is_empty() {
-        return Err("prompt is required".into());
+    let order = match value.get("work_order") {
+        None | Some(Value::Null) => None,
+        Some(order) => Some(crate::work_order::parse(order)?),
+    };
+    let mut prompt = text_field(&value, &["prompt"]);
+    match (&order, prompt.is_empty()) {
+        (Some(_), false) => return Err("send either prompt or work_order, not both".into()),
+        (Some(order), true) => prompt = order.render(),
+        (None, true) => return Err("prompt or work_order is required".into()),
+        (None, false) => {}
     }
-    let isolation = value
-        .get("isolation")
-        .and_then(|item| item.as_str())
-        .unwrap_or("none")
-        .trim()
-        .to_ascii_lowercase();
+    let named = |item: Option<&Value>| {
+        item.and_then(|item| item.as_str())
+            .map(|text| text.trim().to_ascii_lowercase())
+            .filter(|text| !text.is_empty())
+    };
+    let ordered = order
+        .as_ref()
+        .and_then(|order| named(Some(&Value::String(order.isolation.clone()))));
+    let isolation = match (named(value.get("isolation")), ordered) {
+        (Some(top), Some(inner)) if top != inner => {
+            return Err(format!(
+                "isolation `{top}` and work_order isolation `{inner}` disagree; send one"
+            ))
+        }
+        (top, inner) => top.or(inner).unwrap_or_else(|| "none".into()),
+    };
     let worktree = match isolation.as_str() {
         "" | "none" => false,
         "worktree" => true,
@@ -1520,16 +1560,31 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
     if review {
         persona = crate::review::REVIEW_PERSONA.to_string();
     }
+    let mut description = text_field(&value, &["description"]);
+    if description.is_empty() {
+        if let Some(order) = &order {
+            description = order.title_line().to_string();
+        }
+    }
     Ok(Spec {
         prompt,
-        description: text_field(&value, &["description"]),
+        description,
         persona,
         explore,
         review,
         background: bool_field(&value, &["background", "run_in_background"]),
         worktree,
         redo,
+        order,
     })
+}
+
+/// Why a general helper without a work order is refused here.
+fn order_refusal() -> String {
+    format!(
+        "a general helper in this chat needs a work_order, not a prompt. It is missing {}.",
+        crate::work_order::REQUIRED.join(", ")
+    )
 }
 
 fn named_kind(value: &Value) -> String {
@@ -1894,6 +1949,16 @@ fn format_result(text: &str, id: &str, work: Option<&Work>, stop: &StopReason) -
         out.push_str(&format!("work: {}", work.key));
     }
     out
+}
+
+/// How a child ended, in one word: done, partial, failed or stopped.
+fn status_kind(stop: &StopReason) -> &'static str {
+    match stop {
+        StopReason::EndTurn => "done",
+        StopReason::MaxTurns => "partial",
+        StopReason::Cancelled | StopReason::Halted => "stopped",
+        StopReason::Error(_) | StopReason::VerificationExhausted { .. } => "failed",
+    }
 }
 
 /// How a child ended, in words the parent can act on.
@@ -3135,8 +3200,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn order_args(goal: &str) -> String {
+        json!({
+            "type": "general",
+            "work_order": {
+                "goal": goal,
+                "target": {"reads": ["src/lib.rs"]},
+                "acceptance": [{"kind": "command", "run": "cargo test", "expect": "ok"}],
+                "report": {"format": "plain", "max_words": 40}
+            }
+        })
+        .to_string()
+    }
+
     #[test]
-    fn with_boundary_routing_a_general_helper_needs_a_brief_and_starts_fresh() {
+    fn with_boundary_routing_a_general_helper_needs_a_work_order_and_starts_fresh() {
         let dir = scratch("briefed");
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -3144,13 +3222,11 @@ mod tests {
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let sid = session("briefed");
         let parent_id = sid.clone();
-        let brief = "Goal: find the bug\nConstraints: read only\nEdge cases: none\n\
-                     Done when: the cause is named\nFiles: src/lib.rs";
         // (depth, input, class, helper) of every request.
         type Seen = Vec<(usize, Vec<InputItem>, &'static str, bool)>;
         let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let brief_args = spawn_args(brief, "general", false, "none");
+        let ordered = order_args("find the bug");
         let client = fake(&sid, move |req, _cancel, n| {
             let depth = depth_of(&parent_id, &req.conversation_id);
             log.lock().unwrap().push((
@@ -3169,7 +3245,7 @@ mod tests {
                     Usage::default(),
                 )),
                 (0, 1) => Ok(calls_turn(
-                    vec![call("briefed", "spawn_subagent", &brief_args)],
+                    vec![call("briefed", "spawn_subagent", &ordered)],
                     Usage::default(),
                 )),
                 (1, _) => Ok(text_turn("child-done", Usage::default())),
@@ -3187,19 +3263,157 @@ mod tests {
         );
         assert_eq!(out.stop, StopReason::EndTurn);
         let outputs = joined_outputs(&history);
-        assert!(outputs.contains("needs a brief"), "{outputs}");
+        assert!(
+            outputs.contains(
+                "a general helper in this chat needs a work_order, not a prompt. It is missing goal, acceptance, report.format, target."
+            ),
+            "{outputs}"
+        );
         assert!(outputs.contains("child-done"), "{outputs}");
         let seen = seen.lock().unwrap();
         let (_, parent, _, parent_helper) = seen.iter().find(|(d, ..)| *d == 0).unwrap();
         assert!(!parent_helper, "the chat's own calls are not a helper's");
         let children: Vec<_> = seen.iter().filter(|(d, ..)| *d == 1).collect();
-        assert_eq!(children.len(), 1, "only the briefed helper ran");
+        assert_eq!(children.len(), 1, "only the ordered helper ran");
         let (_, input, class, helper) = children[0];
-        assert!(!input.starts_with(parent), "a briefed helper starts fresh");
+        assert!(!input.starts_with(parent), "an ordered helper starts fresh");
         assert_eq!(*class, crate::route::boundary::HELPER_CLASS);
         assert!(*helper, "routing knows the call is a helper's");
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_chat_helper_runs_its_work_order_with_the_rules_and_nothing_of_the_chat() {
+        let dir = scratch("ordered");
+        git_repo(&dir);
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "Run fmt-check-5512 before you finish.\n",
+        )
+        .unwrap();
+        let cfg = scratch("orderedcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let sid = session("ordered");
+        crate::code_guard::set_project_chat(&sid, true);
+        let parent_id = sid.clone();
+        let firsts: Arc<Mutex<Vec<Vec<InputItem>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&firsts);
+        let ordered = order_args("name-the-cause-9021");
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => one(
+                    "bare",
+                    "spawn_subagent",
+                    &spawn_args("find the bug", "general", false, "none"),
+                ),
+                (0, 1) => one("ordered", "spawn_subagent", &ordered),
+                (1, 0) => {
+                    log.lock().unwrap().push(req.input.clone());
+                    Ok(text_turn("cause named, cargo test ok", Usage::default()))
+                }
+                _ => Ok(text_turn("parent-done", Usage::default())),
+            }
+        });
+        let (out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        crate::code_guard::set_project_chat(&sid, false);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let outputs = joined_outputs(&history);
+        assert!(
+            outputs.contains("It is missing goal, acceptance, report.format, target."),
+            "{outputs}"
+        );
+        let firsts = firsts.lock().unwrap().clone();
+        assert_eq!(firsts.len(), 1, "only the ordered helper ran");
+        let input = &firsts[0];
+        assert!(!input
+            .iter()
+            .any(|item| crate::compact::message_text(item) == "go"));
+        // The system row is the helper's own; the one user message is the task.
+        let told: Vec<String> = input
+            .iter()
+            .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+            .map(crate::compact::message_text)
+            .collect();
+        assert_eq!(
+            told.len(),
+            1,
+            "one task message and nothing of the chat: {told:?}"
+        );
+        assert!(told[0].contains("Goal: name-the-cause-9021"), "{}", told[0]);
+        assert!(
+            told[0].contains("- `cargo test` exits 0 and its output matches `ok`"),
+            "{}",
+            told[0]
+        );
+        assert!(told[0].contains("fmt-check-5512"), "{}", told[0]);
+        assert!(!told[0].contains("The chat already read"), "{}", told[0]);
+        let block = outputs
+            .lines()
+            .find_map(|line| line.strip_prefix("result block: "))
+            .expect("the result ends with its block");
+        let block: Value = serde_json::from_str(block).unwrap();
+        assert_eq!(block["status"], "done");
+        assert!(block["task_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(
+            block["report"],
+            json!({"format": "plain", "max_words": 40, "words": 5, "ok": true})
+        );
+        assert_eq!(
+            block["acceptance"],
+            json!([{"kind": "command", "run": "cargo test", "expect": "ok"}])
+        );
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_spawn_takes_a_prompt_or_a_work_order_but_not_both() {
+        let ws = scratch("bothspec");
+        let both = json!({"prompt": "p", "work_order": {"goal": "g"}}).to_string();
+        let err = parse_spec(&ws, &both).err().unwrap();
+        assert_eq!(
+            err,
+            "this work order is missing acceptance, report.format, target. Add them and spawn again."
+        );
+        let mut order: Value = serde_json::from_str(&order_args("g")).unwrap();
+        order["prompt"] = json!("p");
+        assert_eq!(
+            parse_spec(&ws, &order.to_string()).err().unwrap(),
+            "send either prompt or work_order, not both"
+        );
+        assert_eq!(
+            parse_spec(&ws, "{}").err().unwrap(),
+            "prompt or work_order is required"
+        );
+        let mut clash: Value = serde_json::from_str(&order_args("g")).unwrap();
+        clash["isolation"] = json!("none");
+        clash["work_order"]["isolation"] = json!("worktree");
+        assert_eq!(
+            parse_spec(&ws, &clash.to_string()).err().unwrap(),
+            "isolation `none` and work_order isolation `worktree` disagree; send one"
+        );
+        let mut inner: Value = serde_json::from_str(&order_args("g")).unwrap();
+        inner["work_order"]["isolation"] = json!("worktree");
+        inner["work_order"]["title"] = json!("Fix it");
+        let spec = parse_spec(&ws, &inner.to_string()).unwrap();
+        assert!(spec.worktree);
+        assert_eq!(spec.description, "Fix it");
+        assert!(
+            spec.prompt.starts_with("Work order: Fix it\nGoal: g\n"),
+            "{}",
+            spec.prompt
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

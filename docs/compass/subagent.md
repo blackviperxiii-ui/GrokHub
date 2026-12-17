@@ -1,0 +1,26 @@
+# Compass: subagents and work orders
+
+## Owns
+- `spawn_subagent`: a lead starts a general, explore, review or worktree helper (`crates/nyx-agent/src/subagent.rs`). A plain general helper forks the chat to reuse its cached prefix; any other helper starts fresh.
+- The typed work order (`crates/nyx-agent/src/work_order.rs`), sent as `work_order` instead of `prompt`. Fields: `title`, `goal`, `context` {`facts`, `files`, `read_first`}, `steps`, `constraints`, `target` {`writes`, `reads`}, `acceptance` [{`kind`: command | file | ci | screenshot | judge}], `report` {`format`: markdown | json | plain, `max_words`}, `size` (small | medium | large), `tier` (worker | strong | inherit), `depends_on`, `continue`, `isolation` (none | worktree).
+- Required (`REQUIRED`): goal, at least one acceptance check, report.format, and a target with writes or reads. A refusal names every missing field.
+## Quick commands
+- `cargo test -p nyx-agent work_order`
+- `cargo test -p nyx-agent subagent::`
+## Key files
+- `crates/nyx-agent/src/work_order.rs`: `WorkOrder`, `parse`, `missing`, `schema`, `render` (the helper's whole task), `Check::gate`, `result_block`.
+- `crates/nyx-agent/src/subagent.rs`: `spawn_schema`, `parse_spec`, `spawn`, `run_job` (appends the result block), `status_kind`, `format_result`.
+- `crates/nyx-agent/src/code_guard.rs`: `set_project_chat` / `is_project_chat`, set by `bind_project` in `src-tauri/src/code_agent.rs`.
+## Change recipe
+- New acceptance kind: add a `Check` variant, map it in `Check::gate` to a `nyx_core::workflow::Gate`, give it a `line`, and list it in `schema`.
+- New order field: `#[serde(default)]` on `WorkOrder` (it denies unknown fields), add it to `schema` and, if the helper needs it, to `render`.
+## What breaks it
+- Letting an ordered helper fork the chat or carry `known_context`: the order plus the project rules is the whole first request (`a_project_chat_helper_runs_its_work_order_with_the_rules_and_nothing_of_the_chat`).
+- A command check that skips `workflow_gate::command_check`: a hard-class command must be marked `risky`.
+## What depends on it
+- The result ends with one `result block: {json}` line: status (done | partial | failed | stopped), task_id, report {format, max_words, words, ok} and the acceptance gates, for the judge and later orchestrator cards.
+## Non-obvious
+- A general helper needs an order only in a Chat with a project attached or with boundary routing on (`route::boundary::enabled`); a plain `prompt` keeps working everywhere else. Explore, review, persona and worktree helpers never need one.
+- `size`, `tier`, `depends_on` and `continue` are parsed and carried; nothing routes or waits on them yet.
+## See also
+- [nyx-agent](nyx-agent.md), [harness](harness.md)

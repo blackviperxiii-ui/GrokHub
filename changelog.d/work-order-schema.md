@@ -1,0 +1,1 @@
+- Agent: helpers can take a typed work order (goal, steps, target, done-when checks, report format) instead of a free-text prompt. An ordered helper starts fresh with only the order and the project rules, and its result ends with a status block. In a Chat with a project attached, a general helper needs one.

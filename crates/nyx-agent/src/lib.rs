@@ -113,6 +113,7 @@ pub mod voice_session;
 pub mod vstack_sync;
 pub mod web_origin;
 mod work;
+pub mod work_order;
 pub mod workflow_gate;
 pub mod workflow_store;
 mod ws_mode;
