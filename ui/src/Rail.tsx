@@ -13,6 +13,8 @@ import { TabIcon } from "./TabIcon";
 
 const STEP: Record<string, 1 | -1> = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
 const PHONE_RAIL = "(max-width: 600px)";
+// Match styles.css: labels in the compact rail are visually hidden.
+const COMPACT_RAIL = "(max-width: 980px)";
 
 /** Page buttons on the rail; section headers stay on Tab, not arrows. */
 function pageButtons(nav: HTMLElement): HTMLButtonElement[] {
@@ -77,6 +79,19 @@ export function Rail({
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
   }, []);
+  const [compactRail, setCompactRail] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(COMPACT_RAIL).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(COMPACT_RAIL);
+    const sync = () => setCompactRail(mq.matches);
+    mq.addEventListener("change", sync);
+    sync();
+    return () => mq.removeEventListener("change", sync);
+  }, []);
   const opts = { pinned: [...pinned] };
   const rail = railViews(caps, opts);
   const top = rail.filter((name) => name !== "settings");
@@ -105,7 +120,7 @@ export function Rail({
     const open = !folded.has(section.id);
     return (
       <div key={section.id} className="rail-section" data-section={section.id}>
-        <Tooltip label={section.label} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
+        <Tooltip label={section.label} disabled={!compactRail} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
           <button
             type="button"
             className="rail-section-toggle"
@@ -136,7 +151,7 @@ export function Rail({
           : "Right-click to pin.";
     const label = VIEW_LABELS[name];
     return (
-      <Tooltip key={name} label={label} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
+      <Tooltip key={name} label={label} disabled={!compactRail} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
         <button
           type="button"
           aria-description={pinHint}
@@ -169,7 +184,7 @@ export function Rail({
         {pinnedTop.map((name) => renderItem(name))}
         {primary.map(renderSection)}
         {overflow.length > 0 && (
-          <Tooltip label="More" placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
+          <Tooltip label="More" disabled={!compactRail} placement={phoneRail ? "top" : "right"} touchHold={!phoneRail}>
             <button
               type="button"
               className="rail-more"
