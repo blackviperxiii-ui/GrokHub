@@ -26,8 +26,11 @@ const B11602_HELP: &str = "\
 /// The whole `llama-server --help` of llama.cpp b12017 (pinned before b12963).
 const B12017_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
+/// The whole `llama-server --help` of llama.cpp b12963 (pinned before b13368 /
+/// v1.2.0; b12977 printed the same text).
 const B12963_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b12963.txt");
+/// The pinned engine's `llama-server --help` (b13368 / llama.cpp v1.2.0).
+const B13368_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b13368.txt");
 
 /// An older engine, before `--spec-*`.
 const OLD_HELP: &str = "\
@@ -137,6 +140,40 @@ fn b12017_help_marks_the_removed_and_deprecated_flags() {
         let name = picked.as_deref().expect("picked");
         assert_eq!(all.get(name), Some(&false), "{name}");
     }
+}
+
+#[test]
+fn b13368_drafts_with_the_spec_flags_and_lists_every_kind() {
+    let f = parse_help(B13368_HELP);
+    assert_eq!(
+        f,
+        DraftFlags {
+            model: Some("--spec-draft-model".into()),
+            ngl: Some("--spec-draft-ngl".into()),
+            max: Some("--spec-draft-n-max".into()),
+            spec_type: Some("--spec-type".into()),
+            kinds: [
+                "none",
+                "draft-simple",
+                "draft-eagle3",
+                "draft-mtp",
+                "draft-dflash",
+                "draft-dspark",
+                "draft-dflash2",
+                "draft-lilicorr",
+                "ngram-simple",
+                "ngram-map-k",
+                "ngram-map-k4v",
+                "ngram-mod",
+                "ngram-cache"
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    );
+    assert!(f.supports(DraftKind::Simple));
+    assert!(f.supports(DraftKind::Dflash));
+    assert!(f.supports(DraftKind::Mtp));
 }
 
 #[test]

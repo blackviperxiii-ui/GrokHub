@@ -460,7 +460,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 12_977), "{}", m.id);
+        assert!(m.min_llama_build.is_none_or(|b| b <= 13_368), "{}", m.id);
     }
     // The defaults the picker chooses from stay the three curated Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -537,7 +537,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     // The pinned engine is new enough for every row, and its x86 builds carry
     // the AVX-only CPU variants.
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(12_977));
+    assert_eq!(build_number(&pinned.version), Some(13_368));
 }
 
 #[test]
@@ -816,7 +816,7 @@ fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
         .expect("qwen4 uncensored present");
     assert_ne!(
         uncensored.bucket, H,
-        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b12977: {:?}",
+        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b13368: {:?}",
         uncensored
     );
 }
@@ -971,7 +971,7 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b12977");
+    assert_eq!(pinned, "b13368");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)

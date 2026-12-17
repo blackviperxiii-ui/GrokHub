@@ -326,6 +326,7 @@ mod tests {
                 size: body.len() as u64,
                 sha256: good.clone(),
                 format: "tar.gz".into(),
+                version: None,
             },
         };
         let fetch = FakeFetch {
@@ -388,6 +389,7 @@ mod tests {
                 size: body.len() as u64,
                 sha256: good.clone(),
                 format: "tar.gz".into(),
+                version: None,
             },
         };
         let fetch = FakeFetch {

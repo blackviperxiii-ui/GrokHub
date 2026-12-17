@@ -80,15 +80,17 @@ fn a_build_without_a_flag_never_gets_it() {
     );
 }
 
-/// The pinned engine's own `--help` (b12963, byte for byte the same as the pinned b12977), and the build pinned before it.
+/// The pinned engine's own `--help` (b13368 / llama.cpp v1.2.0), and older pins.
 const PINNED_HELP: &str =
+    include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
+const B12963_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
 const B12017_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12017.txt");
 
 #[test]
 fn the_pinned_engine_knows_every_slot_and_cache_flag() {
-    for help in [PINNED_HELP, B12017_HELP] {
+    for help in [PINNED_HELP, B12963_HELP, B12017_HELP] {
         the_engine_knows_every_slot_and_cache_flag(help);
     }
 }
