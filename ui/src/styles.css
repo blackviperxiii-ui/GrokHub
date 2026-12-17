@@ -8665,6 +8665,11 @@ button.primary:not(.quick-chip) {
   gap: 8px;
 }
 
+.goal-edit {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+}
+
 .goal-add input {
   flex: 1;
   min-width: 0;

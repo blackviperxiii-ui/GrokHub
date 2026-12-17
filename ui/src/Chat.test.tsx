@@ -1351,7 +1351,8 @@ describe("Chat", () => {
 
   it("a goal the reply noticed is asked about under it, and Track puts it on My goals", async () => {
     const finish = holdTurn();
-    render(<Chat onOpenSettings={() => {}} />);
+    const onOpenView = vi.fn();
+    render(<Chat onOpenSettings={() => {}} onOpenView={onOpenView} />);
     const id = await startTurn("fishing is so relaxing");
     emit(id, { kind: "text", text: "Nice, go for 99!" });
     emit(id, { kind: "goal", id: "g7", title: "Old School RuneScape · 99 fishing" });
@@ -1362,6 +1363,8 @@ describe("Chat", () => {
     await userEvent.click(within(ask).getByRole("button", { name: "Track" }));
     expect(api.goalAct).toHaveBeenCalledWith([{ act: "track", id: "g7" }]);
     expect(await screen.findByText(ASK_TRACKED)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpenView).toHaveBeenCalledWith("objectives");
   });
 
   it("a reply's follow-ups join the QuickChips strip, and a tap sends one in its reply's mode", async () => {

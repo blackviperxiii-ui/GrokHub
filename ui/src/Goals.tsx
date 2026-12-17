@@ -99,6 +99,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
   const { note, ok, fail, clear } = useNote();
   const [undo, setUndo] = useState<{ goal: GoalCard; kind: "done" | "drop" } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
 
   function load() {
     clear();
@@ -119,8 +120,10 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
       setUndo(undoing && !saved.note ? undoing : null);
       if (!saved.note && acts.some((a) => a.act === "add")) setDraft("");
       onChange?.();
+      return !saved.note;
     } catch (err) {
       fail(err);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -129,6 +132,24 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
   function add(e: FormEvent) {
     e.preventDefault();
     void press([{ act: "add", text: draft }]);
+  }
+
+  function cancelEdit() {
+    setEditing(null);
+    if (note?.error) clear();
+  }
+
+  async function saveEdit(e: FormEvent) {
+    e.preventDefault();
+    if (!editing || busy) return;
+    const goal = board?.mine.find((g) => g.id === editing.id);
+    if (goal && editing.text === (goal.editText ?? goal.title)) {
+      cancelEdit();
+      return;
+    }
+    if (await press([{ act: "edit", id: editing.id, text: editing.text }])) {
+      setEditing(null);
+    }
   }
 
   if (board === null) {
@@ -196,37 +217,75 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
             {board.mine.map((g) => (
               <li key={g.id} className="goal-row">
                 <Summary goal={g} />
-                <div className="card-buttons">
-                  {g.plusOne && (
+                {editing?.id === g.id ? (
+                  <form className="goal-add goal-edit" onSubmit={(e) => void saveEdit(e)}>
+                    <input
+                      type="text"
+                      autoFocus
+                      aria-label={`Edit goal: ${g.title}`}
+                      maxLength={Math.max(GOAL_MAX, (g.editText ?? g.title).length)}
+                      value={editing.text}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setEditing({ id: g.id, text: e.target.value });
+                        if (note?.error) clear();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape" && !busy) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cancelEdit();
+                        }
+                      }}
+                    />
+                    <button type="submit" disabled={busy}>Save</button>
+                    <button type="button" className="quiet" disabled={busy} onClick={cancelEdit}>Cancel</button>
+                  </form>
+                ) : (
+                  <div className="card-buttons">
+                    {g.plusOne && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        aria-label={`+1 on ${g.title}`}
+                        onClick={() => void press([{ act: "bump", id: g.id }])}
+                      >
+                        +1
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy || editing !== null}
+                      aria-label={`Edit: ${g.title}`}
+                      onClick={() => {
+                        clear();
+                        setEditing({ id: g.id, text: g.editText ?? g.title });
+                      }}
+                    >
+                      Edit
+                    </button>
                     <button
                       type="button"
                       className="quiet"
                       disabled={busy}
-                      aria-label={`+1 on ${g.title}`}
-                      onClick={() => void press([{ act: "bump", id: g.id }])}
+                      aria-label={`Done: ${g.title}`}
+                      onClick={() => void press([{ act: "done", id: g.id }], { goal: g, kind: "done" })}
                     >
-                      +1
+                      Done
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={busy}
-                    aria-label={`Done: ${g.title}`}
-                    onClick={() => void press([{ act: "done", id: g.id }], { goal: g, kind: "done" })}
-                  >
-                    Done
-                  </button>
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={busy}
-                    aria-label={`Drop: ${g.title}`}
-                    onClick={() => void press([{ act: "drop", id: g.id }], { goal: g, kind: "drop" })}
-                  >
-                    Drop
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={busy}
+                      aria-label={`Drop: ${g.title}`}
+                      onClick={() => void press([{ act: "drop", id: g.id }], { goal: g, kind: "drop" })}
+                    >
+                      Drop
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
