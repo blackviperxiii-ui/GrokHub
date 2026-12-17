@@ -1044,6 +1044,7 @@ fn a_tick_reads_the_chat_metrics_as_an_input() {
         prompt_tokens: 1_000,
         cached_tokens: cached,
         ok,
+        ..CallFacts::default()
     };
     note_call(&dir, "ep-1", &facts("grok-4.3", &keep, 0, true), T0);
     note_call(&dir, "ep-1", &facts("grok-4.7", &up, 500, true), T0 + 1);
@@ -1063,6 +1064,8 @@ fn a_tick_reads_the_chat_metrics_as_an_input() {
             precision_pct: 50.0,
             tool_calls: 0,
             malformed_pct: 0.0,
+            reuncached_tokens: 0,
+            mean_load_ms: 0.0,
         }
     );
     let _ = std::fs::remove_dir_all(dir);

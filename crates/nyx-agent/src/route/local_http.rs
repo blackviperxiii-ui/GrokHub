@@ -1365,6 +1365,8 @@ fn note_chat_timings(v: &Value) {
         super::local_kv::judge_restore(prompt_n, cache_n);
     }
     let t = &v["timings"];
+    // Route metrics: stash for the model-call span that closes this turn.
+    super::log::note_reply_timings(t);
     if let Some(tok_s) = t["predicted_per_second"].as_f64() {
         super::local_tune::observe(
             tok_s,

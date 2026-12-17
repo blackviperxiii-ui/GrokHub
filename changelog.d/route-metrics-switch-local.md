@@ -1,0 +1,1 @@
+- Route metrics: optional `switch` (reuncached tokens, load ms, reason) and `local` (decode/prompt tok/s, placement, draft accept) on each route record; session_metrics rolls up switch cost.

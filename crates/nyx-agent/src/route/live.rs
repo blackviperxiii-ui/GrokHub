@@ -1711,6 +1711,9 @@ pub fn route_record(
         request: crate::harness::replay::last_request(),
         // Set by `route_log`, from the switches stashed while the call ran.
         handoffs: Vec::new(),
+        // Set by `route_log` from load ms + reply timings + launch placement.
+        switch: None,
+        local: None,
     }
 }
 
@@ -1921,6 +1924,58 @@ pub fn route_log(
     if rec.handoffs.is_empty() && !call.episode.is_empty() {
         rec.handoffs = super::handoff::take_stashed(call.episode);
     }
+    // Switch cost + local runtime: load ms and reply timings stashed by the
+    // sidecar / llama-server path; placement from the running launch.
+    let load_ms = super::log::take_load_ms();
+    let tokens = rec
+        .outcome
+        .as_ref()
+        .map(|o| o.tokens)
+        .unwrap_or_default();
+    let reason = super::log::switch_reason(
+        rec.prefix_break.as_ref(),
+        &rec.handoffs,
+        &rec.rule_ids,
+    );
+    rec.switch = super::log::switch_cost(
+        rec.prev.as_ref(),
+        &rec.used,
+        &tokens,
+        load_ms,
+        &reason,
+    );
+    if decision.on_device() || super::local::is_local(&rec.used.model) {
+        let (ctx, ngl, n_cpu_moe, kv, backend) =
+            super::local_sidecar::loaded()
+                .and_then(|l| l.launch)
+                .map(|a| {
+                    let kv = match a.kv {
+                        super::local_autoconfig::KvType::Q8 => "q8_0",
+                        super::local_autoconfig::KvType::Q8kQ4v => "q8k_q4v",
+                        super::local_autoconfig::KvType::Q4 => "q4_0",
+                    };
+                    (
+                        Some(a.ctx),
+                        Some(a.ngl),
+                        a.n_cpu_moe,
+                        kv.to_string(),
+                        a.backend.label().to_string(),
+                    )
+                })
+                .unwrap_or_default();
+        let timings = super::log::take_reply_timings().unwrap_or(serde_json::Value::Null);
+        rec.local = super::log::local_from_timings(
+            &timings,
+            ctx,
+            ngl,
+            n_cpu_moe,
+            &kv,
+            &backend,
+        );
+    } else {
+        // Drop any leftover timings from a prior local call on this thread.
+        let _ = super::log::take_reply_timings();
+    }
     let key = episode_key(call);
     if !key.is_empty() {
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
@@ -1947,6 +2002,12 @@ pub fn route_log(
                     prompt_tokens: done.usage.input_tokens,
                     cached_tokens: done.usage.cached_tokens,
                     ok: done.ok,
+                    reuncached_tokens: rec
+                        .switch
+                        .as_ref()
+                        .map(|s| s.reuncached_tokens)
+                        .unwrap_or(0),
+                    load_ms: rec.switch.as_ref().map(|s| s.load_ms).unwrap_or(0),
                 },
                 now,
             )
