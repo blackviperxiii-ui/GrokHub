@@ -1,0 +1,1 @@
+- Dependencies: refresh Cargo lockfiles and bump `mxc-sdk` to `1.2.0` (holding `ureq` at `~3.5` to keep the `ring` TLS provider without `aws-lc-rs`, and holding `polling` / `async-signal` to avoid duplicate `windows-sys` `0.101`).
