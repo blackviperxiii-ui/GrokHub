@@ -16,7 +16,7 @@ use nyx_core::amr::{trail_id, AmrError, AmrStore, EdgeRel, NodeDraft, NodeType, 
 
 use crate::harness::audit::audit_spans;
 use crate::harness::hard::HardClass;
-use crate::harness::span::{read_spans_tail, Span, REPLY_TOOL, VERIFY_TOOL};
+use crate::harness::span::{read_spans_tail, Span, REPLY_TOOL, RUN_END_TOOL, VERIFY_TOOL};
 use crate::harness::span_search::SPAN_SEARCH_LINES;
 
 /// A trail body is at most this many characters.
@@ -50,19 +50,33 @@ fn typed_chars(span: &Span) -> u64 {
         .unwrap_or(0)
 }
 
-/// The steps of one turn, in file order. The reply's claim is not a step.
+/// The steps of one turn, in file order. The reply's claim and the run's
+/// end record are not steps.
 fn turn_steps<'a>(spans: &'a [Span], chat_id: &str, turn: u32) -> Vec<&'a Span> {
     spans
         .iter()
-        .filter(|s| s.chat_id == chat_id && s.turn == turn && s.tool != REPLY_TOOL)
+        .filter(|s| {
+            s.chat_id == chat_id && s.turn == turn && s.tool != REPLY_TOOL && s.tool != RUN_END_TOOL
+        })
         .collect()
 }
 
-/// The trail text for one turn, or `None` when the turn has no harness step.
+/// Why the turn's run stopped short, when it did: the last end record's cause.
+fn turn_end<'a>(spans: &'a [Span], chat_id: &str, turn: u32) -> Option<&'a str> {
+    spans
+        .iter()
+        .rev()
+        .find(|s| s.chat_id == chat_id && s.turn == turn && s.tool == RUN_END_TOOL)
+        .map(|s| s.result.as_str())
+}
+
+/// The trail text for one turn, or `None` when the turn has no harness step
+/// and no end record.
 /// Capped at [`TRAIL_BODY_CAP`]; the span ref list gives way first.
 pub fn trail_body(spans: &[Span], chat_id: &str, turn: u32) -> Option<String> {
     let steps = turn_steps(spans, chat_id, turn);
-    if steps.is_empty() {
+    let end = turn_end(spans, chat_id, turn);
+    if steps.is_empty() && end.is_none() {
         return None;
     }
     let mut tools: Vec<(&str, usize, u64)> = Vec::new();
@@ -135,12 +149,15 @@ pub fn trail_body(spans: &[Span], chat_id: &str, turn: u32) -> Option<String> {
         Some(false) => "fail",
         None => "none",
     };
-    let head = format!(
+    let mut head = format!(
         "Turn {turn}: {n} {word}.\nTools: {tool_line}\nDecisions: {decisions}\nScreen changed: {screen}\nFindings: {findings}\nVerify: {verify}\n",
         n = steps.len(),
         word = if steps.len() == 1 { "step" } else { "steps" },
         decisions = decision_parts.join(", "),
     );
+    if let Some(end) = end {
+        head.push_str(&format!("Ended: {end}\n"));
+    }
     let head: String = head.chars().take(TRAIL_BODY_CAP).collect();
     let mut refs = String::from("Spans:");
     for (i, s) in steps.iter().enumerate() {

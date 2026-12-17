@@ -18,7 +18,7 @@ use nyx_core::wire::{ElicitAsk, PermissionAsk};
 use serde_json::{json, Value};
 
 use crate::gate::{Gate, PermitWait};
-use crate::run::{HaltCheck, LoopEvent, LoopIn, SteerQueue, StopReason};
+use crate::run::{EndCause, HaltCheck, LoopEvent, LoopIn, SteerQueue, StopReason};
 use crate::tasks::TaskHub;
 use crate::tools::{DesktopOps, ToolOutput};
 use crate::work::{self, root_session, Work};
@@ -308,6 +308,8 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: "the agent ended without an answer".into(),
             looked_at: Vec::new(),
@@ -325,7 +327,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         crate::tools::fence::note_untrusted_seen();
     }
     crate::run::clear_job_tool_set(&job_conv_id);
-    let text = format_result(&done.text, &id, None, &done.stop);
+    let text = format_result(&done.text, &id, None, &done.stop, done.cause);
     (ToolOutput::ok(text), done.usage)
 }
 
@@ -352,7 +354,7 @@ impl AgentTask {
 
     fn finish(&self, done: &ChildDone, timed_out: bool) {
         let state = match &done.stop {
-            _ if timed_out => TaskState::Failed,
+            _ if timed_out || done.cause.cut_short() => TaskState::Failed,
             StopReason::EndTurn | StopReason::MaxTurns => TaskState::Completed,
             StopReason::Cancelled | StopReason::Halted => TaskState::Canceled,
             StopReason::Error(_) | StopReason::VerificationExhausted { .. } => TaskState::Failed,
@@ -367,6 +369,10 @@ impl AgentTask {
                 )
             }
             _ if timed_out => self.log(state, &format!("Timed out. {text}")),
+            _ if done.cause.cut_short() => self.log(
+                state,
+                format!("Stopped early: {}. {text}", done.cause.reason()).trim_end(),
+            ),
             _ => self.log(state, &text),
         }
     }
@@ -533,6 +539,8 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: String::new(),
             looked_at: Vec::new(),
@@ -541,7 +549,8 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         }
     });
     let answer = peer_answer(&done);
-    let ended = matches!(done.stop, StopReason::EndTurn | StopReason::MaxTurns);
+    let ended =
+        matches!(done.stop, StopReason::EndTurn | StopReason::MaxTurns) && !done.cause.cut_short();
     // The log says what the peer is told: no words is a failed task.
     if ended && !timed_out && answer.is_empty() {
         task.log(TaskState::Failed, PEER_NO_ANSWER);
@@ -553,6 +562,9 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
     crate::tasks::forget_session(&session);
     match &done.stop {
         _ if timed_out => Outcome::Failed("the agent ran out of time".into()),
+        _ if done.cause.cut_short() => {
+            Outcome::Failed(format!("the agent stopped early: {}", done.cause.reason()))
+        }
         StopReason::EndTurn | StopReason::MaxTurns if answer.is_empty() => {
             Outcome::Failed(PEER_NO_ANSWER.into())
         }
@@ -918,6 +930,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     let done = done.map(|mut done| {
         if timed_out && matches!(done.stop, StopReason::Cancelled) {
             done.stop = StopReason::MaxTurns;
+            done.cause = EndCause::OutOfTime;
         }
         done
     });
@@ -927,6 +940,8 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: "subagent ended without a result".into(),
             looked_at: Vec::new(),
@@ -944,7 +959,13 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if crate::tools::fence::holds_outside(&done.text) {
         crate::tools::fence::note_untrusted_seen();
     }
-    let text = format_result(&done.text, &id, done.work.as_deref(), &done.stop);
+    let text = format_result(
+        &done.text,
+        &id,
+        done.work.as_deref(),
+        &done.stop,
+        done.cause,
+    );
     (ToolOutput::ok(text), done.usage)
 }
 
@@ -1058,6 +1079,8 @@ struct ChildJob {
 
 struct ChildDone {
     stop: StopReason,
+    /// Why the helper's loop ended, finer than `stop`.
+    cause: EndCause,
     usage: Usage,
     text: String,
     /// The helper's last words alone, without the notes `text` adds about
@@ -1111,7 +1134,7 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let work_line = job.work.take().map(|(record, live)| {
         job.tasks.kill_owner(&job.agent_id);
         let tree = record.tree.clone();
-        let ended = ended_of(&done.stop);
+        let ended = ended_of(&done.stop, done.cause);
         match work::settle(&work::root(), &job.parent_session, record, ended, live) {
             Ok(settled) => {
                 let line = work::result_line(&settled);
@@ -1177,7 +1200,7 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         let block = crate::work_order::result_block(
             order,
             &job.agent_id,
-            status_kind(&done.stop),
+            status_kind(&done.stop, done.cause),
             &done.said,
         );
         if !done.text.is_empty() {
@@ -1219,6 +1242,8 @@ fn run_child_retrying(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDo
         Err(_) if job.cancel.is_cancelled() => ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: String::new(),
             looked_at: Vec::new(),
@@ -1231,6 +1256,8 @@ fn run_child_retrying(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDo
             work: None,
             findings: Vec::new(),
             stop: StopReason::Error(CRASHED_TWICE.into()),
+
+            cause: EndCause::Error,
             usage: Usage::default(),
             text: String::new(),
         }),
@@ -1317,7 +1344,9 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);
     // A SubagentStop hook that blocks sends the helper on once with its reason.
-    if let Some(reason) = blocked.filter(|_| matches!(out.stop, StopReason::EndTurn)) {
+    if let Some(reason) =
+        blocked.filter(|_| matches!(out.stop, StopReason::EndTurn) && out.cause.is_finish())
+    {
         // The rerun goes on from the first run's record, so a check in it
         // covers the first run's changes and its own changes add to them.
         let first = std::mem::take(&mut out.kept);
@@ -1336,6 +1365,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         out.usage.add(&again.usage);
         out.compacted |= again.compacted;
         out.stop = again.stop;
+        out.cause = again.cause;
         out.kept = again.kept;
     }
     // A fork's answer is what it added, not the chat it inherited. Once it
@@ -1355,6 +1385,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     }
     ChildDone {
         stop: out.stop,
+        cause: out.cause,
         usage: out.usage,
         text,
         said: last_said(&history[own..]),
@@ -1922,8 +1953,9 @@ fn guard_result(workspace: &Path, session: &str, id: &str, text: &str) -> String
 
 /// How a worktree helper's record says the helper ended. A foreground helper
 /// past its time arrives here as cancelled.
-fn ended_of(stop: &StopReason) -> work::Ended {
+fn ended_of(stop: &StopReason, cause: EndCause) -> work::Ended {
     match stop {
+        _ if cause.cut_short() => work::Ended::Failed(format!("stopped early: {}", cause.reason())),
         StopReason::EndTurn => work::Ended::Done,
         StopReason::MaxTurns => work::Ended::StepLimit,
         StopReason::Cancelled => work::Ended::Stopped,
@@ -1935,12 +1967,18 @@ fn ended_of(stop: &StopReason) -> work::Ended {
     }
 }
 
-fn format_result(text: &str, id: &str, work: Option<&Work>, stop: &StopReason) -> String {
+fn format_result(
+    text: &str,
+    id: &str,
+    work: Option<&Work>,
+    stop: &StopReason,
+    cause: EndCause,
+) -> String {
     let mut out = text.trim().to_string();
     if !out.is_empty() {
         out.push('\n');
     }
-    out.push_str(&format!("status: {}", status_line(stop)));
+    out.push_str(&format!("status: {}", status_line(stop, cause)));
     out.push('\n');
     out.push_str(&format!("task id: {id}"));
     if let Some(work) = work {
@@ -1956,8 +1994,9 @@ fn format_result(text: &str, id: &str, work: Option<&Work>, stop: &StopReason) -
 }
 
 /// How a child ended, in one word: done, partial, failed or stopped.
-fn status_kind(stop: &StopReason) -> &'static str {
+fn status_kind(stop: &StopReason, cause: EndCause) -> &'static str {
     match stop {
+        _ if cause.cut_short() => "failed",
         StopReason::EndTurn => "done",
         StopReason::MaxTurns => "partial",
         StopReason::Cancelled | StopReason::Halted => "stopped",
@@ -1966,8 +2005,12 @@ fn status_kind(stop: &StopReason) -> &'static str {
 }
 
 /// How a child ended, in words the parent can act on.
-fn status_line(stop: &StopReason) -> String {
+fn status_line(stop: &StopReason, cause: EndCause) -> String {
     match stop {
+        _ if cause.cut_short() => format!(
+            "failed (it stopped early because {}; this is what it found so far)",
+            cause.reason()
+        ),
         StopReason::EndTurn => "done".into(),
         StopReason::MaxTurns => {
             "partial (it hit its step or time limit; this is what it found so far)".into()
@@ -4663,19 +4706,70 @@ mod tests {
 
     #[test]
     fn stop_reasons_read_as_plain_words() {
-        assert_eq!(status_line(&StopReason::EndTurn), "done");
         assert_eq!(
-            status_line(&StopReason::MaxTurns),
+            status_line(
+                &StopReason::EndTurn,
+                EndCause::from_stop(&StopReason::EndTurn)
+            ),
+            "done"
+        );
+        assert_eq!(
+            status_line(
+                &StopReason::MaxTurns,
+                EndCause::from_stop(&StopReason::MaxTurns)
+            ),
             "partial (it hit its step or time limit; this is what it found so far)"
         );
         assert_eq!(
-            status_line(&StopReason::Cancelled),
+            status_line(
+                &StopReason::Cancelled,
+                EndCause::from_stop(&StopReason::Cancelled)
+            ),
             "stopped (cancelled before it finished)"
         );
-        assert_eq!(status_line(&StopReason::Halted), "stopped (Halt)");
         assert_eq!(
-            status_line(&StopReason::Error(" provider timed out ".into())),
+            status_line(
+                &StopReason::Halted,
+                EndCause::from_stop(&StopReason::Halted)
+            ),
+            "stopped (Halt)"
+        );
+        assert_eq!(
+            status_line(
+                &StopReason::Error(" provider timed out ".into()),
+                EndCause::Error
+            ),
             "failed (provider timed out)"
+        );
+        // A loop guard's early stop is a failure with its reason, never
+        // "done" or "partial".
+        assert_eq!(
+            status_line(&StopReason::MaxTurns, EndCause::Stalled),
+            "failed (it stopped early because it stalled with no progress; this is what it found so far)"
+        );
+        assert_eq!(
+            status_line(&StopReason::EndTurn, EndCause::DenialBreaker),
+            "failed (it stopped early because too many of its steps were denied; this is what it found so far)"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::RepeatCut),
+            "failed"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::TurnCap),
+            "partial"
+        );
+        assert_eq!(
+            status_kind(&StopReason::EndTurn, EndCause::RequestDone),
+            "done"
+        );
+        assert_eq!(
+            ended_of(&StopReason::MaxTurns, EndCause::CutOffStreak),
+            work::Ended::Failed("stopped early: its replies kept getting cut off".into())
+        );
+        assert_eq!(
+            ended_of(&StopReason::MaxTurns, EndCause::OutOfTime),
+            work::Ended::StepLimit
         );
     }
 
@@ -5160,12 +5254,36 @@ mod tests {
 
     #[test]
     fn each_way_a_helper_stops_is_recorded_as_how_it_ended() {
-        assert_eq!(ended_of(&StopReason::EndTurn), work::Ended::Done);
-        assert_eq!(ended_of(&StopReason::MaxTurns), work::Ended::StepLimit);
-        assert_eq!(ended_of(&StopReason::Cancelled), work::Ended::Stopped);
-        assert_eq!(ended_of(&StopReason::Halted), work::Ended::Halted);
         assert_eq!(
-            ended_of(&StopReason::Error(CRASHED_TWICE.into())),
+            ended_of(
+                &StopReason::EndTurn,
+                EndCause::from_stop(&StopReason::EndTurn)
+            ),
+            work::Ended::Done
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::MaxTurns,
+                EndCause::from_stop(&StopReason::MaxTurns)
+            ),
+            work::Ended::StepLimit
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::Cancelled,
+                EndCause::from_stop(&StopReason::Cancelled)
+            ),
+            work::Ended::Stopped
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::Halted,
+                EndCause::from_stop(&StopReason::Halted)
+            ),
+            work::Ended::Halted
+        );
+        assert_eq!(
+            ended_of(&StopReason::Error(CRASHED_TWICE.into()), EndCause::Error),
             work::Ended::Failed("the helper crashed twice and stopped".into())
         );
     }
@@ -5188,6 +5306,8 @@ mod tests {
             let _ = tx.send(ChildNote::Finished(ChildDone {
                 said: String::new(),
                 stop: StopReason::Cancelled,
+
+                cause: EndCause::Cancelled,
                 usage: Usage::default(),
                 text: "found two of three".into(),
                 looked_at: Vec::new(),
@@ -7005,6 +7125,37 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_whose_run_stalls_fails_with_the_reason_and_is_never_completed() {
+        use nyx_core::a2a::Outcome;
+        let dir = scratch("peer-stall");
+        let cfg = dir.join("app-config");
+        shared_desk(&cfg, "laptop");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let client = fake("no-parent", move |_req, _cancel, n| {
+            let args = format!(r#"{{"path":"missing-{n}"}}"#);
+            Ok(calls_turn(
+                vec![call(&format!("c{n}"), "list_dir", &args)],
+                Usage::default(),
+            ))
+        });
+        assert_eq!(
+            answer_peer(peer_turn(&cfg, client)),
+            Outcome::Failed("the agent stopped early: it stalled with no progress".into())
+        );
+        let log = nyx_core::agent_tasks::recent(&cfg, 10);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].state, nyx_core::a2a::TaskState::Failed);
+        assert!(
+            log[0]
+                .reply
+                .starts_with("Stopped early: it stalled with no progress."),
+            "{log:?}"
+        );
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_message_with_no_model_to_answer_it_is_logged_with_why() {
         use nyx_core::a2a::{Outcome, TaskState as State};
         let dir = scratch("peer-no-model");
@@ -7038,6 +7189,8 @@ mod tests {
         let done = |said: String| ChildDone {
             said,
             stop: StopReason::EndTurn,
+
+            cause: EndCause::Finished,
             usage: Usage::default(),
             text: "Looked at: hours.md".into(),
             looked_at: Vec::new(),

@@ -530,7 +530,7 @@ pub(super) fn stream_and_decode_step(
     }) {
         on_event(LoopEvent::Findings(reason.status_card_body()));
         stop_with_note(history, on_event, reason.summary_line());
-        return StepOutcome::Stop(StopReason::MaxTurns);
+        return StepOutcome::Stop(state.end(super::EndCause::RepeatCut, StopReason::MaxTurns));
     }
     if turn.truncated {
         if turn.out_of_budget() {
@@ -565,7 +565,9 @@ pub(super) fn stream_and_decode_step(
         }
         if state.truncated_streak >= TRUNCATED_STREAK_LIMIT {
             stop_with_note(history, on_event, TRUNCATED_STOP.to_string());
-            return StepOutcome::Stop(StopReason::MaxTurns);
+            return StepOutcome::Stop(
+                state.end(super::EndCause::CutOffStreak, StopReason::MaxTurns),
+            );
         }
         return StepOutcome::RetryStep;
     }
@@ -600,7 +602,7 @@ pub(super) fn stream_and_decode_step(
             });
         }
         stop_with_note(history, on_event, BAD_ARGS_STOP.to_string());
-        return StepOutcome::Stop(StopReason::MaxTurns);
+        return StepOutcome::Stop(state.end(super::EndCause::BadArguments, StopReason::MaxTurns));
     }
     if turn.calls.is_empty() && !turn.text.is_empty() {
         let offered = offered_tool_names(&state.last_tools);
@@ -625,7 +627,9 @@ pub(super) fn stream_and_decode_step(
                         return StepOutcome::RetryStep;
                     }
                     stop_with_note(history, on_event, why);
-                    return StepOutcome::Stop(StopReason::MaxTurns);
+                    return StepOutcome::Stop(
+                        state.end(super::EndCause::EditMissed, StopReason::MaxTurns),
+                    );
                 }
             }
         }

@@ -22,6 +22,7 @@
 - The result ends with one `result block: {json}` line: status (done | partial | failed | stopped), task_id, report {format, max_words, words, ok} and the acceptance gates, for the judge and later orchestrator cards.
 ## Non-obvious
 - A general helper needs an order only in a Chat with a project attached or with boundary routing on (`route::boundary::enabled`); a plain `prompt` keeps working everywhere else. Explore, review, persona and worktree helpers never need one.
+- A helper or peer whose run a loop guard cut short (`EndCause::cut_short`: stall, repeat cut, cut-off streak, bad arguments, denial breaker, schema or search give-up) ends Failed with the reason (`Stopped early: …` in the log, `Outcome::Failed` for a peer, status `failed`), never Completed, and skips the SubagentStop rerun.
 - `size`, `tier`, `depends_on` and `continue` are parsed and carried; nothing routes or waits on them yet.
 ## See also
 - [nyx-agent](nyx-agent.md), [harness](harness.md)

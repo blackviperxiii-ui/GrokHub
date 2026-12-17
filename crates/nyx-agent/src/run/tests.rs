@@ -891,6 +891,7 @@ fn truncated_turn_does_not_run_tool_calls() {
         &NeverHalt,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
     let outputs: Vec<_> = history
         .iter()
         .filter_map(|i| match i {
@@ -1379,6 +1380,7 @@ fn three_cut_off_replies_in_a_row_stop_the_run() {
         &NeverHalt,
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::CutOffStreak);
     assert_eq!(script.seen.lock().unwrap().len(), 3);
     assert!(matches!(
         history.last(),
@@ -1419,6 +1421,7 @@ fn garbled_tool_arguments_get_two_retries_then_the_run_stops() {
         &NeverHalt,
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::BadArguments);
     assert_eq!(script.seen.lock().unwrap().len(), 3);
     let outputs: Vec<&str> = history
         .iter()
@@ -1546,6 +1549,7 @@ fn a_second_local_malformed_call_is_a_plain_error_and_the_turn_stops() {
     assert_eq!(outputs[1], tools::PLAIN_SCHEMA_ERROR);
     assert_eq!(script.seen.lock().unwrap().len(), 2);
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::SchemaGaveUp);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1755,6 +1759,7 @@ fn a_run_has_no_token_cap_and_stops_only_when_it_gets_nowhere() {
             }
         });
         assert_eq!(out.stop, StopReason::MaxTurns, "depth {depth}");
+        assert_eq!(out.cause, EndCause::Stalled, "depth {depth}");
         assert_eq!(
             client.calls.load(Ordering::SeqCst),
             crate::stall::STOP_AFTER as usize,
@@ -2101,6 +2106,7 @@ fn polls_of_a_task_that_never_ends(tag: &str, extra: &str) {
     let script = one_call_steps(calls, None);
     let (out, history) = run_allowed(&script, &dir, &sid, Some(hub));
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::Stalled);
     // A read that waited no real time and found nothing new is a look:
     // the first is new, the rest are not, and the twelfth step in a row
     // with nothing new stops the run. A read of a task still running is
@@ -2264,6 +2270,7 @@ fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
         0,
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::Stalled);
     // c0, k0, c1, k1 and c2 ran. From k2 on each is refused, the sixth
     // refusal in a row gets the redirect and the twelfth stops the run.
     assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
@@ -2334,6 +2341,7 @@ fn reads_that_bring_back_nothing_new_stop_like_failures_do() {
         &NeverHalt,
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::Stalled);
     assert_eq!(
         client.calls.load(Ordering::SeqCst),
         1 + crate::stall::STOP_AFTER as usize
@@ -2371,6 +2379,7 @@ fn distinct_searches_that_all_miss_redirect_after_six_idle_steps_and_stop_after_
         &NeverHalt,
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::Stalled);
     let outputs: Vec<&str> = history
         .iter()
         .filter_map(|item| match item {
@@ -3411,6 +3420,7 @@ fn loop_refuses_write_injects_steer_and_guards_repeat_cancel_halt_cap() {
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::TurnCap);
     assert_eq!(cap_client.calls.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4581,6 +4591,7 @@ fn three_denied_replies_in_a_row_end_the_turn_with_a_dont_work_around_note() {
         &no,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::DenialBreaker);
     assert_eq!(no.asks.load(Ordering::SeqCst), 0, "a refusal asks no one");
     assert_eq!(script.seen.lock().unwrap().len(), 3, "no fourth request");
     // A hard-floor refusal stops the rest of its reply, so the note rides
@@ -5476,6 +5487,7 @@ fn two_empty_searches_stop_the_turn() {
         None,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::SearchGaveUp);
     assert_eq!(quiet.asks.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(events.iter().any(|ev| matches!(
@@ -8173,6 +8185,7 @@ fn a_new_task_kind_ends_the_turn_on_a_plain_question() {
     let script = pref_script("never reached");
     let (out, history, events) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::AskedQuestion);
     let question = "I was going to tidy your Downloads folder, but I'm not sure how you want me to handle it — want to tell me?";
     match history.last() {
         Some(InputItem::Message { role, content }) => {
@@ -13976,4 +13989,283 @@ fn a_work_orders_judge_checks_grade_its_helper_while_bound() {
         );
     }
     assert!(crate::judge::criteria(None, session).is_empty());
+}
+
+/// A hook command that leaves `path` behind when it runs.
+fn touch_hook(event: &str, matcher: &str, path: &std::path::Path) -> crate::hooks::TestHook {
+    let command = if cfg!(windows) {
+        format!("[IO.File]::WriteAllText('{}', 'ran')", path.display())
+    } else {
+        format!("printf ran > '{}'", path.display())
+    };
+    crate::hooks::TestHook {
+        event: event.into(),
+        matcher: matcher.into(),
+        command,
+        timeout: std::time::Duration::from_secs(5),
+        source_dir: path.parent().unwrap().to_path_buf(),
+    }
+}
+
+fn ended_run(client: &dyn ModelClient, dir: &std::path::Path, conv: &str) -> LoopOut {
+    let input = LoopIn {
+        client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "sys",
+        conversation_id: conv,
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    run_loop(&input, &mut history, "go", None, &mut |_| {})
+}
+
+#[test]
+fn a_stalled_run_fires_stop_cancelled_with_its_cause_and_never_stop() {
+    let dir = workspace("end-stall-hooks");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = crate::perm::ConfigGuard::set(&config);
+    let conv = format!("end-stall-hooks-{}", std::process::id());
+    let (stop, other, cancelled) = (
+        dir.join("stop"),
+        dir.join("other-cause"),
+        dir.join("cancelled"),
+    );
+    let _hooks = crate::hooks::install_test_hooks(
+        &conv,
+        vec![
+            touch_hook("Stop", "", &stop),
+            touch_hook("StopCancelled", "^repeat_cut$", &other),
+            touch_hook("StopCancelled", "^stalled$", &cancelled),
+        ],
+    );
+    let client = AlwaysTool {
+        calls: AtomicUsize::new(0),
+    };
+    let out = ended_run(&client, &dir, &conv);
+    assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::Stalled);
+    assert_eq!(std::fs::read_to_string(&cancelled).unwrap(), "ran");
+    assert!(!stop.exists());
+    assert!(!other.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_clean_finish_fires_stop_and_never_stop_cancelled() {
+    let dir = workspace("end-finish-hooks");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = crate::perm::ConfigGuard::set(&config);
+    let conv = format!("end-finish-hooks-{}", std::process::id());
+    let (stop, cancelled) = (dir.join("stop"), dir.join("cancelled"));
+    let _hooks = crate::hooks::install_test_hooks(
+        &conv,
+        vec![
+            touch_hook("Stop", "", &stop),
+            touch_hook("StopCancelled", "", &cancelled),
+        ],
+    );
+    let script = scripted(vec![ScriptTurn::text("All done.")]);
+    let out = ended_run(&script, &dir, &conv);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    assert_eq!(std::fs::read_to_string(&stop).unwrap(), "ran");
+    assert!(!cancelled.exists());
+    let spans = crate::harness::read_spans(&config, &conv).unwrap();
+    assert!(
+        !spans.iter().any(|s| s.tool == crate::harness::RUN_END_TOOL),
+        "{spans:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stalled_run_leaves_its_cause_in_the_trail_and_the_run_log() {
+    let dir = workspace("end-stall-trail");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = crate::perm::ConfigGuard::set(&config);
+    let conv = format!("end-stall-trail-{}", std::process::id());
+    let client = AlwaysTool {
+        calls: AtomicUsize::new(0),
+    };
+    let out = ended_run(&client, &dir, &conv);
+    assert_eq!(out.cause, EndCause::Stalled);
+    let spans = crate::harness::read_spans(&config, &conv).unwrap();
+    let ends: Vec<_> = spans
+        .iter()
+        .filter(|s| s.tool == crate::harness::RUN_END_TOOL)
+        .collect();
+    assert_eq!(ends.len(), 1, "{spans:?}");
+    assert_eq!(ends[0].result, "stalled");
+    assert_eq!(ends[0].claim, "it stalled with no progress");
+    assert_eq!(ends[0].decision, "end");
+    assert_eq!(
+        ends[0].args_redacted,
+        r#"{"cause":"stalled","stop":"max_turns"}"#
+    );
+    let trail = crate::harness::trail_body(&spans, &conv, 0).unwrap();
+    assert!(trail.contains("\nEnded: stalled\n"), "{trail}");
+    let outcome = nyx_core::outcome::TaskOutcome::default();
+    let metrics = crate::harness::run_metrics_from_spans(&outcome, &spans);
+    assert_eq!(metrics.end, "stalled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_repetition_cut_ends_the_run_as_repeat_cut() {
+    let _scope = crate::code_panel::TestSessionScope::enter();
+    let ws = workspace("end-repeat-cut");
+    let cfg = std::env::temp_dir().join(format!("gh-loop-cfg-repeat-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg);
+    std::fs::create_dir_all(&cfg).unwrap();
+    let store = format!(
+        r#"{{"entries":[{{"projectKey":{},"localOnlyNonstop":true,"codeLocalOnly":false,"backupBeforeRisky":false,"maxRepeatedFailures":3,"stallTimeoutMins":15,"backupRetentionWarn":20}}]}}"#,
+        serde_json::to_string(&crate::code_panel::project_key(&ws)).unwrap()
+    );
+    std::fs::write(cfg.join(crate::code_panel::SETTINGS_FILE), store).unwrap();
+    std::fs::write(
+        cfg.join(crate::code_panel::APP_LOCAL_ONLY_FILE),
+        r#"{"localOnly":false,"origin":"default","previous":false,"migrated":true}"#,
+    )
+    .unwrap();
+    let conv = format!("code-panel-repeat-cut-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+    crate::code_panel::bind_session(&conv, &cfg, Some(&ws));
+    let looping = format!("done done done{}", crate::route::local_repeat::REPEAT_NOTE);
+    let (out, _history, _events, seen) =
+        run_local_script(&[looping.as_str(), "never reached"], &ws, &conv, "fix it");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::RepeatCut);
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn only_a_finished_root_run_in_a_real_chat_credits_recall() {
+    assert!(credits_recall(0, EndCause::Finished, false));
+    assert!(credits_recall(0, EndCause::RequestDone, false));
+    assert!(credits_recall(0, EndCause::AskedQuestion, false));
+    for cause in [
+        EndCause::Stalled,
+        EndCause::StallBlocked,
+        EndCause::RepeatCut,
+        EndCause::CutOffStreak,
+        EndCause::BadArguments,
+        EndCause::EditMissed,
+        EndCause::DenialBreaker,
+        EndCause::SchemaGaveUp,
+        EndCause::SearchGaveUp,
+        EndCause::TurnCap,
+        EndCause::OutOfTime,
+        EndCause::Cancelled,
+        EndCause::Halted,
+        EndCause::Error,
+        EndCause::VerificationExhausted,
+    ] {
+        assert!(!credits_recall(0, cause, false), "{cause:?}");
+    }
+    assert!(!credits_recall(1, EndCause::Finished, false));
+    assert!(!credits_recall(0, EndCause::Finished, true));
+}
+
+#[test]
+fn every_end_cause_has_its_own_word_and_reason() {
+    let all = [
+        (EndCause::Finished, "finished", "it finished"),
+        (EndCause::RequestDone, "request_done", "it finished"),
+        (
+            EndCause::AskedQuestion,
+            "asked_question",
+            "it stopped to ask a question",
+        ),
+        (EndCause::TurnCap, "turn_cap", "it reached its step limit"),
+        (EndCause::Stalled, "stalled", "it stalled with no progress"),
+        (
+            EndCause::StallBlocked,
+            "stall_blocked",
+            "it was blocked after stalling",
+        ),
+        (
+            EndCause::RepeatCut,
+            "repeat_cut",
+            "it kept repeating itself and was cut off",
+        ),
+        (
+            EndCause::CutOffStreak,
+            "cut_off_streak",
+            "its replies kept getting cut off",
+        ),
+        (
+            EndCause::BadArguments,
+            "bad_arguments",
+            "its tool calls kept coming out garbled",
+        ),
+        (
+            EndCause::EditMissed,
+            "edit_missed",
+            "its edit kept missing the text it searched for",
+        ),
+        (
+            EndCause::DenialBreaker,
+            "denial_breaker",
+            "too many of its steps were denied",
+        ),
+        (
+            EndCause::SchemaGaveUp,
+            "schema_gave_up",
+            "its tool calls stayed malformed",
+        ),
+        (
+            EndCause::SearchGaveUp,
+            "search_gave_up",
+            "its searches came back empty",
+        ),
+        (EndCause::OutOfTime, "out_of_time", "it ran out of time"),
+        (EndCause::Cancelled, "cancelled", "it was cancelled"),
+        (EndCause::Halted, "halted", "it was halted"),
+        (EndCause::Error, "error", "it hit an error"),
+        (
+            EndCause::VerificationExhausted,
+            "verification_exhausted",
+            "its checks kept failing",
+        ),
+    ];
+    for (cause, word, reason) in all {
+        assert_eq!(cause.as_str(), word);
+        assert_eq!(cause.reason(), reason);
+    }
+    assert_eq!(
+        EndCause::from_stop(&StopReason::EndTurn),
+        EndCause::Finished
+    );
+    assert_eq!(
+        EndCause::from_stop(&StopReason::MaxTurns),
+        EndCause::TurnCap
+    );
+    assert_eq!(
+        EndCause::from_stop(&StopReason::Error("x".into())),
+        EndCause::Error
+    );
 }
