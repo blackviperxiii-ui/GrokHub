@@ -1623,6 +1623,13 @@ fn user_models_dir_for(config_dir: &Path) -> Option<PathBuf> {
     user_models_dir()
 }
 
+/// Home models folder when `config_dir` is the live app config (see
+/// [`user_models_dir_for`]). Used by [`super::local::LocalSource`] to scan
+/// discovered GGUFs beside catalog downloads.
+pub(super) fn user_models_dir_for_fetch(config_dir: &Path) -> Option<PathBuf> {
+    user_models_dir_for(config_dir)
+}
+
 fn local_ai_json(config_dir: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(config_dir.join("local_ai.json")).ok()?;
     serde_json::from_str(&text).ok()

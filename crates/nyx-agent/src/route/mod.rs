@@ -2936,6 +2936,8 @@ mod speed_bench_tests;
 
 #[cfg(test)]
 mod local_router_tests;
+#[cfg(test)]
+mod local_detect_tests;
 
 #[cfg(test)]
 mod facts_tests;
