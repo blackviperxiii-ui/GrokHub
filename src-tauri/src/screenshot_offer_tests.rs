@@ -43,6 +43,8 @@ fn staged(name: &str) -> Outcome {
             kind: Kind::Image,
             label: format!("Picture {name}"),
             status: None,
+            bytes: 0,
+            thumb: None,
         }),
         error: None,
     }

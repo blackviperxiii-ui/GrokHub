@@ -204,6 +204,8 @@ export type Item =
       msgId?: string;
       replyTo?: ReplyRef;
       reactions?: ReactionEntry[];
+      /** Small copies of the pictures that went with it. */
+      pictures?: string[];
     }
   | {
       kind: "assistant";
@@ -778,6 +780,7 @@ function useLongPressReveal() {
 
 const UserBubble = memo(function UserBubble({
   text,
+  pictures,
   steered,
   msgId,
   replyTo,
@@ -789,6 +792,7 @@ const UserBubble = memo(function UserBubble({
   onToggleReaction,
 }: {
   text: string;
+  pictures?: string[];
   steered?: boolean;
   msgId?: string;
   replyTo?: ReplyRef;
@@ -825,6 +829,13 @@ const UserBubble = memo(function UserBubble({
       <div className="msg-row">
         <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
           {steered && <span className="steer-badge">Steered</span>}
+          {pictures && pictures.length > 0 && (
+            <span className="sent-pictures">
+              {pictures.map((src, i) => (
+                <img key={i} className="sent-picture" src={src} alt="" />
+              ))}
+            </span>
+          )}
           {text}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
@@ -1365,6 +1376,7 @@ function LogItem({
       return (
         <UserBubble
           text={item.text}
+          pictures={item.pictures}
           steered={item.steered}
           msgId={msgId}
           replyTo={item.replyTo}
@@ -2152,7 +2164,7 @@ function ChatInner({
   const ghostGen = useRef(0);
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const attach = useAttachments(conversationId, { remote, active });
+  const attach = useAttachments(conversationId, { remote });
   const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
@@ -3275,12 +3287,12 @@ function ChatInner({
     const display = shown ?? displayPromptText(text);
     const label = display !== text ? display : undefined;
     const said = [label ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
+    const pictures = files.flatMap((f) => (f.thumb ? [f.thumb] : []));
     if (!again) {
+      const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
       setItems((now) => [
         ...now,
-        label
-          ? { kind: "user", text: said, sent: text, ...(activeReply ? { replyTo: activeReply } : {}) }
-          : { kind: "user", text: said, ...(activeReply ? { replyTo: activeReply } : {}) },
+        label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
       ]);
     }
     if (fromDraft) {
@@ -4222,9 +4234,10 @@ function ChatInner({
   const lane = (
     <section
       key="lane"
-      className={embedded ? "chat embedded" : "chat"}
+      className={`${embedded ? "chat embedded" : "chat"}${attach.dragging ? " dropping" : ""}`}
       aria-label={embedded ? "Agent" : "Chat"}
       onDragOver={attach.onDragOver}
+      onDragLeave={attach.onDragLeave}
       onDrop={attach.onDrop}
     >
       <NeedsYouLiveRegion notices={needsYou} />

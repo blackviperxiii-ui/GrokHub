@@ -546,11 +546,23 @@ pub fn run_loop(
     image: Option<&str>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
+    run_loop_pictures(input, history, user_text, image.as_slice(), on_event)
+}
+
+/// [`run_loop`] for a user turn that carries every picture in `images`, each
+/// one its own image part on the user message.
+pub fn run_loop_pictures(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    user_text: &str,
+    images: &[&str],
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> LoopOut {
     let kept = Kept {
         fresh: crate::checkpoint::Fresh::for_conversation(input.conversation_id),
         ..Kept::default()
     };
-    run_loop_from(input, history, user_text, image, kept, on_event)
+    run_loop_from(input, history, user_text, images, kept, on_event)
 }
 
 /// [`run_loop`], going on from `kept`, what an earlier run of the same
@@ -559,7 +571,7 @@ pub(crate) fn run_loop_from(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     user_text: &str,
-    image: Option<&str>,
+    images: &[&str],
     mut kept: Kept,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
@@ -589,7 +601,7 @@ pub(crate) fn run_loop_from(
         input,
         history,
         user_text,
-        image,
+        images,
         &mut kept,
         &mut skill_track,
         on_event,
@@ -610,13 +622,13 @@ fn run_turn(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     user_text: &str,
-    image: Option<&str>,
+    images: &[&str],
     kept: &mut Kept,
     skill_track: &mut prepare::SkillTurnTracker,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let (mut state, _trace, _recall) =
-        match prepare::prepare_turn_context(input, history, user_text, image, on_event) {
+        match prepare::prepare_turn_context(input, history, user_text, images, on_event) {
             Ok(ctx) => ctx,
             Err(stop) => return finish(input, stop, input.usage_base.clone(), None, true),
         };

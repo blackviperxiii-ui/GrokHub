@@ -240,7 +240,7 @@ impl ClaudePlanEngine {
         args
     }
 
-    fn run(&mut self, text: &str, image: Option<&str>, emit: &mut dyn FnMut(AcpEvent)) {
+    fn run(&mut self, text: &str, images: &[&str], emit: &mut dyn FnMut(AcpEvent)) {
         // The app's egress guards can't see inside Claude Code, so it never starts.
         if nyx_core::offline::enabled() {
             return fail(emit, OFFLINE_PLAN.into());
@@ -269,7 +269,7 @@ impl ClaudePlanEngine {
             return fail(emit, "Couldn't read Claude Code's output.".into());
         };
         // A write that fails means Claude Code already quit; its output says why.
-        let _ = writeln!(stdin, "{}", prompt_line(text, image));
+        let _ = writeln!(stdin, "{}", prompt_line(text, images));
         // Kept open while the turn can ask: the answers go back on it.
         // Claude Code ends once it's closed and the turn's result is out.
         let mut stdin = self.approvals.is_some().then_some(stdin);
@@ -492,6 +492,15 @@ impl Engine for ClaudePlanEngine {
         image: Option<&str>,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
+        self.prompt_pictures(text, image.as_slice(), emit)
+    }
+
+    fn prompt_pictures(
+        &mut self,
+        text: &str,
+        images: &[&str],
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
         let steer = self.steer.clone();
         hand_back(&steer, emit);
         if self.cancel.is_cancelled() {
@@ -500,7 +509,7 @@ impl Engine for ClaudePlanEngine {
             });
             return Ok(());
         }
-        self.run(text, image, &mut |event| {
+        self.run(text, images, &mut |event| {
             if matches!(event, AcpEvent::Done { .. }) {
                 hand_back(&steer, emit);
             }
@@ -621,11 +630,11 @@ fn interrupt(child: &mut Child) {
     }
 }
 
-/// The one stdin line for `--input-format stream-json`. A picture comes as a
-/// `data:` URL; anything else isn't one Claude can take, so it's left out.
-pub fn prompt_line(text: &str, image: Option<&str>) -> String {
+/// The one stdin line for `--input-format stream-json`. Each picture comes as
+/// a `data:` URL; anything else isn't one Claude can take, so it's left out.
+pub fn prompt_line(text: &str, images: &[&str]) -> String {
     let mut content = Vec::new();
-    if let Some((media_type, data)) = image.and_then(data_url) {
+    for (media_type, data) in images.iter().filter_map(|url| data_url(url)) {
         content.push(json!({
             "type": "image",
             "source": {"type": "base64", "media_type": media_type, "data": data},
@@ -874,7 +883,7 @@ mod tests {
     #[test]
     fn the_message_goes_as_one_stream_json_line_with_its_picture() {
         assert_eq!(
-            parsed(&prompt_line("hi \"there\"", None)),
+            parsed(&prompt_line("hi \"there\"", &[])),
             json!({"type": "user", "message": {"role": "user", "content": [
                 {"type": "text", "text": "hi \"there\""},
             ]}})
@@ -882,7 +891,7 @@ mod tests {
         assert_eq!(
             parsed(&prompt_line(
                 "what is this",
-                Some("data:image/png;base64,iVBORw0K")
+                &["data:image/png;base64,iVBORw0K"]
             )),
             json!({"type": "user", "message": {"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0K"}},
@@ -891,12 +900,23 @@ mod tests {
         );
         // Not a picture Claude can take: the text still goes.
         assert_eq!(
-            parsed(&prompt_line("x", Some("/home/user/a.png"))),
+            parsed(&prompt_line("x", &["/home/user/a.png"])),
             json!({"type": "user", "message": {"role": "user", "content": [
                 {"type": "text", "text": "x"},
             ]}})
         );
-        assert!(!prompt_line("x", None).contains('\n'));
+        assert_eq!(
+            parsed(&prompt_line(
+                "compare",
+                &["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB"]
+            )),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}},
+                {"type": "text", "text": "compare"},
+            ]}})
+        );
+        assert!(!prompt_line("x", &[]).contains('\n'));
         assert_eq!(data_url("data:text/plain;base64,aGk="), None);
     }
 
@@ -987,7 +1007,7 @@ mod tests {
             );
             assert_eq!(
                 parsed(read("stdin").strip_suffix('\n').unwrap()),
-                parsed(&prompt_line("ping", None))
+                parsed(&prompt_line("ping", &[]))
             );
             assert!(
                 read("args").contains(&format!("--session-id {SID} ")),
@@ -1067,7 +1087,7 @@ mod tests {
             );
             assert_eq!(
                 parsed(std::fs::read_to_string(dir.join("stdin")).unwrap().trim()),
-                parsed(&prompt_line("make a file", None))
+                parsed(&prompt_line("make a file", &[]))
             );
         }
 
