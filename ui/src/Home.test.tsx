@@ -725,9 +725,31 @@ describe("Home", () => {
     expect(onOpenChannels).toHaveBeenCalledTimes(1);
     unmount();
 
+    api.getHome.mockResolvedValue({ ...PAGE, phone: { app: "Telegram", lastDoneMs: null, problem: false } });
     render(<Home {...go} remote />);
     await screen.findByRole("list", { name: "Tiles" });
     expect(screen.queryByRole("button", { name: "Message me from my phone" })).toBeNull();
+    expect(screen.queryByText(/Telegram connected/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { app: "Telegram", lastDoneMs: Date.now() - 7_200_000, problem: false, status: "Telegram connected · last message 2h ago" },
+    { app: "Discord", lastDoneMs: null, problem: false, status: "Discord connected · No messages yet" },
+    { app: "Telegram", lastDoneMs: Date.now() - 7_200_000, problem: true, status: "Telegram connected · last message 2h ago" },
+  ])("shows the paired phone status and last-message warning when needed", async ({ app, lastDoneMs, problem, status }) => {
+    api.getHome.mockResolvedValue({ ...PAGE, phone: { app, lastDoneMs, problem } });
+    const onOpenChannels = vi.fn();
+    render(<Home {...routes()} onOpenChannels={onOpenChannels} remote={false} />);
+    const button = await screen.findByRole("button", { name: "Message me from my phone" });
+    expect(button).toHaveTextContent(status);
+    expect(button).not.toHaveTextContent("Scan QR to pair");
+    if (problem) {
+      expect(button).toHaveTextContent("There was a problem with the last message.");
+    } else {
+      expect(button).not.toHaveTextContent("There was a problem with the last message.");
+    }
+    await userEvent.click(button);
+    expect(onOpenChannels).toHaveBeenCalledTimes(1);
   });
 
   it("the objective surface follows the Objectives module, not the large slot", async () => {

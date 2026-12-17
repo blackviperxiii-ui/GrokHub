@@ -1,0 +1,1 @@
+- Home shows which phone or chat app is paired, how recently a message finished, and whether the last message had a problem.
