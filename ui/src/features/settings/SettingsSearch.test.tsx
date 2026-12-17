@@ -214,11 +214,11 @@ describe("Settings search & jump", () => {
 
   it("excludes Code settings and Workflows from search until developer settings are shown", () => {
     const withCode: Capabilities = { ...DESKTOP, code: true };
-    expect(searchSettings(withCode, "deploy")).toEqual([]);
+    expect(searchSettings(withCode, "board watcher").map((e) => e.id)).not.toContain("code-board-watch");
     expect(searchSettings(withCode, "workflows").map((e) => e.id)).not.toContain("playbooks-workflows");
     expect(searchSettings(withCode, "developer")[0]?.id).toBe("general-show-developer");
 
-    expect(searchSettings(withCode, "deploy", { showDeveloper: true }).map((e) => e.id)).toContain("code-deploy");
+    expect(searchSettings(withCode, "board watcher", { showDeveloper: true }).map((e) => e.id)).toContain("code-board-watch");
     expect(searchSettings(withCode, "workflows", { showDeveloper: true }).map((e) => e.id)).toContain(
       "playbooks-workflows",
     );

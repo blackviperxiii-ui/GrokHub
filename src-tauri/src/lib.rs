@@ -37,7 +37,6 @@ pub mod chips;
 pub mod claude_chat;
 mod code_agent;
 mod code_keep;
-mod code_panel_cmd;
 mod code_rollback;
 mod code_sessions;
 mod commands;
@@ -58,15 +57,12 @@ pub(crate) mod companions;
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
-pub use nyx_code::deploy as code_deploy;
-pub use nyx_code::files as code_files;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
-pub use nyx_code::term as code_term;
 pub mod battlenet;
 #[cfg(desktop)]
 mod board_watch;
@@ -277,8 +273,6 @@ struct ShellState {
     /// A Pulse card's report, by its chat, for that chat's next message to
     /// carry unseen.
     card_carry: Mutex<HashMap<String, String>>,
-    /// The folder each Code tab session works in.
-    code_sessions: code_sessions::Folders,
     /// Focus help: the app the user was just in (chip + one context line).
     #[cfg(desktop)]
     focus_help: Mutex<focus_help::FocusHelp>,
@@ -712,13 +706,11 @@ fn tell_display(window: &tauri::WebviewWindow) {
     });
 }
 
-/// True when `conversation_id` belongs to a Code tab session (in-memory, on-disk mark, or guard).
+/// True when `conversation_id` codes: it has a project attached, or its agent
+/// is bound to code.
 fn is_code_session(state: &ShellState, conversation_id: Option<&str>) -> bool {
-    conversation_id.is_some_and(|id| {
-        state.code_sessions.holds(id)
-            || code_sessions::is_code_marked(&state.config_dir, id)
-            || nyx_agent::code_guard::is_set(id)
-    })
+    conversation_id
+        .is_some_and(|id| own_folder(state, id).is_some() || nyx_agent::code_guard::is_set(id))
 }
 
 /// The composer's command list for a draft that starts with `/`.
@@ -1366,23 +1358,15 @@ pub(crate) struct Turn {
 /// The chat the window has open, reopened at the next launch; empty for none.
 /// A failed write only loses that, so chat goes on.
 pub(crate) fn set_last_chat(state: &ShellState, conversation_id: &str) {
-    // The Chat tab's own: a session in the Code tab's agent window is not
-    // what Chat reopens.
-    if state.code_sessions.holds(conversation_id) {
-        return;
-    }
     let mut pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
     *pick += 1;
     save_last_chat(state, conversation_id);
 }
 
-/// A chat load starting: it makes every load and pick before it stale. A Code
-/// tab session's load leaves the Chat tab's alone.
-pub(crate) fn begin_chat_load(state: &ShellState, conversation_id: &str) -> u64 {
+/// A chat load starting: it makes every load and pick before it stale.
+pub(crate) fn begin_chat_load(state: &ShellState) -> u64 {
     let mut pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.code_sessions.holds(conversation_id) {
-        *pick += 1;
-    }
+    *pick += 1;
     *pick
 }
 
@@ -1396,9 +1380,6 @@ pub(crate) fn end_chat_load(state: &ShellState, ticket: u64, conversation_id: &s
 }
 
 fn save_last_chat(state: &ShellState, conversation_id: &str) {
-    if state.code_sessions.holds(conversation_id) {
-        return;
-    }
     let now = current(state);
     if now.last_chat == conversation_id {
         return;
@@ -1467,24 +1448,17 @@ pub(crate) async fn chat_turn(
     }
     let asked = text.clone();
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
-    // A session the agent window started, while it shows it, has a lead: it
-    // works its task list from the first message, with nothing to approve.
-    let lead = state.code_sessions.holds(&conversation_id)
-        && lead::is_lead(&state.config_dir, &conversation_id);
-    let mode = lead::first_mode(mode, lead)
-        .unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
+    let mode = mode.unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
     let session = session(state, &conversation_id);
     let config_dir = state.config_dir.clone();
-    // A Code tab session works in its own project's folder, not the app's.
-    // Its agent pushes through the Code tab's push guard and codes with the
-    // bundled skills always on.
-    // A Chat with a project attached codes in it the same way, and hands a
-    // merge into a protected branch to the person.
+    // A chat with a project attached works in that folder, pushes through the
+    // push guard, codes with the bundled skills always on and hands a merge
+    // into a protected branch to the person.
     let coding = own_folder.is_some();
-    if coding && !state.code_sessions.holds(&conversation_id) {
+    if coding {
         code_agent::bind_project(&state.config_dir, &conversation_id);
     } else {
-        code_agent::bind(&state.config_dir, &conversation_id, coding);
+        code_agent::bind(&state.config_dir, &conversation_id, false);
     }
     nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
     if coding && asks {
@@ -1608,7 +1582,6 @@ pub(crate) async fn chat_turn(
         } else {
             route.workspace = work;
         }
-        route.lead = lead;
         // Code tab sessions keep chat personality out of the system prompt and
         // the per-turn voice flow.
         if coding {
@@ -2309,20 +2282,7 @@ fn close_chat(state: State<'_, ShellState>, conversation_id: String) {
 }
 
 pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
-    detach_chat(state, conversation_id, true);
-}
-
-pub(crate) fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
     drop_worker(state, conversation_id);
-    // Drop the saved folder first, so a session with no turns can leave an
-    // empty directory for `closed` to remove.
-    let coding = forget_code_session && state.code_sessions.holds(conversation_id);
-    if forget_code_session {
-        state.code_sessions.forget(conversation_id);
-    }
-    if coding {
-        lead::closed(&state.config_dir, conversation_id);
-    }
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
     if current(state).last_chat == conversation_id {
@@ -3064,13 +3024,10 @@ fn workspace_of(state: &ShellState, conversation_id: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| workspace(state))
 }
 
-/// The folder a chat works in when it has one of its own: a Code tab
-/// session's folder, else the project attached to it in Chat.
+/// The folder a chat works in when it has one of its own: the project
+/// attached to it.
 pub(crate) fn own_folder(state: &ShellState, conversation_id: &str) -> Option<PathBuf> {
-    state
-        .code_sessions
-        .of(conversation_id)
-        .or_else(|| projects::chat::folder(&state.config_dir, conversation_id))
+    projects::chat::folder(&state.config_dir, conversation_id)
 }
 
 /// What a Home or Objectives read takes from the window or a browser.
@@ -5058,8 +5015,8 @@ pub fn run() {
             }
             let text_size = loaded.text_size;
             let t_sessions = std::time::Instant::now();
-            let code_sessions = code_sessions::Folders::open(config_dir.clone());
-            startup_timing::mark_step_if_slow("code_sessions_open", t_sessions);
+            code_sessions::migrate_to_chats(&config_dir);
+            startup_timing::mark_step_if_slow("code_sessions_migrate", t_sessions);
             app.manage(ShellState {
                 config_dir,
                 settings: Mutex::new(loaded),
@@ -5074,7 +5031,6 @@ pub fn run() {
                 notified: os_extras::Pending::default(),
                 auto: Mutex::default(),
                 card_carry: Mutex::default(),
-                code_sessions,
                 #[cfg(desktop)]
                 focus_help: Mutex::new(focus_help::FocusHelp::default()),
                 game_session: Mutex::default(),
@@ -5470,11 +5426,6 @@ pub fn run() {
             commands::chat_history::chat_tab_unarchive,
             commands::chat_history::chat_tab_soft_delete,
             commands::chat_history::chat_tab_restore_deleted,
-            commands::chat_history::list_project_sessions,
-            commands::chat_history::list_archived_project_sessions,
-            commands::chat_history::archive_project_session,
-            commands::chat_history::restore_project_session,
-            commands::chat_history::delete_project_session,
             commands::chat_history::clear_chat,
             commands::chat_history::forget_message,
             commands::chat_history::stage_attachment,
@@ -5557,9 +5508,6 @@ pub fn run() {
             code_rollback::code_revert_list,
             code_rollback::code_revert_plan,
             code_rollback::code_revert_run,
-            code_panel_cmd::code_panel_state,
-            code_panel_cmd::code_panel_settings_save,
-            code_panel_cmd::code_panel_backup_restore,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             commands::models::reset_reasoning_where_pref,
@@ -5568,20 +5516,6 @@ pub fn run() {
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
-            commands::code::code_secret_list,
-            commands::code::code_secret_set,
-            commands::code::code_secret_delete,
-            commands::code::code_deploy_plan,
-            commands::code::code_deploy_save,
-            commands::code::code_deploy_run,
-            commands::code::code_files_list,
-            commands::code::code_files_walk,
-            commands::code::code_file_read,
-            commands::code::code_file_write,
-            commands::code::code_term_open,
-            commands::code::code_term_write,
-            commands::code::code_term_resize,
-            commands::code::code_term_close,
             commands::code::code_projects,
             commands::code::code_project_open,
             commands::code::code_project_pick,
@@ -5596,8 +5530,6 @@ pub fn run() {
             commands::code::claude_sessions_list,
             commands::code::claude_session_import,
             commands::code::claude_session_pick,
-            commands::code::code_session_bind,
-            commands::code::code_session_lead,
             commands::code::code_session_plan,
             commands::code::code_session_left,
             commands::code::code_session_resume,
@@ -6926,7 +6858,6 @@ mod web_command_tests {
             notified: crate::os_extras::Pending::default(),
             auto: Mutex::default(),
             card_carry: Mutex::default(),
-            code_sessions: crate::code_sessions::Folders::open(dir.to_path_buf()),
             #[cfg(desktop)]
             focus_help: Mutex::new(crate::focus_help::FocusHelp::default()),
             game_session: Mutex::default(),
@@ -6940,19 +6871,19 @@ mod web_command_tests {
     fn a_stale_chat_load_does_not_set_the_chat_to_reopen() {
         let dir = temp_dir("stale-load");
         let state = state_at(&dir);
-        let a = super::begin_chat_load(&state, "chat-a");
-        let b = super::begin_chat_load(&state, "chat-b");
+        let a = super::begin_chat_load(&state);
+        let b = super::begin_chat_load(&state);
         super::end_chat_load(&state, b, "chat-b");
         super::end_chat_load(&state, a, "chat-a");
         assert_eq!(super::current(&state).last_chat, "chat-b");
         assert_eq!(crate::settings::load(&dir).last_chat, "chat-b");
         // A message sent in C while D still loads: C is what's on screen.
-        let d = super::begin_chat_load(&state, "chat-d");
+        let d = super::begin_chat_load(&state);
         super::set_last_chat(&state, "chat-c");
         super::end_chat_load(&state, d, "chat-d");
         assert_eq!(super::current(&state).last_chat, "chat-c");
         // A load nothing overtook sets its chat.
-        let e = super::begin_chat_load(&state, "chat-e");
+        let e = super::begin_chat_load(&state);
         super::end_chat_load(&state, e, "chat-e");
         assert_eq!(crate::settings::load(&dir).last_chat, "chat-e");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7011,7 +6942,7 @@ mod web_command_tests {
         let code_ws = temp_dir("web-slash-code-ws");
         let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let state = state_at(&dir);
-        state.code_sessions.bind("shell-code-1", &code_ws);
+        crate::projects::chat::attach(&dir, "shell-code-1", &code_ws).expect("a project");
         let web = crate::remote::WebAccess::default();
         let owned = |id: &str| web.owns(id);
         let res = super::run_slash_line(

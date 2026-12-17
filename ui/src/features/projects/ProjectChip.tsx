@@ -23,6 +23,13 @@ export const TRY_AGAIN = "Try again";
 export const RECENT_FAILED = "Recent projects couldn't load";
 export const DISMISS = "Dismiss";
 
+const OPEN_PICKER = "nyx:open-project-picker";
+
+/** Open the composer's Project menu, as the palette's Code row does. */
+export function openProjectPicker() {
+  window.dispatchEvent(new Event(OPEN_PICKER));
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -158,11 +165,7 @@ export function ProjectChip({ state, busy }: { state: ChatProjectState; busy: bo
     menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
   }, [open, recent.state]);
   const p = state.project;
-  const toggle = () => {
-    if (open) {
-      close();
-      return;
-    }
+  const show = () => {
     state.clearError();
     setOpenFor(state.chat);
     setRecent({ state: "loading" });
@@ -171,6 +174,16 @@ export function ProjectChip({ state, busy }: { state: ChatProjectState; busy: bo
       () => setRecent({ state: "failed" }),
     );
   };
+  const toggle = () => (open ? close() : show());
+  const showRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => {
+    showRef.current = busy ? undefined : show;
+  });
+  useEffect(() => {
+    const onOpen = () => showRef.current?.();
+    window.addEventListener(OPEN_PICKER, onOpen);
+    return () => window.removeEventListener(OPEN_PICKER, onOpen);
+  }, []);
   const choose = (path: string) => {
     close();
     state.attach(path);

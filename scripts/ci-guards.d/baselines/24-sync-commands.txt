@@ -30,8 +30,6 @@ src-tauri/src/commands/code.rs:code_session_lead # todo(io-batch-2): updates cod
 src-tauri/src/commands/code.rs:code_session_left # in-memory: updates code session pane state
 src-tauri/src/commands/code.rs:code_session_plan # todo(io-batch-2): updates code plan state
 src-tauri/src/commands/code.rs:code_session_resume # todo(io-batch-2): resumes code session state
-src-tauri/src/commands/code.rs:code_term_resize # in-memory: sends PTY resize signal
-src-tauri/src/commands/code.rs:code_term_write # in-memory: writes bytes to PTY handle
 src-tauri/src/commands/personalities.rs:confirm_adult # todo(io-batch-2): persists adult mode toggle
 src-tauri/src/lib.rs:decision_inbox # in-memory: returns pending inbox questions
 src-tauri/src/commands/personalities.rs:delete_personality # todo(io-batch-2): deletes personality file

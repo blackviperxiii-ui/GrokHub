@@ -2,7 +2,7 @@
 // Screenshot harness for the Tauri UI (LO-UI-1).
 //
 // Starts Vite against ui/, injects a stubbed `__TAURI_INTERNALS__`, and writes
-// PNGs for Chat, Home, Pulse, Code and every Settings sub-tab at 1600×900 and
+// PNGs for Chat, Home, Pulse and every Settings sub-tab at 1600×900 and
 // 1100×720 under Ops Dark and OLED Black.
 //
 //   npm run shots --prefix ui
@@ -55,7 +55,7 @@ const FLUID_KEY_VIEWPORTS = [
   { name: "short-1920x700", width: 1920, height: 700, dpr: 1 },
 ];
 
-const FLUID_VIEWS = ["home", "chat", "code", "library", "pulse"];
+const FLUID_VIEWS = ["home", "chat", "library", "pulse"];
 
 const THEMES = [
   { id: "ops-dark", label: "ops-dark" },
@@ -63,7 +63,7 @@ const THEMES = [
 ];
 
 /** Main tabs the color-share check must cover. */
-const VIEWS = ["chat", "home", "pulse", "code", "settings"];
+const VIEWS = ["chat", "home", "pulse", "settings"];
 
 /**
  * Settings sections with their top-row category (CATEGORY_LABELS).

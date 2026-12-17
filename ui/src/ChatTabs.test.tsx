@@ -482,7 +482,7 @@ describe("ChatTabs deduplication", () => {
     expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled();
   });
 
-  it("excludes deleted Code project sessions from Hangout Recently deleted menu", async () => {
+  it("lists a deleted chat with a project in Recently deleted like any other", async () => {
     api.listDeletedChats.mockResolvedValue([
       tab("shell-hangout", "Hangout deleted"),
       { ...tab("shell-code", "Project deleted"), project: "p1" },
@@ -493,6 +493,6 @@ describe("ChatTabs deduplication", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Chat tools" }));
     const menu = await screen.findByRole("menu", { name: "Chat tools" });
     expect(within(menu).getByRole("menuitem", { name: /Hangout deleted/ })).toBeInTheDocument();
-    expect(within(menu).queryByRole("menuitem", { name: /Project deleted/ })).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: /Project deleted/ })).toBeInTheDocument();
   });
 });

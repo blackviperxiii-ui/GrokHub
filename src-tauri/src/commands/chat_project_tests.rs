@@ -72,18 +72,3 @@ fn a_running_reply_keeps_its_project() {
     detach_folder(&state, id).expect("detaches once the reply ends");
     assert_eq!(chat::folder(&config, id), None);
 }
-
-#[test]
-fn a_code_tab_session_keeps_its_own_folder() {
-    let (config, work) = (temp("code-cfg"), temp("code-work"));
-    let state = state_at(&config);
-    let id = "chat-project-cmd-code";
-    state.code_sessions.bind(id, &work);
-
-    assert_eq!(
-        attach_folder(&state, id, &work).unwrap_err(),
-        CODE_TAB_SESSION
-    );
-    assert_eq!(detach_folder(&state, id).unwrap_err(), CODE_TAB_SESSION);
-    assert_eq!(chat::folder(&config, id), None);
-}

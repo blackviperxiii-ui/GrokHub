@@ -6,7 +6,6 @@ export type View =
   | "home"
   | "objectives"
   | "chat"
-  | "code"
   | "history"
   | "pulse"
   | "journal"
@@ -40,7 +39,6 @@ const VIEW_SPECS = {
   home: { label: "Home", inTabOrder: true, visible: always },
   objectives: { label: "Objectives", inTabOrder: false, visible: always },
   chat: { label: "Chat", inTabOrder: true, visible: always },
-  code: { label: "Code", inTabOrder: true, visible: (caps) => Boolean(caps.code && !caps.remote) },
   history: { label: "History", inTabOrder: true, visible: desktopOnly },
   pulse: { label: "Pulse", inTabOrder: true, visible: (caps) => caps.pulse },
   journal: { label: "Journal", inTabOrder: true, visible: desktopOnly },
@@ -77,7 +75,7 @@ export function isDockable(page: View): boolean {
 
 export const NON_DOCKABLE_VIEWS: readonly View[] = VIEW_ORDER.filter((view) => !DOCKABLE_SET.has(view));
 
-/** The pages this platform shows, in tab order. Code, History and the journal
+/** The pages this platform shows, in tab order. History and the journal
  * are this computer's files, so the web app leaves them on the desktop (a
  * browser sees only the chats it started); Devices is about this computer's
  * Web access, so only a desktop that has it shows it, and Fleet (the computers
@@ -109,7 +107,6 @@ export function dockableViews(caps: Capabilities): View[] {
 // idle so that first click does not wait on the network or disk.
 export const VIEW_LOADERS = {
   agents: () => import("../../Agents").then((m) => ({ default: m.Agents })),
-  code: () => import("../../Code").then((m) => ({ default: m.Code })),
   connectors: () => import("../../Connectors").then((m) => ({ default: m.Connectors })),
   marketplace: () => import("../../Marketplace").then((m) => ({ default: m.Marketplace })),
   devices: () => import("../../Devices").then((m) => ({ default: m.Devices })),

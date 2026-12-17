@@ -2623,7 +2623,7 @@ mod tests {
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
         let mode = crate::settings::ShellSettings::default().approvals.mode();
-        let first = crate::lead::first_mode(None, true).expect("a lead's mode");
+        let first = SessionMode::Chat;
         let run = start_as(
             Who { id, lead: true },
             mode,

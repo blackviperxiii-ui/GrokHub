@@ -13,7 +13,7 @@ export interface RailSectionDef {
 
 /** Groups on the rail. Settings stays at the rail foot, not in a group. */
 export const RAIL_SECTIONS: readonly RailSectionDef[] = [
-  { id: "core", label: "Core", views: ["home", "chat", "code", "library"] },
+  { id: "core", label: "Core", views: ["home", "chat", "library"] },
   {
     id: "work",
     label: "Work",

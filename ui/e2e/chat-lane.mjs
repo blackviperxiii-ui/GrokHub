@@ -1,6 +1,6 @@
 // Order 0.11774: chat surfaces fill their column. Computed-width checks for the
-// shared `.log` transcript on Chat/Hangout (`.chat-frame > .chat`) and Code
-// (`.code-agent > .chat`, embedded). layout-sweep.mjs runs these at the
+// shared `.log` transcript on Chat/Hangout (`.chat-frame > .chat`).
+// layout-sweep.mjs runs these at the
 // ultrawide sizes and the two small ones; chat-lane-shots.mjs reuses the page
 // setup for screenshots.
 //
@@ -38,7 +38,6 @@ export const CHAT_LANE_VIEWS = [
     logSelector: ".chat-frame > .chat .log",
     columnSelector: ".chat-frame > .chat",
   },
-  { id: "code", label: "Code", logSelector: ".code-agent > .chat .log", columnSelector: ".code-agent > .chat" },
 ];
 
 const LONG_PROSE =
@@ -119,18 +118,6 @@ export function longTranscriptHook() {
       return orig(cmd, args);
     };
   })();`;
-}
-
-/** Sends three turns through the composer so an embedded (Code) chat has a long transcript. */
-export async function seedTurns(page) {
-  const box = page.getByRole("textbox", { name: "Message" });
-  await box.waitFor({ timeout: 15_000 });
-  for (const text of ["fan curve advice", "compare profiles", "thanks"]) {
-    await box.click();
-    await box.fill(text);
-    await box.press("Enter");
-    await sleep(500);
-  }
 }
 
 export function startVite(port) {
@@ -307,7 +294,6 @@ export async function runChatLaneChecks({ origin, browser, sizes = CHAT_LANE_SIZ
     const { ctx, page, pageErrors } = await openLanePage(browser, origin, { width: sizes[0].width, height: sizes[0].height }, view.settings);
     try {
       await openNavView(page, view.label);
-      if (view.id === "code") await seedTurns(page);
       for (const size of sizes) {
         await page.setViewportSize({ width: size.width, height: size.height });
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));

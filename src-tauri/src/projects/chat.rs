@@ -5,9 +5,8 @@
 //! guard (`crate::code_agent::bind_project`).
 //!
 //! The folder is kept in `<config>/sessions/<id>/project`, so the binding
-//! survives a restart. It never carries the Code tab's `code` mark, so the
-//! chat stays out of the Code tab's session list and the Code tab works as
-//! before.
+//! survives a restart. A saved session from the old Code tab gets its folder
+//! attached here at launch (`crate::code_sessions::migrate_to_chats`).
 
 use std::path::{Path, PathBuf};
 
@@ -93,22 +92,36 @@ pub fn attach(config_dir: &Path, conversation_id: &str, folder: &Path) -> Result
     let folder = folder
         .canonicalize()
         .unwrap_or_else(|_| folder.to_path_buf());
-    let text = folder.to_string_lossy().into_owned();
-    if text.contains('\n') || text.contains('\0') {
+    keep(config_dir, conversation_id, &folder)?;
+    Ok(folder)
+}
+
+/// Writes `folder` as the chat's project as it is, on disk or not.
+pub(crate) fn keep(config_dir: &Path, conversation_id: &str, folder: &Path) -> Result<(), String> {
+    let text = folder.to_string_lossy();
+    if text.is_empty() || text.contains('\n') || text.contains('\0') {
         return Err("That folder's name can't be kept. Pick another.".into());
     }
     let path = file(config_dir, conversation_id).ok_or("This chat can't keep a project.")?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    nyx_core::work_file::write_private_atomic(&path, text.as_bytes())?;
-    Ok(folder)
+    nyx_core::work_file::write_private_atomic(&path, text.as_bytes())
 }
 
 /// Takes the project off the chat. A chat with none is left as it is.
 pub fn detach(config_dir: &Path, conversation_id: &str) {
     if let Some(path) = file(config_dir, conversation_id) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The name of the folder attached to the chat, here or missing, for
+/// History's project badge.
+pub fn name(config_dir: &Path, conversation_id: &str) -> Option<String> {
+    match attached(config_dir, conversation_id) {
+        Ok(Some(Attached::Here(folder) | Attached::Missing(folder))) => Some(name_of(&folder)),
+        _ => None,
     }
 }
 
