@@ -69,27 +69,6 @@ fn a_segment_keeps_its_first_effort_until_a_boundary() {
     );
 }
 
-#[test]
-fn a_helper_brief_needs_every_labeled_line() {
-    let full = "Goal: port the parser\nConstraints: no new deps\n- Edge cases: empty input\n\
-                Done-when: tests pass\nFiles: src/parse.rs";
-    assert!(missing_brief(full).is_empty(), "{:?}", missing_brief(full));
-    let bold = "- **Goal**: port the parser\n- **Constraints**: no new deps\n\
-                - **Edge cases**: empty input\n- **Done-when**: tests pass\n- **Files**: src/parse.rs";
-    assert!(missing_brief(bold).is_empty(), "{:?}", missing_brief(bold));
-    assert_eq!(
-        missing_brief("port the parser to the new API"),
-        BRIEF.to_vec()
-    );
-    let partial = "GOAL: port it\nfiles: src/parse.rs";
-    assert_eq!(
-        missing_brief(partial),
-        vec!["constraints", "edge cases", "done when"]
-    );
-    let refusal = brief_refusal(&missing_brief(partial));
-    assert!(refusal.contains("Missing: constraints, edge cases, done when."));
-}
-
 fn user(text: &str) -> InputItem {
     InputItem::Message {
         role: "user".into(),

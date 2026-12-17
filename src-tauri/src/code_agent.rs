@@ -121,6 +121,7 @@ pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     });
     code_guard::set(conversation_id, guard);
     code_guard::set_chat_only(conversation_id, !coding);
+    code_guard::set_project_chat(conversation_id, false);
 }
 
 /// The tools that land a helper's work in the checked-out branch.
@@ -157,6 +158,7 @@ pub fn bind_project(config_dir: &Path, conversation_id: &str) {
     }) as code_guard::Guard;
     code_guard::set(conversation_id, Some(guard));
     code_guard::set_chat_only(conversation_id, false);
+    code_guard::set_project_chat(conversation_id, true);
 }
 
 #[cfg(test)]
