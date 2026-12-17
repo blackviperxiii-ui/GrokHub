@@ -4049,6 +4049,10 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             state,
             arg(args, "url")?,
         ))?),
+        "pulse_restore_saved" => out(block_on(commands::pulse::pulse_restore_saved(
+            state,
+            arg(args, "url")?,
+        ))?),
         "pulse_fix" => out(block_on(commands::pulse::pulse_fix(
             state,
             arg(args, "id")?,
@@ -5706,6 +5710,7 @@ pub fn run() {
             commands::pulse::pulse_why,
             commands::pulse::pulse_saved,
             commands::pulse::pulse_unsave,
+            commands::pulse::pulse_restore_saved,
             commands::pulse::pulse_fix,
             commands::pulse::get_feed_prompt,
             commands::pulse::save_feed_prompt,

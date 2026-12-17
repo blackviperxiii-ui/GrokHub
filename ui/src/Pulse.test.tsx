@@ -33,6 +33,7 @@ const api = vi.hoisted(() => ({
   saveFeedPrompt: vi.fn<(text: string) => Promise<FeedPrompt>>(),
   pulseSaved: vi.fn<() => Promise<SavedFind[]>>(),
   pulseUnsave: vi.fn<(url: string) => Promise<SavedFind[]>>(),
+  pulseRestoreSaved: vi.fn<(url: string) => Promise<SavedFind[]>>(),
   pulseReviewApply: vi.fn<(id: string) => Promise<PulseReviewDone>>(),
   pulseReviewIssue: vi.fn<(id: string) => Promise<{ text: string; copied: string }>>(),
   pulsePauseAutomation: vi.fn<(id: string) => Promise<PulseReviewDone>>(),
@@ -1256,6 +1257,7 @@ describe("Pulse", () => {
     };
     api.pulseSaved.mockResolvedValue([find]);
     api.pulseUnsave.mockResolvedValue([]);
+    api.pulseRestoreSaved.mockResolvedValue([find]);
     render(<Pulse onRun={() => {}} />);
 
     const card = await screen.findByRole("listitem", { name: TITLE });
@@ -1283,6 +1285,40 @@ describe("Pulse", () => {
     await userEvent.click(items[0]);
     expect(api.pulseUnsave).toHaveBeenCalledWith("https://blog.rust-lang.org/1.99.html");
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+    expect(screen.getByText(/Removed from saved/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.pulseRestoreSaved).toHaveBeenCalledWith(find.url);
+    const restored = await screen.findByRole("listitem", { name: TITLE });
+    expect(restored).toHaveTextContent(find.summary);
+    expect(within(restored).getByRole("link", { name: TITLE })).toHaveAttribute("href", find.url);
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+  });
+
+  it("Saved removal offers Undo only briefly, including on the empty page", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    const find: SavedFind = {
+      title: "Saved find", url: "https://example.com/saved", sourceName: "Example",
+      summary: "Summary", because: null, savedMs: 100,
+    };
+    api.pulseSaved.mockResolvedValue([find]);
+    api.pulseUnsave.mockResolvedValue([]);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    await userEvent.click(within(await screen.findByRole("listitem", { name: find.title })).getByRole("button", { name: "More" }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Remove from saved" })); });
+      expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(7999));
+      expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+      expect(screen.getByText(/Nothing saved yet/)).toBeInTheDocument();
+      expect(api.pulseRestoreSaved).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends dwell after 8000 ms at least 60% visible, not at 7999", async () => {
@@ -1531,6 +1567,7 @@ describe("Pulse", () => {
     await screen.findByRole("listitem", { name: TITLE });
     await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
     expect(await screen.findByText("Could not read the saved list.")).toBeInTheDocument();
+    expect(screen.getByText("Couldn’t load saved items.")).toBeInTheDocument();
     const retry = screen.getByRole("button", { name: "Try again" });
     expect(retry).toHaveClass("quiet");
     await userEvent.click(retry);
