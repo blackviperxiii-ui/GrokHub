@@ -63,6 +63,15 @@ fn set_wait(why: Option<String>) {
     *WAIT.lock().unwrap_or_else(|e| e.into_inner()) = why;
 }
 
+/// A card's turn starts in `chat` now: it is the card's chat and runs until
+/// the turn ends.
+pub(crate) fn start_turn(chat: &str) {
+    with_chats(|c| {
+        c.cards.insert(chat.to_string());
+        c.running.insert(chat.to_string());
+    });
+}
+
 pub(crate) fn note_card_chat(chat: &str) {
     with_chats(|c| {
         c.cards.insert(chat.to_string());
@@ -246,10 +255,7 @@ impl Queue {
         });
         match started {
             Ok((say, _)) => {
-                with_chats(|c| {
-                    c.cards.insert(say.chat.clone());
-                    c.running.insert(say.chat.clone());
-                });
+                start_turn(&say.chat);
                 self.runner.started(&say.chat);
                 set_wait(None);
                 let _ = nyx_core::work_item::append_work_log(

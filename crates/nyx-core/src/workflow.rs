@@ -496,6 +496,9 @@ pub struct CardWorkflow {
     /// The newest time a passed check re-opened later steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<ResetNote>,
+    /// The doer turn the controller last sent ([`drive`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<drive::Turn>,
 }
 
 /// Which step changed the work and the later steps that must run again.
@@ -561,6 +564,7 @@ pub fn attach(
         backoff_s: t.retry.backoff_s,
         vars: BTreeMap::new(),
         reset: None,
+        turn: None,
     };
     w.set_vars(&t.vars, vars)?;
     c.steps = t
@@ -725,6 +729,7 @@ pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<
     }
     if let Some(w) = cards[i].workflow.as_mut() {
         w.reset = None;
+        w.turn = None;
     }
     if matches!(cards[i].status, BoardStatus::Done | BoardStatus::Blocked) {
         place_card(cards, id, KanbanColumn::Doing, None, now);
@@ -813,6 +818,9 @@ pub fn advance(cards: &mut [BoardCard], id: &str, now: u64) -> Result<usize, Str
             s.attempts = 0;
             s.retry_at_ms = 0;
             s.parked_ms = 0;
+            if let Some(w) = cards[i].workflow.as_mut() {
+                w.turn = None;
+            }
             if cards[i].status == BoardStatus::Blocked {
                 place_card(cards, id, KanbanColumn::Doing, None, now);
             }
@@ -1029,6 +1037,7 @@ pub fn log_text(step: &str, proof: &Proof) -> String {
 }
 
 pub mod checkin;
+pub mod drive;
 pub mod share;
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use crate::workboard::{
     card_notes_hash, card_work_prompt, resume_inflight_card, take_card_notes_block, BoardCard,
     BoardStatus, KanbanColumn,
 };
+use crate::workflow::drive;
 
 /// How long the queue's gate must read clear before a queued card starts, so
 /// a stale game reading never starts one mid-game.
@@ -114,6 +115,20 @@ pub fn start_queued_chat(
         return Err("That card is no longer queued.".into());
     }
     let c = cards.iter_mut().find(|c| c.id == id).ok_or(NO_CARD)?;
+    start_card_chat(c, new_chat, ours, host, mode, now)
+}
+
+/// Start card `c`'s run as a turn in its own chat (when `ours`, else
+/// `new_chat`), begun and claimed by `host`. A workflow card's turn works its
+/// current step. Returns the chat and the first message.
+pub fn start_card_chat(
+    c: &mut BoardCard,
+    new_chat: &str,
+    ours: impl Fn(&str) -> bool,
+    host: &str,
+    mode: PermissionMode,
+    now: u64,
+) -> Result<CardSay, String> {
     let chat = c
         .thread_id
         .clone()
@@ -122,7 +137,8 @@ pub fn start_queued_chat(
     if chat.is_empty() {
         return Err("No chat to start it in.".into());
     }
-    let message = card_work_prompt(c);
+    let message = drive::work_order(c).unwrap_or_else(|| card_work_prompt(c));
+    drive::begin_turn(c);
     c.thread_id = Some(chat.clone());
     c.run = true;
     c.notes_sent = card_notes_hash(&c.notes);
@@ -159,7 +175,8 @@ pub fn turn_end(stop: &Result<String, String>) -> RunEnd {
 }
 
 /// The turn in `chat` ended: its run card in Doing settles. Done moves to
-/// Done (the sweep archives it later); a Stop or a failure goes to Blocked
+/// Done (the sweep archives it later), except a workflow card, which stays in
+/// Doing for its check; a Stop or a failure goes to Blocked
 /// with its checkpoint, ready to Resume or Say again. The card's id when one
 /// settled.
 pub fn settle_card_chat(
@@ -179,6 +196,8 @@ pub fn settle_card_chat(
     end_run(c, end, now);
     c.updated_ms = now;
     c.status = match end {
+        // A workflow card is Done only when its last check passes.
+        RunEnd::Done if c.workflow.is_some() => BoardStatus::InProgress,
         RunEnd::Done => BoardStatus::Done,
         RunEnd::Stopped | RunEnd::Failed(_) => BoardStatus::Blocked,
     };

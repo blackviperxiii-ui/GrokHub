@@ -5198,6 +5198,9 @@ pub fn run() {
             // The agent's own interrupted runs resume from their checkpoints.
             #[cfg(desktop)]
             commands::workboard::start_auto_resume(app.handle().clone());
+            // Cards with a workflow run each step and its check on their own.
+            #[cfg(desktop)]
+            workflow::drive::start(app.handle().clone());
             // The proactive engine and nudge watchers, while the cabin is closed.
             #[cfg(desktop)]
             {
