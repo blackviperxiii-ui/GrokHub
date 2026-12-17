@@ -10,7 +10,7 @@ use nyx_core::local_draft::Decision;
 use nyx_core::local_setup;
 use nyx_core::local_skills::TaskKind;
 
-use super::local_autoconfig::LaunchArgs;
+use super::local_autoconfig::{KvType, LaunchArgs};
 use super::local_scale::Mode;
 use super::local_sidecar;
 use super::local_spec;
@@ -37,6 +37,8 @@ pub struct LocalLive {
     pub place: Option<Place>,
     pub size_mb: Option<u64>,
     pub ctx: Option<u32>,
+    /// KV cache rung shown as "KV: q8 keys, q4 values" when set.
+    pub kv: Option<KvType>,
     pub busy: bool,
     pub tok_s: Option<f64>,
     /// The drafter's name, the launch's decision and the share of its
@@ -83,6 +85,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
             place: None,
             size_mb: None,
             ctx: None,
+            kv: None,
             busy: false,
             tok_s: None,
             draft: None,
@@ -111,6 +114,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
             .is_file()
             .then(|| nyx_core::gguf::model_bytes(&l.model) / (1024 * 1024)),
         ctx: l.launch.as_ref().map(|a| a.ctx),
+        kv: l.launch.as_ref().map(|a| a.kv),
         busy,
         tok_s,
         draft: local_spec::draft_status().map(|(n, d)| (n, d, kept)),
@@ -172,6 +176,9 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
         speed.push_str(&format!(", with room for {} tokens of chat", group(c)));
     }
     out.push(format!("{speed}."));
+    if let Some(kv) = l.kv {
+        out.push(format!("KV: {}.", kv.label()));
+    }
     if let Some((drafter, decision, kept)) = &l.draft {
         out.push(match decision {
             Decision::On => match kept {
@@ -671,6 +678,7 @@ mod tests {
             place: Some(Place::Gpu),
             size_mb: Some(7_039),
             ctx: Some(16_384),
+            kv: Some(KvType::Q8kQ4v),
             busy: false,
             tok_s: Some(41.3),
             draft: Some(("Gemma 4 12B draft model".into(), Decision::On, Some(0.634))),
@@ -690,6 +698,7 @@ mod tests {
                 "Running now: Gemma 4 12B (Q4_K), loaded on the GPU, 6.9 GB.",
                 "Mode: Balanced. The model is picked for each task from what's free right now.",
                 "Last reply: 41 tok/s, with room for 16,384 tokens of chat.",
+                "KV: q8 keys, q4 values.",
                 "Draft model: Gemma 4 12B draft model is on and kept 63% of its guesses so far.",
                 "Unloads after 4 minutes without replies.",
             ]
@@ -725,9 +734,10 @@ mod tests {
             got[2],
             "Last reply: none since it loaded, with room for 16,384 tokens of chat."
         );
-        assert_eq!(got[3], "Draft model: Gemma 4 31B draft model is off because the speed test found the draft model didn't help.");
+        assert_eq!(got[3], "KV: q8 keys, q4 values.");
+        assert_eq!(got[4], "Draft model: Gemma 4 31B draft model is off because the speed test found the draft model didn't help.");
         assert_eq!(
-            got[4],
+            got[5],
             "Stays loaded until you close the app or a game needs the memory."
         );
         let needs = LocalLive {
@@ -735,7 +745,7 @@ mod tests {
             ..loaded()
         };
         assert_eq!(
-            lines(&needs)[3],
+            lines(&needs)[4],
             "Draft model: X is on; its speed test is pending and runs on its own when the computer is idle."
         );
         let no_room = LocalLive {
@@ -743,7 +753,7 @@ mod tests {
             ..loaded()
         };
         assert_eq!(
-            lines(&no_room)[3],
+            lines(&no_room)[4],
             "Draft model: X is off because the draft model doesn't fit beside the model on this computer."
         );
         // What a launch now records when the drafter doesn't fit: the same line.
@@ -751,7 +761,7 @@ mod tests {
             draft: Some(("X".into(), Decision::Off(local_spec::DRAFT_NO_ROOM), None)),
             ..loaded()
         };
-        assert_eq!(lines(&alone)[3], lines(&no_room)[3]);
+        assert_eq!(lines(&alone)[4], lines(&no_room)[4]);
     }
 
     #[test]
@@ -771,6 +781,7 @@ mod tests {
             place: None,
             size_mb: None,
             ctx: None,
+            kv: None,
             busy: false,
             tok_s: None,
             draft: None,
@@ -824,10 +835,14 @@ mod tests {
         let draft = rows
             .iter()
             .position(|r| r.starts_with("Draft model:"))
-            .unwrap();
+            .expect("draft row");
         assert_eq!(
             rows[draft + 1],
             "Refusal check: answered 12 of 12 everyday asks on this PC."
+        );
+        assert!(
+            rows.iter().any(|r| r == "KV: q8 keys, q4 values."),
+            "KV rung shows on running rows: {rows:?}"
         );
         assert!(!lines(&loaded())
             .iter()

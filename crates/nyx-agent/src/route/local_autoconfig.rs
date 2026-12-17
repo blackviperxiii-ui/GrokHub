@@ -45,26 +45,74 @@ impl GovState {
     }
 }
 
+/// KV cache quantization for keys and values. Ladder quality order (best first):
+/// [`Self::Q8`] (q8/q8) → [`Self::Q8kQ4v`] (q8 K + q4 V) → [`Self::Q4`] (q4/q4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvType {
     Q8,
+    /// q8_0 keys with q4_0 values: middle rung between full q8 and full q4.
+    Q8kQ4v,
     Q4,
 }
 
 impl KvType {
-    /// Bytes per 1,024 cached values (`q8_0` is 34 bytes per 32, `q4_0` 18).
+    /// Bytes per 1,024 cached K+V values (`q8_0` is 34 bytes per 32, `q4_0` 18).
+    /// Mixed q8 K + q4 V averages the two sides (same element count each).
     fn bytes_per_1k(self) -> u64 {
         match self {
             KvType::Q8 => 1_088,
+            KvType::Q8kQ4v => 832,
             KvType::Q4 => 576,
         }
     }
 
-    fn flag(self) -> &'static str {
+    fn flag_k(self) -> &'static str {
+        match self {
+            KvType::Q8 | KvType::Q8kQ4v => "q8_0",
+            KvType::Q4 => "q4_0",
+        }
+    }
+
+    fn flag_v(self) -> &'static str {
         match self {
             KvType::Q8 => "q8_0",
-            KvType::Q4 => "q4_0",
+            KvType::Q8kQ4v | KvType::Q4 => "q4_0",
+        }
+    }
+
+    /// Plain label for Settings running-model rows.
+    pub fn label(self) -> &'static str {
+        match self {
+            KvType::Q8 => "q8 keys, q8 values",
+            KvType::Q8kQ4v => "q8 keys, q4 values",
+            KvType::Q4 => "q4 keys, q4 values",
+        }
+    }
+
+    /// Next lower rung on the OOM ladder (`Q4` stays).
+    fn next_rung(self) -> Self {
+        match self {
+            KvType::Q8 => KvType::Q8kQ4v,
+            KvType::Q8kQ4v | KvType::Q4 => KvType::Q4,
+        }
+    }
+
+    /// Quality rank for ties (higher is better).
+    fn quality_rank(self) -> u8 {
+        match self {
+            KvType::Q8 => 2,
+            KvType::Q8kQ4v => 1,
+            KvType::Q4 => 0,
+        }
+    }
+
+    /// The worse of two rungs (for caps from a prior OOM tune).
+    fn worse(self, other: Self) -> Self {
+        if self.quality_rank() <= other.quality_rank() {
+            self
+        } else {
+            other
         }
     }
 }
@@ -190,9 +238,9 @@ impl LaunchArgs {
             "--threads".into(),
             self.threads.to_string(),
             "--cache-type-k".into(),
-            self.kv.flag().into(),
+            self.kv.flag_k().into(),
             "--cache-type-v".into(),
-            self.kv.flag().into(),
+            self.kv.flag_v().into(),
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
         ]);
@@ -578,8 +626,9 @@ const PARTIAL_CTX_CAP: u32 = 16_384;
 /// CPU-only launches keep prompt processing short.
 const CPU_CTX_CAP: u32 = 8_192;
 
-/// The largest context (and KV type) whose plan fits `limit` MB: q8 KV unless
-/// only q4 reaches the floor context.
+/// The largest context (and KV type) whose plan fits `limit` MB. Ladder:
+/// q8/q8, then q8 K + q4 V, then q4/q4 last. Prefer a higher-quality rung that
+/// reaches the floor over a lower rung with more context.
 fn pick_ctx(
     meta: &GgufMeta,
     beside: &Beside<'_>,
@@ -598,12 +647,24 @@ fn pick_ctx(
     if let Some(kv) = kv {
         return largest(kv).map(|c| (c, kv));
     }
-    match (largest(KvType::Q8), largest(KvType::Q4)) {
-        (Some(c), _) if c >= floor => Some((c, KvType::Q8)),
-        (q8, Some(c4)) if Some(c4) > q8 => Some((c4, KvType::Q4)),
-        (Some(c), _) => Some((c, KvType::Q8)),
-        _ => None,
+    let q8 = largest(KvType::Q8);
+    let hybrid = largest(KvType::Q8kQ4v);
+    let q4 = largest(KvType::Q4);
+    if let Some(c) = q8.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q8));
     }
+    if let Some(c) = hybrid.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q8kQ4v));
+    }
+    if let Some(c) = q4.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q4));
+    }
+    // Nothing reaches the floor: largest context wins; quality breaks ties.
+    [q8, hybrid, q4]
+        .into_iter()
+        .zip([KvType::Q8, KvType::Q8kQ4v, KvType::Q4])
+        .filter_map(|(c, kv)| c.map(|c| (c, kv)))
+        .max_by_key(|(c, kv)| (*c, kv.quality_rank()))
 }
 
 /// The launch for this machine, model and state. The whole model on the GPU
@@ -878,7 +939,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     if prev.ctx > PARTIAL_CTX_CAP {
         return Retry::Again(Box::new(LaunchArgs {
             ctx: (prev.ctx / 2).max(4_096),
-            kv: KvType::Q4,
+            kv: prev.kv.next_rung(),
             ..prev.clone()
         }));
     }
@@ -886,7 +947,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
         if prev.ctx > 4_096 || prev.kv != KvType::Q4 {
             return Retry::Again(Box::new(LaunchArgs {
                 ctx: (prev.ctx / 2).max(4_096),
-                kv: KvType::Q4,
+                kv: prev.kv.next_rung(),
                 ..prev.clone()
             }));
         }
@@ -1046,11 +1107,8 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
     }
     let ngl = args.ngl.min(t.ngl);
     let ctx = args.ctx.min(t.ctx);
-    let kv = if t.kv == KvType::Q4 {
-        KvType::Q4
-    } else {
-        args.kv
-    };
+    // A prior OOM tune caps quality: never climb above what ran.
+    let kv = args.kv.worse(t.kv);
     let n_cpu_moe = match (args.n_cpu_moe, t.n_cpu_moe) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (None, Some(b)) if args.ngl >= t.ngl => Some(b),
@@ -1756,10 +1814,15 @@ fn planned_as(
             // with the drafter in it, so the context shrinks before the tier
             // does.
             if let Some(d) = pairing.reserve() {
-                let q4 = (args.kv == KvType::Q4).then_some(KvType::Q4);
+                // Keep a quantized rung when gaming re-sizes for RAM.
+                let pin_kv = match args.kv {
+                    KvType::Q4 => Some(KvType::Q4),
+                    KvType::Q8kQ4v => Some(KvType::Q8kQ4v),
+                    KvType::Q8 => None,
+                };
                 let capped = Overrides {
                     ctx: Some(args.ctx),
-                    kv: o.kv.or(q4),
+                    kv: o.kv.or(pin_kv),
                     ..o.clone()
                 };
                 let beside = Beside {

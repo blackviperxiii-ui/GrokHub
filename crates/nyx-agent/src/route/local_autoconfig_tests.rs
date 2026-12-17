@@ -111,6 +111,8 @@ fn amd_16gb_desktop() -> LocalProfile {
 fn kv_cache_size_follows_layers_heads_and_type() {
     assert_eq!(kv_mb(&dense_12b(), 16_384, KvType::Q8), 3_264);
     assert_eq!(kv_mb(&dense_12b(), 8_192, KvType::Q4), 864);
+    // q8 K + q4 V averages the two sides: (1088 + 576) / 2 = 832 B/1k.
+    assert_eq!(kv_mb(&dense_12b(), 8_192, KvType::Q8kQ4v), 1_248);
     assert_eq!(kv_mb(&dense_31b(), 32_768, KvType::Q8), 16_320);
 }
 
@@ -169,7 +171,7 @@ fn a_sliding_window_12b_on_a_12_gb_gpu_gets_twice_the_context_at_q8_and_two_slot
 }
 
 #[test]
-fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
+fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
     let a = autoconfig(
         &rtx_4070_laptop(),
         &dense_12b(),
@@ -190,7 +192,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
             experts_mb: None,
             fallback_offload: None,
             ctx: 8_192,
-            kv: KvType::Q4,
+            kv: KvType::Q8kQ4v,
             threads: 4,
             cpu_threads: 6,
             threads_batch: None,
@@ -208,7 +210,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 49 -c 8192 --threads 4 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
     );
 }
 
@@ -453,7 +455,10 @@ fn a_drafter_is_reserved_before_the_context_is_sized() {
     let paired = plan(Some(&heads));
     // The context shrinks so the pair stays whole on the GPU.
     assert_eq!((alone.ngl, alone.ctx, alone.kv), (49, 8_192, KvType::Q8));
-    assert_eq!((paired.ngl, paired.ctx, paired.kv), (49, 4_096, KvType::Q4));
+    assert_eq!(
+        (paired.ngl, paired.ctx, paired.kv),
+        (49, 4_096, KvType::Q8kQ4v)
+    );
     assert_eq!(
         local_spec::fits(&p, &meta, &alone, GovState::Normal, &heads),
         None
@@ -523,7 +528,8 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
         panic!("expected context shrink before SmallerModel");
     };
-    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q4));
+    // OOM ladder steps Q8 → q8K+q4V before full q4/q4.
+    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q8kQ4v));
 
     // A launch with a drafter sheds the drafter on attempt 1 so the main model
     // can fit without dropping down to a smaller model prematurely.
@@ -2480,4 +2486,99 @@ fn autoconfig_floors_context_to_prompt_floor_when_gguf_metadata_omits_or_exceeds
         "32K GGUF on ample VRAM should pick at least {PROMPT_FLOOR_CTX}, got {}",
         plan_big.ctx
     );
+}
+
+#[test]
+fn to_args_emits_independent_k_and_v_cache_types_for_q8k_q4v() {
+    let a = LaunchArgs {
+        kv: KvType::Q8kQ4v,
+        flash_attn: true,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let flags = a.to_args();
+    for pair in [
+        ["--cache-type-k", "q8_0"],
+        ["--cache-type-v", "q4_0"],
+        ["--flash-attn", "on"],
+    ] {
+        assert!(
+            flags.windows(2).any(|w| w == pair),
+            "missing {:?} in {flags:?}",
+            pair
+        );
+    }
+    assert_eq!(KvType::Q8kQ4v.label(), "q8 keys, q4 values");
+}
+
+#[test]
+fn pick_ctx_prefers_q8k_q4v_over_q4_when_hybrid_reaches_the_floor() {
+    // On the 12 GB laptop card, full q8 cannot hold the 8K floor for the
+    // dense 12B while q8K+q4V and q4/q4 both can; the planner must keep
+    // hybrid instead of falling to full q4 for a longer context.
+    let p = rtx_4070_laptop();
+    let m = dense_12b();
+    let a = autoconfig(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let (gpu_budget, _) = budgets(&p, Backend::Cuda, GovState::Normal);
+    let floor = Q8_FLOOR_CTX.min(m.context_length.max(4_096));
+    let slots = |ctx: u32| crate::route::local_flags::slot_count(GovState::Normal, ctx, false);
+    let q8_at_floor = need_mb(&m, floor, KvType::Q8, slots(floor)) <= gpu_budget;
+    let hybrid_at_floor = need_mb(&m, floor, KvType::Q8kQ4v, slots(floor)) <= gpu_budget;
+    let q4_at_floor = need_mb(&m, floor, KvType::Q4, slots(floor)) <= gpu_budget;
+    assert!(
+        !q8_at_floor && hybrid_at_floor && q4_at_floor,
+        "fixture: q8={q8_at_floor} hybrid={hybrid_at_floor} q4={q4_at_floor} budget={gpu_budget}"
+    );
+    assert_eq!((a.ctx, a.kv), (floor, KvType::Q8kQ4v));
+    assert!(a.flash_attn);
+}
+
+#[test]
+fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
+    let base = LaunchArgs {
+        ngl: 0,
+        ctx: 32_768,
+        kv: KvType::Q8,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let Retry::Again(step1) = after_oom(&base, 1) else {
+        panic!("expected rung step from q8");
+    };
+    assert_eq!((step1.ctx, step1.kv), (16_384, KvType::Q8kQ4v));
+
+    let Retry::Again(step2) = after_oom(&step1, 2) else {
+        panic!("expected rung step from q8k_q4v");
+    };
+    assert_eq!((step2.ctx, step2.kv), (8_192, KvType::Q4));
+
+    let big = LaunchArgs {
+        ctx: 65_536,
+        kv: KvType::Q8,
+        ngl: 49,
+        ..base.clone()
+    };
+    let Retry::Again(cut) = after_oom(&big, 1) else {
+        panic!("expected large-ctx OOM shrink");
+    };
+    assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
 }
