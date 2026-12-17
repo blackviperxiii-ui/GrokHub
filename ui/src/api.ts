@@ -3120,6 +3120,8 @@ export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
   title: string;
+  /** Editable goal words, including its game. */
+  editText?: string;
   /** "93 / 99 · 6 levels to 99". */
   detail: string;
   frac: number;
@@ -3171,6 +3173,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
+  | { act: "edit"; id: string; text: string }
   | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {
@@ -3341,6 +3344,8 @@ export interface LocalAiView {
   hostGpu?: HostGpuBadge | null;
   /** Saved online/offline preference for long reasoning, when set. */
   reasoningWhere?: ReasoningWherePref | null;
+  reasoningWhereAvailable?: boolean;
+  reasoningWhereSuppressedReason?: string | null;
 }
 
 /** Saved online/offline preference shown on the Local AI page. */
@@ -3348,6 +3353,8 @@ export interface ReasoningWherePref {
   where: "online" | "offline" | string;
   savedAt: number;
 }
+
+export type ReasoningWhereChoice = "ask_once" | "online" | "offline";
 
 /** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
 export interface HostGpuBadge {
@@ -3421,6 +3428,11 @@ export function resetLocalAi(): Promise<LocalAiView> {
 /** Clears the saved online/offline preference for long reasoning. */
 export function resetReasoningWherePref(): Promise<LocalAiView> {
   return invoke<LocalAiView>("reset_reasoning_where_pref");
+}
+
+/** Saves a side, or clears it so a long turn asks once again. */
+export function setReasoningWherePref(choice: ReasoningWhereChoice): Promise<LocalAiView> {
+  return invoke<LocalAiView>("set_reasoning_where_pref", { choice });
 }
 
 export function checkModelFile(path: string): Promise<LocalFileRow> {
