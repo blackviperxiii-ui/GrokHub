@@ -49,8 +49,10 @@ const PRESETS: Record<string, string> = {
 export interface HomeRoutes {
   onOpen: (view: View) => void;
   onOpenChat: (id: string) => void;
-  /** Puts the text in the chat box; nothing is sent. */
+  /** Opens an editable idea draft; nothing is sent until Send. */
   onAsk: (text: string) => void;
+  /** Runs a complete action prompt through Chat immediately. */
+  onAskNow: (text: string) => void;
   onSettings: (section: Section, failure?: string) => void;
   /** Opens Phone and chat apps inside Connectors. */
   onOpenChannels?: () => void;
@@ -98,7 +100,7 @@ export function runAction(
 ) {
   switch (a.kind) {
     case "ask":
-      return go.onAsk(a.ask);
+      return go.onAskNow(a.ask);
     case "openChat":
       return go.onOpenChat(a.id);
     case "nav":
@@ -108,10 +110,10 @@ export function runAction(
     case "settings":
       return go.onSettings(a.section as Section);
     case "runPlaybook":
-      // A new Workboard card runs it; its ask lands in the chat box unsent.
+      // Create the Workboard card, then run its complete ask through Chat.
       if (remote) return go.onSettings("playbooks");
       void homeRunPlaybook(a.id).then(
-        (work) => go.onAsk(work.prompt),
+        (work) => go.onAskNow(work.prompt),
         (err) => {
           const failure = errorText(err, "Couldn't start the playbook. Check Playbook settings.");
           say(failure);
@@ -378,7 +380,7 @@ function body(
             )}
             <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
-          {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAsk} />}
+          {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAskNow} />}
         </>
       );
     }
@@ -437,6 +439,7 @@ function body(
             <button
               type="button"
               className="home-row"
+              title={idea.skill ? undefined : "Review or edit this idea in Chat before sending"}
               onClick={() => {
                 // A skill idea is added from Pulse, where Add skill says what it saved.
                 if (idea.skill) {
@@ -548,6 +551,7 @@ export function Home({
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
     } else if (chip.action === "go" && chip.view) go.onOpen(chip.view as View);
+    else if (chip.action === "ask") go.onAskNow(chip.value);
     else go.onAsk(chip.value);
   }
   // The game a "Leave a note" chip opened the note dialog for.
