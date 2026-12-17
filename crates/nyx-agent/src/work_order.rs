@@ -215,7 +215,6 @@ pub fn schema() -> Value {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "description": "kind command {run, expect, risky} | file {path} | ci {target} | screenshot {shot, reference, max_diff_pct} | judge {ask, model}",
                     "properties": {
                         "kind": {"type": "string", "enum": ["command", "file", "ci", "screenshot", "judge"]},
                         "run": {"type": "string"},

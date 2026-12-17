@@ -126,7 +126,7 @@ pub fn spawn_schema() -> Value {
     let description = if crate::tools::registry::bound_chat_only() {
         CHAT_SPAWN_DESCRIPTION
     } else {
-        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id. work_order instead of prompt: a typed brief; the helper starts fresh with only it and the project rules."
+        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id. work_order: a typed brief in place of prompt."
     };
     json!({
         "type": "function",

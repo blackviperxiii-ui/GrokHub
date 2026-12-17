@@ -1110,8 +1110,10 @@ mod tests {
     /// chat/agent 13_941). Slice 2.4 adds eager `connection_find` (+768 bytes
     /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). #2710 lengthens
     /// shell `outside_sandbox` (+122 bytes -> chat/agent 14_831, background
-    /// 10_236; plan/ask stays under 9_968). To raise a budget, rerun this test
-    /// and name the delta in the PR.
+    /// 10_236; plan/ask stays under 9_968). The typed `work_order` on
+    /// `spawn_subagent` adds its schema (+1_637 bytes -> chat/agent 16_468,
+    /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873).
+    /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
         use super::super::set::ToolSet;
@@ -1124,20 +1126,25 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                14_831,
+                16_468,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                14_831,
+                16_468,
             ),
-            ("plan/ask", profile(PermMode::Auto, true, true), full, 9_968),
+            (
+                "plan/ask",
+                profile(PermMode::Auto, true, true),
+                full,
+                11_419,
+            ),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                10_236,
+                11_873,
             ),
         ];
         for (label, gate, set, budget) in cases {
@@ -1507,8 +1514,9 @@ mod tests {
         // A read-only chat (Plan / Ask) and a desktop chat carry none either.
         for gate in [chat(true, false), chat(false, true)] {
             begin_turn("conv-work-tools-other");
-            let text = serde_json::to_string(&stable_schemas(&gate, ON)).unwrap();
-            assert!(!text.contains("\"work_"), "{text}");
+            let stable = stable_schemas(&gate, ON);
+            let tools = names(&stable);
+            assert!(!tools.iter().any(|n| n.starts_with("work_")), "{tools:?}");
         }
     }
 
