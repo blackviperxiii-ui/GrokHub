@@ -219,9 +219,9 @@ pub use retry::{
     TRANSPORT_REBUILD_BACKOFF,
 };
 pub use run::{
-    bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, HaltCheck, JobToolSetGuard,
-    LoopEvent, LoopIn, LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP, REPEAT_REPLAN,
-    TRUNCATED_TOOL,
+    bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
+    JobToolSetGuard, LoopEvent, LoopIn, LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP,
+    REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,

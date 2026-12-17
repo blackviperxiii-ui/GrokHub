@@ -200,7 +200,7 @@ pub(super) fn execute_tool_batch(
                     input.conversation_id,
                     on_event,
                 );
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(state.end(stop_cause(reason), StopReason::EndTurn));
             }
             call_i += 1;
             continue;
@@ -448,7 +448,9 @@ pub(super) fn execute_tool_batch(
                     on_event,
                 );
                 stop_with_note(history, on_event, question);
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::AskedQuestion, StopReason::EndTurn),
+                );
             }
         }
         if let Some(msg) = stall_blocked {
@@ -464,7 +466,9 @@ pub(super) fn execute_tool_batch(
                 );
                 // Model-facing Blocked text stays out of chat; show a plain line.
                 stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return BatchStepResult::Stop(StopReason::MaxTurns);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::StallBlocked, StopReason::MaxTurns),
+                );
             }
         }
         if let Some(reason) = stop {
@@ -478,7 +482,7 @@ pub(super) fn execute_tool_batch(
                     input.conversation_id,
                     on_event,
                 );
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(state.end(stop_cause(reason), StopReason::EndTurn));
             }
         }
         if cancelled {
@@ -958,6 +962,15 @@ fn turn_should_stop(
         }
     }
     None
+}
+
+/// The end cause of a [`turn_should_stop`] reason.
+fn stop_cause(reason: &str) -> super::EndCause {
+    if reason == SEARCH_EMPTY_STOP {
+        super::EndCause::SearchGaveUp
+    } else {
+        super::EndCause::RequestDone
+    }
 }
 
 fn abandon_calls(
