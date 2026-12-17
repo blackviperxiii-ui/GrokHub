@@ -176,11 +176,36 @@ fn write(dir: &Path, prefs: &RoutePrefs) -> Result<(), String> {
     Ok(())
 }
 
+/// Settings' three-way selector, using the same preference store as Chat.
+pub fn set_reasoning_where_choice(
+    dir: &Path,
+    choice: &str,
+    now_ms: u64,
+) -> Result<RoutePrefs, String> {
+    if choice == "ask_once" {
+        clear_reasoning_where(dir)
+    } else {
+        let where_ = ReasoningWhere::parse(choice).ok_or("Choose Ask once, Online or Offline.")?;
+        set_reasoning_where(dir, where_, now_ms)
+    }
+}
+
 /// Local only, Dynamic OFF, or a manual preferred model: preference stays quiet.
+/// Keep the UI's explanation and the router's suppression test identical.
+pub fn preference_suppressed_reason(config_dir: &Path) -> Option<&'static str> {
+    if crate::code_panel::app_wide_local_only(config_dir) {
+        Some("Local only is on.")
+    } else if !super::local_task::dynamic(config_dir) {
+        Some("Dynamic is off.")
+    } else if super::local_sidecar::preferred_set(config_dir) {
+        Some("A preferred model is selected.")
+    } else {
+        None
+    }
+}
+
 pub fn preference_suppressed(config_dir: &Path) -> bool {
-    crate::code_panel::app_wide_local_only(config_dir)
-        || !super::local_task::dynamic(config_dir)
-        || super::local_sidecar::preferred_set(config_dir)
+    preference_suppressed_reason(config_dir).is_some()
 }
 
 /// Effective choice for this turn: one-shot override, else saved, else none.
