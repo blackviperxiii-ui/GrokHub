@@ -14,6 +14,10 @@ export interface Staged {
   label: string;
   /** The note when the chat's model can't read it; it won't send. */
   status: string | null;
+  /** The copy's size. */
+  bytes?: number;
+  /** A small PNG of a picture as a data URL, for its chip and the sent message. */
+  thumb?: string | null;
 }
 
 /** One picked or dropped file: staged, or why not. */

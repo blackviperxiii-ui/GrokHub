@@ -11,6 +11,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [slash](slash.md) | slash parsing and the picker rows (core) |
 | [nyx-agent](nyx-agent.md) | `crates/nyx-agent/`: the native Lab engine |
 | [harness](harness.md) | `crates/nyx-agent/src/harness/`: Spike-0 approval gate, paths A/B/C/E |
+| [subagent](subagent.md) | `crates/nyx-agent/src/subagent.rs`: helpers, `spawn_subagent` and the typed work order |
 | [repair](repair.md) | `crates/nyx-agent/src/repair/`: Spike-8b read-only diagnose, `/diagnose`, apply later |
 | [indexers](indexers.md) | `crates/nyx-agent/src/indexers/`: Spike-8a local indexers, scope nodes, Forget these |
 | [journal](journal.md) | decision backlog / experiment journal (`decisions.json`, `/journal`) |

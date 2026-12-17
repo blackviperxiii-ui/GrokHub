@@ -8,7 +8,7 @@ use nyx_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, TodoWire, To
 use crate::gate::{Gate, PermitWait};
 use crate::tools::DesktopOps;
 use crate::{
-    run_loop, AuthKind, CancelToken, HaltCheck, InputItem, LoopEvent, LoopIn, ModelClient,
+    run_loop_pictures, AuthKind, CancelToken, HaltCheck, InputItem, LoopEvent, LoopIn, ModelClient,
     SteerQueue, StopReason, Usage,
 };
 
@@ -19,6 +19,16 @@ pub trait Engine {
         image: Option<&str>,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String>;
+    /// One user turn with every attached picture. An engine that reads one
+    /// picture a turn gets the first.
+    fn prompt_pictures(
+        &mut self,
+        text: &str,
+        images: &[&str],
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
+        self.prompt(text, images.first().copied(), emit)
+    }
     fn cancel(&self);
 }
 
@@ -247,7 +257,7 @@ impl NativeEngine {
     /// Brain 1: sort the ask and store its Brief for the trail.
     /// The Brief changes nothing about the run or its reply. It is returned so
     /// the turn's router can read its intent, care, domain and confidence.
-    fn write_brief(&self, text: &str, has_image: bool) -> crate::brain::Brief {
+    fn write_brief(&self, text: &str, pictures: usize) -> crate::brain::Brief {
         let recent = self.recent_user_texts();
         let background = self.is_background();
         // A chat opened from a card: the Brief reads the person's words, and
@@ -259,7 +269,7 @@ impl NativeEngine {
         let anchor = carried.or_else(|| self.card_anchor());
         let input = crate::brain::BriefInput {
             text,
-            files: usize::from(has_image),
+            files: pictures,
             tools: &[],
             recent: &recent,
             background,
@@ -420,10 +430,19 @@ impl Engine for NativeEngine {
         image: Option<&str>,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
+        self.prompt_pictures(text, image.as_slice(), emit)
+    }
+
+    fn prompt_pictures(
+        &mut self,
+        text: &str,
+        images: &[&str],
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
         // A steer left from the last run would fold into this one unread.
         let steer = self.steer.clone();
         hand_back_unsteered(&steer, emit);
-        self.prompt_turn(text, image, &mut |ev| {
+        self.prompt_turn(text, images, &mut |ev| {
             if matches!(ev, AcpEvent::Done { .. }) {
                 hand_back_unsteered(&steer, emit);
             }
@@ -446,7 +465,7 @@ impl NativeEngine {
     fn prompt_turn(
         &mut self,
         text: &str,
-        image: Option<&str>,
+        images: &[&str],
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
         let hub = crate::tasks::hub_for(&self.conversation_id);
@@ -471,13 +490,13 @@ impl NativeEngine {
                 serde_json::json!({"source": "startup"}),
             );
         }
-        if image.is_none() && crate::compact::is_manual_compact_command(text) {
+        if images.is_empty() && crate::compact::is_manual_compact_command(text) {
             return self.compact_now(emit);
         }
-        if image.is_none() && crate::memory::is_flush_command(text) {
+        if images.is_empty() && crate::memory::is_flush_command(text) {
             return self.flush_now(emit);
         }
-        if image.is_none() && crate::memory::is_dream_command(text) {
+        if images.is_empty() && crate::memory::is_dream_command(text) {
             return self.dream_now(emit);
         }
         // Playbooks 8: a banned ask is never sent, stored or sorted. The chat
@@ -489,12 +508,12 @@ impl NativeEngine {
             });
             return Ok(());
         }
-        let brief = self.write_brief(text, image.is_some());
+        let brief = self.write_brief(text, images.len());
         crate::tools::note_turn_brief(&self.conversation_id, &brief);
         // LO-43: a plain read-only ask ("list my skills") runs its one tool
         // and answers from a template, with no model call.
         let turn = crate::brain::instant::Turn {
-            image: image.is_some(),
+            image: !images.is_empty(),
             background: self.is_background(),
             episode: self.episode_seed.is_some(),
         };
@@ -522,7 +541,7 @@ impl NativeEngine {
                     text,
                     brief: &brief,
                     recent: &self.recent_user_texts(),
-                    image: image.is_some(),
+                    image: !images.is_empty(),
                     background: self.is_background(),
                     instant,
                 })
@@ -569,45 +588,51 @@ impl NativeEngine {
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
-        let out = run_loop(&input, &mut self.history, text, image, &mut |ev| match ev {
-            LoopEvent::Meter { used, limit } => {
-                meter_used = used;
-                meter_limit = limit;
-                shown.end_step();
-            }
-            LoopEvent::Compact {
-                started,
-                usage,
-                error,
-                server,
-            } => {
-                emit(AcpEvent::Compact {
+        let out = run_loop_pictures(
+            &input,
+            &mut self.history,
+            text,
+            images,
+            &mut |ev| match ev {
+                LoopEvent::Meter { used, limit } => {
+                    meter_used = used;
+                    meter_limit = limit;
+                    shown.end_step();
+                }
+                LoopEvent::Compact {
                     started,
-                    usage: grok_usage(&usage, kind, meter_used, meter_limit),
+                    usage,
                     error,
                     server,
-                });
-            }
-            LoopEvent::Usage(total) => {
-                let turn = total.saturating_delta(&before_usage);
-                emit(turn_usage_event(
-                    &total,
-                    &turn,
-                    kind,
-                    meter_used,
-                    meter_limit,
-                    None,
-                    None,
-                ));
-            }
-            other => {
-                for ev in shown.pass(other) {
-                    if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
-                        emit(acp);
+                } => {
+                    emit(AcpEvent::Compact {
+                        started,
+                        usage: grok_usage(&usage, kind, meter_used, meter_limit),
+                        error,
+                        server,
+                    });
+                }
+                LoopEvent::Usage(total) => {
+                    let turn = total.saturating_delta(&before_usage);
+                    emit(turn_usage_event(
+                        &total,
+                        &turn,
+                        kind,
+                        meter_used,
+                        meter_limit,
+                        None,
+                        None,
+                    ));
+                }
+                other => {
+                    for ev in shown.pass(other) {
+                        if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
+                            emit(acp);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         for ev in shown.finish() {
             if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
                 emit(acp);

@@ -209,7 +209,7 @@ pub(super) fn prepare_turn_context(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     user_text: &str,
-    image: Option<&str>,
+    images: &[&str],
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<
     (
@@ -322,7 +322,7 @@ pub(super) fn prepare_turn_context(
             .flatten(),
     )
     .superseding(history);
-    crate::prefix_cache::push_user_turn(history, &volatile, user_text, image);
+    crate::prefix_cache::push_user_turn(history, &volatile, user_text, images);
     // Item 31: the Auto judge weighs each call against the person's own asks.
     if input.depth == 0 {
         crate::auto_review::note_ask(input.conversation_id, user_text);
