@@ -1083,11 +1083,7 @@ mod tests {
             !should_background_upgrade(&dir, &pin),
             "unmarked install is left alone"
         );
-        std::fs::write(
-            bin.join("engine.json"),
-            format!("{{\"version\":\"b12977\"}}"),
-        )
-        .unwrap();
+        std::fs::write(bin.join("engine.json"), "{\"version\":\"b12977\"}").unwrap();
         assert!(
             should_background_upgrade(&dir, &pin),
             "b12977 must background-fetch {}",

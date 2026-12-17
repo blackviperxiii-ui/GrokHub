@@ -1112,7 +1112,10 @@ mod tests {
         let dir = tmp("below-pin");
         fs::create_dir_all(bin_dir(&dir)).unwrap();
         fs::write(server_path(&dir), b"x").unwrap();
-        assert!(!own_engine_below_pin(&dir, "b13368"), "no mark → leave alone");
+        assert!(
+            !own_engine_below_pin(&dir, "b13368"),
+            "no mark → leave alone"
+        );
         let mark = |v: &str| {
             fs::write(
                 bin_dir(&dir).join(ENGINE_MARK),
