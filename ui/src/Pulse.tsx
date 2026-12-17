@@ -722,7 +722,7 @@ export function Pulse({
           </button>
         </div>
       )}
-      {tab === "saved" && <SavedPage onError={fail} onClear={clear} />}
+      {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
       {tab === "feed" && (
         <ul
           className="rows feed"

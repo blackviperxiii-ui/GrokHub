@@ -1244,7 +1244,7 @@ describe("Pulse", () => {
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByRole("link", { name: "ok" })).toHaveAttribute("href", "https://a.example/x");
   });
-  it("Save puts a source post on the Saved page, which only offers Remove from saved", async () => {
+  it("Save puts a source post on the Saved page with Discuss and removal", async () => {
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [post({ save: true })] });
     api.pulseAct.mockResolvedValue({ ...PAGE, feed: [post({ save: true, saved: true, loved: true })] });
     const find: SavedFind = {
@@ -1276,9 +1276,8 @@ describe("Pulse", () => {
     const saved = await screen.findByRole("listitem", { name: TITLE });
     expect(saved).toHaveTextContent("Async closures are stable.");
     expect(saved).toHaveTextContent("Rust Blog · You follow Rust");
-    // No row of buttons: only the ⋯ menu.
-    expect(within(saved).queryByRole("group", { name: "Card actions" })).not.toBeInTheDocument();
-    expect(within(saved).getAllByRole("button").map((b) => b.textContent)).toEqual(["⋯"]);
+    expect(within(saved).getByRole("group", { name: "Card actions" })).toHaveTextContent("Discuss");
+    expect(within(saved).getAllByRole("button").map((b) => b.textContent)).toEqual(["⋯", "Discuss"]);
     await userEvent.click(within(saved).getByRole("button", { name: "More" }));
     const items = within(saved).getAllByRole("menuitem");
     expect(items.map((i) => i.textContent)).toEqual(["Remove from saved"]);
@@ -1292,6 +1291,33 @@ describe("Pulse", () => {
     expect(restored).toHaveTextContent(find.summary);
     expect(within(restored).getByRole("link", { name: TITLE })).toHaveAttribute("href", find.url);
     expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+  });
+
+  it("Saved Discuss uses the saved snapshot even when the feed is gone and shows its age", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 9, 29, 16, 0));
+    try {
+      api.getPulse.mockResolvedValue({ ...PAGE, feed: [], today: 0 });
+      const find: SavedFind = {
+        title: "Saved independent find", url: "https://example.com/saved",
+        sourceName: "Example", summary: "The original summary", because: null,
+        savedMs: Date.UTC(2026, 9, 26, 16, 0),
+      };
+      api.pulseSaved.mockResolvedValue([find]);
+      const onRun = vi.fn();
+      render(<Pulse onRun={onRun} />);
+      await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+      const card = await screen.findByRole("listitem", { name: find.title });
+      expect(within(card).getByText("Saved 3 days ago")).toBeVisible();
+      expect(within(card).getByText("Saved 3 days ago")).toHaveAttribute("title", expect.stringContaining("2026"));
+      await userEvent.click(within(card).getByRole("button", { name: "Discuss" }));
+      expect(onRun).toHaveBeenCalledExactlyOnceWith(
+        "Let's talk about this saved Pulse find.\n\n**Saved independent find**\n\nThe original summary\n\nSource: https://example.com/saved",
+      );
+      expect(api.pulseDiscuss).not.toHaveBeenCalled();
+      expect(api.pulseUnsave).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("Saved removal offers Undo only briefly, including on the empty page", async () => {
