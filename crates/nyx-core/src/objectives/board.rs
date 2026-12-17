@@ -18,6 +18,7 @@ pub const SHELF_MAX: usize = 8;
 #[serde(tag = "act", rename_all = "camelCase")]
 pub enum GoalAct {
     Add { text: String },
+    Edit { id: String, text: String },
     Bump { id: String },
     Done { id: String },
     Drop { id: String },
@@ -26,8 +27,7 @@ pub enum GoalAct {
     NotNow { id: String },
 }
 
-/// Apply presses in order. Returns the words to show when an Add was
-/// refused (empty text, or already there).
+/// Apply presses in order. Returns the words to show when Add or Edit is refused.
 pub fn apply(
     o: &mut Objectives,
     acts: &[GoalAct],
@@ -39,6 +39,28 @@ pub fn apply(
         match act {
             GoalAct::Add { text } => {
                 if let Err(e) = o.add(parse_goal(text, games), now) {
+                    error = Some(e.message());
+                }
+            }
+            GoalAct::Edit { id, text } => {
+                // A tracked game's library entry may have vanished. Include its
+                // existing link as a parser candidate so an edit can keep it.
+                let mut known = games.to_vec();
+                if let Some(g) = o.goals.iter().find(|g| &g.id == id) {
+                    if !g.game.name.is_empty()
+                        && !known
+                            .iter()
+                            .any(|k| k.name.eq_ignore_ascii_case(&g.game.name))
+                    {
+                        known.push(KnownGame {
+                            name: &g.game.name,
+                            steam_app_id: g.game.steam_app_id,
+                            source: g.game.source.as_deref(),
+                        });
+                    }
+                }
+                let new = parse_goal(text, &known);
+                if let Err(e) = o.edit(id, new, now) {
                     error = Some(e.message());
                 }
             }
@@ -98,6 +120,8 @@ pub fn goal_detail(g: &Goal) -> String {
 pub struct GoalCard {
     pub id: String,
     pub title: String,
+    /// The editable words, including the game so Add's parser can find it.
+    pub edit_text: String,
     pub detail: String,
     pub frac: f32,
     pub plus_one: bool,
@@ -111,9 +135,23 @@ pub struct GoalCard {
 
 impl GoalCard {
     pub fn of(g: &Goal) -> Self {
+        // A bare "99 Fishing" is a special Add cue. Give the editor an
+        // explicit level cue so changing 99 to another number still parses.
+        let text = if g.kind == GoalKind::Skill
+            && g.text.split_whitespace().next() == Some(g.target.to_string().as_str())
+        {
+            format!("Level {}", g.text)
+        } else {
+            g.text.clone()
+        };
         Self {
             id: g.id.clone(),
             title: goal_title(g),
+            edit_text: if g.game.name.is_empty() {
+                text
+            } else {
+                format!("{} in {}", text, g.game.name)
+            },
             detail: goal_detail(g),
             frac: g.frac(),
             plus_one: steps_by_one(g),

@@ -3154,7 +3154,7 @@ async fn get_goals(
     off_main(move || goals::board(&dir, now, clock.at(now).utc_offset_min())).await
 }
 
-/// Objectives → add a goal, +1, Done, Drop, Track or Not now. A paired
+/// Objectives → add or edit a goal, +1, Done, Drop, Track or Not now. A paired
 /// phone may do these too: goals are the player's own list.
 #[tauri::command]
 async fn goal_act(
@@ -3165,10 +3165,13 @@ async fn goal_act(
     let dir = state.config_dir.clone();
     let now = nyx_core::now_ms();
     off_main(move || {
-        let library = if acts
-            .iter()
-            .any(|a| matches!(a, nyx_core::objectives::GoalAct::Add { .. }))
-        {
+        let library = if acts.iter().any(|a| {
+            matches!(
+                a,
+                nyx_core::objectives::GoalAct::Add { .. }
+                    | nyx_core::objectives::GoalAct::Edit { .. }
+            )
+        }) {
             goals::library()
         } else {
             Vec::new()
@@ -3975,6 +3978,16 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
         ))?),
         "pulse_offer" => out(block_on(commands::pulse::pulse_offer(
+            state,
+            arg(args, "id")?,
+            arg(args, "index")?,
+        ))?),
+        "pulse_tidy_preview" => out(block_on(commands::pulse::pulse_tidy_preview(
+            state,
+            arg(args, "id")?,
+            arg(args, "index")?,
+        ))?),
+        "pulse_tidy_move" => out(block_on(commands::pulse::pulse_tidy_move(
             state,
             arg(args, "id")?,
             arg(args, "index")?,
@@ -5498,6 +5511,7 @@ pub fn run() {
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             commands::models::reset_reasoning_where_pref,
+            commands::models::set_reasoning_where_pref,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,
@@ -5633,6 +5647,8 @@ pub fn run() {
             commands::pulse::pulse_review_issue,
             commands::pulse::pulse_discuss,
             commands::pulse::pulse_offer,
+            commands::pulse::pulse_tidy_preview,
+            commands::pulse::pulse_tidy_move,
             commands::pulse::pulse_live_open,
             commands::pulse::pulse_live_current,
             commands::pulse::pulse_live_tick,

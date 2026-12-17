@@ -144,6 +144,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "pulse_act",
     "pulse_discuss",
     "pulse_offer",
+    "pulse_tidy_preview",
+    "pulse_tidy_move",
     "pulse_live_open",
     "pulse_live_current",
     "pulse_live_tick",
@@ -1800,6 +1802,8 @@ mod tests {
             "pulse_act",
             "pulse_discuss",
             "pulse_offer",
+            "pulse_tidy_preview",
+            "pulse_tidy_move",
             "pulse_live_open",
             "pulse_live_current",
             "pulse_live_tick",
@@ -2105,7 +2109,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 111] = [
+        const REVIEWED: [&str; 113] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2174,6 +2178,8 @@ mod tests {
             "pulse_remind",
             "pulse_restore_saved",
             "pulse_saved",
+            "pulse_tidy_move",
+            "pulse_tidy_preview",
             "pulse_unsave",
             "pulse_why",
             "quick_chips",

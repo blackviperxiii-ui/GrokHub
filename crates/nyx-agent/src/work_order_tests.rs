@@ -233,3 +233,27 @@ fn a_json_report_must_parse() {
     );
     assert_eq!(block(&order, "failed", "it broke")["report"]["ok"], false);
 }
+
+#[test]
+fn report_defects_name_what_a_report_breaks() {
+    let order = parse(&full()).unwrap();
+    assert_eq!(
+        report_defects(&order, "All five checks passed."),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        report_defects(&order, "one two three four five six"),
+        ["the report runs 6 words, over its 5-word limit"]
+    );
+    assert_eq!(report_defects(&order, "  "), ["the report is empty"]);
+    let mut value = full();
+    value["report"] = json!({"format": "json", "max_words": 2});
+    let order = parse(&value).unwrap();
+    assert_eq!(
+        report_defects(&order, "it broke badly"),
+        [
+            "the report runs 3 words, over its 2-word limit",
+            "the report is not valid JSON"
+        ]
+    );
+}

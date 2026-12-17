@@ -76,6 +76,132 @@ pub enum StopReason {
     VerificationExhausted { command: String, attempts: u8 },
 }
 
+/// Why a run ended, finer than [`StopReason`]: the coarse stop (and its ACP
+/// string) stays as it was, and consumers that must tell a real finish from
+/// a stop the harness forced read this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndCause {
+    /// The model gave its answer.
+    Finished,
+    /// A tool result finished the request (a picture or video that was asked for).
+    RequestDone,
+    /// The model asked the user one question and waits for the answer.
+    AskedQuestion,
+    /// The run reached its own turn cap.
+    TurnCap,
+    /// The stall guard saw no progress and stopped the run.
+    Stalled,
+    /// Stall recovery ran out of moves: the run is blocked.
+    StallBlocked,
+    /// The model kept repeating itself and the reply was cut.
+    RepeatCut,
+    /// Replies kept getting cut off at the output limit.
+    CutOffStreak,
+    /// Tool arguments kept coming out garbled.
+    BadArguments,
+    /// A text edit kept missing its search text.
+    EditMissed,
+    /// Too many denied steps tripped the breaker.
+    DenialBreaker,
+    /// A local model's tool calls stayed off schema after the repair.
+    SchemaGaveUp,
+    /// Two web searches in the turn came back empty.
+    SearchGaveUp,
+    /// A helper ran out of time.
+    OutOfTime,
+    Cancelled,
+    Halted,
+    Error,
+    VerificationExhausted,
+}
+
+impl EndCause {
+    /// The cause a stop has when no site named a finer one.
+    pub fn from_stop(stop: &StopReason) -> Self {
+        match stop {
+            StopReason::EndTurn => Self::Finished,
+            StopReason::Cancelled => Self::Cancelled,
+            StopReason::Halted => Self::Halted,
+            StopReason::MaxTurns => Self::TurnCap,
+            StopReason::Error(_) => Self::Error,
+            StopReason::VerificationExhausted { .. } => Self::VerificationExhausted,
+        }
+    }
+
+    /// A genuine finish: the Stop hook fires, recall is credited and a
+    /// helper reports Completed. Every other cause is a stop.
+    pub fn is_finish(self) -> bool {
+        matches!(
+            self,
+            Self::Finished | Self::RequestDone | Self::AskedQuestion
+        )
+    }
+
+    /// A loop guard stopped the run early: it did not finish, run out of
+    /// steps or time, or fail outright.
+    pub fn cut_short(self) -> bool {
+        matches!(
+            self,
+            Self::Stalled
+                | Self::StallBlocked
+                | Self::RepeatCut
+                | Self::CutOffStreak
+                | Self::BadArguments
+                | Self::EditMissed
+                | Self::DenialBreaker
+                | Self::SchemaGaveUp
+                | Self::SearchGaveUp
+        )
+    }
+
+    /// The cause as a log and hook-matcher word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::RequestDone => "request_done",
+            Self::AskedQuestion => "asked_question",
+            Self::TurnCap => "turn_cap",
+            Self::Stalled => "stalled",
+            Self::StallBlocked => "stall_blocked",
+            Self::RepeatCut => "repeat_cut",
+            Self::CutOffStreak => "cut_off_streak",
+            Self::BadArguments => "bad_arguments",
+            Self::EditMissed => "edit_missed",
+            Self::DenialBreaker => "denial_breaker",
+            Self::SchemaGaveUp => "schema_gave_up",
+            Self::SearchGaveUp => "search_gave_up",
+            Self::OutOfTime => "out_of_time",
+            Self::Cancelled => "cancelled",
+            Self::Halted => "halted",
+            Self::Error => "error",
+            Self::VerificationExhausted => "verification_exhausted",
+        }
+    }
+
+    /// Why a run that did not finish stopped, in words a parent or a log can show.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Finished | Self::RequestDone => "it finished",
+            Self::AskedQuestion => "it stopped to ask a question",
+            Self::TurnCap => "it reached its step limit",
+            Self::Stalled => "it stalled with no progress",
+            Self::StallBlocked => "it was blocked after stalling",
+            Self::RepeatCut => "it kept repeating itself and was cut off",
+            Self::CutOffStreak => "its replies kept getting cut off",
+            Self::BadArguments => "its tool calls kept coming out garbled",
+            Self::EditMissed => "its edit kept missing the text it searched for",
+            Self::DenialBreaker => "too many of its steps were denied",
+            Self::SchemaGaveUp => "its tool calls stayed malformed",
+            Self::SearchGaveUp => "its searches came back empty",
+            Self::OutOfTime => "it ran out of time",
+            Self::Cancelled => "it was cancelled",
+            Self::Halted => "it was halted",
+            Self::Error => "it hit an error",
+            Self::VerificationExhausted => "its checks kept failing",
+        }
+    }
+}
+
 /// Cut-off replies in a row before the run stops instead of asking again.
 pub const TRUNCATED_STREAK_LIMIT: u32 = 3;
 
@@ -270,6 +396,8 @@ pub struct LoopIn<'a> {
 
 pub struct LoopOut {
     pub stop: StopReason,
+    /// Why the run ended; [`EndCause::from_stop`] of `stop` unless a site named a finer cause.
+    pub cause: EndCause,
     pub usage: Usage,
     /// A summary replaced older history. The caller records a compaction marker.
     pub compacted: bool,
@@ -305,6 +433,8 @@ pub struct TurnKept {
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
 struct TurnState {
     usage: Usage,
+    /// The cause a stopping site named, read by [`finish`].
+    end: Option<EndCause>,
     gate: Gate,
     ask_at: usize,
     compacted_once: Option<TurnKept>,
@@ -441,6 +571,7 @@ impl TurnState {
         );
         Self {
             usage: input.usage_base.clone(),
+            end: None,
             gate: input.gate,
             ask_at,
             compacted_once: None,
@@ -521,28 +652,68 @@ impl TurnState {
     }
 }
 
+impl TurnState {
+    /// Name why the run stops here and hand back its coarse `stop`.
+    fn end(&mut self, cause: EndCause, stop: StopReason) -> StopReason {
+        self.end = Some(cause);
+        stop
+    }
+}
+
 fn finish(
     input: &LoopIn<'_>,
     stop: StopReason,
+    cause: Option<EndCause>,
     usage: Usage,
     compacted: Option<TurnKept>,
     fire: bool,
 ) -> LoopOut {
+    let cause = cause.unwrap_or_else(|| EndCause::from_stop(&stop));
     if fire {
-        let event = match &stop {
-            StopReason::EndTurn | StopReason::VerificationExhausted { .. } => "Stop",
-            StopReason::Error(_) => "StopFailure",
-            StopReason::Cancelled | StopReason::Halted | StopReason::MaxTurns => "StopCancelled",
+        let event = match cause {
+            c if c.is_finish() => "Stop",
+            EndCause::Error | EndCause::VerificationExhausted => "StopFailure",
+            _ => "StopCancelled",
         };
-        let _ = crate::hooks::on_stop(input.conversation_id, input.workspace, event, true);
+        let _ = crate::hooks::on_run_end(
+            input.conversation_id,
+            input.workspace,
+            event,
+            cause.as_str(),
+        );
+    }
+    if !cause.is_finish() {
+        record_run_end(input.conversation_id, &stop, cause);
     }
     LoopOut {
         stop,
+        cause,
         usage,
         compacted: compacted.is_some(),
         turn: compacted,
         kept: Kept::default(),
     }
+}
+
+/// Trail span for a run the harness or the user stopped before it finished
+/// (`run_end`): the run log line and the turn's trail name the cause from it.
+fn record_run_end(conversation_id: &str, stop: &StopReason, cause: EndCause) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let coarse = crate::route::skill_metrics::stop_reason_label(stop);
+    let args = serde_json::json!({"cause": cause.as_str(), "stop": coarse}).to_string();
+    let mut span = crate::harness::Span::deny(
+        conversation_id,
+        crate::harness::RUN_END_TOOL,
+        &args,
+        cause.as_str(),
+        "soft",
+    )
+    .in_turn(conversation_id, 0);
+    span.decision = "end".into();
+    span.claim = cause.reason().into();
+    let _ = crate::harness::append_span(&crate::perm::config_dir(), &span);
 }
 
 pub fn run_loop(
@@ -613,15 +784,22 @@ pub(crate) fn run_loop_from(
         on_event,
     );
     skill_track.flush(&crate::perm::config_dir(), &out);
-    if input.depth == 0
-        && matches!(out.stop, StopReason::EndTurn)
-        && !crate::scratch::is_scratch(input.conversation_id)
-    {
+    if credits_recall(
+        input.depth,
+        out.cause,
+        crate::scratch::is_scratch(input.conversation_id),
+    ) {
         crate::memory::note_recall_used(history);
     }
     out.kept = kept;
     crate::client::pair_orphan_calls(history);
     out
+}
+
+/// Recalled notes count as used only when a root run in a real chat
+/// finished: a run a guard stopped early proves nothing about them.
+fn credits_recall(depth: u32, cause: EndCause, scratch: bool) -> bool {
+    depth == 0 && cause.is_finish() && !scratch
 }
 
 fn run_turn(
@@ -636,7 +814,7 @@ fn run_turn(
     let (mut state, _trace, _recall) =
         match prepare::prepare_turn_context(input, history, user_text, images, on_event) {
             Ok(ctx) => ctx,
-            Err(stop) => return finish(input, stop, input.usage_base.clone(), None, true),
+            Err(stop) => return finish(input, stop, None, input.usage_base.clone(), None, true),
         };
     let ask_at = state.ask_at;
     loop {
@@ -644,6 +822,7 @@ fn run_turn(
             return finish(
                 input,
                 StopReason::MaxTurns,
+                Some(EndCause::TurnCap),
                 state.usage,
                 state.compacted_once,
                 true,
@@ -656,6 +835,7 @@ fn run_turn(
             return finish(
                 input,
                 StopReason::Cancelled,
+                None,
                 state.usage,
                 state.compacted_once,
                 true,
@@ -665,6 +845,7 @@ fn run_turn(
             return finish(
                 input,
                 StopReason::Halted,
+                None,
                 state.usage,
                 state.compacted_once,
                 true,
@@ -688,11 +869,27 @@ fn run_turn(
             &mut state,
             on_event,
         ) {
-            return finish(input, stop, state.usage, state.compacted_once, true);
+            return finish(
+                input,
+                stop,
+                state.end,
+                state.usage,
+                state.compacted_once,
+                true,
+            );
         }
         let prepared = match prepare::build_step_request(input, history, user_text, &mut state) {
             Ok(prepared) => prepared,
-            Err(stop) => return finish(input, stop, state.usage, state.compacted_once, true),
+            Err(stop) => {
+                return finish(
+                    input,
+                    stop,
+                    state.end,
+                    state.usage,
+                    state.compacted_once,
+                    true,
+                )
+            }
         };
         drop(turn_top);
         if let Some(t) = state.step_ended {
@@ -715,7 +912,14 @@ fn run_turn(
             } => (*turn, last_assistant, turn_request),
             stream::StepOutcome::RetryStep => continue,
             stream::StepOutcome::Stop(stop) => {
-                return finish(input, stop, state.usage, state.compacted_once, true);
+                return finish(
+                    input,
+                    stop,
+                    state.end,
+                    state.usage,
+                    state.compacted_once,
+                    true,
+                );
             }
         };
         if turn.calls.is_empty() {
@@ -730,7 +934,14 @@ fn run_turn(
             ) {
                 finalize::EmptyReplyOutcome::ContinueStep => continue,
                 finalize::EmptyReplyOutcome::Finish(stop, fire) => {
-                    return finish(input, stop, state.usage, state.compacted_once, fire);
+                    return finish(
+                        input,
+                        stop,
+                        state.end,
+                        state.usage,
+                        state.compacted_once,
+                        fire,
+                    );
                 }
             }
         }
@@ -772,7 +983,14 @@ fn run_turn(
                     step_ran_start,
                 ),
                 tool_exec::BatchStepResult::Stop(stop) => {
-                    return finish(input, stop, state.usage, state.compacted_once, true);
+                    return finish(
+                        input,
+                        stop,
+                        state.end,
+                        state.usage,
+                        state.compacted_once,
+                        true,
+                    );
                 }
             };
         if let Some(stop) = repeats::after_tool_batch(
@@ -787,7 +1005,14 @@ fn run_turn(
             &mut state,
             on_event,
         ) {
-            return finish(input, stop, state.usage, state.compacted_once, true);
+            return finish(
+                input,
+                stop,
+                state.end,
+                state.usage,
+                state.compacted_once,
+                true,
+            );
         }
     }
 }

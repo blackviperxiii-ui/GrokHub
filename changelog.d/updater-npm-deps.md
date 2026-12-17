@@ -1,0 +1,1 @@
+- Dependencies: refresh patch and minor npm dependencies across `ui`, `sidecars/matter-controller`, and bundled skill manifests (`stageshow`), holding `jsdom` at `31.0.1` (`31.3.0` regresses pointer capture and theme/rail DOM assertions in existing tests).

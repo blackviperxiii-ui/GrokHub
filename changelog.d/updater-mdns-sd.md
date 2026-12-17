@@ -1,0 +1,1 @@
+- Dependencies: bump `mdns-sd` from `0.22.1` to `0.23.0` in `nyx-core` and update lockfiles.

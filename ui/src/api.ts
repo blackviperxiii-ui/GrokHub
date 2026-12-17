@@ -2012,9 +2012,22 @@ export interface PulseChip {
   /** `pause` is Pause it on a failing automation's card: it pauses that job. */
   act: "offer" | "discuss" | "ignore" | "remind" | "pause";
   index: number;
-  /** How an offer runs: chat, live checklist, or quiet background. Empty on
-   * non-offer chips. */
-  mode?: "chat" | "live" | "background" | "";
+  /** How an offer runs: chat, live checklist, quiet background, or Downloads
+   * tidy approve-then-Recycle-Bin. Empty on non-offer chips. */
+  mode?: "chat" | "live" | "background" | "tidy" | "";
+}
+
+/** Exact Downloads tidy file list before a Recycle Bin move. */
+export interface PulseTidyPreview {
+  label: string;
+  names: string[];
+  paths: string[];
+}
+
+/** Result of a native Downloads tidy move. */
+export interface PulseTidyDone {
+  moved: number;
+  note: string;
 }
 
 /** Where one step of a live fix stands: the person ticked it, or not yet. */
@@ -2203,9 +2216,20 @@ export function pulseDiscuss(id: string): Promise<PulseSeed> {
 }
 
 /** A card's fix chip: its words in the card's own chat. Nothing runs until sent.
- * Live offers open `pulseLiveOpen` instead. */
+ * Live offers open `pulseLiveOpen` instead. Downloads tidy uses
+ * `pulseTidyPreview` / `pulseTidyMove`. */
 export function pulseOffer(id: string, index: number): Promise<PulseSeed> {
   return invoke<PulseSeed>("pulse_offer", { id, index });
+}
+
+/** Exact Downloads tidy file list for the approve dialog. Nothing is moved. */
+export function pulseTidyPreview(id: string, index: number): Promise<PulseTidyPreview> {
+  return invoke<PulseTidyPreview>("pulse_tidy_preview", { id, index });
+}
+
+/** After approval: move listed Downloads files via native Recycle Bin. */
+export function pulseTidyMove(id: string, index: number): Promise<PulseTidyDone> {
+  return invoke<PulseTidyDone>("pulse_tidy_move", { id, index });
 }
 
 /** Open a Live offer's checklist dialog. */
@@ -3120,6 +3144,8 @@ export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
   title: string;
+  /** Editable goal words, including its game. */
+  editText?: string;
   /** "93 / 99 · 6 levels to 99". */
   detail: string;
   frac: number;
@@ -3171,6 +3197,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
+  | { act: "edit"; id: string; text: string }
   | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {
@@ -3341,6 +3368,8 @@ export interface LocalAiView {
   hostGpu?: HostGpuBadge | null;
   /** Saved online/offline preference for long reasoning, when set. */
   reasoningWhere?: ReasoningWherePref | null;
+  reasoningWhereAvailable?: boolean;
+  reasoningWhereSuppressedReason?: string | null;
 }
 
 /** Saved online/offline preference shown on the Local AI page. */
@@ -3348,6 +3377,8 @@ export interface ReasoningWherePref {
   where: "online" | "offline" | string;
   savedAt: number;
 }
+
+export type ReasoningWhereChoice = "ask_once" | "online" | "offline";
 
 /** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
 export interface HostGpuBadge {
@@ -3421,6 +3452,11 @@ export function resetLocalAi(): Promise<LocalAiView> {
 /** Clears the saved online/offline preference for long reasoning. */
 export function resetReasoningWherePref(): Promise<LocalAiView> {
   return invoke<LocalAiView>("reset_reasoning_where_pref");
+}
+
+/** Saves a side, or clears it so a long turn asks once again. */
+export function setReasoningWherePref(choice: ReasoningWhereChoice): Promise<LocalAiView> {
+  return invoke<LocalAiView>("set_reasoning_where_pref", { choice });
 }
 
 export function checkModelFile(path: string): Promise<LocalFileRow> {

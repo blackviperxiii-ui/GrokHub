@@ -367,9 +367,9 @@ export const PLAN_NEXT = "Your next message gets a plan first.";
 export const CHAT_NEXT = "Your next message gets a straight answer, with no plan.";
 /** `/undo` with no reply running: the session only grows, so there is nothing to take back. */
 export const UNDO_NA = "N/A on native threads: the session is append-only.";
-/** Bare `/btw`: side questions need no command. */
+/** Bare `/btw`: explain the explicit side-question command. */
 export const BTW_HINT =
-  "No command needed: ask your question while a reply runs and it's answered on the side.";
+  "Use /btw or /side followed by a question to ask beside a running reply.";
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
@@ -2052,7 +2052,6 @@ function ChatInner({
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
-  const steeringRef = useRef(false);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
@@ -3449,29 +3448,6 @@ function ChatInner({
     void cancelChat(conversationId);
   }
 
-  /** Steer immediately from the active-turn composer without cancelling the turn. */
-  async function steerDirect() {
-    const typed = draft.trim();
-    if (!typed || !busyHere || isSlashCommand(typed, remote) || steeringRef.current) return;
-    const targetConv = conversationId;
-    steeringRef.current = true;
-    let took: boolean;
-    try {
-      took = await steerChat(targetConv, typed);
-    } catch (err) {
-      steeringRef.current = false;
-      if (openNow.current === targetConv) setError(String(err));
-      return;
-    }
-    steeringRef.current = false;
-    if (!took || openNow.current !== targetConv) return;
-    boxUntyped.current = [];
-    setDraft("");
-    setReplyTo(null);
-    setAck("Steered into running reply");
-    setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
-  }
-
   /** Sets fields on the ask `id`. */
   function markAsk(id: string, patch: AskState) {
     setItems((now) =>
@@ -3918,8 +3894,8 @@ function ChatInner({
     const text = draft.trim();
     const files = attach.files;
     noteUntyped(text, boxUntyped.current);
-    // While a reply runs, the app reads what the message is for (files wait
-    // in the box). A typed /btw or /side asks on the side.
+    // Plain typed messages steer the current reply. Files wait in the box.
+    // Explicit side commands and generated draft text retain their routing.
     if (busy) {
       if (runsBesideReply(text, remote)) {
         await slash(text);
@@ -3930,12 +3906,14 @@ function ChatInner({
         setError(remote ? SLASH_WAITS_REMOTE : SLASH_WAITS);
         return;
       }
+      const generated = boxUntyped.current.length > 0;
+      const side = /^\/(btw|side)\s+\S/i.test(text);
       setDraft("");
       boxUntyped.current = [];
       setReplyTo(null);
-      // The web app can't read the turn, so its words steer the reply. In a
-      // chat opened while another chat's reply ends, they go once it ends.
-      if (remote || !busyHere) {
+      // A normal typed interjection is sent unchanged to the active turn.
+      // If it has just ended, steerIn preserves the existing next-turn fallback.
+      if (remote || !busyHere || (!side && !generated)) {
         await steerIn(text);
         return;
       }
@@ -4651,23 +4629,13 @@ function ChatInner({
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
-              <>
-                <button
-                  type="button"
-                  className="quiet"
-                  title="Inject this steering note into the active turn at its next step without stopping"
-                  onClick={() => void steerDirect()}
-                >
-                  Steer
-                </button>
-                <button
-                  type="submit"
-                  className="quiet"
-                  title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
-                >
-                  Send
-                </button>
-              </>
+              <button
+                type="submit"
+                className="quiet"
+                title="Send this message into the active turn without stopping it"
+              >
+                Send
+              </button>
             )}
             <button type="button" onClick={stopReply}>
               Stop
@@ -4685,7 +4653,7 @@ function ChatInner({
         )}
       </form>
       {goalAsk && !busy ? (
-        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
+        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />
       ) : null}
       {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (

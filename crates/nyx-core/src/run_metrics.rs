@@ -64,6 +64,10 @@ pub struct RunMetrics {
     /// Brain 6: the run's Brief and what it picked. Empty on older lines.
     #[serde(default, skip_serializing_if = "RunBrain::is_empty")]
     pub brain: RunBrain,
+    /// Why the run stopped short (`stalled`, `repeat_cut`, ...). Empty when
+    /// it finished, and on older lines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub end: String,
     pub finished_at: u64,
     /// When this line was written. A later line for the same run wins.
     pub at: u64,

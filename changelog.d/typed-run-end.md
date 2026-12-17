@@ -1,0 +1,1 @@
+- A helper or chat run that a loop guard stops early (stalled, repeating itself, cut off, denied, sending garbled calls) now ends as failed with its reason instead of Completed. Stop hooks fire only on a real finish, StopCancelled hooks get the cause as their matcher, and the cause shows in the run log and the trail.

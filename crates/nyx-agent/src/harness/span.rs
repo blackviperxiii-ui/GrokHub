@@ -307,6 +307,9 @@ impl Span {
 
 /// Span tool for a reply's claim (decision `say`).
 pub const REPLY_TOOL: &str = "reply";
+/// Span tool for a run that stopped before it finished (decision `end`,
+/// `result` is the cause, `stalled` or `repeat_cut`).
+pub const RUN_END_TOOL: &str = "run_end";
 /// Span tool for a verify script run (`result` is `pass` or `fail`).
 pub const VERIFY_TOOL: &str = "verify_script";
 /// How much of a reply a `say` span keeps.

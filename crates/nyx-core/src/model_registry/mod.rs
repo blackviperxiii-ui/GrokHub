@@ -14,6 +14,7 @@ pub mod probe;
 pub mod profile;
 pub mod quota;
 pub mod record;
+pub mod search_scores;
 pub mod seed;
 pub mod store;
 
@@ -34,6 +35,7 @@ pub use record::{
     model_id_stem, Breaker, CapabilityScores, DataPolicy, ModelCard, ModelMeta, ModelRecord,
     ModelState, Notice, Prices, Reliability, Route, RouterScores, SourceKind,
 };
+pub use search_scores::{for_id as search_score_for, SearchScore};
 
 pub const REGISTRY_SCHEMA: u32 = 1;
 /// First refresh after start, once the cabin is idle.
@@ -1370,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn an_override_search_score_reaches_the_card_and_bundled_rows_have_none() {
+    fn an_override_search_score_reaches_the_card_and_the_file_fills_the_rest() {
         let dir = temp_config("override-search");
         std::fs::write(
             builtin::override_path(&dir),
@@ -1394,10 +1396,10 @@ mod tests {
         let scout = &reg.get("search-scout").unwrap().meta.card.caps;
         assert_eq!((scout.search, scout.chat), (Some(88), Some(70)));
         assert_eq!(reg.scores("search-scout").unwrap().search, Some(88));
-        // A bundled row that names no search score leaves it unknown.
+        // A known preset takes its sourced file score when nothing else set it.
         let sonnet = &reg.get("claude-sonnet-5.5").unwrap().meta.card.caps;
         assert!(sonnet.chat.is_some());
-        assert_eq!(sonnet.search, None);
+        assert_eq!(sonnet.search, Some(93));
         // Back to the bundled rows alone for the tests that follow.
         let _ = std::fs::remove_dir_all(&dir);
         builtin::install_overrides(&dir);

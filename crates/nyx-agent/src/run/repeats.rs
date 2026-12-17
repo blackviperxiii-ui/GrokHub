@@ -210,7 +210,7 @@ pub(super) fn after_tool_batch(
         state.schema_repairs = state.schema_repairs.saturating_add(1);
     }
     if batch_schema_plain {
-        return Some(StopReason::EndTurn);
+        return Some(state.end(super::EndCause::SchemaGaveUp, StopReason::EndTurn));
     }
     if let Some(trip) = state.breaker.record(denied_in_reply.is_some()) {
         if let Some(id) = &denied_in_reply {
@@ -221,7 +221,7 @@ pub(super) fn after_tool_batch(
             on_event,
             crate::denials::stop_note(trip == crate::denials::Trip::InARow),
         );
-        return Some(StopReason::EndTurn);
+        return Some(state.end(super::EndCause::DenialBreaker, StopReason::EndTurn));
     }
     if state.drive.is_some()
         && state.evidence >= state.checkpoint_at + crate::checkpoint::CHECKPOINT_EVERY
@@ -275,7 +275,7 @@ pub(super) fn after_tool_batch(
         ) {
             crate::stall::RecoveryStep::Blocked(_msg) => {
                 stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return Some(StopReason::MaxTurns);
+                return Some(state.end(super::EndCause::StallBlocked, StopReason::MaxTurns));
             }
             step => {
                 if !step_redirected {
@@ -294,7 +294,7 @@ pub(super) fn after_tool_batch(
         }
         crate::stall::Verdict::Stop => {
             stop_with_note(history, on_event, crate::stall::STOP_NOTE.into());
-            return Some(StopReason::MaxTurns);
+            return Some(state.end(super::EndCause::Stalled, StopReason::MaxTurns));
         }
     }
     if let Some(note) = state.progress.as_mut().and_then(|p| {

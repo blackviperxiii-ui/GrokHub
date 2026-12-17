@@ -1112,8 +1112,9 @@ pub fn escalate_note_with_reason(
 pub struct LocalSource;
 
 /// A catalog chat model's card: its resolved skills as capability scores
-/// and its overall quality as the intelligence score. Search stays
-/// unknown; a non-chat model or an id with no catalog row gets no scores.
+/// and its overall quality as the intelligence score. Search comes from
+/// the sourced table when one exists; a non-chat model or an id with no
+/// catalog row gets no scores.
 fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
     let Some(m) = m.filter(|m| m.is_chat()) else {
         return ModelCard::default();
@@ -1125,6 +1126,7 @@ fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
             code: Some(s.code),
             reasoning: Some(s.reason),
             long_context: Some(s.long),
+            search: nyx_core::model_registry::search_score_for(m.id),
             ..CapabilityScores::default()
         },
         intelligence: Some(s.quality),

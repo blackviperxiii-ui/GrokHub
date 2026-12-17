@@ -1,0 +1,1 @@
+- Dependencies: bump `xcap` from `0.9.8` (`0.9.11`) to `0.10.1` in `nyx-desktop` on Windows and update lockfiles.
