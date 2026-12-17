@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { pulseSaved, pulseUnsave, type SavedFind } from "./api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { pulseRestoreSaved, pulseSaved, pulseUnsave, type SavedFind } from "./api";
 import { Snippet, SkeletonRows } from "./FeedCard";
 import { Menu, MenuItem } from "./Menu";
 import { ExternalLink, useDismiss } from "./ui";
@@ -77,6 +77,25 @@ export function SavedPage({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [removed, setRemoved] = useState<SavedFind[]>([]);
+  const live = useRef(true);
+  const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+
+  useEffect(() => {
+    live.current = true;
+    const active = timers.current;
+    return () => {
+      live.current = false;
+      active.forEach(clearTimeout);
+      active.clear();
+    };
+  }, []);
+
+  function dismissUndo(url: string) {
+    clearTimeout(timers.current.get(url));
+    timers.current.delete(url);
+    setRemoved((previous) => previous.filter((entry) => entry.url !== url));
+  }
 
   const load = useCallback(() => {
     setFailed(false);
@@ -107,10 +126,27 @@ export function SavedPage({
     };
   }, [onError]);
 
-  async function remove(url: string) {
+  async function remove(find: SavedFind) {
+    const { url } = find;
     setBusy(true);
     try {
-      setList(await pulseUnsave(url));
+      const next = await pulseUnsave(url);
+      if (!live.current) return;
+      setList(next);
+      clearTimeout(timers.current.get(url));
+      setRemoved((previous) => [...previous.filter((entry) => entry.url !== url), find]);
+      timers.current.set(url, setTimeout(() => dismissUndo(url), 8000));
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function undo(url: string) {
+    setBusy(true);
+    try {
+      setList(await pulseRestoreSaved(url));
+      dismissUndo(url);
     } catch (err) {
       onError(err);
     } finally {
@@ -119,10 +155,13 @@ export function SavedPage({
   }
   if (list === null) {
     return failed ? (
-      <div className="card-buttons">
-        <button type="button" className="quiet" disabled={retrying} onClick={load}>
-          {retrying ? "Retrying…" : "Try again"}
-        </button>
+      <div>
+        <p role="status">Couldn’t load saved items.</p>
+        <div className="card-buttons">
+          <button type="button" className="quiet" disabled={retrying} onClick={load}>
+            {retrying ? "Retrying…" : "Try again"}
+          </button>
+        </div>
       </div>
     ) : (
       <ul className="rows feed" aria-label="Saved" aria-busy="true">
@@ -130,18 +169,27 @@ export function SavedPage({
       </ul>
     );
   }
-  if (list.length === 0) {
-    return (
-      <div className="wb-empty-state">
-        <p className="empty">{SAVED_EMPTY}</p>
-      </div>
-    );
-  }
   return (
-    <ul className="rows feed" aria-label="Saved">
-      {list.map((find) => (
-        <SavedCard key={find.url} find={find} busy={busy} onRemove={() => void remove(find.url)} />
+    <>
+      {removed.map((find) => (
+        <div key={find.url} className="card-buttons" role="group" aria-label={`Removed ${find.title}`}>
+          <span role="status">Removed from saved · {find.title}</span>
+          <button type="button" className="quiet" disabled={busy} onClick={() => void undo(find.url)}>
+            Undo
+          </button>
+        </div>
       ))}
-    </ul>
+      {list.length === 0 ? (
+        <div className="wb-empty-state">
+          <p className="empty">{SAVED_EMPTY}</p>
+        </div>
+      ) : (
+        <ul className="rows feed" aria-label="Saved">
+          {list.map((find) => (
+            <SavedCard key={find.url} find={find} busy={busy} onRemove={() => void remove(find)} />
+          ))}
+        </ul>
+      )}
+    </>
   );
 }

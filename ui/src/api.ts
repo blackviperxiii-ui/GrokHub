@@ -1989,9 +1989,14 @@ export function pulseSaved(): Promise<SavedFind[]> {
   return invoke<SavedFind[]>("pulse_saved");
 }
 
-/** Remove from saved, the one action a saved card has. Returns what is left. */
+/** Remove from saved. Returns what is left. */
 export function pulseUnsave(url: string): Promise<SavedFind[]> {
   return invoke<SavedFind[]>("pulse_unsave", { url });
+}
+
+/** Undo a recent removal without needing the original feed post. */
+export function pulseRestoreSaved(url: string): Promise<SavedFind[]> {
+  return invoke<SavedFind[]>("pulse_restore_saved", { url });
 }
 
 /** One update inside a digest card. */

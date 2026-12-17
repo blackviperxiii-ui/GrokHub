@@ -180,7 +180,7 @@ pub(crate) async fn pulse_saved(state: State<'_, ShellState>) -> Result<Vec<puls
     off_main(move || pulse::saved(&dir)).await?
 }
 
-/// Remove from saved: the one action a saved find has. Returns what is left.
+/// Remove from saved; the recent removal can be undone.
 #[tauri::command]
 pub(crate) async fn pulse_unsave(
     state: State<'_, ShellState>,
@@ -189,6 +189,17 @@ pub(crate) async fn pulse_unsave(
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
     off_main(move || pulse::unsave(&dir, &url)).await?
+}
+
+/// Restore the exact find from a recent removal.
+#[tauri::command]
+pub(crate) async fn pulse_restore_saved(
+    state: State<'_, ShellState>,
+    url: String,
+) -> Result<Vec<pulse::Saved>, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::restore_saved(&dir, &url)).await?
 }
 
 /// A PC health card's options window. Read only.

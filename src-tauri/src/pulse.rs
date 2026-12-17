@@ -82,15 +82,29 @@ pub fn saved(config_dir: &Path) -> Result<Vec<Saved>, String> {
     Ok(saved_view(ps::load_saved(&saved_path(config_dir))?))
 }
 
-/// Remove from saved, the Saved page's one action. Returns what is left.
+// Protected by STORE along with the saved file; never hold it across an await.
+static SAVED_UNDO: Mutex<ps::SavedUndo> = Mutex::new(ps::SavedUndo::new());
+
+/// Remove from saved, retaining a short-lived snapshot for Undo.
 pub fn unsave(config_dir: &Path, url: &str) -> Result<Vec<Saved>, String> {
     let _store = store();
-    let path = saved_path(config_dir);
-    let mut list = ps::load_saved(&path)?;
-    if ps::remove_find(&mut list, url) {
-        ps::save_saved(&path, &list)?;
-    }
-    Ok(saved_view(list))
+    let mut undo = SAVED_UNDO.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(saved_view(undo.remove(
+        &saved_path(config_dir),
+        url,
+        std::time::Instant::now(),
+    )?))
+}
+
+/// Undo a recent removal without requiring the original feed card.
+pub fn restore_saved(config_dir: &Path, url: &str) -> Result<Vec<Saved>, String> {
+    let _store = store();
+    let mut undo = SAVED_UNDO.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(saved_view(undo.restore(
+        &saved_path(config_dir),
+        url,
+        std::time::Instant::now(),
+    )?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1994,6 +2008,9 @@ mod tests {
         let left = unsave(&d.config, "https://blog.rust-lang.org/1.99").expect("unsave");
         assert!(left.is_empty());
         assert!(saved(&d.config).expect("saved").is_empty());
+        let restored = restore_saved(&d.config, "https://blog.rust-lang.org/1.99").expect("undo");
+        assert_eq!(restored, list);
+        assert_eq!(saved(&d.config).expect("saved after undo"), list);
         // A post with no source link offers no Save.
         let d = dirs("saved-none", &sample());
         let page = load(&d.config, None, NOW).expect("load");
