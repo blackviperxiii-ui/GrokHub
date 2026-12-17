@@ -4554,7 +4554,6 @@ function ChatInner({
           onError={setError}
           onHint={setMicLine}
           conversationId={conversationId}
-          busy={busy}
           active={active}
           maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
         />
