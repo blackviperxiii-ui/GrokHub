@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   LocalAiConfig,
+  ReasoningWhereChoice,
   LocalAiView,
   LocalDrafterEvent,
   LocalEngineEvent,
@@ -17,7 +18,7 @@ const api = vi.hoisted(() => ({
   rescanLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   saveLocalAi: vi.fn<(config: LocalAiConfig) => Promise<LocalAiView>>(),
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
-  resetReasoningWherePref: vi.fn<() => Promise<LocalAiView>>(),
+  setReasoningWherePref: vi.fn<(choice: ReasoningWhereChoice) => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -453,25 +454,54 @@ describe("LocalAi", () => {
     expect(rows).toHaveTextContent("Off: your pick answers every task.");
   });
 
-  it("shows the saved online/offline preference and Reset clears it", async () => {
-    const v = {
-      ...PROFILES["16 GB GPU"],
-      reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
-    };
+  it("saves Online or Offline and Ask once clears the preference", async () => {
+    const v = { ...PROFILES["16 GB GPU"], reasoningWhereAvailable: true };
     api.getLocalAi.mockResolvedValue(v);
-    api.resetReasoningWherePref.mockResolvedValue({
-      ...PROFILES["16 GB GPU"],
-      reasoningWhere: null,
-    });
+    api.setReasoningWherePref.mockImplementation(async (choice) => ({
+      ...v,
+      reasoningWhere: choice === "ask_once" ? null : { where: choice, savedAt: 1_700_000_000_000 },
+    }));
     render(<LocalAi />);
     const group = await screen.findByRole("group", { name: "Reasoning preference" });
-    expect(group).toHaveTextContent("Saved choice: Offline");
-    await userEvent.click(within(group).getByRole("button", { name: "Reset" }));
-    expect(api.resetReasoningWherePref).toHaveBeenCalled();
-    expect(
-      await screen.findByText("Cleared the saved online/offline preference."),
-    ).toBeInTheDocument();
-    expect(group).toHaveTextContent("No saved online/offline choice");
+    const ask = within(group).getByRole("button", { name: "Ask once" });
+    const online = within(group).getByRole("button", { name: "Online" });
+    const offline = within(group).getByRole("button", { name: "Offline" });
+    expect(ask).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(online);
+    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("online");
+    await waitFor(() => expect(online).toHaveAttribute("aria-pressed", "true"));
+    await userEvent.click(offline);
+    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("offline");
+    await waitFor(() => expect(offline).toHaveAttribute("aria-pressed", "true"));
+    await userEvent.click(ask);
+    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("ask_once");
+    await waitFor(() => expect(ask).toHaveAttribute("aria-pressed", "true"));
+  });
+
+  it.each(["Local only is on.", "Dynamic is off.", "A preferred model is selected."])(
+    "shows why a remembered reasoning choice is not in use: %s",
+    async (reason) => {
+      api.getLocalAi.mockResolvedValue({
+        ...PROFILES["16 GB GPU"], reasoningWhereAvailable: true,
+        reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
+        reasoningWhereSuppressedReason: reason,
+      });
+      render(<LocalAi />);
+      const group = await screen.findByRole("group", { name: "Reasoning preference" });
+      expect(group).toHaveTextContent(`Not in use: ${reason}`);
+      expect(within(group).getByRole("button", { name: "Offline" })).toHaveAttribute("aria-pressed", "true");
+      expect(api.setReasoningWherePref).not.toHaveBeenCalled();
+    },
+  );
+
+  it("hides the reasoning selector when both routes are not available", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["16 GB GPU"], reasoningWhereAvailable: false,
+      reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
+    });
+    render(<LocalAi />);
+    await screen.findByLabelText("Running now");
+    expect(screen.queryByRole("group", { name: "Reasoning preference" })).not.toBeInTheDocument();
   });
 
   it("turns Local AI off at once and pauses the tidy, without saving the page", async () => {

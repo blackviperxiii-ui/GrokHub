@@ -5550,6 +5550,7 @@ pub fn run() {
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             commands::models::reset_reasoning_where_pref,
+            commands::models::set_reasoning_where_pref,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,
