@@ -1,0 +1,1 @@
+- Router: register discovered and user-added non-catalog GGUFs in the Local listing with provisional size-bucket starter caps.

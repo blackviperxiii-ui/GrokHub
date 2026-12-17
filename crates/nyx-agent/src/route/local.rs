@@ -1195,6 +1195,157 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
     }
 }
 
+/// Provisional card for a non-catalog GGUF: size-bucket starter scores,
+/// `probation`, and the `starter` role. See [`nyx_core::local_starter`].
+pub fn starter_card(file_mb: u64) -> ModelCard {
+    let s = nyx_core::local_starter::starter_skills(file_mb);
+    ModelCard {
+        caps: CapabilityScores {
+            chat: Some(s.chat),
+            code: Some(s.code),
+            reasoning: Some(s.reason),
+            long_context: Some(s.long),
+            ..CapabilityScores::default()
+        },
+        intelligence: Some(s.quality),
+        roles: vec!["starter".into()],
+        probation: true,
+        ..ModelCard::default()
+    }
+}
+
+/// Stable registry id from a file name and a short hash prefix.
+pub fn discovered_model_id(path: &std::path::Path, sha256: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let mut safe = String::with_capacity(stem.len());
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            safe.push(c.to_ascii_lowercase());
+        } else if !safe.ends_with('-') {
+            safe.push('-');
+        }
+    }
+    if safe.is_empty() {
+        safe.push_str("model");
+    }
+    // Keep ids short: stem truncated, then an 8-char hash prefix.
+    let stem_part: String = safe.chars().take(48).collect();
+    let hash = match sha256.filter(|h| h.len() >= 8) {
+        Some(h) => h[..8].to_ascii_lowercase(),
+        None => {
+            let mut d = Sha256::new();
+            d.update(path.to_string_lossy().as_bytes());
+            if let Ok(meta) = std::fs::metadata(path) {
+                d.update(meta.len().to_le_bytes());
+            }
+            d.finalize()
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        }
+    };
+    format!("{LOCAL_PREFIX}{stem_part}-{hash}")
+}
+
+/// Registry row for one discovered / added GGUF with no catalog match.
+pub fn discovered_model_meta(
+    path: &std::path::Path,
+    sha256: Option<&str>,
+    bytes: u64,
+) -> Option<ModelMeta> {
+    let header = nyx_core::gguf::read_meta(path).ok();
+    let file_mb = header
+        .as_ref()
+        .map(|h| h.file_mb)
+        .unwrap_or(bytes / (1_024 * 1_024));
+    let ctx = header
+        .as_ref()
+        .map(|h| u64::from(h.context_length))
+        .filter(|&c| c > 0)
+        .unwrap_or(LOCAL_CTX_CAP);
+    let c = caps();
+    Some(ModelMeta {
+        id: discovered_model_id(path, sha256),
+        context_length: Some(ctx.max(c.context).max(LOCAL_CTX_CAP)),
+        efforts: Some(Vec::new()),
+        tool_calling: Some(true),
+        prices: Prices {
+            prompt: Some(0),
+            cached: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        card: starter_card(file_mb),
+        fingerprint: sha256.map(str::to_string),
+        ..ModelMeta::default()
+    })
+}
+
+/// Discovered and user-added GGUFs that have no catalog chat row: not
+/// blocked, not a helper (drafter / mmproj), and not already listed.
+fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
+    use std::collections::BTreeSet;
+
+    let home = match nyx_core::paths::user_home() {
+        Some(h) => h,
+        None => return Vec::new(),
+    };
+    let ollama = std::env::var("OLLAMA_MODELS").ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(user) = super::local_sidecar::user_models_dir_for_fetch(config_dir) {
+        dirs.push(user);
+    }
+    dirs.push(config_dir.join("models"));
+
+    let mut found = nyx_core::local_discover::discover(&home, ollama.as_deref(), &dirs);
+    // Added files from Settings → Local AI, when not already under a scanned root.
+    for path in super::local_sidecar::own_files(config_dir) {
+        if found.iter().any(|f| f.path == path) {
+            continue;
+        }
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let blocked = nyx_core::gguf_scan::scan_file(&path).err();
+        found.push(nyx_core::local_discover::FoundModel {
+            name,
+            path,
+            bytes,
+            source: nyx_core::local_discover::Source::Folder,
+            sha256: None,
+            blocked,
+        });
+    }
+
+    let mut seen_paths = BTreeSet::new();
+    let mut out = Vec::new();
+    for f in found {
+        if f.blocked.is_some() {
+            continue;
+        }
+        if !seen_paths.insert(f.path.clone()) {
+            continue;
+        }
+        if super::local_sidecar::helper_gguf(&f.path) {
+            continue;
+        }
+        if super::local_swap::catalog_for(&f.path).is_some_and(|m| m.is_chat()) {
+            continue;
+        }
+        if let Some(meta) = discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes) {
+            out.push(meta);
+        }
+    }
+    out
+}
+
 impl CatalogSource for LocalSource {
     fn kind(&self) -> SourceKind {
         SourceKind::Local
@@ -1213,6 +1364,11 @@ impl CatalogSource for LocalSource {
             for (m, _) in super::local_sidecar::on_disk(&dir) {
                 if !models.iter().any(|existing| existing.id == m.id) {
                     models.push(catalog_model_meta(m));
+                }
+            }
+            for meta in uncatalogued_local_models(&dir) {
+                if !models.iter().any(|existing| existing.id == meta.id) {
+                    models.push(meta);
                 }
             }
         }
