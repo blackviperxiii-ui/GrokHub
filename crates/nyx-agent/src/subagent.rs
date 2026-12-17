@@ -1295,7 +1295,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         // covers the first run's changes and its own changes add to them.
         let first = std::mem::take(&mut out.kept);
         let again =
-            crate::run::run_loop_from(&input, &mut history, &reason, None, first, &mut |ev| {
+            crate::run::run_loop_from(&input, &mut history, &reason, &[], first, &mut |ev| {
                 job.tasks.note_step(&agent_id, &ev);
                 keep(&ev);
                 emit_child(ev, background, &parent_session, tx)

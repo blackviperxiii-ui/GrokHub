@@ -4042,7 +4042,7 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             &input,
             &mut history,
             "look up rust release",
-            None,
+            &[],
             &mut |_| {},
         )
         .unwrap();
@@ -4132,7 +4132,7 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             &input,
             &mut history,
             "look up rust release",
-            None,
+            &[],
             &mut |_| {},
         )
         .unwrap();
