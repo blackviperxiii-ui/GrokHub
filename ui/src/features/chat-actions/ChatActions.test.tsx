@@ -1,0 +1,241 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as appApi from "../../api";
+import * as api from "./api";
+import { ChatActionBar, ChatActionCard, NO_CHANGES, type ChatActionItem } from "./ChatActions";
+import { chatActionOf, failingTests, NO_TEST_COMMAND } from "./chatActions";
+
+vi.mock("./api", () => ({
+  chatTurnMark: vi.fn(),
+  chatTurnChanges: vi.fn(),
+  chatTurnDiff: vi.fn(),
+  chatTurnUndo: vi.fn(),
+  chatTurnKeep: vi.fn(),
+}));
+
+vi.mock("../../api", () => ({
+  codeTestPlan: vi.fn(),
+  codeTestRun: vi.fn(),
+  getQueue: vi.fn(),
+  shipStatus: vi.fn(),
+  shipCommit: vi.fn(),
+  codeShipPlan: vi.fn(),
+  codeShipRun: vi.fn(),
+  codeNewBranch: vi.fn(),
+}));
+
+const CHAT = "chat-1";
+let runs = 0;
+
+function card(action: ChatActionItem["action"], at = 1000): ChatActionItem {
+  runs += 1;
+  return { action, run: `${action}-test-${runs}`, conversationId: CHAT, at };
+}
+
+const shipBase: appApi.ShipStatus = {
+  blocked: [],
+  checks: { branch: "work/one", review: { state: "clean" }, tests: { state: "noCommand" }, secrets: [] },
+  commit: {
+    tree: "t1",
+    head: "h1",
+    files: [{ status: "M", path: "src/app.rs" }],
+    more: 0,
+    commits: [],
+    author: "user <user@example.com>",
+    message: "Fix the greeting",
+    notices: [],
+    waived: 0,
+    allowed: 0,
+    confirm: "commit 1 file to work/one",
+  },
+  shipped: null,
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("chatActionOf", () => {
+  it("takes only the four words typed alone", () => {
+    expect(chatActionOf("/changes")).toBe("changes");
+    expect(chatActionOf("  /review ")).toBe("review");
+    expect(chatActionOf("/test")).toBe("test");
+    expect(chatActionOf("/ship")).toBe("ship");
+    expect(chatActionOf("/test src/app.rs")).toBeNull();
+    expect(chatActionOf("/shipit")).toBeNull();
+    expect(chatActionOf("ship")).toBeNull();
+  });
+});
+
+describe("failingTests", () => {
+  it("names failed tests from Rust, Vitest, pytest and Go output", () => {
+    const output = [
+      "test range::tests::keeps ... ok",
+      "test range::tests::undoes ... FAILED",
+      " FAIL  src/app.test.ts > greets",
+      "FAILED tests/test_app.py::test_greets - AssertionError",
+      "--- FAIL: TestGreets (0.00s)",
+      "FAIL\texample.com/app\t0.012s",
+      "PASS src/other.test.ts",
+    ].join("\n");
+    expect(failingTests(output)).toEqual([
+      "range::tests::undoes",
+      "src/app.test.ts > greets",
+      "tests/test_app.py::test_greets",
+      "TestGreets",
+    ]);
+  });
+});
+
+describe("ChatActionBar", () => {
+  it("offers the four actions and runs the one pressed", async () => {
+    const onRun = vi.fn();
+    render(<ChatActionBar busy={false} onRun={onRun} />);
+    for (const label of ["Changes", "Review", "Test", "Ship"]) {
+      expect(screen.getByRole("button", { name: label })).toBeEnabled();
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Test" }));
+    expect(onRun).toHaveBeenCalledWith("test");
+  });
+
+  it("waits while a reply runs", () => {
+    render(<ChatActionBar busy onRun={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Ship" })).toBeDisabled();
+  });
+});
+
+describe("Changes", () => {
+  it("lists the files the turn changed and undoes one only after a yes", async () => {
+    vi.mocked(api.chatTurnChanges)
+      .mockResolvedValueOnce({ files: [{ path: "src/app.rs", status: "modified", staged: false }], more: false, base: null })
+      .mockResolvedValueOnce({ files: [], more: false, base: null });
+    vi.mocked(api.chatTurnUndo).mockResolvedValue();
+    render(<ChatActionCard item={card("changes")} />);
+    expect(await screen.findByText("src/app.rs")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.chatTurnUndo).not.toHaveBeenCalled();
+    expect(screen.getByRole("group", { name: "Put src/app.rs back?" })).toBeInTheDocument();
+    await userEvent.click(screen.getAllByRole("button", { name: "Undo" }).at(-1)!);
+    expect(api.chatTurnUndo).toHaveBeenCalledWith(CHAT, "src/app.rs");
+    expect(await screen.findByText(NO_CHANGES)).toBeInTheDocument();
+  });
+
+  it("shows a file's diff on request", async () => {
+    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+      files: [{ path: "a.txt", status: "modified", staged: false }],
+      more: false,
+      base: null,
+    });
+    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    render(<ChatActionCard item={card("changes")} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Show" }));
+    expect(api.chatTurnDiff).toHaveBeenCalledWith(CHAT, "a.txt");
+    expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
+  });
+});
+
+describe("Test", () => {
+  it("runs the planned command and names what failed", async () => {
+    vi.mocked(appApi.codeTestPlan).mockResolvedValue({ command: "cargo test", remembered: null });
+    vi.mocked(appApi.codeTestRun).mockResolvedValue({
+      command: "cargo test",
+      exit: 101,
+      output: "test app::greets ... FAILED\n",
+      cut: false,
+      changedFiles: false,
+    });
+    render(<ChatActionCard item={card("test")} />);
+    expect(await screen.findByText("Tests failed (exit code 101).")).toBeInTheDocument();
+    expect(screen.getByText("app::greets")).toBeInTheDocument();
+    expect(appApi.codeTestRun).toHaveBeenCalledWith("cargo test", CHAT);
+  });
+
+  it("says so when the project has no test command", async () => {
+    vi.mocked(appApi.codeTestPlan).mockResolvedValue({ command: "", remembered: null });
+    render(<ChatActionCard item={card("test")} />);
+    expect(await screen.findByText(NO_TEST_COMMAND)).toBeInTheDocument();
+    expect(appApi.codeTestRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("Review", () => {
+  it("shows the findings of a review written after it was asked for", async () => {
+    vi.mocked(appApi.getQueue).mockResolvedValue({
+      todos: [],
+      tasks: [],
+      review: {
+        findings: [{ severity: "high", text: "The greeting is wrong." }],
+        blockers: 1,
+        atMs: 2000,
+        planGiven: false,
+        tree: "t1",
+      },
+    } as appApi.Queue);
+    render(<ChatActionCard item={card("review", 1000)} />);
+    expect(await screen.findByText("1 blocker to fix before shipping.")).toBeInTheDocument();
+    expect(screen.getByText("Blocker")).toBeInTheDocument();
+    expect(screen.getByText(/The greeting is wrong\./)).toBeInTheDocument();
+  });
+});
+
+describe("Ship", () => {
+  it("puts nothing on the default branch and offers a new branch first", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue({
+      ...shipBase,
+      blocked: ["main takes no commits from the app."],
+      checks: { ...shipBase.checks!, branch: "main", newBranch: true },
+      commit: { ...shipBase.commit!, confirm: null },
+    });
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByLabelText("New branch name")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Commit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Push" })).toBeNull();
+  });
+
+  it("commits only after a yes to the exact confirm text", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(shipBase);
+    vi.mocked(appApi.shipCommit).mockResolvedValue({
+      sha: "abcdef0123",
+      said: "Committed abcdef01 to work/one.",
+      status: { ...shipBase, shipped: "abcdef0123" },
+    });
+    render(<ChatActionCard item={card("ship")} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Commit" }));
+    expect(appApi.shipCommit).not.toHaveBeenCalled();
+    expect(screen.getByText("commit 1 file to work/one")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+    expect(appApi.shipCommit).toHaveBeenCalledWith(CHAT, "Fix the greeting", [], "commit 1 file to work/one");
+    expect(await screen.findByRole("button", { name: "Push" })).toBeInTheDocument();
+  });
+
+  it("pushes only after a yes, with the command it showed", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue({ ...shipBase, shipped: "abcdef0123" });
+    vi.mocked(appApi.codeShipPlan).mockResolvedValue({
+      action: "push",
+      branch: "work/one",
+      command: "git push origin abcdef0123:refs/heads/work/one",
+      blocked: null,
+      autoBase: "beta",
+      appMade: true,
+      prUrl: null,
+      skipsHook: false,
+    });
+    vi.mocked(appApi.codeShipRun).mockResolvedValue({
+      command: "git push origin abcdef0123:refs/heads/work/one",
+      exit: 0,
+      output: "",
+      summary: "Pushed work/one.",
+    });
+    render(<ChatActionCard item={card("ship")} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Push" }));
+    expect(await screen.findByRole("group", { name: "Push work/one?" })).toBeInTheDocument();
+    expect(appApi.codeShipRun).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Push" }));
+    await waitFor(() =>
+      expect(appApi.codeShipRun).toHaveBeenCalledWith("push", "git push origin abcdef0123:refs/heads/work/one", CHAT),
+    );
+    expect(await screen.findByText("Pushed work/one.")).toBeInTheDocument();
+  });
+});

@@ -375,34 +375,86 @@ pub(crate) async fn code_diff(
 }
 
 /// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
+/// With `conversation_id`, in the folder that chat works in.
 #[tauri::command]
-pub(crate) async fn code_turn_mark(state: State<'_, ShellState>) -> Result<(), String> {
-    let dir = workspace(&state);
+pub(crate) async fn code_turn_mark(
+    state: State<'_, ShellState>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::mark_turn(&config, &dir)).await?
 }
 
-/// Code tab: the files a diff range changed, read only.
+/// Code tab: the files a diff range changed, read only. With
+/// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_changes(
     state: State<'_, ShellState>,
     range: code_range::Range,
+    conversation_id: Option<String>,
 ) -> Result<code_range::Changes, String> {
-    let dir = workspace(&state);
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::changes(&config, &dir, range)).await?
 }
 
-/// Code tab: one file's diff in a diff range, read only.
+/// Code tab: one file's diff in a diff range, read only. With
+/// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_diff(
     state: State<'_, ShellState>,
     path: String,
     range: code_range::Range,
+    conversation_id: Option<String>,
 ) -> Result<code::Diff, String> {
-    let dir = workspace(&state);
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::diff(&config, &dir, &path, range)).await?
+}
+
+const TURN_RUNS: &str = "Wait for the reply to finish, then try again.";
+const NO_CHAT_PROJECT: &str = "Attach a project to this chat first.";
+
+/// The Code tab's folder, or the chat's own: a chat that lost its project
+/// never falls back to the Code tab's.
+fn range_dir(state: &ShellState, conversation_id: Option<&str>) -> Result<PathBuf, String> {
+    match conversation_id {
+        Some(id) => crate::own_folder(state, id).ok_or_else(|| NO_CHAT_PROJECT.to_string()),
+        None => Ok(workspace(state)),
+    }
+}
+
+/// Chat's Changes sheet: put one file back as the last turn found it. Only
+/// in a chat with a project attached, and never while its turn runs.
+#[tauri::command]
+pub(crate) async fn code_range_undo(
+    state: State<'_, ShellState>,
+    path: String,
+    conversation_id: String,
+) -> Result<(), String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::undo(&config, &dir, &path)).await?
+}
+
+/// Chat's Changes sheet: keep one file as it is, so it leaves the list.
+#[tauri::command]
+pub(crate) async fn code_range_keep(
+    state: State<'_, ShellState>,
+    path: String,
+    conversation_id: String,
+) -> Result<(), String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::keep(&config, &dir, &path)).await?
+}
+
+/// The config folder and the folder of the project attached to the chat.
+fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    if crate::helper_asks::in_turn(conversation_id) {
+        return Err(TURN_RUNS.into());
+    }
+    let dir = projects::chat::folder(&state.config_dir, conversation_id).ok_or(NO_CHAT_PROJECT)?;
+    Ok((state.config_dir.clone(), dir))
 }
 
 /// Code tab: the app's built-in skills, read only.

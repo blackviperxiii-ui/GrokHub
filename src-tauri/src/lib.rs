@@ -5524,6 +5524,8 @@ pub fn run() {
             commands::code::code_turn_mark,
             commands::code::code_range_changes,
             commands::code::code_range_diff,
+            commands::code::code_range_undo,
+            commands::code::code_range_keep,
             commands::code::code_builtins,
             commands::code::code_test_plan,
             commands::code::code_test_run,

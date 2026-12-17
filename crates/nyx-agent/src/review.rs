@@ -223,6 +223,19 @@ pub fn note_base(session: &str, folder: &Path) {
     }
 }
 
+/// [`note_base`] for a chat with a project attached, on each of its turns.
+/// The chat may be attached to another project later: then the base noted
+/// for the first project goes, and the new project's is noted.
+pub fn note_chat_base(session: &str, folder: &Path) {
+    if let Ok(Some(base)) = base_for(session)
+        && let Ok((top, _)) = ship_tree::head(folder)
+        && !same_folder(Path::new(&base.project), &top)
+    {
+        let _ = std::fs::remove_file(record_path(session, BASE_FILE));
+    }
+    note_base(session, folder);
+}
+
 /// Where the session began, or `None` when no lead turn has noted it. A
 /// record that exists and cannot be read is an error.
 pub fn base_for(session: &str) -> Result<Option<Base>, String> {
@@ -639,6 +652,26 @@ mod tests {
                 origin: None,
             }))
         );
+    }
+
+    #[test]
+    fn a_project_chat_keeps_its_base_until_it_is_attached_to_another_project() {
+        let (_cfg, project, first) = fixture("review-chat-base");
+        let session = "review-chat-base";
+        note_chat_base(session, &project);
+        assert_eq!(base_for(session).unwrap().expect("a base").head, first);
+        commit(&project, "b.txt", "b\n", "second");
+        note_chat_base(session, &project);
+        assert_eq!(base_for(session).unwrap().expect("a base").head, first);
+
+        let other = project.with_file_name("other-app");
+        std::fs::create_dir_all(&other).unwrap();
+        git_repo(&other);
+        let other_head = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
+        note_chat_base(session, &other);
+        let moved = base_for(session).unwrap().expect("a base");
+        assert_eq!(moved.head, other_head);
+        assert!(same_folder(Path::new(&moved.project), &other));
     }
 
     #[test]

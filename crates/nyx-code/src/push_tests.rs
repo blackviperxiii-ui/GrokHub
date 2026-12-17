@@ -792,3 +792,48 @@ fn origins_branch_is_not_read_while_offline_only_is_on() {
     let refused = crate::ship::origin_branch(&fx.project, "work/one").unwrap_err();
     assert!(nyx_core::offline::is_refusal(&refused), "{refused}");
 }
+
+// -- a chat with a project attached -------------------------------------------
+
+#[test]
+fn a_project_chat_on_main_pushes_nothing_until_its_change_is_on_a_branch_then_pushes_that() {
+    let mut fx = fixture("chat-main");
+    git(&fx.project, &["switch", "-q", "main"]);
+    git(&fx.project, &["branch", "-q", "-D", "work/one"]);
+    fx.session = "push-chat-main-chat".into();
+    {
+        let _config = ConfigGuard::set(&fx.cfg);
+        review::note_chat_base(&fx.session, &fx.project);
+    }
+    let main_before = on_origin(&fx, "main");
+    write(&fx, "src/a.txt", "one\n");
+    reviewed(&fx, 0);
+    let status = commit::status_for(
+        &fx.cfg,
+        &fx.project,
+        &fx.session,
+        &cfg(),
+        &NoVault,
+        &Draft::default(),
+    );
+    assert!(status
+        .checks
+        .as_ref()
+        .is_some_and(|checks| checks.new_branch));
+    assert_eq!(status.commit.and_then(|plan| plan.confirm), None);
+    let plan = plan_of(&fx, Action::Push);
+    assert!(plan.blocked.is_some());
+    assert_eq!(plan.command, "");
+    assert!(push(&fx, None).is_err());
+    assert_eq!(on_origin(&fx, "main"), main_before);
+
+    ship::new_branch(&fx.cfg, &fx.project, &cfg(), "work/one").unwrap();
+    let sha = committed(&fx);
+    let plan = plan_of(&fx, Action::Push);
+    assert_eq!(plan.blocked, None);
+    assert_eq!(plan.command, push_command(&sha));
+    let done = push(&fx, Some(&plan.command)).unwrap();
+    assert_eq!(done.exit, 0, "{}", done.output);
+    assert_eq!(on_origin(&fx, "work/one").as_deref(), Some(sha.as_str()));
+    assert_eq!(on_origin(&fx, "main"), main_before);
+}
