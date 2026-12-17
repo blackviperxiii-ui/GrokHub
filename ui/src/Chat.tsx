@@ -3462,10 +3462,8 @@ function ChatInner({
     save: () => Promise<boolean>,
   ) {
     markAsk(item.id, { saving: true, failed: false });
-    let shouldSend = false;
-    try {
-      shouldSend = await save();
-    } catch {
+    const shouldSend = await save().catch(() => null);
+    if (shouldSend === null) {
       markAsk(item.id, { saving: false, failed: true });
       return;
     }
