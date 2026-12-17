@@ -3027,6 +3027,8 @@ export interface HomeSlot {
 }
 
 export interface HomePage {
+  /** Desktop-only summary; absent from older shells. */
+  phone?: { app: string; lastDoneMs: number | null; problem: boolean } | null;
   preset: string;
   xpBar: boolean;
   slots: HomeSlot[];
