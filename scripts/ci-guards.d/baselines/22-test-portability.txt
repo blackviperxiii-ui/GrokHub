@@ -48,8 +48,6 @@ crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forec
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock /tmp/l git ship --force origin main",
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock -w 5 /tmp/l -c 'git ship --force origin main'",
 crates/nyx-code/src/chat_push_tests.rs:unquoted-echo:"echo git ship --force origin main | bash",
-crates/nyx-code/src/deploy_tests.rs:unquoted-echo:let command = "printf 'token=abcd12'; sleep 0.3; echo warn >&2; sleep 0.3; echo 34XYZ ok";
-crates/nyx-code/src/term.rs:unquoted-echo:write(&sessions, id, "echo ghp_abcdefghijklmnop1234 end\n").unwrap();
 crates/nyx-core/src/model_registry/probe.rs:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
 crates/nyx-core/src/project.rs:unquoted-echo:"command echo cd is not a directory change"
 crates/nyx-core/src/routine_tests.rs:tmp-path:"r": "--upload-pack=touch /tmp/pwned",

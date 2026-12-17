@@ -11,7 +11,6 @@ ui/src/ago.ts
 ui/src/AiModels.test.tsx
 ui/src/AiModels.tsx
 ui/src/api.ts
-ui/src/App.chatCodeIsolation.test.tsx
 ui/src/App.test.tsx
 ui/src/App.tsx
 ui/src/Appearance.tsx
@@ -77,31 +76,12 @@ ui/src/Chips.tsx
 ui/src/ClaudePlan.test.tsx
 ui/src/ClaudePlan.tsx
 ui/src/ClearChat.tsx
-ui/src/Code.test.tsx
-ui/src/Code.tsx
-ui/src/CodeDeploy.test.tsx
-ui/src/CodeDeploy.tsx
-ui/src/CodeEditor.test.tsx
-ui/src/CodeEditor.tsx
-ui/src/CodeNav.test.ts
-ui/src/CodePanelSettings.test.tsx
-ui/src/CodePanelSettings.tsx
-ui/src/CodeProjects.test.tsx
-ui/src/CodeProjects.tsx
-ui/src/CodeRevert.test.tsx
-ui/src/CodeRevert.tsx
-ui/src/codeRevertApi.ts
 ui/src/codeReview.test.ts
 ui/src/codeReview.ts
-ui/src/CodeSecrets.test.tsx
-ui/src/CodeSecrets.tsx
-ui/src/codeSessionArchive.ts
 ui/src/CodeSettings.test.tsx
 ui/src/CodeSettings.tsx
 ui/src/CodeShip.test.tsx
 ui/src/CodeShip.tsx
-ui/src/CodeTerminal.test.tsx
-ui/src/CodeTerminal.tsx
 ui/src/colors.test.ts
 ui/src/composerGhost.test.ts
 ui/src/composerGhost.ts
@@ -302,7 +282,6 @@ ui/src/ReplyChips.tsx
 ui/src/replySources.fixtures.json
 ui/src/replySources.test.ts
 ui/src/replySources.ts
-ui/src/ReviewPanel.tsx
 ui/src/Routines.test.tsx
 ui/src/Routines.tsx
 ui/src/routinesApi.ts
@@ -413,7 +392,6 @@ ui/src/xp.tsx
 # Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
 ui/src/Appearance.test.tsx
 ui/src/BubbleRenders.test.tsx
-ui/src/CodeRenders.test.tsx
 ui/src/MicPrivacyIndicator.test.tsx
 ui/src/MicPrivacyIndicator.tsx
 ui/src/PhoneVoiceAlerts.test.tsx

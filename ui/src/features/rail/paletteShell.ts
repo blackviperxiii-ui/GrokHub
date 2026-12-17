@@ -10,7 +10,7 @@ import { keyLabel } from "./keyLabel";
 export type { RailPrefs, RailSectionDef, RailSectionId, View };
 export { RAIL_SECTIONS };
 
-export type CommandId = "new-chat" | "halt" | "sign-in" | "shortcuts";
+export type CommandId = "new-chat" | "code" | "halt" | "sign-in" | "shortcuts";
 
 /** What the shell can run now, by command. A command with no runner here has
  * no row, no key and no line on the shortcut sheet. */
@@ -40,6 +40,9 @@ const always = () => true;
 /** The commands, in palette order. Desktop-only ones drop out of the web app. */
 export const COMMANDS: readonly Command[] = [
   { id: "new-chat", label: "New chat", keys: "Ctrl+N", shows: always },
+  // Coding happens in a chat with a project attached: this opens Chat's
+  // Project menu.
+  { id: "code", label: "Code in a project", shows: (caps) => Boolean(caps.code && !caps.remote) },
   {
     id: "halt",
     label: "Halt",

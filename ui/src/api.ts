@@ -6379,18 +6379,6 @@ export function codeProjectRules(): Promise<RepoRulesBundle> {
   return invoke<RepoRulesBundle>("code_project_rules");
 }
 
-/** The agent window shows this session: it takes the open project's folder
- * unless it has one already. Resolves with the folder it works in. */
-export function codeSessionBind(conversationId: string): Promise<string> {
-  return invoke<string>("code_session_bind", { conversationId });
-}
-
-/** Whether the session started in the agent window, so it has a lead and
- * its plan can be edited there. Ask after `codeSessionBind`. */
-export function codeSessionLead(conversationId: string): Promise<boolean> {
-  return invoke<boolean>("code_session_lead", { conversationId });
-}
-
 /** The session's saved plan, as last shown or edited; null when it has none. */
 export function codeSessionPlan(conversationId: string): Promise<string | null> {
   return invoke<string | null>("code_session_plan", { conversationId });
@@ -6517,101 +6505,6 @@ export function codeRunStop(): Promise<boolean> {
   return invoke<boolean>("code_run_stop");
 }
 
-/** Code tab editor: one entry of a project folder. */
-export interface CodeFileEntry {
-  name: string;
-  /** From the project root, with `/` between parts. */
-  path: string;
-  dir: boolean;
-}
-
-export interface CodeFileListing {
-  /** The folder, from the project root (`""` for the root). */
-  path: string;
-  entries: CodeFileEntry[];
-  more: boolean;
-  /** Total entries in the folder when known from the backend. */
-  total?: number;
-}
-
-export interface CodeFileText {
-  path: string;
-  text: string;
-  /** The project folder the file was read from; a save sends it back. */
-  root: string;
-}
-
-/** One folder of the project (desktop app only). */
-export function codeFilesList(path: string, offset?: number, limit?: number): Promise<CodeFileListing> {
-  if (offset === undefined && limit === undefined) {
-    return invoke<CodeFileListing>("code_files_list", { path });
-  }
-  return invoke<CodeFileListing>("code_files_list", {
-    path,
-    ...(offset !== undefined ? { offset } : {}),
-    ...(limit !== undefined ? { limit } : {}),
-  });
-}
-
-/** The project's files for quick open, cut short when `truncated` is true. */
-export interface CodeFileWalk {
-  files: CodeFileEntry[];
-  truncated: boolean;
-}
-
-/** Every file of the project, without installed packages, build output or gitignored paths (desktop app only). */
-export function codeFilesWalk(): Promise<CodeFileWalk> {
-  return invoke<CodeFileWalk>("code_files_walk");
-}
-
-/** A text file of the project, for the editor (desktop app only). */
-export function codeFileRead(path: string): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_read", { path });
-}
-
-/** Save a text file of the project; the save goes in the activity log.
- * `root` is the project folder the file was opened from: the desktop refuses
- * the save when that is no longer the project folder. `base` is the file's
- * text the edits were made to: the desktop refuses the save when the file no
- * longer holds it. `null` saves over whatever is there. */
-export function codeFileWrite(path: string, text: string, root: string, base: string | null): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_write", { path, text, root, base });
-}
-
-/** Redacted terminal output, or the news that the shell ended. */
-export interface CodeTermChunk {
-  id: number;
-  text: string;
-  exited: boolean;
-}
-
-/** Start the user's shell in the project folder; resolves to the session id. */
-export function codeTermOpen(rows: number, cols: number): Promise<number> {
-  return invoke<number>("code_term_open", { rows, cols });
-}
-
-export function codeTermWrite(id: number, data: string): Promise<void> {
-  return invoke<void>("code_term_write", { id, data });
-}
-
-export function codeTermResize(
-  id: number,
-  rows: number,
-  cols: number,
-): Promise<void> {
-  return invoke<void>("code_term_resize", { id, rows, cols });
-}
-
-export function codeTermClose(): Promise<void> {
-  return invoke<void>("code_term_close");
-}
-
-export function onCodeTerm(
-  handler: (chunk: CodeTermChunk) => void,
-): Promise<UnlistenFn> {
-  return subscribe<CodeTermChunk>("code-term", handler);
-}
-
 /** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). Nothing
  * asks: the rails decide. */
 export interface CodeShipSettings {
@@ -6716,131 +6609,6 @@ export function saveCodeShip(
   return invoke<CodeShipSettings>("save_code_ship", { ship });
 }
 
-/** Settings → Code → Secrets: this project's secret names. Values never come back to the window. */
-export interface CodeSecretList {
-  names: string[];
-}
-
-export function codeSecretList(): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_list");
-}
-
-/** Add a secret or replace its value. The value goes to the system keychain. */
-export function codeSecretSet(
-  name: string,
-  value: string,
-): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_set", { name, value });
-}
-
-/** Delete a secret. The shell refuses unless `confirmed` is true. */
-export function codeSecretDelete(
-  name: string,
-  confirmed: boolean,
-): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_delete", { name, confirmed });
-}
-
-/** Code tab and Settings → Code: this project's deploy command. A deploy needs no confirm. */
-export interface CodeDeployPlan {
-  deployEnabled: boolean;
-  command: string;
-  /** Why a deploy can't run now, if it can't. */
-  blocked: string | null;
-}
-
-/** One project's deploy settings. Off until turned on. */
-export interface CodeDeploySettings {
-  deployEnabled: boolean;
-  command: string;
-}
-
-export function codeDeployPlan(): Promise<CodeDeployPlan> {
-  return invoke<CodeDeployPlan>("code_deploy_plan");
-}
-
-export function codeDeploySave(
-  deployEnabled: boolean,
-  command: string,
-): Promise<CodeDeploySettings> {
-  return invoke<CodeDeploySettings>("code_deploy_save", {
-    deployEnabled,
-    command,
-  });
-}
-
-/** Run the deploy, with no confirm. `command` is the text the person was shown; the shell refuses if it changed. */
-export function codeDeployRun(command: string): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_deploy_run", { command });
-}
-
-/** Code tab Settings panel (src-tauri/src/code_panel_cmd.rs). */
-export type CodeRiskyActionKind =
-  | "delete"
-  | "overwrite"
-  | "massEdit"
-  | "gitDiscard"
-  | "packageInstall";
-
-export type CodeBackupStrategy =
-  | "git_commit"
-  | "git_stash"
-  | "git_head_ref"
-  | "folder_copy";
-
-export interface CodePanelSettings {
-  localOnlyNonstop: boolean;
-  /** Code tab only. Separate from Settings → Privacy offline-only. */
-  codeLocalOnly: boolean;
-  backupRetentionWarn: number;
-}
-
-export interface CodeBackupEntry {
-  id: string;
-  createdAtMs: number;
-  label: string;
-  actionKind: CodeRiskyActionKind;
-  strategy: CodeBackupStrategy;
-  refValue: string;
-  branch?: string | null;
-  filesCount: number;
-  restoredAtMs?: number | null;
-}
-
-export interface CodePanelState {
-  workspace: string;
-  isRepo: boolean;
-  branch: string | null;
-  settings: CodePanelSettings;
-  backups: CodeBackupEntry[];
-  retentionWarnLimit: number;
-  retentionWarning: string | null;
-}
-
-export interface CodeBackupRestoreResult {
-  id: string;
-  summary: string;
-  restoredFiles: number;
-}
-
-export function codePanelState(): Promise<CodePanelState> {
-  return invoke<CodePanelState>("code_panel_state");
-}
-
-export function codePanelSettingsSave(
-  settings: CodePanelSettings,
-): Promise<CodePanelState> {
-  return invoke<CodePanelState>("code_panel_settings_save", { settings });
-}
-
-export function codePanelBackupRestore(
-  backupId: string,
-): Promise<CodeBackupRestoreResult> {
-  return invoke<CodeBackupRestoreResult>("code_panel_backup_restore", {
-    backupId,
-  });
-}
-
 /** One board the Code tab picker can select. */
 export interface BoardPick {
   id: string;
@@ -6934,12 +6702,6 @@ export function vstackSyncStatus(): Promise<VstackStatus> {
 
 export function vstackSyncNow(): Promise<VstackStatus> {
   return invoke<VstackStatus>("vstack_sync_now");
-}
-
-export function onCodeDeployRun(
-  handler: (chunk: CodeRunChunk) => void,
-): Promise<UnlistenFn> {
-  return subscribe<CodeRunChunk>("code-deploy-run", handler);
 }
 
 /** One other AI provider you added. The key itself never reaches the page. */

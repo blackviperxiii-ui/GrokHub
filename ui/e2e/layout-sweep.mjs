@@ -6,8 +6,8 @@
 //   npm run layout-sweep --prefix ui
 //   SWEEP_CHAT_LANE_ONLY=1 npm run layout-sweep --prefix ui   # just the chat-lane section
 //
-// Order 0.11774 adds the chat-lane section: the Chat/Hangout and Code
-// transcripts must fill their column (log content >= 80% of the chat column)
+// Order 0.11774 adds the chat-lane section: the Chat/Hangout
+// transcript must fill its column (log content >= 80% of the chat column)
 // and a message must stay between 60ch and 90ch, at 1100x720 through 7680x4320.
 
 import { spawn } from "node:child_process";
@@ -27,7 +27,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const NAV_VIEWS = [
   { id: "home", label: "Home" },
   { id: "chat", label: "Chat" },
-  { id: "code", label: "Code" },
   { id: "library", label: "Library" },
   { id: "workboard", label: "Workboard" },
   { id: "automations", label: "Automations" },
@@ -79,7 +78,7 @@ export const LIVE_RESIZE_WIDTHS = (() => {
   return step;
 })();
 
-const LIVE_RESIZE_VIEWS = ["home", "chat", "code", "library", "workboard", "settings"];
+const LIVE_RESIZE_VIEWS = ["home", "chat", "library", "workboard", "settings"];
 
 async function viteAnswers(origin) {
   try {
@@ -480,7 +479,7 @@ export async function runLayoutSweep({
       await liveCtx.close();
     }
 
-    // 4. Chat-lane fill: Chat/Hangout and Code at every size in CHAT_LANE_SIZES.
+    // 4. Chat-lane fill: Chat/Hangout at every size in CHAT_LANE_SIZES.
     const lane = await runChatLaneChecks({ origin: baseOrigin, browser });
     chatLaneRows = lane.rows;
     for (const row of lane.rows) {

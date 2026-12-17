@@ -37,7 +37,6 @@ pub mod chips;
 pub mod claude_chat;
 mod code_agent;
 mod code_keep;
-mod code_panel_cmd;
 mod code_rollback;
 mod code_sessions;
 mod commands;
@@ -58,15 +57,12 @@ pub(crate) mod companions;
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
-pub use nyx_code::deploy as code_deploy;
-pub use nyx_code::files as code_files;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
-pub use nyx_code::term as code_term;
 pub mod battlenet;
 #[cfg(desktop)]
 mod board_watch;
@@ -5499,9 +5495,6 @@ pub fn run() {
             code_rollback::code_revert_list,
             code_rollback::code_revert_plan,
             code_rollback::code_revert_run,
-            code_panel_cmd::code_panel_state,
-            code_panel_cmd::code_panel_settings_save,
-            code_panel_cmd::code_panel_backup_restore,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             commands::models::reset_reasoning_where_pref,
@@ -5509,20 +5502,6 @@ pub fn run() {
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
-            commands::code::code_secret_list,
-            commands::code::code_secret_set,
-            commands::code::code_secret_delete,
-            commands::code::code_deploy_plan,
-            commands::code::code_deploy_save,
-            commands::code::code_deploy_run,
-            commands::code::code_files_list,
-            commands::code::code_files_walk,
-            commands::code::code_file_read,
-            commands::code::code_file_write,
-            commands::code::code_term_open,
-            commands::code::code_term_write,
-            commands::code::code_term_resize,
-            commands::code::code_term_close,
             commands::code::code_projects,
             commands::code::code_project_open,
             commands::code::code_project_pick,

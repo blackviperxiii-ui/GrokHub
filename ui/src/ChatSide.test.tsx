@@ -303,13 +303,13 @@ describe("Objectives beside chat", () => {
     expect(recentChats(rows, "r7").map((r) => r.id)).toEqual(["r6", "r5", "r4", "r3", "r2"]);
   });
 
-  it("leaves Code project sessions out of the recent list beside Chat", () => {
+  it("lists a chat with a project attached beside Chat like any other", () => {
     const rows = [
       chat("c1", "Hangout", 300),
-      chat("c2", "Code session", 200, { project: "p1" }),
+      chat("c2", "Fix the build", 200, { project: "grokhub" }),
       chat("c3", "Also hangout", 100),
     ];
-    expect(recentChats(rows, undefined).map((r) => r.id)).toEqual(["c1", "c3"]);
+    expect(recentChats(rows, undefined).map((r) => r.id)).toEqual(["c1", "c2", "c3"]);
   });
 
   it("says so when there is no objective or no other chat", async () => {

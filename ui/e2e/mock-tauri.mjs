@@ -502,12 +502,6 @@ const EMPTY_CODE_SHIP = {
   extraProtected: ["main"],
   activityKeep: 2000,
 };
-const EMPTY_CODE_DEPLOY = {
-  deployEnabled: false,
-  command: "",
-  blocked: "Deploy is off for this project. Turn it on in Settings → Code.",
-};
-const EMPTY_CODE_SECRETS = { names: [] };
 const EMPTY_CODE_REPO = {
   workspace: "/home/user/GrokHub",
   isRepo: true,
@@ -598,8 +592,6 @@ export function initScript(theme = "ops-dark") {
     knowMe: EMPTY_KNOW_ME,
     knowMeAnswer: EMPTY_KNOW_ME_ANSWER,
     codeShip: EMPTY_CODE_SHIP,
-    codeDeploy: EMPTY_CODE_DEPLOY,
-    codeSecrets: EMPTY_CODE_SECRETS,
     modelLibrary: EMPTY_MODEL_LIBRARY,
     library: LIBRARY_GAMES,
     codeRepo: EMPTY_CODE_REPO,
@@ -1183,25 +1175,6 @@ export function initScript(theme = "ops-dark") {
         case "get_code_ship":
         case "save_code_ship":
           return fix.codeShip;
-        case "code_deploy_plan":
-          return fix.codeDeploy;
-        case "code_deploy_save":
-          return fix.codeDeploy;
-        case "code_panel_state":
-        case "code_panel_settings_save":
-          return {
-            workspace: "/work/demo",
-            isRepo: true,
-            branch: "beta",
-            settings: args?.settings ?? {
-              localOnlyNonstop: false,
-              codeLocalOnly: false,
-              backupRetentionWarn: 20,
-            },
-            backups: [],
-            retentionWarnLimit: 20,
-            retentionWarning: null,
-          };
         case "board_watch_view":
         case "board_watch_save":
         case "board_watch_mark":
@@ -1213,48 +1186,6 @@ export function initScript(theme = "ops-dark") {
               title: "Example board",
             },
           ];
-        case "code_panel_backups":
-          return {
-            workspace: "/work/demo",
-            backups: [],
-            retentionWarnLimit: 20,
-            retentionWarning: null,
-          };
-        case "code_panel_backup_restore":
-          return { id: args?.backupId ?? "", summary: "Restored.", restoredFiles: 0 };
-        case "code_secret_list":
-        case "code_secret_set":
-        case "code_secret_delete":
-          return fix.codeSecrets;
-        case "code_files_list": {
-          const at = String((args && args.path) || "");
-          if (at === "src") {
-            return {
-              path: "src",
-              entries: [{ name: "main.rs", path: "src/main.rs", dir: false }],
-              more: false,
-            };
-          }
-          return {
-            path: "",
-            entries: [
-              { name: "src", path: "src", dir: true },
-              { name: "README.md", path: "README.md", dir: false },
-            ],
-            more: false,
-          };
-        }
-        case "code_file_read": {
-          const file = String((args && args.path) || "");
-          const text = file === "README.md" ? "# Demo\\n" : file.endsWith(".rs") ? "fn main() {}\\n" : "";
-          return { path: file, text, root: "/home/user/GrokHub" };
-        }
-        case "code_file_write":
-          return {
-            path: String((args && args.path) || ""),
-            text: String((args && args.text) || ""),
-            root: String((args && args.root) || "/home/user/GrokHub"),
-          };
         case "get_model_library":
         case "download_models":
         case "remove_library_model":

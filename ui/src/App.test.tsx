@@ -130,11 +130,9 @@ vi.mock("./Journal", () => ({
 vi.mock("./History", () => ({
   History: ({
     onOpen,
-    onOpenCode,
     onDeleted,
   }: {
     onOpen: (id: string) => void;
-    onOpenCode?: () => void;
     onDeleted: (id: string) => void;
   }) => (
     <div>
@@ -144,11 +142,6 @@ vi.mock("./History", () => ({
       <button type="button" onClick={() => onOpen("shell-code")}>
         Open code session
       </button>
-      {onOpenCode && (
-        <button type="button" onClick={onOpenCode}>
-          Open Code tab
-        </button>
-      )}
       <button type="button" onClick={() => onDeleted("shell-gone")}>
         Delete a chat
       </button>
@@ -203,23 +196,6 @@ vi.mock("./Memory", () => ({
     if (memoryThrows.current) throw new Error("Corrupt vector index");
     return <p>Memory page</p>;
   },
-}));
-vi.mock("./Code", () => ({
-  Code: (p: {
-    shown: boolean;
-    onSession?: (id: string) => void;
-    deleted?: { id: string };
-    open?: { id: string; n: number };
-  }) => (
-    <div hidden={!p.shown}>
-      <p>Code page</p>
-      {p.deleted && <p>Code heard deleted {p.deleted.id}</p>}
-      {p.open && <p>Code opened {p.open.id}</p>}
-      <button type="button" onClick={() => p.onSession?.("shell-old")}>
-        Agent window shows shell-old
-      </button>
-    </div>
-  ),
 }));
 vi.mock("./Agents", () => ({
   Agents: ({
@@ -697,33 +673,16 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
   });
 
-  it("a chat the Code tab's agent window has open shows there, not in Chat as a second copy", async () => {
-    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
-    render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "Code" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("History");
-    await userEvent.click(await screen.findByRole("button", { name: "Open old chat" }));
-    expect(view("Code")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("Code page")).toBeVisible();
-    expect(screen.queryByText("Opened shell-old")).not.toBeInTheDocument();
-    // A delete in History reaches the agent window too.
-    await openPage("History");
-    await userEvent.click(screen.getByRole("button", { name: "Delete a chat" }));
-    expect(screen.getByText("Code heard deleted shell-gone")).toBeInTheDocument();
-  });
-
-  it("a Code project session from History opens in the Editor, not Hangout Chat", async () => {
+  it("a chat with a project attached opens from History in Chat", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     api.listChats.mockResolvedValue([
-      { id: "shell-code", title: "Fix the build", created: 1, updated: 2, project: "p1" },
+      { id: "shell-code", title: "Fix the build", created: 1, updated: 2, project: "grokhub" },
     ]);
     render(<App />);
     await openPage("History");
     await userEvent.click(await screen.findByRole("button", { name: "Open code session" }));
-    await waitFor(() => expect(view("Code")).toHaveAttribute("aria-current", "page"));
-    expect(await screen.findByText("Code opened shell-code")).toBeVisible();
-    expect(screen.queryByText("Opened shell-code")).not.toBeInTheDocument();
+    expect(await screen.findByText("Opened shell-code")).toBeVisible();
+    expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
 
   it("Run on a queued job opens Chat in the job's chat and sends its prompt", async () => {
@@ -734,22 +693,6 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText("Chat page: Summarize the logs in shell-t7")).toBeInTheDocument();
     expect(screen.getByText("Sends Summarize the logs")).toBeInTheDocument();
-  });
-
-  it("Running now does not follow the agent window's session, which has its own Tasks panel", async () => {
-    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
-    render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "Code" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("Running now");
-    act(() => {
-      for (const handler of chatHandlers) handler({ conversationId: "shell-old", event: { kind: "text", text: "hi" } });
-    });
-    expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
-    act(() => {
-      for (const handler of chatHandlers) handler({ conversationId: "shell-c7", event: { kind: "text", text: "hi" } });
-    });
-    expect(screen.getByRole("button", { name: "Agents for shell-c7" })).toBeVisible();
   });
 
   it("Running now follows the chat the window last heard from and links back to Chat", async () => {
@@ -1388,7 +1331,7 @@ describe("App", () => {
     }
   });
 
-  it("hides Settings: Code in the command palette until the Code tab has been opened", async () => {
+  it("hides Settings: Code in the command palette until Code in a project has been used", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await screen.findByRole("navigation", { name: "Views" });
@@ -1398,8 +1341,10 @@ describe("App", () => {
     expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
     await userEvent.keyboard("{Escape}");
 
-    await openPage("Code");
-    expect(await screen.findByText("Code page")).toBeInTheDocument();
+    await userEvent.keyboard("{Control>}k{/Control}");
+    paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Code in a project" }));
+    expect(view("Chat")).toHaveAttribute("aria-current", "page");
 
     await userEvent.keyboard("{Control>}k{/Control}");
     paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
