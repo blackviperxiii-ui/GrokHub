@@ -1,0 +1,1 @@
+- Pulse Downloads tidy "Move to Recycle Bin" uses the native trash route with an approve dialog, so Windows no longer hits the shell sandbox; pluralization and forward-slash path normalization included.

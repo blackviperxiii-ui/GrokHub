@@ -95,6 +95,7 @@ pub(crate) async fn pulse_discuss(
 
 /// A card's fix chip: its words in the card's own chat. Nothing runs until sent.
 /// Live offers open the checklist dialog via `pulse_live_open` instead.
+/// Downloads tidy offers use `pulse_tidy_preview` / `pulse_tidy_move`.
 #[tauri::command]
 pub(crate) async fn pulse_offer(
     state: State<'_, ShellState>,
@@ -105,6 +106,30 @@ pub(crate) async fn pulse_offer(
     let dir = state.config_dir.clone();
     let seed = off_main(move || pulse::offer(&dir, &id, index, nyx_core::now_ms())).await??;
     Ok(card_seed(&state, seed))
+}
+
+/// Exact Downloads tidy file list for the approve dialog. Nothing is moved.
+#[tauri::command]
+pub(crate) async fn pulse_tidy_preview(
+    state: State<'_, ShellState>,
+    id: String,
+    index: usize,
+) -> Result<pulse::TidyPreview, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::tidy_preview(&dir, &id, index)).await?
+}
+
+/// After approval: move listed Downloads files via native `pc_tidy_trash`.
+#[tauri::command]
+pub(crate) async fn pulse_tidy_move(
+    state: State<'_, ShellState>,
+    id: String,
+    index: usize,
+) -> Result<crate::pc_files_run::TidyDone, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::tidy_move(&dir, &id, index, nyx_core::now_ms())).await?
 }
 
 /// Open a Live offer's checklist dialog.

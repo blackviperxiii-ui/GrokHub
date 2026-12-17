@@ -2012,9 +2012,22 @@ export interface PulseChip {
   /** `pause` is Pause it on a failing automation's card: it pauses that job. */
   act: "offer" | "discuss" | "ignore" | "remind" | "pause";
   index: number;
-  /** How an offer runs: chat, live checklist, or quiet background. Empty on
-   * non-offer chips. */
-  mode?: "chat" | "live" | "background" | "";
+  /** How an offer runs: chat, live checklist, quiet background, or Downloads
+   * tidy approve-then-Recycle-Bin. Empty on non-offer chips. */
+  mode?: "chat" | "live" | "background" | "tidy" | "";
+}
+
+/** Exact Downloads tidy file list before a Recycle Bin move. */
+export interface PulseTidyPreview {
+  label: string;
+  names: string[];
+  paths: string[];
+}
+
+/** Result of a native Downloads tidy move. */
+export interface PulseTidyDone {
+  moved: number;
+  note: string;
 }
 
 /** Where one step of a live fix stands: the person ticked it, or not yet. */
@@ -2203,9 +2216,20 @@ export function pulseDiscuss(id: string): Promise<PulseSeed> {
 }
 
 /** A card's fix chip: its words in the card's own chat. Nothing runs until sent.
- * Live offers open `pulseLiveOpen` instead. */
+ * Live offers open `pulseLiveOpen` instead. Downloads tidy uses
+ * `pulseTidyPreview` / `pulseTidyMove`. */
 export function pulseOffer(id: string, index: number): Promise<PulseSeed> {
   return invoke<PulseSeed>("pulse_offer", { id, index });
+}
+
+/** Exact Downloads tidy file list for the approve dialog. Nothing is moved. */
+export function pulseTidyPreview(id: string, index: number): Promise<PulseTidyPreview> {
+  return invoke<PulseTidyPreview>("pulse_tidy_preview", { id, index });
+}
+
+/** After approval: move listed Downloads files via native Recycle Bin. */
+export function pulseTidyMove(id: string, index: number): Promise<PulseTidyDone> {
+  return invoke<PulseTidyDone>("pulse_tidy_move", { id, index });
 }
 
 /** Open a Live offer's checklist dialog. */
