@@ -2406,6 +2406,8 @@ fn load_for(
                 let draft = side.launch.as_ref().and_then(|l| l.draft.as_deref());
                 let detail = super::local_warm::start_detail(name.as_deref(), cached, draft);
                 health::log_to(config_dir, "start", detail.as_deref(), Some(ms));
+                // Route metrics: the call that triggered this load reads it once.
+                super::log::note_load_ms(ms);
                 super::local_warm::note_loaded();
                 if let Some(a) = side.launch.clone() {
                     super::local_kv::after_load(
