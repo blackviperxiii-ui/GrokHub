@@ -1,0 +1,1 @@
+- The desktop navigation rail no longer repeats visible tab labels in tooltips; compact navigation and the avatar keep their tooltips.
