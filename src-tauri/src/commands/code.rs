@@ -290,26 +290,6 @@ pub(crate) async fn claude_session_pick(
     }
 }
 
-/// Code tab: the agent window shows this session. It takes the open
-/// project's folder unless it has one already; the answer is its folder.
-/// A session with no saved turns yet started here, so it has a lead.
-#[tauri::command]
-pub(crate) fn code_session_bind(state: State<'_, ShellState>, conversation_id: String) -> String {
-    lead::shown(&state.config_dir, &conversation_id);
-    state
-        .code_sessions
-        .bind(&conversation_id, &workspace(&state))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Code tab: whether the session started in the agent window, so it has a
-/// lead and its plan can be edited there.
-#[tauri::command]
-pub(crate) fn code_session_lead(state: State<'_, ShellState>, conversation_id: String) -> bool {
-    lead::is_lead(&state.config_dir, &conversation_id)
-}
-
 /// Code tab: the session's saved plan, as last shown or as the person
 /// edited it. `None` for a session with no plan.
 #[tauri::command]

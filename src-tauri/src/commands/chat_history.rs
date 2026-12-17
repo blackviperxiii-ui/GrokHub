@@ -1,4 +1,4 @@
-//! Chat attachments, history, tabs, and project-session IPC commands.
+//! Chat attachments, history and tabs IPC commands.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +8,7 @@ use tauri::Manager;
 use tauri::{AppHandle, State};
 
 use crate::{
-    attach, begin_chat_load, chat_tabs, chat_zoom, claude_chat, detach_chat, drop_worker, end_chat,
+    attach, begin_chat_load, chat_tabs, chat_zoom, claude_chat, drop_worker, end_chat,
     end_chat_load, history, model_mods, off_main, set_last_chat, ShellState,
 };
 
@@ -153,7 +153,7 @@ pub(crate) async fn load_chat(
     limit: Option<usize>,
 ) -> Result<history::Transcript, String> {
     let dir = state.config_dir.clone();
-    let ticket = begin_chat_load(&state, &id);
+    let ticket = begin_chat_load(&state);
     let shown =
         off_main(move || history::load(&dir, &id, limit.unwrap_or(history::LOAD_CAP))).await??;
     end_chat_load(&state, ticket, &shown.id);
@@ -177,7 +177,7 @@ pub(crate) async fn get_start_chat(
 ) -> Result<history::Transcript, String> {
     let dir = state.config_dir.clone();
     // Main is never a Code tab session.
-    let ticket = begin_chat_load(&state, "");
+    let ticket = begin_chat_load(&state);
     let shown = off_main(move || {
         let id = chat_tabs::ensure_main(&dir, nyx_core::now_ms())?;
         history::load(&dir, &id, history::LOAD_CAP)
@@ -317,60 +317,6 @@ pub(crate) async fn chat_tab_restore_deleted(
 ) -> Result<chat_tabs::ChatTab, String> {
     let dir = state.config_dir.clone();
     off_main(move || chat_tabs::restore_deleted_tab(&dir, &id)).await?
-}
-
-/// Code tab: live sessions for one project (not archived, not deleted).
-#[tauri::command]
-pub(crate) async fn list_project_sessions(
-    state: State<'_, ShellState>,
-    project: String,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_project_sessions(&dir, &project)).await
-}
-
-/// Code tab: archived sessions for one project.
-#[tauri::command]
-pub(crate) async fn list_archived_project_sessions(
-    state: State<'_, ShellState>,
-    project: String,
-) -> Result<Vec<chat_tabs::ChatTab>, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::list_archived_project_sessions(&dir, &project)).await
-}
-
-/// Code tab: archive one project session in the chat-tab store. The file stays.
-#[tauri::command]
-pub(crate) async fn archive_project_session(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::archive_project_session(&dir, &id, nyx_core::now_ms())).await?
-}
-
-/// Code tab: put an archived project session back on the live list.
-#[tauri::command]
-pub(crate) async fn restore_project_session(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<chat_tabs::ChatTab, String> {
-    let dir = state.config_dir.clone();
-    off_main(move || chat_tabs::restore_project_session(&dir, &id)).await?
-}
-
-/// Code tab: soft-delete the session in chat-tabs (keeping its session dir for Undo)
-/// and detach live runtime handles. Main is refused before anything stops.
-#[tauri::command]
-pub(crate) async fn delete_project_session(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<(), String> {
-    let dir = state.config_dir.clone();
-    let delete_id = id.clone();
-    off_main(move || chat_tabs::delete_project_session(&dir, &delete_id)).await??;
-    detach_chat(&state, &id, false);
-    Ok(())
 }
 
 /// Where History's Delete all is armed; the second click inside its window

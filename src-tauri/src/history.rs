@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nyx_agent::perm::ConfigGuard;
 use nyx_agent::{InputItem, SessionInfo};
-use nyx_core::{ProjectKind, ProjectNode};
+use nyx_core::ProjectNode;
 use serde::Serialize;
 
 /// The shell's conversation ids (`newConversationId` in ui/src/Chat.tsx).
@@ -38,8 +38,8 @@ pub struct ChatRow {
     pub updated: u64,
     /// Pinned with `/pin` or the row's menu: it lists first.
     pub pinned: bool,
-    /// The id of the project (`projects.json`) whose folder the chat works
-    /// in, so History lists it under that project like the cabin does.
+    /// The name of the project folder attached to the chat, for History's
+    /// badge; none for a plain chat.
     pub project: Option<String>,
     /// The permanent Main chat: always pinned, and History offers no pin,
     /// rename or delete for it.
@@ -166,30 +166,19 @@ fn shell_sessions() -> Vec<(ChatRow, SessionInfo)> {
         .filter(|info| info.id.starts_with(PREFIX))
         .map(|info| (row(&info.id, &info.title, info.created), info))
         .collect();
-    marked(found, |info| &info.cwd)
+    marked(found)
 }
 
-/// Marks each row Main, pinned and with its project (from the folder `cwd`
-/// names), then sorts pins first and newest activity first.
-///
-/// Project is set only for conversations the Code agent window bound
-/// (`code_sessions::is_code_marked`). A Hangout New Chat that happens to
-/// share a project cwd stays a Hangout thread — it must not appear as a
-/// Code session.
-fn marked<T>(mut found: Vec<(ChatRow, T)>, cwd: impl Fn(&T) -> &str) -> Vec<(ChatRow, T)> {
+/// Marks each row Main, pinned and with its attached project's name, then
+/// sorts pins first and newest activity first.
+fn marked<T>(mut found: Vec<(ChatRow, T)>) -> Vec<(ChatRow, T)> {
     let config_dir = nyx_agent::perm::config_dir();
     let pins = pinned_ids(&config_dir);
     let main = crate::chat_tabs::main_id(&config_dir);
-    let nodes = crate::projects::load(&config_dir).unwrap_or_default();
-    let home = std::env::var("HOME").ok();
-    for (row, item) in &mut found {
+    for (row, _) in &mut found {
         row.main = main.as_deref() == Some(row.id.as_str());
         row.pinned = row.main || pins.contains(&row.id);
-        row.project = if crate::code_sessions::is_code_marked(&config_dir, &row.id) {
-            project_of(&nodes, cwd(item), home.as_deref())
-        } else {
-            None
-        };
+        row.project = crate::projects::chat::name(&config_dir, &row.id);
     }
     found.sort_by(|(a, _), (b, _)| {
         b.pinned
@@ -209,10 +198,7 @@ pub fn list(config_dir: &Path) -> Vec<ChatRow> {
         .filter(|head| head.id.starts_with(PREFIX))
         .map(|head| (row(&head.id, &head.title, head.created), head))
         .collect();
-    marked(found, |head| &head.cwd)
-        .into_iter()
-        .map(|(row, _)| row)
-        .collect()
+    marked(found).into_iter().map(|(row, _)| row).collect()
 }
 
 /// Every chat as saved, newest activity first, pins left out of the order.
@@ -584,14 +570,6 @@ pub fn forget(
 pub const NO_MESSAGE: &str = "Pick the message to delete.";
 
 /// The project row whose folder is `cwd`, if the list has one.
-fn project_of(nodes: &[ProjectNode], cwd: &str, home: Option<&str>) -> Option<String> {
-    nodes
-        .iter()
-        .find(|n| {
-            n.kind == ProjectKind::Project && crate::projects::same_folder(&n.path, cwd, home)
-        })
-        .map(|n| n.id.clone())
-}
 
 /// The sidebar's folders and projects from `{config}/projects.json`, in file
 /// order; the page builds the tree from `parent`.
@@ -1007,6 +985,7 @@ mod tests {
         AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, ModelClient,
         PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
+    use nyx_core::ProjectKind;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -1844,57 +1823,43 @@ mod tests {
     }
 
     #[test]
-    fn a_hangout_chat_with_a_project_cwd_is_not_a_code_session() {
-        let config = temp_dir("hangout-cwd-cfg");
-        let pier = temp_dir("hangout-cwd-pier");
+    fn a_chat_shows_the_project_attached_to_it_not_the_folder_it_ran_in() {
+        let config = temp_dir("badge-cfg");
+        let pier = temp_dir("badge-pier");
         turn(
-            "shell-hangout-cwd",
+            "shell-badge",
             &config,
             &pier,
             Model::new("Ok.", false),
             "chat while a project is open",
         );
-        crate::projects::save(
-            &config,
-            &[node(
-                "p1",
-                "Pier",
-                ProjectKind::Project,
-                &pier.to_string_lossy(),
-                None,
-            )],
-        )
-        .expect("save projects");
-        let row = list(&config)
-            .into_iter()
-            .find(|r| r.id == "shell-hangout-cwd")
-            .expect("row");
+        let row = |config: &Path| {
+            list(config)
+                .into_iter()
+                .find(|r| r.id == "shell-badge")
+                .expect("row")
+        };
+        assert_eq!(row(&config).project, None);
+        crate::projects::chat::attach(&config, "shell-badge", &pier).expect("attach");
+        let name = pier.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(row(&config).project, Some(name.clone()));
+        let _ = std::fs::remove_dir_all(&pier);
         assert_eq!(
-            row.project, None,
-            "Hangout New Chat must not become a Code session from cwd alone"
+            row(&config).project,
+            Some(name),
+            "a missing folder keeps its badge"
         );
-        crate::code_sessions::mark_for_test(&config, "shell-hangout-cwd");
-        let marked = list(&config)
-            .into_iter()
-            .find(|r| r.id == "shell-hangout-cwd")
-            .expect("marked");
-        assert_eq!(marked.project.as_deref(), Some("p1"));
+        crate::projects::chat::detach(&config, "shell-badge");
+        assert_eq!(row(&config).project, None);
     }
 
     #[test]
-    fn a_project_lists_its_chats_and_pin_moves_a_chat_to_the_top() {
+    fn a_project_tree_loads_and_pin_moves_a_chat_to_the_top() {
         let config = temp_dir("tree-cfg");
-        let (ws_pier, ws_other) = (temp_dir("tree-pier"), temp_dir("tree-other"));
-        for (id, ws, text) in [
-            ("shell-tree-a", &ws_pier, "first in pier"),
-            ("shell-tree-b", &ws_pier, "second in pier"),
-            ("shell-tree-c", &ws_other, "loose chat"),
-        ] {
-            turn(id, &config, ws, Model::new("Ok.", false), text);
+        let ws = temp_dir("tree-ws");
+        for (id, text) in [("shell-tree-a", "first"), ("shell-tree-b", "second")] {
+            turn(id, &config, &ws, Model::new("Ok.", false), text);
         }
-        // Code sessions need the durable mark; cwd alone is Hangout.
-        crate::code_sessions::mark_for_test(&config, "shell-tree-a");
-        crate::code_sessions::mark_for_test(&config, "shell-tree-b");
         crate::projects::save(
             &config,
             &[
@@ -1903,7 +1868,7 @@ mod tests {
                     "p1",
                     "Pier",
                     ProjectKind::Project,
-                    &ws_pier.to_string_lossy(),
+                    &ws.to_string_lossy(),
                     Some("f1"),
                 ),
             ],
@@ -1915,22 +1880,12 @@ mod tests {
             ["Boats", "Pier"]
         );
         assert_eq!(nodes[1].parent.as_deref(), Some("f1"));
+        assert!(list(&config).iter().all(|r| !r.pinned));
+        assert!(toggle_pin(&config, "shell-tree-a").expect("pin"));
         let rows = list(&config);
-        let mut in_pier: Vec<&str> = rows
-            .iter()
-            .filter(|r| r.project.as_deref() == Some("p1"))
-            .map(|r| r.id.as_str())
-            .collect();
-        in_pier.sort();
-        assert_eq!(in_pier, ["shell-tree-a", "shell-tree-b"]);
-        let loose = rows.iter().find(|r| r.id == "shell-tree-c").expect("loose");
-        assert_eq!(loose.project, None);
-        assert!(rows.iter().all(|r| !r.pinned));
-        assert!(toggle_pin(&config, "shell-tree-c").expect("pin"));
-        let rows = list(&config);
-        assert_eq!(rows[0].id, "shell-tree-c");
+        assert_eq!(rows[0].id, "shell-tree-a");
         assert!(rows[0].pinned && rows[1..].iter().all(|r| !r.pinned));
-        assert!(!toggle_pin(&config, "shell-tree-c").expect("unpin"));
+        assert!(!toggle_pin(&config, "shell-tree-a").expect("unpin"));
         assert!(list(&config).iter().all(|r| !r.pinned));
     }
 

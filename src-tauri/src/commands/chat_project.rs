@@ -8,8 +8,6 @@ use tauri::{AppHandle, State};
 use crate::projects::chat::{self, ChatProject};
 use crate::{code_agent, drop_worker, off_main, ShellState};
 
-const CODE_TAB_SESSION: &str =
-    "This chat is a Code tab session, so it already works in its own project.";
 const REPLY_RUNNING: &str = "Wait for the reply to finish, then change the project.";
 
 /// The project attached to the chat, with its branch and changed files, or
@@ -79,12 +77,9 @@ pub(crate) async fn chat_project_detach(
     detach_folder(&state, &conversation_id)
 }
 
-/// Refuses a change while the chat is a Code tab session, or while a reply
-/// runs: swapping the worker would cancel that reply mid-turn.
+/// Refuses a change while a reply runs: swapping the worker would cancel
+/// that reply mid-turn.
 fn may_change(state: &ShellState, conversation_id: &str) -> Result<(), String> {
-    if state.code_sessions.holds(conversation_id) {
-        return Err(CODE_TAB_SESSION.into());
-    }
     let running = state
         .chats
         .lock()
