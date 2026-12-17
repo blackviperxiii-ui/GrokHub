@@ -2487,8 +2487,21 @@ button.md-copy {
 
 /* Push to talk: held, it reads as on. */
 .composer .mic {
+  position: relative;
   min-height: 52px;
   touch-action: none;
+}
+
+/* The mic is still open after a recording: a small dot says so. */
+.mic-on-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  pointer-events: none;
 }
 
 .composer .mic.recording {
