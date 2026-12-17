@@ -24,5 +24,6 @@
 ## Non-obvious
 - A general helper needs an order only in a Chat with a project attached or with boundary routing on (`route::boundary::enabled`); a plain `prompt` keeps working everywhere else. Explore, review, persona and worktree helpers never need one.
 - An order runs on a `Rung`: worker (the cheapest online model with Dynamic on, else `workerModel` or the lead's), worker_high for `size: large` (one effort up), lead for `tier: strong`. A failed run or a report that breaks its contract (`report_defects`) makes `climb` rerun it one rung up, the defects appended to the brief; three rungs at most. `depends_on` and `continue` are carried; nothing waits on them yet.
+- On-device pair (`crates/nyx-agent/src/route/local_pair.rs`): with an on-device lead, a helper whose model is another on-device model (`workerModel`) runs on a worker server beside the loaded model instead of swapping it out. It loads only with room for both plus `MARGIN_MB` (`local_resident::Kind::Worker`), takes turns with the lead (`take_turn`: never both decoding), and goes first at governor Throttle or Unload; then helpers run on the lead and `rows()` says why. `local::runtime_for` is the one entry (`pick`).
 ## See also
 - [nyx-agent](nyx-agent.md), [harness](harness.md)

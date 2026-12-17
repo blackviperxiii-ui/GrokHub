@@ -10,7 +10,8 @@
 //! model never makes a reply wait: the reply starts on the model that runs,
 //! and the bigger one loads once the chat goes quiet. Only one model runs at
 //! a time, because two models on one memory bus lose more than a third of
-//! their speed.
+//! their speed. The one exception is [`super::local_pair`]'s worker, a small
+//! model for helper steps that loads beside this one and takes turns with it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

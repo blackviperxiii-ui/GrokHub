@@ -1320,18 +1320,29 @@ pub fn runtime() -> Option<Arc<dyn LocalRuntime>> {
     runtime_for(None, false)
 }
 
-fn runtime_for(
+pub(crate) fn runtime_for(
     requested_model: Option<&str>,
     allow_loaded_reuse: bool,
 ) -> Option<Arc<dyn LocalRuntime>> {
     if !available() {
         return None;
     }
+    // A helper asking for another on-device model gets the worker beside
+    // the loaded one, or the loaded one itself when the pair is split.
+    let loaded;
+    let (requested_model, allow_loaded_reuse) = match super::local_pair::pick(requested_model) {
+        super::local_pair::Pick::Worker(rt) => return Some(rt),
+        super::local_pair::Pick::Orchestrator(model) => {
+            loaded = model;
+            (Some(loaded.as_str()), true)
+        }
+        super::local_pair::Pick::Usual => (requested_model, allow_loaded_reuse),
+    };
     if let Some(rt) = test_runtime() {
         return Some(rt);
     }
     let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
-    super::local_http::from_global_sidecar(busy)
+    super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
 /// [`runtime`], but only while the model is already loaded (a warmed test
@@ -1350,6 +1361,7 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
     }
     super::local_sidecar::global_endpoint()?;
     super::local_http::from_global_sidecar(super::local_sidecar::busy())
+        .map(super::local_pair::orchestrator)
 }
 
 /// The chat should say [`LOCAL_LOADING_NOTE`]: this turn will cold-start the

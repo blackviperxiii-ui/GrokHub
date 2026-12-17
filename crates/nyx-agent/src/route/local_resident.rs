@@ -41,6 +41,8 @@ pub enum Kind {
     Hearing,
     /// A managed local embedding model slot for semantic recall.
     Embeddings,
+    /// The worker model's server beside the chat server (`local_pair`).
+    Worker,
 }
 
 /// Memory in MB, split by where it sits.
@@ -355,9 +357,12 @@ fn hold_in(holds: &mut Vec<HoldRec>, kind: Kind, mem: Mem, now_ms: u64) -> Hold 
 
 /// A job is running. Keep-warm and prewarm leave the chat model unloaded
 /// meanwhile, so it doesn't take back the room the job needs; a chat
-/// request still loads it.
+/// request still loads it. The worker model sits beside the chat model,
+/// so it is no such job.
 pub fn held() -> bool {
-    holds().iter().any(|h| h.ended_ms.is_none())
+    holds()
+        .iter()
+        .any(|h| h.ended_ms.is_none() && h.kind != Kind::Worker)
 }
 
 /// Room for a `kind` job that needs `need`, held until the [`Hold`] drops.
@@ -476,6 +481,7 @@ fn reason(kind: Kind) -> &'static str {
         Kind::Speech => "made room for the voice",
         Kind::Hearing => "made room for listening",
         Kind::Embeddings => "made room for local embeddings",
+        Kind::Worker => "made room for the worker model",
     }
 }
 

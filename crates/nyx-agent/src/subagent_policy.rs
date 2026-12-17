@@ -241,9 +241,10 @@ pub fn worker_model(
     if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| runs(m)) {
         return pick(m, "worker:setting");
     }
-    // The router never moves an on-device lead's helpers to another model:
-    // one model runs at a time, so another would swap it out mid-turn. A
-    // setting the user chose still wins above.
+    // The router never moves an on-device lead's helpers to another model
+    // on its own: it would swap the lead out mid-turn. A setting the user
+    // chose still wins above, and runs beside the lead as the pair's worker
+    // when there is room (`route::local_pair`).
     if ask.dynamic
         && ask.device_ready
         && !ask.bench.blocks_local()

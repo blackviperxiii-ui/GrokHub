@@ -1018,7 +1018,9 @@ pub fn running(config_dir: &Path, on: bool) -> Running {
     let lines = if !on && live.model.is_none() {
         vec![RUNNING_OFF.to_string()]
     } else {
-        local_live::lines(&live)
+        let mut lines = local_live::lines(&live);
+        lines.extend(nyx_agent::route::local_pair::rows());
+        lines
     };
     Running {
         lines,
