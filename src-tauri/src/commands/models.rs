@@ -236,6 +236,21 @@ pub(crate) async fn reset_reasoning_where_pref(
     .await?
 }
 
+/// Settings → Local AI → choose where long reasoning runs.
+#[tauri::command]
+pub(crate) async fn set_reasoning_where_pref(
+    state: State<'_, ShellState>,
+    choice: String,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::route::prefs::set_reasoning_where_choice(&dir, &choice, nyx_core::now_ms())?;
+        Ok(local_ai::refreshed(&dir))
+    })
+    .await?
+}
+
 /// Settings → Local AI → Use Local AI on this computer.
 #[tauri::command]
 pub(crate) async fn set_local_use(

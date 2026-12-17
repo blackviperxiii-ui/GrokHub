@@ -179,7 +179,7 @@ const PAGE: HomePage = {
 };
 
 function routes() {
-  return { onOpen: vi.fn(), onOpenChat: vi.fn(), onAsk: vi.fn(), onSettings: vi.fn() };
+  return { onOpen: vi.fn(), onOpenChat: vi.fn(), onAsk: vi.fn(), onAskNow: vi.fn(), onSettings: vi.fn() };
 }
 
 const tile = (name: string) => screen.getByRole("listitem", { name });
@@ -266,13 +266,13 @@ describe("Home", () => {
     expect(pc).not.toHaveTextContent("Extra");
     expect(within(pc).getByText("Free for models value")).toHaveClass("tone-warn");
     await userEvent.click(within(pc).getByRole("button", { name: "Tune-up" }));
-    expect(go.onAsk).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
+    expect(go.onAskNow).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
     // A Small empty tile says what it will show and is one tap.
     const squad = tile("Squad");
     expect(squad).toHaveTextContent("Friends online show here");
     expect(within(squad).queryByRole("button", { name: "Find a duo" })).toBeNull();
     await userEvent.click(within(squad).getByRole("button"));
-    expect(go.onAsk).toHaveBeenLastCalledWith("Find a duo tonight");
+    expect(go.onAskNow).toHaveBeenLastCalledWith("Find a duo tonight");
     expect(screen.queryByText(/cabin\b(?! to change)/)).toBeNull();
   });
 
@@ -297,6 +297,7 @@ describe("Home", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(details).toHaveFocus();
     expect(go.onAsk).not.toHaveBeenCalled();
+    expect(go.onAskNow).not.toHaveBeenCalled();
     // A tap on the tile itself opens the same sheet.
     await userEvent.click(within(pc).getByRole("button", { name: "PC Rig: RTX 4070" }));
     expect(await screen.findByRole("dialog", { name: "This PC" })).toBeVisible();
@@ -342,7 +343,7 @@ describe("Home", () => {
     render(<Home {...go} remote />);
     const small = await screen.findByRole("listitem", { name: "PC Rig" });
     await userEvent.click(within(small).getByRole("button", { name: "PC Rig: RTX 4070" }));
-    expect(go.onAsk).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
+    expect(go.onAskNow).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.homePcDetails).not.toHaveBeenCalled();
   });
@@ -522,7 +523,7 @@ describe("Home", () => {
     expect(api.libraryFriends).toHaveBeenCalledTimes(1);
   });
 
-  it("a Playbooks row starts it on a card and puts the ask in the chat box; Clips opens Steam's settings", async () => {
+  it("a Playbooks row starts it on a card and sends the ask; Clips opens Steam's settings", async () => {
     api.getHome.mockResolvedValue({
       ...PAGE,
       slots: [
@@ -559,7 +560,7 @@ describe("Home", () => {
     expect(api.librarySteamSettings).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole("button", { name: "Linux repair" }));
     expect(api.homeRunPlaybook).toHaveBeenCalledWith("linux_repair");
-    await vi.waitFor(() => expect(go.onAsk).toHaveBeenCalledWith("Work on this workboard card: Linux repair"));
+    await vi.waitFor(() => expect(go.onAskNow).toHaveBeenCalledWith("Work on this workboard card: Linux repair"));
     unmount();
     // A paired browser starts nothing on the PC.
     const far = routes();
@@ -686,6 +687,7 @@ describe("Home", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Tidy the board" }));
     expect(go.onOpen).toHaveBeenLastCalledWith("pulse");
     expect(go.onAsk).not.toHaveBeenCalled();
+    expect(go.onAskNow).not.toHaveBeenCalled();
     expect(api.pulseAct).not.toHaveBeenCalled();
   });
 
@@ -705,6 +707,7 @@ describe("Home", () => {
     expect(go.onOpenChat).toHaveBeenCalledWith("shell-a");
     await userEvent.click(screen.getByRole("button", { name: "I can tidy your downloads" }));
     expect(go.onAsk).toHaveBeenCalledWith("tidy my downloads folder");
+    expect(go.onAskNow).not.toHaveBeenCalled();
     expect(api.pulseAct).toHaveBeenCalledWith("i1", "accept");
     await userEvent.click(screen.getByRole("button", { name: /^Memory/ }));
     expect(go.onOpen).toHaveBeenLastCalledWith("memory");
@@ -789,7 +792,7 @@ describe("Home", () => {
     expect(go.onSettings).toHaveBeenCalledWith("personality");
   });
 
-  it("the objectives tile shows a goal follow-up whose Plan it fills the box", async () => {
+  it("the objectives tile shows a goal follow-up whose Plan it sends the prompt", async () => {
     const followUp = {
       id: "g2",
       title: "Elden Ring · Finish",
@@ -805,11 +808,11 @@ describe("Home", () => {
     render(<Home {...go} remote={false} />);
     expect(await screen.findByText(followUp.line)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Plan it" }));
-    expect(go.onAsk).toHaveBeenCalledWith(followUp.prompt);
+    expect(go.onAskNow).toHaveBeenCalledWith(followUp.prompt);
     expect(go.onOpen).not.toHaveBeenCalled();
   });
 
-  it("Home's chip row fills the box or opens a page, and teaches what was picked", async () => {
+  it("Home's chip row sends a complete ask or opens a page, and teaches what was picked", async () => {
     api.getHome.mockResolvedValue(PAGE);
     api.quickChips.mockResolvedValue([
       { id: "pred-1", label: "Plan my day", value: "Plan my day", action: "ask", hint: "You often start here", primary: true },
@@ -820,10 +823,13 @@ describe("Home", () => {
     const row = await screen.findByRole("group", { name: "Suggestions" });
     expect(api.quickChips).toHaveBeenCalledWith("home", undefined, "", undefined);
     await userEvent.click(within(row).getByRole("button", { name: "Plan my day" }));
-    expect(go.onAsk).toHaveBeenCalledWith("Plan my day");
+    expect(go.onAskNow).toHaveBeenCalledWith("Plan my day");
+    expect(go.onAsk).not.toHaveBeenCalled();
     expect(api.chipOutcome).toHaveBeenCalledWith("home", "pred-1", true);
     await userEvent.click(await screen.findByRole("button", { name: "Automations" }));
     expect(go.onOpen).toHaveBeenCalledWith("automations");
+    expect(go.onAskNow).toHaveBeenCalledTimes(1);
+    expect(go.onAsk).not.toHaveBeenCalled();
   });
 
   it("a game's note chip opens the note dialog instead of asking, and Save keeps the note", async () => {
@@ -846,6 +852,7 @@ describe("Home", () => {
     await userEvent.click(within(row).getByRole("button", { name: "Leave a note for Hades next time" }));
     const dialog = await screen.findByRole("dialog", { name: "Note for Hades" });
     expect(go.onAsk).not.toHaveBeenCalled();
+    expect(go.onAskNow).not.toHaveBeenCalled();
     expect(api.chipOutcome).toHaveBeenCalledWith("home", "game:note:7", true);
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Your note" }), "beat Megaera next");
     await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));

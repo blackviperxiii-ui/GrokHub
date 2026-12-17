@@ -925,6 +925,7 @@ export function App() {
               onOpen={openView}
               onOpenChat={openSaved}
               onAsk={ask}
+              onAskNow={askNow}
               onSettings={(section, failure) => {
                 if (failure) notify("error", failure, undefined, "Home");
                 run({ kind: "settings", section });

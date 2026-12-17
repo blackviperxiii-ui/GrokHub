@@ -968,6 +968,11 @@ pub struct LocalAiView {
     /// Saved online/offline preference for long reasoning, when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_where: Option<ReasoningWherePref>,
+    /// Both underlying routes are usable, as in the Chat preflight.
+    pub reasoning_where_available: bool,
+    /// An app-wide mode overrides the choice without forgetting it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_where_suppressed_reason: Option<String>,
 }
 
 /// Saved online/offline preference shown on the Local AI page.
@@ -1449,6 +1454,13 @@ fn view_with(
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
         reasoning_where: reasoning_where_pref(config_dir),
+        reasoning_where_available: crate::local_use::is_on(config_dir)
+            && nyx_agent::route::local::available()
+            && nyx_agent::route::live::online_usable(config_dir),
+        reasoning_where_suppressed_reason: nyx_agent::route::prefs::preference_suppressed_reason(
+            config_dir,
+        )
+        .map(str::to_string),
     }
 }
 

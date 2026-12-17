@@ -18,6 +18,7 @@ const EMPTY: GoalBoard = { today: [], mine: [], suggested: [], season: { label: 
 const FISHING: GoalCard = {
   id: "g1",
   title: "Old School RuneScape · 99 Fishing",
+  editText: "Level 99 Fishing in Old School RuneScape",
   detail: "93 / 99 · 6 levels to 99",
   frac: 0.94,
   plusOne: true,
@@ -155,8 +156,10 @@ describe("Goals", () => {
       .map((b) => b.getAttribute("aria-label"));
     expect(names).toEqual([
       "+1 on Old School RuneScape · 99 Fishing",
+      "Edit: Old School RuneScape · 99 Fishing",
       "Done: Old School RuneScape · 99 Fishing",
       "Drop: Old School RuneScape · 99 Fishing",
+      "Edit: Elden Ring · Finish",
       "Done: Elden Ring · Finish",
       "Drop: Elden Ring · Finish",
     ]);
@@ -215,6 +218,40 @@ describe("Goals", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Say what you want to do first.");
     await userEvent.type(box, "f");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("edits a goal inline with Enter, preserving the displayed progress and id", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING] });
+    const edited = { ...FISHING, title: "Old School RuneScape · Level 98 Fishing",
+      editText: "Level 98 Fishing in Old School RuneScape", detail: "93 / 98 · 5 levels to 98", frac: 93 / 98 };
+    api.goalAct.mockResolvedValue({ board: { ...EMPTY, mine: [edited] } });
+    render(<Goals />);
+    await userEvent.click(await screen.findByRole("button", { name: `Edit: ${FISHING.title}` }));
+    const field = screen.getByRole("textbox", { name: `Edit goal: ${FISHING.title}` });
+    expect(field).toHaveValue(FISHING.editText);
+    expect(field).toHaveFocus();
+    await userEvent.clear(field);
+    await userEvent.type(field, "Level 98 Fishing in Old School RuneScape{Enter}");
+    expect(api.goalAct).toHaveBeenCalledWith([{ act: "edit", id: "g1", text: edited.editText }]);
+    expect(await screen.findByText(edited.detail)).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Edit goal/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps an invalid edit open with the Add note and Escape cancels without writes", async () => {
+    api.getGoals.mockResolvedValue({ ...EMPTY, mine: [FISHING] });
+    api.goalAct.mockResolvedValue({ board: { ...EMPTY, mine: [FISHING] }, note: "Say what you want to do first." });
+    render(<Goals />);
+    await userEvent.click(await screen.findByRole("button", { name: `Edit: ${FISHING.title}` }));
+    const field = screen.getByRole("textbox", { name: /Edit goal/ });
+    await userEvent.clear(field);
+    await userEvent.keyboard("{Enter}");
+    expect(await screen.findByRole("status")).toHaveTextContent("Say what you want to do first.");
+    expect(field).toHaveValue("");
+    expect(screen.getByText(FISHING.detail)).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: /Edit goal/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(api.goalAct).toHaveBeenCalledTimes(1);
   });
 
   it("counts goals in plain words", () => {
