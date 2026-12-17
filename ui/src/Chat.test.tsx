@@ -3342,7 +3342,7 @@ describe("Chat steering", () => {
     await userEvent.type(screen.getByLabelText("Message"), "update the deps{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const id = api.sendChat.mock.calls[0][0];
-    await userEvent.type(screen.getByLabelText("Message"), "btw what is a lockfile{Enter}");
+    await userEvent.type(screen.getByLabelText("Message"), "/btw what is a lockfile{Enter}");
     await waitFor(() =>
       expect(api.sideChat).toHaveBeenCalledWith(id, `${id}~side-1`, "what is a lockfile", "update the deps", ""),
     );
@@ -3361,7 +3361,7 @@ describe("Chat steering", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
-  it("a correction during a reply steers it, and stop stops it", async () => {
+  it("typed words steer the reply without cancellation; Stop stops it", async () => {
     turns();
     api.steerChat.mockResolvedValue(true);
     render(<Chat onOpenSettings={() => {}} />);
@@ -3371,8 +3371,12 @@ describe("Chat steering", () => {
     api.readTurn.mockResolvedValueOnce({ route: "steer", text: "use British spelling", ack: "Added to the reply" });
     await userEvent.type(screen.getByLabelText("Message"), "use British spelling{Enter}");
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "use British spelling"));
-    api.readTurn.mockResolvedValueOnce({ route: "stop", text: "stop", ack: "Stopping" });
-    await userEvent.type(screen.getByLabelText("Message"), "stop{Enter}");
+    // The same path handles Enter; only the explicit Stop control cancels.
+    await userEvent.type(screen.getByLabelText("Message"), "check those tests{Enter}");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "check those tests"));
+    expect(api.readTurn).not.toHaveBeenCalled();
+    expect(api.cancelChat).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Stop" }));
     await waitFor(() => expect(api.cancelChat).toHaveBeenCalledWith(id));
   });
 
@@ -3692,7 +3696,7 @@ describe("Chat steering", () => {
     expect(api.codeSessionPlan).not.toHaveBeenCalled();
   });
 
-  it("Steer button sends a mid-turn interjection without cancelling and labels it Steered", async () => {
+  it("Send button sends a mid-turn interjection without cancelling and labels it Steered", async () => {
     let finish!: () => void;
     api.sendChat.mockImplementationOnce(
       () =>
@@ -3711,9 +3715,11 @@ describe("Chat steering", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
 
     await userEvent.type(box, "focus on tests first");
-    const steerBtn = screen.getByRole("button", { name: "Steer" });
-    expect(steerBtn).toBeVisible();
-    await userEvent.click(steerBtn);
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    expect(sendBtn).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Steer" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+    await userEvent.click(sendBtn);
 
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "focus on tests first"));
     expect(api.cancelChat).not.toHaveBeenCalled();
@@ -3829,7 +3835,7 @@ describe("Chat activity density", () => {
     emit(id, { kind: "text", text: "First answer." });
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
     await userEvent.type(screen.getByLabelText("Message"), "also check tests");
-    await userEvent.click(screen.getByRole("button", { name: "Steer" }));
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(screen.getByText("Steered")).toBeVisible());
     emit(id, { kind: "text", text: "Midway note." });
     emit(id, { kind: "tool", id: "t2", title: "grep_files", status: "completed", detail: "" });

@@ -399,7 +399,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
   });
 
-  it("clears replyTo on steerDirect, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
+  it("clears replyTo on mid-turn Send, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
     // 1. applyEvent recap turn boundary
     const items: Item[] = [
       { kind: "user", text: "turn 1 ask" },
@@ -417,7 +417,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     const firstAsst = afterRecap.find((it) => it.kind === "assistant");
     expect(firstAsst && firstAsst.kind === "assistant" ? firstAsst.text : "").toBe("turn 1 answer");
 
-    // 2. steerDirect clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
+    // 2. mid-turn Send clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
     let finishTurn!: (stop: string) => void;
     api.sendChat.mockImplementationOnce(
       () =>
@@ -462,8 +462,9 @@ describe("Chat quoted replies and emoji reactions", () => {
 
     // Steer mid-turn sends straight through steerChat
     fireEvent.change(input, { target: { value: "change direction" } });
-    const steerBtn = screen.getByRole("button", { name: "Steer" });
-    fireEvent.click(steerBtn);
+    expect(screen.queryByRole("button", { name: "Steer" })).not.toBeInTheDocument();
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    fireEvent.click(sendBtn);
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith("shell-chat-1", "change direction"));
 
     await act(async () => {
