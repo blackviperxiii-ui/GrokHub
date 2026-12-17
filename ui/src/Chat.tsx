@@ -66,6 +66,7 @@ import {
   type Settings,
   type SlashEffect,
   type SlashHit,
+  type Staged,
   type QuickChip,
   type TodoWire,
   type Transcript,
@@ -259,11 +260,8 @@ export type Item =
   | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
-  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
-  | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & {
-      answered?: string;
-      remember?: boolean;
-    })
+  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
+  | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
   /** An approved send waiting out its Undo window. `since` is when the bar
    * appeared, for the countdown. */
   | SendHoldItem
@@ -273,6 +271,27 @@ type Ended = "ended" | "halted";
 
 /** The stop reason of a turn Halt ended (`agent::HALTED`). */
 export const HALTED_STOP = "halted";
+/** The turn stopped to ask how it runs; the answer sends it again. */
+const NEEDS_CONFIRM_STOP = "needs_confirm";
+
+/** A message as it went, so the answer to its ask sends the same one. */
+type AskResend = { text: string; files: Staged[]; as?: SessionMode; quote: ReplyRef | null };
+
+/** Where an ask stands: the answer, once saved; saving; or a failed save. */
+type AskState = { answered?: string; saving?: boolean; failed?: boolean; resend?: AskResend };
+
+const ASK_FAILED = "Couldn't save that choice. Try again.";
+
+/** The newest ask with no answer and no message yet keeps `resend`. */
+function keepResend(items: Item[], resend: AskResend): Item[] {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if ((it.kind === "heavySkillConfirm" || it.kind === "reasoningWhereConfirm") && !it.answered && !it.resend) {
+      return items.map((was, at) => (at === i ? { ...it, resend } : was));
+    }
+  }
+  return items;
+}
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
 /** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
 export const JUMP_TO_LATEST_LABEL = "Jump to latest";
@@ -1474,42 +1493,45 @@ function LogItem({
           {item.answered ? (
             <p className="note">{item.answered}</p>
           ) : (
-            <div className="card-buttons">
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "local_anyway")}
-              >
-                Run locally anyway
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "pick_model")}
-              >
-                Pick another model
-              </button>
-              {item.cloudModel && (
+            <>
+              {item.failed && <p className="note">{ASK_FAILED}</p>}
+              <div className="card-buttons">
                 <button
                   type="button"
-                  className="cta"
-                  disabled={busy}
-                  onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "local_anyway")}
                 >
-                  Use {item.cloudModel} for this run
+                  Run locally anyway
                 </button>
-              )}
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "cancel")}
-              >
-                Cancel
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "pick_model")}
+                >
+                  Pick another model
+                </button>
+                {item.cloudModel && (
+                  <button
+                    type="button"
+                    className="cta"
+                    disabled={busy || item.saving}
+                    onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                  >
+                    Use {item.cloudModel} for this run
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "cancel")}
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
           )}
         </div>
       );
@@ -1528,11 +1550,12 @@ function LogItem({
             <p className="note">{item.answered}</p>
           ) : (
             <>
+              {item.failed && <p className="note">{ASK_FAILED}</p>}
               <label className="card-detail-line plain">
                 <input
                   type="checkbox"
                   checked={Boolean(item.remember)}
-                  disabled={busy}
+                  disabled={busy || item.saving}
                   onChange={() => onToggleReasoningRemember(item)}
                 />{" "}
                 Remember my choice
@@ -1541,7 +1564,7 @@ function LogItem({
                 <button
                   type="button"
                   className="cta"
-                  disabled={busy}
+                  disabled={busy || item.saving}
                   onClick={() => onAnswerReasoningWhere(item, "online")}
                 >
                   Online
@@ -1549,7 +1572,7 @@ function LogItem({
                 <button
                   type="button"
                   className="quiet"
-                  disabled={busy}
+                  disabled={busy || item.saving}
                   onClick={() => onAnswerReasoningWhere(item, "offline")}
                 >
                   Offline
@@ -1557,7 +1580,7 @@ function LogItem({
                 <button
                   type="button"
                   className="quiet"
-                  disabled={busy}
+                  disabled={busy || item.saving}
                   onClick={() => onAnswerReasoningWhere(item, "cancel")}
                 >
                   Cancel
@@ -2030,6 +2053,8 @@ function ChatInner({
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
+  /** The last message an ask stopped, for an answer that comes before its card has it. */
+  const askBack = useRef<AskResend | null>(null);
   /** What of a line held for after the reply the person didn't give the
    * window (a resume block that came while a reply ran, a told side answer),
    * by line, for when Stop puts it back in the box. */
@@ -3300,6 +3325,11 @@ function ChatInner({
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
     if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
+    if (!moved && stop === NEEDS_CONFIRM_STOP) {
+      const resend = { text, files, as: runs, quote: activeReply };
+      askBack.current = resend;
+      setItems((now) => keepResend(now, resend));
+    }
     // The reply ended well: a line it couldn't take goes next. Halt, Stop or
     // a failure sends nothing more; what was held goes back in the box.
     const waiting = afterReply.current;
@@ -3412,6 +3442,39 @@ function ChatInner({
     setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
   }
 
+  /** Sets fields on the ask `id`. */
+  function markAsk(id: string, patch: AskState) {
+    setItems((now) =>
+      now.map((it) =>
+        (it.kind === "heavySkillConfirm" || it.kind === "reasoningWhereConfirm") && it.id === id
+          ? { ...it, ...patch }
+          : it,
+      ),
+    );
+  }
+
+  /** Saves an ask's answer, labels it once saved, then sends its message
+   * again as it first went: the same files, quote and run mode. A failed
+   * save leaves the buttons with a plain note. */
+  async function settleAsk(
+    item: Extract<Item, { kind: "heavySkillConfirm" | "reasoningWhereConfirm" }>,
+    label: string,
+    save: () => Promise<boolean>,
+  ) {
+    markAsk(item.id, { saving: true, failed: false });
+    const shouldSend = await save().catch(() => null);
+    if (shouldSend === null) {
+      markAsk(item.id, { saving: false, failed: true });
+      return;
+    }
+    markAsk(item.id, { saving: false, answered: label });
+    if (!shouldSend) return;
+    const back = item.resend ?? askBack.current;
+    askBack.current = null;
+    if (back) await deliver(back.text, back.files, false, back.as, true, undefined, back.quote);
+    else await deliver(item.prompt, [], false, undefined, true);
+  }
+
   async function answerHeavySkill(
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
@@ -3424,22 +3487,12 @@ function ChatInner({
           : choice === "pick_model"
             ? "Opening model settings."
             : "Cancelled.";
-    setItems((now) =>
-      now.map((it) => (it.kind === "heavySkillConfirm" && it.id === item.id ? { ...it, answered: label } : it)),
-    );
-    if (choice === "cancel") return;
-    if (choice === "pick_model") {
-      onOpenSettings?.();
+    if (choice === "cancel" || choice === "pick_model") {
+      markAsk(item.id, { answered: label });
+      if (choice === "pick_model") onOpenSettings?.();
       return;
     }
-    try {
-      const shouldSend = await answerHeavySkillConfirm(conversationId, choice, item.cloudModel);
-      if (shouldSend) {
-        await deliver(item.prompt, [], false, undefined, true);
-      }
-    } catch (err) {
-      setError(String(err));
-    }
+    await settleAsk(item, label, () => answerHeavySkillConfirm(conversationId, choice, item.cloudModel));
   }
 
   function toggleReasoningRemember(item: Extract<Item, { kind: "reasoningWhereConfirm" }>) {
@@ -3467,20 +3520,11 @@ function ChatInner({
             ? "Using offline, and remembering."
             : "Using offline for this ask."
           : "Cancelled.";
-    setItems((now) =>
-      now.map((it) =>
-        it.kind === "reasoningWhereConfirm" && it.id === item.id ? { ...it, answered: label } : it,
-      ),
-    );
-    if (choice === "cancel") return;
-    try {
-      const shouldSend = await answerReasoningWhereConfirm(conversationId, choice, remember);
-      if (shouldSend) {
-        await deliver(item.prompt, [], false, undefined, true);
-      }
-    } catch (err) {
-      setError(String(err));
+    if (choice === "cancel") {
+      markAsk(item.id, { answered: label });
+      return;
     }
+    await settleAsk(item, label, () => answerReasoningWhereConfirm(conversationId, choice, remember));
   }
 
   async function answerCard(item: ElicitItem, action: ElicitAction, value: string, field?: string) {

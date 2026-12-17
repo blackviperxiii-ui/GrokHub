@@ -78,10 +78,10 @@ async function startTurn(user: ReturnType<typeof userEvent.setup>, prompt: strin
   return api.sentTo[api.sentTo.length - 1];
 }
 
-async function finishTurn(conversationId: string, stop = "end_turn") {
+async function finishTurn(conversationId: string, stop = "end_turn", returns: string = conversationId) {
   emit(conversationId, { kind: "done", stop });
   await act(async () => {
-    api.resolveTurn?.(conversationId);
+    api.resolveTurn?.(returns);
     api.resolveTurn = null;
   });
 }
@@ -170,5 +170,47 @@ describe("reasoning where confirm card", () => {
     });
     expect(screen.getByText("Using offline, and remembering.")).toBeInTheDocument();
     await finishTurn(convId);
+  });
+
+  it("the answer sends the message as it first went, not the ask's copy", async () => {
+    const user = userEvent.setup();
+    render(<Chat onOpenSettings={() => {}} />);
+    const convId = await startTurn(user, "Compare three sorting algorithms");
+
+    emit(convId, {
+      kind: "reasoningWhereConfirm",
+      id: "rw-4",
+      prompt: "Earlier note\n\nCompare three sorting algorithms",
+    });
+    await finishTurn(convId, "needs_confirm", "needs_confirm");
+
+    const online = await screen.findByRole("button", { name: "Online" });
+    await waitFor(() => expect(online).not.toBeDisabled());
+    await user.click(online);
+
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1]).toEqual([convId, "Compare three sorting algorithms", undefined]);
+    expect(screen.getByText("Using online for this ask.")).toBeInTheDocument();
+    await finishTurn(convId);
+  });
+
+  it("a failed save keeps the buttons with a plain note and sends nothing", async () => {
+    api.answerReasoningWhereConfirm.mockRejectedValue(new Error("disk full"));
+    const user = userEvent.setup();
+    render(<Chat onOpenSettings={() => {}} />);
+    const convId = await startTurn(user, "Plan a migration from REST to gRPC");
+
+    emit(convId, { kind: "reasoningWhereConfirm", id: "rw-5", prompt: "Plan a migration from REST to gRPC" });
+    await finishTurn(convId, "needs_confirm", "needs_confirm");
+
+    const online = await screen.findByRole("button", { name: "Online" });
+    await waitFor(() => expect(online).not.toBeDisabled());
+    await user.click(online);
+
+    expect(await screen.findByText("Couldn't save that choice. Try again.")).toBeInTheDocument();
+    expect(screen.queryByText("Using online for this ask.")).not.toBeInTheDocument();
+    expect(screen.queryByText(/disk full/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Online" })).not.toBeDisabled();
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 });

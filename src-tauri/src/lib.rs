@@ -1429,9 +1429,12 @@ pub(crate) async fn chat_turn(
     // Kept with the chat when some of the message isn't the person's, so it
     // reads no more than this when it is sent again.
     turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;
-    let files = state.trays.take(&conversation_id, &attachments)?;
+    // Only a message the person typed stops to ask where it runs. A queued
+    // card or an automation has nobody to answer, so it takes the router's
+    // default.
+    let asks = !typed.as_str().trim().is_empty();
     let own_folder = own_folder(state, &conversation_id);
-    if files.is_empty() {
+    if attachments.is_empty() {
         let bench_cwd = own_folder
             .clone()
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace))
@@ -1463,8 +1466,6 @@ pub(crate) async fn chat_turn(
         }
     }
     let asked = text.clone();
-    // A card's chat shows Stop on its card while this turn runs.
-    card_chat::turn_began(&conversation_id);
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     // A session the agent window started, while it shows it, has a lead: it
     // works its task list from the first message, with nothing to approve.
@@ -1486,7 +1487,7 @@ pub(crate) async fn chat_turn(
         code_agent::bind(&state.config_dir, &conversation_id, coding);
     }
     nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
-    if coding {
+    if coding && asks {
         let work = own_folder
             .clone()
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
@@ -1525,11 +1526,16 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
-    if let Some(pf) = nyx_agent::route::live::reasoning_where_preflight(
-        &state.config_dir,
-        &conversation_id,
-        &text,
-    ) {
+    if let Some(pf) = asks
+        .then(|| {
+            nyx_agent::route::live::reasoning_where_preflight(
+                &state.config_dir,
+                &conversation_id,
+                &text,
+            )
+        })
+        .flatten()
+    {
         let confirm_ev = agent::UiEvent::ReasoningWhereConfirm {
             id: format!("reason-{}", nyx_core::now_ms()),
             prompt: pf.prompt,
@@ -1554,6 +1560,11 @@ pub(crate) async fn chat_turn(
         );
         return Ok(stop);
     }
+    // The files leave the tray only once no ask stopped the turn, so the
+    // answer's re-send still finds them.
+    let files = state.trays.take(&conversation_id, &attachments)?;
+    // A card's chat shows Stop on its card while this turn runs.
+    card_chat::turn_began(&conversation_id);
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
     let scratch = nyx_agent::scratch::is_scratch(&conversation_id);
@@ -6218,6 +6229,36 @@ mod command_tests {
                 "typed: turns::typed_of(config_dir, &conversation_id, &text, &untyped),"
             )),
             "{web}"
+        );
+    }
+
+    /// A queued card's turn is untyped, so it never stops on the online or
+    /// offline ask (or the heavy skill one) and never holds the queue. A
+    /// typed ask that stops keeps its files in the tray for the answer's
+    /// re-send, and stops before its card shows as running. A source check:
+    /// the turn needs the running app.
+    #[test]
+    fn only_typed_turns_ask_and_an_ask_keeps_files_and_the_card_free() {
+        let src = super::all_command_sources();
+        let turn = item_after(&src, "pub(crate) async fn chat_turn(");
+        let at = |code: &str| {
+            turn.find(&squeeze(code))
+                .unwrap_or_else(|| panic!("chat_turn has {code}: {turn}"))
+        };
+        let asks = at("let asks = !typed.as_str().trim().is_empty();");
+        let heavy = at("if coding && asks {");
+        let reason = at("if let Some(pf) = asks .then(|| {");
+        assert!(asks < heavy && heavy < reason, "{turn}");
+        let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
+        let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
+        let began = at("card_chat::turn_began(&conversation_id);");
+        let runs = at("session.prompt_typed(");
+        assert!(last_ask < take && take < began && began < runs, "{turn}");
+        assert_eq!(turn.matches("state.trays.take(").count(), 1, "{turn}");
+        let queued = item_after(&src, "fn start_card_queue(");
+        assert!(
+            queued.contains(&squeeze("typed: nyx_core::Typed::nothing(),")),
+            "{queued}"
         );
     }
 
