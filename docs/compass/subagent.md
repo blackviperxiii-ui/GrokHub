@@ -11,6 +11,7 @@
 - `crates/nyx-agent/src/work_order.rs`: `WorkOrder`, `parse`, `missing`, `schema`, `render` (the helper's whole task), `Check::gate`, `result_block`.
 - `crates/nyx-agent/src/judge.rs`: `order_rubric` and `bind_rubric` turn an order's `judge` checks into the done list the independent judge grades the helper against.
 - `crates/nyx-agent/src/subagent.rs`: `spawn_schema`, `parse_spec`, `spawn`, `run_job` (appends the result block), `status_kind`, `format_result`.
+- `crates/nyx-agent/src/subagent_policy.rs`: `worker_model` (rules `worker:strong`, `worker:cheap`), `Rung`, `effort_up`, `effort_menu`. `crates/nyx-agent/src/route/live.rs`: `EffortFloor`.
 - `crates/nyx-agent/src/code_guard.rs`: `set_project_chat` / `is_project_chat`, set by `bind_project` in `src-tauri/src/code_agent.rs`.
 ## Change recipe
 - New acceptance kind: add a `Check` variant, map it in `Check::gate` to a `nyx_core::workflow::Gate`, give it a `line`, and list it in `schema`.
@@ -22,6 +23,6 @@
 - The result ends with one `result block: {json}` line: status (done | partial | failed | stopped), task_id, report {format, max_words, words, ok} and the acceptance gates, for the judge and later orchestrator cards.
 ## Non-obvious
 - A general helper needs an order only in a Chat with a project attached or with boundary routing on (`route::boundary::enabled`); a plain `prompt` keeps working everywhere else. Explore, review, persona and worktree helpers never need one.
-- `size`, `tier`, `depends_on` and `continue` are parsed and carried; nothing routes or waits on them yet.
+- An order runs on a `Rung`: worker (the cheapest online model with Dynamic on, else `workerModel` or the lead's), worker_high for `size: large` (one effort up), lead for `tier: strong`. A failed run or a report that breaks its contract (`report_defects`) makes `climb` rerun it one rung up, the defects appended to the brief; three rungs at most. `depends_on` and `continue` are carried; nothing waits on them yet.
 ## See also
 - [nyx-agent](nyx-agent.md), [harness](harness.md)

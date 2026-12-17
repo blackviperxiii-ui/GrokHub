@@ -290,6 +290,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         work: None,
         review: None,
         order: None,
+        ladder: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -512,6 +513,7 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         work: None,
         review: None,
         order: None,
+        ladder: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -707,6 +709,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     let loaded = crate::route::local_sidecar::loaded()
         .and_then(|l| crate::route::local_swap::catalog_for(&l.model))
         .map(|m| m.id);
+    let rung = spec.order.as_ref().map(crate::subagent_policy::Rung::start);
     let worker = crate::subagent_policy::worker_model(
         &cfg_dir,
         &crate::subagent_policy::WorkerAsk {
@@ -720,6 +723,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
                 || nyx_core::offline::enabled(),
             loaded,
             bench: &bench,
+            rung,
         },
         &reg,
         &profiles,
@@ -856,6 +860,23 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             format!("{prefix}{prompt}")
         }
     };
+    let ladder = rung.map(|rung| Ladder {
+        rung,
+        brief: prompt.clone(),
+        lead_model: call.model.to_string(),
+        lead_effort: call.effort.map(str::to_string),
+        lead_class: crate::route::live::current_class(),
+        floor: (rung == crate::subagent_policy::Rung::WorkerHigh)
+            .then(|| {
+                let menu = crate::subagent_policy::effort_menu(&reg, &profiles, &child_model);
+                crate::subagent_policy::effort_up(None, &menu)
+            })
+            .flatten(),
+    });
+    let class = match &ladder {
+        Some(l) if l.rung == crate::subagent_policy::Rung::Lead => Some(l.lead_class),
+        _ => child_class(crate::route::live::current_class(), briefed),
+    };
     let job = ChildJob {
         client: Arc::clone(&client),
         permits: call
@@ -893,11 +914,12 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         origin: crate::harness::current_origin(),
         fork,
         config: crate::perm::pinned_config(),
-        class: child_class(crate::route::live::current_class(), briefed),
+        class,
         ticket,
         work: job_work,
         review,
         order: spec.order,
+        ladder,
     };
     if spec.background {
         thread::spawn(move || run_job(job, None));
@@ -1054,6 +1076,113 @@ struct ChildJob {
     /// A review helper's run, ended when the helper does.
     review: Option<crate::review::Run>,
     order: Option<crate::work_order::WorkOrder>,
+    ladder: Option<Ladder>,
+}
+
+/// A work order's model ladder: the rung its helper is on, and what the
+/// lead's rung runs with.
+struct Ladder {
+    rung: crate::subagent_policy::Rung,
+    /// The order's brief as first sent; a climb adds what failed to it.
+    brief: String,
+    lead_model: String,
+    lead_effort: Option<String>,
+    lead_class: &'static str,
+    /// The worker-high rung's effort floor.
+    floor: Option<&'static str>,
+}
+
+/// "rung 2 of 3", then the router's reason, for a helper's row.
+fn rung_why(rung: u8, why: &str) -> String {
+    let rung = format!("rung {rung} of {}", crate::subagent_policy::RUNGS);
+    if why.trim().is_empty() {
+        rung
+    } else {
+        format!("{rung} · {why}")
+    }
+}
+
+/// What a work order's run failed: the run itself when it ended failed,
+/// else its report contract. A partial or stopped run climbs nothing.
+fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<String> {
+    match status_kind(&done.stop) {
+        "failed" => vec![format!("the run ended {}", status_line(&done.stop))],
+        "done" => crate::work_order::report_defects(order, &done.said),
+        _ => Vec::new(),
+    }
+}
+
+/// Run a failed work order again one rung up, until it passes or the lead's
+/// rung fails too: the worker one effort up, then the lead's own model,
+/// effort and class. Each try is told what the last one failed, and their
+/// tokens add up.
+fn climb(job: &mut ChildJob, mut done: ChildDone, tx: &Option<Sender<ChildNote>>) -> ChildDone {
+    use crate::subagent_policy::Rung;
+    loop {
+        let defects = job
+            .order
+            .as_ref()
+            .map(|order| order_defects(order, &done))
+            .unwrap_or_default();
+        if defects.is_empty() || job.cancel.is_cancelled() {
+            return done;
+        }
+        let Some(ladder) = job.ladder.as_mut() else {
+            return done;
+        };
+        let Some(next) = ladder.rung.next() else {
+            return done;
+        };
+        ladder.rung = next;
+        match next {
+            Rung::WorkerHigh => {
+                let last = job
+                    .tasks
+                    .progress(&job.agent_id)
+                    .map(|p| p.effort)
+                    .filter(|e| !e.is_empty());
+                let cfg = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
+                let (reg, profiles) = crate::route::live::snapshot(&cfg);
+                let menu = crate::subagent_policy::effort_menu(&reg, &profiles, &job.model);
+                ladder.floor = crate::subagent_policy::effort_up(last.as_deref(), &menu);
+                if let Some(floor) = ladder.floor {
+                    job.effort = Some(floor.to_string());
+                }
+            }
+            Rung::Lead => {
+                ladder.floor = None;
+                job.model = ladder.lead_model.clone();
+                job.effort = ladder.lead_effort.clone();
+                job.class = Some(ladder.lead_class);
+            }
+            Rung::Worker => {}
+        }
+        let failed = defects
+            .iter()
+            .map(|d| format!("- {d}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        job.prompt = format!(
+            "{}\n\nThe last try at this order failed:\n{failed}\nFix that and finish the order.",
+            ladder.brief
+        );
+        let pick = crate::subagent_policy::WorkerPick {
+            model: job.model.clone(),
+            rule: next.rule(),
+        };
+        crate::subagent_policy::log_worker(&job.parent_session, &pick);
+        job.tasks.note_route(
+            &job.agent_id,
+            &crate::route::live::RouteSeen {
+                model: job.model.clone(),
+                effort: job.effort.clone().unwrap_or_default(),
+                why: rung_why(next.number(), ""),
+            },
+        );
+        let mut again = run_child_retrying(job, tx);
+        again.usage.add(&done.usage);
+        done = again;
+    }
 }
 
 struct ChildDone {
@@ -1102,7 +1231,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let _rubric = job.order.as_ref().map(|order| {
         crate::judge::bind_rubric(&job.conversation_id, crate::judge::order_rubric(order))
     });
-    let mut done = run_child_retrying(&job, &tx);
+    let done = run_child_retrying(&job, &tx);
+    // A work order that failed a check runs again one rung up.
+    let mut done = climb(&mut job, done, &tx);
     // The language servers the helper started end with it, before its
     // worktree is sealed or removed.
     crate::tools::lsp::shutdown_session(&job.conversation_id);
@@ -1262,8 +1393,23 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     let _route = {
         let hub = Arc::clone(&job.tasks);
         let id = agent_id.clone();
-        crate::route::live::RouteWatch::enter(Box::new(move |seen| hub.note_route(&id, seen)))
+        let rung = job.ladder.as_ref().map(|l| l.rung.number());
+        crate::route::live::RouteWatch::enter(Box::new(move |seen| match rung {
+            Some(rung) => hub.note_route(
+                &id,
+                &crate::route::live::RouteSeen {
+                    why: rung_why(rung, &seen.why),
+                    ..seen.clone()
+                },
+            ),
+            None => hub.note_route(&id, seen),
+        }))
     };
+    let _floor = job
+        .ladder
+        .as_ref()
+        .and_then(|l| l.floor)
+        .map(crate::route::live::EffortFloor::enter);
     let _fork = job
         .fork
         .as_ref()
@@ -7374,6 +7520,155 @@ mod tests {
             "{:?}",
             r.online
         );
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One work order's helper runs: (model, effort, task text) of each
+    /// child request, and the lead's read of the result.
+    type OrderRuns = (Vec<(String, Option<String>, String)>, String);
+
+    /// A lead sends one work order; the helper's `n`th try answers
+    /// `answer(n)`.
+    fn order_run(
+        dir: &Path,
+        cfg: &Path,
+        tag: &str,
+        size: &str,
+        tier: &str,
+        answer: fn(usize) -> &'static str,
+    ) -> OrderRuns {
+        let sid = session(tag);
+        let parent = sid.clone();
+        let order = json!({
+            "type": "general",
+            "work_order": {
+                "goal": "count the files",
+                "target": {"reads": ["src"]},
+                "acceptance": [{"kind": "file", "path": "src"}],
+                "report": {"format": "json"},
+                "size": size,
+                "tier": tier,
+            }
+        })
+        .to_string();
+        let seen: Arc<Mutex<OrderRuns>> = Arc::default();
+        let rec = Arc::clone(&seen);
+        let client = fake(&sid, move |req, _cancel, n| {
+            let mut g = rec.lock().unwrap();
+            if depth_of(&parent, &req.conversation_id) == 0 {
+                if n > 0 {
+                    g.1 = format!("{:?}", req.input);
+                }
+                return if n == 0 {
+                    one("o1", "spawn_subagent", &order)
+                } else {
+                    Ok(text_turn("parent done", Usage::default()))
+                };
+            }
+            let tries = g.0.len();
+            g.0.push((
+                req.model.clone(),
+                req.effort.clone(),
+                format!("{:?}", req.input),
+            ));
+            Ok(text_turn(answer(tries), Usage::default()))
+        });
+        let _cfg_guard = crate::perm::ConfigGuard::set(cfg);
+        crate::subagent_policy::DEVICE_READY.with(|d| d.set(Some(false)));
+        let _ = run_parent(
+            &client,
+            dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        crate::subagent_policy::DEVICE_READY.with(|d| d.set(None));
+        seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_failed_order_climbs_worker_then_worker_high_then_lead() {
+        use nyx_core::model_registry::store::save_registry;
+        use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
+        let dir = scratch("ladder");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut reg = Registry::default();
+        let mut meta = ModelMeta::bare("grok-4-fast");
+        meta.tool_calling = Some(true);
+        meta.card.caps.code = Some(80);
+        meta.card.caps.chat = Some(80);
+        meta.efforts = Some(vec!["low".into(), "medium".into(), "high".into()]);
+        reg.models.insert(
+            "grok-4-fast".into(),
+            ModelRecord {
+                meta,
+                sources: vec![SourceKind::XaiApi],
+                state: ModelState::Live,
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&cfg, &reg).unwrap();
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let models =
+            |runs: &OrderRuns| -> Vec<String> { runs.0.iter().map(|(m, ..)| m.clone()).collect() };
+        let efforts = |runs: &OrderRuns| -> Vec<Option<String>> {
+            runs.0.iter().map(|(_, e, _)| e.clone()).collect()
+        };
+
+        // A small order runs on the cheap lane, not the lead, and a report
+        // that passes ends it on the first rung.
+        let runs = order_run(&dir, &cfg, "ladder-pass", "small", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast"]);
+
+        // A failed check climbs one rung per try: the worker one effort up,
+        // then the lead's own model. There is no fourth try.
+        let runs = order_run(&dir, &cfg, "ladder-fail", "small", "inherit", |_| {
+            "three files"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast", "grok-4.7"]);
+        assert_eq!(efforts(&runs)[1].as_deref(), Some("high"));
+        for (_, _, told) in &runs.0[1..] {
+            assert!(
+                told.contains("The last try at this order failed:\\n- the report is not valid JSON\\nFix that and finish the order."),
+                "{told}"
+            );
+        }
+        assert!(!runs.0[0].2.contains("The last try"), "{}", runs.0[0].2);
+
+        // It stops climbing as soon as a rung passes.
+        let runs = order_run(&dir, &cfg, "ladder-second", "small", "inherit", |n| {
+            if n == 0 {
+                "three files"
+            } else {
+                "{\"files\": 3}"
+            }
+        });
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast"]);
+
+        // A large order starts one effort up; a strong one on the lead.
+        let runs = order_run(&dir, &cfg, "ladder-large", "large", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast"]);
+        assert_eq!(efforts(&runs)[0].as_deref(), Some("high"));
+        let runs = order_run(&dir, &cfg, "ladder-strong", "small", "strong", |_| {
+            "three files"
+        });
+        assert_eq!(models(&runs), ["grok-4.7"]);
+
+        // Dynamic off, the order runs on the lead's model.
+        crate::route::local_task::set_dynamic(&cfg, false).unwrap();
+        let runs = order_run(&dir, &cfg, "ladder-off", "small", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4.7"]);
         crate::route::local_task::set_dynamic(&cfg, true).unwrap();
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
