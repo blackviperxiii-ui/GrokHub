@@ -657,11 +657,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let ctl = Arc::new(Control::default());
     let done = rd::partial_bytes(&rd::bin_dir(&config_dir), &manifest.asset).unwrap_or(0);
     claim_engine_job(state(), &manifest, &ctl, done)?;
-    let event_state = if upgrade {
-        "ready"
-    } else {
-        "downloading"
-    };
+    let event_state = if upgrade { "ready" } else { "downloading" };
     let _ = app.emit(
         ENGINE_EVENT,
         EngineEvent {
