@@ -9,9 +9,12 @@ export interface ChatProject {
   /** Files changed and not yet committed. */
   dirty: number;
   isRepo: boolean;
+  /** Still attached, but the folder isn't on disk (unplugged, renamed, moved). */
+  missing: boolean;
 }
 
-/** The project attached to this chat, or null when it has none. */
+/** The project attached to this chat (marked missing when its folder is gone),
+ * or null when it has none. Rejects when the chat's project can't be read. */
 export function chatProjectGet(conversationId: string): Promise<ChatProject | null> {
   return call<ChatProject | null>("chat_project_get", { conversationId });
 }

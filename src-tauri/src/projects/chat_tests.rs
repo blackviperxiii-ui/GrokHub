@@ -76,11 +76,37 @@ fn a_folder_deleted_since_or_a_bad_id_attaches_nothing() {
     let config = root.join("config");
     let work = root.join("later-gone");
     std::fs::create_dir_all(&work).unwrap();
-    attach(&config, "chat-gone", &work).unwrap();
+    let kept = attach(&config, "chat-gone", &work).unwrap();
     std::fs::remove_dir_all(&work).unwrap();
     assert_eq!(folder(&config, "chat-gone"), None);
+    // Still attached: the chip and header say it's missing, path kept.
+    assert_eq!(
+        attached(&config, "chat-gone"),
+        Ok(Some(Attached::Missing(kept.clone())))
+    );
+    let seen = shown(&Attached::Missing(kept.clone()));
+    assert!(seen.missing);
+    assert_eq!(seen.name, "later-gone");
+    assert_eq!(seen.path, kept.to_string_lossy());
     assert!(attach(&config, "chat-gone", &work).is_err());
     assert!(attach(&config, "../escape", &root).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_project_file_that_cant_be_read_is_an_error_not_no_project() {
+    let root = temp("unreadable");
+    let config = root.join("config");
+    assert_eq!(attached(&config, "chat-none"), Ok(None));
+    // A directory where the file should be: the read fails.
+    let path = config
+        .join("sessions")
+        .join("chat-unreadable")
+        .join(PROJECT_FILE);
+    std::fs::create_dir_all(&path).unwrap();
+    let err = attached(&config, "chat-unreadable").unwrap_err();
+    assert!(err.starts_with(READ_FAILED), "{err}");
+    assert_eq!(folder(&config, "chat-unreadable"), None);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -91,6 +117,8 @@ fn the_header_shows_the_branch_and_the_changed_files() {
     std::fs::write(work.join("a.txt"), "one").unwrap();
     std::fs::write(work.join("b.txt"), "two").unwrap();
     let seen = status(&work);
+    assert!(!seen.missing);
+    assert_eq!(seen, shown(&Attached::Here(work.clone())));
     assert_eq!(seen.name, "demo-repo");
     assert_eq!(seen.branch.as_deref(), Some("feature-x"));
     assert_eq!(seen.dirty, 2);
