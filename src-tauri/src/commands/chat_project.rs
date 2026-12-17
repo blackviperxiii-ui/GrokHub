@@ -12,14 +12,16 @@ const CODE_TAB_SESSION: &str =
     "This chat is a Code tab session, so it already works in its own project.";
 const REPLY_RUNNING: &str = "Wait for the reply to finish, then change the project.";
 
-/// The project attached to the chat, with its branch and changed files.
+/// The project attached to the chat, with its branch and changed files, or
+/// marked missing when its folder isn't on disk any more.
 #[tauri::command]
 pub(crate) async fn chat_project_get(
     state: State<'_, ShellState>,
     conversation_id: String,
 ) -> Result<Option<ChatProject>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || chat::folder(&dir, &conversation_id).map(|f| chat::status(&f))).await
+    off_main(move || chat::attached(&dir, &conversation_id).map(|a| a.as_ref().map(chat::shown)))
+        .await?
 }
 
 /// Attaches a folder from the project list (or any folder) to the chat.

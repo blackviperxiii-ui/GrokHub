@@ -37,10 +37,22 @@
   text-align: left;
 }
 
+.chat-project-btn.missing {
+  color: var(--warn-text, inherit);
+}
+
+.chat-project-menu-note:disabled {
+  opacity: 0.75;
+  font-size: 0.85rem;
+}
+
 .chat-project-error {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   white-space: nowrap;
 }
 
@@ -56,6 +68,22 @@
 .chat-project-name {
   font-weight: 600;
   color: var(--text, inherit);
+}
+
+.chat-project-head.warn {
+  color: var(--warn-text, inherit);
+}
+
+.chat-project-head.warn .chat-project-name {
+  color: inherit;
+}
+
+.chat-project-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, monospace);
 }
 
 .chat-project-branch {
