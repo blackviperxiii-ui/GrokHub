@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rand_token::random_token;
+pub(crate) use rand_token::random_token;
 
 #[path = "local_sidecar_pin.rs"]
 mod pin;
@@ -3752,6 +3752,7 @@ fn learned_idle(config_dir: &Path, model: &Path, base: u64) -> u64 {
 /// same plan, relaunch warm when both servers fit, else stop it and load it
 /// again in the background.
 pub fn tick_governor() {
+    super::local_pair::on_governor();
     let paused = local_gov::paused();
     let contended = local_gov::gpu_contended();
     if !(paused || contended || local_gov::restart_due()) {
@@ -4196,6 +4197,7 @@ fn save_kv(side: &Sidecar) {
 }
 
 fn retire(side: Sidecar) {
+    super::local_pair::drop_worker();
     clear_holder();
     WARM_GEN.fetch_add(1, Ordering::SeqCst);
     side.stop();
