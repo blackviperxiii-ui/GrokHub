@@ -680,13 +680,15 @@ impl Decision {
         self.pause_msg().to_string()
     }
 
-    /// The effort to send: the router's for a listed class, the call's own otherwise.
+    /// The effort to send: the router's for a listed class, the call's own
+    /// otherwise, never below this thread's [`EffortFloor`].
     pub fn send_effort(&self, call_effort: Option<&str>) -> Option<String> {
-        if self.live {
+        let effort = if self.live {
             self.route.effort.clone()
         } else {
             call_effort.map(str::to_string)
-        }
+        };
+        floored(effort)
     }
 
     fn d(&self) -> f64 {
@@ -2101,6 +2103,43 @@ impl ForceSchemaCheck {
 impl Drop for ForceSchemaCheck {
     fn drop(&mut self) {
         FORCE_SCHEMA_CHECK.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
+    static EFFORT_FLOOR: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds this thread's steps at or above one effort rung until dropped: a
+/// work order's helper on its second rung. A step sent with no effort (a
+/// model with no effort menu) stays without one.
+pub struct EffortFloor {
+    prev: Option<&'static str>,
+}
+
+impl EffortFloor {
+    pub fn enter(floor: &'static str) -> Self {
+        Self {
+            prev: EFFORT_FLOOR.with(|f| f.replace(Some(floor))),
+        }
+    }
+}
+
+impl Drop for EffortFloor {
+    fn drop(&mut self) {
+        EFFORT_FLOOR.with(|f| f.set(self.prev));
+    }
+}
+
+fn floored(effort: Option<String>) -> Option<String> {
+    let rung = |e: &str| {
+        nyx_core::model_registry::EFFORT_LADDER
+            .iter()
+            .position(|x| *x == e)
+    };
+    match (effort, EFFORT_FLOOR.with(std::cell::Cell::get)) {
+        (Some(e), Some(floor)) if rung(&e) < rung(floor) => Some(floor.to_string()),
+        (effort, _) => effort,
     }
 }
 
@@ -3589,5 +3628,24 @@ mod chat_warm_tests {
             Some(Some(StandIn::LowBattery))
         ));
         assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
+    }
+}
+
+#[cfg(test)]
+mod effort_floor_tests {
+    use super::*;
+
+    #[test]
+    fn a_floor_raises_a_lower_effort_and_leaves_the_rest() {
+        assert_eq!(floored(Some("low".into())), Some("low".into()));
+        let _floor = EffortFloor::enter("high");
+        assert_eq!(floored(Some("low".into())), Some("high".into()));
+        assert_eq!(floored(Some("xhigh".into())), Some("xhigh".into()));
+        assert_eq!(floored(None), None);
+        {
+            let _inner = EffortFloor::enter("max");
+            assert_eq!(floored(Some("high".into())), Some("max".into()));
+        }
+        assert_eq!(floored(Some("medium".into())), Some("high".into()));
     }
 }

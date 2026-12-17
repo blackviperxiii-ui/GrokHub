@@ -374,26 +374,40 @@ impl WorkOrder {
 /// `status` is one of done, partial, failed, stopped; `report` is the
 /// helper's own last words.
 pub fn result_block(order: &WorkOrder, task_id: &str, status: &str, report: &str) -> String {
-    let report = report.trim();
-    let words = report.split_whitespace().count();
-    let under = order
-        .report
-        .max_words
-        .is_none_or(|max| words <= max as usize);
-    let parses = order.report.format != Format::Json
-        || serde_json::from_str::<Value>(unfence(report)).is_ok();
     let block = json!({
         "status": status,
         "task_id": task_id,
         "report": {
             "format": order.report.format.name(),
             "max_words": order.report.max_words,
-            "words": words,
-            "ok": !report.is_empty() && under && parses,
+            "words": report.split_whitespace().count(),
+            "ok": report_defects(order, report).is_empty(),
         },
         "acceptance": order.acceptance.iter().map(Check::gate).collect::<Vec<_>>(),
     });
     format!("result block: {block}")
+}
+
+/// How a helper's last words miss the order's report contract: empty, over
+/// its word limit, or not JSON when JSON was asked for. None when they meet it.
+pub fn report_defects(order: &WorkOrder, report: &str) -> Vec<String> {
+    let report = report.trim();
+    if report.is_empty() {
+        return vec!["the report is empty".into()];
+    }
+    let mut defects = Vec::new();
+    let words = report.split_whitespace().count();
+    if let Some(max) = order.report.max_words.filter(|max| words > *max as usize) {
+        defects.push(format!(
+            "the report runs {words} words, over its {max}-word limit"
+        ));
+    }
+    if order.report.format == Format::Json
+        && serde_json::from_str::<Value>(unfence(report)).is_err()
+    {
+        defects.push("the report is not valid JSON".into());
+    }
+    defects
 }
 
 /// A report wrapped in one code fence, without the fence.

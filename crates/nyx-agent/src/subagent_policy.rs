@@ -99,6 +99,102 @@ pub struct WorkerAsk<'a> {
     pub loaded: Option<&'a str>,
     /// Models and providers the user said not to use.
     pub bench: &'a crate::route::user_bench::UserBench,
+    /// A work order's starting rung; `None` for a helper sent a plain prompt.
+    pub rung: Option<Rung>,
+}
+
+/// Where a work order's helper runs (worker tier routing): the worker
+/// model, the worker model one effort rung up, then the lead's own model.
+/// A failed check climbs one rung and runs the order again; there is no
+/// fourth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rung {
+    Worker,
+    WorkerHigh,
+    Lead,
+}
+
+/// Rungs on the ladder.
+pub const RUNGS: u8 = 3;
+
+impl Rung {
+    /// `tier: strong` starts on the lead; an inherited tier starts a large
+    /// order one effort up; everything else starts on the worker.
+    pub fn start(order: &crate::work_order::WorkOrder) -> Self {
+        use crate::work_order::{Size, Tier};
+        match (order.tier, order.size) {
+            (Tier::Strong, _) => Self::Lead,
+            (Tier::Inherit, Size::Large) => Self::WorkerHigh,
+            _ => Self::Worker,
+        }
+    }
+
+    /// The rung a failed check climbs to; `None` past the lead.
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::Worker => Some(Self::WorkerHigh),
+            Self::WorkerHigh => Some(Self::Lead),
+            Self::Lead => None,
+        }
+    }
+
+    /// 1 to [`RUNGS`], for the helper's row.
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Worker => 1,
+            Self::WorkerHigh => 2,
+            Self::Lead => 3,
+        }
+    }
+
+    /// The rule a climb to this rung logs.
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::Worker => "rung:worker",
+            Self::WorkerHigh => "rung:worker_high",
+            Self::Lead => "rung:lead",
+        }
+    }
+}
+
+/// The effort the worker-high rung holds its steps at: the first effort on
+/// the model's menu one rung or more above the one the worker last ran at
+/// (high when unknown), else the menu's top. A model that takes no effort
+/// has none, and the rung is a plain retry.
+pub fn effort_up(last: Option<&str>, menu: &[String]) -> Option<&'static str> {
+    use nyx_core::model_registry::EFFORT_LADDER;
+    let target = last
+        .and_then(|e| EFFORT_LADDER.iter().position(|x| *x == e.trim()))
+        .map_or(4, |i| (i + 1).min(EFFORT_LADDER.len() - 1));
+    let listed = |e: &&&str| menu.iter().any(|m| m == **e);
+    EFFORT_LADDER[target..]
+        .iter()
+        .find(listed)
+        .or_else(|| EFFORT_LADDER.iter().rev().find(listed))
+        .copied()
+}
+
+/// The efforts `model` takes, as the router reads them: its listing's menu,
+/// else low and high for a family that takes one, else none.
+pub fn effort_menu(
+    reg: &nyx_core::model_registry::Registry,
+    profiles: &BTreeMap<String, nyx_core::model_registry::profile::ModelProfile>,
+    model: &str,
+) -> Vec<String> {
+    if model.to_ascii_lowercase().contains("non-reasoning") {
+        return Vec::new();
+    }
+    profiles
+        .get(model)
+        .and_then(|p| p.metadata.efforts.clone())
+        .or_else(|| reg.get(model).and_then(|r| r.meta.efforts.clone()))
+        .unwrap_or_else(|| {
+            if nyx_core::accepts_reasoning_effort(model) {
+                vec!["low".into(), "high".into()]
+            } else {
+                Vec::new()
+            }
+        })
 }
 
 /// The model a helper runs on and the rule that chose it.
@@ -108,11 +204,13 @@ pub struct WorkerPick {
     pub rule: &'static str,
 }
 
-/// Pick a helper's model: `exploreModel` for an Explore helper, then
-/// `workerModel`, then (Dynamic on, an online lead and the device ready) the
-/// most capable on-device model for the helper's work, else the lead's own
-/// model. A setting is skipped when it names a model the user benched, an
-/// online model under local only, or an on-device model that can't run now.
+/// Pick a helper's model: `exploreModel` for an Explore helper, the lead's
+/// own model for a `tier: strong` order, then `workerModel`, then (Dynamic
+/// on, an online lead and the device ready) the most capable on-device model
+/// for the helper's work, then (Dynamic on, a work order and an online lead)
+/// the cheapest online model that does the work, else the lead's own model.
+/// A setting is skipped when it names a model the user benched, an online
+/// model under local only, or an on-device model that can't run now.
 pub fn worker_model(
     config_dir: &Path,
     ask: &WorkerAsk<'_>,
@@ -137,6 +235,9 @@ pub fn worker_model(
     {
         return pick(m, "worker:explore_model");
     }
+    if ask.rung == Some(Rung::Lead) {
+        return pick(ask.parent.to_string(), "worker:strong");
+    }
     if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| runs(m)) {
         return pick(m, "worker:setting");
     }
@@ -151,7 +252,48 @@ pub fn worker_model(
     {
         return pick(m, "worker:capable_local");
     }
+    if ask.dynamic
+        && ask.rung.is_some()
+        && !ask.local_only
+        && !is_local_model(reg, ask.parent)
+        && let Some(m) = cheap_online(reg, ask).filter(|m| m != ask.parent)
+    {
+        return pick(m, "worker:cheap");
+    }
     pick(ask.parent.to_string(), "worker:parent")
+}
+
+/// The online model the router ranks first for cheap work: live, in Auto's
+/// own pool, from the built-in catalog (a provider needs its own grant), not
+/// benched.
+fn cheap_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -> Option<String> {
+    use crate::route::attention::{rank_models, Attention};
+    use crate::route::local::is_local_model;
+    use nyx_core::model_registry::ModelState;
+    let online: Vec<&str> = reg
+        .models
+        .iter()
+        .filter(|(id, r)| {
+            matches!(r.state, ModelState::Live | ModelState::Degraded)
+                && !is_local_model(reg, id)
+                && !crate::route::policy::is_new_provider(reg, id)
+                && crate::route::in_auto_pool(reg, id)
+                && !crate::route::is_multi_agent(id)
+                && !ask.bench.matches_model(id)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    rank_models(
+        Attention::DeEscalate,
+        crate::route::boundary::HELPER_CLASS,
+        &online,
+        &crate::route::table::RoutingTable::default(),
+        reg,
+        ask.parent,
+        0,
+    )
+    .into_iter()
+    .next()
 }
 
 fn live_on_device(r: &nyx_core::model_registry::ModelRecord) -> bool {
@@ -966,7 +1108,26 @@ mod tests {
                 local_only,
                 loaded: None,
                 bench: &NO_BENCH,
+                rung: None,
             }
+        }
+
+        fn online(id: &str) -> (String, ModelRecord) {
+            let (id, mut rec) = local(id, Some(80), Some(true));
+            rec.sources = vec![SourceKind::XaiApi];
+            (id, rec)
+        }
+
+        fn order(size: &str, tier: &str) -> crate::work_order::WorkOrder {
+            crate::work_order::parse(&serde_json::json!({
+                "goal": "g",
+                "target": {"reads": ["a"]},
+                "acceptance": [{"kind": "file", "path": "a"}],
+                "report": {"format": "plain"},
+                "size": size,
+                "tier": tier,
+            }))
+            .unwrap()
         }
 
         fn cfg(tag: &str) -> std::path::PathBuf {
@@ -1097,6 +1258,108 @@ mod tests {
             assert!(crate::route::local::is_local_model(&r, &p.model));
             let p = worker_model(&dir, &ask(true, false), &r, &BTreeMap::new());
             assert_eq!(p.model, "grok-4-fast");
+        }
+
+        #[test]
+        fn an_order_starts_on_its_rung_and_climbs_one_at_a_time() {
+            let start = |size, tier| Rung::start(&order(size, tier));
+            assert_eq!(start("small", "inherit"), Rung::Worker);
+            assert_eq!(start("medium", "inherit"), Rung::Worker);
+            assert_eq!(start("large", "inherit"), Rung::WorkerHigh);
+            assert_eq!(start("large", "worker"), Rung::Worker);
+            assert_eq!(start("small", "strong"), Rung::Lead);
+            assert_eq!(Rung::Worker.next(), Some(Rung::WorkerHigh));
+            assert_eq!(Rung::WorkerHigh.next(), Some(Rung::Lead));
+            assert_eq!(Rung::Lead.next(), None);
+            assert_eq!(
+                [Rung::Worker, Rung::WorkerHigh, Rung::Lead].map(Rung::number),
+                [1, 2, RUNGS]
+            );
+            let menu = |m: &[&str]| m.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+            let full = menu(&["low", "medium", "high", "xhigh", "max"]);
+            assert_eq!(effort_up(Some("low"), &full), Some("medium"));
+            assert_eq!(effort_up(Some("high"), &full), Some("xhigh"));
+            assert_eq!(effort_up(Some("max"), &full), Some("max"));
+            assert_eq!(effort_up(None, &full), Some("high"));
+            assert_eq!(effort_up(Some("turbo"), &full), Some("high"));
+            let low_high = menu(&["low", "high"]);
+            assert_eq!(effort_up(Some("low"), &low_high), Some("high"));
+            assert_eq!(effort_up(Some("high"), &low_high), Some("high"));
+            assert_eq!(effort_up(None, &menu(&["low", "medium"])), Some("medium"));
+            assert_eq!(effort_up(Some("low"), &[]), None);
+        }
+
+        #[test]
+        fn dynamic_on_runs_an_order_on_the_cheap_lane_not_the_lead() {
+            let r = reg(vec![online("grok-4-fast")]);
+            let mut small = ask(true, false);
+            small.rung = Some(Rung::Worker);
+            small.device_ready = false;
+            let p = worker_model(&cfg("cheap"), &small, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4-fast", "worker:cheap"));
+            // A plain-prompt helper keeps the lead's model, as before.
+            let mut plain = ask(true, false);
+            plain.device_ready = false;
+            let p = worker_model(&cfg("cheap-plain"), &plain, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+        }
+
+        #[test]
+        fn tier_strong_runs_on_the_lead_over_every_other_pick() {
+            let dir = cfg("strong");
+            nyx_core::app_json::patch(
+                &dir,
+                &[(WORKER_MODEL_KEY, serde_json::json!("grok-4-fast"))],
+            )
+            .unwrap();
+            let r = reg(vec![
+                online("grok-4-fast"),
+                local("qwen3-coder-30b", Some(88), Some(true)),
+            ]);
+            let mut strong = ask(true, false);
+            strong.rung = Some(Rung::Lead);
+            let p = worker_model(&dir, &strong, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:strong"));
+        }
+
+        #[test]
+        fn local_only_never_picks_a_cheap_online_worker() {
+            let r = reg(vec![online("grok-4-fast")]);
+            let mut small = ask(true, true);
+            small.rung = Some(Rung::Worker);
+            small.device_ready = false;
+            let p = worker_model(&cfg("cheap-local"), &small, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+            small.device_ready = true;
+            let r = reg(vec![
+                online("grok-4-fast"),
+                local("qwen3-coder-30b", Some(88), Some(true)),
+            ]);
+            let p = worker_model(&cfg("cheap-local-b"), &small, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("qwen3-coder-30b", "worker:capable_local")
+            );
+        }
+
+        #[test]
+        fn dynamic_off_runs_an_order_on_the_lead_or_the_worker_setting() {
+            let dir = cfg("ac6");
+            let r = reg(vec![online("grok-4-fast")]);
+            let mut small = ask(false, false);
+            small.rung = Some(Rung::Worker);
+            let p = worker_model(&dir, &small, &r, &BTreeMap::new());
+            assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
+            nyx_core::app_json::patch(
+                &dir,
+                &[(WORKER_MODEL_KEY, serde_json::json!("grok-4-fast"))],
+            )
+            .unwrap();
+            let p = worker_model(&dir, &small, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("grok-4-fast", "worker:setting")
+            );
         }
     }
 }
