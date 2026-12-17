@@ -92,6 +92,18 @@ pub struct RecentView {
     pub done_ms: u64,
 }
 
+/// Desktop Home reads only the bounded local pairing and finished-message data.
+pub fn home_phone_summary(config_dir: &Path) -> Option<msg_channels::PairedMessageSummary> {
+    let trust = DmTrust::load(config_dir);
+    if !trust.paired.values().any(|senders| !senders.is_empty()) {
+        return None;
+    }
+    msg_channels::paired_message_summary(
+        &trust,
+        crate::channel_inbox::recent(config_dir, crate::channel_inbox::DONE_KEPT),
+    )
+}
+
 /// How many answered records the page lists.
 const RECENT_SHOWN: usize = 10;
 
@@ -750,6 +762,68 @@ pub fn set_asks(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn home_phone_summary_uses_latest_still_paired_message_and_omits_private_data() {
+        let mut nonce = [0; 16];
+        nyx_core::fill_random(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-home-phone-{:032x}",
+            u128::from_le_bytes(nonce)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(home_phone_summary(&dir), None);
+
+        let mut trust = DmTrust::default();
+        trust.pair(ChannelKind::Telegram, "paired-telegram");
+        trust.save(&dir).unwrap();
+        assert_eq!(
+            home_phone_summary(&dir),
+            Some(msg_channels::PairedMessageSummary {
+                app: "Telegram",
+                last_done_ms: None,
+                problem: false,
+            })
+        );
+        trust.pair(ChannelKind::Discord, "paired-discord");
+        trust.save(&dir).unwrap();
+        let done = crate::channel_inbox::done_dir(&dir);
+        std::fs::create_dir_all(&done).unwrap();
+        for (name, kind, sender, done_ms, problem) in [
+            ("01", "telegram", "paired-telegram", 100, None),
+            (
+                "02",
+                "discord",
+                "paired-discord",
+                200,
+                Some("delivery error"),
+            ),
+            ("03", "telegram", "unpaired", 300, None),
+            ("04", "webhook", "", 400, None),
+        ] {
+            let record = serde_json::json!({
+                "channel": kind, "sender": sender, "doneMs": done_ms,
+                "problem": problem, "text": "private message", "answer": "private answer"
+            });
+            std::fs::write(done.join(name), record.to_string()).unwrap();
+        }
+        let summary = home_phone_summary(&dir).unwrap();
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap(),
+            serde_json::json!({"app": "Discord", "lastDoneMs": 200, "problem": true})
+        );
+        trust.paired.remove(&ChannelKind::Discord);
+        trust.save(&dir).unwrap();
+        assert_eq!(
+            home_phone_summary(&dir),
+            Some(msg_channels::PairedMessageSummary {
+                app: "Telegram",
+                last_done_ms: Some(100),
+                problem: false,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_stopped_worker_is_waited_out_before_its_replacement() {

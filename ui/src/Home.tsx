@@ -23,6 +23,7 @@ import {
 } from "./api";
 import { engineStripChips, QuickChips, useChipRow } from "./Chips";
 import { errorText } from "./errorText";
+import { ago } from "./ago";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
@@ -309,9 +310,9 @@ function away(tile: HomeTile): boolean {
 }
 
 /** A tile's body, a button where the tile goes somewhere. */
-function Go({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+function Go({ label, description, onClick, children }: { label: string; description?: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" className="home-go" aria-label={label} onClick={onClick}>
+    <button type="button" className="home-go" aria-label={label} aria-description={description} onClick={onClick}>
       {children}
     </button>
   );
@@ -667,6 +668,12 @@ export function Home({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, reads]);
 
+  const phone = remote ? null : page?.phone;
+  const phoneStatus = phone
+    ? `${phone.app} connected · ${phone.lastDoneMs === null ? "No messages yet" : `last message ${ago(phone.lastDoneMs, now)}`}`
+    : "Easiest: Telegram · Scan QR to pair";
+  const phoneWarning = phone?.problem ? "There was a problem with the last message." : undefined;
+
   // Ask again at the fastest tile's cadence, re-arming only after a read
   // cycle completes so slow probes can never pile up.
   const every = page ? pollSecs(page.slots) : null;
@@ -800,10 +807,12 @@ export function Home({
               <h3>Phone &amp; chat apps</h3>
               <Go
                 label="Message me from my phone"
+                description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
                 onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
               >
                 <span className="home-strong">Message me from my phone</span>
-                <span className="home-muted">Easiest: Telegram · Scan QR to pair</span>
+                <span className="home-muted">{phoneStatus}</span>
+                {phoneWarning && <span className="home-muted">{phoneWarning}</span>}
               </Go>
             </div>
           )}
