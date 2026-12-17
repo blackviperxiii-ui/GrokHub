@@ -17,7 +17,7 @@ Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-son
 | `tier` | `frontier`, `flagship`, `workhorse`, `fast`, `paid` or `free` |
 | `intelligence` | Artificial Analysis Intelligence Index (0-100) |
 | `roles` | Purpose tags the scorer reads (`long`, `free_code`, `never_default`, …) |
-| `caps` | Capability priors, 0-100: chat, code, tools, reasoning, long_context, vision, audio, search (web search and research; no bundled row sets it yet, an override can) |
+| `caps` | Capability priors, 0-100: chat, code, tools, reasoning, long_context, vision, audio, search (web search and research; search also has its own sourced file, below) |
 | `lane` | Grok lane picker seeds (set on the derived lane caps; `speed_floor` only raises speed) |
 | `prompt`, `cached`, `cache_write`, `completion` | USD cents per 100M tokens ($1 per 1M = 10_000) |
 | `prompt_long`, `completion_long`, `long_threshold` | The long-prompt price step |
@@ -82,6 +82,24 @@ Raise the catalog's `version` with any change, so a newer signed catalog reaches
 `Registry::scores(id)` returns the same six figures for any model in the registry: `speed_tps`, `intelligence`, `reasoning`, `code`, `search` and `chat`. Each is `None` when nothing is known, never 0.
 
 - **Cloud models** take them from the card the profile filled: `caps`, `intelligence` and `speed_tps`.
-- **Local models** take them from the catalog's `skills`: chat → `chat`, code → `code`, reason → `reasoning`, long → `long_context`, quality → `intelligence`. The live local tier also carries the last speed test's tok/s and first-token time (`speed_tps`, `ttft_ms`). `search` stays unknown, and a local tier id with no catalog row has no scores.
+- **Local models** take them from the catalog's `skills`: chat → `chat`, code → `code`, reason → `reasoning`, long → `long_context`, quality → `intelligence`. The live local tier also carries the last speed test's tok/s and first-token time (`speed_tps`, `ttft_ms`). A local tier id with no catalog row has no scores.
+- **Search** comes from `crates/nyx-core/data/model_search_scores.toml` (see below), for both cloud and local chat rows, only when a listing or pin left it unknown.
 
 The route scorer doesn't weigh a local card's scores yet, so local picks rank as they did before.
+
+## Search scores
+
+`caps.search` is the model's web-search / research prior (0–100). It lives in a separate sourced file so the weekly profile updater never touches it:
+
+- File: `crates/nyx-core/data/model_search_scores.toml` (compiled in; schema 1).
+- Each `[[model]]` row: `key` (a `model_profiles.toml` key or a local catalog id), `search`, `source` (https URL), `verified` (`YYYY-MM-DD`), `estimate` (true when the score is judgment).
+- No evidence → no row. Unknown stays `None`; never invent a bare 0 without a source that says the model cannot call tools.
+- Precedence for cloud fill: listing or pinned value → profile `caps.search` → this file. Local catalog cards take the file when the catalog row has one.
+
+### Rubric
+
+| Band | When | `estimate` |
+| --- | --- | --- |
+| High (≈78–98) | Strong native web / browse tooling (xAI `web_search`+`x_search`, Anthropic `web_search`, OpenAI Responses `web_search`, Gemini Google Search grounding, Kimi official web search) | false |
+| Mid (≈45–65) | Tool calling without a provider-native search tool (cabin / OpenRouter function tools, local llama.cpp tool calls) | true |
+| Zero | Confirmed no tool calling (provider listing) | false |

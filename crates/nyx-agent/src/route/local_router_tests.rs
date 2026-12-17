@@ -807,7 +807,8 @@ fn a_catalog_models_registry_card_carries_its_skills_and_a_bare_tier_has_none() 
     );
     // The catalog says what a coder is for: its code score leads its chat.
     assert!(card.caps.code > card.caps.chat, "{:?}", card.caps);
-    assert_eq!((card.caps.search, card.caps.tools), (None, None));
+    assert_eq!(card.caps.tools, None);
+    assert_eq!(card.caps.search, Some(55));
 
     // A tier id has no catalog row: no scores, not zeros.
     let tier = local::tier_meta("local:tiny").card;
@@ -895,7 +896,7 @@ fn one_registry_gives_the_same_score_fields_for_a_cloud_and_a_local_model() {
             intelligence: Some(s.quality),
             reasoning: Some(s.reason),
             code: Some(s.code),
-            search: None,
+            search: Some(55),
             chat: Some(s.chat),
         })
     );
