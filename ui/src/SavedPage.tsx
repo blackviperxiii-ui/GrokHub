@@ -1,21 +1,47 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pulseRestoreSaved, pulseSaved, pulseUnsave, type SavedFind } from "./api";
-import { Snippet, SkeletonRows } from "./FeedCard";
+import { fullDate, Snippet, SkeletonRows } from "./FeedCard";
 import { Menu, MenuItem } from "./Menu";
 import { ExternalLink, useDismiss } from "./ui";
 
 export const SAVED_EMPTY = "Nothing saved yet. Save a post in the feed and it stays here.";
 
-/** One saved card: always open, no row of buttons. Its ⋯ menu holds one
- * item, Remove from saved. */
+function savedAge(savedMs: number, now: number): string {
+  const minutes = Math.floor(Math.max(0, now - savedMs) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+/** Saved items outlive the feed, so draft the discussion from the saved
+ * snapshot, not a feed id. The caller only pre-fills Chat. */
+function discussSeed(find: SavedFind): string {
+  return [
+    "Let's talk about this saved Pulse find.",
+    `**${find.title.trim()}**`,
+    find.summary.trim(),
+    `Source: ${find.url}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** One saved card: always open, with Discuss and a removal menu. */
 function SavedCard({
   find,
   busy,
   onRemove,
+  onDiscuss,
+  now,
 }: {
   find: SavedFind;
   busy: boolean;
   onRemove: () => void;
+  onDiscuss: () => void;
+  now: number;
 }) {
   const [menu, setMenu] = useState(false);
   const corner = useDismiss<HTMLDivElement>(menu, () => setMenu(false));
@@ -56,10 +82,16 @@ function SavedCard({
         </div>
       </div>
       <p className="feed-source">
-        {find.sourceName || "Saved"}
-        {find.because && ` · ${find.because}`}
+        {find.sourceName && `${find.sourceName} · `}
+        {find.because && `${find.because} · `}
+        <span title={fullDate(find.savedMs)}>Saved {savedAge(find.savedMs, now)}</span>
       </p>
       {find.summary && <Snippet text={find.summary} />}
+      <div className="card-buttons" role="group" aria-label="Card actions">
+        <button type="button" className="quiet" disabled={busy} onClick={onDiscuss}>
+          Discuss
+        </button>
+      </div>
     </li>
   );
 }
@@ -69,14 +101,17 @@ function SavedCard({
 export function SavedPage({
   onError,
   onClear,
+  onDiscuss,
 }: {
   onError: (err: unknown) => void;
   onClear?: () => void;
+  onDiscuss: (text: string) => void;
 }) {
   const [list, setList] = useState<SavedFind[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const [removed, setRemoved] = useState<SavedFind[]>([]);
   const live = useRef(true);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
@@ -84,10 +119,12 @@ export function SavedPage({
   useEffect(() => {
     live.current = true;
     const active = timers.current;
+    const clock = setInterval(() => setNow(Date.now()), 60_000);
     return () => {
       live.current = false;
       active.forEach(clearTimeout);
       active.clear();
+      clearInterval(clock);
     };
   }, []);
 
@@ -186,7 +223,14 @@ export function SavedPage({
       ) : (
         <ul className="rows feed" aria-label="Saved">
           {list.map((find) => (
-            <SavedCard key={find.url} find={find} busy={busy} onRemove={() => void remove(find)} />
+            <SavedCard
+              key={find.url}
+              find={find}
+              busy={busy}
+              now={now}
+              onRemove={() => void remove(find)}
+              onDiscuss={() => onDiscuss(discussSeed(find))}
+            />
           ))}
         </ul>
       )}

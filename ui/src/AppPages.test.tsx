@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, ChatEnvelope, MemoryNotes, Settings } from "./api";
+import type { Capabilities, ChatEnvelope, MemoryNotes, PulsePage, SavedFind, Settings } from "./api";
 
 // The real Chat, Settings and Memory pages in the real App: what a page keeps
 // while another one shows.
@@ -20,6 +20,8 @@ const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Settings>>(),
   saveDockLayout: vi.fn(() => Promise.resolve({} as Settings)),
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
+  getPulse: vi.fn<() => Promise<PulsePage>>(),
+  pulseSaved: vi.fn<() => Promise<SavedFind[]>>(),
   getStartChat: vi.fn<() => Promise<null>>(),
   // False for a plain browser, true for the desktop app's own window.
   shell: false,
@@ -46,6 +48,8 @@ vi.mock("./api", async () => {
   saveDockLayout: api.saveDockLayout,
   setDockPanels: () => Promise.resolve(settings()),
   getMemory: api.getMemory,
+  getPulse: api.getPulse,
+  pulseSaved: api.pulseSaved,
   getMemoryFiles: () =>
     Promise.resolve({
       soul: "",
@@ -212,6 +216,30 @@ describe("App pages", () => {
 
   // The desktop refuses get_start_chat from a browser, so the web app must not
   // ask for it, not even in the render before its capabilities arrive.
+  it("Saved Discuss opens Chat with an editable draft and sends only on Send", async () => {
+    api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, pulse: true, remote: true });
+    api.getPulse.mockResolvedValue({ feed: [], today: 0, note: "", ideas: [] });
+    const find: SavedFind = {
+      title: "Saved independent find", url: "https://example.com/saved", sourceName: "Example",
+      summary: "The original summary", because: null, savedMs: 100,
+    };
+    api.pulseSaved.mockResolvedValue([find]);
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Views" });
+    await openPage("Pulse");
+    await userEvent.click(await screen.findByRole("button", { name: "Saved", pressed: false }));
+    const card = await screen.findByRole("listitem", { name: find.title });
+    await userEvent.click(within(card).getByRole("button", { name: "Discuss" }));
+    const message = await screen.findByLabelText("Message");
+    await waitFor(() => expect(message).toHaveValue(
+      "Let's talk about this saved Pulse find.\n\n**Saved independent find**\n\nThe original summary\n\nSource: https://example.com/saved",
+    ));
+    expect(tab("Chat")).toHaveAttribute("aria-current", "page");
+    expect(api.sentTo).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(api.sentTo).toHaveLength(1));
+  });
+
   it("a browser never asks the desktop for the last chat", async () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, pulse: true, remote: true });
     render(<App />);
