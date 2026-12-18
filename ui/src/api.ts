@@ -215,7 +215,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string }
+  | { kind: "done"; stop: string; worked?: boolean }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -478,6 +478,11 @@ export function setDockPanels(on: boolean): Promise<Settings> {
 
 export function setGrokCliProxy(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_grok_cli_proxy", { on });
+}
+
+/** The local shell uses this only for completion-notice targeting. */
+export function setViewedChat(conversationId: string | null): Promise<void> {
+  return invoke<void>("set_viewed_chat", { conversationId });
 }
 
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {

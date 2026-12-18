@@ -332,6 +332,27 @@ pub struct ModelCard {
     /// What the model is for, as short tags (`long`, `free_code`, …).
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Task tags this model fits (`chat`, `code`, `reasoning`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub best_for: Vec<String>,
+    /// Task tags to avoid when a better fit is available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_for: Vec<String>,
+    /// Relative speed band: `instant`, `fast`, `standard`, or `slow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_tier: Option<String>,
+    /// How far the price goes for the capability it delivers (0–100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_efficiency: Option<u8>,
+    /// Prior that tool calls land correctly (0–100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_reliability: Option<u8>,
+    /// Concise routing rationale for the scorer and hybrid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Dedicated uncensored/abliterated route target for refusal-prone asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncensored: Option<bool>,
     #[serde(default)]
     pub data_policy: DataPolicy,
     /// The date (`YYYY-MM-DD`) the model is expected to leave, when one
@@ -363,6 +384,13 @@ impl ModelCard {
         self.route.is_none()
             && self.caps.is_empty()
             && self.roles.is_empty()
+            && self.best_for.is_empty()
+            && self.avoid_for.is_empty()
+            && self.speed_tier.is_none()
+            && self.cost_efficiency.is_none()
+            && self.tool_reliability.is_none()
+            && self.why.is_none()
+            && self.uncensored.is_none()
             && self.data_policy == DataPolicy::default()
             && self.expires.is_none()
             && self.hosts.is_none()
@@ -385,6 +413,31 @@ impl ModelCard {
             if !self.roles.contains(role) {
                 self.roles.push(role.clone());
             }
+        }
+        for tag in &other.best_for {
+            if !self.best_for.contains(tag) {
+                self.best_for.push(tag.clone());
+            }
+        }
+        for tag in &other.avoid_for {
+            if !self.avoid_for.contains(tag) {
+                self.avoid_for.push(tag.clone());
+            }
+        }
+        if self.speed_tier.is_none() {
+            self.speed_tier.clone_from(&other.speed_tier);
+        }
+        if self.cost_efficiency.is_none() {
+            self.cost_efficiency = other.cost_efficiency;
+        }
+        if self.tool_reliability.is_none() {
+            self.tool_reliability = other.tool_reliability;
+        }
+        if self.why.is_none() {
+            self.why.clone_from(&other.why);
+        }
+        if self.uncensored.is_none() {
+            self.uncensored = other.uncensored;
         }
         self.data_policy.merge_from(&other.data_policy);
         if self.expires.is_none() {

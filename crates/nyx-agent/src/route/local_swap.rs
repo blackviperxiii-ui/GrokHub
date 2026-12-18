@@ -1351,8 +1351,13 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
             .filter(|(m, p)| m.uncensored() && coding_ok(m) && !n.refused.contains(p))
             .filter(|(m, _)| !only_fitting || fits_now(m))
             .max_by(|(a, _), (b, _)| {
-                local_skills::skill(a, TaskKind::Adult)
-                    .cmp(&local_skills::skill(b, TaskKind::Adult))
+                // Prefer the dedicated uncensored route-tag subset first.
+                a.uncensored
+                    .cmp(&b.uncensored)
+                    .then(
+                        local_skills::skill(a, TaskKind::Adult)
+                            .cmp(&local_skills::skill(b, TaskKind::Adult)),
+                    )
                     .then(b.run_mb.cmp(&a.run_mb))
             })
             .map(|(_, p)| p.clone())

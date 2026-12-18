@@ -16,6 +16,12 @@ import { PageHead, StatusLine, useNote } from "./ui";
 export const JOURNAL_EMPTY =
   "No open questions. Add a decision you're weighing and I'll help you test it.";
 
+function normalizeJournal(next: JournalPage | null | undefined): JournalPage {
+  return next && Array.isArray(next.active)
+    ? { active: next.active, history: Array.isArray(next.history) ? next.history : [] }
+    : { active: [], history: [] };
+}
+
 /** The cabin's decision journal, from the same file. `onMission` puts the
  * mission's first message in its chat; nothing is sent until you send it. */
 export function Journal({ onMission }: { onMission: (mission: JournalMission) => void }) {
@@ -27,7 +33,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
 
   const load = useCallback(() => {
     getJournal().then((next) => {
-      setPage(next);
+      setPage(normalizeJournal(next));
       ok(null);
     }, fail);
   }, [ok, fail]);
@@ -37,13 +43,13 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
   async function run(work: () => Promise<JournalPage>, done?: string) {
     setBusy(true);
     try {
-      setPage(await work());
+      setPage(normalizeJournal(await work()));
       ok(done ?? null);
       return true;
     } catch (err) {
       fail(err);
       // The cabin may have changed it; show what the file holds now.
-      await getJournal().then(setPage, () => {});
+      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
       return false;
     } finally {
       setBusy(false);
@@ -78,7 +84,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
       fail(err);
     } finally {
       setBusy(false);
-      await getJournal().then(setPage, () => {});
+      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
     }
   }
 

@@ -71,6 +71,21 @@ pub struct Profile {
     pub roles: Option<Vec<String>>,
     pub caps: Option<Caps>,
     pub lane: Option<Lane>,
+    /// Task tags this model fits (`chat`, `code`, `reasoning`, `tools`, …).
+    pub best_for: Option<Vec<String>>,
+    /// Task tags this model should not take when a better fit exists.
+    pub avoid_for: Option<Vec<String>>,
+    /// Relative speed band: `instant`, `fast`, `standard`, or `slow`.
+    pub speed_tier: Option<String>,
+    /// How far the price goes for the capability it delivers (0–100).
+    pub cost_efficiency: Option<u8>,
+    /// Prior that tool calls land correctly (0–100); live health still wins.
+    pub tool_reliability: Option<u8>,
+    /// Concise routing rationale the scorer and hybrid can quote.
+    pub why: Option<String>,
+    /// Dedicated uncensored/abliterated route target (local catalog subset).
+    /// Cloud rows leave this unset; only marked locals are proactive 18+ picks.
+    pub uncensored: Option<bool>,
     pub prompt: Option<u64>,
     pub cached: Option<u64>,
     pub cache_write: Option<u64>,
@@ -332,6 +347,13 @@ impl Profile {
                 search: c.search,
             },
             roles: self.roles.clone().unwrap_or_default(),
+            best_for: self.best_for.clone().unwrap_or_default(),
+            avoid_for: self.avoid_for.clone().unwrap_or_default(),
+            speed_tier: self.speed_tier.clone(),
+            cost_efficiency: self.cost_efficiency,
+            tool_reliability: self.tool_reliability,
+            why: self.why.clone(),
+            uncensored: self.uncensored,
             data_policy: DataPolicy {
                 trains: self.trains,
                 retains: self.retains,
@@ -365,6 +387,13 @@ impl Profile {
             roles,
             caps,
             lane,
+            best_for,
+            avoid_for,
+            speed_tier,
+            cost_efficiency,
+            tool_reliability,
+            why,
+            uncensored,
             prompt,
             cached,
             cache_write,
@@ -415,6 +444,13 @@ impl Profile {
             tier,
             intelligence,
             roles,
+            best_for,
+            avoid_for,
+            speed_tier,
+            cost_efficiency,
+            tool_reliability,
+            why,
+            uncensored,
             prompt,
             cached,
             cache_write,
@@ -517,6 +553,13 @@ mod tests {
         "roles",
         "caps",
         "lane",
+        "best_for",
+        "avoid_for",
+        "speed_tier",
+        "cost_efficiency",
+        "tool_reliability",
+        "why",
+        "uncensored",
         "prompt",
         "cached",
         "cache_write",
@@ -588,10 +631,64 @@ mod tests {
             for v in [p.intelligence].into_iter().flatten() {
                 assert!(v <= 100, "{}", p.key);
             }
+            // Selection metadata is required: no sparse routing priors.
+            assert!(
+                p.caps.is_some() && p.roles.as_ref().is_some_and(|r| !r.is_empty()),
+                "{}: caps and roles required",
+                p.key
+            );
+            assert!(
+                p.intelligence.is_some(),
+                "{}: intelligence required",
+                p.key
+            );
+            assert!(
+                p.best_for.as_ref().is_some_and(|v| !v.is_empty()),
+                "{}: best_for required",
+                p.key
+            );
+            assert!(
+                p.avoid_for.as_ref().is_some_and(|v| !v.is_empty()),
+                "{}: avoid_for required",
+                p.key
+            );
+            assert!(
+                matches!(
+                    p.speed_tier.as_deref(),
+                    Some("instant" | "fast" | "standard" | "slow")
+                ),
+                "{}: speed_tier {:?}",
+                p.key,
+                p.speed_tier
+            );
+            assert!(
+                p.cost_efficiency.is_some_and(|c| c <= 100),
+                "{}: cost_efficiency",
+                p.key
+            );
+            assert!(
+                p.tool_reliability.is_some_and(|c| c <= 100),
+                "{}: tool_reliability",
+                p.key
+            );
+            assert!(
+                p.why.as_ref().is_some_and(|w| !w.trim().is_empty()),
+                "{}: why required",
+                p.key
+            );
             if provider == "openrouter" && p.key.ends_with(":free") {
                 assert_eq!((p.prompt, p.completion), (Some(0), Some(0)), "{}", p.key);
             }
         }
+    }
+
+    #[test]
+    fn selection_metadata_reaches_the_model_card() {
+        let card = get("claude-haiku-5.5").expect("haiku").card();
+        assert!(card.best_for.iter().any(|t| t == "chat_quick"));
+        assert_eq!(card.speed_tier.as_deref(), Some("instant"));
+        assert!(card.cost_efficiency.is_some_and(|c| c >= 85));
+        assert!(card.why.as_deref().is_some_and(|w| w.contains("Cheapest")));
     }
 
     #[test]

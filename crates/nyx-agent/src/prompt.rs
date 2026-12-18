@@ -1114,6 +1114,7 @@ pub(crate) fn template_body() -> String {
         .unwrap_or(text);
     text.replace("\r\n", "\n")
         .replace("{product}", nyx_core::brand::product_name())
+        .replace("{companion}", nyx_core::brand::companion_name())
 }
 
 fn agents_paths(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -1346,7 +1347,7 @@ mod tests {
         assert!(text.contains("intelligent adult"));
         assert!(text.contains("real goal"));
         assert!(
-            text.starts_with("You are Grok inside Nyx Agent. Help with the user's real goal."),
+            text.starts_with("You are Nyx inside Nyx Agent. Help with the user's real goal."),
             "the prompt names the brand, not a placeholder"
         );
         assert!(
@@ -1796,6 +1797,38 @@ mod tests {
             PromptNeed::NONE,
         );
         assert!(!peer.contains("<paths>"));
+    }
+
+    #[test]
+    fn nyx_identity_stays_in_the_common_prompt_for_every_personality() {
+        let dir = fixture_workspace("voice-identity");
+        let identity = "Stay Nyx across voices and models. Skip canned face/voice disclaimers;";
+        for voice in nyx_core::personality::builtins() {
+            let tail = ChatTail {
+                voice: voice.prompt_block(),
+                ..Default::default()
+            };
+            let chat = system_prompt_from_chat("", &tail, &dir);
+            assert!(
+                chat.starts_with("You are Nyx inside Nyx Agent."),
+                "{}",
+                voice.id
+            );
+            assert!(chat.contains(identity), "{}", voice.id);
+            let assembled = assemble(
+                "",
+                &tail.voice,
+                &DynamicTail::default(),
+                &dir,
+                None,
+                PromptProfile::Chat,
+                PromptNeed::NO_TOOLS,
+            );
+            assert!(assembled.prefix.contains(identity), "{}", voice.id);
+            assert!(assembled.prefix.contains("name models only if asked"));
+        }
+        assert!(lean_template_body().contains(identity));
+        assert!(no_tool_template_body().contains(identity));
     }
 
     #[test]

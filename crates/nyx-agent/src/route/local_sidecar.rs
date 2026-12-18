@@ -3749,6 +3749,17 @@ pub fn tick_prewarm(config_dir: &Path) {
     let gaming =
         local_gov::gpu_contended() || super::local_scale::gaming_reason(local_gov::reason());
     let gaming_pick = gaming_model_for(config_dir, &home);
+    let disk = on_disk(config_dir);
+    // Smallest everyday local (gaming-safe below home, else catalog smallest
+    // on disk): keep it page-cache warm so light offline/combined asks pay
+    // no cold-start.
+    let everyday_small = super::local_swap::gaming_model(&home, &disk).or_else(|| {
+        nyx_core::local_picker::smallest().and_then(|m| {
+            disk.iter()
+                .find(|(row, _)| row.id == m.id)
+                .map(|(_, p)| p.clone())
+        })
+    });
     // The model best at the latest non-chat task, so a swap to it reads
     // from memory, not the disk. Not while a game runs.
     let task_pick = (!gaming)
@@ -3756,8 +3767,14 @@ pub fn tick_prewarm(config_dir: &Path) {
         .flatten()
         .and_then(|k| best_model_for(config_dir, &home, k));
     let mut files = Vec::new();
-    for model in [Some(home), gaming_pick, task_pick].into_iter().flatten() {
+    for model in [everyday_small, Some(home), gaming_pick, task_pick]
+        .into_iter()
+        .flatten()
+    {
         if loaded.as_ref() == Some(&model) {
+            continue;
+        }
+        if files.iter().any(|f| f == &model) {
             continue;
         }
         let drafter = autoconfig::draft_plan(&binary, &model)

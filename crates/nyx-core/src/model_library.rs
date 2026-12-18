@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(good_for(video.model), "Makes short videos on this PC.");
         assert!(row_line(video).contains(" · Video gen"));
         assert!(
-            row_line(by_id(&rows, "muse-glimmer-30b-heretic-q4_k_m")).contains(" · General chat")
+            row_line(by_id(&rows, "muse-glimmer-1.5-30b-q4_k")).contains(" · General chat")
         );
         assert!(row_line(by_id(&rows, "qwen3-coder-30b-a3b-heretic-q4_k_m")).contains(" · Coding"));
         assert!(empty_tab_line(ModelTab::Image).starts_with("No image models yet"));

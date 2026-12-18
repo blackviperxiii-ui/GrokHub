@@ -446,7 +446,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return fleetMachines().then(
       (next) => {
         if (seq !== machinesSeq.current) return;
-        setMachines(next);
+        setMachines(Array.isArray(next) ? next : []);
         setMachinesFailed(false);
         setNow(Date.now());
       },
@@ -462,7 +462,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return fleetUsage().then(
       (next) => {
         if (seq !== usageSeq.current) return;
-        setUsage(next);
+        setUsage(next && typeof next === "object" ? next : { claude: null, grok: null });
         setUsageFailed(false);
         setNow(Date.now());
       },
@@ -478,7 +478,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return getFleetRows().then(
       (next) => {
         if (seq !== rowsSeq.current) return;
-        setRows(next);
+        setRows(Array.isArray(next) ? next : []);
         setNow(Date.now());
       },
       (err) => {
@@ -521,7 +521,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     try {
       const next = await setFleetRow(row);
       rowsSeq.current += 1;
-      setRows(next);
+      setRows(Array.isArray(next) ? next : []);
       setNow(Date.now());
       clear();
       return true;

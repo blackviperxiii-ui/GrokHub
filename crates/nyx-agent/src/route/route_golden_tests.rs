@@ -32,7 +32,8 @@ impl ModelClass {
 type Expected = (ModelClass, &'static str);
 const CHAT_ONLINE: Expected = (ModelClass::CheapOnline, "route:light_chat_online");
 const CHAT_WARM: Expected = (ModelClass::LightLocal, "route:light_chat_local");
-const RESEARCH: Expected = (ModelClass::CheapOnline, "route:research_online");
+// Best known searcher (bundled search scores) — StrongOnline, not cheapest.
+const RESEARCH: Expected = (ModelClass::StrongOnline, "route:research_online");
 const CODE: Expected = (ModelClass::StrongOnline, "route:code_online");
 const FALLBACK: Expected = (ModelClass::LightLocal, "local:no_keys");
 

@@ -457,11 +457,11 @@ describe("composer slash commands", () => {
     const onOpenSection = vi.fn();
     api.downloadModels.mockResolvedValueOnce({});
     render(<Chat onOpenSettings={() => {}} onOpenSection={onOpenSection} />);
-    api.runSlash.mockResolvedValueOnce({ kind: "downloadModel", id: "muse-glimmer-30b-heretic-q4_k_m", name: "Muse Glimmer 30B" });
-    await userEvent.type(screen.getByLabelText("Message"), "/download muse-glimmer-30b-heretic-q4_k_m{Enter}");
-    await waitFor(() => expect(api.downloadModels).toHaveBeenCalledWith(["muse-glimmer-30b-heretic-q4_k_m"]));
+    api.runSlash.mockResolvedValueOnce({ kind: "downloadModel", id: "muse-glimmer-1.5-30b-q4_k", name: "Muse Glimmer 1.5 30B" });
+    await userEvent.type(screen.getByLabelText("Message"), "/download muse-glimmer-1.5-30b-q4_k{Enter}");
+    await waitFor(() => expect(api.downloadModels).toHaveBeenCalledWith(["muse-glimmer-1.5-30b-q4_k"]));
     expect(await screen.findByRole("status", { name: "/download result" })).toHaveTextContent(
-      "Downloading Muse Glimmer 30B. Settings → Local AI shows how it's going.",
+      "Downloading Muse Glimmer 1.5 30B. Settings → Local AI shows how it's going.",
     );
     api.runSlash.mockResolvedValueOnce({ kind: "openSection", section: "localAi" });
     await userEvent.type(screen.getByLabelText("Message"), "/download{Enter}");

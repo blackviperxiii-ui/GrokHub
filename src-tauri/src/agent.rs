@@ -217,6 +217,8 @@ pub enum UiEvent {
     },
     Done {
         stop: String,
+        /// True for tool-using or multi-step work, not a plain chat reply.
+        worked: bool,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
     /// names a real action (nyx_core::chips::reply_suggestions).
@@ -593,7 +595,10 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error {
             message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
-        AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
+        AcpEvent::Done { stop_reason } => UiEvent::Done {
+            stop: stop_reason,
+            worked: false,
+        },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
@@ -1687,6 +1692,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // recap card's details fold reads them at Done.
         let mut tool_rows: Vec<(String, nyx_core::turn_timeline::ToolRow)> = Vec::new();
         let turn_start_ms = nyx_core::now_ms();
+        let mut multi_step_work = false;
         let prev_assistant_count = if conversation_id.starts_with("shell-") {
             nyx_agent::load_session(&conversation_id)
                 .map(|info| {
@@ -1713,7 +1719,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     crate::task_feed::touch(&conversation_id);
                 }
             }
-            if let UiEvent::Done { stop: s } = &mut ui {
+            if matches!(&ui, UiEvent::Plan { text } if !text.trim().is_empty())
+                || matches!(&ui, UiEvent::Todos { todos } if todos.len() > 1)
+            {
+                multi_step_work = true;
+            }
+            if let UiEvent::Done { stop: s, worked } = &mut ui {
+                *worked = !tool_rows.is_empty() || multi_step_work;
                 // Halt cancels a waiting tool too; the turn reads as halted.
                 if halted.load(Ordering::SeqCst) {
                     *s = HALTED.into();
@@ -1778,7 +1790,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     reply_fold.saw_tool();
                 }
-                UiEvent::Done { stop: s } => {
+                UiEvent::Done { stop: s, .. } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
@@ -1986,6 +1998,19 @@ mod tests {
     use std::time::Duration;
 
     /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
+    #[test]
+    fn bare_done_event_is_not_a_work_completion() {
+        assert_eq!(
+            ui_event(AcpEvent::Done {
+                stop_reason: "end_turn".into()
+            }),
+            Some(UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: false
+            })
+        );
+    }
+
     #[test]
     fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
         let mut fold = nyx_core::chat_view::ReplyAccum::new();
@@ -2395,7 +2420,8 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&UiEvent::Done {
-                stop: "end_turn".into()
+                stop: "end_turn".into(),
+                worked: true,
             })
         );
     }

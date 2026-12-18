@@ -214,14 +214,18 @@ export function Mods() {
   function loadRail() {
     modsGames().then(
       (v) => {
-        setView(v);
+        setView(
+          v && Array.isArray(v.games)
+            ? v
+            : { games: [], cant: Array.isArray(v?.cant) ? v.cant : [], status: v?.status ?? "", offline: Boolean(v?.offline) },
+        );
         setRailError(null);
       },
       (err) => setRailError(String(err)),
     );
   }
   function loadForYou() {
-    modsForYou().then(setForYou, () => setForYou([]));
+    modsForYou().then((list) => setForYou(Array.isArray(list) ? list : []), () => setForYou([]));
   }
   const loadAll = useEffectEvent(() => {
     loadRail();

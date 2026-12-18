@@ -7,6 +7,8 @@ import type { Capabilities, ChatRow, Profile, RecordStatus } from "./api";
 
 // The App's own chat listener (the Activity Dock); tests push events through it.
 const chatHandlers = vi.hoisted(() => [] as ((envelope: unknown) => void)[]);
+const remoteHandlers = vi.hoisted(() => [] as ((alert: unknown) => void)[]);
+const viewedChatHandler = vi.hoisted(() => ({ current: undefined as ((id: string) => void) | undefined }));
 // The tray's Halt and Super+Shift+Esc reach the window through this.
 const haltHandlers = vi.hoisted(() => [] as ((stopped: string[]) => void)[]);
 const ranHandlers = vi.hoisted(() => [] as ((run: unknown) => void)[]);
@@ -50,7 +52,11 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
-  onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
+  onRemoteAlert: vi.fn((handler: (alert: unknown) => void) => {
+    remoteHandlers.push(handler);
+    return Promise.resolve(() => {});
+  }),
+  setViewedChat: vi.fn(() => Promise.resolve()),
   onCompanionEvent: vi.fn((handler: (event: unknown) => void) => {
     companionHandlers.push(handler);
     return Promise.resolve(() => {});
@@ -96,13 +102,16 @@ vi.mock("./Chat", () => ({
     deleted,
     clear,
     onSignIn,
+    onConversation,
   }: {
     prefill?: { text: string; n: number; conversationId?: string; send?: boolean };
     open?: { id: string; n: number };
     deleted?: { id: string; ids?: string[]; n: number };
     clear?: { n: number };
     onSignIn: () => void;
+    onConversation: (id: string) => void;
   }) => {
+    viewedChatHandler.current = onConversation;
     if (paneThrows.chat) throw new Error("chat blew up");
     return (
       <div>
@@ -1254,7 +1263,7 @@ describe("App", () => {
     await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
     act(() => {
       for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "text", text: "Hi" } });
-      for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "done", stop: "end_turn" } });
+      for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "done", stop: "end_turn", worked: true } });
     });
     focus.mockRestore();
     await userEvent.click(await screen.findByRole("button", { name: "Notifications, 2 new" }));
@@ -1272,6 +1281,64 @@ describe("App", () => {
       within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open chat" }),
     );
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
+  });
+
+  it("only adds a finished-work bell when the completed chat is not being viewed", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    chatHandlers.length = 0;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      render(<App />);
+      await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
+      act(() => viewedChatHandler.current?.("shell-c9"));
+      function finish(id: string, worked: boolean, stop = "end_turn") {
+        act(() => {
+          for (const h of chatHandlers) h({ conversationId: id, event: { kind: "done", stop, worked } });
+        });
+      }
+      finish("shell-c9", true);
+      finish("shell-other", false);
+      finish("shell-other", true, "halted");
+      expect(screen.queryByRole("button", { name: /Notifications, [1-9]/ })).toBeNull();
+      finish("shell-other", true);
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      focus.mockReturnValue(false);
+      finish("shell-c9", true);
+      await screen.findByRole("button", { name: "Notifications, 2 new" });
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent('Reply finished in "Trip plans"');
+    } finally {
+      focus.mockRestore();
+      hidden.mockRestore();
+    }
+  });
+
+  it("remote completion alerts are suppressed for the viewed chat and do not duplicate the bell", async () => {
+    api.getCapabilities.mockResolvedValue(api.WEB);
+    chatHandlers.length = 0;
+    remoteHandlers.length = 0;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      render(<App />);
+      await waitFor(() => expect(remoteHandlers.length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Halt" })).toBeNull());
+      act(() => viewedChatHandler.current?.("shell-c9"));
+      function complete(id: string) {
+        act(() => {
+          for (const handler of chatHandlers) handler({ conversationId: id, event: { kind: "done", stop: "end_turn", worked: true } });
+          remoteHandlers.at(-1)?.({ id: "done:" + id, kind: "run_done", title: "Reply finished", body: "Response is ready.", conversationId: id });
+        });
+      }
+      complete("shell-c9");
+      expect(screen.queryByRole("button", { name: /Notifications, [1-9]/ })).toBeNull();
+      complete("shell-other");
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+    } finally {
+      focus.mockRestore();
+      hidden.mockRestore();
+    }
   });
 
   it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {

@@ -3054,8 +3054,8 @@ fn prepare_call(
         openrouter_opt_in: openrouter_opt_in(config_dir),
         x_intent: is_x_query(&user_text),
     });
-    // The prompt calls the assistant Grok: every call that reaches a provider
-    // is told which model really answers, so it says so when asked.
+    // Nyx stays the assistant persona; the provider model is identified
+    // separately so it can be named truthfully when asked.
     super::identity::stamp(&mut req.to_mut().input, model, None, effort);
     let key = key(config_dir, &p.id)
         .ok_or_else(|| ClientError::Protocol(format!("no key for {}: add it in Settings", p.id)))?;
