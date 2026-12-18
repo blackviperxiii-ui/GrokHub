@@ -1,21 +1,30 @@
 // Composer attachments (LO-17i): the + button, a paste or a drop stages a
 // file on the desktop (src-tauri/src/attach.rs); chips above the composer show
 // what goes with the next message. Nothing is sent until the person sends.
-import { useState, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useState, type ClipboardEvent, type DragEvent } from "react";
 import { Plus, X } from "lucide-react";
 import { pickAttachments, removeAttachment, stageAttachment, type StageOutcome, type Staged } from "./api";
 import { PRODUCT_NAME } from "./brand";
-import { PICTURE_BYTES_ABSURD, fitPicture } from "./features/composer-attach/fitPicture";
-import { readTransfer } from "./features/composer-attach/readTransfer";
+import { errorText } from "./errorText";
+import {
+  ATTACH_MAX,
+  TOO_MANY,
+  adoptOutcomes,
+  clearChips,
+  dropChip,
+  openSession,
+  setOpen,
+  stageFiles,
+} from "./features/composer-attach/attachSession";
+import { fitPicture } from "./features/composer-attach/fitPicture";
+import { dragMayHoldPicture, readTransfer } from "./features/composer-attach/readTransfer";
 import { Tooltip } from "./features/floating/Tooltip";
 
-/** The cabin's limit (`nyx_core::attach::PENDING_ATTACH_MAX`). */
-export const ATTACH_MAX = 10;
+export { ATTACH_MAX, TOO_MANY };
 /** The biggest file the desktop takes (`IMAGE_FILE_CAP`), checked before reading. */
 export const ATTACH_BYTES_MAX = 8 * 1024 * 1024;
 /** The web app's calls stop at 1 MB, and base64 grows a file by a third. */
 export const REMOTE_ATTACH_BYTES_MAX = 700 * 1024;
-export const TOO_MANY = "too many attachments";
 export const TOO_LARGE = "file is too large";
 export const REMOTE_TOO_BIG = `is over 700 KB, too big for the web app. Attach it in ${PRODUCT_NAME} on your computer.`;
 export const UNREADABLE_PASTE =
@@ -37,10 +46,13 @@ export function fileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** A pasted image often has no useful name. */
-function fileName(file: File): string {
-  if (file.name) return file.name;
-  return file.type === "image/jpeg" ? "pasted.jpg" : "pasted.png";
+/** A drop over the message box puts its text there the browser's way. */
+function typing(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("textarea, input, [contenteditable='true']") !== null;
+}
+
+function unstage(conversationId: string, path: string) {
+  void removeAttachment(conversationId, path).catch(() => {});
 }
 
 export interface Attachments {
@@ -64,70 +76,54 @@ export interface Attachments {
 
 /** The composer's waiting files for one conversation. */
 export function useAttachments(conversationId: string, { remote }: { remote: boolean }): Attachments {
+  const [session, setSession] = useState(() => openSession(conversationId));
   const [files, setFiles] = useState<Staged[]>([]);
   const [note, setNote] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   // A new conversation starts with no files waiting.
-  const [forId, setForId] = useState(conversationId);
-  if (forId !== conversationId) {
-    setForId(conversationId);
+  if (session.id !== conversationId) {
+    setSession(openSession(conversationId));
     setFiles([]);
     setNote(null);
   }
+  // Files still staging when the chat is left are removed, not shown in the next one.
+  useEffect(() => {
+    setOpen(session, true);
+    return () => setOpen(session, false);
+  }, [session]);
 
-  function take(outcomes: StageOutcome[]) {
-    const staged = outcomes.flatMap((o) => (o.staged ? [o.staged] : []));
+  function show(outcomes: StageOutcome[] | null) {
+    if (!outcomes) return;
     const errors = outcomes.flatMap((o) => (o.error ? [o.error] : []));
-    if (staged.length) setFiles((now) => [...now, ...staged]);
+    setFiles(session.chips);
     setNote(errors.length ? errors.join(" ") : null);
   }
 
   async function add(list: File[]) {
-    const outcomes: StageOutcome[] = [];
-    let room = ATTACH_MAX - files.length;
     const limit = remote ? REMOTE_ATTACH_BYTES_MAX : ATTACH_BYTES_MAX;
-    const tooBig = (name: string) => (remote ? `${name} ${REMOTE_TOO_BIG}` : `${name}: ${TOO_LARGE}`);
-    for (const file of list) {
-      const name = fileName(file);
-      if (room <= 0) {
-        outcomes.push({ staged: null, error: `${name}: ${TOO_MANY}` });
-        continue;
-      }
-      // A big picture is drawn smaller to fit; anything else past the limit,
-      // or a picture too big to be worth decoding, is refused.
-      const picture = file.type.startsWith("image/");
-      if (file.size > (picture ? PICTURE_BYTES_ABSURD : limit)) {
-        outcomes.push({ staged: null, error: tooBig(name) });
-        continue;
-      }
-      try {
-        const ready = (await fitPicture(new File([file], name, { type: file.type }), limit)) ?? { name, blob: file };
-        if (ready.blob.size > limit) {
-          outcomes.push({ staged: null, error: tooBig(name) });
-          continue;
-        }
-        const staged = await stageAttachment(conversationId, ready.name, await base64(ready.blob));
-        outcomes.push({ staged, error: null });
-        room -= 1;
-      } catch (err) {
-        outcomes.push({ staged: null, error: String(err) });
-      }
-    }
-    take(outcomes);
+    show(
+      await stageFiles(session, list, {
+        limit,
+        tooBig: (name) => (remote ? `${name} ${REMOTE_TOO_BIG}` : `${name}: ${TOO_LARGE}`),
+        fit: (file) => fitPicture(file, limit),
+        stage: async (id, name, blob) => stageAttachment(id, name, await base64(blob)),
+        unstage,
+      }),
+    );
   }
 
   async function pick() {
     try {
-      take(await pickAttachments(conversationId));
+      show(adoptOutcomes(session, await pickAttachments(session.id), unstage));
     } catch (err) {
-      setNote(String(err));
+      if (!session.closed) setNote(errorText(err));
     }
   }
 
   function remove(path: string) {
-    setFiles((now) => now.filter((f) => f.path !== path));
+    setFiles(dropChip(session, path));
     setNote(null);
-    void removeAttachment(conversationId, path).catch(() => {});
+    unstage(session.id, path);
   }
 
   // Text goes into the box the browser's way; only pictures and files are
@@ -143,8 +139,10 @@ export function useAttachments(conversationId: string, { remote }: { remote: boo
     }
   }
 
+  // Types are all a drag shows before the drop, so a drag that may carry a
+  // picture (a file, image data, or a web page's html) is let in.
   function onDragOver(event: DragEvent) {
-    if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
+    if (!dragMayHoldPicture(event.dataTransfer?.types)) return;
     event.preventDefault();
     setDragging(true);
   }
@@ -157,16 +155,19 @@ export function useAttachments(conversationId: string, { remote }: { remote: boo
 
   // The desktop window and the web app both take drops here, as files; the
   // shell's own drop handling stays off (tauri.conf.json), so a file is
-  // staged once.
+  // staged once. A drop that was let in and holds nothing to stage is stopped
+  // outside the box, so a dropped link never opens in the window.
   function onDrop(event: DragEvent) {
     setDragging(false);
     const got = readTransfer(event.dataTransfer);
     if (got.files.length > 0) {
       event.preventDefault();
       void add(got.files);
-    } else if (got.unreadable) {
+    } else if (got.held) {
       event.preventDefault();
       setNote(UNREADABLE_DROP);
+    } else if (dragMayHoldPicture(event.dataTransfer?.types) && !typing(event.target)) {
+      event.preventDefault();
     }
   }
 
@@ -177,9 +178,9 @@ export function useAttachments(conversationId: string, { remote }: { remote: boo
     add,
     pick,
     remove,
-    adopt: take,
+    adopt: (outcomes) => show(adoptOutcomes(session, outcomes, unstage)),
     clear: () => {
-      setFiles([]);
+      setFiles(clearChips(session));
       setNote(null);
     },
     onPaste,
