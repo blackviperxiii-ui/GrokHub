@@ -67,14 +67,14 @@ impl KvType {
         }
     }
 
-    fn flag_k(self) -> &'static str {
+    pub(super) fn flag_k(self) -> &'static str {
         match self {
             KvType::Q8 | KvType::Q8kQ4v => "q8_0",
             KvType::Q4 => "q4_0",
         }
     }
 
-    fn flag_v(self) -> &'static str {
+    pub(super) fn flag_v(self) -> &'static str {
         match self {
             KvType::Q8 => "q8_0",
             KvType::Q8kQ4v | KvType::Q4 => "q4_0",

@@ -2208,6 +2208,16 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
         Some(super::super::local_preset::SLOT_EMBED)
     );
     assert!(args_on.iter().any(|a| a == "--models-preset"));
+    assert!(
+        args_on.windows(2).any(|w| w == ["--models-max", "1"]),
+        "without a proven first plan the real launch refuses co-load"
+    );
+    let ini = std::fs::read_to_string(bin.with_file_name("llama-models-preset.ini")).unwrap();
+    assert!(ini
+        .split_once("[embed]\n")
+        .unwrap()
+        .1
+        .contains("n-gpu-layers = 0"));
 
     let (_, routed_no_flag, emb_no_flag) =
         select_launch_args(&bin, &chat, "127.0.0.1", 8080, None, false, true, "-m FILE");
