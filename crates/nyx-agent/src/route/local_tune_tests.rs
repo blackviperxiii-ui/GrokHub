@@ -101,15 +101,16 @@ fn the_record_lives_in_the_tune_folder_and_counts_only_real_chat_replies() {
     let dir = crate::harness::test_dir("local-tune");
     let base = arm(1, false, 512);
     let tag = Tag {
-        key: "m.gguf|gpu|Normal".into(),
+        key: performance_key("m.gguf|gpu|CUDA", "Normal"),
         arm: base,
         base,
         cands: candidates(base, true),
     };
     assert_eq!(current(&dir, &tag.key, &tag.cands, base), base);
-    started(&dir, &tag, Some(2_000));
-    observe(40.0, 500.0, 200);
-    observe(90.0, 500.0, 8);
+    started("backend-test", &dir, &tag, Some(2_000));
+    observe("backend-test", 40.0, 500.0, 200);
+    observe("other-server", 2.0, 1.0, 200);
+    observe("backend-test", 90.0, 500.0, 8);
     let rec = load(&dir).remove(&tag.key).unwrap();
     assert_eq!(
         rec.arms.get("np1-plain-ub512"),
@@ -173,4 +174,32 @@ fn negative_reward_does_not_promote_slower_canary() {
         rec.observe(&slower.label(), slow_neg, &cands);
     }
     assert_eq!(rec.promoted.as_deref(), Some(base.label().as_str()));
+}
+
+#[test]
+fn old_gpu_labeled_performance_arms_are_not_migrated_as_verified() {
+    let dir = crate::harness::test_dir("legacy-backend-tuning");
+    let legacy = "model.gguf|RX 9070 XT|ROCm|Normal";
+    let actual = performance_key("model.gguf|cpu|CPU", "Normal");
+    let mut all = BTreeMap::new();
+    all.insert(legacy.to_string(), Record::default());
+    all.insert(actual.clone(), Record::default());
+    std::fs::write(dir.join(TUNE_FILE), serde_json::to_vec(&all).unwrap()).unwrap();
+    let loaded = load(&dir);
+    assert!(!loaded.contains_key(legacy));
+    assert!(loaded.contains_key(&actual));
+    let base = arm(1, false, 512);
+    started(
+        "migration-server",
+        &dir,
+        &Tag {
+            key: actual,
+            arm: base,
+            base,
+            cands: vec![base],
+        },
+        None,
+    );
+    let persisted = std::fs::read_to_string(dir.join(TUNE_FILE)).unwrap();
+    assert!(!persisted.contains(legacy));
 }

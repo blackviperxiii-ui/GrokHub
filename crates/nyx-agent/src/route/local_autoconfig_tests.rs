@@ -2745,3 +2745,39 @@ fn windows_dedicated_budget_disables_engine_fit_at_launch() {
     forget_profile();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn actual_loaded_backend_rekeys_the_performance_arm() {
+    use crate::route::local_tune::{self as tune, Arm, Tag};
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = crate::harness::test_dir("actual-backend-tune");
+    let model = dir.join("model.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let p = amd_16gb_desktop();
+    set_profile(p.clone(), dir.clone());
+    let mut launch = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let arm = Arm {
+        slots: 1,
+        draft: false,
+        ubatch: 512,
+    };
+    let predicted = tune_key(&model, gguf::model_bytes(&model), &p, Backend::Rocm);
+    launch.run.tune = Some(Box::new(Tag {
+        key: tune::performance_key(&predicted, "Normal"),
+        arm,
+        base: arm,
+        cands: vec![arm],
+    }));
+    let actual = observed_tune_tag(&launch, &model, Backend::Cpu).unwrap();
+    assert!(actual.key.contains("|cpu|CPU|"));
+    assert!(!actual.key.contains("|ROCm|"));
+    assert_eq!(actual.arm, arm);
+    forget_profile();
+}

@@ -841,12 +841,12 @@ fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
         disk_kind: lp::DiskKind::Unknown,
         ram_speed_mhz: None,
     };
-    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown";
+    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown|loaded-backend-v1=Unknown";
     assert_eq!(bench_key_from(&m, None), key);
     assert_eq!(bench_key_from(&m, Some(&live)), key);
     assert_eq!(
         bench_key_from(&machine(Vec::new(), 8_192), None),
-        "cpu:0:8192:Unknown"
+        "cpu:0:8192:Unknown|loaded-backend-v1=CPU"
     );
 }
 
