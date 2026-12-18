@@ -137,6 +137,13 @@ pub use eval::effort_sweep::{
     EffortArmMetrics, EffortSweepReport,
 };
 pub use eval::harness_behavior::{run_harness_behavior_eval, CaseResult, HarnessBehaviorReport};
+pub use eval::regression_fixture::{
+    capture_from_builtin, capture_from_session, case_from_spans, load_cases, regressions_dir,
+    run_regression_case, run_regression_dir, run_regression_fixtures, scrub_case, scrub_check,
+    seed_action_loop_session, write_case, CaseMiss, CaseResult as RegressionCaseResult,
+    CaseSource, CaseSpan, RegressionCase, RegressionReport, EXPECT_ABSENT, EXPECT_PRESENT,
+    FIXTURE_ACTION_LOOP, REGRESSIONS_DIR,
+};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed,
     check_tool_calls as check_live_tool_calls, compare_rt05_arms, dream_lessons_passed,
