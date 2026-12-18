@@ -2100,11 +2100,11 @@ pub fn app_host_initialize() -> Value {
 /// (an `isError` result, a JSON-RPC error message, a saved error), so it goes
 /// inside the untrusted fence behind a trusted lead, like a successful result.
 fn fenced_error(text: &str) -> ToolOutput {
-    ToolOutput::err(format!(
-        "{}\n{}",
-        fence::ERROR_LEAD,
-        fence::fence("mcp", text)
-    ))
+    let body = format!("{}\n{}", fence::ERROR_LEAD, fence::fence("mcp", text));
+    match crate::tools::classify_transport_err(text) {
+        Some((kind, hint)) => ToolOutput::err_kind(body, kind, hint),
+        None => ToolOutput::err(body),
+    }
 }
 
 /// `Title: description (server hint: …)` for the model, the description

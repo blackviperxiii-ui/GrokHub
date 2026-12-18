@@ -1,0 +1,1 @@
+- Agent: structured tool error kinds and recovery hints on ToolOutput (shell 126/127, read/edit not-found/stale, search/fetch timeout/transient, MCP auth/transient), with one transient backoff retry and kind-aware failed_check_ran.

@@ -37,6 +37,8 @@ pub struct Ran {
     /// Pages this call opened or listed (LO-51): web_search results, the
     /// page web_fetch read, the page a browser went to.
     pub urls: Vec<String>,
+    /// Structured failure kind when the tool set one; otherwise `None`.
+    pub error_kind: Option<crate::tools::ToolErrorKind>,
 }
 
 /// Notes one run can get from these checks: one per new round of calls, so a
@@ -64,11 +66,18 @@ pub(crate) fn note_ran(
         &call.arguments,
         !output.failed,
         &output.text,
+        output.error_kind,
     ));
 }
 
 impl Ran {
-    pub fn new(name: &str, arguments: &str, ok: bool, output: &str) -> Self {
+    pub fn new(
+        name: &str,
+        arguments: &str,
+        ok: bool,
+        output: &str,
+        error_kind: Option<crate::tools::ToolErrorKind>,
+    ) -> Self {
         let value: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
         let command = if name == "run_terminal_command" {
             value
@@ -117,6 +126,7 @@ impl Ran {
             ok,
             output,
             urls,
+            error_kind,
         }
     }
 
@@ -2041,8 +2051,7 @@ mod tests {
             "run_terminal_command",
             &serde_json::json!({ "command": command }).to_string(),
             ok,
-            output,
-        )
+            output, None)
     }
 
     fn write(path: &str) -> Ran {
@@ -2050,8 +2059,7 @@ mod tests {
             "write",
             &serde_json::json!({ "path": path, "contents": "x" }).to_string(),
             true,
-            "ok",
-        )
+            "ok", None)
     }
 
     fn kinds(f: &[Finding]) -> Vec<&'static str> {
@@ -2064,15 +2072,14 @@ mod tests {
 
     #[test]
     fn a_turn_whose_searches_found_nothing_or_failed_came_up_empty() {
-        let search = |out: &str| Ran::new("web_search", r#"{"query":"patch 2.1"}"#, true, out);
+        let search = |out: &str| Ran::new("web_search", r#"{"query":"patch 2.1"}"#, true, out, None);
         let found = search("1. Patch notes - https://example.com/patch-2-1\n");
         let nothing = search("No results.");
         let fetch_failed = Ran::new(
             "web_fetch",
             r#"{"url":"https://example.com/patch-2-1"}"#,
             false,
-            "HTTP 404",
-        );
+            "HTTP 404", None);
         let reply = "Here are the notes.";
         assert!(came_up_empty(reply, std::slice::from_ref(&nothing)));
         assert!(came_up_empty(
@@ -2100,14 +2107,12 @@ mod tests {
             "web_fetch",
             r#"{"url":"https://www.wowhead.com/item=226995/aqir-research-token"}"#,
             true,
-            "page text",
-        );
+            "page text", None);
         let searched = Ran::new(
             "web_search",
             r#"{"query":"aqir research token turn in"}"#,
             true,
-            "1. Aqir token guide - https://www.icy-veins.com/wow/aqir-tokens\n",
-        );
+            "1. Aqir token guide - https://www.icy-veins.com/wow/aqir-tokens\n", None);
         let reply = "Turn them in at the vendor ([Wowhead](https://wowhead.com/item=226995/aqir-research-token)), see https://www.icy-veins.com/wow/aqir-tokens.";
         assert!(sources(reply, &[fetched.clone(), searched.clone()], &[], "").is_empty());
         // The old turn's link nobody opened this turn.
@@ -2140,8 +2145,7 @@ mod tests {
             "web_fetch",
             r#"{"url":"https://www.wowhead.com/guide/old-aqir-guide"}"#,
             false,
-            "404",
-        );
+            "404", None);
         assert_eq!(sources(stale, &[failed], &[], "").len(), 1);
     }
 
@@ -2271,8 +2275,7 @@ mod tests {
             "read_file",
             r#"{"path":"README.md"}"#,
             true,
-            "# hi",
-        )];
+            "# hi", None)];
         assert_eq!(
             kinds(&check("I updated `README.md`.", &read)),
             vec![FILE_NOT_WRITTEN]
@@ -2280,7 +2283,7 @@ mod tests {
         // Nothing ran this turn, or a subagent did the work: coverage stays quiet.
         assert!(check("Committed and pushed to origin.", &[]).is_empty());
         let sub = [
-            Ran::new("spawn_subagent", "{}", true, "done"),
+            Ran::new("spawn_subagent", "{}", true, "done", None),
             write("a.rs"),
         ];
         assert!(check("Committed and pushed to origin.", &sub).is_empty());
@@ -2437,8 +2440,7 @@ mod tests {
             "models_check",
             "{}",
             true,
-            "Claude (Anthropic): Auto can use it.",
-        );
+            "Claude (Anthropic): Auto can use it.", None);
         assert_eq!(
             kinds(&connections(
                 "Claude is connected: Auto can use it.",
@@ -2510,7 +2512,7 @@ mod tests {
         "Yeah, I see the card... It's that thing about checking out the agent code structure";
 
     fn tool(name: &str, ok: bool) -> Ran {
-        Ran::new(name, "{}", ok, "{\"title\":\"Nyx trial 1\"}")
+        Ran::new(name, "{}", ok, "{\"title\":\"Nyx trial 1\"}", None)
     }
 
     #[test]
@@ -2532,8 +2534,7 @@ mod tests {
             "use_tool",
             r#"{"name":"notion__notion-fetch","arguments":{}}"#,
             true,
-            "ok",
-        );
+            "ok", None);
         assert!(unread_data(CARD_CLAIM, &[via_use_tool]).is_empty());
         assert_eq!(
             kinds(&unread_data(CARD_CLAIM, &[tool("read_file", true)])),
