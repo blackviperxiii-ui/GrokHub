@@ -474,6 +474,15 @@ pub(super) fn handle_empty_reply(
             return outcome;
         }
     }
+    // The reply may state only results whose row is verified: every ordered
+    // helper's row that is not goes on top of it.
+    let unverified: Vec<String> = crate::order_check::take_unverified(input.conversation_id)
+        .into_iter()
+        .filter(|line| !last_assistant.contains(line.as_str()))
+        .collect();
+    if !unverified.is_empty() {
+        prepend_banner(history, on_event, last_assistant, unverified.join("\n"));
+    }
     if unread_line {
         stop_with_note(
             history,
@@ -511,7 +520,7 @@ fn run_judge(
     blocked: bool,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<EmptyReplyOutcome> {
-    let criteria = crate::judge::criteria(state.brief.as_ref(), input.conversation_id);
+    let criteria = crate::judge::criteria(state.brief.as_ref());
     if blocked
         || criteria.is_empty()
         || crate::code_guard::is_chat_only(input.conversation_id)

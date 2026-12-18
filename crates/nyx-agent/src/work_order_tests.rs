@@ -194,7 +194,7 @@ fn the_rendered_task_carries_the_whole_order() {
 }
 
 fn block(order: &WorkOrder, status: &str, report: &str) -> Value {
-    let line = result_block(order, "task-7", status, report);
+    let line = result_block(order, "task-7", status, report, None);
     let json = line.strip_prefix("result block: ").unwrap();
     serde_json::from_str(json).unwrap()
 }

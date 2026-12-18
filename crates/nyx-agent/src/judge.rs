@@ -1,17 +1,16 @@
 //! An independent judge for runs that write no code and drive no desktop.
 //!
-//! A careful or critical Brief's done list, or the judge checks of a helper's
-//! work order, is graded at the end of the run by a fresh-context call routed
-//! as [`crate::route::CLASS_JUDGE`]. The call sees only the criteria, the final
-//! reply and what the run's tool calls did, never the history or the
-//! producer's reasoning. Unmet criteria go back to the run by name; after
+//! A careful or critical Brief's done list is graded at the end of the run by
+//! a fresh-context call routed as [`crate::route::CLASS_JUDGE`]. The call sees
+//! only the criteria, the final reply and what the run's tool calls did, never
+//! the history or the producer's reasoning. A work order's judge checks are
+//! graded after its helper ends ([`grade_order`]), seeing only the order and
+//! the artifact. Unmet criteria go back to the run by name; after
 //! [`DEFAULT_ROUNDS`] grading rounds (or `max_rounds` in `{config}/judge.toml`)
 //! the reply ends with the criteria still unmet. A judge that cannot run never
 //! holds the turn.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -36,6 +35,7 @@ pub const MAX_ROUNDS: u32 = 20;
 pub const JUDGE_CONFIG: &str = "judge.toml";
 
 const REPLY_CLIP: usize = 6000;
+const ARTIFACT_CLIP: usize = 12_000;
 const REASON_CLIP: usize = 200;
 const CRITERIA_CAP: usize = 20;
 
@@ -44,6 +44,14 @@ You grade a finished answer against numbered criteria. You see only the criteria
 what the run's tool calls did and the final reply; you did not write it. \
 Pass a criterion only when the final reply plainly meets it and nothing in the \
 tool calls contradicts it. A claim the tool calls do not back is not met. \
+Reply with JSON only: {\"criteria\":[{\"id\":1,\"pass\":true,\"reason\":\"one line\"}]}, \
+one entry for every criterion id.";
+
+const ORDER_JUDGE_SYSTEM: &str = "\
+You check a helper's finished work against its work order. You see only the order, \
+numbered criteria from it and the artifact: the helper's report and the files it may \
+change. You did not write it. Pass a criterion only when the artifact plainly meets it. \
+A claim in the report that the files do not back is not met. \
 Reply with JSON only: {\"criteria\":[{\"id\":1,\"pass\":true,\"reason\":\"one line\"}]}, \
 one entry for every criterion id.";
 
@@ -81,14 +89,12 @@ pub struct JudgeIn<'a> {
     pub usage: &'a mut Usage,
 }
 
-/// What a run is graded against: a careful or critical Brief's done list,
-/// then any rubric bound to the session (a work order's judge checks).
-pub fn criteria(brief: Option<&Brief>, conversation_id: &str) -> Vec<String> {
+/// What a run is graded against: a careful or critical Brief's done list.
+pub fn criteria(brief: Option<&Brief>) -> Vec<String> {
     let mut out: Vec<String> = brief
         .filter(|brief| brief.care >= Care::Careful)
         .map(|brief| brief.done.clone())
         .unwrap_or_default();
-    out.extend(bound_rubric(conversation_id));
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| !c.trim().is_empty() && seen.insert(c.trim().to_string()));
     out.truncate(CRITERIA_CAP);
@@ -106,9 +112,6 @@ pub fn applies(ran: &[Ran], written: &[String]) -> bool {
 
 /// One grading round. The call's usage is added to the run's.
 pub fn grade(inp: &mut JudgeIn<'_>) -> Verdict {
-    if inp.cancel.is_cancelled() {
-        return Verdict::Cancelled;
-    }
     let req = judge_request(
         inp.model,
         inp.conversation_id,
@@ -117,19 +120,44 @@ pub fn grade(inp: &mut JudgeIn<'_>) -> Verdict {
         inp.ran,
         inp.written,
     );
-    let turn = match crate::route::live::stream_routed(
-        inp.client,
-        &req,
-        inp.cancel,
-        &mut |_| {},
-        JUDGE_CLASS,
-    ) {
-        Ok(turn) => turn,
-        Err(ClientError::Cancelled) => return Verdict::Cancelled,
-        Err(err) => return Verdict::Failed(format!("the call failed: {err}")),
-    };
-    inp.usage.add(&turn.usage);
-    match parse_verdict(&turn.text, inp.criteria) {
+    ask(inp.client, &req, inp.cancel, inp.criteria, inp.usage)
+}
+
+/// Grades a finished work order's `artifact` (its helper's report and the
+/// files it may change) against the order's judge checks, in a call that
+/// sees the order and the artifact and nothing of the helper's run.
+pub fn grade_order(
+    client: &dyn ModelClient,
+    cancel: &CancelToken,
+    model: &str,
+    conversation_id: &str,
+    order: &WorkOrder,
+    artifact: &str,
+    usage: &mut Usage,
+) -> Verdict {
+    let criteria = order_criteria(order);
+    let req = order_request(model, conversation_id, order, &criteria, artifact);
+    ask(client, &req, cancel, &criteria, usage)
+}
+
+fn ask(
+    client: &dyn ModelClient,
+    req: &ResponsesRequest,
+    cancel: &CancelToken,
+    criteria: &[String],
+    usage: &mut Usage,
+) -> Verdict {
+    if cancel.is_cancelled() {
+        return Verdict::Cancelled;
+    }
+    let turn =
+        match crate::route::live::stream_routed(client, req, cancel, &mut |_| {}, JUDGE_CLASS) {
+            Ok(turn) => turn,
+            Err(ClientError::Cancelled) => return Verdict::Cancelled,
+            Err(err) => return Verdict::Failed(format!("the call failed: {err}")),
+        };
+    usage.add(&turn.usage);
+    match parse_verdict(&turn.text, criteria) {
         Some(unmet) if unmet.is_empty() => Verdict::Satisfied,
         Some(unmet) => Verdict::Unmet(unmet),
         None => Verdict::Failed("its reply did not parse".into()),
@@ -173,19 +201,40 @@ pub fn judge_request(
     written: &[String],
 ) -> ResponsesRequest {
     let mut lines = vec!["Criteria:".to_string()];
-    for (at, criterion) in criteria.iter().enumerate() {
-        lines.push(format!(
-            "{}. {}",
-            at + 1,
-            crate::close_check::one_line(criterion)
-        ));
-    }
+    lines.extend(numbered(criteria));
     lines.extend(crate::close_check::work_lines(ran, written));
     lines.push("Final reply:".into());
     lines.push(clip_chars(
         crate::close_check::cleaned(last_assistant).trim(),
         REPLY_CLIP,
     ));
+    request(model, conversation_id, JUDGE_SYSTEM, lines.join("\n"))
+}
+
+/// The order judge's whole request: the rendered order, its judge asks as
+/// numbered criteria, then the artifact.
+pub fn order_request(
+    model: &str,
+    conversation_id: &str,
+    order: &WorkOrder,
+    criteria: &[String],
+    artifact: &str,
+) -> ResponsesRequest {
+    let mut lines = vec![order.render(), String::new(), "Criteria:".to_string()];
+    lines.extend(numbered(criteria));
+    lines.push("Artifact:".into());
+    lines.push(clip_chars(artifact.trim(), ARTIFACT_CLIP));
+    request(model, conversation_id, ORDER_JUDGE_SYSTEM, lines.join("\n"))
+}
+
+fn numbered(criteria: &[String]) -> impl Iterator<Item = String> + '_ {
+    criteria
+        .iter()
+        .enumerate()
+        .map(|(at, c)| format!("{}. {}", at + 1, crate::close_check::one_line(c)))
+}
+
+fn request(model: &str, conversation_id: &str, system: &str, user: String) -> ResponsesRequest {
     ResponsesRequest {
         text_format: Some(JUDGE_FORMAT),
         model: model.to_string(),
@@ -193,11 +242,11 @@ pub fn judge_request(
         input: vec![
             InputItem::Message {
                 role: "system".into(),
-                content: vec![ContentPart::InputText(JUDGE_SYSTEM.into())],
+                content: vec![ContentPart::InputText(system.into())],
             },
             InputItem::Message {
                 role: "user".into(),
-                content: vec![ContentPart::InputText(lines.join("\n"))],
+                content: vec![ContentPart::InputText(user)],
             },
         ],
         conversation_id: conversation_id.to_string(),
@@ -276,45 +325,8 @@ pub fn max_rounds(config_dir: &Path) -> u32 {
     rounds.min(MAX_ROUNDS as usize) as u32
 }
 
-static RUBRICS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-
-fn rubrics() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    RUBRICS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Clears its session's rubric when dropped.
-pub struct RubricGuard {
-    session: String,
-}
-
-impl Drop for RubricGuard {
-    fn drop(&mut self) {
-        if let Ok(mut map) = rubrics().lock() {
-            map.remove(&self.session);
-        }
-    }
-}
-
-/// Grade `session`'s runs against `rubric` until the guard drops.
-pub fn bind_rubric(session: &str, rubric: Vec<String>) -> RubricGuard {
-    if let Ok(mut map) = rubrics().lock() {
-        map.insert(session.to_string(), rubric);
-    }
-    RubricGuard {
-        session: session.to_string(),
-    }
-}
-
-fn bound_rubric(session: &str) -> Vec<String> {
-    rubrics()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(session).cloned())
-        .unwrap_or_default()
-}
-
 /// A work order's judge checks: the asks a reviewer grades.
-pub fn order_rubric(order: &WorkOrder) -> Vec<String> {
+pub fn order_criteria(order: &WorkOrder) -> Vec<String> {
     order
         .acceptance
         .iter()

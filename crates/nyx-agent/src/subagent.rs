@@ -316,6 +316,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     task.finish(&done, timed_out);
@@ -548,6 +549,7 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     let answer = peer_answer(&done);
@@ -981,6 +983,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     (call.on_event)(LoopEvent::Task {
@@ -1143,7 +1146,15 @@ fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<
             "the run ended {}",
             status_line(&done.stop, done.cause)
         )],
-        "done" => crate::work_order::report_defects(order, &done.said),
+        "done" => {
+            let report = crate::work_order::report_defects(order, &done.said);
+            match &done.checked {
+                Some(checked) if report.is_empty() && checked.unchecked.is_none() => {
+                    checked.defects()
+                }
+                _ => report,
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -1236,6 +1247,9 @@ struct ChildDone {
     work: Option<Box<Work>>,
     /// Every findings card a review helper reported, in order.
     findings: Vec<String>,
+    /// A work order's acceptance checks on the helper's last answer; `None`
+    /// when they did not run.
+    checked: Option<crate::order_check::Checked>,
 }
 
 enum ChildNote {
@@ -1265,10 +1279,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
                 .with_tool("todo_write"),
         )
     });
-    // A work order's judge checks grade the helper's run like a done list.
-    let _rubric = job.order.as_ref().map(|order| {
-        crate::judge::bind_rubric(&job.conversation_id, crate::judge::order_rubric(order))
-    });
+    // A worktree helper's files leave its workspace when it is sealed, so its
+    // checks cannot be rechecked there later.
+    let in_worktree = job.work.is_some();
     let done = run_child_retrying(&job, &tx);
     // Acceptance / climb: the plan row shows checking until the verdict lands.
     if job.order.is_some() {
@@ -1345,7 +1358,9 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         }
         done.text.push_str(&line);
     }
-    // A work order's helper ends with its machine-readable result block.
+    // A work order's helper ends with its machine-readable result block, and
+    // with NOT VERIFIED above it when its checks did not all pass.
+    let cancelled = matches!(done.stop, StopReason::Cancelled | StopReason::Halted);
     if let Some(order) = &job.order {
         let status = status_kind(&done.stop, done.cause);
         crate::ledger::land(
@@ -1359,13 +1374,34 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
                 rung: job.ladder.as_ref().map(|l| l.rung.number()),
             },
         );
-        let block = crate::work_order::result_block(order, &job.agent_id, status, &done.said);
-        if !done.text.is_empty() {
-            done.text.push('\n');
+        let report_ok = crate::work_order::report_defects(order, &done.said).is_empty();
+        let mut row = crate::order_check::Row::new(
+            order,
+            &job.workspace,
+            status,
+            report_ok,
+            done.checked.as_ref(),
+        );
+        if in_worktree {
+            row.writes.clear();
         }
-        done.text.push_str(&block);
+        let block = crate::work_order::result_block(
+            order,
+            &job.agent_id,
+            status,
+            &done.said,
+            Some(row.block()),
+        );
+        for line in row.banner_line().into_iter().chain([block]) {
+            if !done.text.is_empty() {
+                done.text.push('\n');
+            }
+            done.text.push_str(&line);
+        }
+        if !cancelled {
+            crate::order_check::record(&job.parent_session, row);
+        }
     }
-    let cancelled = matches!(done.stop, StopReason::Cancelled | StopReason::Halted);
     job.tasks.note_end(&job.agent_id, &done.usage);
     if cancelled {
         let _ = job.tasks.append_output(&job.agent_id, &done.text);
@@ -1406,12 +1442,14 @@ fn run_child_retrying(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDo
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         },
         Err(_) => attempt().unwrap_or_else(|_| ChildDone {
             said: String::new(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
             stop: StopReason::Error(CRASHED_TWICE.into()),
 
             cause: EndCause::Error,
@@ -1508,11 +1546,12 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
             findings.borrow_mut().push(body.clone());
         }
     };
-    let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut |ev| {
+    let mut on_event = |ev: LoopEvent| {
         job.tasks.note_step(&agent_id, &ev);
         keep(&ev);
         emit_child(ev, background, &parent_session, tx)
-    });
+    };
+    let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut on_event);
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);
     // A SubagentStop hook that blocks sends the helper on once with its reason.
@@ -1521,32 +1560,67 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     {
         // The rerun goes on from the first run's record, so a check in it
         // covers the first run's changes and its own changes add to them.
-        let first = std::mem::take(&mut out.kept);
-        let again =
-            crate::run::run_loop_from(&input, &mut history, &reason, &[], first, &mut |ev| {
-                job.tasks.note_step(&agent_id, &ev);
-                keep(&ev);
-                emit_child(ev, background, &parent_session, tx)
-            });
+        go_on(&input, &mut history, &reason, &mut out, &mut on_event);
         let _ = crate::hooks::on_subagent_stop(
             &job.parent_session,
             &job.workspace,
             &job.kind_name,
             true,
         );
-        out.usage.add(&again.usage);
-        out.compacted |= again.compacted;
-        out.stop = again.stop;
-        out.cause = again.cause;
-        out.kept = again.kept;
     }
     // A fork's answer is what it added, not the chat it inherited. Once it
     // compacted, the inherited part is a summary and the whole is its own.
-    let own = if out.compacted || history.len() < inherited {
-        0
-    } else {
-        inherited
+    let own_of = |out: &crate::run::LoopOut, history: &[InputItem]| {
+        if out.compacted || history.len() < inherited {
+            0
+        } else {
+            inherited
+        }
     };
+    // A work order's answer is checked before the lead reads it. A failed
+    // check goes back to this helper, its run so far kept, until the checks
+    // pass, the same defect comes back, or the tries on this rung run out.
+    let mut checked = None;
+    if let Some(order) = &job.order {
+        let github = crate::board_github::LiveGithub;
+        let ctx = crate::order_check::Ctx {
+            cwd: &job.workspace,
+            github: &github,
+            client: job.client.as_ref(),
+            model: &job.model,
+            cancel: &job.cancel,
+            conversation_id: &job.conversation_id,
+        };
+        let mut ledger = nyx_core::defect_ledger::DefectLedger::default();
+        let mut tries = 0;
+        loop {
+            let said = last_said(&history[own_of(&out, &history)..]);
+            if status_kind(&out.stop, out.cause) != "done"
+                || !crate::work_order::report_defects(order, &said).is_empty()
+            {
+                checked = None;
+                break;
+            }
+            let now = crate::order_check::check(order, &ctx, &said, &mut out.usage);
+            if now.passed()
+                || now.unchecked.is_some()
+                || tries >= crate::order_check::RETRIES_PER_RUNG
+                || job.cancel.is_cancelled()
+            {
+                checked = Some(now);
+                break;
+            }
+            let delta = ledger.observe(&now.failures().join("\n"), 0);
+            if delta.remaining.iter().any(|(_, times)| *times >= 2) {
+                checked = Some(now);
+                break;
+            }
+            tries += 1;
+            let note = now.send_back_note(&delta);
+            go_on(&input, &mut history, &note, &mut out, &mut on_event);
+        }
+    }
+    let own = own_of(&out, &history);
     let mut text = child_text(&history[own..]);
     let did = did_lines(&out.kept);
     if !did.is_empty() {
@@ -1564,7 +1638,26 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         looked_at: looked_at(&history[own..]),
         work: None,
         findings: findings.into_inner(),
+        checked,
     }
+}
+
+/// Sends a helper's finished run on with `note`, from its own record, so a
+/// check after it covers the first run's changes and its own.
+fn go_on(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    note: &str,
+    out: &mut crate::run::LoopOut,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let first = std::mem::take(&mut out.kept);
+    let again = crate::run::run_loop_from(input, history, note, &[], first, on_event);
+    out.usage.add(&again.usage);
+    out.compacted |= again.compacted;
+    out.stop = again.stop;
+    out.cause = again.cause;
+    out.kept = again.kept;
 }
 
 fn emit_child(ev: LoopEvent, background: bool, session: &str, tx: &Option<Sender<ChildNote>>) {
@@ -3426,7 +3519,7 @@ mod tests {
             "work_order": {
                 "goal": goal,
                 "target": {"reads": ["src/lib.rs"]},
-                "acceptance": [{"kind": "command", "run": "cargo test", "expect": "ok"}],
+                "acceptance": [{"kind": "command", "run": "echo ok", "expect": "ok"}],
                 "report": {"format": "plain", "max_words": 40}
             }
         })
@@ -3570,7 +3663,7 @@ mod tests {
         );
         assert!(told[0].contains("Goal: name-the-cause-9021"), "{}", told[0]);
         assert!(
-            told[0].contains("- `cargo test` exits 0 and its output matches `ok`"),
+            told[0].contains("- `echo ok` exits 0 and its output matches `ok`"),
             "{}",
             told[0]
         );
@@ -3589,8 +3682,9 @@ mod tests {
         );
         assert_eq!(
             block["acceptance"],
-            json!([{"kind": "command", "run": "cargo test", "expect": "ok"}])
+            json!([{"kind": "command", "run": "echo ok", "expect": "ok"}])
         );
+        assert_eq!(block["verification"]["row"], "done");
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
@@ -5490,6 +5584,7 @@ mod tests {
                 looked_at: Vec::new(),
                 work: None,
                 findings: Vec::new(),
+                checked: None,
             }));
         });
         let past = std::time::Instant::now();
@@ -7372,6 +7467,7 @@ mod tests {
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         };
         assert_eq!(
             peer_answer(&done("  key sk-abcdefghijklmnopqrstuv here ".into())),
@@ -7709,8 +7805,8 @@ mod tests {
     }
 
     /// One work order's helper runs: (model, effort, task text) of each
-    /// child request, and the lead's read of the result.
-    type OrderRuns = (Vec<(String, Option<String>, String)>, String);
+    /// child request, the lead's read of the result, and the lead's reply.
+    type OrderRuns = (Vec<(String, Option<String>, String)>, String, String);
 
     /// A lead sends one work order; the helper's `n`th try answers
     /// `answer(n)`.
@@ -7722,6 +7818,20 @@ mod tests {
         tier: &str,
         answer: fn(usize) -> &'static str,
     ) -> OrderRuns {
+        let acceptance = json!([{"kind": "file", "path": "src"}]);
+        order_run_with(dir, cfg, tag, size, tier, acceptance, answer)
+    }
+
+    /// [`order_run`] with the order's own acceptance checks.
+    fn order_run_with(
+        dir: &Path,
+        cfg: &Path,
+        tag: &str,
+        size: &str,
+        tier: &str,
+        acceptance: Value,
+        answer: fn(usize) -> &'static str,
+    ) -> OrderRuns {
         let sid = session(tag);
         let parent = sid.clone();
         let order = json!({
@@ -7729,7 +7839,7 @@ mod tests {
             "work_order": {
                 "goal": "count the files",
                 "target": {"reads": ["src"]},
-                "acceptance": [{"kind": "file", "path": "src"}],
+                "acceptance": acceptance,
                 "report": {"format": "json"},
                 "size": size,
                 "tier": tier,
@@ -7742,7 +7852,7 @@ mod tests {
             let mut g = rec.lock().unwrap();
             if depth_of(&parent, &req.conversation_id) == 0 {
                 if n > 0 {
-                    g.1 = format!("{:?}", req.input);
+                    g.1 = joined_outputs(&req.input);
                 }
                 return if n == 0 {
                     one("o1", "spawn_subagent", &order)
@@ -7760,7 +7870,7 @@ mod tests {
         });
         let _cfg_guard = crate::perm::ConfigGuard::set(cfg);
         crate::subagent_policy::DEVICE_READY.with(|d| d.set(Some(false)));
-        let _ = run_parent(
+        let (_, history) = run_parent(
             &client,
             dir,
             &sid,
@@ -7770,14 +7880,18 @@ mod tests {
             &mut |_| {},
         );
         crate::subagent_policy::DEVICE_READY.with(|d| d.set(None));
-        seen.lock().unwrap().clone()
+        let mut runs = seen.lock().unwrap().clone();
+        runs.2 = crate::compact::message_text(history.last().unwrap());
+        runs
     }
 
-    #[test]
-    fn a_failed_order_climbs_worker_then_worker_high_then_lead() {
+    /// A scratch workspace with `src`, and a config whose registry holds
+    /// the cheap worker model, so orders climb worker, worker high, lead.
+    fn ladder_dir(tag: &str) -> (PathBuf, PathBuf) {
         use nyx_core::model_registry::store::save_registry;
         use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
-        let dir = scratch("ladder");
+        let dir = scratch(tag);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
         let mut reg = Registry::default();
@@ -7797,11 +7911,29 @@ mod tests {
         );
         save_registry(&cfg, &reg).unwrap();
         crate::route::local_task::set_dynamic(&cfg, true).unwrap();
-        let models =
-            |runs: &OrderRuns| -> Vec<String> { runs.0.iter().map(|(m, ..)| m.clone()).collect() };
-        let efforts = |runs: &OrderRuns| -> Vec<Option<String>> {
-            runs.0.iter().map(|(_, e, _)| e.clone()).collect()
-        };
+        (dir, cfg)
+    }
+
+    fn models(runs: &OrderRuns) -> Vec<String> {
+        runs.0.iter().map(|(m, ..)| m.clone()).collect()
+    }
+
+    fn efforts(runs: &OrderRuns) -> Vec<Option<String>> {
+        runs.0.iter().map(|(_, e, _)| e.clone()).collect()
+    }
+
+    /// The verification part of the result block the lead read.
+    fn verification(runs: &OrderRuns) -> Value {
+        let line = runs
+            .1
+            .lines()
+            .find_map(|l| l.strip_prefix("result block: "));
+        serde_json::from_str::<Value>(line.unwrap()).unwrap()["verification"].clone()
+    }
+
+    #[test]
+    fn a_failed_order_climbs_worker_then_worker_high_then_lead() {
+        let (dir, cfg) = ladder_dir("ladder");
 
         // A small order runs on the cheap lane, not the lead, and a report
         // that passes ends it on the first rung.
@@ -7853,6 +7985,90 @@ mod tests {
         });
         assert_eq!(models(&runs), ["grok-4.7"]);
         crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_whose_check_fails_once_is_sent_back_with_the_failure_and_passes() {
+        let (dir, cfg) = ladder_dir("check-once");
+        let run = "if [ -f tried ]; then echo fixed; else touch tried; echo 'widget.rs:3 missing semicolon'; exit 1; fi";
+        let runs = order_run_with(
+            &dir,
+            &cfg,
+            "check-once",
+            "small",
+            "inherit",
+            json!([{"kind": "command", "run": run}]),
+            |_| "{\"files\": 3}",
+        );
+        // One retry, to the same helper on the same rung, with the failure.
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast"]);
+        let retry = &runs.0[1].2;
+        assert!(
+            retry.contains("These acceptance checks of the work order failed:"),
+            "{retry}"
+        );
+        assert!(retry.contains("widget.rs:3 missing semicolon"), "{retry}");
+        assert!(!retry.contains("The last try"), "{retry}");
+        assert!(
+            !runs.0[0].2.contains("acceptance checks"),
+            "{}",
+            runs.0[0].2
+        );
+        // The row is done, with the passing check's proof.
+        let verified = verification(&runs);
+        assert_eq!(verified["verified"], true);
+        assert_eq!(verified["row"], "done");
+        assert_eq!(verified["checks"][0]["proof"]["verdict"], "pass");
+        assert_eq!(verified["checks"][0]["proof"]["reason"], "exit 0");
+        assert_eq!(runs.2, "parent done");
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_defect_twice_climbs_and_the_last_rung_ends_not_verified() {
+        let (dir, cfg) = ladder_dir("check-stuck");
+        let runs = order_run_with(
+            &dir,
+            &cfg,
+            "check-stuck",
+            "small",
+            "inherit",
+            json!([{"kind": "command", "run": "echo 'widget.rs:3 missing semicolon'; exit 1"}]),
+            |_| "{\"files\": 3}",
+        );
+        // Each rung: the first try, then one send-back; the same defect
+        // again stops that rung early and climbs.
+        assert_eq!(
+            models(&runs),
+            [
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4.7",
+                "grok-4.7"
+            ]
+        );
+        assert_eq!(efforts(&runs)[2].as_deref(), Some("high"));
+        let climbed = &runs.0[2].2;
+        assert!(
+            climbed.contains("The last try at this order failed:\\n- check failed: `echo 'widget.rs:3 missing semicolon'; exit 1` exits 0 (exit 1)"),
+            "{climbed}"
+        );
+        assert!(
+            !climbed.contains("acceptance checks of the work order failed"),
+            "{climbed}"
+        );
+        let verified = verification(&runs);
+        assert_eq!(verified["verified"], false);
+        assert_eq!(verified["row"], "blocked");
+        assert_eq!(
+            runs.2,
+            "NOT VERIFIED: count the files (still failing: check failed: `echo 'widget.rs:3 missing semicolon'; exit 1` exits 0 (exit 1))\n\nparent done"
+        );
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
     }

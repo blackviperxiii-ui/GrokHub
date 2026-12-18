@@ -373,8 +373,14 @@ impl WorkOrder {
 /// The machine-readable line that ends a work order helper's result.
 /// `status` is one of done, partial, failed, stopped; `report` is the
 /// helper's own last words.
-pub fn result_block(order: &WorkOrder, task_id: &str, status: &str, report: &str) -> String {
-    let block = json!({
+pub fn result_block(
+    order: &WorkOrder,
+    task_id: &str,
+    status: &str,
+    report: &str,
+    verification: Option<Value>,
+) -> String {
+    let mut block = json!({
         "status": status,
         "task_id": task_id,
         "report": {
@@ -385,6 +391,9 @@ pub fn result_block(order: &WorkOrder, task_id: &str, status: &str, report: &str
         },
         "acceptance": order.acceptance.iter().map(Check::gate).collect::<Vec<_>>(),
     });
+    if let Some(verification) = verification {
+        block["verification"] = verification;
+    }
     format!("result block: {block}")
 }
 

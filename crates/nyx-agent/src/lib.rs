@@ -58,6 +58,7 @@ mod memory_embed;
 mod models;
 pub mod mods_net;
 pub mod onboard;
+mod order_check;
 pub mod outbound_hooks;
 mod pace;
 pub mod package_age;
