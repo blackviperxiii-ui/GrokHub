@@ -308,10 +308,17 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .filter(|p| p.target.id.starts_with("qwen3.6-"))
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
-    // Curated non-Gemma pairs: Simple same-vocab drafters plus Qwen4 MTP.
-    // Count dropped by one when Qwen3.8-Flash-Next left the catalog (#3088).
-    assert_eq!(others.len(), 6, "{others:?}");
+    // Curated non-Gemma pairs: Simple same-vocab drafters, Qwen4 MTP, and
+    // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
+    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row.
+    assert_eq!(others.len(), 7, "{others:?}");
     assert_eq!(simple.len(), 5, "{others:?}");
+    assert!(
+        others
+            .iter()
+            .any(|(id, k)| *id == "muse-glimmer-1.5-30b-q4_k" && *k == DraftKind::Dflash),
+        "{others:?}"
+    );
     let qwen4_mtp: Vec<(&str, &str)> = pairs()
         .iter()
         .filter(|p| p.target.id.starts_with("qwen4-35b-a3b-"))
@@ -774,14 +781,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "muse-glimmer-30b-heretic-q4_k_m",
-        "muse-glimmer",
-        Err("no draft model shares its vocabulary"),
-    ),
-    (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "gemma4",
         Ok("gemma-4-26b-a4b-it-abliterated-mtp"),
+    ),
+    (
+        "muse-glimmer-1.5-30b-q4_k",
+        "muse-glimmer",
+        Ok("muse-glimmer-1.5-30b-dflash"),
     ),
     (
         "devstral-small2-24b-abliterated-q4_k_m",
@@ -846,7 +853,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 9);
+    assert_eq!(pairs().len(), 10);
 }
 
 #[test]
@@ -888,7 +895,7 @@ fn a_catalog_row_without_a_drafter_gets_the_best_compatible_one() {
     let at = |rows: &[LocalModel], id: &str| rows.iter().position(|m| m.id == id).unwrap();
     let hermes = at(&rows, "nous-hermes4-14b-abliterated-q4_k_m");
     let uncensored = at(&rows, "qwen4-35b-a3b-uncensored-q4_k_m");
-    let muse = at(&rows, "muse-glimmer-30b-heretic-q4_k_m");
+    let muse = at(&rows, "muse-glimmer-1.5-30b-q4_k");
     for i in [hermes, uncensored, muse] {
         rows[i].drafter = None;
     }
@@ -899,7 +906,7 @@ fn a_catalog_row_without_a_drafter_gets_the_best_compatible_one() {
     );
     // Its own MTP heads are the only remaining Qwen3.5 drafter.
     assert_eq!(rows[uncensored].drafter, Some("qwen4-35b-a3b-mtp"));
-    assert_eq!(rows[muse].drafter, None);
+    assert_eq!(rows[muse].drafter, Some("muse-glimmer-1.5-30b-dflash"));
     // A row with no vocabulary drafts with nothing.
     rows[hermes].vocab = None;
     assert_eq!(

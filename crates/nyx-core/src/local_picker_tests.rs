@@ -445,15 +445,22 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
 fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     let all: Vec<&LocalModel> = crate::local_setup::standard_models().collect();
     assert_eq!(all.len(), 12, "data/local_catalog.toml parses");
-    // The other makers' rows: optional, uncensored, pinned, and never claiming
-    // an engine newer than they need.
+    // The other makers' rows: optional, pinned, and never claiming an engine
+    // newer than they need. Uncensored builds carry heretic/abliterated in the
+    // id; Meta's official Muse Glimmer 1.5 is publisher stock without that.
     for m in all.iter().filter(|m| m.optional) {
-        assert!(
-            m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
-            "{}",
-            m.id
-        );
-        assert!(m.abliterated.is_some(), "{}", m.id);
+        let official = crate::local_setup::is_official_build(m);
+        if official {
+            assert!(m.abliterated.is_none(), "{}", m.id);
+            assert!(m.repo.starts_with("meta-models/"), "{}", m.id);
+        } else {
+            assert!(
+                m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
+                "{}",
+                m.id
+            );
+            assert!(m.abliterated.is_some(), "{}", m.id);
+        }
         assert!(
             m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "{}",
@@ -513,7 +520,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
         crate::local_setup::model_by_id("gemma-4-e2b-it-abliterated-mtp").map(|m| m.sha256.len()),
         Some(64)
     );
-    // Stock Gemma / old Muse ids find nothing; heretic Muse is the curated row.
+    // Stock Gemma / old Muse ids find nothing; Muse 1.5 is the curated row.
     for old in [
         "gemma-4-12b-it-q4_k_m",
         "gemma-4-e2b-it-q4_k_m",
@@ -521,10 +528,13 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
         "gemma-4-12b-it-abliterated-q4_k",
         "muse-glimmer-30b-q4_k_m",
         "muse-glimmer-30b-dflash-q4_k_m",
+        "muse-glimmer-30b-heretic-q4_k_m",
     ] {
         assert_eq!(crate::local_setup::model_by_id(old), None, "{old}");
     }
-    assert!(crate::local_setup::model_by_id("muse-glimmer-30b-heretic-q4_k_m").is_some());
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-q4_k").is_some());
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-dflash").is_some());
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-mmproj").is_some());
     assert_eq!(smallest().map(|m| m.name), Some("Gemma 4 E2B"));
     assert_eq!(
         models
@@ -991,8 +1001,8 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "qwen3-coder-30b-a3b-heretic-q4_k_m",
-        "muse-glimmer-30b-heretic-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
+        "muse-glimmer-1.5-30b-q4_k",
         "devstral-small2-24b-abliterated-q4_k_m",
         "nous-hermes4-14b-abliterated-q4_k_m",
         "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
