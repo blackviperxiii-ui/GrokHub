@@ -106,6 +106,8 @@ pub const CHECKPOINT_REFS_MAX: usize = 4;
 pub const CHECKPOINT_REF_MAX: usize = 80;
 /// Session id and model name on a checkpoint.
 pub const CHECKPOINT_TAG_MAX: usize = 64;
+/// One-line defect ledger summary on a checkpoint / resume block.
+pub const CHECKPOINT_DEFECTS_MAX: usize = 160;
 
 /// Where the work left off, small enough to hand back on resume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,9 @@ pub struct Checkpoint {
     pub next: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blocker: String,
+    /// One-line open-defect summary from the shared defect ledger.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub defects: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -144,6 +149,7 @@ impl Checkpoint {
             goal: clip_line(&self.goal, CHECKPOINT_GOAL_MAX),
             next: clip_line(&self.next, CHECKPOINT_NEXT_MAX),
             blocker: clip_line(&self.blocker, CHECKPOINT_BLOCKER_MAX),
+            defects: clip_line(&self.defects, CHECKPOINT_DEFECTS_MAX),
             refs: self
                 .refs
                 .iter()
@@ -162,6 +168,7 @@ impl Checkpoint {
         self.goal.is_empty()
             && self.next.is_empty()
             && self.blocker.is_empty()
+            && self.defects.is_empty()
             && self.refs.is_empty()
     }
 }
@@ -676,6 +683,7 @@ mod tests {
             model: big.clone(),
             attempt: 3,
             at_ms: 42,
+            ..Default::default()
         }
         .clean();
         assert_eq!(cp.goal.len(), 160);

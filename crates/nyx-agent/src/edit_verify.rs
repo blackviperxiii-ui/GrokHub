@@ -20,7 +20,7 @@ pub const MAX_ATTEMPTS: u8 = 3;
 /// Default timeout per sandboxed verification run (milliseconds).
 pub const VERIFY_TIMEOUT_MS: u64 = 120_000;
 
-/// Maximum characters of failure output included in a retry cabin note.
+/// Maximum characters of failure output included in exhaustion / escalate notes.
 const NOTE_OUTPUT_MAX: usize = 3_000;
 
 /// Cabin / thought note when no lint tool is detected for the edited files.
@@ -75,6 +75,9 @@ pub struct EditVerifyState {
     attempts: u8,
     edited_paths: Vec<String>,
     last_outcome: Option<VerifyOutcome>,
+    /// Open defects for this turn; kept across local→frontier escalation.
+    ledger: nyx_core::defect_ledger::DefectLedger,
+    last_delta: Option<nyx_core::defect_ledger::DefectDelta>,
 }
 
 impl EditVerifyState {
@@ -122,6 +125,7 @@ impl EditVerifyState {
     }
 
     /// Resets the retry counter when escalating a failed turn to a frontier model.
+    /// The defect ledger is kept so the frontier model sees prior defect history.
     pub fn reset_attempts_for_escalation(&mut self) {
         self.attempts = 0;
     }
@@ -131,20 +135,49 @@ impl EditVerifyState {
         self.last_outcome.as_ref()
     }
 
+    /// Defect ledger for this turn (survives escalation resets).
+    pub fn ledger(&self) -> &nyx_core::defect_ledger::DefectLedger {
+        &self.ledger
+    }
+
+    /// One-line defect summary for a resume / cabin note, when any are open.
+    pub fn defect_summary(&self) -> String {
+        self.ledger.summary_line()
+    }
+
+    /// Last observe delta, when a failure was just recorded.
+    pub fn defect_delta(&self) -> Option<&nyx_core::defect_ledger::DefectDelta> {
+        self.last_delta.as_ref()
+    }
+
     /// Records an automatic verification execution result and returns the classified outcome.
+    ///
+    /// A second failure with the same defect signature and no intervening edit
+    /// (`edit_gen` unchanged) ends as [`VerifyOutcome::Exhausted`] without
+    /// spending a third attempt.
     pub fn record_result(&mut self, command: &str, ok: bool, output: &str) -> VerifyOutcome {
         let cmd = command.trim().to_string();
         let outcome = if ok {
             self.verified_gen = self.edit_gen;
+            self.ledger.clear();
+            self.last_delta = None;
             VerifyOutcome::Passed { command: cmd }
         } else {
             self.attempts = self.attempts.saturating_add(1);
+            let delta = self.ledger.observe(output, self.edit_gen);
+            let early = delta.same_unchanged && self.attempts >= 2;
+            self.last_delta = Some(delta);
             let trimmed_out = clip_output(output, NOTE_OUTPUT_MAX);
-            if self.attempts >= MAX_ATTEMPTS {
+            if early || self.attempts >= MAX_ATTEMPTS {
+                let reported = self.attempts;
+                if early && self.attempts < MAX_ATTEMPTS {
+                    // Same defect, unchanged diff: stop before attempt 3.
+                    self.attempts = MAX_ATTEMPTS;
+                }
                 VerifyOutcome::Exhausted {
                     command: cmd,
                     output: trimmed_out,
-                    attempts: self.attempts,
+                    attempts: reported,
                 }
             } else {
                 VerifyOutcome::Failed {
@@ -158,22 +191,29 @@ impl EditVerifyState {
         outcome
     }
 
-    /// Builds a bounded retry instruction for the model when verification failed.
+    /// Builds a defect-delta retry instruction for the model when verification failed.
     pub fn failure_note(outcome: &VerifyOutcome) -> Option<String> {
         match outcome {
             VerifyOutcome::Failed {
-                command,
-                output,
-                attempt,
+                command, attempt, ..
             } => Some(format!(
                 "Verification failed before completing your coding turn \
                  (attempt {attempt} of {MAX_ATTEMPTS}).\n\
                  Command: `{command}`\n\
-                 Output:\n```\n{output}\n```\n\
-                 Fix the failing code or build error, then finish so verification can re-run."
+                 Fix the failing defects, then finish so verification can re-run."
             )),
             VerifyOutcome::Passed { .. } | VerifyOutcome::Exhausted { .. } => None,
         }
+    }
+
+    /// Like [`failure_note`], but includes the defect delta from the ledger.
+    pub fn failure_note_with_delta(&self, outcome: &VerifyOutcome) -> Option<String> {
+        let base = Self::failure_note(outcome)?;
+        let delta = self.last_delta.as_ref()?;
+        Some(format!(
+            "{base}\n{}",
+            nyx_core::defect_ledger::delta_note(delta)
+        ))
     }
 }
 
@@ -196,11 +236,27 @@ pub fn sync_local_verify_flag(outcome: &VerifyOutcome, on_local: bool) {
 /// Cabin instruction injected when local verification exhausts retries and
 /// execution escalates mid-turn to a frontier model (Claude or Grok).
 pub fn escalation_note(command: &str, output: &str, attempts: u8) -> String {
-    let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+    escalation_note_with_delta(command, output, attempts, None)
+}
+
+/// Escalation note that prefers a defect delta over a raw tool dump.
+pub fn escalation_note_with_delta(
+    command: &str,
+    output: &str,
+    attempts: u8,
+    delta: Option<&nyx_core::defect_ledger::DefectDelta>,
+) -> String {
+    let body = match delta {
+        Some(d) => nyx_core::defect_ledger::delta_note(d),
+        None => {
+            let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+            format!("Last failure output:\n```\n{clipped}\n```")
+        }
+    };
     format!(
         "Local model verification failed after {attempts} attempts; escalating to frontier model.\n\
          Command: `{command}`\n\
-         Last failure output:\n```\n{clipped}\n```\n\
+         {body}\n\
          Fix the failing issue cleanly and verify the fix passes."
     )
 }
@@ -763,10 +819,10 @@ mod tests {
         let outcome = st.record_result(
             "cargo clippy -p alpha",
             false,
-            "error: this function has too many arguments",
+            "error: this function has too many arguments\n  --> crates/alpha/src/lib.rs:12:1\n   = note: `#[deny(clippy::too_many_arguments)]` on by default\n",
         );
         assert!(matches!(outcome, VerifyOutcome::Failed { attempt: 1, .. }));
-        let note = EditVerifyState::failure_note(&outcome).expect("retry message");
+        let note = st.failure_note_with_delta(&outcome).expect("retry message");
         assert!(
             note.contains("attempt 1 of 3"),
             "expected bounded retry note, got: {note}"
@@ -776,8 +832,12 @@ mod tests {
             "expected lint command in note, got: {note}"
         );
         assert!(
-            note.contains("too many arguments"),
-            "expected lint output in note, got: {note}"
+            note.contains("Still failing:") && note.contains("clippy::too_many_arguments"),
+            "expected defect delta in note, got: {note}"
+        );
+        assert!(
+            !note.contains("Output:\n```"),
+            "raw dump should not ride the retry note: {note}"
         );
         assert!(st.needs_verify());
         assert_eq!(st.attempts(), 1);
@@ -1036,9 +1096,52 @@ mod tests {
         st.note_edit("src/lib.rs");
         let _ = st.record_result("cargo test", false, "err");
         assert_eq!(st.attempts(), 1);
+        assert!(!st.ledger().is_empty());
         st.reset_attempts_for_escalation();
         assert_eq!(st.attempts(), 0);
+        assert!(
+            !st.ledger().is_empty(),
+            "escalation must keep defect history"
+        );
         assert!(st.needs_verify());
+    }
+
+    #[test]
+    fn same_signature_unchanged_diff_exhausts_without_attempt_three() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("src/lib.rs");
+        let fail = "---- edit_verify::bar_breaks stdout ----\npanic\ntest edit_verify::bar_breaks ... FAILED\n";
+        let o1 = st.record_result("cargo test", false, fail);
+        assert!(matches!(o1, VerifyOutcome::Failed { attempt: 1, .. }));
+        // No new edit → same edit_gen → same defect stall on attempt 2.
+        let o2 = st.record_result("cargo test", false, fail);
+        assert!(
+            matches!(o2, VerifyOutcome::Exhausted { attempts: 2, .. }),
+            "expected early Exhausted on attempt 2, got {o2:?}"
+        );
+        assert!(st.exhausted());
+        assert!(!st.needs_verify());
+        assert_eq!(st.attempts(), MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn partly_fixed_failure_note_is_delta_only() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("src/lib.rs");
+        let both = "---- a::one stdout ----\npanic\ntest a::one ... FAILED\n\
+                    ---- a::two stdout ----\npanic\ntest a::two ... FAILED\n";
+        let o1 = st.record_result("cargo test", false, both);
+        let n1 = st.failure_note_with_delta(&o1).expect("note");
+        assert!(n1.contains("a::one") && n1.contains("a::two"), "{n1}");
+
+        st.note_edit("src/lib.rs"); // code changed
+        let only = "---- a::two stdout ----\npanic\ntest a::two ... FAILED\n";
+        let o2 = st.record_result("cargo test", false, only);
+        assert!(matches!(o2, VerifyOutcome::Failed { attempt: 2, .. }));
+        let n2 = st.failure_note_with_delta(&o2).expect("delta note");
+        assert!(n2.contains("Fixed: test:a::one"), "{n2}");
+        assert!(n2.contains("Still failing: test:a::two"), "{n2}");
+        assert!(!n2.contains("Output:\n```"), "{n2}");
     }
 
     #[test]
