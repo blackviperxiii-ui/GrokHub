@@ -67,14 +67,14 @@ impl KvType {
         }
     }
 
-    fn flag_k(self) -> &'static str {
+    pub(super) fn flag_k(self) -> &'static str {
         match self {
             KvType::Q8 | KvType::Q8kQ4v => "q8_0",
             KvType::Q4 => "q4_0",
         }
     }
 
-    fn flag_v(self) -> &'static str {
+    pub(super) fn flag_v(self) -> &'static str {
         match self {
             KvType::Q8 => "q8_0",
             KvType::Q8kQ4v | KvType::Q4 => "q4_0",
@@ -585,6 +585,7 @@ fn ctx_steps(
 #[derive(Clone, Default)]
 struct Beside<'a> {
     drafter: Option<&'a GgufMeta>,
+    mtp: bool,
     projector_mb: u64,
     coding: bool,
     catalog: Option<&'a LocalModel>,
@@ -602,8 +603,13 @@ fn reserve_mb(reserve: Option<&GgufMeta>, ctx: u32, kv: KvType, seqs: u32) -> u6
 }
 
 impl Beside<'_> {
-    fn mb(&self, ctx: u32, kv: KvType, seqs: u32) -> u64 {
-        reserve_mb(self.drafter, ctx, kv, seqs) + self.projector_mb
+    fn mb(&self, meta: &GgufMeta, ctx: u32, kv: KvType, seqs: u32) -> u64 {
+        let draft = if self.mtp {
+            local_spec::mtp_need_mb(meta, self.drafter, ctx, seqs)
+        } else {
+            reserve_mb(self.drafter, ctx, kv, seqs)
+        };
+        draft + self.projector_mb
     }
 }
 
@@ -618,7 +624,7 @@ fn fits(
     slots: &dyn Fn(u32) -> u32,
 ) -> bool {
     let seqs = slots(ctx);
-    need_mb(meta, ctx, kv, seqs) + beside.mb(ctx, kv, seqs) <= total_mb
+    need_mb(meta, ctx, kv, seqs) + beside.mb(meta, ctx, kv, seqs) <= total_mb
 }
 
 /// Context past this splits KV across GPU and RAM badly; partial offload stops here.
@@ -688,6 +694,7 @@ pub fn autoconfig(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: false,
             catalog: None,
@@ -714,6 +721,7 @@ pub fn autoconfig_coding(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: true,
             catalog: None,
@@ -759,7 +767,7 @@ fn autoconfig_beside(
     }
     // A model split across GPU and RAM can't run its drafter, so a pair
     // takes a shorter context to stay whole on the GPU.
-    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some());
+    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some() || beside.mtp);
     let cap = if gpu_mb > 0 {
         PARTIAL_CTX_CAP
     } else {
@@ -777,9 +785,13 @@ fn autoconfig_beside(
     };
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
-    let gpu_left = gpu_mb.saturating_sub(beside.mb(ctx, kv, seqs));
+    let gpu_left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
-    let fit = gpu_mb > 0
+    // Windows driver-reported free VRAM may include shared memory. Use the
+    // explicit offload calculated from the OS dedicated-memory budget instead.
+    let windows_dedicated = p.os == "windows" && p.gpus.iter().any(|g| g.discrete());
+    let fit = !windows_dedicated
+        && gpu_mb > 0
         && o.ngl.is_none()
         && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
@@ -847,7 +859,17 @@ fn autoconfig_beside(
         ple,
         rocm_table,
         device: None,
-        tensor_split: p.device_plan().tensor_split,
+        tensor_split: if windows_dedicated {
+            let plan = p.device_plan();
+            (plan.gpus.len() > 1).then(|| {
+                plan.gpus
+                    .iter()
+                    .map(|g| g.free_vram_mb.unwrap_or(0))
+                    .collect()
+            })
+        } else {
+            p.device_plan().tensor_split
+        },
         draft: None,
         cpu_only: false,
         run: run_with_slots(seqs),
@@ -1663,6 +1685,34 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
+/// Re-key the selected arm using the backend that actually allocated model
+/// weights. Preserve the settings it really ran, not a different future arm.
+pub(crate) fn observed_tune_tag(
+    l: &LaunchArgs,
+    model: &Path,
+    backend: Backend,
+) -> Option<super::local_tune::Tag> {
+    let mut tag = l.run.tune.as_deref()?.clone();
+    let (_, mode) = tag.key.rsplit_once('|')?;
+    let profile = profile()?;
+    let key = tune_key(model, gguf::model_bytes(model), &profile, backend);
+    tag.key = super::local_tune::performance_key(&key, mode);
+    Some(tag)
+}
+
+pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
+    let placement = if backend == Backend::Cpu {
+        Placement::Cpu
+    } else if l.backend == backend {
+        l.placement
+    } else {
+        Placement::Split // actual layer distribution is unknown
+    };
+    if let Ok(mut last) = LAST_START.lock() {
+        *last = Some((backend, placement));
+    }
+}
+
 /// After the first-load bench: when the model ran wholly on a GPU backend and
 /// decoded under half of what the catalog says the CPU does, remember that
 /// backend as failed so the next start plans on the next one, then the CPU.
@@ -1722,6 +1772,8 @@ fn planned_as(
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
     let p = with_free_now(p, now);
+    #[cfg(windows)]
+    let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
     let backend = backend_for(&p, binary);
     let bytes = gguf::model_bytes(model);
@@ -1776,6 +1828,7 @@ fn planned_as(
         let pairing = pairing_on(&device);
         let beside = Beside {
             drafter: pairing.reserve(),
+            mtp: pairing.is_mtp(),
             projector_mb,
             coding,
             catalog,
@@ -1797,6 +1850,14 @@ fn planned_as(
             Some(t) => apply_tuned(args, t),
             None => args,
         };
+        if pairing.is_mtp() && args.ngl > 0 && !args.cpu_only {
+            if args.fit {
+                args = fallback_from_fit(&args);
+            }
+            // Auto-fit may spend the headroom that was reserved for the MTP
+            // cache and drafter. Lock the already-sized target placement.
+            args.run.fit_off = true;
+        }
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
             args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
@@ -1827,6 +1888,7 @@ fn planned_as(
                 };
                 let beside = Beside {
                     drafter: Some(d),
+                    mtp: pairing.is_mtp(),
                     projector_mb,
                     coding,
                     catalog,
@@ -1872,6 +1934,7 @@ fn planned_as(
     let shared = state == GovState::Throttle;
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
+    let mtp_fit_off = args.run.fit_off;
     args.run = if state == GovState::Throttle {
         let on_gpu = !args.cpu_only && (args.fit || args.ngl > 0);
         super::local_flags::shared(&options, args.backend, on_gpu)
@@ -1879,6 +1942,10 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    // The engine defaults to fit on, even for unset arguments in an explicit
+    // launch. Do not let it undo the Windows dedicated-budget plan.
+    args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
+        && options.contains("--fit");
     if !shared {
         tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
     }
@@ -1922,7 +1989,7 @@ fn tune(
         ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
     };
     let cands = t::candidates(base, options.contains("--ubatch-size"));
-    let key = format!("{key}|{state:?}");
+    let key = t::performance_key(key, &format!("{state:?}"));
     let arm = t::current(dir, &key, &cands, base);
     if arm.slots != base.slots {
         args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);

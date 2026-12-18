@@ -1240,10 +1240,14 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     // A governor restart replans the model alone too, never refused.
     let (replanned, _, _) = replan_for(&binary, &model).expect("replanned");
     assert_eq!(replanned.draft, None);
-    // 1,563 MB free plans for 1,250: alone the model takes 8,192 tokens at
-    // q8 (712 MB), but the pair (1,424) fits only at 4,096 (1,224), so the
-    // context shrinks and the heads load beside it on the GPU.
+    // The old 1,250 MiB budget counted the draft KV as quantized. Actual
+    // F16 draft KV makes the pair exceed even the shortest q4 plan.
     set_profile(card(1_563, 24_000), root.join("local"));
+    let (short, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(short.draft.is_none());
+    // 1,700 MiB free gives 1,360: the genuine F16-reserved pair fits at
+    // 4,096 tokens but not 8,192, so the target shrinks before drafting.
+    set_profile(card(1_700, 24_000), root.join("local"));
     let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!(
         (args.ngl, args.all_layers, args.ctx, args.kv),
@@ -1291,10 +1295,10 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         ))
     );
     set_overrides(Overrides::default());
-    // In the gaming setup the pair moves to RAM: 1,563 MB free plans for
-    // 1,250 there too, so the context shrinks before the tier does.
+    // In the gaming setup the pair moves to RAM: a 1,360 MiB budget
+    // leaves room at 4,096 tokens after reserving the F16 draft KV.
     std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
-    set_profile(card(6_000, 1_563), root.join("local"));
+    set_profile(card(6_000, 1_700), root.join("local"));
     let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((gpu.ctx, gpu.kv), (8_192, KvType::Q8));
     set_gaming_test(true);
@@ -1358,6 +1362,13 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
 fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (root, binary, model) = pair_rig("pair-argv");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&binary)
+        .unwrap()
+        .write_all(b"printf '%s\\n' --fit\n")
+        .unwrap();
     let argv = |vram: u64| {
         set_profile(card(vram, 24_000), root.join("local"));
         set_free_probe(Arc::new(move || FreeNow {
@@ -1370,7 +1381,8 @@ fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let heads = root.join("drafters").join(G12B_MTP);
     let heads = heads.to_string_lossy();
     // Room for both: the heads go out with their draft flags.
-    let paired = argv(1_563);
+    let paired = argv(1_700);
+    assert!(paired.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(
         paired
             .windows(2)
@@ -1585,11 +1597,11 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
         }));
     };
     let probe = |vram: u64| free(vram, 24_000);
-    // 1,600 MB free plans for 1,280: the pair (1,160 at the shortest
-    // context) fits, and the pair with a 230 MB projector doesn't, so the
+    // 1,700 MB free plans for 1,360: the F16-reserved pair fits at the
+    // shortest context, and the pair with a 230 MB projector doesn't, so the
     // vision launch keeps its projector and starts without the drafter.
-    set_profile(card(1_600, 24_000), root.join("local"));
-    probe(1_600);
+    set_profile(card(1_700, 24_000), root.join("local"));
+    probe(1_700);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");
@@ -2581,4 +2593,191 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
         panic!("expected large-ctx OOM shrink");
     };
     assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
+}
+
+#[test]
+fn windows_dedicated_budget_limits_explicit_fit_for_dense_and_moe() {
+    use crate::device::windows_vram::{constrain, room_mb, AdapterRoom};
+    let mib = 1024 * 1024;
+    // The driver reports essentially the full 16 GiB despite other apps
+    // consuming ~2 GiB. The OS process budget is only 13.4 GiB.
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(16_140);
+    let row = |used: u64| AdapterRoom {
+        vendor: GpuVendor::Amd,
+        total_mb: 16_384,
+        room_mb: room_mb(16_384 * mib, 13_400 * mib, 0, Some(used * mib)),
+    };
+    let idle = constrain(p.clone(), &[row(2100)]);
+    assert_eq!(idle.gpus[0].free_vram_mb, Some(13_400));
+    let busy = constrain(p.clone(), &[row(7000)]);
+    let mut low = p.clone();
+    low.gpus[0].free_vram_mb = Some(4000);
+    assert_eq!(
+        constrain(low, &[row(2100)]).gpus[0].free_vram_mb,
+        Some(4000)
+    );
+    let mut unknown = p.clone();
+    unknown.gpus[0].free_vram_mb = None;
+    assert_eq!(constrain(unknown, &[]).gpus[0].free_vram_mb, Some(0));
+    assert_eq!(busy.gpus[0].free_vram_mb, Some(9384));
+    assert_eq!(room_mb(16_384 * mib, 13_400 * mib, 200 * mib, None), 13_200);
+    assert_eq!(
+        room_mb(16_384 * mib, 100 * mib, 200 * mib, Some(20_000 * mib)),
+        0
+    );
+    let mut big = *nyx_core::local_setup::local_models()
+        .iter()
+        .find(|r| r.is_chat())
+        .unwrap();
+    big.fit = true;
+    let plan = |p: &LocalProfile, meta: &GgufMeta| {
+        autoconfig_beside(
+            p,
+            meta,
+            Backend::Rocm,
+            GovState::Normal,
+            &Overrides {
+                ctx: Some(4096),
+                ..Default::default()
+            },
+            Beside {
+                catalog: Some(&big),
+                ..Default::default()
+            },
+        )
+    };
+    let dense = GgufMeta {
+        file_mb: 13_350,
+        ..dense_12b()
+    };
+    let moe = coding_36l(24_000);
+    let a = plan(&idle, &dense);
+    let b = plan(&busy, &dense);
+    assert!(!a.fit && !b.fit);
+    assert!(a.ngl < a.all_layers && b.ngl < a.ngl);
+    assert!(launch_need_mb(&dense, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&dense, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    assert!(a
+        .to_args()
+        .windows(2)
+        .any(|w| w == ["-ngl", &a.ngl.to_string()]));
+    let a = plan(&idle, &moe);
+    let b = plan(&busy, &moe);
+    assert!(!a.fit && !b.fit);
+    assert!(b.ngl < a.ngl || b.n_cpu_moe.unwrap_or(0) > a.n_cpu_moe.unwrap_or(0));
+    assert!(launch_need_mb(&moe, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&moe, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    let mut linux = idle;
+    linux.os = "linux";
+    assert!(plan(&linux, &moe).fit, "non-Windows fit path is unchanged");
+}
+
+#[test]
+fn windows_dedicated_budget_does_not_borrow_from_another_adapter() {
+    use crate::device::windows_vram::{constrain, AdapterRoom};
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(14_000);
+    p.gpus
+        .push(gpu(GpuVendor::Amd, "Second AMD GPU", 16_384, None));
+    let rows = [
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 12_000,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 0,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Intel,
+            total_mb: 16_384,
+            room_mb: 16_384,
+        },
+    ];
+    let constrained = constrain(p, &rows);
+    assert!(constrained.gpus.iter().all(|g| g.free_vram_mb == Some(0)));
+    let a = autoconfig(
+        &constrained,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.ngl, 0);
+    assert!(!a.fit);
+}
+
+#[test]
+#[cfg(unix)]
+fn windows_dedicated_budget_disables_engine_fit_at_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_probe();
+    let root = crate::harness::test_dir("nyx-dedicated-fit");
+    let binary = root.join("llama-server");
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --fit --parallel\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let mut p = rtx_4070_laptop();
+    p.os = "windows";
+    p.gpus[0].free_vram_mb = Some(9000);
+    set_profile(p, root.join("local"));
+    set_state(GovState::Normal);
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    let argv = args.to_args();
+    assert!(argv.windows(2).any(|w| w == ["--fit", "off"]));
+    assert!(argv.iter().any(|w| w == "-ngl"));
+    assert!(!argv.windows(2).any(|w| w == ["--fit", "on"]));
+    // Older engines that do not advertise fit must not receive it.
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --parallel\n").unwrap();
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(!args.to_args().iter().any(|w| w == "--fit"));
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn actual_loaded_backend_rekeys_the_performance_arm() {
+    use crate::route::local_tune::{self as tune, Arm, Tag};
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = crate::harness::test_dir("actual-backend-tune");
+    let model = dir.join("model.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let p = amd_16gb_desktop();
+    set_profile(p.clone(), dir.clone());
+    let mut launch = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let arm = Arm {
+        slots: 1,
+        draft: false,
+        ubatch: 512,
+    };
+    let predicted = tune_key(&model, gguf::model_bytes(&model), &p, Backend::Rocm);
+    launch.run.tune = Some(Box::new(Tag {
+        key: tune::performance_key(&predicted, "Normal"),
+        arm,
+        base: arm,
+        cands: vec![arm],
+    }));
+    let actual = observed_tune_tag(&launch, &model, Backend::Cpu).unwrap();
+    assert!(actual.key.contains("|cpu|CPU|"));
+    assert!(!actual.key.contains("|ROCm|"));
+    assert_eq!(actual.arm, arm);
+    forget_profile();
 }

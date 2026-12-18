@@ -169,6 +169,21 @@ pub struct Pick {
 pub const BENCH_CACHE_FILE: &str = "local/bench_cache_v2.json";
 pub const LEGACY_BENCH_CACHE_FILE: &str = "local/bench_cache.json";
 pub const LEGACY_BENCH_FILE: &str = "local/bench.json";
+/// Versioned machine suffix distinguishes measured CPU/GPU backends from
+/// old hardware-only keys that were contaminated by silent CPU fallback.
+pub const LOADED_BACKEND_SCOPE: &str = "|loaded-backend-v1=";
+
+fn backend_scoped(machine: &str) -> bool {
+    machine
+        .rsplit_once(LOADED_BACKEND_SCOPE)
+        .is_some_and(|(_, b)| !b.is_empty())
+}
+
+fn attributed_backend(machine: &str) -> bool {
+    machine
+        .rsplit_once(LOADED_BACKEND_SCOPE)
+        .is_some_and(|(_, b)| matches!(b, "CPU" | "CUDA" | "ROCm" | "Metal" | "Vulkan" | "SYCL"))
+}
 
 /// One measured decode + optional prefill reading, optionally scoped to machine and engine build.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,6 +324,9 @@ impl BenchCache {
         engine_build: Option<u32>,
     ) -> Option<&BenchEntry> {
         if let Some(m) = machine {
+            if backend_scoped(m) && !attributed_backend(m) {
+                return None;
+            }
             if let Some(e) = self
                 .entries
                 .get(&Self::scoped_key(m, model_id, engine_build))
@@ -319,6 +337,9 @@ impl BenchCache {
                 && let Some(e) = self.entries.get(&Self::scoped_key(m, model_id, None))
             {
                 return Some(e);
+            }
+            if backend_scoped(m) {
+                return None; // never borrow a different or unverified backend
             }
         }
         self.entry(model_id)
@@ -357,9 +378,21 @@ impl BenchCache {
 
     /// The entries measured on `machine`, plus the ones with no machine.
     pub fn for_machine(mut self, machine: &str) -> Self {
-        self.entries
-            .retain(|_, e| e.machine.as_deref().is_none_or(|m| m == machine));
+        self.entries.retain(|_, e| {
+            if backend_scoped(machine) {
+                attributed_backend(machine) && e.machine.as_deref() == Some(machine)
+            } else {
+                e.machine.as_deref().is_none_or(|m| m == machine)
+            }
+        });
         self
+    }
+
+    /// Drop unverifiable legacy measurements when writing the new scoped
+    /// cache. We cannot infer which historical GPU-labeled rows ran on CPU.
+    pub fn prune_unattributed(&mut self) {
+        self.entries
+            .retain(|_, e| e.machine.as_deref().is_some_and(attributed_backend));
     }
 
     /// Saves the cache atomically under `local/bench_cache_v2.json` without

@@ -1196,6 +1196,16 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                     status: t.status,
                     how: t.how,
                     source: t.source,
+                    order: t.order,
+                    worker: t.worker,
+                    model: t.model,
+                    rung: t.rung,
+                    findings: t.findings,
+                    decisions: t.decisions,
+                    verification: t.verification.map(|v| nyx_core::wire::TodoVerification {
+                        checks: v.checks,
+                        verdict: v.verdict,
+                    }),
                 })
                 .collect(),
         ),

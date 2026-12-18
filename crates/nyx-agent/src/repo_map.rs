@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_symbols_across_rust_ts_python_and_go() {
+    fn extracts_symbols_across_rust_ts_js_python_and_go() {
         let ws = temp_ws("langs");
         write_file(
             &ws,
@@ -1028,6 +1028,11 @@ mod tests {
             &ws,
             "web/app.ts",
             "export interface User { id: string }\nexport function greet(u: User): string { return u.id; }\n",
+        );
+        write_file(
+            &ws,
+            "web/util.js",
+            "export function formatId(id) { return String(id); }\n",
         );
         write_file(
             &ws,
@@ -1047,7 +1052,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(map.files_scanned, 4);
+        assert_eq!(map.files_scanned, 5);
         assert!(!map.truncated);
         assert!(map.estimated_tokens <= 2_048);
 
@@ -1074,6 +1079,10 @@ mod tests {
             "{pairs:?}"
         );
         assert!(
+            pairs.contains(&("formatId", SymbolKind::Function, 1)),
+            "{pairs:?}"
+        );
+        assert!(
             pairs.contains(&("JobRunner", SymbolKind::Class, 1)),
             "{pairs:?}"
         );
@@ -1095,6 +1104,85 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Direct grammar load + parse for each supported language under tree-sitter 0.27.
+    #[test]
+    fn parses_literal_snippets_with_concrete_node_kinds() {
+        let cases: &[(Lang, &str, &str, &str)] = &[
+            (
+                Lang::Rust,
+                "fn alpha() -> i32 { 1 }\n",
+                "function_item",
+                "alpha",
+            ),
+            (
+                Lang::TypeScript,
+                "function beta(): number { return 2; }\n",
+                "function_declaration",
+                "beta",
+            ),
+            (
+                Lang::JavaScript,
+                "function gamma() { return 3; }\n",
+                "function_declaration",
+                "gamma",
+            ),
+            (
+                Lang::Python,
+                "def delta():\n    return 4\n",
+                "function_definition",
+                "delta",
+            ),
+            (
+                Lang::Go,
+                "package main\nfunc Epsilon() {}\n",
+                "function_declaration",
+                "Epsilon",
+            ),
+        ];
+
+        for &(lang, src, want_kind, want_name) in cases {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&lang.ts_language())
+                .expect("grammar loads under tree-sitter 0.27");
+            let tree = parser.parse(src, None).expect("parse returns a tree");
+            let root = tree.root_node();
+            assert_eq!(
+                root.kind(),
+                match lang {
+                    Lang::Rust => "source_file",
+                    Lang::TypeScript | Lang::Tsx | Lang::JavaScript => "program",
+                    Lang::Python => "module",
+                    Lang::Go => "source_file",
+                },
+                "lang={lang:?}"
+            );
+
+            let mut found = false;
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if node.kind() == want_kind {
+                    let name = node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                        .map(str::trim);
+                    assert_eq!(name, Some(want_name), "lang={lang:?} kind={want_kind}");
+                    found = true;
+                    break;
+                }
+                for i in (0..node.child_count()).rev() {
+                    if let Some(child) = node.child(i) {
+                        stack.push(child);
+                    }
+                }
+            }
+            assert!(
+                found,
+                "lang={lang:?}: expected node kind {want_kind} named {want_name}"
+            );
+        }
     }
 
     #[test]

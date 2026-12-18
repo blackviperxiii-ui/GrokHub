@@ -1012,3 +1012,25 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
     want.sort_unstable();
     assert_eq!(got, want);
 }
+
+#[test]
+fn backend_scoped_bench_cache_never_reuses_legacy_or_other_backend_rows() {
+    let mut cache = BenchCache::new();
+    let legacy = "RX 9070 XT:16384:65536:ssd";
+    let cpu = format!("{legacy}{LOADED_BACKEND_SCOPE}CPU");
+    let rocm = format!("{legacy}{LOADED_BACKEND_SCOPE}ROCm");
+    cache.insert_measured(legacy, "m", Some(13368), 6.1, None);
+    cache.insert("m".into(), 3.0);
+    cache.insert_measured(&cpu, "m", Some(13368), 6.1, None);
+    assert_eq!(cache.for_machine(&rocm).get("m"), None);
+    let mut cache = BenchCache::new();
+    cache.insert_measured(legacy, "m", Some(13368), 6.1, None);
+    cache.insert("m".into(), 3.0);
+    cache.insert_measured(&cpu, "m", Some(13368), 6.1, None);
+    assert!(cache.resolve("m", Some(&rocm), Some(13368)).is_none());
+    cache.insert_measured(&rocm, "m", Some(13368), 42.0, None);
+    cache.prune_unattributed();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.clone().for_machine(&cpu).get("m"), Some(6.1));
+    assert_eq!(cache.for_machine(&rocm).get("m"), Some(42.0));
+}

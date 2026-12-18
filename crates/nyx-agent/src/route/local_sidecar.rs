@@ -68,6 +68,9 @@ pub struct Sidecar {
     pub embedding_model: Option<String>,
     /// True when launched in `--models-preset` router mode.
     pub routed: bool,
+    // An independent handle to this launch's log, never a newer server's.
+    launch_log: Option<LaunchLog>,
+    loaded_backend: Mutex<Option<Backend>>,
     restarts: AtomicU64,
     /// Unix seconds of the last successful use (idle unload).
     last_used_secs: AtomicU64,
@@ -480,6 +483,44 @@ impl Sidecar {
     }
 }
 
+impl Sidecar {
+    fn log_text(&self) -> String {
+        self.launch_log
+            .as_ref()
+            .and_then(LaunchLog::text)
+            .unwrap_or_default()
+    }
+
+    fn backend_from_log(&self) -> Option<Backend> {
+        loaded_backend(&self.log_text(), self.routed)
+    }
+
+    fn verify_backend(&self) -> Option<Backend> {
+        let mut old = self.loaded_backend.lock().ok()?;
+        if !self.routed && old.is_some() {
+            return *old; // a single-model process cannot change its loaded backend
+        }
+        let actual = self.backend_from_log();
+        if *old != actual {
+            *old = actual;
+            super::local_tune::clear_for(&self.token);
+            if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
+                autoconfig::note_started_loaded(l, b);
+                if let (Some(tag), Some(dir)) = (
+                    autoconfig::observed_tune_tag(l, &self.model, b),
+                    autoconfig::tune_dir(),
+                ) {
+                    let headroom = (b != Backend::Cpu)
+                        .then(|| autoconfig::free_now().vram_free_mb)
+                        .flatten();
+                    super::local_tune::started(&self.token, &dir, &tag, headroom);
+                }
+            }
+        }
+        actual
+    }
+}
+
 impl Drop for Sidecar {
     fn drop(&mut self) {
         self.stop();
@@ -632,6 +673,66 @@ pub fn server_log_path(binary: &Path) -> PathBuf {
     binary.with_file_name("llama-server.log")
 }
 
+/// Keep this process's log readable even when a warm relaunch replaces
+/// the public latest-log path. A separate read handle avoids disturbing the
+/// child's write cursor; an atomic rename leaves the old open inode intact.
+#[derive(Debug)]
+struct LaunchLog {
+    reader: Mutex<std::fs::File>,
+    temp: Option<PathBuf>,
+}
+
+impl LaunchLog {
+    fn text(&self) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+        let mut file = self.reader.lock().ok()?;
+        if file.metadata().ok()?.len() > MAX_LOG_BYTES {
+            return None; // Not enough evidence to attribute a backend.
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        (&mut *file)
+            .take(MAX_LOG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_LOG_BYTES).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl Drop for LaunchLog {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temp {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn launch_log(binary: &Path, port: u16) -> (Stdio, Option<LaunchLog>) {
+    let latest = server_log_path(binary);
+    let temp = latest.with_extension(format!("{port}-{}.tmp", unix_ms()));
+    let Ok(writer) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+    else {
+        return (Stdio::null(), None);
+    };
+    let reader = std::fs::File::open(&temp).ok();
+    let temp = if std::fs::rename(&temp, &latest).is_ok() {
+        None
+    } else {
+        Some(temp)
+    };
+    (
+        Stdio::from(writer),
+        reader.map(|r| LaunchLog {
+            reader: Mutex::new(r),
+            temp,
+        }),
+    )
+}
+
 fn llama_command(binary: &Path, args: &[String], token: &str) -> Command {
     let mut cmd = nyx_core::proc_util::command(binary);
     // llama-server reads this from its child environment, not the process list.
@@ -679,9 +780,15 @@ fn select_launch_args(
         .parent()
         .and_then(Path::parent)
         .or_else(|| model.parent());
-    let preset = super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
-    let use_router =
-        router_ok && super::local_preset::supports_router_mode(help) && preset.models.len() > 1;
+    let mut preset =
+        super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
+    let use_router = router_ok
+        && !bare_cpu
+        && super::local_preset::supports_router_mode(help)
+        && preset.models.len() > 1;
+    if use_router {
+        preset.configure_coload(launch, autoconfig::free_now(), help);
+    }
     if use_router {
         let preset_path = binary.with_file_name("llama-models-preset.ini");
         if let Ok(written) = preset.write_to(&preset_path) {
@@ -728,7 +835,7 @@ fn spawn_llama(
     launch: Option<&LaunchArgs>,
     bare_cpu: bool,
     router_ok: bool,
-) -> Result<(Child, bool, Option<String>), String> {
+) -> Result<(Child, bool, Option<String>, Option<LaunchLog>), String> {
     if !is_loopback_host(host) {
         return Err(format!("local model server must bind loopback, not {host}"));
     }
@@ -785,9 +892,7 @@ fn spawn_llama(
         }
     }
     // The load log names out-of-memory failures; without a file it is dropped.
-    let log = std::fs::File::create(server_log_path(binary))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let (log, launch_log) = launch_log(binary, port);
     let mut cmd = llama_command(binary, &args, token);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     nyx_core::proc_util::hide_windows_console(&mut cmd);
@@ -806,7 +911,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
-    Ok((child, use_router, embedding_model))
+    Ok((child, use_router, embedding_model, launch_log))
 }
 
 /// What [`Sidecar::wait_healthy`] says when the engine exits while loading.
@@ -868,6 +973,113 @@ pub fn unloaded_backends(log: &str) -> Vec<(Backend, String)> {
         }
     }
     out
+}
+
+/// Infer the loaded backend from actual positive *model weight buffers*,
+/// not the list of libraries or the backend the planner wanted. Router mode
+/// prefixes child stderr by port; scope to the latest chat child, never embed.
+pub(crate) fn loaded_backend(log: &str, routed: bool) -> Option<Backend> {
+    use std::collections::BTreeSet;
+    let mut chat_port = None::<String>;
+    let mut used = BTreeSet::new();
+    let mut unknown = false;
+    for line in log.lines() {
+        if routed {
+            if let Some(port) = line
+                .split("spawning server instance with name=chat on port ")
+                .nth(1)
+                .and_then(|p| p.split_whitespace().next())
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                chat_port = Some(port.to_string());
+                used.clear();
+                unknown = false;
+                continue;
+            }
+            let Some(port) = chat_port.as_deref() else {
+                continue;
+            };
+            if !line
+                .split('[')
+                .skip(1)
+                .any(|entry| entry.split_once(']').is_some_and(|(p, _)| p.trim() == port))
+            {
+                continue;
+            }
+        }
+        if !["load_tensors:", "llama_model_load:", "llama_model_loader:"]
+            .iter()
+            .any(|prefix| line.contains(prefix))
+        {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(" model buffer size") else {
+            continue;
+        };
+        let Some(mb) = right
+            .split_once('=')
+            .and_then(|(_, n)| n.split_whitespace().next())
+            .and_then(|n| n.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !mb.is_finite() || mb <= 0.0 {
+            continue;
+        }
+        let name = left
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let backend = if name.starts_with("cpu") || name.contains("host") {
+            Some(Backend::Cpu)
+        } else if name.starts_with("rocm") || name.starts_with("hip") {
+            Some(Backend::Rocm)
+        } else if name.starts_with("cuda") {
+            Some(Backend::Cuda)
+        } else if name.starts_with("vulkan") {
+            Some(Backend::Vulkan)
+        } else if name.starts_with("metal") {
+            Some(Backend::Metal)
+        } else if name.starts_with("sycl") {
+            Some(Backend::Sycl)
+        } else {
+            None
+        };
+        if let Some(b) = backend {
+            used.insert(b);
+        } else {
+            unknown = true;
+        }
+    }
+    if unknown {
+        return None;
+    }
+    let gpu: Vec<_> = used
+        .iter()
+        .copied()
+        .filter(|b| *b != Backend::Cpu)
+        .collect();
+    match gpu.as_slice() {
+        [backend] => Some(*backend), // model may also have CPU-resident experts
+        [] if used.contains(&Backend::Cpu) => Some(Backend::Cpu),
+        _ => None,
+    }
+}
+
+/// Only a current, identified sidecar can establish the attribution for a
+/// reply or bench. Never use a guessed backend or a different child's log.
+pub(crate) fn confirm_loaded_backend(token: &str) -> Option<Backend> {
+    let slot = global_slot().lock().ok()?;
+    let side = slot.as_ref().filter(|s| s.token == token)?;
+    side.verify_backend()
+}
+
+/// Reads already-confirmed attribution without causing a hardware/log probe.
+pub(crate) fn active_loaded_backend() -> Option<Backend> {
+    let s = global_slot().try_lock().ok()?;
+    let side = s.as_ref()?;
+    *side.loaded_backend.lock().ok()?
 }
 
 /// Why the engine died while loading, from its log and exit, in words a
@@ -1121,7 +1333,7 @@ fn start_planned(
     loop {
         let port = free_loopback_port()?;
         let token = random_token();
-        let (child, routed, embedding_model) = spawn_llama(
+        let (child, routed, embedding_model, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
             &host,
@@ -1140,6 +1352,8 @@ fn start_planned(
             model: paths.model.clone(),
             embedding_model,
             routed,
+            launch_log,
+            loaded_backend: Mutex::new(None),
             restarts: AtomicU64::new(0),
             last_used_secs: AtomicU64::new(unix_secs()),
             idle_unload_secs: idle,
@@ -1181,8 +1395,7 @@ fn start_planned(
                 } else {
                     // A GPU backend that didn't load leaves a healthy start
                     // on the CPU: say so, and plan the next start for it.
-                    let log =
-                        std::fs::read_to_string(server_log_path(&paths.binary)).unwrap_or_default();
+                    let log = side.log_text();
                     for (b, why) in unloaded_backends(&log) {
                         health::log("gpu_backend_unloaded", Some(&why));
                         if let Some(p) = autoconfig::profile() {
@@ -1216,13 +1429,6 @@ fn start_planned(
                     } else {
                         let _ = autoconfig::clean_start(dir, key, l.all_layers);
                     }
-                    if let Some(tag) = &l.run.tune {
-                        let on_gpu = !l.cpu_only && (l.fit || l.ngl > 0);
-                        let headroom = on_gpu
-                            .then(|| autoconfig::free_now().vram_free_mb)
-                            .flatten();
-                        super::local_tune::started(dir, tag, headroom);
-                    }
                 }
                 return Ok(side);
             }
@@ -1230,7 +1436,7 @@ fn start_planned(
         };
         let status = side.exit_status();
         side.stop();
-        let log = std::fs::read_to_string(server_log_path(&paths.binary)).unwrap_or_default();
+        let log = side.log_text();
         // Say why it died, from its log and exit, not only that it did.
         let err = match death_reason(&log, status).filter(|_| err == DIED) {
             Some(why) => format!("{DIED}: {why}"),
@@ -2474,8 +2680,9 @@ fn load_for(
                     config_dir.to_path_buf(),
                     side.base_url(),
                     side.token.clone(),
-                    side.binary.clone(),
                     side.model.clone(),
+                    side.routed,
+                    side.verify_backend(),
                 );
                 set_last_error(None);
                 note_chat_request(want);

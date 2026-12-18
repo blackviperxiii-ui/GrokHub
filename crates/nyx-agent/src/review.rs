@@ -822,6 +822,7 @@ mod tests {
             status: status.into(),
             how: None,
             source: None,
+            ..Default::default()
         };
         crate::session_tools::set_todos_in_cache(
             session,

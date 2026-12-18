@@ -128,6 +128,8 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         model: PathBuf::from("m.gguf"),
         embedding_model: None,
         routed: false,
+        launch_log: None,
+        loaded_backend: Mutex::new(None),
         restarts: AtomicU64::new(0),
         last_used_secs: AtomicU64::new(last_used_secs),
         idle_unload_secs,
@@ -2208,6 +2210,16 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
         Some(super::super::local_preset::SLOT_EMBED)
     );
     assert!(args_on.iter().any(|a| a == "--models-preset"));
+    assert!(
+        args_on.windows(2).any(|w| w == ["--models-max", "1"]),
+        "without a proven first plan the real launch refuses co-load"
+    );
+    let ini = std::fs::read_to_string(bin.with_file_name("llama-models-preset.ini")).unwrap();
+    assert!(ini
+        .split_once("[embed]\n")
+        .unwrap()
+        .1
+        .contains("n-gpu-layers = 0"));
 
     let (_, routed_no_flag, emb_no_flag) =
         select_launch_args(&bin, &chat, "127.0.0.1", 8080, None, false, true, "-m FILE");
@@ -3012,4 +3024,106 @@ load_backend: loaded Vulkan backend from /home/user/bin/libggml-vulkan.so\n"
         unloaded_backends("load_backend: failed to load C:\\bin\\ggml-cuda.dll\n"),
         vec![(Backend::Cuda, "ggml-cuda.dll didn't load".to_string())]
     );
+}
+
+#[test]
+fn actual_backend_comes_from_model_buffers_not_loaded_libraries() {
+    let silent_cpu = "load_backend: loaded ROCm backend from ggml-hip.dll
+load_backend: loaded CPU backend from ggml-cpu.dll
+load_tensors: CPU_Mapped model buffer size = 13350.00 MiB
+";
+    assert_eq!(loaded_backend(silent_cpu, false), Some(Backend::Cpu));
+    let gpu = format!(
+        "{silent_cpu}load_tensors: ROCm0 model buffer size = 11000.00 MiB
+"
+    );
+    assert_eq!(loaded_backend(&gpu, false), Some(Backend::Rocm));
+    let host_only = "load_tensors: CUDA_Host model buffer size = 256.00 MiB
+load_tensors: CPU_Mapped model buffer size = 2560.00 MiB";
+    assert_eq!(loaded_backend(host_only, false), Some(Backend::Cpu));
+    assert_eq!(
+        loaded_backend(
+            "load_backend: loaded Vulkan backend from ggml-vulkan.dll",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        loaded_backend(
+            "load_tensors: Unknown0 model buffer size = 100.00 MiB",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        loaded_backend(
+            "load_tensors: Vulkan0 model buffer size = 100.00 MiB
+load_tensors: CUDA0 model buffer size = 100.00 MiB",
+            false
+        ),
+        None
+    );
+    // Even a healthy router parent is not proof that a particular child loaded.
+    assert_eq!(loaded_backend(&gpu, true), None);
+}
+
+#[test]
+fn router_backend_uses_only_latest_chat_child_buffers() {
+    let log = "spawning server instance with name=chat on port 41001
+[41001] load_tensors: ROCm0 model buffer size = 10000.00 MiB
+spawning server instance with name=embed on port 41002
+[41002] load_tensors: CPU model buffer size = 90.00 MiB
+";
+    assert_eq!(loaded_backend(log, true), Some(Backend::Rocm));
+    let switched = format!(
+        "{log}spawning server instance with name=chat on port 41003
+"
+    );
+    assert_eq!(
+        loaded_backend(&switched, true),
+        None,
+        "new child has not loaded"
+    );
+    let switched = format!(
+        "{switched}[41003] load_tensors: CPU_Mapped model buffer size = 16018.00 MiB
+[41002] load_tensors: CUDA0 model buffer size = 99.00 MiB
+"
+    );
+    assert_eq!(loaded_backend(&switched, true), Some(Backend::Cpu));
+}
+
+#[cfg(unix)]
+#[test]
+fn independent_launch_logs_survive_a_new_server() {
+    let dir = crate::harness::test_dir("isolated-backend-logs");
+    let binary = dir.join("llama-server");
+    let (old, old_reader) = launch_log(&binary, 41001);
+    let (new, new_reader) = launch_log(&binary, 41002);
+    let write = |stderr: Stdio, msg: &str| {
+        let status = std::process::Command::new("sh")
+            .args(["-c", msg])
+            .stderr(stderr)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    write(
+        old,
+        "echo 'load_tensors: ROCm0 model buffer size = 42 MiB' >&2",
+    );
+    write(
+        new,
+        "echo 'load_tensors: CPU model buffer size = 42 MiB' >&2",
+    );
+    assert_eq!(
+        loaded_backend(&old_reader.unwrap().text().unwrap(), false),
+        Some(Backend::Rocm)
+    );
+    assert_eq!(
+        loaded_backend(&new_reader.unwrap().text().unwrap(), false),
+        Some(Backend::Cpu)
+    );
+    assert!(std::fs::read_to_string(server_log_path(&binary))
+        .unwrap()
+        .contains("CPU model buffer"));
 }

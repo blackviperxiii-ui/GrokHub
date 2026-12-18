@@ -797,6 +797,18 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         Some((opened, note)) => (Some(opened), note),
         None => (None, None),
     };
+    // A work order gets its ledger row before its helper starts.
+    if let Some(order) = &spec.order {
+        crate::ledger::dispatch(
+            call.session,
+            &crate::ledger::Dispatch {
+                order,
+                worker: &id,
+                model: &child_model,
+                rung: rung.map(crate::subagent_policy::Rung::number),
+            },
+        );
+    }
     (call.on_event)(LoopEvent::Task {
         id: id.clone(),
         title: title.clone(),
@@ -1130,7 +1142,7 @@ fn rung_why(rung: u8, why: &str) -> String {
 /// else its report contract. A partial or stopped run climbs nothing.
 fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<String> {
     match status_kind(&done.stop, done.cause) {
-        "failed" => vec![format!(
+        "failed" | "failed:stalled" => vec![format!(
             "the run ended {}",
             status_line(&done.stop, done.cause)
         )],
@@ -1271,6 +1283,10 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     // checks cannot be rechecked there later.
     let in_worktree = job.work.is_some();
     let done = run_child_retrying(&job, &tx);
+    // Acceptance / climb: the plan row shows checking until the verdict lands.
+    if job.order.is_some() {
+        crate::ledger::mark_checking(&job.parent_session, &job.agent_id);
+    }
     // A work order that failed a check runs again one rung up.
     let mut done = climb(&mut job, done, &tx);
     // The language servers the helper started end with it, before its
@@ -1347,6 +1363,17 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let cancelled = matches!(done.stop, StopReason::Cancelled | StopReason::Halted);
     if let Some(order) = &job.order {
         let status = status_kind(&done.stop, done.cause);
+        crate::ledger::land(
+            &job.parent_session,
+            &crate::ledger::Landing {
+                worker: &job.agent_id,
+                status,
+                report: &done.said,
+                defects: &order_defects(order, &done),
+                model: &job.model,
+                rung: job.ladder.as_ref().map(|l| l.rung.number()),
+            },
+        );
         let report_ok = crate::work_order::report_defects(order, &done.said).is_empty();
         let mut row = crate::order_check::Row::new(
             order,
@@ -2231,9 +2258,10 @@ fn format_result(
     out
 }
 
-/// How a child ended, in one word: done, partial, failed or stopped.
+/// How a child ended, in one word: done, partial, failed, failed:stalled or stopped.
 fn status_kind(stop: &StopReason, cause: EndCause) -> &'static str {
     match stop {
+        _ if cause == EndCause::Stalled => "failed:stalled",
         _ if cause.cut_short() => "failed",
         StopReason::EndTurn => "done",
         StopReason::MaxTurns => "partial",
@@ -4995,6 +5023,10 @@ mod tests {
             "failed"
         );
         assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::Stalled),
+            "failed:stalled"
+        );
+        assert_eq!(
             status_kind(&StopReason::MaxTurns, EndCause::TurnCap),
             "partial"
         );
@@ -5642,6 +5674,7 @@ mod tests {
                 status: "completed".into(),
                 how: None,
                 source: None,
+                ..Default::default()
             }],
         );
         std::fs::write(project.join("total.txt"), "41\n").unwrap();

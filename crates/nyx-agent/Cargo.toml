@@ -23,12 +23,12 @@ regex = { version = "1.13", default-features = false, features = ["std", "perf",
 base64 = "0.23"
 ignore = "0.4"
 globset = { version = "0.4", default-features = false }
-tree-sitter = "0.25"
+tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.23"
-tree-sitter-python = "0.23"
-tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"
 image = { workspace = true }
 # FTS5 memory index. Bundled sqlite so Windows GNU does not need a system libsqlite.
 # `hooks` (no extra crates): the browser-history indexer's authorizer denies
@@ -59,6 +59,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 # Microsoft Execution Containers: the shell sandbox's process container on
 # Windows 11 (network only through the egress proxy). Pinned: the API is new.
 mxc-sdk = { version = "=1.2.0", default-features = false }
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Dxgi"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -67,6 +68,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
@@ -83,5 +85,5 @@ apple-native-keyring-store = { version = "1", features = ["protected"] }
 # keyring's `v1` facade has no Android store. Wire the OS Keystore through
 # keyring-core + android-native-keyring-store (see keyring_blob::ensure_android_store).
 [target.'cfg(target_os = "android")'.dependencies]
-android-native-keyring-store = "1"
+android-native-keyring-store = "2"
 keyring-core = "1"

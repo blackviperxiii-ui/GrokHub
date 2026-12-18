@@ -329,6 +329,26 @@ mod tests {
         );
     }
 
+    /// Literal round-trip through the store API used by Android Keystore
+    /// sealing (`ensure_android_store` → `keyring_blob::{set,get}`).
+    #[test]
+    fn store_api_round_trips_a_literal_secret() {
+        let store = Mem::default();
+        let secret = "sk-abcdefghijklmnopqrstuv";
+        set(&store, "shell-console-key", secret).unwrap();
+        assert_eq!(
+            get(&store, "shell-console-key").unwrap().as_deref(),
+            Some("sk-abcdefghijklmnopqrstuv")
+        );
+        delete(&store, "shell-console-key").unwrap();
+        assert!(get(&store, "shell-console-key").unwrap().is_none());
+    }
+
+    #[test]
+    fn ensure_android_store_is_a_noop_off_android() {
+        assert_eq!(ensure_android_store(), Ok(()));
+    }
+
     #[test]
     fn a_secret_over_the_windows_limit_round_trips_in_chunks() {
         let store = Mem::default();

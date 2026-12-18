@@ -52,6 +52,12 @@ pub const HEADROOM_TARGET_MB: u64 = 512;
 /// Replies shorter than this say little about decode speed.
 pub const MIN_REPLY_TOKENS: u64 = 32;
 pub const TUNE_FILE: &str = "local_tune.json";
+const LOADED_KEY_PREFIX: &str = "loaded-backend-v1|";
+
+/// Legacy keys describe the requested backend, so cannot be safely relabeled.
+pub(crate) fn performance_key(key: &str, mode: &str) -> String {
+    format!("{LOADED_KEY_PREFIX}{key}|{mode}")
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
@@ -209,10 +215,14 @@ fn promote_bar(mean: f64) -> f64 {
 }
 
 pub fn load(dir: &Path) -> BTreeMap<String, Record> {
-    std::fs::read_to_string(dir.join(TUNE_FILE))
+    let mut all: BTreeMap<String, Record> = std::fs::read_to_string(dir.join(TUNE_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Old records may be CPU speed mislabeled as a GPU. Drop ambiguous
+    // records rather than guessing where they were measured.
+    all.retain(|key, _| key.starts_with(LOADED_KEY_PREFIX));
+    all
 }
 
 fn save(dir: &Path, all: &BTreeMap<String, Record>) {
@@ -234,6 +244,7 @@ pub struct Tag {
 
 /// The launch the server runs now and where its record lives.
 struct Running {
+    token: String,
     dir: PathBuf,
     tag: Tag,
 }
@@ -262,7 +273,8 @@ pub fn current_under(dir: &Path, key: &str, cands: &[Arm], base: Arm, explore: b
 
 /// A launch tagged `tag` is up with `headroom_mb` VRAM free; its chat
 /// replies count for its arm from now on.
-pub fn started(dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
+pub fn started(token: &str, dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(dir);
     all.entry(tag.key.clone()).or_default().started(
         &tag.arm.label(),
@@ -271,19 +283,28 @@ pub fn started(dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
         &tag.cands,
     );
     save(dir, &all);
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Running {
+    *running = Some(Running {
+        token: token.to_string(),
         dir: dir.to_path_buf(),
         tag: tag.clone(),
     });
 }
 
+/// A newly unknown/reloaded child must not keep collecting old measurements.
+pub(crate) fn clear_for(token: &str) {
+    let mut run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if run.as_ref().is_some_and(|r| r.token == token) {
+        *run = None;
+    }
+}
+
 /// One chat reply's timings from the running server.
-pub fn observe(tok_s: f64, prompt_tok_s: f64, reply_tokens: u64) {
+pub fn observe(token: &str, tok_s: f64, prompt_tok_s: f64, reply_tokens: u64) {
     if reply_tokens < MIN_REPLY_TOKENS || !tok_s.is_finite() || tok_s <= 0.0 {
         return;
     }
     let run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(run) = run.as_ref() else {
+    let Some(run) = run.as_ref().filter(|r| r.token == token) else {
         return;
     };
     let t = &run.tag;

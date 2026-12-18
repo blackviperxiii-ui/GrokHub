@@ -1,0 +1,1 @@
+- Reserve the actual F16 MTP draft cache and dedicated GPU headroom before enabling prediction heads; leave speculative drafting off when memory is unknown or insufficient, and retain CPU drafting when it fits.

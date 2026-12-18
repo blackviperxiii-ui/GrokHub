@@ -12218,10 +12218,80 @@ fieldset.channel label {
   font-weight: 600;
 }
 
+.todo-plan-state {
+  flex-shrink: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-state--failed {
+  color: var(--danger);
+}
+
 .todo-plan-how {
   padding-left: 24px;
   font-size: var(--font-caption);
   color: var(--muted);
+}
+
+.todo-plan-work-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.todo-plan-expand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.todo-plan-badge {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-row-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.todo-plan-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 4px 4px;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-detail ul {
+  margin: 4px 0 0;
+  padding-left: 1.2em;
+}
+
+.todo-plan-steer {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.todo-plan-steer input {
+  flex: 1;
+  min-width: 0;
 }
 
 .todo-plan-actions {

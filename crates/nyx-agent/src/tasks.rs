@@ -2309,6 +2309,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC-3: Composer Stop (halt_session + cancel_open_todos) ends a
+    /// foreground agent, a background command and a worktree-owned command
+    /// within 2 s, and marks open plan rows stopped.
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_ends_foreground_background_and_worktree_helpers() {
+        let dir = scratch("stop-all");
+        let cfg = scratch("stop-all-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = format!("native-stop-all-{}", std::process::id());
+        let hub = hub_for(&session);
+
+        // Foreground helper: agent + its live command.
+        let fg = hub
+            .register_agent(None, "foreground", no_kill(), "grok-code-fast")
+            .unwrap();
+        hub.spawn_for(
+            &dir,
+            "sleep 60 & echo $! > fg.pid; wait",
+            Some(&fg),
+            None,
+        )
+        .unwrap();
+        let fg_pid = wait_pid(&dir.join("fg.pid"));
+
+        // Background helper command (no owner).
+        hub.spawn(&dir, "sleep 60 & echo $! > bg.pid; wait")
+            .unwrap();
+        let bg_pid = wait_pid(&dir.join("bg.pid"));
+
+        // Worktree helper: another command owned by the foreground agent.
+        hub.spawn_for(
+            &dir,
+            "sleep 60 & echo $! > wt.pid; wait",
+            Some(&fg),
+            None,
+        )
+        .unwrap();
+        let wt_pid = wait_pid(&dir.join("wt.pid"));
+
+        crate::session_tools::set_todos_in_cache(
+            &session,
+            vec![
+                crate::session_tools::TodoItem {
+                    id: "wo-fg".into(),
+                    content: "Foreground work".into(),
+                    status: "in_progress".into(),
+                    worker: Some(fg.clone()),
+                    ..Default::default()
+                },
+                crate::session_tools::TodoItem {
+                    id: "wo-bg".into(),
+                    content: "Background work".into(),
+                    status: "in_progress".into(),
+                    worker: Some("t2".into()),
+                    ..Default::default()
+                },
+                crate::session_tools::TodoItem {
+                    id: "wo-wt".into(),
+                    content: "Worktree work".into(),
+                    status: "pending".into(),
+                    worker: Some("t3".into()),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let started = Instant::now();
+        // Same composition as cancel_chat: halt every helper, then mark rows.
+        halt_session(&session);
+        let rows = crate::session_tools::cancel_open_todos(&session);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop-all took {:?}",
+            started.elapsed()
+        );
+        assert_dead(fg_pid);
+        assert_dead(bg_pid);
+        assert_dead(wt_pid);
+        assert!(
+            rows.iter().all(|r| r.status == "cancelled"),
+            "{rows:?}"
+        );
+        forget_session(&session);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
     #[cfg(unix)]
     #[test]
     fn halt_kills_tasks_monitors_and_linked_children() {

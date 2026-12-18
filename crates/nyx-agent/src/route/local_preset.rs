@@ -10,12 +10,13 @@
 
 use std::path::{Path, PathBuf};
 
-use super::local_autoconfig::LaunchArgs;
+use super::local_autoconfig::{self as autoconfig, FreeNow, LaunchArgs};
+use nyx_core::gguf::{self, GgufMeta};
 
-/// Default maximum simultaneously resident models in router mode: allows a
-/// chat/vision model and an embedding model (or fast swap pair) without
-/// exceeding typical desktop VRAM/RAM budgets.
-pub const DEFAULT_MODELS_MAX: u32 = 2;
+/// Refuse simultaneous residency until the combined budget is proven.
+pub const DEFAULT_MODELS_MAX: u32 = 1;
+/// A chat and CPU-only embedding model may coexist with enough RAM.
+const COLOAD_MODELS_MAX: u32 = 2;
 
 /// Canonical section ID for the primary chat (and optional vision) slot.
 pub const SLOT_CHAT: &str = "chat";
@@ -74,11 +75,16 @@ impl RouterPreset {
                     }
                     None => (None, None),
                 };
-                let ngl = if l.cpu_only { Some(0) } else { Some(l.ngl) };
-                let ctx = super::local_perf::ctx_override()
-                    .map(|c| c as u32)
-                    .unwrap_or(l.ctx)
-                    .max(4_096);
+                let ngl = if l.cpu_only {
+                    Some(0)
+                } else if l.fit {
+                    None // Let a dynamic-fit child fit; it cannot co-load.
+                } else {
+                    Some(l.ngl)
+                };
+                // The manual setting is already a cap in auto-config. Keep
+                // the memory-sized context, not the original requested size.
+                let ctx = l.ctx.max(4_096);
                 (dm, dmax, None, ngl, Some(ctx))
             }
             None => {
@@ -123,7 +129,7 @@ impl RouterPreset {
                 draft_model: None,
                 draft_max: None,
                 draft_min: None,
-                n_gpu_layers: None,
+                n_gpu_layers: Some(0),
                 ctx_size: Some(2048),
                 embeddings: true,
                 extra: Vec::new(),
@@ -133,6 +139,102 @@ impl RouterPreset {
         Self {
             models_max: DEFAULT_MODELS_MAX,
             models,
+        }
+    }
+
+    /// Pin the secondary model to CPU memory and admit simultaneous
+    /// residency only if both complete memory plans fit at this moment.
+    /// Without that proof, --models-max 1 lets either model run, never both.
+    pub fn configure_coload(&mut self, launch: Option<&LaunchArgs>, now: FreeNow, help: &str) {
+        self.models_max = DEFAULT_MODELS_MAX;
+        // The only proven co-load shape is one chat and one CPU embed.
+        // A future preset containing other chat slots remains serial.
+        if self.models.len() != 2 {
+            return;
+        }
+        let options = super::local_flags::parse_options(help);
+        let has = |flag: &str| options.contains(flag);
+        let Some(chat) = self.models.iter_mut().find(|m| m.id == SLOT_CHAT) else {
+            return;
+        };
+        if let Some(l) = launch {
+            // Do not undo explicit placement (including dedicated Windows
+            // budgets) just because this is an INI child rather than argv.
+            if !l.fit && has("--fit") {
+                put_extra(chat, "fit", "off");
+            }
+            if let Some(n) = l.n_cpu_moe
+                && has("--n-cpu-moe")
+            {
+                put_extra(chat, "n-cpu-moe", &n.to_string());
+            }
+            if l.cpu_only && has("--device") {
+                put_extra(chat, "device", "none");
+            }
+            if let Some(draft) = &l.draft {
+                if has("--spec-type") {
+                    put_extra(chat, "spec-type", draft.kind.spec_type());
+                }
+                if draft.model.is_some() && has("--spec-draft-ngl") {
+                    put_extra(
+                        chat,
+                        "spec-draft-ngl",
+                        if draft.on_gpu { "all" } else { "0" },
+                    );
+                }
+            }
+            if has("--cache-type-k") {
+                put_extra(chat, "cache-type-k", l.kv.flag_k());
+            }
+            if has("--cache-type-v") {
+                put_extra(chat, "cache-type-v", l.kv.flag_v());
+            }
+            if has("--parallel") {
+                put_extra(chat, "parallel", &l.run.seqs().to_string());
+            }
+        }
+        let chat_ram = model_ram_mb(&chat.model, chat.ctx_size);
+        let Some(embed) = self.models.iter_mut().find(|m| m.embeddings) else {
+            return;
+        };
+        embed.n_gpu_layers = Some(0);
+        // All three are necessary for a proof: explicitly exclude the GPU,
+        // forbid auto-fit from changing the plan and bound the second cache.
+        if !["--device", "--fit", "--parallel", "--n-gpu-layers"]
+            .into_iter()
+            .all(has)
+        {
+            return;
+        }
+        put_extra(embed, "device", "none");
+        put_extra(embed, "fit", "off");
+        put_extra(embed, "parallel", "1");
+        let Some(l) = launch else {
+            return;
+        };
+        // Drafts, projectors, disk shards and dynamic fit have additional
+        // residency not captured by a plain-model bound. Refuse co-load
+        // rather than guess at their combined memory.
+        if l.fit
+            || l.draft.is_some()
+            || l.projector.is_some()
+            || l.ple.is_some()
+            || (l.n_cpu_moe.is_some() && !has("--n-cpu-moe"))
+            || !["--cache-type-k", "--cache-type-v"].into_iter().all(has)
+        {
+            return;
+        }
+        let Some(total) = chat_ram
+            .zip(model_ram_mb(&embed.model, embed.ctx_size))
+            .map(|(chat, embed)| chat.saturating_add(embed))
+        else {
+            return;
+        };
+        // Count *all* of the first model's weights and full-precision cache
+        // in RAM even if it was placed on the GPU. This also covers mmap
+        // and OS paging. The second can never allocate dedicated VRAM.
+        if autoconfig::fits_beside(now, (0, total)) {
+            self.models_max = COLOAD_MODELS_MAX;
         }
     }
 
@@ -203,6 +305,31 @@ impl RouterPreset {
             .map_err(|e| format!("rename preset {}: {e}", path.display()))?;
         Ok(path.to_path_buf())
     }
+}
+
+fn put_extra(model: &mut PresetModel, key: &str, value: &str) {
+    model.extra.retain(|(k, _)| k != key);
+    model.extra.push((key.to_string(), value.to_string()));
+}
+
+/// A conservative RAM bound, using the real GGUF and the child context.
+/// Both the weights and F16 cache are counted even for a GPU target.
+fn model_ram_mb(path: &Path, ctx: Option<u32>) -> Option<u64> {
+    let meta = gguf::read_meta(path).ok()?;
+    ram_need_mb(&meta, ctx?)
+}
+
+fn ram_need_mb(meta: &GgufMeta, ctx: u32) -> Option<u64> {
+    if meta.block_count == 0 || meta.kv_width() == 0 || ctx == 0 {
+        return None;
+    }
+    let values = meta.kv_values(u64::from(ctx), u64::from(ctx));
+    Some(
+        meta.file_mb
+            .saturating_add(1)
+            .saturating_add(values.saturating_mul(2).div_ceil(1024 * 1024))
+            .saturating_add(autoconfig::overhead_mb(ctx)),
+    )
 }
 
 fn sanitize_section(raw: &str) -> String {
@@ -456,5 +583,130 @@ mod tests {
         assert!(overridden.render_ini().contains("ctx-size = 24576\n"));
         super::super::local_perf::set_ctx_override(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Just the real GGUF metadata read by the planner; no model weights
+    /// are needed for exercising budget admission at the preset boundary.
+    fn model_fixture(path: &Path, file_mb: u64) {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend(6u64.to_le_bytes());
+        let key = |out: &mut Vec<u8>, k: &str, t: u32| {
+            out.extend((k.len() as u64).to_le_bytes());
+            out.extend(k.as_bytes());
+            out.extend(t.to_le_bytes());
+        };
+        key(&mut out, "general.architecture", 8);
+        out.extend(5u64.to_le_bytes());
+        out.extend(b"llama");
+        for (k, v) in [
+            ("llama.block_count", 16u32),
+            ("llama.context_length", 8192),
+            ("llama.embedding_length", 2048),
+            ("llama.attention.head_count", 32),
+            ("llama.attention.head_count_kv", 8),
+        ] {
+            key(&mut out, k, 4);
+            out.extend(v.to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(file_mb * 1024 * 1024)
+            .unwrap();
+    }
+
+    #[test]
+    fn router_coload_reserves_first_model_and_pins_second_to_cpu() {
+        use nyx_core::local_picker::CpuSimd;
+        use nyx_core::local_profile::{
+            CpuInfo, DiskKind, Gpu, GpuVendor, LocalProfile, PowerInfo, Thermal,
+        };
+        let dir = crate::harness::test_dir("router-coload-room");
+        let chat = dir.join("chat.gguf");
+        let embed = dir.join("nomic-embed-text.gguf");
+        model_fixture(&chat, 64);
+        model_fixture(&embed, 8);
+        let p = LocalProfile {
+            os: "windows",
+            arch: "x86_64",
+            gpus: vec![Gpu {
+                vendor: GpuVendor::Amd,
+                name: "AMD Radeon".into(),
+                vram_mb: 16_384,
+                free_vram_mb: Some(13_400),
+                integrated: false,
+                unified: false,
+                driver: String::new(),
+            }],
+            cpu: CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+            ram_mb: 65_536,
+            free_ram_mb: Some(48_000),
+            power: PowerInfo::default(),
+            thermal: Thermal::Nominal,
+            free_disk_mb: 100_000,
+            disk_kind: DiskKind::Unknown,
+            ram_speed_mhz: None,
+        };
+        let mut l = autoconfig::autoconfig(
+            &p,
+            &gguf::read_meta(&chat).unwrap(),
+            Backend::Rocm,
+            autoconfig::GovState::Normal,
+            &autoconfig::Overrides::default(),
+            None,
+        );
+        l.run.fit_off = true;
+        let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
+        let _perf_guard = super::super::local_perf::test_lock();
+        super::super::local_perf::set_ctx_override(Some(65_536));
+        let mut preset = RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
+        super::super::local_perf::set_ctx_override(None);
+        assert_eq!(preset.models[0].ctx_size, Some(l.ctx));
+        assert_eq!(preset.models_max, 1, "before proof");
+        let combined = model_ram_mb(&chat, preset.models[0].ctx_size).unwrap()
+            + model_ram_mb(&embed, preset.models[1].ctx_size).unwrap();
+        let free = |ram| FreeNow {
+            vram_free_mb: Some(0),
+            ram_free_mb: ram,
+        };
+        preset.configure_coload(Some(&l), free(Some(combined)), help);
+        assert_eq!(
+            preset.models_max, 1,
+            "second alone fits but the combined budget has no margin"
+        );
+        preset.configure_coload(Some(&l), free(None), help);
+        assert_eq!(preset.models_max, 1, "unknown room refuses co-load");
+        preset.configure_coload(Some(&l), free(Some(48_000)), help);
+        assert_eq!(
+            preset.models_max, 2,
+            "CPU-only second can coexist without claiming VRAM"
+        );
+        let ini = preset.render_ini();
+        let (chat_ini, embed_ini) = ini.split_once("[embed]\n").unwrap();
+        assert!(chat_ini.contains("fit = off"));
+        assert!(embed_ini.contains("n-gpu-layers = 0"));
+        assert!(embed_ini.contains("device = none"));
+        assert!(embed_ini.contains("fit = off"));
+        assert!(embed_ini.contains("parallel = 1"));
+        let argv = llama_router_args(
+            &dir.join("preset.ini"),
+            "127.0.0.1",
+            8080,
+            preset.models_max,
+        );
+        assert!(argv.windows(2).any(|w| w == ["--models-max", "2"]));
+        l.fit = true;
+        preset.configure_coload(Some(&l), free(Some(48_000)), help);
+        assert_eq!(preset.models_max, 1, "dynamic first plan is not proven");
+        l.fit = false;
+        preset.configure_coload(Some(&l), free(Some(48_000)), "--models-preset PATH");
+        assert_eq!(
+            preset.models_max, 1,
+            "older engine cannot pin second safely"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1163,6 +1163,16 @@ pub(crate) async fn session_toggle_todo(
             status: t.status.clone(),
             how: t.how.clone(),
             source: t.source.clone(),
+            order: t.order.clone(),
+            worker: t.worker.clone(),
+            model: t.model.clone(),
+            rung: t.rung,
+            findings: t.findings.clone(),
+            decisions: t.decisions.clone(),
+            verification: t.verification.as_ref().map(|v| nyx_core::wire::TodoVerification {
+                checks: v.checks.clone(),
+                verdict: v.verdict.clone(),
+            }),
         })
         .collect();
     let event = crate::agent::UiEvent::Todos { todos: wire };

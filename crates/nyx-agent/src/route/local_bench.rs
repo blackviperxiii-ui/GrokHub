@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use nyx_core::local_picker::BenchCache;
-use nyx_core::local_profile::{DiskKind, LocalProfile};
+use nyx_core::local_profile::{Backend, DiskKind, LocalProfile};
 use nyx_core::local_setup::Hardware;
 
 use super::local::{self, ChatMessage, LocalRuntime};
@@ -166,7 +166,10 @@ pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
     let mut items = Vec::new();
 
     // 1. Search-shaped chat
-    match measure_chat(rt, "Name one place to look up Rust docs. One short sentence.") {
+    match measure_chat(
+        rt,
+        "Name one place to look up Rust docs. One short sentence.",
+    ) {
         Ok((_, _, _, text)) => {
             let pass = !text.trim().is_empty();
             items.push(EvalItemResult {
@@ -458,22 +461,54 @@ pub fn prefill_1k_prompt() -> String {
     prompt
 }
 
-/// Stable machine identifier used as the first-load bench cache scope.
-pub fn machine_key(gpu: &str, vram_mb: u64, ram_mb: u64, disk_kind: DiskKind) -> String {
+/// Backend-scoped identifier. A CPU run on a GPU-equipped machine keeps
+/// the hardware identity but has a separate actual CPU cache.
+pub fn machine_key_for_backend(
+    gpu: &str,
+    vram_mb: u64,
+    ram_mb: u64,
+    disk_kind: DiskKind,
+    backend: Option<Backend>,
+) -> String {
     let g = if gpu.trim().is_empty() {
         "cpu"
     } else {
         gpu.trim()
     };
-    format!("{g}:{vram_mb}:{ram_mb}:{}", disk_kind.label())
+    let b = backend.map_or("Unknown", Backend::label);
+    format!(
+        "{g}:{vram_mb}:{ram_mb}:{}{scope}{b}",
+        disk_kind.label(),
+        scope = nyx_core::local_picker::LOADED_BACKEND_SCOPE
+    )
 }
 
-/// Machine identifier derived from a [`LocalProfile`].
+/// Use verified active attribution for UI lookups. Without evidence, a
+/// GPU-equipped machine uses an empty/unknown scope rather than a guess.
+pub fn machine_key(gpu: &str, vram_mb: u64, ram_mb: u64, disk_kind: DiskKind) -> String {
+    let backend = super::local_sidecar::active_loaded_backend().or_else(|| {
+        (vram_mb == 0 && (gpu.trim().is_empty() || gpu.eq_ignore_ascii_case("cpu")))
+            .then_some(Backend::Cpu)
+    });
+    machine_key_for_backend(gpu, vram_mb, ram_mb, disk_kind, backend)
+}
+
 pub fn machine_key_for_profile(p: &LocalProfile) -> String {
     let main = p.gpus.iter().max_by_key(|g| g.vram_mb);
     let gpu = main.map(|g| g.name.as_str()).unwrap_or("cpu");
     let vram_mb = p.gpus.iter().map(|g| g.vram_mb).sum();
     machine_key(gpu, vram_mb, p.ram_mb, p.disk_kind)
+}
+
+fn measured_machine_key(p: &LocalProfile, backend: Backend) -> String {
+    let main = p.gpus.iter().max_by_key(|g| g.vram_mb);
+    machine_key_for_backend(
+        main.map_or("cpu", |g| g.name.as_str()),
+        p.gpus.iter().map(|g| g.vram_mb).sum(),
+        p.ram_mb,
+        p.disk_kind,
+        Some(backend),
+    )
 }
 
 /// Parse llama.cpp `timings` JSON (`predicted_per_second` + `prompt_per_second`).
@@ -522,6 +557,15 @@ fn loopback_base(base: &str) -> bool {
 /// warm-up turn followed by a ~1k-token prompt. Uses server `timings` when
 /// available and falls back to wall-clock timing otherwise.
 pub fn measure_first_load_http(base_url: &str, token: &str) -> Result<FirstLoadSpeed, String> {
+    measure_first_load_http_checked(base_url, token, false, || Ok(()))
+}
+
+fn measure_first_load_http_checked(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+    after_warmup: impl FnOnce() -> Result<(), String>,
+) -> Result<FirstLoadSpeed, String> {
     let base = base_url.trim().trim_end_matches('/');
     if !loopback_base(base) {
         return Err("first-load bench URL must be loopback (127.0.0.1 / localhost / [::1])".into());
@@ -535,30 +579,31 @@ pub fn measure_first_load_http(base_url: &str, token: &str) -> Result<FirstLoadS
     });
     let auth = format!("Bearer {token}");
 
+    let request = |prompt: &str, max_tokens: u32| {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens, "temperature": 0, "stream": false,
+        });
+        if routed {
+            body["model"] = json!(super::local_preset::SLOT_CHAT);
+        }
+        body
+    };
     let _ = agent
         .post(&url)
         .header("Authorization", &auth)
-        .send_json(json!({
-            "messages": [{"role": "user", "content": "Say ok."}],
-            "max_tokens": 4,
-            "temperature": 0,
-            "stream": false,
-        }))
+        .send_json(request("Say ok.", 4))
         .map_err(|e| format!("first-load warmup failed: {e}"))?
         .into_string()
         .map_err(|e| format!("first-load warmup body failed: {e}"))?;
 
+    after_warmup()?;
     let prompt = prefill_1k_prompt();
     let started = Instant::now();
     let body = agent
         .post(&url)
         .header("Authorization", &auth)
-        .send_json(json!({
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 32,
-            "temperature": 0,
-            "stream": false,
-        }))
+        .send_json(request(&prompt, 32))
         .map_err(|e| format!("first-load bench failed: {e}"))?
         .into_string()
         .map_err(|e| format!("first-load bench body failed: {e}"))?;
@@ -633,6 +678,9 @@ where
     {
         let _lock = BENCH_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cache = BenchCache::load(config_dir);
+        if machine.contains(nyx_core::local_picker::LOADED_BACKEND_SCOPE) {
+            cache.prune_unattributed();
+        }
         cache.insert_measured(
             machine,
             model_id,
@@ -652,34 +700,54 @@ pub fn spawn_first_load_bench(
     config_dir: PathBuf,
     base_url: String,
     token: String,
-    _binary: PathBuf,
     model: PathBuf,
+    routed: bool,
+    initial_backend: Option<Backend>,
 ) {
-    // Only auto-bench when hardware profile/tune_dir is initialized (avoids
-    // hitting unrelated unit test fake servers unless explicitly invoked).
+    // Only bench a configured hardware profile.
     if super::local_autoconfig::tune_dir().is_none() {
         return;
     }
+    let Some(profile) = super::local_autoconfig::profile() else {
+        return;
+    };
     let model_id = super::local_autoconfig::catalog_model_for(&model)
         .map(|m| m.id.to_string())
         .or_else(|| model.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "local".to_string());
-    let profile = super::local_autoconfig::profile();
-    let machine = profile
-        .as_ref()
-        .map(machine_key_for_profile)
-        .unwrap_or_else(|| "local".to_string());
     let engine_build = nyx_core::runtime_download::installed_build(&config_dir);
-    if BenchCache::load(&config_dir).has_bench(&machine, &model_id, engine_build) {
+    if initial_backend.is_some_and(|b| {
+        BenchCache::load(&config_dir).has_bench(
+            &measured_machine_key(&profile, b),
+            &model_id,
+            engine_build,
+        )
+    }) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("model-first-bench".into())
         .spawn(move || {
+            let mut observed = None;
+            let measured = measure_first_load_http_checked(&base_url, &token, routed, || {
+                let backend = super::local_sidecar::confirm_loaded_backend(&token)
+                    .ok_or("the loaded backend is not verified")?;
+                let machine = measured_machine_key(&profile, backend);
+                if BenchCache::load(&config_dir).has_bench(&machine, &model_id, engine_build) {
+                    return Err("this actual backend is already measured".into());
+                }
+                observed = Some(backend);
+                Ok(())
+            });
+            let (Ok(speed), Some(backend)) = (measured, observed) else {
+                return;
+            };
+            if super::local_sidecar::confirm_loaded_backend(&token) != Some(backend) {
+                return; // model swapped or backend changed during the measurement
+            }
+            let machine = measured_machine_key(&profile, backend);
             if let Ok(Some(speed)) =
-                run_first_load_once(&config_dir, &machine, &model_id, engine_build, || {
-                    measure_first_load_http(&base_url, &token)
-                })
+                run_first_load_once(&config_dir, &machine, &model_id, engine_build, || Ok(speed))
             {
                 super::local_sidecar::log_first_load_bench(
                     &config_dir,
@@ -687,8 +755,9 @@ pub fn spawn_first_load_bench(
                     speed.decode_tok_s,
                     speed.prefill_tok_s,
                 );
-                if let Some(why) =
-                    super::local_autoconfig::note_slow_gpu(&model, speed.decode_tok_s)
+                if backend != Backend::Cpu
+                    && let Some(why) =
+                        super::local_autoconfig::note_slow_gpu(&model, speed.decode_tok_s)
                 {
                     super::local_health::log_to(&config_dir, "backend_too_slow", Some(&why), None);
                 }
@@ -883,5 +952,63 @@ mod tests {
         .expect("timings parsed");
         assert_eq!(parsed.decode_tok_s, 42.5);
         assert_eq!(parsed.prefill_tok_s, Some(310.2));
+    }
+    #[test]
+    fn backend_scopes_separate_cpu_and_rocm_on_the_same_gpu_machine() {
+        let cpu = machine_key_for_backend(
+            "RX 9070 XT",
+            16_384,
+            65_536,
+            DiskKind::Ssd,
+            Some(Backend::Cpu),
+        );
+        let rocm = machine_key_for_backend(
+            "RX 9070 XT",
+            16_384,
+            65_536,
+            DiskKind::Ssd,
+            Some(Backend::Rocm),
+        );
+        assert!(cpu.ends_with("|loaded-backend-v1=CPU"));
+        assert!(rocm.ends_with("|loaded-backend-v1=ROCm"));
+        assert_ne!(cpu, rocm);
+        let unknown = machine_key_for_backend("RX 9070 XT", 16_384, 65_536, DiskKind::Ssd, None);
+        assert!(unknown.ends_with("|loaded-backend-v1=Unknown"));
+    }
+    #[test]
+    fn first_load_rewrites_unattributed_v2_rows_with_verified_backend_scopes() {
+        let dir = crate::harness::test_dir("bench-backend-migration");
+        let old_key = "RX 9070 XT:16384:65536:SSD";
+        let cpu = machine_key_for_backend(
+            "RX 9070 XT",
+            16_384,
+            65_536,
+            DiskKind::Ssd,
+            Some(Backend::Cpu),
+        );
+        let rocm = machine_key_for_backend(
+            "RX 9070 XT",
+            16_384,
+            65_536,
+            DiskKind::Ssd,
+            Some(Backend::Rocm),
+        );
+        let mut old = BenchCache::new();
+        old.insert_measured(old_key, "model", Some(13368), 6.1, None);
+        old.save(&dir).unwrap();
+        for (machine, tok_s) in [(&cpu, 6.1), (&rocm, 40.0)] {
+            run_first_load_once(&dir, machine, "model", Some(13368), || {
+                Ok(FirstLoadSpeed {
+                    decode_tok_s: tok_s,
+                    prefill_tok_s: Some(100.0),
+                })
+            })
+            .unwrap()
+            .expect("new actual backend is measured");
+        }
+        let migrated = BenchCache::load(&dir);
+        assert!(!migrated.has_bench(old_key, "model", Some(13368)));
+        assert_eq!(migrated.clone().for_machine(&cpu).get("model"), Some(6.1));
+        assert_eq!(migrated.for_machine(&rocm).get("model"), Some(40.0));
     }
 }
