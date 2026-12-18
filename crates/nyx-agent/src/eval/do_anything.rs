@@ -177,6 +177,7 @@ const fn case(id: &'static str, turns: &'static [&'static str], shape: &'static 
         natural: false,
         effort: ("low", "high"),
         coding_id: None,
+        sized_id: None,
         anything: Some(shape),
     }
 }

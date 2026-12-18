@@ -14,6 +14,7 @@ pub mod attention;
 pub mod auto_route;
 pub mod bandit;
 pub mod boundary;
+pub mod orchestration;
 pub mod budget;
 pub mod cabin;
 pub mod capabilities;

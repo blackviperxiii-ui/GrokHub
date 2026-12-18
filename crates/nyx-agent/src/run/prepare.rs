@@ -290,8 +290,14 @@ pub(super) fn prepare_turn_context(
         (None, None) => None,
     };
     // A lead session's note for the turn: plan first, or work from the tasks.
+    // With orchestration on, a long ask leads too.
     let lead_block = (input.depth == 0)
-        .then(|| crate::lead::turn_note(input.conversation_id))
+        .then(|| {
+            crate::lead::turn_note(input.conversation_id).or_else(|| {
+                crate::route::orchestration::leads_turn(&crate::perm::app_config_dir(), user_text)
+                    .then(crate::lead::note)
+            })
+        })
         .flatten();
     let volatile_intentions = match (volatile_intentions, lead_block) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),

@@ -98,7 +98,13 @@ pub(crate) fn lead_turn(session: &str) -> Option<u64> {
 /// The note a lead session's turn carries.
 pub(crate) fn turn_note(session: &str) -> Option<String> {
     entry(session)?;
-    Some(format!("{LEAD_HEAD}\n{LEAD_NEXT}\n{LEAD_STEPS}"))
+    Some(note())
+}
+
+/// The lead note itself, for a turn that leads without a host's mark
+/// (`crate::route::orchestration`).
+pub(crate) fn note() -> String {
+    format!("{LEAD_HEAD}\n{LEAD_NEXT}\n{LEAD_STEPS}")
 }
 
 #[cfg(test)]
