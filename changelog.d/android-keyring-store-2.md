@@ -1,0 +1,1 @@
+- Android: bump `android-native-keyring-store` to 2.0 for Keystore credential sealing (named stores; legacy 0.5 layout removed upstream).
