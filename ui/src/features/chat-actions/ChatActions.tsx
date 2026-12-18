@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   codeNewBranch,
   codeShipPlan,
@@ -13,13 +13,20 @@ import {
   type ReviewFinding,
   type ShipStatus,
 } from "../../api";
+import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
 import { DiffView, readDiffLayout } from "../diff/DiffView";
 import { chatTurnChanges, chatTurnDiff, chatTurnKeep, chatTurnMark, chatTurnUndo } from "./api";
-import { CHAT_ACTIONS, awaitReview, failingTests, runTests, useRunOnce, type ChatAction } from "./actions";
+import {
+  CHAT_ACTIONS,
+  awaitReview,
+  failingTests,
+  retryRun,
+  runTests,
+  useRunOnce,
+  type ChatAction,
+} from "./actions";
 import "./ChatActions.css";
-
-const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function ChatActionBar({ busy, onRun }: { busy: boolean; onRun: (action: ChatAction) => void }) {
   return (
@@ -89,7 +96,9 @@ function ChangesCard({ conversationId }: { conversationId: string }) {
     };
   }, [conversationId, reads]);
 
-  async function act(step: () => Promise<void>) {
+  /** Runs a Keep or Undo, then drops the diffs it made stale: `path`'s,
+   * or every one when it names none. */
+  async function act(step: () => Promise<void>, path?: string) {
     setWorking(true);
     try {
       await step();
@@ -97,6 +106,11 @@ function ChangesCard({ conversationId }: { conversationId: string }) {
     } catch (err) {
       setError(errorText(err));
     }
+    setDiffs((now) => {
+      if (path === undefined) return {};
+      const { [path]: _, ...rest } = now;
+      return rest;
+    });
     setReads((n) => n + 1);
     setWorking(false);
   }
@@ -135,7 +149,7 @@ function ChangesCard({ conversationId }: { conversationId: string }) {
                   type="button"
                   className="link"
                   disabled={working}
-                  onClick={() => void act(() => chatTurnKeep(conversationId, f.path))}
+                  onClick={() => void act(() => chatTurnKeep(conversationId, f.path), f.path)}
                 >
                   Keep
                 </button>
@@ -152,7 +166,7 @@ function ChangesCard({ conversationId }: { conversationId: string }) {
                   busy={working}
                   onConfirm={() => {
                     setUndoing(null);
-                    void act(() => chatTurnUndo(conversationId, f.path));
+                    void act(() => chatTurnUndo(conversationId, f.path), f.path);
                   }}
                   onCancel={() => setUndoing(null)}
                 />
@@ -174,10 +188,25 @@ function ChangesCard({ conversationId }: { conversationId: string }) {
   );
 }
 
+function RunFailed({ error, run }: { error: string; run: string }) {
+  return (
+    <>
+      <p className="card-detail-line plain">{error}</p>
+      <div className="card-buttons">
+        <button type="button" onClick={() => retryRun(run)}>
+          Retry
+        </button>
+      </div>
+    </>
+  );
+}
+
 function TestCard({ item }: { item: ChatActionItem }) {
-  const run = useRunOnce(item.run, () => runTests(item.conversationId));
+  const { conversationId } = item;
+  const start = useCallback(() => runTests(conversationId), [conversationId]);
+  const run = useRunOnce(item.run, start);
   if (run.state === "running") return <p className="card-detail-line plain">Running the tests…</p>;
-  if (run.state === "failed") return <p className="card-detail-line plain">{run.error}</p>;
+  if (run.state === "failed") return <RunFailed error={run.error} run={item.run} />;
   const result = run.value;
   const failed = result.exit === 0 ? [] : failingTests(result.output);
   return (
@@ -213,11 +242,13 @@ export const SEVERITY_WORDS: Record<ReviewFinding["severity"], string> = {
 };
 
 function ReviewCard({ item }: { item: ChatActionItem }) {
-  const run = useRunOnce(item.run, () => awaitReview(item.conversationId, item.at));
+  const { conversationId, at } = item;
+  const start = useCallback((signal: AbortSignal) => awaitReview(conversationId, at, signal), [conversationId, at]);
+  const run = useRunOnce(item.run, start);
   if (run.state === "running") {
     return <p className="card-detail-line plain">A helper is reading the change. It can't edit any file.</p>;
   }
-  if (run.state === "failed") return <p className="card-detail-line plain">{run.error}</p>;
+  if (run.state === "failed") return <RunFailed error={run.error} run={item.run} />;
   const review = run.value;
   return (
     <>
