@@ -265,12 +265,27 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             hint.push_str(" · ");
             hint.push_str(note);
         }
+        let mut button = String::new();
+        let missing = rd::missing_engine_libs(config_dir);
+        if !missing.is_empty() {
+            hint.push_str(&format!(
+                " · its GPU backend can't load without {}, so models run on the CPU",
+                missing.join(" and ")
+            ));
+            if let Some(m) = manifest.as_ref().filter(|_| !downloading) {
+                button = format!(
+                    "Get engine {} ({})",
+                    m.version,
+                    ls::size_label(m.asset.size / MIB)
+                );
+            }
+        }
         return EngineInfo {
             state: "ready".into(),
             version,
             size_label: String::new(),
             hint,
-            button: String::new(),
+            button,
             progress,
             error: None,
         };
@@ -633,10 +648,12 @@ fn claim_drafter_job(
     Ok(())
 }
 
-/// True when the app's own `{config}/bin` engine is older than the pinned
-/// build for this host and should download in the background.
+/// True when the app's own `{config}/bin` engine should be replaced in the
+/// background: it is older than the pinned build for this host, or its GPU
+/// backend needs libraries this computer doesn't have.
 fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
     rd::own_engine_below_pin(config_dir, &manifest.version)
+        || !rd::missing_engine_libs(config_dir).is_empty()
 }
 
 pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, String> {
@@ -682,6 +699,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let app2 = app.clone();
     std::thread::spawn(move || {
         let out = rd::download_engine(&cfg, &man, &fetch, &ctl, &mut |p| {
+            let verifying = p == Progress::Verifying;
             if let Ok(mut s) = state().lock() {
                 if let Some(j) = s.engine.as_mut() {
                     match p {
@@ -695,6 +713,11 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                         Progress::Verifying => j.verifying = true,
                     }
                 }
+            }
+            // Windows can't overwrite DLLs a running llama-server has loaded,
+            // so an upgrade stops it before the new files go in.
+            if upgrade && verifying {
+                local_sidecar::stop_global();
             }
             let progress = state().lock().ok().and_then(|s| {
                 s.engine.as_ref().map(|j| EngineProgress {
@@ -1091,6 +1114,15 @@ mod tests {
         )
         .unwrap();
         assert!(!should_background_upgrade(&dir, &pin));
+        std::fs::write(
+            bin.join("engine.json"),
+            format!("{{\"version\":\"{}\",\"variant\":\"cuda\"}}", pin.version),
+        )
+        .unwrap();
+        assert!(
+            !should_background_upgrade(&dir, &pin),
+            "a build whose backend needs nothing extra stays"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

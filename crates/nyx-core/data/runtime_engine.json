@@ -81,6 +81,7 @@
     "windows-x86_64-rocm": {
       "platform": "windows-x86_64",
       "backend": "rocm",
+      "needs": ["hipblas.dll", "rocblas.dll"],
       "assets": [
         {
           "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-rocm-10.0-x64.zip",

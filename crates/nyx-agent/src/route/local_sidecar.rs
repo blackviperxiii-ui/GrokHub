@@ -833,6 +833,43 @@ fn log_line(log: &str, keys: &[&str]) -> Option<String> {
         .map(clip_line)
 }
 
+/// GPU backends the engine's log says it couldn't load, each with the
+/// loader's reason: ggml logs `failed to load …ggml-hip.dll: <why>` and then
+/// serves on the CPU, so the start looks healthy.
+pub fn unloaded_backends(log: &str) -> Vec<(Backend, String)> {
+    let mut out: Vec<(Backend, String)> = Vec::new();
+    for line in log.lines() {
+        let Some((_, rest)) = line.split_once("failed to load ") else {
+            continue;
+        };
+        let (path, why) = rest.split_once(": ").unwrap_or((rest.trim(), ""));
+        let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        let lower = file.to_ascii_lowercase();
+        if ![".dll", ".so", ".dylib"]
+            .iter()
+            .any(|ext| lower.contains(ext))
+        {
+            continue;
+        }
+        let Some(backend) = nyx_core::local_profile::engine_backends(&[file])
+            .into_iter()
+            .find(|b| *b != Backend::Cpu)
+        else {
+            continue;
+        };
+        let why = why.trim();
+        let why = if why.is_empty() {
+            format!("{file} didn't load")
+        } else {
+            clip_line(&format!("{file}: {why}"))
+        };
+        if !out.iter().any(|(b, _)| *b == backend) {
+            out.push((backend, why));
+        }
+    }
+    out
+}
+
 /// Why the engine died while loading, from its log and exit, in words a
 /// person can act on. `None` when neither says anything.
 pub fn death_reason(log: &str, status: Option<std::process::ExitStatus>) -> Option<String> {
@@ -1140,6 +1177,17 @@ fn start_planned(
                     if let (Some(b), Some(p)) = (gpu_backend, autoconfig::profile()) {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
+                    }
+                } else {
+                    // A GPU backend that didn't load leaves a healthy start
+                    // on the CPU: say so, and plan the next start for it.
+                    let log =
+                        std::fs::read_to_string(server_log_path(&paths.binary)).unwrap_or_default();
+                    for (b, why) in unloaded_backends(&log) {
+                        health::log("gpu_backend_unloaded", Some(&why));
+                        if let Some(p) = autoconfig::profile() {
+                            autoconfig::note_backend_failed(&p, b, &why);
+                        }
                     }
                 }
                 if dropped_draft {
