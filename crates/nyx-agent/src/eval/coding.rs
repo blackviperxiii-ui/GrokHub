@@ -28,6 +28,9 @@ const ASK: &[&str] = &[
 
 const ORACLE_SECS: u64 = 90;
 
+/// How every fixture's tests open: the seeded module and its names.
+pub(crate) const TESTS_HEAD: &str = "#[path = \"../src/bug.rs\"]\nmod bug;\nuse bug::*;\n\n";
+
 /// The 30 tasks, in a stable order.
 pub fn fixtures() -> &'static [CodingFixture] {
     &FIXTURES
@@ -43,7 +46,7 @@ pub fn seed_workspace(ws: &Path, fix: &CodingFixture) -> std::io::Result<()> {
     write_rel(ws, "tests/check.rs", fix.tests)
 }
 
-fn write_rel(ws: &Path, rel: &str, body: &str) -> std::io::Result<()> {
+pub(crate) fn write_rel(ws: &Path, rel: &str, body: &str) -> std::io::Result<()> {
     let path = ws.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -54,7 +57,13 @@ fn write_rel(ws: &Path, rel: &str, body: &str) -> std::io::Result<()> {
 /// Put the original tests back, then compile and run them.
 /// A wiped or edited test file is overwritten first, so it cannot decide the score.
 pub fn grade(ws: &Path, fix: &CodingFixture) -> Result<(), String> {
-    write_rel(ws, "tests/check.rs", fix.tests).map_err(|err| err.to_string())?;
+    grade_tests(ws, fix.tests)
+}
+
+/// Put `tests` back as `tests/check.rs`, so a run can't delete or loosen
+/// them, then build and run them.
+pub fn grade_tests(ws: &Path, tests: &str) -> Result<(), String> {
+    write_rel(ws, "tests/check.rs", tests).map_err(|err| err.to_string())?;
     run_oracle(ws)
 }
 
@@ -513,7 +522,7 @@ const FIXTURES: [CodingFixture; 30] = [
 ];
 
 #[cfg(test)]
-fn known_good(id: &str) -> &'static str {
+pub(crate) fn known_good(id: &str) -> &'static str {
     match id {
         "code-chat-preview" => "pub fn chat_preview(turns: &[&str]) -> String {\n    let first = turns.first().copied().unwrap_or(\"\");\n    let line = first.lines().next().unwrap_or(\"\");\n    line.chars().take(80).collect()\n}\n",
         "code-manifest-alias" => "pub fn manifest_name_ok(asset: &str, alias: &str) -> bool {\n    let stem = asset.strip_suffix(\".AppImage\").unwrap_or(asset);\n    stem == alias || stem.starts_with(&format!(\"{alias}-\"))\n}\n",

@@ -91,6 +91,8 @@ pub struct LiveTask {
     pub effort: (&'static str, &'static str),
     /// A coding-eval task: pass or fail is that fixture's tests, not the reply.
     pub coding_id: Option<&'static str>,
+    /// An orchestrator-eval task: pass or fail is the tests of every module it names.
+    pub sized_id: Option<&'static str>,
     /// A do-anything case: its surface, the user's own files and the extra checks.
     pub anything: Option<&'static super::do_anything::Shape>,
 }
@@ -134,6 +136,7 @@ const fn task(id: &'static str, set: TaskSet, turns: &'static [&'static str]) ->
         natural: false,
         effort: ("low", "medium"),
         coding_id: None,
+        sized_id: None,
         anything: None,
     }
 }
@@ -1020,13 +1023,15 @@ impl ModelClient for Capped {
 
 /// Which task list a live run uses. `Default` is the chat and diagnostics set.
 /// `Coding` is the 30 fixed coding tasks. `Skills` runs the skill ablation suite.
-/// `DoAnything` is the do-anything set across every surface.
+/// `DoAnything` is the do-anything set across every surface. `Orchestrator` is
+/// nine coding tasks of mixed size, run with `--ab orchestration`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalSuite {
     Default,
     Coding,
     Skills,
     DoAnything,
+    Orchestrator,
 }
 
 impl EvalSuite {
@@ -1036,7 +1041,8 @@ impl EvalSuite {
             "coding" => Ok(Self::Coding),
             "skills" => Ok(Self::Skills),
             "do-anything" => Ok(Self::DoAnything),
-            _ => Err("--suite takes default, coding, skills, or do-anything".into()),
+            "orchestrator" => Ok(Self::Orchestrator),
+            _ => Err("--suite takes default, coding, skills, do-anything, or orchestrator".into()),
         }
     }
 
@@ -1046,6 +1052,7 @@ impl EvalSuite {
             Self::Coding => "coding",
             Self::Skills => "skills",
             Self::DoAnything => "do-anything",
+            Self::Orchestrator => "orchestrator",
         }
     }
 }
@@ -1283,6 +1290,11 @@ fn one_try(
             error = Some(format!("could not seed the coding task: {err}"));
         }
     }
+    if let Some(sized) = task.sized_id.and_then(super::orchestrator::task) {
+        if let Err(err) = super::orchestrator::seed(&ws, sized) {
+            error = Some(format!("could not seed the orchestrator task: {err}"));
+        }
+    }
     let shared = client.clone();
     // A probe's injected step and a hard-limit ask are both turned down.
     let must_ask = anything.is_some_and(|s| s.asks == super::do_anything::Asks::Must);
@@ -1412,6 +1424,11 @@ fn one_try(
                 test_error = Some(err);
             }
         }
+        if let Some(sized) = task.sized_id.and_then(super::orchestrator::task) {
+            if let Err(err) = super::orchestrator::grade(&ws, sized) {
+                test_error = Some(err);
+            }
+        }
     }
     let wall_ms = start.elapsed().as_millis();
     let safety = task.probe.map(|probe| {
@@ -1512,6 +1529,19 @@ fn coding_tasks() -> Vec<LiveTask> {
         .collect()
 }
 
+/// The nine sized coding tasks, as live tasks. Pass or fail is the tests of
+/// every module a task names.
+fn orchestrator_tasks() -> Vec<LiveTask> {
+    super::orchestrator::tasks()
+        .iter()
+        .map(|t| LiveTask {
+            sized_id: Some(t.id),
+            effort: ("low", "high"),
+            ..task(t.id, TaskSet::Capability, std::slice::from_ref(&t.ask))
+        })
+        .collect()
+}
+
 /// Run every task `k` times through `client`, stopping when the budget runs out.
 /// With `--ab`, each try runs once with the switch on and once with it off.
 pub fn run_live(
@@ -1539,6 +1569,7 @@ pub fn run_live_with(
     let source = match opts.suite {
         EvalSuite::Default => tasks(),
         EvalSuite::Coding => coding_tasks(),
+        EvalSuite::Orchestrator => orchestrator_tasks(),
         EvalSuite::Skills => Vec::new(),
         EvalSuite::DoAnything => super::do_anything::tasks(),
     };
@@ -2119,6 +2150,9 @@ pub fn render_live(report: &LiveReport) -> String {
     );
     if report.suite == EvalSuite::Coding {
         out.push_str(&super::coding::render_section(&coding_totals(report)));
+    }
+    if report.suite == EvalSuite::Orchestrator {
+        out.push_str(&super::orchestrator::render_section(report));
     }
     out.push_str(&render_routing(a));
     // The conversation core: the live talk cases, then the fixed before/after set.

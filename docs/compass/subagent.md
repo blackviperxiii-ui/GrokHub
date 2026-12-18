@@ -1,7 +1,7 @@
 # Compass: subagents and work orders
 
 ## Owns
-- `spawn_subagent`: a lead starts a general, explore, review or worktree helper (`crates/nyx-agent/src/subagent.rs`). A plain general helper forks the chat to reuse its cached prefix; any other helper starts fresh.
+- `spawn_subagent`: a lead starts a general, explore, review or worktree helper (`crates/nyx-agent/src/subagent.rs`). Lead mode comes from a host mark (`lead::turn_note`) or, once a paired eval turned it on, from a Long ask (`route::orchestration::leads_turn`). A plain general helper forks the chat to reuse its cached prefix; any other helper starts fresh.
 - The typed work order (`crates/nyx-agent/src/work_order.rs`), sent as `work_order` instead of `prompt`. Fields: `title`, `goal`, `context` {`facts`, `files`, `read_first`}, `steps`, `constraints`, `target` {`writes`, `reads`}, `acceptance` [{`kind`: command | file | ci | screenshot | judge}], `report` {`format`: markdown | json | plain, `max_words`}, `size` (small | medium | large), `tier` (worker | strong | inherit), `depends_on`, `continue`, `isolation` (none | worktree).
 - Required (`REQUIRED`): goal, at least one acceptance check, report.format, and a target with writes or reads. A refusal names every missing field.
 ## Quick commands

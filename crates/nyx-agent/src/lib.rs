@@ -156,6 +156,7 @@ pub use eval::live::{
     Provider as LiveProvider, RetryPolicy as LiveRetryPolicy, RoutingArm, Rt05ArmComparison,
     AB_FLAGS as LIVE_AB_FLAGS, DEFAULT_K as LIVE_DEFAULT_K,
 };
+pub use eval::orchestrator::{local_only as orchestrator_local_only, passed as orchestrator_passed};
 pub use eval::memory_index::{render_memory_index_bench, run_memory_index_bench, MemoryIndexBench};
 pub use eval::skills::{
     fixtures as skill_ablation_fixtures, render_report as render_skill_ablation,
