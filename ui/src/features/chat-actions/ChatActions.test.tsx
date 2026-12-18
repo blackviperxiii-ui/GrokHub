@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as appApi from "../../api";
 import * as api from "./api";
 import { ChatActionBar, ChatActionCard, NO_CHANGES, type ChatActionItem } from "./ChatActions";
-import { chatActionOf, failingTests, NO_TEST_COMMAND } from "./chatActions";
+import { chatActionOf, failingTests, NO_TEST_COMMAND } from "./actions";
 
 vi.mock("./api", () => ({
   chatTurnMark: vi.fn(),
