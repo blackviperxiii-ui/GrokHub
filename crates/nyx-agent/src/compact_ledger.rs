@@ -21,7 +21,9 @@ const LEDGER_HEAD: &str =
     "Kept by the app from the tool calls themselves, not written by the model.";
 const FILES_HEAD: &str = "Files written:";
 const COMMANDS_HEAD: &str = "Commands run, newest last:";
-const TODOS_HEAD: &str = "Open todos:";
+const TODOS_HEAD: &str = "Work ledger:";
+/// The head older ledgers used for the same list.
+const OLD_TODOS_HEAD: &str = "Open todos:";
 /// Files listed; the most recently written win.
 pub(super) const LEDGER_FILES: usize = 40;
 /// Commands listed; the newest win.
@@ -67,7 +69,7 @@ fn prior_ledger(items: &[InputItem]) -> Ledger {
         match line {
             FILES_HEAD => list = Some(&mut ledger.files),
             COMMANDS_HEAD => list = Some(&mut ledger.commands),
-            TODOS_HEAD => list = Some(&mut ledger.todos),
+            TODOS_HEAD | OLD_TODOS_HEAD => list = Some(&mut ledger.todos),
             _ => {
                 if let (Some(rest), Some(list)) = (line.strip_prefix("- "), list.as_deref_mut()) {
                     list.push(rest.to_string());
@@ -218,6 +220,31 @@ fn todo_line(todo: &OpenTodo) -> String {
     )
 }
 
+/// A session row's ledger line: its state, the helper and verdict on a
+/// helper's row, and its newest findings.
+fn ledger_line(row: &crate::session_tools::TodoItem) -> String {
+    let mut line = format!("[{}] {}: {}", row.status, row.id, row.content);
+    if let Some(worker) = &row.worker {
+        line.push_str(&format!(" (helper {worker}"));
+        if let Some(v) = row.verification.as_ref().filter(|v| !v.verdict.is_empty()) {
+            line.push_str(&format!(", verdict {}", v.verdict));
+        }
+        line.push(')');
+    }
+    let found: Vec<&str> = row
+        .findings
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    if !found.is_empty() {
+        line.push_str(&format!(" — found: {}", found.join("; ")));
+    }
+    one_line(&line, COMMAND_CHARS * 2)
+}
+
 fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String]) -> Ledger {
     let mut ledger = prior_ledger(folded);
     let outputs: std::collections::HashMap<&str, &str> = folded
@@ -280,27 +307,18 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
             );
         }
     }
-    // The session's own list is the truth. A helper has none, so its todo
-    // calls stand in, and with none of those the last ledger's list stays.
-    let session: Vec<OpenTodo> = crate::session_tools::todos_for(conversation_id)
-        .into_iter()
-        .map(|t| OpenTodo {
-            id: t.id,
-            content: t.content,
-            status: t.status,
-        })
-        .collect();
+    // The session's own list is the truth: its unfinished rows and every
+    // helper's row. A helper has none, so its todo calls stand in, and with
+    // none of those the last ledger's list stays.
+    let session = crate::session_tools::todos_for(conversation_id);
     let has_todo_calls = folded
         .iter()
         .any(|item| matches!(item, InputItem::FunctionCall { name, .. } if name == "todo_write"));
     if !session.is_empty() {
         ledger.todos = session
             .iter()
-            .filter(|t| {
-                let s = t.status.to_ascii_lowercase();
-                s == "pending" || s == "in_progress"
-            })
-            .map(todo_line)
+            .filter(|t| crate::ledger::kept(t))
+            .map(ledger_line)
             .collect();
     } else if has_todo_calls {
         ledger.todos = open_todos(folded).iter().map(todo_line).collect();
