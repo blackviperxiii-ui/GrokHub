@@ -21,11 +21,12 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn settings_choice_round_trips_through_the_chat_preflight_store() {
+fn settings_choice_round_trips_through_the_preference_store() {
     let dir = Fixture::new();
     let prompt = "Prove that the square root of 2 is irrational.";
+    // Preflight never asks; the router picks. Settings still save a preference.
     assert!(
-        reasoning_where_preflight(&dir.0, "settings-chat", prompt, true, true, false).is_some()
+        reasoning_where_preflight(&dir.0, "settings-chat", prompt, true, true, false).is_none()
     );
     for (choice, expected) in [
         ("online", ReasoningWhere::Online),
@@ -45,13 +46,7 @@ fn settings_choice_round_trips_through_the_chat_preflight_store() {
     let cleared = set_reasoning_where_choice(&dir.0, "ask_once", 44).expect("clear");
     assert_eq!(cleared, RoutePrefs::default());
     assert!(
-        reasoning_where_preflight(&dir.0, "settings-chat", prompt, true, true, false).is_some()
-    );
-    assert!(
-        reasoning_where_preflight(&dir.0, "settings-chat", prompt, false, true, false).is_none()
-    );
-    assert!(
-        reasoning_where_preflight(&dir.0, "settings-chat", prompt, true, false, false).is_none()
+        reasoning_where_preflight(&dir.0, "settings-chat", prompt, true, true, false).is_none()
     );
 }
 

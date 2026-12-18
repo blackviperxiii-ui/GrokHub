@@ -60,9 +60,13 @@ pub fn ask_size(text: &str) -> TaskSize {
     .size
 }
 
-/// Whether this top-level ask runs as a lead because orchestration is on.
-pub fn leads_turn(config_dir: &Path, text: &str) -> bool {
-    enabled(config_dir) && ask_size(text) == TaskSize::Long
+/// Whether this top-level ask on `model` runs as a lead because orchestration
+/// is on. An on-device lead never does: its helpers are refused, so the lead
+/// note would only spend its calls on refused spawns.
+pub fn leads_turn(config_dir: &Path, model: &str, text: &str) -> bool {
+    crate::subagent_policy::lead_delegates(model)
+        && enabled(config_dir)
+        && ask_size(text) == TaskSize::Long
 }
 
 #[cfg(test)]
@@ -76,6 +80,7 @@ mod tests {
         dir
     }
 
+    const CLOUD: &str = "grok-4.3";
     const LONG_ASK: &str = "Four modules are broken: src/a.rs, src/b.rs, src/c.rs and \
 src/d.rs. First debug each one against its tests in tests/check.rs, then fix it, and finally \
 prove the whole file passes. Change only the four source files and leave tests/check.rs as it \
@@ -105,10 +110,20 @@ cases like empty input, zero and a missing value that the current code gets wron
         let short = "Make the tests in tests/check.rs pass. Change only src/bug.rs.";
         assert_eq!(ask_size(LONG_ASK), TaskSize::Long);
         assert!(ask_size(short) < TaskSize::Long);
-        assert!(!leads_turn(&dir, LONG_ASK));
+        assert!(!leads_turn(&dir, CLOUD, LONG_ASK));
         adopt_after_pass(&dir).unwrap();
-        assert!(leads_turn(&dir, LONG_ASK));
-        assert!(!leads_turn(&dir, short));
+        assert!(leads_turn(&dir, CLOUD, LONG_ASK));
+        assert!(!leads_turn(&dir, CLOUD, short));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_on_device_lead_gets_the_note_for_long_asks_to_escalate_online() {
+        let dir = fresh("leads-local");
+        adopt_after_pass(&dir).unwrap();
+        assert!(leads_turn(&dir, CLOUD, LONG_ASK));
+        // Local leads escalate Long/heavy subtasks online; the lead note applies.
+        assert!(leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

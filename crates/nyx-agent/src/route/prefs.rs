@@ -240,38 +240,18 @@ pub struct ReasoningWherePreflight {
     pub prompt: String,
 }
 
-/// Show the confirm card when a long reasoning turn has both options and no
-/// saved choice (and no override already set for this conversation).
+/// Formerly showed the "Online or offline?" card for long reasoning turns.
+/// The auto-router now picks itself; Local AI → Long reasoning stays as a
+/// manual preference via [`effective`]. This always returns `None`.
 pub fn reasoning_where_preflight(
-    config_dir: &Path,
-    conversation_id: &str,
-    text: &str,
-    local_usable: bool,
-    online_usable: bool,
-    code_local_only: bool,
+    _config_dir: &Path,
+    _conversation_id: &str,
+    _text: &str,
+    _local_usable: bool,
+    _online_usable: bool,
+    _code_local_only: bool,
 ) -> Option<ReasoningWherePreflight> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    if code_local_only || preference_suppressed(config_dir) {
-        return None;
-    }
-    if !local_usable || !online_usable {
-        return None;
-    }
-    if reasoning_where(config_dir).is_some() {
-        return None;
-    }
-    if peek_override(conversation_id).is_some() {
-        return None;
-    }
-    let ask = super::ask::read(text, &super::ask::AskContext::default());
-    if !is_long_reasoning(&ask) {
-        return None;
-    }
-    Some(ReasoningWherePreflight {
-        prompt: text.to_string(),
-    })
+    None
 }
 
 #[cfg(test)]
@@ -361,19 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn preflight_needs_both_sides_and_no_saved_choice() {
+    fn preflight_never_asks_the_router_picks() {
         let dir = scratch("preflight");
         let prompt = "Prove that the square root of 2 is irrational.";
-        assert!(reasoning_where_preflight(&dir, "c1", prompt, true, true, false).is_some());
-        assert!(reasoning_where_preflight(&dir, "c1", prompt, false, true, false).is_none());
-        assert!(reasoning_where_preflight(&dir, "c1", prompt, true, false, false).is_none());
-        assert!(reasoning_where_preflight(&dir, "c1", prompt, true, true, true).is_none());
-        set_reasoning_where(&dir, ReasoningWhere::Offline, 9).unwrap();
         assert!(reasoning_where_preflight(&dir, "c1", prompt, true, true, false).is_none());
-        clear_reasoning_where(&dir).unwrap();
-        set_override("c1", ReasoningWhereOverride::OnlineOnce);
-        assert!(reasoning_where_preflight(&dir, "c1", prompt, true, true, false).is_none());
-        let _ = take_override("c1");
         assert!(reasoning_where_preflight(&dir, "c1", "hi", true, true, false).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
