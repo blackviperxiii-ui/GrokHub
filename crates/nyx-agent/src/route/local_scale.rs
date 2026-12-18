@@ -303,10 +303,19 @@ pub fn est_tok_s(m: &LocalModel, need_mb: u64, room: &Room, resident_vram_mb: u6
     if m.badges.contains(&"moe") && vram * 3 >= need_mb {
         return m.tok_s.gpu * 2 / 3;
     }
-    let on_gpu = vram * 100 / need_mb.max(1);
-    let cpu = u64::from(m.tok_s.cpu);
-    let gpu = u64::from(m.tok_s.gpu);
-    u32::try_from(cpu + gpu.saturating_sub(cpu) * on_gpu / 100 / 2).unwrap_or(u32::MAX)
+    nyx_core::model_lineup::split_tok_s(m.tok_s.gpu, m.tok_s.cpu, vram, need_mb)
+}
+
+/// `m` would split between the GPU and the CPU and generate under
+/// [`PERFORMANCE_FLOOR_TOK_S`]. Auto never plans that: the CPU part sets the
+/// pace, so a smaller quant or a mixture of experts that stays on the GPU
+/// answers faster. Without a GPU reading nothing counts as a split.
+pub fn slow_split(m: &LocalModel, need_mb: u64, room: &Room, resident_vram_mb: u64) -> bool {
+    let vram = room.free_vram_mb.unwrap_or(0) + resident_vram_mb;
+    !room.unified
+        && vram > 0
+        && need_mb > vram
+        && est_tok_s(m, need_mb, room, resident_vram_mb) < PERFORMANCE_FLOOR_TOK_S
 }
 
 /// The machine is free enough for a step up: on AC and the CPU mostly idle.

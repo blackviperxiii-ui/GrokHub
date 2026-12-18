@@ -321,3 +321,66 @@ mod game_reload {
         assert_eq!(local_gov::level(), Level::Unload);
     }
 }
+
+fn rx_9070_xt(os: &'static str) -> nyx_core::local_profile::LocalProfile {
+    use nyx_core::local_profile::{CpuInfo, DiskKind, Gpu, GpuVendor, LocalProfile};
+    LocalProfile {
+        os,
+        arch: "x86_64",
+        gpus: vec![Gpu {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon RX 9070 XT".into(),
+            vram_mb: 16_304,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: String::new(),
+        }],
+        cpu: CpuInfo::new(32, 16, 0, nyx_core::local_picker::CpuSimd::Avx2),
+        ram_mb: 65_536,
+        free_ram_mb: None,
+        power: PowerInfo::default(),
+        thermal: Thermal::Nominal,
+        free_disk_mb: 0,
+        disk_kind: DiskKind::Unknown,
+        ram_speed_mhz: None,
+    }
+}
+
+#[test]
+fn the_planner_counts_the_dedicated_vram_windows_gives_one_process() {
+    let win = || Some(rx_9070_xt("windows"));
+    // No free-VRAM reader on Windows AMD: 82% of 16,304 MiB, less what's loaded.
+    assert_eq!(room_vram_mb(win(), None, 0), Some(13_369));
+    assert_eq!(room_vram_mb(win(), None, 4_466), Some(8_903));
+    // A live reading stays as read under the cap and is capped over it.
+    assert_eq!(room_vram_mb(win(), Some(9_000), 4_466), Some(9_000));
+    assert_eq!(room_vram_mb(win(), Some(16_000), 0), Some(13_369));
+    // Linux reads free VRAM and keeps it all.
+    assert_eq!(
+        room_vram_mb(Some(rx_9070_xt("linux")), Some(16_000), 0),
+        Some(16_000)
+    );
+    assert_eq!(room_vram_mb(None, None, 0), None);
+}
+
+#[test]
+fn the_windows_budget_reads_as_live_free_vram_and_counts_the_loaded_model() {
+    use crate::device::windows_vram::{constrain, AdapterRoom};
+    use nyx_core::local_profile::GpuVendor;
+    let budget = |room_mb| {
+        let row = AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_304,
+            room_mb,
+        };
+        constrain(rx_9070_xt("windows"), &[row])
+    };
+    // 9,000 MiB left with a model loaded: the budget already counts it.
+    let p = budget(9_000);
+    let now = os_room_mb(Some(&p));
+    assert_eq!(now, Some(9_000));
+    assert_eq!(room_vram_mb(Some(p), now, 4_466), Some(9_000));
+    assert_eq!(os_room_mb(Some(&rx_9070_xt("windows"))), None);
+    assert_eq!(os_room_mb(Some(&rx_9070_xt("linux"))), None);
+}

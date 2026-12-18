@@ -761,6 +761,11 @@ pub fn spawn_first_load_bench(
                 {
                     super::local_health::log_to(&config_dir, "backend_too_slow", Some(&why), None);
                 }
+                if let Some(why) =
+                    super::local_autoconfig::note_slow_split(&model, speed.decode_tok_s)
+                {
+                    super::local_health::log_to(&config_dir, "slow_split", Some(&why), None);
+                }
                 let _ = super::local_sidecar::maybe_auto_switch_too_slow(
                     &config_dir,
                     &model,

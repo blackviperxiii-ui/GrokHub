@@ -557,6 +557,11 @@ fn speed(m: &LocalModel, room: &Room, resident: u64) -> u32 {
     local_scale::est_tok_s(m, need(m), room, resident)
 }
 
+/// `m` would split slowly between the GPU and the CPU once `resident` MB are freed.
+fn slow_split(m: &LocalModel, room: &Room, resident: u64) -> bool {
+    local_scale::slow_split(m, need(m), room, resident)
+}
+
 /// What runs still fits, sized by what it really loaded.
 fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     let mb = nyx_core::local_draft::pair_mb(running, n.loaded_paired);
@@ -927,9 +932,14 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         }
         // A pick that doesn't fit with its drafter gives way to the largest
         // smaller model that fits with its own (or alone, without one).
+        // Under Dynamic, so does a pick that would split slowly between the
+        // GPU and the CPU: the step-down stays on the GPU too. A pinned pick
+        // (Dynamic off) keeps its split and gets a warning instead.
         // A heavy skill without LocalAnyway never takes that silent step-down.
         // Code local-only only steps to another coding-tagged model.
-        if !fits(home, &room, resident, 0) {
+        let fits_home = fits(home, &room, resident, 0);
+        let slow = auto && n.dynamic && slow_split(home, &room, resident);
+        if !fits_home || (slow && !heavy_no_downgrade()) {
             if heavy_no_downgrade() {
                 return (home_path, Some(StandIn::Tight));
             }
@@ -938,11 +948,12 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .iter()
                 .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(m, &room, resident, 0))
+                .filter(|(m, _)| !slow || !slow_split(m, &room, resident))
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
             }
-            if coding_only() {
+            if coding_only() && !fits_home {
                 return (home_path, Some(StandIn::Tight));
             }
         }
@@ -1213,7 +1224,7 @@ fn may_run(
                 && fits(m, room, resident, local_scale::HEADROOM_MB)
                 && speed(m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
         }
-        Some(room) => fits(m, room, resident, 0),
+        Some(room) => fits(m, room, resident, 0) && !slow_split(m, room, resident),
         None => m.run_mb <= home.run_mb,
     }
 }

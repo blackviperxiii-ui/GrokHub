@@ -391,22 +391,44 @@ pub const SLOW_TOK_S: f64 = 5.0;
 /// loaded model and not under every reply.
 static SLOW_SAID: Mutex<Option<String>> = Mutex::new(None);
 
-/// The plain line for a model answering at `tok_s`.
-pub fn slow_line(tok_s: f64) -> String {
-    format!(
-        "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
-    )
+/// The plain line for a model answering at `tok_s`. `split` names what to
+/// try instead when part of a dense model runs on the CPU.
+pub fn slow_line(tok_s: f64, split: Option<&str>) -> String {
+    match split {
+        None => format!(
+            "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
+        ),
+        Some(smaller) => format!(
+            "This computer's model is answering slowly, about {tok_s:.1} tokens a second, because part of it runs on the CPU. {smaller} that fits the GPU will feel much quicker. Your pick stays until you change it in Settings."
+        ),
+    }
 }
 
 /// [`slow_line`] when `model`'s reply ran under [`SLOW_TOK_S`] and `said`
 /// doesn't already hold `model`; it then holds it.
-fn slow_hint(said: &mut Option<String>, model: &str, tok_s: Option<f64>) -> Option<String> {
+fn slow_hint(
+    said: &mut Option<String>,
+    model: &str,
+    tok_s: Option<f64>,
+    split: Option<&str>,
+) -> Option<String> {
     let t = tok_s.filter(|t| *t > 0.0 && *t < SLOW_TOK_S)?;
     if said.as_deref() == Some(model) {
         return None;
     }
     *said = Some(model.to_string());
-    Some(slow_line(t))
+    Some(slow_line(t, split))
+}
+
+/// What to try instead of a dense model split with the CPU: the next smaller
+/// catalog model, else a smaller quant of the added file.
+fn smaller_than(model: Option<&local_setup::LocalModel>) -> String {
+    model
+        .and_then(|m| super::local_autoconfig::next_smaller(m.id))
+        .map_or_else(
+            || "A smaller quant of this model".to_string(),
+            |m| format!("A smaller model such as {}", m.name),
+        )
 }
 
 pub fn take_warning(conversation_id: &str) -> Option<String> {
@@ -447,10 +469,19 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
-    let slow = SLOW_SAID
-        .lock()
-        .ok()
-        .and_then(|mut said| slow_hint(&mut said, &name, local_spec::reply_stats().0));
+    let split = l
+        .launch
+        .as_ref()
+        .is_some_and(super::local_autoconfig::dense_split)
+        .then(|| smaller_than(catalog));
+    let slow = SLOW_SAID.lock().ok().and_then(|mut said| {
+        slow_hint(
+            &mut said,
+            &name,
+            local_spec::reply_stats().0,
+            split.as_deref(),
+        )
+    });
     if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
         warns.entry(conversation_id.to_string()).or_insert(line);
     }
@@ -1092,16 +1123,45 @@ mod tests {
     #[test]
     fn a_slow_reply_says_so_once_per_model() {
         let mut said = None;
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None), None);
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0)), None);
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3)), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None, None), None);
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0), None),
+            None
+        );
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3), None),
+            None
+        );
         assert_eq!(said, None, "a fast reply says nothing and keeps nothing");
         assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2)).as_deref(),
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2), None).as_deref(),
             Some("This computer's model is answering slowly, about 3.2 tokens a second. A smaller model in Settings will feel quicker.")
         );
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0)), None);
-        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9)).is_some());
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0), None),
+            None
+        );
+        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9), None).is_some());
         assert_eq!(said.as_deref(), Some("Qwen3 8B"));
+    }
+
+    #[test]
+    fn a_slow_split_names_the_cpu_and_a_smaller_model_once() {
+        let mut said = None;
+        let split = super::smaller_than(None);
+        assert_eq!(
+            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)).as_deref(),
+            Some("This computer's model is answering slowly, about 2.4 tokens a second, because part of it runs on the CPU. A smaller quant of this model that fits the GPU will feel much quicker. Your pick stays until you change it in Settings.")
+        );
+        assert_eq!(
+            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)),
+            None
+        );
+        let seed = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs");
+        let next = crate::route::local_autoconfig::next_smaller(seed.unwrap().id).unwrap();
+        assert_eq!(
+            super::smaller_than(seed),
+            format!("A smaller model such as {}", next.name)
+        );
     }
 }
