@@ -131,9 +131,9 @@ describe("paletteRows", () => {
     expect(labels({ ...WEB, mods: true }, "")).not.toContain("Mods");
   });
 
-  it("lists the Code tab and its Settings page when the Code tab is on", () => {
+  it("keeps the Code tab off the palette while gating Settings: Code on developer mode", () => {
     const rows = labels({ ...DESKTOP, code: true }, "");
-    expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "Code"]);
+    expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "History"]);
     expect(rows).not.toContain("Settings: Code");
     expect(withExtras({ ...DESKTOP, code: true }, "", { ...EXTRAS, showDeveloper: true })).toContain(
       "Settings: Code",
@@ -280,7 +280,6 @@ describe("paletteRows", () => {
         "agents": "Running now",
         "automations": "Automations",
         "chat": "Chat",
-        "code": "Code",
         "connectors": "Connectors",
         "devices": "Devices",
         "fleet": "Fleet",
@@ -395,7 +394,6 @@ describe("the grouped rail", () => {
       "home",
       "objectives",
       "chat",
-      "code",
       "history",
       "pulse",
       "journal",

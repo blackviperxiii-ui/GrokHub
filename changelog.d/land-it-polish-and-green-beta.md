@@ -1,0 +1,2 @@
+- Pulse Saved now shows its empty state instead of perpetual skeletons on a null response, and Settings search adds a Clear search button when no settings match.
+- Fixed the pre-existing stale Code-tab tests, `jsdom` compatibility, and test-fixture email strings so `beta` UI tests and `pii-guard` are green.

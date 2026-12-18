@@ -72,7 +72,7 @@ describe("Rail", () => {
     expect(screen.queryByRole("button", { name: "Work" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Make" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "PC" })).not.toBeInTheDocument();
-    for (const page of ["Home", "Chat", "Code", "Library", "Personal", "Pulse", "Journal", "History", "Settings"]) {
+    for (const page of ["Home", "Chat", "Library", "Personal", "Pulse", "Journal", "History", "Settings"]) {
       expect(screen.getByRole("button", { name: page })).toBeInTheDocument();
     }
     expect(screen.queryByRole("button", { name: "Workboard" })).not.toBeInTheDocument();

@@ -139,7 +139,7 @@ export function SavedPage({
     setRetrying(true);
     onClear?.();
     pulseSaved()
-      .then(setList, (err) => {
+      .then((next) => setList(Array.isArray(next) ? next : []), (err) => {
         setFailed(true);
         onError(err);
       })
@@ -150,7 +150,7 @@ export function SavedPage({
     let live = true;
     pulseSaved().then(
       (next) => {
-        if (live) setList(next);
+        if (live) setList(Array.isArray(next) ? next : []);
       },
       (err) => {
         if (!live) return;
@@ -169,7 +169,7 @@ export function SavedPage({
     try {
       const next = await pulseUnsave(url);
       if (!live.current) return;
-      setList(next);
+      setList(Array.isArray(next) ? next : []);
       clearTimeout(timers.current.get(url));
       setRemoved((previous) => [...previous.filter((entry) => entry.url !== url), find]);
       timers.current.set(url, setTimeout(() => dismissUndo(url), 8000));
@@ -182,7 +182,8 @@ export function SavedPage({
   async function undo(url: string) {
     setBusy(true);
     try {
-      setList(await pulseRestoreSaved(url));
+      const next = await pulseRestoreSaved(url);
+      setList(Array.isArray(next) ? next : []);
       dismissUndo(url);
     } catch (err) {
       onError(err);
