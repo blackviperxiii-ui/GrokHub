@@ -539,48 +539,60 @@ mod linux {
         what: &str,
         build: impl FnOnce(&str) -> String,
     ) -> Result<Option<zbus::Message>, String> {
-        let conn = zbus::blocking::Connection::session().map_err(|e| format!("KWin: {e}"))?;
-        let me = conn
-            .unique_name()
-            .map(|n| n.to_string())
-            .ok_or("KWin: no D-Bus name")?;
-        let name = format!("grokhub-{what}-{}", std::process::id());
-        let file = std::env::temp_dir().join(format!("{name}.js"));
-        std::fs::write(&file, build(&me)).map_err(|e| format!("KWin script: {e}"))?;
-        let reply = kwin_listen(&conn);
-        let out = kwin_run(&conn, &file, &name);
-        let _ = std::fs::remove_file(&file);
-        let got = out
-            .is_ok()
-            .then(|| reply.recv_timeout(KWIN_REPLY_WAIT).ok())
-            .flatten();
-        // Closing the connection ends the listener when no answer came.
-        let _ = conn.close();
-        out.map(|()| got)
+        zbus::block_on(async {
+            let conn = zbus::Connection::session()
+                .await
+                .map_err(|e| format!("KWin: {e}"))?;
+            let me = conn
+                .unique_name()
+                .map(|n| n.to_string())
+                .ok_or("KWin: no D-Bus name")?;
+            let name = format!("grokhub-{what}-{}", std::process::id());
+            let file = std::env::temp_dir().join(format!("{name}.js"));
+            std::fs::write(&file, build(&me)).map_err(|e| format!("KWin script: {e}"))?;
+            let reply = kwin_listen(&conn);
+            let out = kwin_run(&conn, &file, &name).await;
+            let _ = std::fs::remove_file(&file);
+            let got = out
+                .is_ok()
+                .then(|| reply.recv_timeout(KWIN_REPLY_WAIT).ok())
+                .flatten();
+            // Closing the connection ends the listener when no answer came.
+            let _ = conn.close().await;
+            out.map(|()| got)
+        })
     }
 
     const KWIN_REPLY_WAIT: Duration = Duration::from_secs(2);
 
     /// The first call a script makes back to this connection.
-    fn kwin_listen(conn: &zbus::blocking::Connection) -> std::sync::mpsc::Receiver<zbus::Message> {
+    fn kwin_listen(conn: &zbus::Connection) -> std::sync::mpsc::Receiver<zbus::Message> {
+        use futures_util::StreamExt;
+
         let (tx, rx) = std::sync::mpsc::channel();
-        let it = zbus::blocking::MessageIterator::from(conn.clone());
+        let conn = conn.clone();
         std::thread::spawn(move || {
-            for msg in it.flatten() {
-                if msg
-                    .header()
-                    .interface()
-                    .is_some_and(|i| i.as_str() == super::KWIN_REPLY_IFACE)
-                {
-                    let _ = tx.send(msg);
-                    return;
+            zbus::block_on(async {
+                let mut stream = zbus::MessageStream::from(&conn);
+                while let Some(msg) = stream.next().await {
+                    let Ok(msg) = msg else {
+                        continue;
+                    };
+                    if msg
+                        .header()
+                        .interface()
+                        .is_some_and(|i| i.as_str() == super::KWIN_REPLY_IFACE)
+                    {
+                        let _ = tx.send(msg);
+                        return;
+                    }
                 }
-            }
+            });
         });
         rx
     }
 
-    fn kwin_run(conn: &zbus::blocking::Connection, file: &Path, name: &str) -> Result<(), String> {
+    async fn kwin_run(conn: &zbus::Connection, file: &Path, name: &str) -> Result<(), String> {
         let path = file.to_string_lossy().into_owned();
         let reply = conn
             .call_method(
@@ -590,31 +602,39 @@ mod linux {
                 "loadScript",
                 &(path.as_str(), name),
             )
+            .await
             .map_err(|e| format!("KWin: {e}"))?;
         let id: i32 = reply
             .body()
             .deserialize()
             .map_err(|e| format!("KWin: {e}"))?;
         // KWin 6 names the object /Scripting/Script{id}; KWin 5 used /{id}.
-        let ran = [format!("/Scripting/Script{id}"), format!("/{id}")]
-            .iter()
-            .any(|obj| {
-                conn.call_method(
+        let mut ran = false;
+        for obj in [format!("/Scripting/Script{id}"), format!("/{id}")] {
+            if conn
+                .call_method(
                     Some("org.kde.KWin"),
                     obj.as_str(),
                     Some("org.kde.kwin.Script"),
                     "run",
                     &(),
                 )
+                .await
                 .is_ok()
-            });
-        let _ = conn.call_method(
-            Some("org.kde.KWin"),
-            "/Scripting",
-            Some("org.kde.kwin.Scripting"),
-            "unloadScript",
-            &(name,),
-        );
+            {
+                ran = true;
+                break;
+            }
+        }
+        let _ = conn
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "unloadScript",
+                &(name,),
+            )
+            .await;
         if ran {
             Ok(())
         } else {

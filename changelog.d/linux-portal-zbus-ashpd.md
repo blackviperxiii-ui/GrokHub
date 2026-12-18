@@ -1,0 +1,1 @@
+- Linux: bump portal crates in nyx-desktop to zbus 6.6.0 and ashpd 0.14.3 (shared zbus 6 major; migrate off the removed blocking API).

@@ -4,17 +4,14 @@
 [advisories]
 version = 2
 ignore = [
-    # zvariant, zvariant_derive and zbus_names (zbus 5) are unmaintained. They come in through
-    # ashpd (portal dialogs) and secret-service (keychain) on Linux. Drop these
-    # when those crates move to zbus 6.
-    # Re-checked 2026-11-11: ashpd 0.14 and notify-rust 4.19 are on zbus 6, but
-    # zbus 5 is still required at the newest stable release of secret-service
-    # (5.2; 6.0 is only a release candidate), zbus-secret-service-keyring-store
-    # 1.0.1, ksni 0.3.7 and tauri-plugin-notification, -opener and
-    # -single-instance, so moving our own crates alone would not clear these.
-    { id = "RUSTSEC-2026-0370", reason = "unmaintained zbus 5 deps via ashpd and secret-service; remove with zbus 6" },
-    { id = "RUSTSEC-2026-0371", reason = "unmaintained zbus 5 deps via ashpd and secret-service; remove with zbus 6" },
-    { id = "RUSTSEC-2026-0372", reason = "unmaintained zbus 5 deps via ashpd and secret-service; remove with zbus 6" },
+    # zvariant, zvariant_derive and zbus_names (zbus 5) are unmaintained. nyx-desktop
+    # is on zbus 6 / ashpd 0.14.3, but zbus 5 remains via secret-service 5.2
+    # (6.0 is still only a release candidate) and zbus-secret-service-keyring-store
+    # 1.0.1. Drop these when secret-service ships a zbus 6 stable.
+    # Re-checked 2026-12-17 after the nyx-desktop portal bump.
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained zbus 5 deps via secret-service; remove when secret-service is on zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained zbus 5 deps via secret-service; remove when secret-service is on zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained zbus 5 deps via secret-service; remove when secret-service is on zbus 6" },
     # The next two are only in src-tauri/Cargo.lock (the desktop shell), which CI
     # checks with `cargo deny --manifest-path src-tauri/Cargo.toml`. The root
     # lockfile reports them as not detected; that does not make them unused.
