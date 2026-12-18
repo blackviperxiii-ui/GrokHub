@@ -1062,6 +1062,20 @@ fn decide_inspect_inner(
             None => true,
             Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
         });
+    // A switch away from the kept model re-sends the history uncached, unless
+    // it goes uncached anyway: the provider's cache outlived its idle gap, or
+    // a compaction rebuilt the prefix. A background call (the compaction's
+    // own summary) never uses up the compaction's free switch.
+    let switch_free = if key.is_empty() {
+        None
+    } else {
+        let idle_ms = super::switch_cost::touch(key, now_ms);
+        let compacted = !call.class.trim().starts_with("background:")
+            && super::switch_cost::take_compacted(key);
+        sticky
+            .as_deref()
+            .and_then(|m| super::switch_cost::switch_free(compacted, m, idle_ms))
+    };
     // PR E: a failed verify on an on-device turn asks the next online pick to escalate.
     if rejects.unwrap_or(0) > 0 && !verify_ok {
         let was_local = sticky.as_deref().is_some_and(super::local::is_local)
@@ -1201,6 +1215,7 @@ fn decide_inspect_inner(
         pick,
         episode_model: sticky.as_deref(),
         pin_turns,
+        switch_free,
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),

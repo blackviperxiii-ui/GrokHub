@@ -54,6 +54,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         explicit_pick: false,
         start: None,
         secs_since_use: u64::MAX,
+        load_ms_per_gb: None,
     }
 }
 
@@ -2524,4 +2525,80 @@ fn forced_model_switch_ignores_background_work_but_waits_for_replies() {
         Plan::Keep,
         "an active user reply keeps its model until it finishes"
     );
+}
+
+#[test]
+fn a_task_swap_waits_out_its_measured_load_and_a_hard_reason_still_swaps_now() {
+    let disk = task_disk();
+    let home = file(BIG);
+    let reasoner = Plan::Later {
+        model: file(REASONER),
+        stand_in: Some(StandIn::BestFor(TaskKind::Reason)),
+    };
+    let on_home = Now {
+        task: Some(TaskKind::Reason),
+        scale: with_room(free_room()),
+        loaded: Some((&home, None)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(on_home),
+        reasoner,
+        "no load measured yet: no wait counted"
+    );
+    let fast_disk = Now {
+        load_ms_per_gb: Some(10),
+        ..on_home
+    };
+    assert_eq!(
+        plan(fast_disk),
+        reasoner,
+        "a load measured in milliseconds doesn't outweigh the task's gain"
+    );
+    let slow_disk = Now {
+        load_ms_per_gb: Some(600_000),
+        ..on_home
+    };
+    assert_eq!(
+        plan(slow_disk),
+        Plan::Keep,
+        "minutes of load outweigh the task's gain: the pick stays"
+    );
+    let low = Now {
+        low_battery: true,
+        ..slow_disk
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        },
+        "a low battery swaps now, however long the load"
+    );
+    for (n, why) in [
+        (
+            Now {
+                dynamic: false,
+                ..fast_disk
+            },
+            "Dynamic off",
+        ),
+        (
+            Now {
+                dynamic: false,
+                ..slow_disk
+            },
+            "Dynamic off, slow disk",
+        ),
+        (
+            Now {
+                forced: true,
+                ..fast_disk
+            },
+            "a forced file",
+        ),
+    ] {
+        assert_eq!(plan(n), Plan::Keep, "{why}: never swaps");
+    }
 }
