@@ -2990,7 +2990,10 @@ fn a_stale_edit_refusal_lets_the_read_it_asks_for_run_again() {
             .unwrap_or_default()
     };
     assert!(
-        output_of("e1").starts_with("a.txt changed since you last read it"),
+        output_of("e1").starts_with(
+            "[stale_or_conflict] Read the file again with read_file, then edit what is there now.\n\
+             a.txt changed since you last read it"
+        ),
         "{}",
         output_of("e1")
     );
@@ -8897,7 +8900,7 @@ fn nonstop_failures_feed_the_stall_ladder_and_the_run_keeps_going() {
     assert!(
         texts
             .iter()
-            .any(|t| t.contains("Stall recovery (1/5 retry with hint)")),
+            .any(|t| t.contains("Stall recovery (2/5 switch tool): tool `read_file` failed twice on `missing-file.txt` with [not_found].")),
         "{texts:?}"
     );
     assert!(
@@ -12057,6 +12060,8 @@ fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
                 Usage::default(),
             ),
             ScriptTurn::text("QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`."),
+            // Sent back once over the bad citations, it repeats them.
+            ScriptTurn::text("QA Report: broken in `src/commands.rs:42` and `ui/editor.rs:88`."),
         ]),
         seen: Mutex::new(Vec::new()),
         cancel_on_text: false,
@@ -13394,6 +13399,71 @@ fn a_card_claim_after_a_connector_fetch_is_left_alone() {
         .any(|event| matches!(event, LoopEvent::DraftDropped)));
     assert_eq!(visible_reply(&events), "The card says Nyx trial 1.");
     assert_eq!(note_bodies(&history), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const BAD_CITATION_REPLY: &str = "The bug is in `src/missing.rs:3`.";
+
+/// Harness reliability: a Code reply citing a file that isn't there goes back
+/// once, naming the path; the corrected reply ends the turn.
+#[test]
+fn a_bad_citation_is_sent_back_once_naming_the_path() {
+    let dir = workspace("bad-citation-once");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[BAD_CITATION_REPLY, "I could not find the file, so I cite nothing."]);
+    let (out, history, events) = run_drive(&script, &dir, "bad-citation-once");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(
+        visible_reply(&events),
+        "I could not find the file, so I cite nothing."
+    );
+    let notes = note_bodies(&history);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("Your reply cites `src/missing.rs:3`, which this run can't back"),
+        "{notes:?}"
+    );
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::Unverified { .. })));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A repeat keeps the reply and flags it, with no second send-back.
+#[test]
+fn a_repeated_bad_citation_keeps_the_reply_and_its_unverified_event() {
+    let dir = workspace("bad-citation-repeat");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let script = said(&[BAD_CITATION_REPLY, BAD_CITATION_REPLY, BAD_CITATION_REPLY]);
+    let (out, history, events) = run_drive(&script, &dir, "bad-citation-repeat");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(visible_reply(&events), BAD_CITATION_REPLY);
+    assert_eq!(note_bodies(&history).len(), 1);
+    let flagged = events.iter().find_map(|ev| match ev {
+        LoopEvent::Unverified { paths, .. } => Some(paths.clone()),
+        _ => None,
+    });
+    assert_eq!(flagged, Some(vec!["src/missing.rs:3".to_string()]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A citation that checks out goes through without a send-back.
+#[test]
+fn a_backed_citation_is_left_alone() {
+    let dir = workspace("good-citation");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+    let script = said(&["`b` lives in `src/lib.rs:2`."]);
+    let (out, history, events) = run_drive(&script, &dir, "good-citation");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 1);
+    assert!(note_bodies(&history).is_empty());
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::DraftDropped | LoopEvent::Unverified { .. })));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

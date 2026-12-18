@@ -757,8 +757,10 @@ fn push_result(
     history: &mut Vec<InputItem>,
     conversation_id: &str,
     call: &FunctionCall,
-    output: ToolOutput,
+    mut output: ToolOutput,
 ) {
+    // The model learns why a call failed and what to do instead.
+    output.ensure_error_line();
     // Only a call that succeeded may stand in for an older identical one.
     crate::compact::note_tool_result(conversation_id, &call.call_id, &call.name, output.failed);
     history.push(InputItem::FunctionCallOutput {
@@ -2005,5 +2007,47 @@ mod scope_tests {
             "{history:?}"
         );
         assert_eq!(requests, 2, "the step and the reply, with no judge call");
+    }
+}
+
+#[cfg(test)]
+mod push_result_tests {
+    use super::*;
+
+    fn call() -> FunctionCall {
+        FunctionCall {
+            call_id: "c1".into(),
+            name: "run_terminal_command".into(),
+            arguments: r#"{"command":"ruff check"}"#.into(),
+        }
+    }
+
+    fn pushed(output: ToolOutput) -> String {
+        let mut history = Vec::new();
+        push_result(&mut history, "push-result-test", &call(), output);
+        match history.pop() {
+            Some(InputItem::FunctionCallOutput { output, .. }) => output,
+            other => panic!("no tool output in history: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_result_with_a_kind_reaches_history_with_its_hint_line() {
+        let mut out = ToolOutput::err_kind(
+            "exit 127\nbash: ruff: command not found",
+            ToolErrorKind::NotFound,
+            "Install the command or fix its path.",
+        );
+        // A later step replaced the text (as path guidance does).
+        out.text = "exit 127\nbash: ruff: command not found".into();
+        assert_eq!(
+            pushed(out),
+            "[not_found] Install the command or fix its path.\nexit 127\nbash: ruff: command not found"
+        );
+    }
+
+    #[test]
+    fn a_success_reaches_history_unchanged() {
+        assert_eq!(pushed(ToolOutput::ok("3 files")), "3 files");
     }
 }

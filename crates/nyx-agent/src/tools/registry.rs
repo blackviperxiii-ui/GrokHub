@@ -2131,7 +2131,11 @@ mod tests {
             &serde_json::json!({ "target_file": notes }).to_string(),
             None,
         );
-        assert!(code_read.text.contains("chat wrote this"), "{}", code_read.text);
+        assert!(
+            code_read.text.contains("chat wrote this"),
+            "{}",
+            code_read.text
+        );
         let _ = std::fs::remove_dir_all(&home);
         let listed = crate::tools::execute(&dir, code_session, "list_dir", r#"{"path":"."}"#);
         assert!(!listed.failed, "{}", listed.text);

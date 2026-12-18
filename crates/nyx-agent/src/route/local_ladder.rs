@@ -729,7 +729,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const QWEN4: &str = "qwen3.8-flash-next-abliterated-iq4_xs";
     const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-uncensored-q4_k_m";
 
     fn install(models: &Path, id: &str) {
@@ -770,29 +769,27 @@ mod tests {
 
         let ids = listed_ids();
         assert!(!ids.iter().any(|i| i.starts_with("qwen4-")), "{ids:?}");
+        assert!(
+            nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").is_none()
+        );
 
-        install(&models, QWEN4);
+        install(&models, QWEN4_UNRESTRICTED);
         let ids = listed_ids();
-        assert!(ids.iter().any(|i| i == QWEN4), "{ids:?}");
-        assert!(!ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
 
-        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4];
+        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4_UNRESTRICTED];
         assert_eq!(
             pick_for_tier(LocalSurface::Chat, LocalTier::Light, &cands),
             Some(CHAT_LIGHT)
         );
         assert_eq!(
             pick_for_tier(LocalSurface::Chat, LocalTier::Standard, &cands),
-            Some(QWEN4)
+            Some(QWEN4_UNRESTRICTED)
         );
-        assert!(!fits_surface(LocalSurface::Code, QWEN4));
+        assert!(!fits_surface(LocalSurface::Code, QWEN4_UNRESTRICTED));
         assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mtp"));
         assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
         assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-mmproj").is_none());
-
-        install(&models, QWEN4_UNRESTRICTED);
-        let ids = listed_ids();
-        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

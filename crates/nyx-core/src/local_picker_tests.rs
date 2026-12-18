@@ -577,8 +577,8 @@ fn an_added_file_wins_auto_home_when_it_scores_best() {
     // Both are capable (≥ CAPABLE_QUALITY); the added one is much faster.
     let slow = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-flash-next-abliterated-iq4_xs")
-        .expect("slow big catalog model");
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("big catalog model");
     let fast = local_models()
         .iter()
         .find(|m| m.id == "gemma-4-e4b-it-abliterated-q4_k")
@@ -588,7 +588,8 @@ fn an_added_file_wins_auto_home_when_it_scores_best() {
         path: PathBuf::from("/models").join(slow.file),
         model: Some(slow),
         bytes: slow.download_mb * 1_024 * 1_024,
-        measured: None,
+        // Force a slow measured decode so the smaller E4B wins on merit.
+        measured: Some(10.0),
     };
     let added = AutoFile {
         path: PathBuf::from("/home/user/models").join(fast.file),
@@ -639,7 +640,7 @@ fn auto_home_keeps_the_only_file_and_prefers_a_capable_fast_one() {
 fn small_or_corrupt_unknown_gguf_cannot_hijack_auto_home() {
     let chat = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-flash-next-abliterated-iq4_xs")
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
         .expect("big catalog model");
     let installed = AutoFile {
         path: PathBuf::from("/models").join(chat.file),
@@ -671,7 +672,7 @@ fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
 
     let base = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-flash-next-abliterated-iq4_xs")
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
         .expect("base big model");
 
     static SHARDS_40G: [ModelShard; 2] = [
@@ -785,39 +786,38 @@ fn slow_prefill_caps_bucket_at_ok_and_adds_long_document_note() {
 
 #[test]
 fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
-    // AtomicChat AD-3.86bpw-IQ4_XS has mem_mb = 52_224; on 12 GB VRAM + 48 GB RAM
-    // (58 GB usable) it fits (!WontFit). On 12+32 (42 GB) it is WontFit.
-    let mut pc_32 = gpu(&[12_288], 32_768);
-    pc_32.llama_build = Some(12_233);
-    let picks_32 = score(&pc_32, local_models(), &BenchCache::new());
-    let flash_32 = picks_32
+    // Qwen4 Uncensored run_mb = 37_376; on 12 GB VRAM + 16 GB RAM (26 GB usable)
+    // it is WontFit. On 12+32 (42 GB) it fits.
+    let mut pc_16 = gpu(&[12_288], 16_384);
+    pc_16.llama_build = Some(12_977);
+    let picks_16 = score(&pc_16, local_models(), &BenchCache::new());
+    let uncensored_16 = picks_16
         .iter()
-        .find(|p| p.model.id == "qwen3.8-flash-next-abliterated-iq4_xs")
-        .expect("qwen3.8-flash-next present");
-    assert_eq!(flash_32.bucket, H);
-    assert_eq!(flash_32.reason, "Needs 51 GB of memory; this PC has 42 GB.");
+        .find(|p| p.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("qwen4 uncensored present");
+    assert_eq!(uncensored_16.bucket, H);
+    assert_eq!(
+        uncensored_16.reason,
+        "Needs 36.5 GB of memory; this PC has 26 GB."
+    ); // size_label: 37376 → 36.5 GB; capacity 26624 → 26 GB
 
-    // Engine new enough for Qwen4 MoE + Flash-Next; 12+48 GB clears mem floors.
-    let mut pc_48 = gpu(&[12_288], 49_152);
-    pc_48.llama_build = Some(12_977);
-    let picks_48 = score(&pc_48, local_models(), &BenchCache::new());
-    let flash_48 = picks_48
-        .iter()
-        .find(|p| p.model.id == "qwen3.8-flash-next-abliterated-iq4_xs")
-        .expect("qwen3.8-flash-next present");
-    assert_ne!(
-        flash_48.bucket, H,
-        "Flash-Next should not be WontFit on 12 GB VRAM + 48 GB RAM: {:?}",
-        flash_48
-    );
-    let uncensored = picks_48
+    let mut pc_32 = gpu(&[12_288], 32_768);
+    pc_32.llama_build = Some(12_977);
+    let picks_32 = score(&pc_32, local_models(), &BenchCache::new());
+    let uncensored = picks_32
         .iter()
         .find(|p| p.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
         .expect("qwen4 uncensored present");
     assert_ne!(
         uncensored.bucket, H,
-        "Uncensored Qwen4 should not be WontFit on 12+48 GB with b13368: {:?}",
+        "Uncensored Qwen4 should not be WontFit on 12+32 GB with b13368: {:?}",
         uncensored
+    );
+    assert!(
+        picks_32
+            .iter()
+            .all(|p| p.model.id != "qwen3.8-flash-next-abliterated-iq4_xs"),
+        "Flash-Next must stay out of the scored catalog"
     );
 }
 
@@ -987,7 +987,6 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
 #[test]
 fn curated_chat_and_big_ids_match_the_keep_list() {
     const KEEP: &[&str] = &[
-        "qwen3.8-flash-next-abliterated-iq4_xs",
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
         "hermes-4.3-36b-heretic-i1-iq4_xs",

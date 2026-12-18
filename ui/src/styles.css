@@ -710,6 +710,40 @@ button.quiet,
   }
 }
 
+/* Light theme: soften active Settings tabs and side nav to a tinted wash so they
+   align with dark mode and stop competing as solid red rectangles. */
+:root[data-theme="light"] .settings-tabs button[aria-pressed="true"],
+:root[data-theme="light"] .settings-nav button[aria-pressed="true"] {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-tabs button[aria-pressed="true"],
+  :root:not([data-theme]) .settings-nav button[aria-pressed="true"] {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-theme="light"] .settings-tabs button[aria-pressed="true"]:hover:not(:disabled),
+  :root[data-theme="light"] .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red-wash) 140%, var(--panel));
+    color: var(--text);
+  }
+}
+
+@media (prefers-color-scheme: light) and (hover: hover) and (pointer: fine) {
+  :root:not([data-theme]) .settings-tabs button[aria-pressed="true"]:hover:not(:disabled),
+  :root:not([data-theme]) .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red-wash) 140%, var(--panel));
+    color: var(--text);
+  }
+}
+
 button.link {
   display: inline-flex;
   align-items: center;
@@ -1534,13 +1568,27 @@ span.profile-avatar {
 .palette ul {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 0 8px;
   max-height: 50vh;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
+  scroll-padding-block: 8px;
   position: relative;
+  border-bottom: 1px solid color-mix(in srgb, var(--red-dim) 34%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+}
+
+:root[data-theme="light"] .palette ul {
+  border-bottom-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .palette ul {
+    border-bottom-color: var(--border);
+  }
 }
 
 .palette li {
@@ -7212,7 +7260,8 @@ button.primary:not(.quick-chip) {
 }
 
 .library-tile[aria-pressed="true"] {
-  border-color: var(--accent);
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red-wash) 45%, transparent);
 }
 
 .library-name {
@@ -7283,8 +7332,18 @@ button.primary:not(.quick-chip) {
   flex-direction: column;
   gap: 8px;
   margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+}
+
+:root[data-theme="light"] .game-companion {
+  border-top-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .game-companion {
+    border-top-color: var(--border);
+  }
 }
 
 .game-companion-note {
@@ -12104,8 +12163,51 @@ fieldset.channel label {
   background: var(--hover);
 }
 
+.library.page-shell .library-head .switch button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  box-shadow: inset 0 -2px 0 var(--amber);
+}
+
+:root[data-theme="light"] .library.page-shell .library-head .switch button[aria-pressed="true"] {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+  box-shadow: inset 0 -2px 0 var(--amber);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .library.page-shell .library-head .switch button[aria-pressed="true"] {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--red) 45%, var(--border));
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
 .library.page-shell .library-detail {
   border-color: color-mix(in srgb, var(--red-dim) 60%, transparent);
+}
+
+.library.page-shell .library-detail textarea {
+  border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
+}
+
+:root[data-theme="light"] .library.page-shell .library-detail textarea {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .library.page-shell .library-detail textarea {
+    border-color: var(--field-border);
+  }
+}
+
+.library.page-shell .library-detail textarea:focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
 }
 
 .library.page-shell .library-detail > button:not(.quiet),
@@ -12148,7 +12250,11 @@ fieldset.channel label {
   .code-tab .composer,
   .chat-frame.page-shell .card,
   .code-tab.page-shell > .code-split-handle,
-  .library.page-shell .library-tile {
+  .library.page-shell .library-tile,
+  .palette input,
+  .memory.page-shell button.danger,
+  .history.page-shell .history-head button.danger,
+  .history.page-shell .card.chat-row {
     transition: none;
   }
 
@@ -12164,7 +12270,11 @@ fieldset.channel label {
 :root[data-reduce-motion="true"] .code-tab .composer,
 :root[data-reduce-motion="true"] .chat-frame.page-shell .card,
 :root[data-reduce-motion="true"] .code-tab.page-shell > .code-split-handle,
-:root[data-reduce-motion="true"] .library.page-shell .library-tile {
+:root[data-reduce-motion="true"] .library.page-shell .library-tile,
+:root[data-reduce-motion="true"] .palette input,
+:root[data-reduce-motion="true"] .memory.page-shell button.danger,
+:root[data-reduce-motion="true"] .history.page-shell .history-head button.danger,
+:root[data-reduce-motion="true"] .history.page-shell .card.chat-row {
   transition: none;
 }
 
@@ -12272,7 +12382,7 @@ fieldset.channel label {
 .todo-plan-detail {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   padding: 4px 0 4px 4px;
   font-size: var(--font-caption);
   color: var(--muted);
@@ -13287,9 +13397,21 @@ fieldset.channel label {
   gap: 12px;
 }
 
+.palette input {
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
+}
+
+.palette input:focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+
 .palette li[aria-selected="true"] {
   background: var(--selected);
-  box-shadow: inset 2px 0 0 var(--red);
+  box-shadow: inset 2px 0 0 var(--amber);
 }
 
 .palette kbd {
@@ -13299,6 +13421,127 @@ fieldset.channel label {
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
   background: var(--bg);
+}
+
+/* Personal & History: restrain resting destructive buttons and soften resting borders. */
+.memory.page-shell button.danger:not(:disabled),
+.history.page-shell .history-head button.danger:not(:disabled) {
+  background: transparent;
+  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
+}
+
+.memory.page-shell button.danger:not(:disabled)::before,
+.history.page-shell .history-head button.danger:not(:disabled)::before {
+  color: var(--danger-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .memory.page-shell button.danger:hover:not(:disabled):not([role="menuitem"]),
+  .history.page-shell .history-head button.danger:hover:not(:disabled):not([role="menuitem"]) {
+    background: var(--red);
+    border-color: var(--red);
+    color: var(--on-red);
+    box-shadow: var(--red-glow);
+  }
+
+  .memory.page-shell button.danger:hover:not(:disabled):not([role="menuitem"])::before,
+  .history.page-shell .history-head button.danger:hover:not(:disabled):not([role="menuitem"])::before {
+    color: var(--on-red);
+  }
+}
+
+.memory.page-shell button.danger:focus-visible:not(:disabled),
+.history.page-shell .history-head button.danger:focus-visible:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: var(--on-red);
+}
+
+.memory.page-shell button.danger:focus-visible:not(:disabled)::before,
+.history.page-shell .history-head button.danger:focus-visible:not(:disabled)::before {
+  color: var(--on-red);
+}
+
+.memory.page-shell .memory-boundary {
+  border-color: color-mix(in srgb, var(--red-dim) 40%, var(--border));
+}
+
+.memory.page-shell :is(.add input:not([type="checkbox"]), .add select, .memory-file textarea),
+.history.page-shell .history-head input[type="search"] {
+  border-color: color-mix(in srgb, var(--red-dim) 50%, var(--border));
+}
+
+:root[data-theme="light"] .memory.page-shell .memory-boundary {
+  border-color: var(--border);
+}
+
+:root[data-theme="light"]
+  .memory.page-shell
+  :is(.add input:not([type="checkbox"]), .add select, .memory-file textarea),
+:root[data-theme="light"] .history.page-shell .history-head input[type="search"] {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .memory.page-shell .memory-boundary {
+    border-color: var(--border);
+  }
+
+  :root:not([data-theme])
+    .memory.page-shell
+    :is(.add input:not([type="checkbox"]), .add select, .memory-file textarea),
+  :root:not([data-theme]) .history.page-shell .history-head input[type="search"] {
+    border-color: var(--field-border);
+  }
+}
+
+.memory.page-shell :is(.add input:not([type="checkbox"]), .add select, .memory-file textarea):focus-visible,
+.history.page-shell .history-head input[type="search"]:focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+
+.history.page-shell .card.chat-row {
+  border-color: color-mix(in srgb, var(--red-dim) 42%, var(--border));
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+:root[data-theme="light"] .history.page-shell .card.chat-row {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .history.page-shell .card.chat-row {
+    border-color: var(--border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .history.page-shell .card.chat-row:hover {
+    border-color: var(--red-dim);
+    background: color-mix(in srgb, var(--raised) 55%, var(--panel));
+  }
+
+  :root[data-theme="light"] .history.page-shell .card.chat-row:hover {
+    border-color: var(--red);
+    background: var(--panel);
+  }
+}
+
+@media (prefers-color-scheme: light) and (hover: hover) and (pointer: fine) {
+  :root:not([data-theme]) .history.page-shell .card.chat-row:hover {
+    border-color: var(--red);
+    background: var(--panel);
+  }
 }
 
 .chat-frame.page-shell > .chat-side > .card,

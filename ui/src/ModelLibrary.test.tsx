@@ -698,9 +698,9 @@ describe("ModelLibrary", () => {
           label: "Chat",
           rows: [
             {
-              id: "qwen3.8-flash-next-abliterated-iq4_xs",
-              name: "Qwen3.8-Flash-Next",
-              line: "Qwen3.8-Flash-Next · 79.4 GB · Fits this PC · Reasoning · Uncensored · Qwen Community License 1.0",
+              id: "hermes-4.3-36b-heretic-i1-iq4_xs",
+              name: "Hermes 4.3 36B",
+              line: "Hermes 4.3 36B · 18.2 GB · Fits this PC · Reasoning · Apache-2.0",
               useCase: "Reasoning",
               about: "The strongest answers; wants a big graphics card.",
               state: "notSafe",
@@ -721,9 +721,9 @@ describe("ModelLibrary", () => {
       ],
       status: {
         ...idle,
-        message: "Qwen3.8-Flash-Next wasn't safe, so it was skipped.",
+        message: "Hermes 4.3 36B wasn't safe, so it was skipped.",
         errors: {
-          "qwen3.8-flash-next-abliterated-iq4_xs": {
+          "hermes-4.3-36b-heretic-i1-iq4_xs": {
             step: "verify",
             message: "This model's chat template has invisible or zero-width text.",
             detail: "Not safe, skipped",
@@ -742,7 +742,7 @@ describe("ModelLibrary", () => {
     api.downloadModels.mockResolvedValue(viewWithUnsafe);
     render(<ModelLibrary />);
 
-    const row = await screen.findByRole("listitem", { name: "Qwen3.8-Flash-Next" });
+    const row = await screen.findByRole("listitem", { name: "Hermes 4.3 36B" });
     expect(within(row).getByText("Not safe, skipped")).toBeInTheDocument();
     expect(
       within(row).getByText(/This model's chat template has invisible or zero-width text\./),

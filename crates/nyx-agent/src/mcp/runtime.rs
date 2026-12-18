@@ -272,7 +272,6 @@ impl Drop for RuntimeGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::HardClass;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 

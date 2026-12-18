@@ -1313,8 +1313,7 @@ while True:
         let (bin, args) = stub.resolver_with(flags)(ServerKind::Rust).unwrap();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let started_at = Instant::now().checked_sub(WARMUP_WINDOW).unwrap();
-        let client =
-            LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
+        let client = LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
         let key = PoolKey {
             session: session.to_string(),
             workspace: strip_verbatim(&stub.workspace),

@@ -210,6 +210,26 @@ pub(super) fn handle_empty_reply(
             }
         }
     }
+    // A Code reply's file or line citation the run can't back (no such
+    // file, a line past its end, a file never read) goes back once, naming
+    // it. A repeat keeps the reply; the grounding check below flags it.
+    if input.depth == 0
+        && !state.citation_noted
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        if let Some(note) = citation_note(
+            last_assistant,
+            input.workspace,
+            &state.read_ledger,
+            &kept.modified_paths,
+        ) {
+            state.citation_noted = true;
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&note));
+            return EmptyReplyOutcome::ContinueStep;
+        }
+    }
     // Same once-then-keep shape as unread: a capability refusal ("I can't",
     // "I don't have access", "not available in") while a tool or route
     // existed is dropped and sent back once with the tool index. Hard-limit
@@ -898,6 +918,57 @@ fn handle_written_calls(
                 .join(", ")
         )
     })
+}
+
+/// Cited paths a note names before it says how many more there are.
+const CITATIONS_NAMED: usize = 5;
+
+/// The note that sends a reply back over `path:line` citations it can't
+/// back, or `None` when every one checks out. A file this run wrote counts as
+/// known even if no tool read it.
+pub(crate) fn citation_note(
+    reply: &str,
+    workspace: &Path,
+    read_ledger: &crate::grounding::ReadLedger,
+    modified: &[String],
+) -> Option<String> {
+    let report = crate::grounding::verify_citations(reply, workspace, Some(read_ledger));
+    let wrote = |label: &str| {
+        let path = label.rsplit_once(':').map_or(label, |(p, _)| p);
+        modified
+            .iter()
+            .any(|m| m.trim_start_matches("./").replace('\\', "/") == path)
+    };
+    // Only a `path:line` citation claims the run looked at that line; a
+    // bare file name may be a question, a plan or a file still to make.
+    let at_line = |label: &str| {
+        label
+            .rsplit_once(':')
+            .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let bad: Vec<&String> = report
+        .unverified
+        .iter()
+        .filter(|label| at_line(label) && !(report.unread.contains(*label) && wrote(label)))
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    let mut named = bad
+        .iter()
+        .take(CITATIONS_NAMED)
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = bad.len().saturating_sub(CITATIONS_NAMED);
+    if more > 0 {
+        named.push_str(&format!(" and {more} more"));
+    }
+    Some(format!(
+        "Your reply cites {named}, which this run can't back: the file is missing, the line is \
+         past its end, or no tool read it this run. Read the file and cite what is there, or \
+         leave the citation out. Do not guess a path or a line."
+    ))
 }
 
 fn finalize_grounding(

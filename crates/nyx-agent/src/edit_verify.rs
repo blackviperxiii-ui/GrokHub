@@ -1064,7 +1064,9 @@ mod tests {
         assert!(!out.failed, "{}", out.text);
         assert!(out.text.contains("done"), "{}", out.text);
         assert_eq!(
-            std::fs::read_to_string(dir.join("verify.txt")).unwrap().trim(),
+            std::fs::read_to_string(dir.join("verify.txt"))
+                .unwrap()
+                .trim(),
             "verify-ok"
         );
         let _ = std::fs::remove_dir_all(&dir);

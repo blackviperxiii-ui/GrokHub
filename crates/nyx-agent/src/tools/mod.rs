@@ -106,6 +106,17 @@ pub enum ToolErrorKind {
 }
 
 impl ToolErrorKind {
+    pub const ALL: [Self; 8] = [
+        Self::NotFound,
+        Self::Denied,
+        Self::BadArguments,
+        Self::StaleOrConflict,
+        Self::Timeout,
+        Self::Transient,
+        Self::MissingCredential,
+        Self::Other,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
@@ -180,6 +191,47 @@ impl ToolOutput {
             error_kind: Some(kind),
             recovery_hint: Some(hint),
         }
+    }
+
+    /// The `[kind] hint` line a failed result with a kind shows the model
+    /// first. `None` for a success or a failure left as prose.
+    pub fn error_line(&self) -> Option<String> {
+        if !self.failed {
+            return None;
+        }
+        Some(format!(
+            "[{}] {}",
+            self.error_kind?.as_str(),
+            self.recovery_hint.as_deref()?
+        ))
+    }
+
+    /// Put [`Self::error_line`] back on top when something after the tool
+    /// (a fence, a guidance rewrite) moved or replaced it. Success results and
+    /// plain failures are left as they are.
+    pub fn ensure_error_line(&mut self) {
+        if let Some(line) = self.error_line() {
+            if !self.text.starts_with(&line) {
+                self.text = format!("{line}\n{}", self.text);
+            }
+        }
+    }
+}
+
+/// `text` past a leading `[kind] hint` line, as [`ToolOutput::err_kind`]
+/// writes it: the tool's own words. Text with no such line is returned whole.
+pub(crate) fn without_error_line(text: &str) -> &str {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let kind = first
+        .strip_prefix('[')
+        .and_then(|line| line.split_once("] "))
+        .map(|(kind, _)| kind);
+    if kind.is_some_and(|k| ToolErrorKind::ALL.iter().any(|known| known.as_str() == k)) {
+        rest
+    } else {
+        text
     }
 }
 

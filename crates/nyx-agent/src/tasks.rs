@@ -2287,12 +2287,8 @@ mod tests {
         let fg = hub
             .register_agent(None, "foreground", no_kill(), "grok-code-fast")
             .unwrap();
-        hub.spawn_for(
-            &dir,
-            "sleep 60 & echo $! > fg.pid; wait",
-            Some(&fg),
-        )
-        .unwrap();
+        hub.spawn_for(&dir, "sleep 60 & echo $! > fg.pid; wait", Some(&fg))
+            .unwrap();
         let fg_pid = wait_pid(&dir.join("fg.pid"));
 
         // Background helper command (no owner).
@@ -2301,12 +2297,8 @@ mod tests {
         let bg_pid = wait_pid(&dir.join("bg.pid"));
 
         // Worktree helper: another command owned by the foreground agent.
-        hub.spawn_for(
-            &dir,
-            "sleep 60 & echo $! > wt.pid; wait",
-            Some(&fg),
-        )
-        .unwrap();
+        hub.spawn_for(&dir, "sleep 60 & echo $! > wt.pid; wait", Some(&fg))
+            .unwrap();
         let wt_pid = wait_pid(&dir.join("wt.pid"));
 
         crate::session_tools::set_todos_in_cache(

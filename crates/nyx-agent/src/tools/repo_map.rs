@@ -110,7 +110,10 @@ mod tests {
         assert!(!ok.failed, "{}", ok.text);
         assert!(ok.text.contains("alpha_entry"), "{}", ok.text);
 
-        let src = run(&dir, &json!({"path": dir.join("src"), "query": "alpha_entry"}));
+        let src = run(
+            &dir,
+            &json!({"path": dir.join("src"), "query": "alpha_entry"}),
+        );
         assert!(!src.failed, "{}", src.text);
         assert!(src.text.contains("alpha_entry"), "{}", src.text);
 

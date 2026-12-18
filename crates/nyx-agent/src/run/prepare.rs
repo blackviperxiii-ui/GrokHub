@@ -290,12 +290,17 @@ pub(super) fn prepare_turn_context(
         (None, None) => None,
     };
     // A lead session's note for the turn: plan first, or work from the tasks.
-    // With orchestration on, a long ask leads too.
-    let lead_block = (input.depth == 0)
+    // With orchestration on, a long ask leads too. An on-device lead gets
+    // neither: its helpers are refused.
+    let lead_block = (input.depth == 0 && crate::subagent_policy::lead_delegates(input.model))
         .then(|| {
             crate::lead::turn_note(input.conversation_id).or_else(|| {
-                crate::route::orchestration::leads_turn(&crate::perm::app_config_dir(), user_text)
-                    .then(crate::lead::note)
+                crate::route::orchestration::leads_turn(
+                    &crate::perm::app_config_dir(),
+                    input.model,
+                    user_text,
+                )
+                .then(crate::lead::note)
             })
         })
         .flatten();

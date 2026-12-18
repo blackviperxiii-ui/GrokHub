@@ -73,7 +73,8 @@ pub(crate) fn refusal(raw: &str) -> String {
 /// Whether an edit's answer is [`refusal`]: the file changed on disk, so the
 /// chat's next read of it is new work, not a repeat.
 pub(crate) fn is_refusal(text: &str) -> bool {
-    text.lines()
+    super::without_error_line(text)
+        .lines()
         .next()
         .is_some_and(|line| line.ends_with(STALE))
 }

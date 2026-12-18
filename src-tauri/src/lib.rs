@@ -1500,40 +1500,8 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
-    if let Some(pf) = asks
-        .then(|| {
-            nyx_agent::route::live::reasoning_where_preflight(
-                &state.config_dir,
-                &conversation_id,
-                &text,
-            )
-        })
-        .flatten()
-    {
-        let confirm_ev = agent::UiEvent::ReasoningWhereConfirm {
-            id: format!("reason-{}", nyx_core::now_ms()),
-            prompt: pf.prompt,
-        };
-        inbox::note(&conversation_id, &confirm_ev);
-        let _ = app.emit(
-            CHAT_EVENT,
-            ChatEvent {
-                conversation_id: &conversation_id,
-                event: &confirm_ev,
-            },
-        );
-        let stop = "needs_confirm".to_string();
-        let done_ev = agent::UiEvent::Done { stop: stop.clone() };
-        inbox::note(&conversation_id, &done_ev);
-        let _ = app.emit(
-            CHAT_EVENT,
-            ChatEvent {
-                conversation_id: &conversation_id,
-                event: &done_ev,
-            },
-        );
-        return Ok(stop);
-    }
+    // Long-reasoning "Online or offline?" confirm is retired: the auto-router
+    // picks itself. Local AI → Long reasoning remains a manual preference.
     // The files leave the tray only once no ask stopped the turn, so the
     // answer's re-send still finds them.
     let files = state.trays.take(&conversation_id, &attachments)?;

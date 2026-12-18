@@ -2,10 +2,10 @@
 //! the harness decides. Helpers pay off for wide reading and for keeping big
 //! output out of the chat; they cost several times the tokens and multiply
 //! mistakes when they write in parallel. So a quick ask gets none, writers
-//! that may touch the same files never run side by side in place, each chat
-//! runs at most a wave of four, a turn's helpers share one token allowance, a
-//! finished helper's work can be continued, and every decision is logged
-//! with its rule id so evals can tune the numbers.
+//! that may touch the same files never run side by side in place, a finished
+//! helper's work can be continued, and every decision is logged with its
+//! rule id so evals can tune the numbers. How many helpers run at once and
+//! how many tokens they spend is not capped.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,12 +16,6 @@ use std::time::Duration;
 
 use crate::route::sizing::TaskSize;
 
-/// Helpers one chat may have running at once (a wave).
-pub const WAVE: usize = 4;
-/// Helpers running at once across the whole app.
-pub const APP_RUNNING: usize = 8;
-/// Tokens all of one turn's helpers may use together.
-pub const TURN_TOKENS: u64 = 400_000;
 /// A turn the router expects to take at most this many tool rounds is a quick
 /// ask: the lead answers it in the turn, with no helper.
 pub const QUICK_ROUNDS: u32 = 2;
@@ -245,15 +239,21 @@ pub fn worker_model(
         return pick(m, "worker:explore_model");
     }
     if ask.rung == Some(Rung::Lead) {
+        // Local lead → escalate a heavy (strong/Lead) subtask online when
+        // online is usable. An online lead keeps strong work on itself.
+        if ask.dynamic
+            && !ask.local_only
+            && is_local_model(reg, ask.parent)
+            && let Some(m) = cheap_online(reg, ask)
+        {
+            return pick(m, "worker:online_escalate");
+        }
         return pick(ask.parent.to_string(), "worker:strong");
     }
     if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| runs(m)) {
         return pick(m, "worker:setting");
     }
-    // The router never moves an on-device lead's helpers to another model
-    // on its own: it would swap the lead out mid-turn. A setting the user
-    // chose still wins above, and runs beside the lead as the pair's worker
-    // when there is room (`route::local_pair`).
+    // Online lead → eligible local worker (Dynamic on, device ready).
     if ask.dynamic
         && ask.device_ready
         && !ask.bench.blocks_local()
@@ -475,13 +475,27 @@ fn quick(facts: &Facts) -> bool {
     }
 }
 
+/// Whether a lead on `lead_model` may start helpers at all.
+///
+/// Online leads always may. On-device leads may escalate Long (heavy)
+/// subtasks online when the chat is not local-only; [`decide`] enforces that
+/// gate. Callers that only know the model (the lead note) treat every lead as
+/// able to escalate Long work — the note is already gated on Long ask size.
+pub fn lead_delegates(_lead_model: &str) -> bool {
+    true
+}
+
 /// The decision itself. Pure, so every rule has a test.
 pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     let refuse = |rule: &'static str, text: &str| Verdict::Refuse {
         rule,
         text: text.to_string(),
     };
-    if crate::route::local::is_local(ask.lead_model) {
+    // A local lead keeps light work inline, but may escalate a Long (heavy)
+    // subtask online when the chat is not local-only (`ask.local`).
+    if crate::route::local::is_local(ask.lead_model)
+        && !(facts.size == Some(TaskSize::Long) && !ask.local)
+    {
         return refuse(
             "lead-on-device",
             "Helpers don't run under an on-device lead model. Do this step yourself.",
@@ -520,26 +534,6 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
                 if cap == 1 { "" } else { "s" }
             ),
         };
-    }
-    if facts.tokens_this_turn >= TURN_TOKENS {
-        return refuse(
-            "turn-budget",
-            "This turn's helpers have used their share of tokens. Finish with what you have.",
-        );
-    }
-    if facts.running_here >= WAVE {
-        return refuse(
-            "wave-full",
-            "Four helpers are already running in this chat. Wait for one to finish, or do \
-             this step yourself.",
-        );
-    }
-    if facts.running_in_app >= APP_RUNNING {
-        return refuse(
-            "app-full",
-            "The app is already running as many helpers as it allows. Do this step yourself, \
-             or try again when one finishes.",
-        );
     }
     if facts.duplicate_running {
         return refuse(
@@ -581,6 +575,9 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     }
     if facts.same_target_running {
         return Verdict::Allow("deleg:bundle_hint");
+    }
+    if crate::route::local::is_local(ask.lead_model) {
+        return Verdict::Allow("lead-local-escalate-online");
     }
     Verdict::Allow(match (ask.explore, ask.worktree, ask.background) {
         (true, _, false) => "explore",
@@ -1034,37 +1031,56 @@ mod tests {
             lead_model: "local:gemma-26b",
             ..agent
         };
+        // A Long ask under a local lead escalates online; light sizes stay inline.
         assert_eq!(
             rule(decide(&local, &facts(TaskSize::Long))),
+            "lead-local-escalate-online"
+        );
+        assert_eq!(
+            rule(decide(&local, &facts(TaskSize::Tiny))),
             "lead-on-device"
         );
     }
 
     #[test]
-    fn an_on_device_lead_never_delegates() {
+    fn an_on_device_lead_keeps_light_work_inline_and_escalates_long_online() {
         let local = Ask {
             lead_model: "local:gemma-26b",
             ..ask(true)
         };
         assert_eq!(
+            rule(decide(&local, &facts(TaskSize::Medium))),
+            "lead-on-device"
+        );
+        assert_eq!(
             rule(decide(&local, &facts(TaskSize::Long))),
+            "lead-local-escalate-online"
+        );
+        let local_only = Ask {
+            lead_model: "local:gemma-26b",
+            local: true,
+            ..ask(true)
+        };
+        assert_eq!(
+            rule(decide(&local_only, &facts(TaskSize::Long))),
             "lead-on-device"
         );
     }
 
     #[test]
-    fn caps_stop_the_fifth_running_and_the_eleventh_per_turn() {
-        let wave = Facts {
-            running_here: 4,
+    fn running_helpers_and_their_tokens_are_not_capped() {
+        let busy = Facts {
+            running_here: 12,
+            running_in_app: 40,
+            tokens_this_turn: 5_000_000,
             spawned_this_turn: 4,
             ..facts(TaskSize::Long)
         };
-        assert_eq!(rule(decide(&ask(true), &wave)), "wave-full");
-        let three = Facts {
-            running_here: 3,
-            ..wave
-        };
-        assert_eq!(rule(decide(&ask(true), &three)), "explore");
+        assert_eq!(rule(decide(&ask(true), &busy)), "explore");
+    }
+
+    #[test]
+    fn the_per_turn_spawn_count_still_stops_the_eleventh() {
         let ten = Facts {
             spawned_this_turn: 10,
             ..facts(TaskSize::Long)
@@ -1075,20 +1091,6 @@ mod tests {
             ..facts(TaskSize::Medium)
         };
         assert_eq!(rule(decide(&ask(true), &medium)), "turn-cap");
-        let app = Facts {
-            running_in_app: 8,
-            ..facts(TaskSize::Long)
-        };
-        assert_eq!(rule(decide(&ask(true), &app)), "app-full");
-    }
-
-    #[test]
-    fn a_turn_past_its_token_share_starts_no_more_helpers() {
-        let spent = Facts {
-            tokens_this_turn: 400_000,
-            ..facts(TaskSize::Long)
-        };
-        assert_eq!(rule(decide(&ask(true), &spent)), "turn-budget");
     }
 
     #[test]
@@ -1176,10 +1178,8 @@ mod tests {
         let second = admit(&general).expect("the writer finished");
         second.spent(1);
         drop(second);
-        assert_eq!(
-            admit(&general).err().as_deref(),
-            Some("This turn's helpers have used their share of tokens. Finish with what you have.")
-        );
+        // Tokens spent are not capped: the next helper still starts.
+        assert!(admit(&general).is_ok());
         // A new turn starts its own count.
         crate::route::sizing::note_latest(session, 78, TaskSize::Long, 10);
         assert!(admit(&general).is_ok());
@@ -1270,17 +1270,27 @@ mod tests {
     }
 
     #[test]
-    fn an_on_device_lead_session_still_never_delegates() {
+    fn an_on_device_lead_session_escalates_long_online() {
         use crate::lead::set_lead_session;
         let session = "policy-lead-local-test";
         set_lead_session(session, true);
+        // A lead session is sized Long, so a local lead may escalate online.
         let local = Ask {
             session,
             lead_model: "local:gemma-26b",
             ..ask(true)
         };
+        let ticket = admit(&local).expect("Long local lead escalates online");
+        drop(ticket);
+        // Local-only still refuses.
+        let local_only = Ask {
+            session,
+            lead_model: "local:gemma-26b",
+            local: true,
+            ..ask(true)
+        };
         assert_eq!(
-            admit(&local).err().as_deref(),
+            admit(&local_only).err().as_deref(),
             Some("Helpers don't run under an on-device lead model. Do this step yourself.")
         );
         set_lead_session(session, false);
@@ -1410,13 +1420,21 @@ mod tests {
             warm.loaded = Some("devstral-small2-24b");
             let p = worker_model(&cfg("ac1b"), &warm, &r, &BTreeMap::new());
             assert_eq!(p.model, "devstral-small2-24b");
-            // An on-device lead keeps its helpers on its own model.
+            // An on-device lead keeps light helpers on its own model.
             let mut on_device = ask(true, false);
             on_device.parent = "devstral-small2-24b";
             let p = worker_model(&cfg("ac1c"), &on_device, &r, &BTreeMap::new());
             assert_eq!(
                 (p.model.as_str(), p.rule),
                 ("devstral-small2-24b", "worker:parent")
+            );
+            // A heavy (Lead/strong) subtask under a local lead escalates online.
+            let mut heavy = on_device;
+            heavy.rung = Some(Rung::Lead);
+            let p = worker_model(&cfg("ac1d"), &heavy, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("grok-4.7", "worker:online_escalate")
             );
         }
 
@@ -1733,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_runs_at_most_four_helpers_and_local_only_one_writer() {
+    fn a_chat_runs_a_fifth_helper_and_local_only_one_writer() {
         let session = "policy-cap-test";
         crate::route::sizing::note_latest(session, 50, TaskSize::Long, 10);
         let objectives: Vec<String> = (0..5).map(|n| format!("read part {n}")).collect();
@@ -1743,18 +1761,12 @@ mod tests {
             background: true,
             ..ask(true)
         };
-        let four: Vec<Ticket> = objectives[..4]
+        let five: Vec<Ticket> = objectives
             .iter()
-            .map(|o| admit(&reader(o)).expect("within four"))
+            .map(|o| admit(&reader(o)).expect("no running cap"))
             .collect();
-        assert_eq!(
-            admit(&reader(&objectives[4])).err().as_deref(),
-            Some(
-                "Four helpers are already running in this chat. Wait for one to finish, or do \
-                 this step yourself."
-            )
-        );
-        drop(four);
+        assert_eq!(five.len(), 5);
+        drop(five);
 
         let session = "policy-local-writer-test";
         crate::route::sizing::note_latest(session, 51, TaskSize::Long, 10);
