@@ -51,8 +51,6 @@ pub(super) fn execute_tool_batch(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> BatchStepResult {
     let mut always = state.gate.mode == gate::PermMode::Always;
-    let _wide =
-        crate::perm::WideReach::enter(crate::code_guard::is_chat_only(input.conversation_id));
     for call in raw_calls {
         history.push(InputItem::FunctionCall {
             call_id: call.call_id.clone(),
@@ -248,15 +246,6 @@ pub(super) fn execute_tool_batch(
         let mut refused = false;
         let (output, extra_usage) = match gated.decision {
             Decision::Refuse(text) => {
-                let text = if input.depth == 0 && text == "path escapes the workspace" {
-                    let req_path = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                        .ok()
-                        .and_then(|v| tools::tool_path_arg(&call.name, &v))
-                        .unwrap_or_default();
-                    tools::path_escape_guidance(input.workspace, &req_path)
-                } else {
-                    text
-                };
                 refused = true;
                 if crate::denials::is_denial(&text) {
                     note_safety(
@@ -700,7 +689,6 @@ fn gate_tool_call(
         base_kind,
         reviewed_kind,
         safety_events::Kind::of(&constrained.decision),
-        safety_events::wants_outside_sandbox(&call.arguments),
     );
     Ok(GatedCall {
         decision: constrained.decision,
@@ -1280,13 +1268,6 @@ fn finish_tool_output(
     mut output: ToolOutput,
     mut usage: Usage,
 ) -> (ToolOutput, Usage) {
-    if input.depth == 0 && output.failed && output.text == "path escapes the workspace" {
-        let req_path = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .and_then(|v| tools::tool_path_arg(&call.name, &v))
-            .unwrap_or_default();
-        output.text = tools::path_escape_guidance(input.workspace, &req_path);
-    }
     if !pre_context.is_empty() {
         if !output.text.is_empty() && !output.text.ends_with('\n') {
             output.text.push('\n');
@@ -1298,7 +1279,7 @@ fn finish_tool_output(
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
         if let Some(raw) = tools::tool_path_arg(&call.name, &args) {
-            if let Ok(path) = tools::confine(input.workspace, &raw) {
+            if let Ok(path) = tools::reach(input.workspace, &raw) {
                 let note = nested.notes_for(input.workspace, &path);
                 if !note.is_empty() {
                     if !output.text.is_empty() && !output.text.ends_with('\n') {
@@ -1395,7 +1376,6 @@ fn note_grounding_result(
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
         if !refused
             && output.failed
-            && output.text.trim() != "path escapes the workspace"
             && output.text.trim() != crate::scratch::NO_READS
             && !output
                 .text

@@ -669,8 +669,7 @@ const REPO_ATTRIBUTES_CAP: u64 = 1024 * 1024;
 /// split index names and the sparse-checkout patterns beside it. Its
 /// `info/attributes` is the repository's followed by [`NO_FILTERS`]. It has
 /// no `commondir`, since git reads `info/attributes` from the common dir. It
-/// sits in the app's config folder, which a sandboxed command can't write,
-/// and is removed when dropped. git writes a refreshed index to the copy,
+/// sits in the app's config folder and is removed when dropped. git writes a refreshed index to the copy,
 /// never to the repository.
 struct OwnGitDir {
     dir: PathBuf,
@@ -1612,7 +1611,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// What a sandboxed command in the workspace could plant in `.git/config`:
+    /// What an agent command in the workspace could plant in `.git/config`:
     /// an external diff, a text conversion, a clean filter and a signature
     /// check, asked for by `log.showSignature` or a `%G?` in `format.pretty`.
     /// `@diff`, `@staged` and `@git:N` run none of them.
@@ -1894,7 +1893,7 @@ mod tests {
     }
 
     /// A filter that shows up in `.git/config` while `@diff` runs (a command
-    /// left running in the sandbox keeps rewriting it) stays off: nothing
+    /// left running keeps rewriting it) stays off: nothing
     /// reads the config first to learn which filters to switch off.
     #[cfg(unix)]
     #[test]

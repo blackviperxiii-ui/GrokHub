@@ -40,11 +40,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "model source list: xAI is one source",
     ),
     (
-        "crates/nyx-agent/src/sandbox/mask.rs",
-        1,
-        "key-to-host masking rule",
-    ),
-    (
         "crates/nyx-agent/src/ws_mode.rs",
         1,
         "xAI websocket chat adapter",

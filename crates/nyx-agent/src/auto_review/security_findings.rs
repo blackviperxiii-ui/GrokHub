@@ -95,7 +95,7 @@ impl ClassifierSecurityFinding {
         }
     }
 
-    /// Whether this finding constrains a broad grant (blanket execute, prefix/glob, sandbox auto-allow).
+    /// Whether this finding constrains a broad grant (blanket execute, prefix/glob).
     /// A broad grant cannot vouch for these effects, so they must reach the classifier rather than auto-allow.
     /// `DangerousCommand`, `UnparseableShell`, and `FailClosedPolicy` are handled by their own arms.
     #[cfg(test)]
@@ -133,7 +133,7 @@ impl BashSecurityAssessment {
         self.0.contains(&finding)
     }
 
-    /// Whether any finding constrains a broad grant or sandbox auto-allow.
+    /// Whether any finding constrains a broad grant.
     #[cfg(test)]
     pub(crate) fn constrains_broad_grant(&self) -> bool {
         self.0

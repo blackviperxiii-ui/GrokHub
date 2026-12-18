@@ -4,7 +4,7 @@
 //! When a root coding turn modifies source files and tries to finish without a
 //! passing test or check run covering its latest edits, the runner first runs
 //! the detected workspace lint ([`detect_lint`]: clippy, eslint, or ruff) when
-//! one exists, then the test/check ([`detect_command`]) inside the OS sandbox.
+//! one exists, then the test/check ([`detect_command`]) through the shell tool.
 //! Failures feed back into the conversation so the model can fix them, bounded
 //! by [`MAX_ATTEMPTS`]. Missing lint is a logged skip, not a failure.
 
@@ -17,7 +17,7 @@ use crate::tools::ToolOutput;
 /// Maximum automatic verify-fix attempts per coding turn before stopping.
 pub const MAX_ATTEMPTS: u8 = 3;
 
-/// Default timeout per sandboxed verification run (milliseconds).
+/// Default timeout per verification run (milliseconds).
 pub const VERIFY_TIMEOUT_MS: u64 = 120_000;
 
 /// Maximum characters of failure output included in exhaustion / escalate notes.
@@ -351,7 +351,7 @@ pub fn is_verify_command(command: &str) -> bool {
         .any(|seg| PREFIXES.iter().any(|p| seg.starts_with(p)))
 }
 
-/// Detects a sandboxed lint command for `workspace` given the files modified
+/// Detects a lint command for `workspace` given the files modified
 /// in the current turn (clippy, eslint, or ruff). Returns `None` when no
 /// linter config or toolchain match is found, or ruff is configured but not
 /// on `PATH` — callers should skip with [`LINT_SKIP_NOTE`], not treat it as a
@@ -431,7 +431,7 @@ pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<Verify
     None
 }
 
-/// Detects the most targeted sandboxed test or build command for `workspace`
+/// Detects the most targeted test or build command for `workspace`
 /// given the files modified in the current turn.
 pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
     if !modified_paths.iter().any(|p| is_code_path(p)) {
@@ -684,8 +684,8 @@ fn clip_output(text: &str, max_chars: usize) -> String {
     format!("{head}\n…\n{tail}")
 }
 
-/// Runs `cmd` inside the OS sandbox via `run_terminal_command` (`outside_sandbox: false`).
-pub fn run_sandboxed(
+/// Runs `cmd` through the shell tool's plain path, as `run_terminal_command` does.
+pub fn run_verify(
     workspace: &Path,
     session: Option<&str>,
     cmd: &VerifyCommand,
@@ -698,7 +698,6 @@ pub fn run_sandboxed(
     let args = serde_json::json!({
         "command": cmd.command,
         "timeout": VERIFY_TIMEOUT_MS,
-        "outside_sandbox": false,
     });
     crate::tools::shell::run_adoptable(workspace, session, &args, stop, None)
 }
@@ -720,7 +719,7 @@ fn next_test_override(workspace: &Path, cmd: &VerifyCommand) -> Option<ToolOutpu
     })
 }
 
-/// Scoped thread-local override for [`run_sandboxed`] in deterministic unit tests.
+/// Scoped thread-local override for [`run_verify`] in deterministic unit tests.
 #[cfg(test)]
 pub(crate) struct TestRunnerGuard(Option<TestRunner>);
 
@@ -1054,16 +1053,20 @@ mod tests {
     }
 
     #[test]
-    fn run_sandboxed_executes_inside_sandbox() {
-        let dir = temp_ws("sandbox-exec");
+    fn run_verify_runs_the_command_in_the_workspace() {
+        let dir = temp_ws("verify-exec");
         let cmd = VerifyCommand {
             kind: "shell-check",
-            command: "echo sandbox-verify-ok".to_string(),
+            command: "echo verify-ok > verify.txt && echo done".to_string(),
             label: "echo".to_string(),
         };
-        let out = run_sandboxed(&dir, None, &cmd, &|| false);
+        let out = run_verify(&dir, None, &cmd, &|| false);
         assert!(!out.failed, "{}", out.text);
-        assert!(out.text.contains("sandbox-verify-ok"), "{}", out.text);
+        assert!(out.text.contains("done"), "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("verify.txt")).unwrap().trim(),
+            "verify-ok"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -591,7 +591,6 @@ impl Runner<'_> {
         if chat_only && tools::set::is_code_only_tool(tool) {
             return Err(tools::set::chat_code_tool_refusal(tool));
         }
-        let _wide = crate::perm::WideReach::enter(chat_only);
         let class = gate::class_of(
             &self.gate,
             tool,
@@ -656,7 +655,7 @@ impl Runner<'_> {
     }
 
     /// The script's file, with its filled `args` as `ARGS`, as the body of
-    /// the sandboxed `run_tool_script` call.
+    /// the `run_tool_script` call.
     fn script_call(
         &self,
         file: &str,
@@ -705,9 +704,6 @@ impl Runner<'_> {
     /// `{{step.field}}`.
     fn preview(&self, kind: &StepKind, values: &Values) -> String {
         // A dry run calls no `approve`: a soft step reads as what it needs.
-        let _wide = crate::perm::WideReach::enter(
-            self.session.is_some_and(crate::code_guard::is_chat_only),
-        );
         let gated = |tool: &str, arguments: &str| match gate::class_of(
             &self.gate,
             tool,
@@ -803,19 +799,11 @@ impl Runner<'_> {
 }
 
 /// `exit N` on the first line of a command's reply: the code and the rest.
-/// Skip a leading `[sandbox] ...` fallback notice line when present.
 fn exit_line<'t>(tool: &str, text: &'t str) -> Option<(i64, &'t str)> {
     if !gate::is_shell(tool) {
         return None;
     }
-    let body = match text
-        .strip_prefix("[sandbox] ")
-        .and_then(|after_tag| after_tag.split_once('\n'))
-    {
-        Some((_, after)) => after,
-        None => text,
-    };
-    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     let code = first.trim().strip_prefix("exit ")?.parse().ok()?;
     Some((code, rest))
 }

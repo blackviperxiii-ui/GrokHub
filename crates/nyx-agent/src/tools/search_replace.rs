@@ -61,7 +61,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         .get("replace_all")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let path = match reach(workspace, session, &raw) {
+    let path = match reach(workspace, &raw) {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };

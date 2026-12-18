@@ -266,7 +266,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: ptc::NAME,
-            blurb: "Run a sandboxed read-only multi-tool Python script",
+            blurb: "Run a multi-tool Python script",
             defer: true,
             schema: ptc::schema,
             visible: always,

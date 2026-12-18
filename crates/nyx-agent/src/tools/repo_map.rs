@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::repo_map::{self, RepoMapConfig};
 
-use super::{confine, str_field, u32_field, ToolOutput};
+use super::{reach, str_field, u32_field, ToolOutput};
 
 pub const NAME: &str = "repo_map";
 
@@ -41,7 +41,7 @@ pub fn schema() -> Value {
 
 pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     let raw_path = str_field(args, "path");
-    let root = match confine(workspace, if raw_path.is_empty() { "." } else { &raw_path }) {
+    let root = match reach(workspace, if raw_path.is_empty() { "." } else { &raw_path }) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_map_tool_renders_and_blocks_path_escape() {
+    fn repo_map_tool_renders_a_folder_anywhere() {
         let dir = std::env::temp_dir().join(format!("grokhub-repomap-tool-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -110,9 +110,9 @@ mod tests {
         assert!(!ok.failed, "{}", ok.text);
         assert!(ok.text.contains("alpha_entry"), "{}", ok.text);
 
-        let escaped = run(&dir, &json!({"path": "../outside"}));
-        assert!(escaped.failed);
-        assert!(escaped.text.contains("workspace"), "{}", escaped.text);
+        let src = run(&dir, &json!({"path": dir.join("src"), "query": "alpha_entry"}));
+        assert!(!src.failed, "{}", src.text);
+        assert!(src.text.contains("alpha_entry"), "{}", src.text);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

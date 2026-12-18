@@ -42,7 +42,7 @@ zeroize = "1"
 keyring = { workspace = true }
 
 # rustls on the ring provider with webpki roots, the same ureq already builds
-# on every OS: the sandbox's TLS-ending proxy (unix) and WebSocket mode.
+# on every OS: WebSocket mode.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 # xAI WebSocket mode (ws_mode.rs): the same crate and features the app uses,
@@ -51,14 +51,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
-# Sandbox credential masking: the egress proxy ends TLS for hosts a masked
-# token may go to, with a session CA (rcgen) on the ring provider.
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [target.'cfg(windows)'.dependencies]
-# Microsoft Execution Containers: the shell sandbox's process container on
-# Windows 11 (network only through the egress proxy). Pinned: the API is new.
-mxc-sdk = { version = "=1.2.0", default-features = false }
 windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Dxgi"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

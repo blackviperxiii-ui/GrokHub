@@ -41,17 +41,12 @@ enum Mode {
     Count,
 }
 
-pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
-    run_in(workspace, session, args, false)
+pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
+    run_in(workspace, args, false)
 }
 
 /// [`run`], and with `skip_memory` no `MEMORY.md` is searched.
-pub fn run_in(
-    workspace: &Path,
-    session: Option<&str>,
-    args: &Value,
-    skip_memory: bool,
-) -> ToolOutput {
+pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
     let pattern = str_field(args, "pattern");
     if pattern.is_empty() {
         return ToolOutput::err("pattern is required");
@@ -74,7 +69,7 @@ pub fn run_in(
         Ok(re) => re,
         Err(e) => return ToolOutput::err(format!("regex: {e}")),
     };
-    let root = match reach(workspace, session, &str_field(args, "path")) {
+    let root = match reach(workspace, &str_field(args, "path")) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };

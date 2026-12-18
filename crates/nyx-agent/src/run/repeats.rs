@@ -79,7 +79,7 @@ pub(super) fn note_repeat(
     if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments)
         .filter(|_| tools::seen::is_refusal(&output.text))
     {
-        if let Ok(file) = tools::confine(workspace, &raw) {
+        if let Ok(file) = tools::reach(workspace, &raw) {
             repeats
                 .counts
                 .retain(|key, _| !reads_file(key, workspace, &file));
@@ -127,7 +127,7 @@ fn reads_file(key: &str, workspace: &Path, file: &Path) -> bool {
     serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
         .and_then(|args| tools::tool_path_arg("read_file", &args))
-        .and_then(|raw| tools::confine(workspace, &raw).ok())
+        .and_then(|raw| tools::reach(workspace, &raw).ok())
         .is_some_and(|read| read == file)
 }
 

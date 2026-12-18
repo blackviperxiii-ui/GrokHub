@@ -31,9 +31,10 @@ describe("firstRunV2 progress", () => {
     expect(finishFirstRunV2(false).stage).toBe("done");
   });
 
-  it("walks steps forward and back without skipping sandbox", () => {
-    expect(FIRST_RUN_V2_ORDER).toContain("sandbox");
+  it("walks steps forward and back", () => {
+    expect(FIRST_RUN_V2_ORDER).toEqual(["apps", "skills", "local", "import", "tour", "task", "done"]);
     expect(FIRST_RUN_V2_ORDER[0]).toBe("apps");
+    expect(nextStep("import")).toBe("tour");
     expect(nextStep("apps")).toBe("skills");
     expect(prevStep("apps")).toBeNull();
     expect(prevStep("skills")).toBe("apps");

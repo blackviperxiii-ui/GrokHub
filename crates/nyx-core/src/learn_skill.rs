@@ -29,7 +29,7 @@ pub enum LearnSource {
     Chat,
     /// Public http(s) docs page.
     Url(String),
-    /// Folder or file under the bound workspace (sandbox).
+    /// Folder or file under the bound workspace.
     Path(PathBuf),
     /// Persist draft `n` after Confirm.
     Save(u64),

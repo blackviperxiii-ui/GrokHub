@@ -18,7 +18,6 @@ crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/sandbox/netns.rs:unbounded-command:cmd.status().is_ok_and(|s| s.success())
 crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.output()
 crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.status()
 crates/nyx-agent/src/work.rs:unbounded-command:let _ = tree.status();
