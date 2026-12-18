@@ -1,0 +1,1 @@
+- Fix null-IPC infinite loading in `Journal`, `Fleet`, and `Mods`, and align `Journal` empty state, question cards, and `Journal`/`Mods` resting borders with the calm card system (`ops-dark` and `light`).
