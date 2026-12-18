@@ -104,10 +104,10 @@ function later() {
   vi.setSystemTime(Date.now() + TAP_MS + 200);
 }
 
-/** Let go of a hold. */
+/** Let go of a hold using the active mouse pointer (jsdom reserves id 1). */
 function letGo(button: HTMLElement) {
   later();
-  fireEvent.pointerUp(button);
+  fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
 }
 
 /** The page hides (minimized, sent to the tray, another tab). */
@@ -140,7 +140,7 @@ describe("push to talk", () => {
     await userEvent.type(await screen.findByLabelText("Message"), "please");
 
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(screen.getByRole("button", { name: /Listening/ })).toHaveAttribute("aria-pressed", "true");
     // While held, a listening orb takes the mic glyph's place; the button still names it.
@@ -169,7 +169,7 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "hi", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(mic.getUserMedia.mock.calls[0][0]).toEqual({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -184,7 +184,7 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "one", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -193,7 +193,7 @@ describe("push to talk", () => {
 
     // Talking just before the second press: the first word starts early.
     mic.feed(new Float32Array(4800).fill(0.5));
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -209,7 +209,7 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "done", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -278,7 +278,7 @@ describe("push to talk", () => {
     vi.stubGlobal("AudioContext", class {});
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     letGo(button);
     expect(await screen.findByRole("alert")).toHaveTextContent(MIC_DENIED);
     expect(api.transcribe).not.toHaveBeenCalled();
@@ -300,7 +300,7 @@ describe("push to talk", () => {
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("are the lights on")).toBeVisible();
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -312,7 +312,7 @@ describe("push to talk", () => {
     ).toHaveClass("voice-line");
     expect(screen.queryByRole("alert")).toBeNull();
     // The next hold starts without the old line.
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() =>
       expect(screen.queryByText("Heard on this computer with Parakeet v3 speech to text: this chat runs here.")).toBeNull(),
     );
@@ -333,7 +333,7 @@ describe("push to talk", () => {
     };
     const { rerender } = render(<Mic {...props} conversationId="chat-here" />);
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -353,7 +353,7 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "open the build log", line: null });
     const { container } = render(<Chat onOpenSettings={() => {}} />);
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -366,7 +366,7 @@ describe("push to talk", () => {
     api.transcribe.mockRejectedValue("Voice needs an xAI API key. Add one in Settings → Account.");
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(480));
     letGo(button);
@@ -380,16 +380,16 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "check the logs", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
-    fireEvent.pointerUp(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     // Still listening after a tap, with the way to stop it named.
     expect(screen.getByRole("button", { name: /tap to stop/ })).toHaveAttribute("aria-pressed", "true");
     mic.feed(new Float32Array(4800).fill(0.25));
     later();
     expect(api.transcribe).not.toHaveBeenCalled();
-    fireEvent.pointerDown(button);
-    fireEvent.pointerUp(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("check the logs"));
     expect(api.transcribe).toHaveBeenCalledTimes(1);
     expect(api.sendChat).not.toHaveBeenCalled();
@@ -419,7 +419,7 @@ describe("push to talk", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
     const button = screen.getByRole("button", { name: MIC });
     expect(button).toBeEnabled();
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -432,7 +432,7 @@ describe("push to talk", () => {
     const { container } = render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
     expect(container.querySelector(".mic-on-dot")).toBeNull();
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     letGo(button);
@@ -450,8 +450,8 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "said before hiding", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
-    fireEvent.pointerUp(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     setHidden(true);
@@ -464,7 +464,7 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "  ", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.01));
     letGo(button);
@@ -478,8 +478,8 @@ describe("push to talk", () => {
     const words: string[] = [];
     render(<Mic onText={(w) => words.push(w)} onError={(n) => notes.push(n)} active maxMs={400} />);
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
-    fireEvent.pointerUp(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
     await waitFor(() => expect(words).toEqual(["a long thought"]), { timeout: 3000 });
