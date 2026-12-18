@@ -97,20 +97,29 @@ pub fn system_prompt_for(
         rules.push_str(&nyx_agent::code_skills_section(
             &crate::code_agent::skills_block(),
         ));
-        // Real OS paths for workspace/home in Code sessions.
-        let home = nyx_core::user_home();
-        let paths = nyx_agent::paths_block(workspace, home.as_deref());
-        if !paths.is_empty() {
-            rules.push_str("\n\n");
-            rules.push_str(&paths);
-        }
+        push_paths(&mut rules, Some(workspace));
         return nyx_agent::system_prompt_parts(&rules, &volatile, workspace);
     }
+    // Chat reaches the user's files by full path: it gets the real home and
+    // app data folders (never the workspace), so it never guesses a path.
+    push_paths(&mut rules, None);
     if !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
     nyx_agent::system_prompt_chat_parts(&rules, &volatile)
+}
+
+/// Real OS paths on this computer: home, the app's settings and data, and
+/// the workspace when one is given (Code sessions).
+fn push_paths(rules: &mut String, workspace: Option<&std::path::Path>) {
+    let home = nyx_core::user_home();
+    let data = nyx_agent::perm::config_dir();
+    let paths = nyx_agent::paths_block(workspace, home.as_deref(), Some(&data));
+    if !paths.is_empty() {
+        rules.push_str("\n\n");
+        rules.push_str(&paths);
+    }
 }
 
 /// SOUL and USER blocks, then open intentions, then the safety closer.
@@ -3282,9 +3291,11 @@ mod tests {
     fn system_prompt_carries_real_os_paths_before_voice() {
         let ws = std::path::Path::new(r"\\?\C:\Users\alice\Work");
         let voice = "Personality: Pirate. Talk like a pirate.";
-        // Normal Chat omits workspace `<paths>` while keeping the persona voice.
+        // Normal Chat gets home and app data `<paths>`, never the workspace,
+        // and keeps the persona voice.
         let chat_prompt = system_prompt(ws, false, voice);
-        assert!(!chat_prompt.contains("<paths>"), "{chat_prompt}");
+        assert!(chat_prompt.contains("<paths>"), "{chat_prompt}");
+        assert!(!chat_prompt.contains("- Workspace:"), "{chat_prompt}");
         assert!(
             !chat_prompt.contains(r"C:\Users\alice\Work"),
             "{chat_prompt}"

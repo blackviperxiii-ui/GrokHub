@@ -780,8 +780,7 @@ mod tests {
         let stale = replace(&ws, chat, "note.txt", "Two", "Three");
         assert!(stale.failed, "{}", stale.text);
         assert!(
-            stale
-                .text
+            super::super::without_error_line(&stale.text)
                 .starts_with("note.txt changed since you last read it"),
             "{}",
             stale.text

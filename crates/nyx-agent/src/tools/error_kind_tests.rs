@@ -159,3 +159,66 @@ fn transient_is_retried_once_with_wait_deterministic_is_not() {
     assert_eq!(hits2.load(Ordering::SeqCst), 0);
     assert_eq!(same, det);
 }
+
+#[test]
+fn fenced_shell_failure_keeps_its_hint_line_outside_the_fence() {
+    let out = super::shell::finish_for_test("exit 127", b"bash: ruff: command not found", true);
+    let fenced = super::shell::fence_network_for_test(&out);
+    let first = fenced.lines().next().unwrap();
+    assert!(first.starts_with("[not_found] "), "{fenced}");
+    assert!(!first.contains("UNTRUSTED"), "{fenced}");
+    let body_at = fenced.find("<<<UNTRUSTED").expect("body is fenced");
+    assert!(fenced[body_at..].contains("command not found"), "{fenced}");
+    assert!(!fenced[body_at..].contains("[not_found]"), "line repeated inside: {fenced}");
+}
+
+#[test]
+fn fenced_success_is_fenced_whole() {
+    let out = super::shell::finish_for_test("exit 0", b"downloaded 3 files", false);
+    let fenced = super::shell::fence_network_for_test(&out);
+    assert!(fenced.starts_with("<<<UNTRUSTED"), "{fenced}");
+}
+
+#[test]
+fn error_line_goes_back_on_top_after_a_rewrite() {
+    let mut out = ToolOutput::err_kind(
+        "no such file",
+        ToolErrorKind::NotFound,
+        "Check the path with list_dir.",
+    );
+    out.text = "path rewritten by a later step".into();
+    out.ensure_error_line();
+    assert_eq!(
+        out.text,
+        "[not_found] Check the path with list_dir.\npath rewritten by a later step"
+    );
+    // Already on top: unchanged, never doubled.
+    let before = out.text.clone();
+    out.ensure_error_line();
+    assert_eq!(out.text, before);
+}
+
+#[test]
+fn success_and_plain_failures_get_no_error_line() {
+    let mut ok = ToolOutput::ok("fine");
+    ok.ensure_error_line();
+    assert_eq!(ok.text, "fine");
+    assert_eq!(ok.error_line(), None);
+    let mut plain = ToolOutput::err("schema mismatch");
+    plain.ensure_error_line();
+    assert_eq!(plain.text, "schema mismatch");
+}
+
+#[test]
+fn a_stale_refusal_is_still_read_as_one_under_its_kind_line() {
+    let out = ToolOutput::err_kind(
+        "a.txt changed since you last read it (the person, a helper or a command edited it). Nothing was changed: read it again with read_file, then edit what is there now.",
+        ToolErrorKind::StaleOrConflict,
+        "Read the file again with read_file, then edit what is there now.",
+    );
+    assert!(super::seen::is_refusal(&out.text), "{}", out.text);
+    assert_eq!(
+        super::without_error_line("[not_a_kind] x\nbody"),
+        "[not_a_kind] x\nbody"
+    );
+}
