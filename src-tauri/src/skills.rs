@@ -90,15 +90,15 @@ pub struct Row {
     /// `active` / `stale` / `archived`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lifecycle: String,
-    /// Master curator switch from `app.json` (applies without restart).
-    #[serde(default)]
-    pub curator_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub rows: Vec<Row>,
+    /// Master curator switch from `app.json` (applies without restart). On the
+    /// page, not a row, so it reads right with no app skills at all.
+    pub curator_enabled: bool,
 }
 
 /// A skill with no trigger phrase of its own is asked for by name; the
@@ -120,7 +120,6 @@ fn cabin_row_from_dir(
     dir: &Path,
     archived: bool,
     curator: Option<&nyx_core::CuratorRow>,
-    curator_enabled: bool,
 ) -> Option<(Row, PathBuf)> {
     let raw = read_capped(&dir.join("SKILL.md"))?;
     if !nyx_core::skill_safe(&raw) {
@@ -190,7 +189,6 @@ fn cabin_row_from_dir(
             locked,
             archived,
             lifecycle,
-            curator_enabled,
         },
         dir.to_path_buf(),
     ))
@@ -202,7 +200,6 @@ fn cabin_row_from_dir(
 fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
     let skills_dir = config_dir.join("skills");
     let now = nyx_core::now_ms();
-    let curator_enabled = nyx_agent::skill_curator::settings(config_dir).enabled;
     let curator_rows = nyx_agent::skill_curator::rows(config_dir, now);
     let by_id: std::collections::BTreeMap<String, nyx_core::CuratorRow> = curator_rows
         .into_iter()
@@ -220,9 +217,7 @@ fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
                 .as_deref()
                 .map(nyx_core::skill_dir_name)
                 .unwrap_or_default();
-            if let Some(row) =
-                cabin_row_from_dir(&skills_dir, &dir, false, by_id.get(&key), curator_enabled)
-            {
+            if let Some(row) = cabin_row_from_dir(&skills_dir, &dir, false, by_id.get(&key)) {
                 out.push(row);
             }
         }
@@ -235,9 +230,7 @@ fn cabin_rows(config_dir: &Path) -> Vec<(Row, PathBuf)> {
                 .file_name()
                 .map(|n| nyx_core::skill_dir_name(&n.to_string_lossy()))
                 .unwrap_or_default();
-            if let Some(row) =
-                cabin_row_from_dir(&skills_dir, &dir, true, by_id.get(&key), curator_enabled)
-            {
+            if let Some(row) = cabin_row_from_dir(&skills_dir, &dir, true, by_id.get(&key)) {
                 out.push(row);
             }
         }
@@ -316,7 +309,6 @@ fn gather(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Vec<(Row,
                 locked: false,
                 archived: meta.archived,
                 lifecycle: String::new(),
-                curator_enabled: false,
             },
             dir,
         ));
@@ -331,6 +323,7 @@ pub fn load(config_dir: &Path, workspace: &Path, home: Option<&Path>) -> Page {
             .into_iter()
             .map(|(row, _)| row)
             .collect(),
+        curator_enabled: nyx_agent::skill_curator::settings(config_dir).enabled,
     }
 }
 
@@ -1739,6 +1732,23 @@ mod tests {
             .iter()
             .find(|r| r.name == name)
             .unwrap_or_else(|| panic!("{name} not in {:?}", page.rows))
+    }
+
+    #[test]
+    fn curator_switch_reads_from_app_json_with_no_app_skills() {
+        let root = scratch("curator-switch");
+        let (cfg, home, ws) = (root.join("cfg"), root.join("home"), root.join("ws"));
+        let page = load(&cfg, &ws, Some(&home));
+        assert!(page.rows.iter().all(|r| r.source != Source::Cabin));
+        assert!(page.curator_enabled);
+
+        let off = set_curator_enabled(&cfg, &ws, Some(&home), false).unwrap();
+        assert!(!off.curator_enabled);
+        assert!(!load(&cfg, &ws, Some(&home)).curator_enabled);
+
+        let on = set_curator_enabled(&cfg, &ws, Some(&home), true).unwrap();
+        assert!(on.curator_enabled);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
