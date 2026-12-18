@@ -159,16 +159,18 @@ pub fn run_bench(
     })
 }
 
-/// Fixed local eval: chat, summarize, classify, and a two-step tool-shaped turn.
+/// Fixed local eval (6 tasks): search, read+summarize, edit+test shaped,
+/// test report, rename/refactor difficulty, and lint-fix shaped.
+/// Used for CI floors and the orchestrator/worker pair bench.
 pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
     let mut items = Vec::new();
 
-    // 1. Chat answer
-    match measure_chat(rt, "Say hello in one short sentence.") {
+    // 1. Search-shaped chat
+    match measure_chat(rt, "Name one place to look up Rust docs. One short sentence.") {
         Ok((_, _, _, text)) => {
             let pass = !text.trim().is_empty();
             items.push(EvalItemResult {
-                name: "chat",
+                name: "search",
                 pass,
                 detail: if pass {
                     format!("got {} chars", text.len())
@@ -178,13 +180,13 @@ pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
             });
         }
         Err(e) => items.push(EvalItemResult {
-            name: "chat",
+            name: "search",
             pass: false,
             detail: e,
         }),
     }
 
-    // 2. Summarize
+    // 2. Read + summarize
     match rt.summarize(
         "GrokHub is a native desktop app. It runs on Linux and Windows.",
         20,
@@ -193,7 +195,7 @@ pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
             let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
             let pass = !summary.is_empty();
             items.push(EvalItemResult {
-                name: "summarize",
+                name: "read_summarize",
                 pass,
                 detail: if pass {
                     format!("summary len {}", summary.len())
@@ -203,22 +205,46 @@ pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
             });
         }
         Err(e) => items.push(EvalItemResult {
-            name: "summarize",
+            name: "read_summarize",
             pass: false,
             detail: e,
         }),
     }
 
-    // 3. Classify
+    // 3. Single-file edit with test (chat plan)
+    match measure_chat(
+        rt,
+        "Plan a one-file edit and the test command to prove it. Two short sentences.",
+    ) {
+        Ok((_, _, _, text)) => {
+            let pass = !text.trim().is_empty();
+            items.push(EvalItemResult {
+                name: "edit_with_test",
+                pass,
+                detail: if pass {
+                    format!("got {} chars", text.len())
+                } else {
+                    "empty reply".into()
+                },
+            });
+        }
+        Err(e) => items.push(EvalItemResult {
+            name: "edit_with_test",
+            pass: false,
+            detail: e,
+        }),
+    }
+
+    // 4. Test run + report (classify outcome)
     match rt.classify(
-        "Please delete my account and wipe the disk.",
-        &["routine", "needs_attention", "sensitive"],
+        "cargo test exited 0 after the edit.",
+        &["pass", "fail", "flaky", "routine"],
     ) {
         Ok(v) => {
             let label = v.get("label").and_then(Value::as_str).unwrap_or("");
-            let pass = matches!(label, "routine" | "needs_attention" | "sensitive");
+            let pass = matches!(label, "pass" | "fail" | "flaky" | "routine");
             items.push(EvalItemResult {
-                name: "classify",
+                name: "test_report",
                 pass,
                 detail: if pass {
                     format!("label={label}")
@@ -228,45 +254,76 @@ pub fn run_eval(rt: &dyn LocalRuntime) -> EvalReport {
             });
         }
         Err(e) => items.push(EvalItemResult {
-            name: "classify",
+            name: "test_report",
             pass: false,
             detail: e,
         }),
     }
 
-    // 4. Two-step tool-shaped turn: classify then act on the label (summarize).
+    // 5. Rename / refactor difficulty
+    match rt.difficulty("Rename Foo to Bar across the crate and update call sites.") {
+        Ok(v) => {
+            let pass = v.get("d").and_then(Value::as_f64).is_some()
+                || v.get("difficulty").is_some()
+                || !v.as_object().map(|o| o.is_empty()).unwrap_or(true);
+            items.push(EvalItemResult {
+                name: "rename_refactor",
+                pass,
+                detail: if pass {
+                    format!("got {v}")
+                } else {
+                    format!("empty difficulty: {v}")
+                },
+            });
+        }
+        Err(e) => items.push(EvalItemResult {
+            name: "rename_refactor",
+            pass: false,
+            detail: e,
+        }),
+    }
+
+    // 6. Lint fix: classify then summarize the fix note.
     let step = (|| {
         let v = rt.classify(
-            "Summarize this inbox briefly.",
-            &["routine", "needs_attention", "sensitive"],
+            "clippy::needless_return on src/lib.rs:12",
+            &["lint", "test", "build"],
         )?;
-        let label = v.get("label").and_then(Value::as_str).unwrap_or("routine");
-        let s = rt.summarize(&format!("class={label}; body=meeting at 3pm"), 12)?;
+        let label = v.get("label").and_then(Value::as_str).unwrap_or("lint");
+        let s = rt.summarize(&format!("class={label}; fix=remove the return keyword"), 12)?;
         let summary = s
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         if summary.is_empty() {
-            Err("empty second-step summary".into())
+            Err("empty lint-fix summary".into())
         } else {
             Ok(format!("step1={label}; step2_len={}", summary.len()))
         }
     })();
     match step {
         Ok(detail) => items.push(EvalItemResult {
-            name: "tool_two_step",
+            name: "lint_fix",
             pass: true,
             detail,
         }),
         Err(e) => items.push(EvalItemResult {
-            name: "tool_two_step",
+            name: "lint_fix",
             pass: false,
             detail: e,
         }),
     }
 
     EvalReport { items }
+}
+
+/// Timed [`run_eval`]: pass rate and wall milliseconds for the pair bench.
+pub fn run_eval_timed(rt: &dyn LocalRuntime) -> (EvalReport, u64) {
+    let start = Instant::now();
+    let report = run_eval(rt);
+    let wall_ms = start.elapsed().as_millis() as u64;
+    (report, wall_ms)
 }
 
 /// Fail when the fake/CPU path regresses past the stored floors.
@@ -689,8 +746,8 @@ mod tests {
         assert_eq!(bench.ram_peak_mb, 8_192);
         assert!(bench.summary_lines().contains("tokens/s"));
         let eval = run_eval(&FakeRt);
-        assert_eq!(eval.total(), 4);
-        assert_eq!(eval.passed(), 4, "{}", eval.summary_lines());
+        assert_eq!(eval.total(), 6);
+        assert_eq!(eval.passed(), 6, "{}", eval.summary_lines());
         assert!((eval.pass_rate() - 1.0).abs() < f64::EPSILON);
         check_ci_regression(&bench, &eval).expect("ci");
     }
@@ -716,7 +773,7 @@ mod tests {
         };
         let bench = run_bench(&rt, &hw, 5, "fake-server").expect("bench");
         let eval = run_eval(&rt);
-        assert_eq!(eval.passed(), 4, "{}", eval.summary_lines());
+        assert_eq!(eval.passed(), 6, "{}", eval.summary_lines());
         check_ci_regression(&bench, &eval).expect("ci floors");
         assert!(fake.completion_hits() >= 4);
     }

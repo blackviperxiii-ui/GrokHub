@@ -979,6 +979,7 @@ fn mcp_tool_output(body: serde_json::Value) -> nyx_agent::ToolOutput {
         image_data_url: image,
         failed,
         mcp_app: None,
+        ..Default::default()
     }
 }
 

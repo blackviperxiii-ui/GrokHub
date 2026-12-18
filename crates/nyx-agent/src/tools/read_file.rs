@@ -66,10 +66,24 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
                 return ToolOutput::err(msg);
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolOutput::err_kind(
+                format!("read {}: {e}", path.display()),
+                super::ToolErrorKind::NotFound,
+                "Check the path or create the file.",
+            );
+        }
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
     }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolOutput::err_kind(
+                format!("read {}: {e}", path.display()),
+                super::ToolErrorKind::NotFound,
+                "Check the path or create the file.",
+            );
+        }
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
     };
     // What the chat now knows of the file: an edit of it is refused once it
@@ -188,6 +202,7 @@ fn encode_image(bytes: &[u8], mime: &str) -> ToolOutput {
             image_data_url: Some(format!("data:{mime};base64,{b64}")),
             failed: false,
             mcp_app: None,
+            ..Default::default()
         };
     }
     let scaled = if within_pixels {
@@ -203,6 +218,7 @@ fn encode_image(bytes: &[u8], mime: &str) -> ToolOutput {
                 image_data_url: Some(format!("data:image/jpeg;base64,{b64}")),
                 failed: false,
                 mcp_app: None,
+                ..Default::default()
             }
         }
         Err(e) => ToolOutput::err(e),

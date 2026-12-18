@@ -102,6 +102,14 @@ const NOT_RUN_SIGNS: &[&str] = &[
 /// ended by its own exit code, and found and read by the shell (not exit 126,
 /// 127 or 9009). When unsure, it did not.
 pub(super) fn failed_check_ran(ran: &crate::post_check::Ran) -> bool {
+    use crate::tools::ToolErrorKind;
+    // Prefer the structured kind when present (same answers as the prose signs).
+    if matches!(
+        ran.error_kind,
+        Some(ToolErrorKind::NotFound | ToolErrorKind::Denied)
+    ) {
+        return false;
+    }
     let code = ran
         .ended()
         .strip_prefix("exit ")
@@ -315,4 +323,65 @@ pub(super) fn after_tool_batch(
         history.push(user_message(&note, None));
     }
     None
+}
+
+#[cfg(test)]
+mod failed_check_ran_tests {
+    use super::failed_check_ran;
+    use crate::post_check::Ran;
+    use crate::tools::ToolErrorKind;
+
+    fn shell(command: &str, output: &str, kind: Option<ToolErrorKind>) -> Ran {
+        Ran::new(
+            "run_terminal_command",
+            &serde_json::json!({ "command": command }).to_string(),
+            false,
+            output,
+            kind,
+        )
+    }
+
+    #[test]
+    fn prose_and_kind_agree_on_command_not_found() {
+        let prose = shell(
+            "ruff check .",
+            "exit 127\nbash: ruff: command not found",
+            None,
+        );
+        let typed = shell(
+            "ruff check .",
+            "[not_found] Install the command or fix its path.\nexit 127\nbash: ruff: command not found",
+            Some(ToolErrorKind::NotFound),
+        );
+        assert!(!failed_check_ran(&prose));
+        assert!(!failed_check_ran(&typed));
+        assert_eq!(failed_check_ran(&prose), failed_check_ran(&typed));
+    }
+
+    #[test]
+    fn prose_and_kind_agree_on_a_real_check_failure() {
+        let prose = shell(
+            "cargo test -p app",
+            "exit 101\ntest result: FAILED. 1 failed",
+            None,
+        );
+        let typed = shell(
+            "cargo test -p app",
+            "exit 101\ntest result: FAILED. 1 failed",
+            Some(ToolErrorKind::Other),
+        );
+        assert!(failed_check_ran(&prose));
+        assert!(failed_check_ran(&typed));
+        assert_eq!(failed_check_ran(&prose), failed_check_ran(&typed));
+    }
+
+    #[test]
+    fn denied_kind_means_the_check_did_not_run() {
+        let ran = shell(
+            "./blocked",
+            "[denied] Make the file executable or choose another command.\nexit 126\nPermission denied",
+            Some(ToolErrorKind::Denied),
+        );
+        assert!(!failed_check_ran(&ran));
+    }
 }

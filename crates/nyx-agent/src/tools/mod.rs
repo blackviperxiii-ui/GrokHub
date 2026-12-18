@@ -91,7 +91,42 @@ pub use crate::gate::{is_readonly, READ_ONLY_PHASE};
 use crate::gate::{self, DeskFlags, Gate};
 use crate::tasks::TaskHub;
 
-#[derive(Debug, Clone, PartialEq)]
+/// Why a tool failed, when the tool set a kind. Absent on older plain
+/// [`ToolOutput::err`] results so those call sites stay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolErrorKind {
+    NotFound,
+    Denied,
+    BadArguments,
+    StaleOrConflict,
+    Timeout,
+    Transient,
+    MissingCredential,
+    Other,
+}
+
+impl ToolErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Denied => "denied",
+            Self::BadArguments => "bad_arguments",
+            Self::StaleOrConflict => "stale_or_conflict",
+            Self::Timeout => "timeout",
+            Self::Transient => "transient",
+            Self::MissingCredential => "missing_credential",
+            Self::Other => "other",
+        }
+    }
+
+    /// One backed-off retry is only for a transient fault; every other kind
+    /// is deterministic (change approach, do not repeat).
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Transient)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ToolOutput {
     pub text: String,
     pub image_data_url: Option<String>,
@@ -99,6 +134,10 @@ pub struct ToolOutput {
     /// An MCP App view to host in chat when this MCP tool named a `ui://` resource.
     /// Boxed: the view carries whole HTML pages and would bloat every tool result.
     pub mcp_app: Option<Box<crate::mcp::McpAppView>>,
+    /// Structured failure kind; `None` when the tool left the result as prose only.
+    pub error_kind: Option<ToolErrorKind>,
+    /// One-line recovery hint for the model; `None` when no kind was set.
+    pub recovery_hint: Option<String>,
 }
 
 impl ToolOutput {
@@ -108,6 +147,8 @@ impl ToolOutput {
             image_data_url: None,
             failed: false,
             mcp_app: None,
+            error_kind: None,
+            recovery_hint: None,
         }
     }
 
@@ -117,8 +158,83 @@ impl ToolOutput {
             image_data_url: None,
             failed: true,
             mcp_app: None,
+            error_kind: None,
+            recovery_hint: None,
         }
     }
+
+    /// Failed result with a kind and one-line hint. The model-facing text
+    /// starts with a stable `[kind] hint` prefix, then the tool's own words.
+    pub fn err_kind(
+        text: impl Into<String>,
+        kind: ToolErrorKind,
+        hint: impl Into<String>,
+    ) -> Self {
+        let body = text.into();
+        let hint = hint.into();
+        Self {
+            text: format!("[{}] {hint}\n{body}", kind.as_str()),
+            image_data_url: None,
+            failed: true,
+            mcp_app: None,
+            error_kind: Some(kind),
+            recovery_hint: Some(hint),
+        }
+    }
+}
+
+/// Classify a network / fetch / MCP transport error as timeout, transient,
+/// missing credential, or none (leave as plain prose).
+pub(crate) fn classify_transport_err(err: &str) -> Option<(ToolErrorKind, &'static str)> {
+    let e = err.to_ascii_lowercase();
+    if e.contains("http 401") || e.contains("unauthorized") || e.contains("sign in") {
+        return Some((
+            ToolErrorKind::MissingCredential,
+            "Sign in again or refresh the connector credentials.",
+        ));
+    }
+    if e.contains("timed out") || e.contains("timeout") {
+        return Some((
+            ToolErrorKind::Timeout,
+            "Retry later or raise the timeout; do not hammer the same call.",
+        ));
+    }
+    if e.contains("dns")
+        || e.contains("connection")
+        || e.contains("reset")
+        || e.contains("broken pipe")
+        || e.contains("unreachable")
+        || e.contains("temporarily")
+        || e.contains("503")
+        || e.contains("502")
+        || e.contains("429")
+        || e.contains("eof")
+    {
+        return Some((
+            ToolErrorKind::Transient,
+            "Wait briefly and retry once; then change approach if it fails again.",
+        ));
+    }
+    None
+}
+
+/// How long to wait before one automatic retry of a transient tool failure.
+pub(crate) const TRANSIENT_TOOL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// When `first` is a transient failure, sleep once and run `redo`. Any other
+/// kind (or no kind) is returned unchanged.
+pub(crate) fn retry_transient_once(
+    first: ToolOutput,
+    redo: impl FnOnce() -> ToolOutput,
+) -> (ToolOutput, bool) {
+    if !first
+        .error_kind
+        .is_some_and(ToolErrorKind::is_transient)
+    {
+        return (first, false);
+    }
+    std::thread::sleep(TRANSIENT_TOOL_BACKOFF);
+    (redo(), true)
 }
 
 pub trait DesktopOps {
@@ -948,6 +1064,8 @@ pub(crate) fn written_stub_schemas() -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod arg_roundtrip_tests;
+#[cfg(test)]
+mod error_kind_tests;
 
 #[cfg(test)]
 mod tests {

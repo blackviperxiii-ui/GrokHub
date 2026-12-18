@@ -2456,6 +2456,10 @@ fn load_for(
                 health::log_to(config_dir, "start", detail.as_deref(), Some(ms));
                 // Route metrics: the call that triggered this load reads it once.
                 super::log::note_load_ms(ms);
+                // The next swap's load estimate scales this by file size.
+                if let Ok(meta) = std::fs::metadata(&model) {
+                    super::switch_cost::note_local_load(meta.len() / (1024 * 1024), ms);
+                }
                 super::local_warm::note_loaded();
                 if let Some(a) = side.launch.clone() {
                     super::local_kv::after_load(
@@ -3289,6 +3293,7 @@ fn swap_plan_for(
         explicit_pick,
         start,
         secs_since_use: secs_since_reply(now_ms),
+        load_ms_per_gb: super::switch_cost::local_load_rate(),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -3464,6 +3469,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         explicit_pick: false,
         start: None,
         secs_since_use: u64::MAX,
+        load_ms_per_gb: super::switch_cost::local_load_rate(),
     }) {
         Plan::Load {
             model,

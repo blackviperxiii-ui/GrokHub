@@ -548,6 +548,9 @@ impl NativeEngine {
             })
             .flatten();
         let text = tidied.as_deref().unwrap_or(typed);
+        if let Some(sent) = tidied.as_deref() {
+            crate::session::note_typed_ask(&self.conversation_id, typed, sent);
+        }
         let policy = crate::perm::Policy::load(&self.workspace);
         crate::mcp::set_workspace(&self.workspace);
         let input = LoopIn {
@@ -656,9 +659,14 @@ impl NativeEngine {
                 meter,
             );
         } else {
-            let mut fresh = self.history.get(before_len..).unwrap_or(&[]).to_vec();
-            if let Some(sent) = &tidied {
-                crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
+            // Mid-turn saves already wrote history[..disk_at]; append only the
+            // unsaved tail so finished turns keep one record per item.
+            let start = out.disk_at.unwrap_or(before_len).max(before_len);
+            let mut fresh = self.history.get(start..).unwrap_or(&[]).to_vec();
+            if out.disk_at.is_none() {
+                if let Some(sent) = &tidied {
+                    crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
+                }
             }
             let _ = crate::session::record_turn_with(
                 &session,
@@ -1036,6 +1044,7 @@ impl NativeEngine {
                 0,
                 None,
             ));
+            crate::route::switch_cost::note_compacted(&self.conversation_id);
         }
         match compact_result {
             Ok(done) => {

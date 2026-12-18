@@ -585,6 +585,7 @@ deleting or credentials ends with saying exactly what you need and stopping."
             image_data_url: Some(image.into()),
             failed: false,
             mcp_app: None,
+            ..Default::default()
         };
         stall.note(Did::Looked, &shot("data:image/png;base64,QQ=="));
         assert_eq!(stall.after_step(1), Verdict::Go);

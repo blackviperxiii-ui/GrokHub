@@ -6106,8 +6106,7 @@ mod tests {
                 "run_terminal_command",
                 &json!({ "command": cmd }).to_string(),
                 ok,
-                output,
-            )
+                output, None)
         };
         assert_eq!(did_lines(&crate::run::Kept::default()), "");
         let mut kept = crate::run::Kept::default();
@@ -6125,8 +6124,7 @@ mod tests {
             "read_file",
             r#"{"target_file":"a.txt"}"#,
             true,
-            "1|x",
-        ));
+            "1|x", None));
         kept.modified_paths = (0..13).map(|n| format!("f{n}.txt")).collect();
         assert_eq!(
             did_lines(&kept),

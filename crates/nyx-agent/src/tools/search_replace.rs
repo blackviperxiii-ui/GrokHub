@@ -95,10 +95,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
                 ToolOutput::ok(format!("{head}\n{}", file_lines(workspace, &path, &shown)))
             }
         }
-        Err(Missed { why, near }) if near.is_empty() => ToolOutput::err(why),
-        Err(Missed { why, near }) => {
-            ToolOutput::err(format!("{why}{}", file_lines(workspace, &path, &near)))
-        }
+        Err(missed) => missed.into_output(workspace, &path),
     }
 }
 
@@ -147,6 +144,8 @@ struct Edited {
 struct Missed {
     why: String,
     near: String,
+    kind: Option<super::ToolErrorKind>,
+    hint: Option<String>,
 }
 
 impl From<String> for Missed {
@@ -154,6 +153,22 @@ impl From<String> for Missed {
         Self {
             why,
             near: String::new(),
+            kind: None,
+            hint: None,
+        }
+    }
+}
+
+impl Missed {
+    fn into_output(self, workspace: &Path, path: &Path) -> ToolOutput {
+        let text = if self.near.is_empty() {
+            self.why
+        } else {
+            format!("{}{}", self.why, file_lines(workspace, path, &self.near))
+        };
+        match (self.kind, self.hint) {
+            (Some(kind), Some(hint)) => ToolOutput::err_kind(text, kind, hint),
+            _ => ToolOutput::err(text),
         }
     }
 }
@@ -163,15 +178,25 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     if path.is_dir() {
         return Err(Missed::from("path is a directory".to_string()));
     }
-    let bytes = std::fs::read(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            "file not found".to_string()
-        } else {
-            format!("could not read file: {err}")
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Missed {
+                why: "file not found".to_string(),
+                near: String::new(),
+                kind: Some(super::ToolErrorKind::NotFound),
+                hint: Some("Check the path or create the file, then edit.".into()),
+            });
         }
-    })?;
+        Err(err) => return Err(Missed::from(format!("could not read file: {err}"))),
+    };
     if super::seen::changed(edit.session, path, &bytes) {
-        return Err(Missed::from(super::seen::refusal(edit.raw)));
+        return Err(Missed {
+            why: super::seen::refusal(edit.raw),
+            near: String::new(),
+            kind: Some(super::ToolErrorKind::StaleOrConflict),
+            hint: Some("Read the file again with read_file, then edit what is there now.".into()),
+        });
     }
     let text = String::from_utf8(bytes).map_err(|_| "file is not utf-8".to_string())?;
     let has_crlf = text.contains("\r\n");
@@ -193,6 +218,8 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
                 "The string to replace was not found in the file, use the read_file tool to see the correct string.{head}"
             ),
             near,
+            kind: None,
+            hint: None,
         });
     }
     if positions.len() > 1 && !edit.replace_all {
@@ -372,6 +399,7 @@ fn replace_using_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolErrorKind;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -631,10 +659,14 @@ mod tests {
         assert_eq!(read.text, "1|one\n");
         std::fs::write(&note, "one\nadded by the user\n").unwrap();
         let refusal = "note.txt changed since you last read it (the person, a helper or a command edited it). Nothing was changed: read it again with read_file, then edit what is there now.";
+        let stale_text = format!(
+            "[stale_or_conflict] Read the file again with read_file, then edit what is there now.\n{refusal}"
+        );
 
         let stale = replace(&ws, Some("chat-a"), "note.txt", "one", "ONE");
         assert!(stale.failed, "{}", stale.text);
-        assert_eq!(stale.text, refusal);
+        assert_eq!(stale.error_kind, Some(ToolErrorKind::StaleOrConflict));
+        assert_eq!(stale.text, stale_text);
         assert_eq!(
             std::fs::read_to_string(&note).unwrap(),
             "one\nadded by the user\n"
@@ -646,7 +678,8 @@ mod tests {
             serde_json::json!({"path": "note.txt", "content": "x"}),
         );
         assert!(blind.failed, "{}", blind.text);
-        assert_eq!(blind.text, refusal);
+        assert_eq!(blind.error_kind, Some(ToolErrorKind::StaleOrConflict));
+        assert_eq!(blind.text, stale_text);
         assert_eq!(
             std::fs::read_to_string(&note).unwrap(),
             "one\nadded by the user\n"

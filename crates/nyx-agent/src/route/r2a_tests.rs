@@ -1006,6 +1006,71 @@ fn a_pin_never_holds_back_a_turn_that_needs_a_stronger_model() {
 }
 
 #[test]
+fn a_warm_cache_keeps_the_pin_and_a_cold_one_lets_a_cheaper_model_take_over() {
+    let (reg, profiles) = fleet();
+    let table = top_first("grok-4.3");
+    let mut i = ask("grok-4.7");
+    i.episode_model = Some("grok-4.7");
+    i.ctx_tokens = 40_000;
+    // One turn so far: one turn's saving doesn't pay for a warm re-send.
+    i.pin_turns = Some(1);
+    let warm = Router::choose(&i, &reg, &profiles, &table, NOW);
+    assert_eq!(warm.model, "grok-4.7");
+    assert!(
+        warm.rule_ids.contains(&"pin:keep".to_string()),
+        "{:?}",
+        warm.rule_ids
+    );
+    // The chat sat idle past the cache's lifetime: the history goes
+    // uncached either way, so the cheaper model takes over.
+    i.switch_free = Some(super::switch_cost::SwitchFree::ColdCache);
+    let cold = Router::choose(&i, &reg, &profiles, &table, NOW);
+    assert_eq!(cold.model, "grok-4.3");
+    assert!(
+        cold.rule_ids.contains(&"switch:cold".to_string())
+            && cold.rule_ids.contains(&"pin:downgrade".to_string()),
+        "{:?}",
+        cold.rule_ids
+    );
+    assert_eq!(
+        super::log::switch_reason(None, &[], &cold.rule_ids),
+        "switch:cold"
+    );
+}
+
+#[test]
+fn a_compaction_lets_the_episode_move_to_a_cheaper_model_mid_turn() {
+    let (reg, profiles) = fleet();
+    let table = top_first("grok-4.3");
+    let mut i = ask("grok-4.7");
+    i.episode_model = Some("grok-4.7");
+    i.ctx_tokens = 6_000;
+    let kept = Router::choose(&i, &reg, &profiles, &table, NOW);
+    assert_eq!(kept.model, "grok-4.7");
+    i.switch_free = Some(super::switch_cost::SwitchFree::Compacted);
+    let moved = Router::choose(&i, &reg, &profiles, &table, NOW);
+    assert_eq!(moved.model, "grok-4.3");
+    assert!(
+        moved.rule_ids.contains(&"switch:compacted".to_string())
+            && !moved.rule_ids.contains(&"episode:keep".to_string())
+            && !moved.rule_ids.iter().any(|r| r.starts_with("pin:")),
+        "{:?}",
+        moved.rule_ids
+    );
+    // A free switch never trades down to a pricier model: with the pricier
+    // one on top of the table, the episode keeps the cheaper model it has.
+    let pricier = top_first("grok-4.7");
+    i.episode_model = Some("grok-4.3");
+    let stays = Router::choose(&i, &reg, &profiles, &pricier, NOW);
+    assert_eq!(stays.model, "grok-4.3");
+    assert!(
+        stays.rule_ids.contains(&"episode:keep".to_string()),
+        "{:?}",
+        stays.rule_ids
+    );
+}
+
+#[test]
 fn a_chat_pin_counts_its_typed_turns_and_follows_the_latest_model() {
     let key = "pin-count-chat";
     assert_eq!(live::session_model(key), None);

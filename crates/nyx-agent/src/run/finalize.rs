@@ -674,6 +674,7 @@ fn run_edit_verification(
             &ran_args,
             !lint_out.failed,
             &lint_out.text,
+            lint_out.error_kind,
         ));
         if lint_out.failed {
             // Lint failures share MAX_ATTEMPTS with the test step.
@@ -786,6 +787,7 @@ fn run_edit_verification(
             &ran_args,
             !verify_out.failed,
             &verify_out.text,
+            verify_out.error_kind,
         ));
         let outcome =
             state

@@ -208,6 +208,7 @@ impl DesktopOps for Desk {
             image_data_url: self.image.clone(),
             failed: self.failed,
             mcp_app: None,
+            ..Default::default()
         }
     }
 }

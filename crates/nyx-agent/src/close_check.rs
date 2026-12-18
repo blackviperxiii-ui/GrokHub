@@ -712,8 +712,7 @@ mod tests {
             "run_terminal_command",
             &serde_json::json!({ "command": command }).to_string(),
             ok,
-            output,
-        )
+            output, None)
     }
 
     #[test]
@@ -723,8 +722,7 @@ mod tests {
                 "search_replace",
                 r#"{"file_path":"src/handler.rs","old_string":"a","new_string":"b"}"#,
                 true,
-                "ok",
-            ),
+                "ok", None),
             shell("git status", true, "exit 0\nnothing to commit"),
             shell(
                 "cargo test -p app",
@@ -890,7 +888,7 @@ mod tests {
     }
 
     fn ran(name: &str, args: serde_json::Value, ok: bool, output: &str) -> Ran {
-        Ran::new(name, &args.to_string(), ok, output)
+        Ran::new(name, &args.to_string(), ok, output, None)
     }
 
     fn work(ran: &[Ran], written: &[String]) -> String {

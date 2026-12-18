@@ -129,7 +129,8 @@ impl DesktopOps for Fixture {
                 image_data_url: Some(format!("data:image/png;base64,FRAME{n}")),
                 failed: false,
                 mcp_app: None,
-            };
+            ..Default::default()
+        };
         }
         ToolOutput::ok(format!("{name} ok"))
     }

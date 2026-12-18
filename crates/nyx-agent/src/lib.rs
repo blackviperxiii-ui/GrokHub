@@ -236,9 +236,9 @@ pub use session::{
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
     list_sessions, load_session, local_title, merge_history, message_pairs, reaction_rows,
     record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
-    session_intact, shown_pairs, transcript_pairs, turn_routes, usage_label, user_lines, Forget,
-    Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo, TurnOrigin, TurnThought, UserKind,
-    UserLine, FORGET_BUSY,
+    session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
+    usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
+    TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
@@ -288,7 +288,8 @@ pub use tools::{
     generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
     tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
-    ImagineApi, ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings,
+    ImagineApi, ImagineSource, ToolErrorKind, ToolOutput, ToolSet, WebSearchBackend,
+    WebSearchSettings,
     CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE,
     TOOL_SET_OUTSIDE, WEB_SEARCH_BACKENDS,
 };
