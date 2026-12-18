@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { codeTestPlan, codeTestRun, getQueue, type CodeTestResult, type Review } from "../../api";
+import { codeTestPlan, codeTestRun, getQueue, type CodeTestResult, type Queue, type Review } from "../../api";
+import { errorText } from "../../errorText";
 
 export type ChatAction = "changes" | "review" | "test" | "ship";
 
@@ -37,11 +38,22 @@ export function failingTests(output: string): string[] {
 
 export type Run<T> = { state: "running" } | { state: "done"; value: T } | { state: "failed"; error: string };
 
-const runs = new Map<string, Run<unknown>>();
+/** A run's work. It gets a signal that aborts once no card shows the run;
+ * work that can't stop ignores it and keeps its outcome for the next card. */
+export type RunStart<T> = (signal: AbortSignal) => Promise<T>;
+
+interface Entry {
+  run: Run<unknown>;
+  start: RunStart<unknown>;
+  abort: AbortController;
+  /** Cards that show this run now. */
+  users: number;
+}
+
+const runs = new Map<string, Entry>();
 const listeners = new Set<() => void>();
 
-function set(key: string, run: Run<unknown>) {
-  runs.set(key, run);
+function notify() {
   for (const l of listeners) l();
 }
 
@@ -50,22 +62,59 @@ function subscribe(l: () => void) {
   return () => listeners.delete(l);
 }
 
-function begin<T>(key: string, start: () => Promise<T>) {
-  if (runs.has(key)) return;
-  set(key, { state: "running" });
-  start().then(
-    (value) => set(key, { state: "done", value }),
-    (err) => set(key, { state: "failed", error: err instanceof Error ? err.message : String(err) }),
+function launch(key: string, start: RunStart<unknown>, users: number) {
+  const entry: Entry = { run: { state: "running" }, start, abort: new AbortController(), users };
+  runs.set(key, entry);
+  notify();
+  const { signal } = entry.abort;
+  start(signal).then(
+    (value) => settle(key, entry, { state: "done", value }),
+    (err) => {
+      if (!signal.aborted || err !== signal.reason) {
+        settle(key, entry, { state: "failed", error: errorText(err) });
+        return;
+      }
+      if (runs.get(key) !== entry) return;
+      if (entry.users > 0) launch(key, start, entry.users);
+      else runs.delete(key);
+    },
   );
+}
+
+function settle(key: string, entry: Entry, run: Run<unknown>) {
+  if (runs.get(key) !== entry) return;
+  entry.run = run;
+  notify();
+}
+
+function hold<T>(key: string, start: RunStart<T>) {
+  const entry = runs.get(key);
+  if (entry) entry.users += 1;
+  else launch(key, start, 1);
+  return () => {
+    const now = runs.get(key);
+    if (!now) return;
+    now.users -= 1;
+    if (now.users === 0 && now.run.state === "running") now.abort.abort();
+  };
+}
+
+/** Starts a failed run again, for its Retry button. */
+export function retryRun(key: string) {
+  const entry = runs.get(key);
+  if (entry?.run.state === "failed") launch(key, entry.start, entry.users);
 }
 
 const RUNNING: Run<never> = { state: "running" };
 
 /** Starts `start` once per key and keeps its outcome, so a card that scrolls
- * out and back shows the same run instead of starting another. */
-export function useRunOnce<T>(key: string, start: () => Promise<T>): Run<T> {
-  useEffect(() => begin(key, start), [key, start]);
-  return useSyncExternalStore(subscribe, () => (runs.get(key) as Run<T> | undefined) ?? RUNNING);
+ * out and back shows the same run instead of starting another. Once no card
+ * shows a run that is still going, its signal aborts; a run that stops for
+ * it is dropped and starts again when a card shows it. Pass a `start` that
+ * keeps its identity (useCallback), or each render holds the run anew. */
+export function useRunOnce<T>(key: string, start: RunStart<T>): Run<T> {
+  useEffect(() => hold(key, start), [key, start]);
+  return useSyncExternalStore(subscribe, () => (runs.get(key)?.run as Run<T> | undefined) ?? RUNNING);
 }
 
 export const NO_TEST_COMMAND = "This project has no test command I can find.";
@@ -79,15 +128,89 @@ export async function runTests(conversationId: string): Promise<CodeTestResult> 
 export const REVIEW_POLL_MS = 4000;
 export const REVIEW_WAIT_MS = 20 * 60 * 1000;
 export const REVIEW_TIMED_OUT = "No review came back in 20 minutes.";
+export const REVIEW_STOPPED = "The chat stopped before a helper wrote the review.";
+/** Polls in a row that fail before the wait gives up. */
+export const REVIEW_FAILS_IN_A_ROW = 3;
+/** Polls in a row with nothing running before the wait gives up: after the
+ * review's turn was seen running, and when it never was. */
+export const REVIEW_IDLE_AFTER_TURN = 2;
+export const REVIEW_IDLE_NEVER_STARTED = 15;
 
-/** Waits for a review written after `since`. */
-export async function awaitReview(conversationId: string, since: number): Promise<Review> {
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      resolve();
+    };
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/** Resolves at once when the page shows, else when it shows again. */
+function whenShown(signal: AbortSignal): Promise<void> {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const shown = () => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", shown);
+      signal.removeEventListener("abort", stop);
+      resolve();
+    };
+    const stop = () => {
+      document.removeEventListener("visibilitychange", shown);
+      reject(signal.reason);
+    };
+    document.addEventListener("visibilitychange", shown);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/** Waits for a review written after `since`. It polls only while the page
+ * shows and stops when `signal` aborts. A review error the first poll saw is
+ * the last review's, so it doesn't end the wait; a new one, or a poll that
+ * fails, ends it only after REVIEW_FAILS_IN_A_ROW in a row. */
+export async function awaitReview(conversationId: string, since: number, signal: AbortSignal): Promise<Review> {
   const end = Date.now() + REVIEW_WAIT_MS;
+  let stale: string | undefined;
+  let first = true;
+  let fails = 0;
+  let lastError = "";
+  let seenTurn = false;
+  let idle = 0;
   for (;;) {
-    const queue = await getQueue(conversationId);
-    if (queue.review && queue.review.atMs >= since) return queue.review;
-    if (queue.reviewError) throw new Error(queue.reviewError);
+    await whenShown(signal);
+    let queue: Queue | null = null;
+    try {
+      queue = await getQueue(conversationId);
+    } catch (err) {
+      lastError = errorText(err);
+    }
+    signal.throwIfAborted();
+    if (queue?.review && queue.review.atMs >= since) return queue.review;
+    if (queue && first) stale = queue.reviewError;
+    if (queue) first = false;
+    const error = !queue ? lastError : queue.reviewError && queue.reviewError !== stale ? queue.reviewError : "";
+    if (error) {
+      lastError = error;
+      fails += 1;
+      if (fails >= REVIEW_FAILS_IN_A_ROW) throw new Error(lastError);
+    } else {
+      fails = 0;
+    }
+    if (queue) {
+      const running = !!queue.working || queue.tasks.some((t) => t.live);
+      seenTurn ||= running;
+      idle = running ? 0 : idle + 1;
+      if (idle >= (seenTurn ? REVIEW_IDLE_AFTER_TURN : REVIEW_IDLE_NEVER_STARTED)) throw new Error(REVIEW_STOPPED);
+    }
     if (Date.now() >= end) throw new Error(REVIEW_TIMED_OUT);
-    await new Promise((r) => setTimeout(r, REVIEW_POLL_MS));
+    await sleep(REVIEW_POLL_MS, signal);
   }
 }

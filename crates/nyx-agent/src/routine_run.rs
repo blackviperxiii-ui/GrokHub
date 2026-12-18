@@ -543,8 +543,46 @@ impl Runner<'_> {
     /// One gated call through the native dispatch.
     fn call(&self, step: &str, tool: &str, arguments: &str) -> Result<StepOut, Fail> {
         self.cleared(step, tool, arguments).map_err(Fail::Refused)?;
-        self.dispatch(tool, arguments, self.next_checks_exit(step))
-            .map_err(Fail::Broke)
+        let exit_ok = self.next_checks_exit(step);
+        match self.session {
+            Some(session) if crate::harness::holds_send(tool, arguments) => {
+                self.send_once(session, tool, arguments, exit_ok)
+            }
+            _ => self.dispatch(tool, arguments, exit_ok).map_err(Fail::Broke),
+        }
+    }
+
+    /// A send step run in a chat goes out once: a re-run of the routine
+    /// in that chat gets the earlier outcome instead of a second message.
+    fn send_once(
+        &self,
+        session: &str,
+        tool: &str,
+        arguments: &str,
+        exit_ok: bool,
+    ) -> Result<StepOut, Fail> {
+        use crate::harness::side_effects::{self, Start};
+        let config_dir = crate::perm::config_dir();
+        let scope = side_effects::scope_of(&config_dir, session);
+        let key = side_effects::action_key(&scope, tool, arguments);
+        let claim = match side_effects::start(&config_dir, &key, tool, false) {
+            Start::Go(claim) => claim,
+            Start::Done(text) => {
+                return Ok(StepOut {
+                    stdout: text,
+                    ..StepOut::default()
+                })
+            }
+            Start::Blocked(text) => return Err(Fail::Refused(text)),
+        };
+        claim.dispatched();
+        let wire = side_effects::wire_key(claim.key());
+        let out = crate::mcp::idem::pinned(&wire, || self.dispatch(tool, arguments, exit_ok));
+        claim.ended(match &out {
+            Ok(_) => side_effects::Ended::Sent,
+            Err(text) => side_effects::ended_from(true, false, text),
+        });
+        out.map_err(Fail::Broke)
     }
 
     /// The gate's answer for one call; a soft step runs on `approve`.

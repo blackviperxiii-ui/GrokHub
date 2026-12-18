@@ -1,10 +1,17 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as appApi from "../../api";
 import * as api from "./api";
 import { ChatActionBar, ChatActionCard, NO_CHANGES, type ChatActionItem } from "./ChatActions";
-import { chatActionOf, failingTests, NO_TEST_COMMAND } from "./actions";
+import {
+  awaitReview,
+  chatActionOf,
+  failingTests,
+  NO_TEST_COMMAND,
+  REVIEW_POLL_MS,
+  REVIEW_STOPPED,
+} from "./actions";
 
 vi.mock("./api", () => ({
   chatTurnMark: vi.fn(),
@@ -55,6 +62,22 @@ const shipBase: appApi.ShipStatus = {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const REVIEW: appApi.Review = {
+  findings: [{ severity: "high", text: "The greeting is wrong." }],
+  blockers: 1,
+  atMs: 2000,
+  planGiven: false,
+  tree: "t1",
+};
+
+function queue(extra: Partial<appApi.Queue> = {}): appApi.Queue {
+  return { todos: [], tasks: [], working: true, ...extra };
+}
 
 describe("chatActionOf", () => {
   it("takes only the four words typed alone", () => {
@@ -134,6 +157,23 @@ describe("Changes", () => {
     expect(api.chatTurnDiff).toHaveBeenCalledWith(CHAT, "a.txt");
     expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
   });
+
+  it("drops a file's shown diff once it is kept", async () => {
+    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+      files: [{ path: "a.txt", status: "modified", staged: false }],
+      more: false,
+      base: null,
+    });
+    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    vi.mocked(api.chatTurnKeep).mockResolvedValue();
+    render(<ChatActionCard item={card("changes")} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Show" }));
+    expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(api.chatTurnKeep).toHaveBeenCalledWith(CHAT, "a.txt");
+    expect(await screen.findByRole("button", { name: "Show" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+  });
 });
 
 describe("Test", () => {
@@ -158,21 +198,103 @@ describe("Test", () => {
     expect(await screen.findByText(NO_TEST_COMMAND)).toBeInTheDocument();
     expect(appApi.codeTestRun).not.toHaveBeenCalled();
   });
+
+  it("shows a failed run in plain words and runs it again on Retry", async () => {
+    vi.mocked(appApi.codeTestPlan)
+      .mockRejectedValueOnce({ message: "Error: the project folder is gone" })
+      .mockResolvedValueOnce({ command: "cargo test", remembered: null });
+    vi.mocked(appApi.codeTestRun).mockResolvedValue({
+      command: "cargo test",
+      exit: 0,
+      output: "",
+      cut: false,
+      changedFiles: false,
+    });
+    render(<ChatActionCard item={card("test")} />);
+    expect(await screen.findByText("the project folder is gone")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("All tests passed.")).toBeInTheDocument();
+    expect(appApi.codeTestPlan).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("Review", () => {
+  it("stops polling once the card unmounts", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue());
+    const view = render(<ChatActionCard item={card("review", 1000)} />);
+    await act(() => vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 2));
+    expect(appApi.getQueue).toHaveBeenCalledTimes(3);
+    view.unmount();
+    await act(() => vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 10));
+    expect(appApi.getQueue).toHaveBeenCalledTimes(3);
+  });
+
+  it("waits through the last review's error and shows the new review", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appApi.getQueue)
+      .mockResolvedValueOnce(queue({ reviewError: "review.json: EOF while parsing" }))
+      .mockResolvedValueOnce(queue({ reviewError: "review.json: EOF while parsing" }))
+      .mockResolvedValueOnce(queue({ reviewError: "review.json: EOF while parsing" }))
+      .mockResolvedValue(queue({ review: REVIEW }));
+    const review = awaitReview(CHAT, 1000, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 3);
+    await expect(review).resolves.toEqual(REVIEW);
+  });
+
+  it("rides out a failed poll and fails only when polls keep failing", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appApi.getQueue)
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(queue())
+      .mockRejectedValue(new Error("Error: the chat's folder can't be read"));
+    const review = awaitReview(CHAT, 1000, new AbortController().signal);
+    const outcome = expect(review).rejects.toThrow("the chat's folder can't be read");
+    await vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 4);
+    await outcome;
+    expect(appApi.getQueue).toHaveBeenCalledTimes(5);
+  });
+
+  it("gives up when the chat stops before a review is written", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appApi.getQueue)
+      .mockResolvedValueOnce(queue())
+      .mockResolvedValue(queue({ working: false }));
+    const review = awaitReview(CHAT, 1000, new AbortController().signal);
+    const outcome = expect(review).rejects.toThrow(REVIEW_STOPPED);
+    await vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 2);
+    await outcome;
+  });
+
+  it("does not poll while the page is hidden", async () => {
+    vi.useFakeTimers();
+    let state: DocumentVisibilityState = "hidden";
+    const spy = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => state);
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue({ review: REVIEW }));
+    const review = awaitReview(CHAT, 1000, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 5);
+    expect(appApi.getQueue).not.toHaveBeenCalled();
+    state = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await expect(review).resolves.toEqual(REVIEW);
+    spy.mockRestore();
+  });
+
+  it("stops at once when aborted", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue());
+    const abort = new AbortController();
+    const review = awaitReview(CHAT, 1000, abort.signal);
+    const outcome = expect(review).rejects.toHaveProperty("name", "AbortError");
+    await vi.advanceTimersByTimeAsync(0);
+    abort.abort();
+    await outcome;
+    await vi.advanceTimersByTimeAsync(REVIEW_POLL_MS * 5);
+    expect(appApi.getQueue).toHaveBeenCalledTimes(1);
+  });
+
   it("shows the findings of a review written after it was asked for", async () => {
-    vi.mocked(appApi.getQueue).mockResolvedValue({
-      todos: [],
-      tasks: [],
-      review: {
-        findings: [{ severity: "high", text: "The greeting is wrong." }],
-        blockers: 1,
-        atMs: 2000,
-        planGiven: false,
-        tree: "t1",
-      },
-    } as appApi.Queue);
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue({ review: REVIEW }));
     render(<ChatActionCard item={card("review", 1000)} />);
     expect(await screen.findByText("1 blocker to fix before shipping.")).toBeInTheDocument();
     expect(screen.getByText("Blocker")).toBeInTheDocument();

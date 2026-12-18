@@ -1,0 +1,1 @@
+- Audit: local runtime measured on an RX 9070 XT (swap time, ROCm decode, router mode, planned against actual VRAM, governor) in docs/audits/local-runtime-measured-2026-12.md. No code change.

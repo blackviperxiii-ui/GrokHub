@@ -1,0 +1,1 @@
+- Chat: Review stops checking once its card is gone or the window is hidden, waits through the last review's error instead of failing on it, and rides out a single failed check. Failed Review and Test cards now show a plain reason with a Retry button, and Keep or Undo clears a file's shown diff.
