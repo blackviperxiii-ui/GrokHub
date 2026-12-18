@@ -553,11 +553,9 @@ mod tests {
         let mid = ids.iter().position(|i| *i == MID).unwrap();
         assert_eq!(ids[mid + 1], MID_DRAFT, "{ids:?}");
         assert_eq!(ids.iter().filter(|i| **i == MID_DRAFT).count(), 1);
-        // The shared Qwen3.5 0.8B drafter only pairs with Flash-Next, which
-        // needs more memory than this PC has — so Download all omits it.
-        let shared = "qwen3.5-0.8b-heretic-drafter-q4_k_m";
-        assert_eq!(ids.iter().filter(|i| **i == shared).count(), 0, "{ids:?}");
+        // Flash-Next and its shared Qwen3.5 0.8B drafter are curated out.
         assert!(!ids.contains(&"qwen3.8-flash-next-abliterated-iq4_xs"));
+        assert!(!ids.contains(&"qwen3.5-0.8b-heretic-drafter-q4_k_m"));
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -726,9 +724,9 @@ mod tests {
             .any(|r| r.model.id == "qwen4-35b-a3b-uncensored-q4_k_m"));
         assert!(rows.iter().all(|r| r.model.id != "qwen4-35b-a3b-q4_k_m"));
 
-        let flash = ls::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
+        let hermes = ls::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs").unwrap();
         let err = row_error(
-            flash,
+            hermes,
             &Outcome::Unsafe {
                 why: "This model's chat template has invisible or zero-width text.".into(),
                 snippet: Some("...[U+200B]...".into()),
@@ -740,8 +738,8 @@ mod tests {
         assert!(!err.message.contains("Blocked:"));
         assert_eq!(err.snippet.as_deref(), Some("...[U+200B]..."));
 
-        let alt = suggested_alternative_for(flash, &rows, &[flash.id]).unwrap();
-        assert_ne!(alt.id, flash.id);
+        let alt = suggested_alternative_for(hermes, &rows, &[hermes.id]).unwrap();
+        assert_ne!(alt.id, hermes.id);
 
         // Official Qwen4 stock was curated out; Uncensored has no verified twin.
         let uncensored_qwen4 = ls::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();

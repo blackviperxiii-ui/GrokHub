@@ -1337,7 +1337,7 @@ mod tests {
         let ids = |v: Vec<&'static LocalModel>| v.iter().map(|m| m.id).collect::<Vec<_>>();
         let pick = |id: &str| ls::model_by_id(id).unwrap();
         let asked = vec![
-            pick("qwen3.8-flash-next-abliterated-iq4_xs"),
+            pick("qwen4-35b-a3b-uncensored-q4_k_m"),
             pick("gemma-4-e4b-it-abliterated-q4_k"),
             pick("z-image-turbo-q4_k"),
         ];
@@ -1345,8 +1345,8 @@ mod tests {
         assert_eq!(
             ids(with_drafters(asked.clone(), none_on_disk)),
             [
-                "qwen3.8-flash-next-abliterated-iq4_xs",
-                "qwen3.5-0.8b-heretic-drafter-q4_k_m",
+                "qwen4-35b-a3b-uncensored-q4_k_m",
+                "qwen4-35b-a3b-mtp",
                 "gemma-4-e4b-it-abliterated-q4_k",
                 "gemma-4-e4b-it-abliterated-mtp",
                 "z-image-turbo-q4_k"
@@ -1355,7 +1355,7 @@ mod tests {
         assert_eq!(
             ids(with_drafters(asked, |_| None)),
             [
-                "qwen3.8-flash-next-abliterated-iq4_xs",
+                "qwen4-35b-a3b-uncensored-q4_k_m",
                 "gemma-4-e4b-it-abliterated-q4_k",
                 "z-image-turbo-q4_k"
             ]

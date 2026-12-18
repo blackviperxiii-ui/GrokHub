@@ -1740,11 +1740,11 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     )
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
-    // A tiny added file can beat a slow catalog download on merit.
-    // Flash-Next is capable but slow (tok_s ~20); E4B wins on quality×speed^0.75.
-    let slow = nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
-        .expect("slow catalog model");
-    let fast = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k")
+    // A tiny added file can beat a slower catalog download on merit.
+    // Hermes is capable but slower than Bolt on catalog tok/s estimates.
+    let slow = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs")
+        .expect("slower catalog model");
+    let fast = nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
         .expect("fast capable catalog model");
     let slow_path = models.join(slow.file);
     std::fs::write(&slow_path, vec![0u8; 64]).unwrap();

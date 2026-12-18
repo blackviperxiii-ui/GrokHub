@@ -542,12 +542,6 @@ fn a_pair_needs_the_model_and_its_drafter_when_it_launches_with_it() {
     assert_eq!((pair_mb(e4b, false), pair_mb(e4b, true)), (5_868, 6_288));
     let e2b = m("gemma-4-e2b-it-abliterated-q4_k");
     assert_eq!((pair_mb(e2b, false), pair_mb(e2b, true)), (3_888, 4_307));
-    // The shared Qwen 3.5 0.8B drafter adds its 953 MB to Flash-Next.
-    let flash = m("qwen3.8-flash-next-abliterated-iq4_xs");
-    assert_eq!(
-        pair_mb(flash, true),
-        flash.run_mb + m("qwen3.5-0.8b-heretic-drafter-q4_k_m").run_mb
-    );
     // Qwen4 Uncensored's MTP heads add their run_mb.
     let q4u = m("qwen4-35b-a3b-uncensored-q4_k_m");
     assert_eq!(
@@ -756,13 +750,8 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
     assert!(!old_engine.supports(DraftKind::Mtp));
 }
 
-/// Every curated Chat-tab model (12 chat + 2 big): its draft model, or why not.
+/// Every curated Chat-tab model (12 chat + 1 big): its draft model, or why not.
 const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
-    (
-        "qwen3.8-flash-next-abliterated-iq4_xs",
-        "qwen3.5",
-        Ok("qwen3.5-0.8b-heretic-drafter-q4_k_m"),
-    ),
     (
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "qwen3.5",
@@ -834,7 +823,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 14);
+    assert_eq!(chat.len(), 13);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {
@@ -856,7 +845,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 10);
+    assert_eq!(pairs().len(), 9);
 }
 
 #[test]
@@ -888,10 +877,8 @@ fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason()
         compatible(q4u, m("gemma-4-e2b-it-abliterated-mtp")),
         Err(Mismatch::OtherVocab)
     );
-    assert_eq!(
-        compatible(q4u, m("qwen3.5-0.8b-heretic-drafter-q4_k_m")),
-        Ok(())
-    );
+    // Shared Qwen3.5 Simple drafter was removed with Flash-Next; MTP remains.
+    assert!(local_setup::model_by_id("qwen3.5-0.8b-heretic-drafter-q4_k_m").is_none());
 }
 
 #[test]
@@ -909,7 +896,7 @@ fn a_catalog_row_without_a_drafter_gets_the_best_compatible_one() {
         rows[hermes].drafter,
         Some("qwen3-0.6b-heretic-drafter-q4_k_m")
     );
-    // Its own heads beat the shared Qwen3.5 Simple drafter.
+    // Its own MTP heads are the only remaining Qwen3.5 drafter.
     assert_eq!(rows[uncensored].drafter, Some("qwen4-35b-a3b-mtp"));
     assert_eq!(rows[muse].drafter, None);
     // A row with no vocabulary drafts with nothing.

@@ -2451,42 +2451,29 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
 }
 
 #[test]
-fn sharded_catalog_for_with_own_and_on_disk_require_complete_shards() {
-    let dir = crate::harness::test_dir("swap-sharded-complete");
-    let m_qwen4 =
-        nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").unwrap();
-    let s1 = dir.join(m_qwen4.shards[0].file);
-
-    assert_eq!(catalog_for(&s1).map(|m| m.id), Some(m_qwen4.id));
-
-    // Only shard 1 present: neither on_disk nor with_own may treat it as ready.
-    std::fs::File::create(&s1)
-        .unwrap()
-        .set_len(m_qwen4.shards[0].bytes)
-        .unwrap();
-    assert!(
-        on_disk(std::slice::from_ref(&dir)).is_empty(),
-        "incomplete sharded download must not enter on_disk"
+fn removed_flash_next_shards_no_longer_match_catalog_for() {
+    let dir = crate::harness::test_dir("swap-flash-next-gone");
+    // Former catalog shard names must not map to a row after curation.
+    let orphan = dir.join(
+        "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf",
     );
+    std::fs::File::create(&orphan).unwrap().set_len(64).unwrap();
+    assert_eq!(catalog_for(&orphan).map(|m| m.id), None);
     assert!(
-        with_own(Vec::new(), std::slice::from_ref(&s1)).is_empty(),
-        "with_own must reject shard 1 when continuation shards are missing"
+        with_own(Vec::new(), std::slice::from_ref(&orphan)).is_empty(),
+        "orphaned Flash-Next shards stay out of the catalog Auto pool"
     );
 
-    // All shards present with exact catalog byte lengths: both on_disk and with_own accept it.
-    for s in &m_qwen4.shards[1..] {
-        std::fs::File::create(dir.join(s.file))
-            .unwrap()
-            .set_len(s.bytes)
-            .unwrap();
-    }
+    // A remaining single-file Big row still joins on_disk / with_own when complete.
+    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    let path = nyx_core::model_download::final_path(&dir, m);
+    std::fs::write(&path, b"gguf").unwrap();
     let found = on_disk(std::slice::from_ref(&dir));
     assert_eq!(found.len(), 1);
-    assert_eq!((found[0].0.id, &found[0].1), (m_qwen4.id, &s1));
-
-    let own = with_own(Vec::new(), std::slice::from_ref(&s1));
+    assert_eq!((found[0].0.id, &found[0].1), (m.id, &path));
+    let own = with_own(Vec::new(), std::slice::from_ref(&path));
     assert_eq!(own.len(), 1);
-    assert_eq!((own[0].0.id, &own[0].1), (m_qwen4.id, &s1));
+    assert_eq!((own[0].0.id, &own[0].1), (m.id, &path));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
