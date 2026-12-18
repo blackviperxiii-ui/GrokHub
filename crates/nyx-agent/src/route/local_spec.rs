@@ -91,6 +91,67 @@ pub fn fits(
     (experts_fit && on_gpu + own_need_mb(drafter, a) + proj_mb <= gpu).then_some(true)
 }
 
+/// MTP uses the engine's separate draft KV cache, which defaults to F16
+/// even when the target cache is quantized. Embedded heads already counted
+/// in the target file still need their own cache and compute buffer.
+pub(crate) fn mtp_need_mb(target: &GgufMeta, draft: Option<&GgufMeta>, ctx: u32, seqs: u32) -> u64 {
+    let fallback = GgufMeta {
+        block_count: target.nextn_layers.max(1),
+        file_mb: draft.map_or(0, |d| d.file_mb),
+        sliding_window: 0,
+        swa_pattern: Vec::new(),
+        kv_heads: Vec::new(),
+        full_attention_interval: 0,
+        ..target.clone()
+    };
+    let meta = draft
+        .filter(|d| d.block_count > 0 && d.kv_width() > 0)
+        .unwrap_or(&fallback);
+    let cells = autoconfig::swa_cells(meta.sliding_window, seqs, ctx);
+    let cache_mb = meta
+        .kv_values(u64::from(ctx), cells)
+        .saturating_mul(2)
+        .div_ceil(1024 * 1024);
+    meta.file_mb
+        .saturating_add(cache_mb)
+        .saturating_add(autoconfig::overhead_mb(ctx))
+}
+
+/// MTP may run in RAM with an explicitly CPU-only launch, or next to
+/// the whole GPU target (CPU experts separately accounted for). A dedicated
+/// GPU needs known free dedicated memory; shared-only iGPUs cannot provide
+/// that proof. Apple's unified physical pool remains supported.
+fn mtp_fits(l: &Launch, draft: Option<&GgufMeta>) -> Option<bool> {
+    let a = l.args;
+    let extra = mtp_need_mb(l.meta, draft, a.ctx, a.run.seqs());
+    let projector = a.projector.as_ref().map_or(0, |v| v.mb);
+    // Only an explicitly CPU plan may use RAM drafting. If reserving a
+    // drafter drove a GPU plan to zero layers, refuse the pair so the caller
+    // re-plans the target alone rather than moving it silently to the CPU.
+    let cpu = a.cpu_only || a.backend == nyx_core::local_profile::Backend::Cpu;
+    if cpu {
+        let (_, ram) =
+            autoconfig::budgets(l.profile, nyx_core::local_profile::Backend::Cpu, l.state);
+        return (own_need_mb(l.meta, a)
+            .saturating_add(extra)
+            .saturating_add(projector)
+            <= ram)
+            .then_some(false);
+    }
+    let devices = l.profile.device_plan();
+    if devices.gpus.is_empty()
+        || (!devices.unified() && devices.gpus.iter().any(|g| g.free_vram_mb.is_none()))
+        || a.ngl < a.all_layers
+        || a.fallback_offload.is_some_and(|(n, _)| n < a.all_layers)
+    {
+        return None;
+    }
+    let (gpu, ram) = autoconfig::budgets(l.profile, a.backend, l.state);
+    let (on_gpu, in_ram) = autoconfig::launch_need_mb(l.meta, a);
+    let experts_fit = (a.n_cpu_moe.is_none() && !a.fit) || in_ram <= ram;
+    (experts_fit && on_gpu.saturating_add(extra).saturating_add(projector) <= gpu).then_some(true)
+}
+
 /// One launch's draft plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -275,6 +336,11 @@ pub enum Pairing {
 }
 
 impl Pairing {
+    /// Whether the candidate uses the engine's MTP cache and buffers.
+    pub(crate) fn is_mtp(&self) -> bool {
+        matches!(self, Pairing::Paired(p) if p.cand.kind == DraftKind::Mtp)
+    }
+
     /// The drafter file's header, which the launch must leave room for.
     /// `None` alone or for MTP heads inside the model.
     pub fn reserve(&self) -> Option<&GgufMeta> {
@@ -354,7 +420,9 @@ pub fn pairing(
     let live_off = forced.is_none() && stored.is_some_and(|v| !v.keep && v.retest_at.is_some());
     let decision = ld::decide(Check {
         // A drafter file also needs the flag that loads it.
-        engine_ok: flags.supports(c.kind) && (c.file.is_none() || flags.model.is_some()),
+        engine_ok: flags.supports(c.kind)
+            && (c.file.is_none()
+                || (flags.model.is_some() && (c.kind != DraftKind::Mtp || flags.ngl.is_some()))),
         tokenizer_ok,
         fits: true,
         verdict,
@@ -409,9 +477,13 @@ pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
         Pairing::Paired(p) => p,
     };
     let args = l.args;
-    let on_gpu = match &p.cand.meta {
-        None => Some(args.ngl > 0),
-        Some(m) => fits(l.profile, l.meta, args, l.state, m),
+    let on_gpu = if p.cand.kind == DraftKind::Mtp {
+        mtp_fits(l, p.cand.meta.as_ref())
+    } else {
+        match &p.cand.meta {
+            None => Some(args.ngl > 0),
+            Some(m) => fits(l.profile, l.meta, args, l.state, m),
+        }
     };
     let decision = ld::decide(Check {
         engine_ok: true,

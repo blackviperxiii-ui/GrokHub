@@ -981,3 +981,81 @@ fn a_verdict_from_another_engine_build_is_not_trusted() {
     assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
     assert!(verdict_device("NVIDIA GeForce RTX", &rig.dir).starts_with("NVIDIA GeForce RTX|b"));
 }
+
+#[test]
+fn mtp_gpu_headroom_counts_f16_cache_even_when_target_uses_quantized_kv() {
+    // A dedicated GPU launch must reserve the drafter's actual default F16
+    // cache, not the smaller cache of the target model.
+    let mut rig = Rig::new("mtp-dedicated-budget", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let drafter = GgufMeta {
+        block_count: 1,
+        file_mb: 816,
+        ..gemma_12b(None)
+    };
+    rig.a.ctx = 4096;
+    rig.a.kv = KvType::Q4;
+    rig.a.run = autoconfig::run_with_slots(1);
+    let f16 = mtp_need_mb(&rig.meta, Some(&drafter), 4096, 1);
+    assert_eq!(f16, 816 + 32 + autoconfig::overhead_mb(4096));
+    let quantized = own_need_mb(&drafter, &rig.a);
+    assert!(quantized < f16);
+    let on_gpu = autoconfig::launch_need_mb(&rig.meta, &rig.a).0;
+    let make = |p: &LocalProfile, a: &LaunchArgs| {
+        mtp_fits(
+            &Launch {
+                flags: &rig.flags,
+                model: &rig.model,
+                meta: &rig.meta,
+                profile: p,
+                state: GovState::Normal,
+                args: a,
+                tune_dir: &rig.dir,
+                device: "gpu",
+            },
+            Some(&drafter),
+        )
+    };
+    // Actual OS headroom falls between the underestimated Q4 and F16 costs.
+    let mid = on_gpu + quantized + (f16 - quantized) / 2;
+    let mut p = rig.p.clone();
+    p.gpus[0].free_vram_mb = Some(mid * 100 / 80);
+    assert_eq!(
+        fits(&p, &rig.meta, &rig.a, GovState::Normal, &drafter),
+        Some(true)
+    );
+    assert_eq!(make(&p, &rig.a), None);
+    p.gpus[0].free_vram_mb = Some((on_gpu + f16).div_ceil(4) * 5);
+    assert_eq!(make(&p, &rig.a), Some(true));
+    // A missing dedicated reading is not a guarantee; CPU-only remains legal.
+    p.gpus[0].free_vram_mb = None;
+    assert_eq!(make(&p, &rig.a), None);
+    let cpu = autoconfig::on_cpu(&rig.a);
+    assert_eq!(make(&p, &cpu), Some(false));
+    p.free_ram_mb = Some(1_000);
+    assert_eq!(make(&p, &cpu), None);
+}
+
+#[test]
+fn mtp_embedded_heads_need_gpu_room_and_cannot_be_forced_on_a_split_target() {
+    let mut rig = Rig::new("mtp-embedded-room", G12B_FILE, None);
+    rig.meta.nextn_layers = 1;
+    rig.a.ctx = 4096;
+    rig.a.kv = KvType::Q8;
+    rig.a.run = autoconfig::run_with_slots(1);
+    let need = autoconfig::launch_need_mb(&rig.meta, &rig.a).0;
+    // Leave room for the target but not the extra MTP cache and buffer.
+    rig.p.gpus[0].free_vram_mb = Some(need.div_ceil(4) * 5);
+    set_force(Some(true));
+    let blocked = rig.plan(GovState::Normal);
+    set_force(None);
+    assert_eq!(blocked.decision, Decision::Off(DRAFT_NO_ROOM));
+    assert!(blocked.draft.is_none());
+    rig.p.gpus[0].free_vram_mb = Some(23_000);
+    assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
+    rig.a.ngl -= 1;
+    rig.a.placement = Placement::Split;
+    assert_eq!(
+        rig.plan(GovState::Normal).decision,
+        Decision::Off(DRAFT_NO_ROOM)
+    );
+}
