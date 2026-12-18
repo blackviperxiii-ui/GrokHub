@@ -13970,7 +13970,7 @@ fn the_judges_tokens_count_in_the_runs_usage() {
 }
 
 #[test]
-fn a_work_orders_judge_checks_grade_its_helper_while_bound() {
+fn a_work_orders_judge_checks_stay_out_of_the_leads_done_list() {
     let order = crate::work_order::parse(&serde_json::json!({
         "goal": "Summarize the release notes",
         "acceptance": [
@@ -13981,15 +13981,11 @@ fn a_work_orders_judge_checks_grade_its_helper_while_bound() {
         "target": {"writes": [], "reads": ["notes.txt"]}
     }))
     .unwrap();
-    let session = "judge-order/helper-1";
-    {
-        let _bound = crate::judge::bind_rubric(session, crate::judge::order_rubric(&order));
-        assert_eq!(
-            crate::judge::criteria(None, session),
-            vec!["The summary names every breaking change".to_string()]
-        );
-    }
-    assert!(crate::judge::criteria(None, session).is_empty());
+    assert_eq!(
+        crate::judge::order_criteria(&order),
+        vec!["The summary names every breaking change".to_string()]
+    );
+    assert!(crate::judge::criteria(None).is_empty());
 }
 
 /// A hook command that leaves `path` behind when it runs.

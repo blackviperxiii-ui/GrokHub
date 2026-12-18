@@ -469,6 +469,57 @@ fn git_head_sha(cwd: &Path) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
+/// Files hashed for one [`paths_version`] at most.
+const VERSION_FILES: usize = 5000;
+
+/// One artifact version for everything under `paths` (each relative to
+/// `cwd`): SHA-256 over every file's path and its own SHA-256, in path
+/// order, a missing path counted as missing. `None` when `paths` is empty.
+pub fn paths_version(cwd: &Path, paths: &[String]) -> Option<String> {
+    let paths: Vec<&str> = paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for path in &paths {
+        collect_files(&resolve(cwd, path), &mut files);
+    }
+    files.sort();
+    files.dedup();
+    files.truncate(VERSION_FILES);
+    let mut hash = Sha256::new();
+    for file in &files {
+        hash.update(file.to_string_lossy().as_bytes());
+        hash.update(file_sha256(file).as_deref().unwrap_or("missing").as_bytes());
+    }
+    for path in &paths {
+        if !resolve(cwd, path).exists() {
+            hash.update(format!("{path}:missing").as_bytes());
+        }
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if out.len() >= VERSION_FILES {
+        return;
+    }
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.file_name().is_some_and(|n| n == ".git") {
+            continue;
+        }
+        collect_files(&child, out);
+    }
+}
+
 /// Computes lowercase hex SHA-256 of the file bytes at `path`.
 fn file_sha256(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
