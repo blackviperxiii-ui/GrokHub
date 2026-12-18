@@ -4605,6 +4605,23 @@ textarea.code {
   opacity: 0.8;
 }
 
+.journal.page-shell .empty {
+  padding: 24px 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  color: var(--muted);
+}
+
+.journal.page-shell .card.question {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
 /* Workboard card extras: progress ring, badges, and the opened card's steps,
    checkpoint and log. The board's layout is further down. */
 .work-head {
@@ -11738,7 +11755,9 @@ fieldset.channel label {
 .skills.page-shell .card,
 .connectors.page-shell .card,
 .marketplace.page-shell .card,
-.updates-page.page-shell .card {
+.updates-page.page-shell .card,
+.journal.page-shell .card,
+.mods.page-shell .card {
   border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
   box-shadow: var(--elev-1);
 }
@@ -11746,7 +11765,9 @@ fieldset.channel label {
 :root[data-theme="light"] .skills.page-shell .card,
 :root[data-theme="light"] .connectors.page-shell .card,
 :root[data-theme="light"] .marketplace.page-shell .card,
-:root[data-theme="light"] .updates-page.page-shell .card {
+:root[data-theme="light"] .updates-page.page-shell .card,
+:root[data-theme="light"] .journal.page-shell .card,
+:root[data-theme="light"] .mods.page-shell .card {
   border-color: var(--border);
 }
 
@@ -11754,7 +11775,9 @@ fieldset.channel label {
   :root:not([data-theme]) .skills.page-shell .card,
   :root:not([data-theme]) .connectors.page-shell .card,
   :root:not([data-theme]) .marketplace.page-shell .card,
-  :root:not([data-theme]) .updates-page.page-shell .card {
+  :root:not([data-theme]) .updates-page.page-shell .card,
+  :root:not([data-theme]) .journal.page-shell .card,
+  :root:not([data-theme]) .mods.page-shell .card {
     border-color: var(--border);
   }
 }
@@ -11762,14 +11785,16 @@ fieldset.channel label {
 .skills.page-shell input[type="search"],
 .connectors.page-shell input,
 .marketplace.page-shell input,
-.marketplace.page-shell select {
+.marketplace.page-shell select,
+.journal.page-shell input {
   border-color: color-mix(in srgb, var(--red-dim) 50%, var(--border));
 }
 
 :root[data-theme="light"] .skills.page-shell input[type="search"],
 :root[data-theme="light"] .connectors.page-shell input,
 :root[data-theme="light"] .marketplace.page-shell input,
-:root[data-theme="light"] .marketplace.page-shell select {
+:root[data-theme="light"] .marketplace.page-shell select,
+:root[data-theme="light"] .journal.page-shell input {
   border-color: var(--field-border);
 }
 
@@ -11777,7 +11802,8 @@ fieldset.channel label {
   :root:not([data-theme]) .skills.page-shell input[type="search"],
   :root:not([data-theme]) .connectors.page-shell input,
   :root:not([data-theme]) .marketplace.page-shell input,
-  :root:not([data-theme]) .marketplace.page-shell select {
+  :root:not([data-theme]) .marketplace.page-shell select,
+  :root:not([data-theme]) .journal.page-shell input {
     border-color: var(--field-border);
   }
 }
@@ -11785,14 +11811,16 @@ fieldset.channel label {
 .skills.page-shell input[type="search"]:focus-visible,
 .connectors.page-shell input:focus-visible,
 .marketplace.page-shell input:focus-visible,
-.marketplace.page-shell select:focus-visible {
+.marketplace.page-shell select:focus-visible,
+.journal.page-shell input:focus-visible {
   border-color: var(--red);
   outline: none;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
 }
 
 .connectors.page-shell button:not(.danger):not(.primary):not(.cta):not(:disabled),
-.marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
+.marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled),
+.journal.page-shell button:not(.danger):not(.primary):not(.cta):not(:disabled) {
   border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
 }
 
@@ -11801,7 +11829,10 @@ fieldset.channel label {
   button:not(.danger):not(.primary):not(.cta):not(:disabled),
 :root[data-theme="light"]
   .marketplace.page-shell
-  button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
+  button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled),
+:root[data-theme="light"]
+  .journal.page-shell
+  button:not(.danger):not(.primary):not(.cta):not(:disabled) {
   border-color: var(--border);
 }
 
@@ -11811,14 +11842,18 @@ fieldset.channel label {
     button:not(.danger):not(.primary):not(.cta):not(:disabled),
   :root:not([data-theme])
     .marketplace.page-shell
-    button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
+    button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled),
+  :root:not([data-theme])
+    .journal.page-shell
+    button:not(.danger):not(.primary):not(.cta):not(:disabled) {
     border-color: var(--border);
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
   .connectors.page-shell button:not(.danger):not(.primary):not(.cta):hover:not(:disabled),
-  .marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):hover:not(:disabled) {
+  .marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):hover:not(:disabled),
+  .journal.page-shell button:not(.danger):not(.primary):not(.cta):hover:not(:disabled) {
     border-color: var(--red);
   }
 }
