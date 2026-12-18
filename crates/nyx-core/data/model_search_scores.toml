@@ -383,7 +383,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "muse-glimmer-30b-heretic-q4_k_m"
+key = "muse-glimmer-1.5-30b-q4_k"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"

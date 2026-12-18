@@ -844,6 +844,7 @@ const OFFICIAL_PUBLISHERS: &[&str] = &[
     "ggml-org",
     "google",
     "meta-llama",
+    "meta-models",
     "mistralai",
     "nvidia",
     "microsoft",
@@ -1013,6 +1014,7 @@ pub const TRUSTED_UPLOADERS: &[&str] = &[
     "TrevorJS",
     "ggml-org",
     "IsValorum",
+    "meta-models",
 ];
 
 /// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
@@ -1244,9 +1246,14 @@ mod tests {
 
     #[test]
     fn every_catalog_chat_model_counts_as_uncensored() {
-        for m in standard_models() {
+        // Official publisher stock (Meta Muse Glimmer 1.5) keeps safety
+        // training; every other standard chat row is an uncensored build.
+        for m in standard_models().filter(|m| !is_official_build(m)) {
             assert!(file_is_uncensored(m.file), "{}", m.id);
         }
+        assert!(is_official_build(
+            model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap()
+        ));
     }
 
     #[test]
@@ -1334,7 +1341,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 28, "catalog parsed");
+        assert_eq!(all.len(), 30, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1347,9 +1354,14 @@ mod tests {
         // Every model that writes replies (`chat`, `big`, `drafter`) is
         // uncensored (abliterated, or Heretic's refusal-direction removal); a
         // speech or image model only reads or draws, so it has no refusals to
-        // remove. The one exception is the publisher's own Qwen4 draft heads
-        // kept for the AtomicChat Uncensored chat row.
-        const OFFICIAL_STOCK: &[&str] = &["qwen4-35b-a3b-mtp"];
+        // remove. Exceptions: the publisher's own Qwen4 draft heads kept for
+        // the AtomicChat Uncensored chat row, and Meta's official Muse
+        // Glimmer 1.5 chat + DFlash rows.
+        const OFFICIAL_STOCK: &[&str] = &[
+            "qwen4-35b-a3b-mtp",
+            "muse-glimmer-1.5-30b-q4_k",
+            "muse-glimmer-1.5-30b-dflash",
+        ];
         for m in all.iter().filter(|m| {
             matches!(
                 m.kind,
@@ -1361,7 +1373,12 @@ mod tests {
             assert!(!m.badges.contains(&"vision"), "{}", m.id);
             if OFFICIAL_STOCK.contains(&m.id) {
                 assert!(m.abliterated.is_none(), "{}", m.id);
-                assert_eq!(m.uploader, Some("ggml-org"), "{}", m.id);
+                let want = if m.id.starts_with("muse-glimmer") {
+                    "meta-models"
+                } else {
+                    "ggml-org"
+                };
+                assert_eq!(m.uploader, Some(want), "{}", m.id);
                 continue;
             }
             let a = m
@@ -1418,11 +1435,16 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 3);
+        assert_eq!(projectors.len(), 4);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
-            assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
+            // Gemma repos share `mmproj-model-bf16.gguf`; Muse ships its own name.
+            if v.id.starts_with("gemma-") {
+                assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
+            } else {
+                assert_eq!(v.remote_name(), v.file, "{}", v.id);
+            }
             // Every folder scan skips a file led by `mmproj`.
             assert!(v.file.starts_with("mmproj-"), "{}", v.file);
         }
@@ -1488,14 +1510,33 @@ mod tests {
             model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").map(|m| m.ctx_default),
             Some(32_768)
         );
-        // AC-3: Muse and Hermes load-checked on b12977 and stay in the catalog.
-        let muse = model_by_id("muse-glimmer-30b-heretic-q4_k_m").unwrap();
+        // AC-3: Muse 1.5 (official Meta GGUF) and Hermes stay in the catalog.
+        let muse = model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap();
         assert_eq!(muse.kind, ModelKind::Chat);
         assert_eq!(
             muse.sha256,
-            "7562b95c5f043d366b262edba3cf8c18531cd85b820dc086dac7bbe15afd426c"
+            "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
         );
+        assert_eq!(muse.download_mb, 14_959);
+        assert_eq!(muse.drafter, Some("muse-glimmer-1.5-30b-dflash"));
+        assert_eq!(muse.projector, Some("muse-glimmer-1.5-30b-mmproj"));
+        assert_eq!(muse.uploader, Some("meta-models"));
+        assert!(muse.abliterated.is_none());
         assert_eq!(use_case(muse.id), UseCase::GeneralChat);
+        let dflash = model_by_id("muse-glimmer-1.5-30b-dflash").unwrap();
+        assert_eq!(dflash.kind, ModelKind::Drafter);
+        assert_eq!(
+            dflash.sha256,
+            "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+        );
+        assert_eq!(dflash.download_mb, 1_796);
+        let mmproj = model_by_id("muse-glimmer-1.5-30b-mmproj").unwrap();
+        assert_eq!(mmproj.kind, ModelKind::VisionProjector);
+        assert_eq!(
+            mmproj.sha256,
+            "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+        );
+        assert_eq!(mmproj.download_mb, 1_587);
         let hermes43 = model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs").unwrap();
         assert_eq!(hermes43.kind, ModelKind::Chat);
         assert_eq!(
@@ -1805,7 +1846,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 17);
+        assert_eq!(v_base, 18);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -1880,7 +1921,6 @@ bytes = 3221225472
     fn new_rows_must_use_trusted_uploaders() {
         const GRANDFATHERED: &[&str] = &[
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
-            "muse-glimmer-30b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
             "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
@@ -1902,7 +1942,7 @@ bytes = 3221225472
         );
 
         let mut bad = local_models().to_vec();
-        let mut spoofed = *model_by_id("muse-glimmer-30b-heretic-q4_k_m").unwrap();
+        let mut spoofed = *model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap();
         spoofed.id = "bad-new-big-row";
         spoofed.kind = ModelKind::Big;
         spoofed.repo = "Meta-muse/bad-model-GGUF";
@@ -2012,11 +2052,12 @@ place = "disk"
         assert_eq!(q4u.evidence, Evidence::Published);
         assert!(q4u.optional);
 
-        // AC-3: Muse + Hermes stay after b12977 load check on Windows host.
+        // AC-3: Muse 1.5 official Meta GGUF + Hermes stay in the catalog.
         assert_eq!(
-            model_by_id("muse-glimmer-30b-heretic-q4_k_m").map(|m| m.repo),
-            Some("0bserverx/Muse-Glimmer-30B-Heretic-Uncensored-GGUF")
+            model_by_id("muse-glimmer-1.5-30b-q4_k").map(|m| m.repo),
+            Some("meta-models/Muse-Glimmer-1.5-30B-GGUF")
         );
+        assert!(model_by_id("muse-glimmer-30b-heretic-q4_k_m").is_none());
         assert_eq!(
             model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs").map(|m| m.repo),
             Some("mradermacher/Hermes-4.3-36B-heretic-i1-GGUF")
@@ -2081,8 +2122,8 @@ place = "disk"
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
             "qwen3-coder-30b-a3b-heretic-q4_k_m",
-            "muse-glimmer-30b-heretic-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "muse-glimmer-1.5-30b-q4_k",
             "devstral-small2-24b-abliterated-q4_k_m",
             "nous-hermes4-14b-abliterated-q4_k_m",
             "mistral-ministral3-14b-reasoning-heretic-q4_k_m",

@@ -121,7 +121,7 @@ export function JoinCard({
   const scan = useCallback(() => {
     nearbyShares().then(
       (list) => {
-        if (mountedRef.current) setNearby(list);
+        if (mountedRef.current) setNearby(Array.isArray(list) ? list : []);
       },
       () => {
         if (mountedRef.current) setNearby([]);
@@ -524,7 +524,7 @@ export function CompanionsCard() {
           )}
         </div>
       </div>
-      {view && view.companions.length > 0 && (
+      {view && Array.isArray(view.companions) && view.companions.length > 0 && (
         <ul className="rows" aria-label="Paired companions">
           {view.companions.map((c) => (
             <CompanionRow

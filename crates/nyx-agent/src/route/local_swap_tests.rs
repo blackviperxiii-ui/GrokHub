@@ -677,7 +677,9 @@ fn the_mode_label_follows_the_game_and_the_stand_in() {
     assert_eq!(mode(None, &gaming, false), local_scale::Mode::Gaming);
 }
 
-const REASONER: &str = "muse-glimmer-30b-heretic-q4_k_m";
+// Heavier than BIG (Gemma 26B) so Dynamic-off reloads the pick immediately;
+// stronger at Reason so task routing still prefers it over BIG.
+const REASONER: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
 
 fn task_disk() -> Vec<(&'static LocalModel, PathBuf)> {
     [BIG, REASONER, SMALL]
