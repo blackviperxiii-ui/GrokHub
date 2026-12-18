@@ -11786,7 +11786,8 @@ fieldset.channel label {
 .connectors.page-shell input,
 .marketplace.page-shell input,
 .marketplace.page-shell select,
-.journal.page-shell input {
+.journal.page-shell input,
+.library input[type="search"] {
   border-color: color-mix(in srgb, var(--red-dim) 50%, var(--border));
 }
 
@@ -11794,7 +11795,8 @@ fieldset.channel label {
 :root[data-theme="light"] .connectors.page-shell input,
 :root[data-theme="light"] .marketplace.page-shell input,
 :root[data-theme="light"] .marketplace.page-shell select,
-:root[data-theme="light"] .journal.page-shell input {
+:root[data-theme="light"] .journal.page-shell input,
+:root[data-theme="light"] .library input[type="search"] {
   border-color: var(--field-border);
 }
 
@@ -11803,7 +11805,8 @@ fieldset.channel label {
   :root:not([data-theme]) .connectors.page-shell input,
   :root:not([data-theme]) .marketplace.page-shell input,
   :root:not([data-theme]) .marketplace.page-shell select,
-  :root:not([data-theme]) .journal.page-shell input {
+  :root:not([data-theme]) .journal.page-shell input,
+  :root:not([data-theme]) .library input[type="search"] {
     border-color: var(--field-border);
   }
 }
@@ -11812,7 +11815,8 @@ fieldset.channel label {
 .connectors.page-shell input:focus-visible,
 .marketplace.page-shell input:focus-visible,
 .marketplace.page-shell select:focus-visible,
-.journal.page-shell input:focus-visible {
+.journal.page-shell input:focus-visible,
+.library input[type="search"]:focus-visible {
   border-color: var(--red);
   outline: none;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
@@ -11943,6 +11947,15 @@ fieldset.channel label {
 
 .marketplace.page-shell .rows > .card {
   height: 100%;
+}
+
+.marketplace.page-shell .rows > .card,
+.skills.page-shell .rows > .card,
+.connectors.page-shell .rows > .card,
+.journal.page-shell .rows > .card {
+  align-self: stretch;
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .marketplace.page-shell .rows > .card .card-buttons {
@@ -12108,9 +12121,9 @@ fieldset.channel label {
   }
 
   .settings-page.page-shell .settings-tabs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    overflow-y: visible;
     max-width: 100%;
     flex: none;
   }

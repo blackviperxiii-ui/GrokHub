@@ -1825,11 +1825,9 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   }
 
   .settings-page.page-shell .settings-tabs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    scroll-padding-inline: var(--space-8);
+    flex-wrap: wrap;
+    overflow-x: visible;
+    overflow-y: visible;
     max-width: 100%;
     flex: none;
   }
