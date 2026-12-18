@@ -104,8 +104,8 @@ pub fn parse_steps(raw: &str) -> Vec<WatchedStep> {
 
 /// Build an unsaved [`SkillMd`] from a note and watched steps. Returns `None`
 /// for zero steps, an empty skill name, unsafe text, or junk skills. Hard
-/// steps stay in the draft; [`SkillMd::pitfalls`] lists them so replay keeps
-/// them on their rail.
+/// steps stay in the draft; [`SkillMd::pitfalls`] lists them so replay backs
+/// them up first.
 pub fn skill_draft(note: &str, steps: &[WatchedStep]) -> Option<SkillMd> {
     if steps.is_empty() {
         return None;

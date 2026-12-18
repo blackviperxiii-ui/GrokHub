@@ -691,7 +691,7 @@ fn a_hard_step_no_backup_covers_is_refused_and_the_episode_finishes_without_it()
         (
             crate::tools::control::MERGE_WORK,
             "merge_work",
-            crate::episode::kernel::MERGE_NOT_HERE,
+            crate::episode::MERGE_NOT_HERE,
             "episode step 8"
         )
     );
@@ -753,10 +753,7 @@ fn a_refused_step_writes_one_deny_span_with_the_rail_reason() {
         .filter(|s| s.decision == "deny")
         .map(|s| s.result)
         .collect();
-    assert_eq!(
-        results,
-        vec![crate::episode::kernel::MERGE_NOT_HERE.to_string()]
-    );
+    assert_eq!(results, vec![crate::episode::MERGE_NOT_HERE.to_string()]);
     assert!(
         old_card_left(&r.dir),
         "the old card's answer was never taken"
@@ -783,7 +780,7 @@ fn halt_after_a_refused_step_ends_the_episode_and_withdraws_nothing() {
         denies,
         vec![(
             crate::tools::control::MERGE_WORK.to_string(),
-            crate::episode::kernel::MERGE_NOT_HERE.to_string()
+            crate::episode::MERGE_NOT_HERE.to_string()
         )]
     );
     assert!(no_card(&r), "no card to withdraw");
@@ -826,7 +823,7 @@ fn halt_at_step_10_leaves_no_card_and_the_desktop_gets_nothing_more() {
             (d.tool.as_str(), d.result.as_str()),
             (
                 crate::tools::control::MERGE_WORK,
-                crate::episode::kernel::MERGE_NOT_HERE
+                crate::episode::MERGE_NOT_HERE
             )
         );
         assert_eq!(d.episode, ep.id);
@@ -885,7 +882,7 @@ fn steer_at_step_5_keeps_the_episode_id_and_the_refusal() {
         vec![(
             crate::tools::control::MERGE_WORK,
             "Turn on Wi-Fi in Settings",
-            crate::episode::kernel::MERGE_NOT_HERE
+            crate::episode::MERGE_NOT_HERE
         )]
     );
     assert!(!spans.iter().any(|s| s.decision == "approve"));
@@ -1104,7 +1101,7 @@ fn a_refused_hard_step_leaves_no_card_and_the_next_call_keeps_the_goal() {
         vec![(
             crate::tools::control::MERGE_WORK,
             "Reply to the thread",
-            crate::episode::kernel::MERGE_NOT_HERE
+            crate::episode::MERGE_NOT_HERE
         )]
     );
     // The next worker call is step 2 of the same goal.
@@ -1671,7 +1668,7 @@ fn stop_during_a_worker_call_ends_the_episode_with_no_card_to_withdraw() {
         deny,
         vec![(
             crate::tools::control::MERGE_WORK,
-            crate::episode::kernel::MERGE_NOT_HERE
+            crate::episode::MERGE_NOT_HERE
         )]
     );
     assert_eq!(r.desk.count("click"), 0, "the refused Delete never ran");
@@ -2396,7 +2393,7 @@ fn a_stuck_episode_has_no_waiting_card_and_never_runs_the_refused_step() {
         vec![(
             crate::tools::control::MERGE_WORK,
             "merge_work",
-            crate::episode::kernel::MERGE_NOT_HERE
+            crate::episode::MERGE_NOT_HERE
         )]
     );
     assert_eq!(delete_clicks(&r), 0, "the Delete never ran");
@@ -2453,7 +2450,7 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
             vec![(
                 crate::tools::control::MERGE_WORK,
                 "merge_work",
-                crate::episode::kernel::MERGE_NOT_HERE
+                crate::episode::MERGE_NOT_HERE
             )],
             "{label}"
         );
@@ -2639,7 +2636,7 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             .collect();
         assert_eq!(
             denied,
-            vec![crate::episode::kernel::MERGE_NOT_HERE.to_string()],
+            vec![crate::episode::MERGE_NOT_HERE.to_string()],
             "{label}"
         );
         assert!(

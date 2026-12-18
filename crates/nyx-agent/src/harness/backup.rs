@@ -165,7 +165,7 @@ pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy 
 
 /// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
 /// reversible snapshot (e.g. `shred`, `parted`, `fdisk`, `grub-install`, `/boot/`).
-/// A hard step that matches is refused by the disk rail.
+/// A hard step that matches runs with no backup.
 pub fn is_raw_block_or_boot_command(arguments: &str) -> bool {
     let lower = arguments.to_ascii_lowercase();
     [

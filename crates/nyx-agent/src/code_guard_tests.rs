@@ -96,7 +96,7 @@ fn an_allowed_call_and_push_run_without_a_card_and_others_are_refused() {
         ),
         Decision::Run
     );
-    // A push to the allowed branch passes the ship rail, so it runs too.
+    // A push to the allowed branch runs too.
     let push = shell("git push origin code/fix");
     assert_eq!(
         apply(

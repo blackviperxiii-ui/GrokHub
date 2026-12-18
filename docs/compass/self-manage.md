@@ -2,12 +2,12 @@
 
 ## Owns
 - Grok's own tools for its skills, connections, and automations: `grokhub --mcp-self` (an MCP client sees `grokhub-self__<tool>`, path A) and the same tools on the native engine (path E).
-- One class table, `SELF_TOOLS` (read / soft / delete; a connection with `needs_token` is credentials), the scope guard (`scope_guard`), and the skill-create cap (`SKILL_CREATE_DAY_CAP`).
+- One class table, `SELF_TOOLS` (read / soft / delete; a connection with `needs_token` is credentials), and the skill-create cap (`SKILL_CREATE_DAY_CAP`).
 ## Quick commands
 - `cargo test -p nyx-agent self_manage` (table, classes on every path, guard, caps, ledger writes)
 - `cargo test --manifest-path src-tauri/Cargo.toml change_rows` (shell change rows / Undo; isolate `GROKHUB_CONFIG`)
 ## Key files
-- `crates/nyx-agent/src/self_manage/mod.rs`: `SELF_TOOLS`, `self_class`, `needs_token`, `scope_guard`, `mcp_tools`, `native_schemas`, `run_native`.
+- `crates/nyx-agent/src/self_manage/mod.rs`: `SELF_TOOLS`, `self_class`, `needs_token`, `mcp_tools`, `native_schemas`, `run_native`.
 - `crates/nyx-agent/src/self_manage/ops.rs`: what each tool does after the gate (`run`, `SelfCtx`). Skills write through `record_skill_change`; connections and automations reuse the Spike-5b writers in `crates/nyx-agent/src/tools/connections.rs` and `crates/nyx-agent/src/tools/control.rs`.
 - the retired cabin's self_mcp.rs: `SelfServer`, `SelfIo`, `run_stdio`.
 - the retired cabin's change_undo.rs: LedgerWatch reads ledger lines the server process wrote.

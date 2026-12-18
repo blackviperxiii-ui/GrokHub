@@ -37,7 +37,7 @@ use crate::harness::{Ladder, Origin, Span};
 
 pub use kernel::{
     fan_out, run_episode, step_span, EpisodeOut, EpisodeStop, KernelIn, CHECKER_ERROR, DEAD_WORKER,
-    EPISODE_RULES, FANOUT_CAPPED, VERIFY_REJECT,
+    EPISODE_RULES, FANOUT_CAPPED, MERGE_NOT_HERE, VERIFY_REJECT,
 };
 pub use verify::{
     parse_verdict, verify_call, verify_call_at, verify_gate, Observation, Verdict,

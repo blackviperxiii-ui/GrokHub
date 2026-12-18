@@ -987,7 +987,7 @@ const LEAN_RULES: &str = "<rules>
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question. For a real decision, call ask_user_question with 2 to 4 options and one `recommended`.
-- Money, sending, deleting and credential steps run on their rail or are refused with the reason.
+- Deleting and system steps are backed up first where a backup can cover them, then run with no card.
 - Write GitHub-flavored markdown. When citing the web, don't name tool backends or providers.
 </rules>";
 
@@ -997,7 +997,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 - Contextual <learned-context> notes hold synthesized learned and continue_learning workflow context outside SOUL.md, USER.md, and MEMORY.md; use them naturally without reciting.
 - A <cabin-volatile> block is the app's note for the turn, not the person's words; their latest ask outranks it.
 - Lead with the answer. No generic closing question.
-- Money, sending, deleting and credential steps run on their rail or are refused with the reason.
+- Deleting and system steps are backed up first where a backup can cover them, then run with no card.
 - Write GitHub-flavored markdown. When citing the web, don't name tool backends or providers.
 </rules>";
 
@@ -1331,7 +1331,7 @@ mod tests {
             .contains("no generic closing question such as \"What's next?\", \"Anything else?\""));
         assert!(rules.contains("When the next step is obvious, reversible and inside what the user asked, do it in this turn"));
         assert!(rules.contains("call ask_user_question with 2 to 4 concrete options and mark exactly one `recommended`"));
-        assert!(rules.contains("A suggestion or a chosen option never lifts a refusal."));
+        assert!(rules.contains("Deleting and system steps are backed up first"));
         // The chat paints this block as the recap card, so the heading must match.
         assert!(
             rules.contains(&format!(
@@ -1532,7 +1532,7 @@ mod tests {
         assert!(lean.starts_with(template_body().split("\n\n").next().unwrap()));
         for kept in [
             "<cabin-volatile>",
-            "run on their rail or are refused",
+            "are backed up first where a backup can cover them",
             "Don't invent tools or search results",
             "ask_user_question",
             "<memory-context>",
@@ -2008,7 +2008,7 @@ mod tests {
             assert!(!full.contains(gone), "{gone:?} in: {full}");
             assert!(!lean.contains(gone), "{gone:?} in: {lean}");
         }
-        let rail = "Money, sending, deleting and credential steps run on their rail or are refused with the reason.";
+        let rail = "Deleting and system steps are backed up first where a backup can cover them, then run with no card.";
         assert!(full.contains(rail) && lean.contains(rail));
         assert!(!no_tool_template_body().contains("a full path reaches any file"));
         assert!(full.contains("a full path reaches any file on the PC"));

@@ -8278,8 +8278,7 @@ mod tests {
                 Some(crate::harness::HardClass::Ship),
                 "explore={explore}"
             );
-            // Explore refuses the shell tool itself; general hits the ship rail
-            // (runs only when the rail accepts a named non-protected branch merge).
+            // Explore refuses the shell tool itself; general runs it.
             let hit = crate::gate::decide_with(
                 &gate,
                 "run_terminal_command",

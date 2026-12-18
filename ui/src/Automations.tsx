@@ -297,7 +297,7 @@ export function Automations({
     <PageShell className="automations" aria-label="Automations">
       <PageHead title="Automations">
         {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run never waits for
-        your OK: risky steps run on their rails or are refused with the reason.
+        your OK: risky steps are backed up first where they can be.
       </PageHead>
       <div className="auto-composer">
         <form className="add" onSubmit={add}>

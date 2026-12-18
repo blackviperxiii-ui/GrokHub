@@ -933,8 +933,7 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
 }
 
 /// Card 34 PR A on the real loop: under Always a `chmod` and a `sudo` step
-/// run with no card, and the bootloader step is refused by the disk rail.
-/// Nothing asks.
+/// run with no card, and so does the next step. Nothing asks.
 #[test]
 fn always_allow_loop_runs_every_step_and_never_asks() {
     let root = ws_file("always-loop");
@@ -1106,11 +1105,9 @@ fn grants_file_with_a_bom_survives_a_new_grant() {
     assert_eq!(all.len(), 2);
 }
 
-/// Card 34 PR A: under Always Allow only a hard class stops a step, and none
-/// shows a card. Admin work (sudo, pacman, systemctl) runs; disk and
-/// bootloader writes are refused by the disk rail; deleting files runs behind
-/// AutoBackup; sending and money run on their rails; the floor and deny rules
-/// still refuse.
+/// Card 34 PR A: under Always Allow only the user's deny rules stop a step,
+/// and none shows a card. Admin work, disk and bootloader writes and sends
+/// run; deleting files runs behind AutoBackup.
 #[test]
 fn always_allow_stops_only_for_the_users_deny_rules() {
     let policy = policy_of(

@@ -2150,7 +2150,7 @@ fn episode_armed(state: State<'_, ShellState>, conversation_id: String) -> bool 
 /// What OK or Deny on an episode card answers now: no desktop step waits on
 /// an OK, so there is no card to answer. Kept until the page stops calling it.
 pub(crate) const NO_EPISODE_CARD: &str =
-    "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused.";
+    "Nothing on this chat waits for an OK: desktop steps run without one.";
 
 /// The page's OK or Deny on an episode card. No step parks one any more, so
 /// this always answers [`NO_EPISODE_CARD`].

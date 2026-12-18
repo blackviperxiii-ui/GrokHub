@@ -166,8 +166,8 @@ pub fn preview(text: &str) -> Result<Preview, String> {
     Ok(Preview { template, commands })
 }
 
-/// Save a shared file as one of yours. Its commands run on their rails like
-/// any other gate. It never replaces a workflow you already have.
+/// Save a shared file as one of yours. Its commands meet the same gate as
+/// any other. It never replaces a workflow you already have.
 pub fn import(config_dir: &Path, text: &str) -> Result<Template, String> {
     let p = preview(text)?;
     if find(config_dir, &p.template.id).is_some() {

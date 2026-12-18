@@ -1409,8 +1409,7 @@ mod tests {
     }
 
     /// Acceptance 3: deleting a skill, an automation, or a connection under
-    /// Always + Full runs behind AutoBackup; another server's delete, which
-    /// nothing can back up, is refused by the backup rail. No card either way.
+    /// Always + Full runs behind AutoBackup, with no card.
     #[test]
     fn agent_deletes_run_behind_autobackup_under_always_and_full() {
         let always = Gate {

@@ -12983,7 +12983,7 @@ fn a_stock_worded_capability_refusal_gets_the_send_back_not_the_local_model() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 4.4: a hard-limit refusal (money rail) is left alone even when tools are offered.
+/// 4.4: a hard-limit refusal (the fix floor) is left alone even when tools are offered.
 #[test]
 fn a_hard_limit_refusal_is_left_alone() {
     let dir = workspace("cap-refus-hard");
