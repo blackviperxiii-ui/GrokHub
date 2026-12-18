@@ -686,8 +686,7 @@ fn run_edit_verification(
             match outcome {
                 crate::edit_verify::VerifyOutcome::Passed { .. } => {}
                 crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                    if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome)
-                    {
+                    if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
                         crate::route::ladder::note_low_check();
                         drop_failed_draft(history, on_event, last_assistant);
                         history.push(cabin_note(&note));
@@ -704,6 +703,12 @@ fn run_edit_verification(
                         && !crate::code_panel::session_local_only(input.conversation_id)
                         && !nyx_core::offline::enabled()
                     {
+                        let note = crate::edit_verify::escalation_note_with_delta(
+                            &command,
+                            &output,
+                            attempts,
+                            state.edit_verify.defect_delta(),
+                        );
                         state.verify_escalated = true;
                         state.edit_verify.reset_attempts_for_escalation();
                         on_event(LoopEvent::Thought(format!(
@@ -712,9 +717,7 @@ fn run_edit_verification(
                             lint.label
                         )));
                         drop_failed_draft(history, on_event, last_assistant);
-                        history.push(cabin_note(&crate::edit_verify::escalation_note(
-                            &command, &output, attempts,
-                        )));
+                        history.push(cabin_note(&note));
                         return VerifyStep::ContinueStep;
                     }
                     on_event(LoopEvent::Thought(format!(
@@ -794,7 +797,7 @@ fn run_edit_verification(
         match outcome {
             crate::edit_verify::VerifyOutcome::Passed { .. } => {}
             crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome) {
+                if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
                     crate::route::ladder::note_low_check();
                     drop_failed_draft(history, on_event, last_assistant);
                     history.push(cabin_note(&note));
@@ -811,6 +814,12 @@ fn run_edit_verification(
                     && !crate::code_panel::session_local_only(input.conversation_id)
                     && !nyx_core::offline::enabled()
                 {
+                    let note = crate::edit_verify::escalation_note_with_delta(
+                        &command,
+                        &output,
+                        attempts,
+                        state.edit_verify.defect_delta(),
+                    );
                     state.verify_escalated = true;
                     state.edit_verify.reset_attempts_for_escalation();
                     on_event(LoopEvent::Thought(format!(
@@ -819,9 +828,7 @@ fn run_edit_verification(
                         cmd.label
                     )));
                     drop_failed_draft(history, on_event, last_assistant);
-                    history.push(cabin_note(&crate::edit_verify::escalation_note(
-                        &command, &output, attempts,
-                    )));
+                    history.push(cabin_note(&note));
                     return VerifyStep::ContinueStep;
                 }
                 on_event(LoopEvent::Thought(format!(

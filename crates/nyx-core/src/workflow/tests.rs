@@ -145,6 +145,56 @@ fn attach_refuses_a_second_workflow_and_unknown_values() {
 }
 
 #[test]
+fn same_defect_unchanged_reason_blocks_without_third_retry() {
+    let mut cards = board(&three_step());
+    assert_eq!(
+        record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap(),
+        Outcome::Advanced { next: 1 }
+    );
+    let first = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "test:foo still broken"),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(first, Outcome::Retry { attempt: 1, .. }));
+    assert!(
+        cards[0]
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .defects
+            .contains("Defects:"),
+        "retry should stamp a defect summary"
+    );
+
+    let t2 = NOW + 30_000;
+    let second = record(
+        &mut cards,
+        "w1",
+        1,
+        fail(GateKind::Command, "test:foo still broken"),
+        t2,
+    )
+    .unwrap();
+    assert_eq!(second, Outcome::Blocked);
+    assert_eq!(cards[0].steps[1].attempts, 2);
+    assert_eq!(cards[0].status, BoardStatus::Blocked);
+    assert!(
+        cards[0]
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .defects
+            .contains("test:foo"),
+        "{:?}",
+        cards[0].checkpoint
+    );
+}
+
+#[test]
 fn a_failing_command_gate_retries_then_blocks_the_card() {
     let mut cards = board(&three_step());
     assert_eq!(

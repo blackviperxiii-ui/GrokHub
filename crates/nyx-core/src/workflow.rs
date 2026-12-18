@@ -939,6 +939,21 @@ pub fn record_with_invalidation(
     let verdict = proof.verdict;
     let reason = proof.reason.clone();
     let artifact_version = proof.artifact_version.clone();
+    // Same defect signature + identical reason as the previous fail → stall.
+    let same_unchanged = if verdict == Verdict::Fail {
+        let new_sigs = crate::defect_ledger::extract_signatures(&reason);
+        cards[i].steps[step]
+            .proof
+            .iter()
+            .rev()
+            .find(|p| p.verdict == Verdict::Fail)
+            .is_some_and(|prev| {
+                prev.reason == reason
+                    && crate::defect_ledger::extract_signatures(&prev.reason) == new_sigs
+            })
+    } else {
+        false
+    };
     let s = &mut cards[i].steps[step];
     let prev_pass_version = s
         .proof
@@ -959,6 +974,9 @@ pub fn record_with_invalidation(
         Verdict::Pass => {
             s.status = StepStatus::Done;
             s.retry_at_ms = 0;
+            if let Some(cp) = cards[i].checkpoint.as_mut() {
+                cp.defects.clear();
+            }
             if let Some(ref ver) = artifact_version {
                 reset =
                     invalidate_stale_after(&mut cards[i], step, ver, prev_pass_version.as_deref());
@@ -993,23 +1011,47 @@ pub fn record_with_invalidation(
                 }
             }
         }
-        Verdict::Fail if attempt >= retry_max => {
+        Verdict::Fail if same_unchanged || attempt >= retry_max => {
             s.status = StepStatus::Failed;
             s.retry_at_ms = 0;
+            let defect_line = {
+                let mut ledger = crate::defect_ledger::DefectLedger::default();
+                let _ = ledger.observe(&reason, attempt as u64);
+                ledger.summary_line()
+            };
             block_card(
                 cards,
                 id,
                 &format!("{name} failed its check: {reason}"),
                 now,
             )?;
+            if let Some(cp) = cards
+                .iter_mut()
+                .find(|c| c.id == id)
+                .and_then(|c| c.checkpoint.as_mut())
+            {
+                if !defect_line.is_empty() {
+                    cp.defects = defect_line;
+                }
+            }
             Outcome::Blocked
         }
         Verdict::Fail => {
             let at_ms = now + backoff_ms(backoff_s, attempt);
             s.retry_at_ms = at_ms;
+            let defect_line = {
+                let mut ledger = crate::defect_ledger::DefectLedger::default();
+                for p in s.proof.iter().filter(|p| p.verdict == Verdict::Fail) {
+                    let _ = ledger.observe(&p.reason, p.at_ms);
+                }
+                ledger.summary_line()
+            };
             let cp = checkpoint(&mut cards[i]);
             cp.next = format!("Fix {name}, then check again: {reason}");
             cp.at_ms = now;
+            if !defect_line.is_empty() {
+                cp.defects = defect_line;
+            }
             Outcome::Retry { attempt, at_ms }
         }
     };

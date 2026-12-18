@@ -265,6 +265,7 @@ struct BlockParts {
     goal: String,
     next: String,
     blocker: String,
+    defects: String,
     /// (step number from 1, status, text)
     steps: Vec<(usize, StepStatus, String)>,
     refs: Vec<String>,
@@ -280,6 +281,14 @@ impl BlockParts {
         ] {
             if !value.is_empty() {
                 out.push_str(&format!("\n{name}: {value}"));
+            }
+        }
+        // Checkpoint may already store "Defects: …"; avoid a double label.
+        if !self.defects.is_empty() {
+            if self.defects.starts_with("Defects:") {
+                out.push_str(&format!("\n{}", self.defects));
+            } else {
+                out.push_str(&format!("\nDefects: {}", self.defects));
             }
         }
         if !self.steps.is_empty() {
@@ -323,6 +332,7 @@ pub fn resume_block(card: &BoardCard) -> String {
         goal: clip_line(&cp.goal, CHECKPOINT_GOAL_MAX),
         next: next.clone(),
         blocker: clip_line(&cp.blocker, CHECKPOINT_BLOCKER_MAX),
+        defects: clip_line(&cp.defects, crate::work_item::CHECKPOINT_DEFECTS_MAX),
         steps: card
             .steps
             .iter()
@@ -345,6 +355,10 @@ pub fn resume_block(card: &BoardCard) -> String {
             continue;
         }
         if parts.refs.pop().is_some() {
+            continue;
+        }
+        if !parts.defects.is_empty() {
+            parts.defects.clear();
             continue;
         }
         let open = parts.steps.iter().rposition(|(_, _, t)| *t != next);
@@ -512,6 +526,7 @@ mod tests {
             model: "m".repeat(CHECKPOINT_TAG_MAX),
             attempt: 9,
             at_ms: 1,
+            ..Default::default()
         });
         c.run_state.interrupted = Some(Interruption {
             cause: InterruptCause::ProviderError,
@@ -646,6 +661,20 @@ mod tests {
     }
 
     #[test]
+    fn resume_block_includes_one_line_defect_summary() {
+        let mut c = doing(HOST_CABIN);
+        c.id = "w-2".into();
+        c.checkpoint.as_mut().unwrap().defects =
+            "Defects: test:edit_verify::bar_breaks (2x)".into();
+        let block = resume_block(&c);
+        assert!(
+            block.contains("\nDefects: test:edit_verify::bar_breaks (2x)\n"),
+            "{block}"
+        );
+        assert!(block.len() <= RESUME_BLOCK_MAX);
+    }
+
+    #[test]
     fn maximal_block_fits_the_cap_and_keeps_goal_next_and_blocker() {
         let c = maximal();
         let full = BlockParts {
@@ -653,6 +682,7 @@ mod tests {
             goal: String::new(),
             next: String::new(),
             blocker: String::new(),
+            defects: String::new(),
             steps: c
                 .steps
                 .iter()

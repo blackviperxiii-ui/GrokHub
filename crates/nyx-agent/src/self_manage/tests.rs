@@ -825,6 +825,7 @@ fn seed_board(root: &Path) -> (String, String, String) {
             model: long.clone(),
             attempt: 9,
             at_ms: 1,
+            ..Default::default()
         });
         nyx_core::clean_work_card(c);
         let touched = wr::open_run_card(cards, WorkKind::Task, "Tidy the logs", "", "", 1);
