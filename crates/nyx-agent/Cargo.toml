@@ -59,6 +59,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 # Microsoft Execution Containers: the shell sandbox's process container on
 # Windows 11 (network only through the egress proxy). Pinned: the API is new.
 mxc-sdk = { version = "=1.2.0", default-features = false }
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Dxgi"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -67,6 +68,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_SystemInformation",

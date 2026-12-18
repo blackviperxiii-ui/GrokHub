@@ -94,6 +94,8 @@ pub fn engine_options(binary: &Path) -> BTreeSet<String> {
 /// build has it. Empty (the engine's defaults) unless the planner set them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFlags {
+    /// Disable engine auto-fit when an OS budget supplied the explicit plan.
+    pub fit_off: bool,
     /// `--poll`: 0 sleeps between jobs instead of spinning on a core.
     pub poll: Option<u32>,
     /// `--prio`: -1 runs the engine's threads at low priority.
@@ -164,6 +166,7 @@ pub const SHARED_VK_NODES: u32 = 20;
 pub fn shared(options: &BTreeSet<String>, backend: Backend, on_gpu: bool) -> RunFlags {
     let has = |f: &str| options.contains(f);
     RunFlags {
+        fit_off: false,
         poll: has("--poll").then_some(0),
         prio: has("--prio").then_some(-1),
         ubatch: (on_gpu && has("--ubatch-size")).then_some(SHARED_UBATCH),
@@ -178,6 +181,9 @@ impl RunFlags {
     /// The command-line half (the env var and priority go on the child).
     pub fn to_args(&self) -> Vec<String> {
         let mut a = Vec::new();
+        if self.fit_off {
+            a.extend(["--fit".into(), "off".into()]);
+        }
         if let Some(p) = self.poll {
             a.extend(["--poll".to_string(), p.to_string()]);
         }
