@@ -305,6 +305,16 @@ pub(super) fn prepare_turn_context(
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b.map(str::to_string)),
     };
+    // A run that stopped mid-turn resumes from its work ledger. This runs
+    // before the turn marks itself open, so an open turn on disk is the
+    // last run's.
+    let resume = (input.depth == 0)
+        .then(|| crate::ledger::resume_note(input.conversation_id))
+        .flatten();
+    let volatile_intentions = match (volatile_intentions, resume) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    };
     let volatile = crate::prefix_cache::TurnVolatile::assemble(
         input.workspace,
         user_text,

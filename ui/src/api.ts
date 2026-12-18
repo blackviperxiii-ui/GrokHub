@@ -170,9 +170,19 @@ export interface Decision {
 export interface TodoWire {
   id: string;
   content: string;
+  /** pending, in_progress, waiting_user, waiting_external, completed, cancelled or failed. */
   status: string;
   how?: string;
   source?: string;
+  /** The work order's goal, on a row a helper works. */
+  order?: string;
+  /** The helper's task id. */
+  worker?: string;
+  model?: string;
+  rung?: number;
+  findings?: string[];
+  decisions?: string[];
+  verification?: { checks?: string[]; verdict: string };
 }
 
 export type ChatEvent =

@@ -2050,8 +2050,8 @@ pub fn open_todos(items: &[InputItem]) -> Vec<OpenTodo> {
         }
     }
     todos.retain(|todo| {
-        let status = todo.status.to_ascii_lowercase();
-        status == "pending" || status == "in_progress"
+        crate::ledger::State::parse(&todo.status.to_ascii_lowercase())
+            .is_some_and(crate::ledger::State::is_unfinished)
     });
     todos
 }

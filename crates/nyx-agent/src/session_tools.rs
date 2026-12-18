@@ -14,6 +14,7 @@ use nyx_core::wire::ElicitChoice;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::ledger::State;
 use crate::mcp::{self, ElicitView};
 use crate::tools::ToolOutput;
 use crate::{CancelToken, LoopEvent, Usage};
@@ -27,6 +28,23 @@ pub struct TodoItem {
     pub how: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The work order's goal, on a row a helper works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    /// The helper's task id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The escalation rung the helper ran on, 1 to 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::ledger::Verification>,
 }
 
 pub struct SessionCall<'a> {
@@ -44,7 +62,7 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "todo_write",
-            "description": "Replace the session todo list. Set merge to true to update rows by id. Status is pending, in_progress, completed, or cancelled.",
+            "description": "Replace the session todo list (the work ledger). Set merge to true to update rows by id. Status is pending, in_progress, waiting_user, waiting_external, completed, cancelled, or failed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -58,7 +76,9 @@ pub fn schemas() -> Vec<Value> {
                                 "content": {"type": "string"},
                                 "status": {"type": "string"},
                                 "how": {"type": "string"},
-                                "source": {"type": "string"}
+                                "source": {"type": "string"},
+                                "findings": {"type": "array", "items": {"type": "string"}},
+                                "decisions": {"type": "array", "items": {"type": "string"}}
                             },
                             "required": ["id"],
                             "additionalProperties": false
@@ -266,24 +286,35 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
     if let Err(err) = apply_todos(&mut current, &value) {
         return ToolOutput::err(err);
     }
-    todo_cache()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(session.to_string(), current.clone());
-    persist_todos(session, &current);
-    crate::tasks::mark_changed(session);
+    store_todos(session, &current);
     on_event(LoopEvent::Todos(current.clone()));
     ToolOutput::ok(render_todos(&current))
 }
 
+fn store_todos(session: &str, rows: &[TodoItem]) {
+    todo_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(session.to_string(), rows.to_vec());
+    persist_todos(session, rows);
+    crate::tasks::mark_changed(session);
+}
+
+/// Change `session`'s rows in place; `edit` returns whether it changed any.
+/// Stores and persists only a change.
+pub(crate) fn update_todos(session: &str, edit: impl FnOnce(&mut Vec<TodoItem>) -> bool) {
+    let mut rows = todos_for(session);
+    if edit(&mut rows) {
+        store_todos(session, &rows);
+    }
+}
+
 /// Flip the status of todo row `index` for `session` and persist it.
 pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<TodoItem>, String> {
-    if !matches!(
-        status,
-        "pending" | "in_progress" | "completed" | "cancelled"
-    ) {
+    let Some(state) = State::parse(status) else {
         return Err(format!("unknown todo status `{status}`"));
-    }
+    };
+    let status = state.as_str();
     if session.trim().is_empty() {
         return Err("conversation id is required".into());
     }
@@ -293,12 +324,7 @@ pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<
     };
     if row.status != status {
         row.status = status.to_string();
-        todo_cache()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(session.to_string(), rows.clone());
-        persist_todos(session, &rows);
-        crate::tasks::mark_changed(session);
+        store_todos(session, &rows);
     }
     Ok(rows)
 }
@@ -311,18 +337,13 @@ pub fn cancel_open_todos(session: &str) -> Vec<TodoItem> {
     let mut rows = todos_for(session);
     let mut changed = false;
     for row in &mut rows {
-        if matches!(row.status.as_str(), "pending" | "in_progress") {
-            row.status = "cancelled".to_string();
+        if crate::ledger::state_of(row).is_some_and(State::is_open) {
+            row.status = State::Cancelled.as_str().to_string();
             changed = true;
         }
     }
     if changed {
-        todo_cache()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(session.to_string(), rows.clone());
-        persist_todos(session, &rows);
-        crate::tasks::mark_changed(session);
+        store_todos(session, &rows);
     }
     rows
 }
@@ -340,6 +361,7 @@ pub fn seed_from_workflow(template: &nyx_core::workflow::Template) -> Vec<TodoIt
             status: "pending".to_string(),
             how: (!step.done_when.trim().is_empty()).then(|| step.done_when.clone()),
             source: Some(template.id.clone()),
+            ..TodoItem::default()
         })
         .collect()
 }
@@ -413,6 +435,7 @@ pub fn seed_from_card(card: &nyx_core::BoardCard) -> Vec<TodoItem> {
                 status: status.to_string(),
                 how,
                 source: Some(format!("card:{}", card.id)),
+                ..TodoItem::default()
             }
         })
         .collect();
@@ -479,71 +502,88 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
         let status = row
             .get("status")
             .and_then(|status| status.as_str())
-            .unwrap_or("pending")
-            .trim()
-            .to_string();
-        let status = if status.is_empty() {
-            "pending".to_string()
-        } else {
-            status
-        };
-        if !matches!(
-            status.as_str(),
-            "pending" | "in_progress" | "completed" | "cancelled"
-        ) {
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+            .unwrap_or("pending");
+        let Some(state) = State::parse(status) else {
             return Err(format!("unknown todo status `{status}`"));
-        }
-        let how = row
-            .get("how")
-            .and_then(|how| how.as_str())
-            .map(str::trim)
-            .filter(|how| !how.is_empty())
-            .map(str::to_string);
-        let source = row
-            .get("source")
-            .and_then(|source| source.as_str())
-            .map(str::trim)
-            .filter(|source| !source.is_empty())
-            .map(str::to_string);
+        };
+        let text = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let list = |key: &str| {
+            row.get(key).and_then(|v| v.as_array()).map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let findings = list("findings");
+        let decisions = list("decisions");
         next.push((
             TodoItem {
                 id,
                 content,
-                status,
-                how,
-                source,
+                status: state.as_str().to_string(),
+                how: text("how"),
+                source: text("source"),
+                findings: findings.clone().unwrap_or_default(),
+                decisions: decisions.clone().unwrap_or_default(),
+                ..TodoItem::default()
             },
             had_content,
+            findings.is_some(),
+            decisions.is_some(),
         ));
     }
-    if !merge {
-        todos.clear();
+    let before = std::mem::take(todos);
+    if merge {
+        *todos = before.clone();
     }
-    for (row, had_content) in next {
-        if let Some(existing) = todos.iter_mut().find(|todo| todo.id == row.id) {
-            if merge && !had_content {
-                existing.status = row.status;
-                if row.how.is_some() {
-                    existing.how = row.how;
+    for (mut row, had_content, set_findings, set_decisions) in next {
+        let prior = before.iter().find(|todo| todo.id == row.id);
+        if let Some(prior) = prior {
+            row.order = prior.order.clone();
+            row.worker = prior.worker.clone();
+            row.model = prior.model.clone();
+            row.rung = prior.rung;
+            row.verification = prior.verification.clone();
+            if !set_findings {
+                row.findings = prior.findings.clone();
+            }
+            if !set_decisions {
+                row.decisions = prior.decisions.clone();
+            }
+            if merge {
+                if !had_content {
+                    row.content = prior.content.clone();
                 }
-                if row.source.is_some() {
-                    existing.source = row.source;
+                if row.how.is_none() {
+                    row.how = prior.how.clone();
                 }
-            } else {
-                let prev_how = existing.how.clone();
-                let prev_source = existing.source.clone();
-                *existing = row;
-                if merge {
-                    if existing.how.is_none() {
-                        existing.how = prev_how;
-                    }
-                    if existing.source.is_none() {
-                        existing.source = prev_source;
-                    }
+                if row.source.is_none() {
+                    row.source = prior.source.clone();
                 }
             }
-        } else {
-            todos.push(row);
+        }
+        match todos.iter_mut().find(|todo| todo.id == row.id) {
+            Some(existing) => *existing = row,
+            None => todos.push(row),
+        }
+    }
+    if !merge {
+        for kept in before.into_iter().filter(|r| r.worker.is_some()) {
+            if !todos.iter().any(|todo| todo.id == kept.id) {
+                todos.push(kept);
+            }
         }
     }
     Ok(())
@@ -1410,6 +1450,7 @@ mod tests {
                 status: "pending".into(),
                 how: None,
                 source: None,
+                ..TodoItem::default()
             }]
         );
         crate::lead::set_lead_session(&session, false);
@@ -1689,6 +1730,7 @@ mod tests {
                     status: "completed".into(),
                     how: None,
                     source: None,
+                    ..TodoItem::default()
                 },
                 TodoItem {
                     id: "2".into(),
@@ -1696,6 +1738,7 @@ mod tests {
                     status: "in_progress".into(),
                     how: None,
                     source: None,
+                    ..TodoItem::default()
                 },
             ]
         );
@@ -1761,5 +1804,93 @@ mod tests {
         let preserved = seed_session_from_card(session, &other);
         assert_eq!(preserved, seeded);
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn todo_write_takes_waiting_and_failed_states_and_reads_aliases() {
+        let mut rows = Vec::new();
+        apply_todos(
+            &mut rows,
+            &json!({"todos": [
+                {"id": "a", "content": "Pick a color", "status": "waiting_user"},
+                {"id": "b", "content": "Wait on CI", "status": "waiting_external"},
+                {"id": "c", "content": "Build", "status": "failed"},
+                {"id": "d", "content": "Docs", "status": "done"},
+                {"id": "e", "content": "Old", "status": "canceled"}
+            ]}),
+        )
+        .unwrap();
+        let states: Vec<&str> = rows.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(
+            states,
+            vec![
+                "waiting_user",
+                "waiting_external",
+                "failed",
+                "completed",
+                "cancelled"
+            ]
+        );
+        assert_eq!(render_todos(&rows[..1]), "[waiting_user] a: Pick a color");
+        let err = apply_todos(
+            &mut rows,
+            &json!({"todos": [{"id": "a", "status": "blocked"}]}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "unknown todo status `blocked`");
+    }
+
+    #[test]
+    fn an_old_todo_list_loads_and_saves_unchanged() {
+        let old = r#"[{"id":"a","content":"x","status":"pending"},{"id":"b","content":"y","status":"completed","how":"cargo test"}]"#;
+        let rows: Vec<TodoItem> = serde_json::from_str(old).unwrap();
+        assert_eq!(rows[0], {
+            TodoItem {
+                id: "a".into(),
+                content: "x".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            }
+        });
+        assert_eq!(rows[1].how.as_deref(), Some("cargo test"));
+        assert_eq!(serde_json::to_string(&rows).unwrap(), old);
+    }
+
+    #[test]
+    fn a_replaced_list_keeps_helper_rows_and_their_ledger() {
+        let mut rows = vec![
+            TodoItem {
+                id: "order-t1".into(),
+                content: "Fix the parser".into(),
+                status: "completed".into(),
+                worker: Some("t1".into()),
+                findings: vec!["Fixed parse.".into()],
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "a".into(),
+                content: "Read".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        apply_todos(
+            &mut rows,
+            &json!({"todos": [{"id": "b", "content": "Ship", "status": "pending", "decisions": ["Use the old API"]}]}),
+        )
+        .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "order-t1"]);
+        assert_eq!(rows[0].decisions, vec!["Use the old API"]);
+        apply_todos(
+            &mut rows,
+            &json!({"merge": true, "todos": [{"id": "order-t1", "status": "waiting_user", "findings": ["Needs a key"]}]}),
+        )
+        .unwrap();
+        assert_eq!(rows[1].content, "Fix the parser");
+        assert_eq!(rows[1].status, "waiting_user");
+        assert_eq!(rows[1].worker.as_deref(), Some("t1"));
+        assert_eq!(rows[1].findings, vec!["Needs a key"]);
+        assert_eq!(rows[0].decisions, vec!["Use the old API"]);
     }
 }

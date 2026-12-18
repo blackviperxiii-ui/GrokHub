@@ -1112,7 +1112,9 @@ mod tests {
     /// shell `outside_sandbox` (+122 bytes -> chat/agent 14_831, background
     /// 10_236; plan/ask stays under 9_968). The typed `work_order` on
     /// `spawn_subagent` adds its schema (+1_637 bytes -> chat/agent 16_468,
-    /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873).
+    /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873). The work
+    /// ledger's `todo_write` states and `findings`/`decisions` add +167 bytes
+    /// (-> chat/agent 16_635, plan/ask 11_586, background 12_040).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1126,25 +1128,25 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_468,
+                16_635,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_468,
+                16_635,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_419,
+                11_586,
             ),
             (
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                11_873,
+                12_040,
             ),
         ];
         for (label, gate, set, budget) in cases {

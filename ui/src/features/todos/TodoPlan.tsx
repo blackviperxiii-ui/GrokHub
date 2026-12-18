@@ -23,6 +23,17 @@ export interface TodoPlanProps {
   onError?: (message: string) => void;
 }
 
+/** A row's state when it is neither open nor done, in words. */
+const STATE_TAGS: Record<string, string> = {
+  waiting_user: "Waiting on you",
+  waiting_external: "Waiting on others",
+  failed: "Failed",
+};
+
+export function todoStateTag(status: string): string | undefined {
+  return STATE_TAGS[status];
+}
+
 export function summarizeTodos(todos: readonly TodoWire[]): {
   rows: Array<{ todo: TodoWire; index: number }>;
   done: number;
@@ -100,6 +111,7 @@ export function TodoPlan({
           {rows.map(({ todo, index }) => {
             const checked = todo.status === "completed";
             const active = todo.status === "in_progress";
+            const tag = todoStateTag(todo.status);
             return (
               <li
                 key={todo.id || `${index}-${todo.content}`}
@@ -113,6 +125,9 @@ export function TodoPlan({
                     onChange={() => handleToggle(index, !checked)}
                   />
                   <span className="todo-plan-text">{todo.content}</span>
+                  {tag && (
+                    <span className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</span>
+                  )}
                 </label>
                 {!compact && !omitFiller && todo.how && <span className="todo-plan-how">{todo.how}</span>}
               </li>

@@ -43,6 +43,25 @@ describe("TodoPlan", () => {
     expect(onAddToBoard).toHaveBeenCalledTimes(1);
   });
 
+  it("names rows that wait or failed", () => {
+    render(
+      <TodoPlan
+        todos={[
+          { id: "a", content: "Pick a color", status: "waiting_user" },
+          { id: "b", content: "Wait on CI", status: "waiting_external" },
+          { id: "c", content: "Fix the parser", status: "failed", worker: "t1" },
+          { id: "d", content: "Ship docs", status: "pending" },
+        ]}
+        surface="pill"
+      />,
+    );
+
+    expect(screen.getByText("0/4")).toBeVisible();
+    expect(screen.getByText("Waiting on you")).toBeVisible();
+    expect(screen.getByText("Waiting on others")).toBeVisible();
+    expect(screen.getByText("Failed")).toBeVisible();
+  });
+
   it("starts collapsed by default on non-Chat/non-Code inline surfaces", () => {
     render(<TodoPlan todos={TODOS} surface="inline" />);
     expect(screen.queryByRole("checkbox", { name: "Inspect codebase" })).toBeNull();

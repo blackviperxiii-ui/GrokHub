@@ -12218,6 +12218,16 @@ fieldset.channel label {
   font-weight: 600;
 }
 
+.todo-plan-state {
+  flex-shrink: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.todo-plan-state--failed {
+  color: var(--danger);
+}
+
 .todo-plan-how {
   padding-left: 24px;
   font-size: var(--font-caption);

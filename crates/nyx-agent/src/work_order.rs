@@ -124,7 +124,7 @@ impl Check {
         }
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         match self {
             Self::Command { run, expect, .. } if expect.is_empty() => {
                 format!("`{run}` exits 0")

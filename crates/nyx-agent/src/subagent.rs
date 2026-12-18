@@ -795,6 +795,18 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         Some((opened, note)) => (Some(opened), note),
         None => (None, None),
     };
+    // A work order gets its ledger row before its helper starts.
+    if let Some(order) = &spec.order {
+        crate::ledger::dispatch(
+            call.session,
+            &crate::ledger::Dispatch {
+                order,
+                worker: &id,
+                model: &child_model,
+                rung: rung.map(crate::subagent_policy::Rung::number),
+            },
+        );
+    }
     (call.on_event)(LoopEvent::Task {
         id: id.clone(),
         title: title.clone(),
@@ -1331,12 +1343,19 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     }
     // A work order's helper ends with its machine-readable result block.
     if let Some(order) = &job.order {
-        let block = crate::work_order::result_block(
-            order,
-            &job.agent_id,
-            status_kind(&done.stop, done.cause),
-            &done.said,
+        let status = status_kind(&done.stop, done.cause);
+        crate::ledger::land(
+            &job.parent_session,
+            &crate::ledger::Landing {
+                worker: &job.agent_id,
+                status,
+                report: &done.said,
+                defects: &order_defects(order, &done),
+                model: &job.model,
+                rung: job.ladder.as_ref().map(|l| l.rung.number()),
+            },
         );
+        let block = crate::work_order::result_block(order, &job.agent_id, status, &done.said);
         if !done.text.is_empty() {
             done.text.push('\n');
         }
@@ -5551,6 +5570,7 @@ mod tests {
                 status: "completed".into(),
                 how: None,
                 source: None,
+                ..Default::default()
             }],
         );
         std::fs::write(project.join("total.txt"), "41\n").unwrap();
