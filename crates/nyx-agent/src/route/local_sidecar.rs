@@ -679,9 +679,15 @@ fn select_launch_args(
         .parent()
         .and_then(Path::parent)
         .or_else(|| model.parent());
-    let preset = super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
-    let use_router =
-        router_ok && super::local_preset::supports_router_mode(help) && preset.models.len() > 1;
+    let mut preset =
+        super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
+    let use_router = router_ok
+        && !bare_cpu
+        && super::local_preset::supports_router_mode(help)
+        && preset.models.len() > 1;
+    if use_router {
+        preset.configure_coload(launch, autoconfig::free_now(), help);
+    }
     if use_router {
         let preset_path = binary.with_file_name("llama-models-preset.ini");
         if let Ok(written) = preset.write_to(&preset_path) {
