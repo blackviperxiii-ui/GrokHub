@@ -60,9 +60,21 @@
 
 .memory-boundary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-8);
   margin: 0;
+}
+
+@container page (min-width: 960px) {
+  .memory-boundary-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@container page (max-width: 480px) {
+  .memory-boundary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .memory-boundary-item {
