@@ -475,13 +475,19 @@ fn quick(facts: &Facts) -> bool {
     }
 }
 
+/// Whether a lead on `lead_model` may start helpers at all. An on-device
+/// lead may not, so nothing should tell it to (`decide`'s first rule).
+pub fn lead_delegates(lead_model: &str) -> bool {
+    !crate::route::local::is_local(lead_model)
+}
+
 /// The decision itself. Pure, so every rule has a test.
 pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     let refuse = |rule: &'static str, text: &str| Verdict::Refuse {
         rule,
         text: text.to_string(),
     };
-    if crate::route::local::is_local(ask.lead_model) {
+    if !lead_delegates(ask.lead_model) {
         return refuse(
             "lead-on-device",
             "Helpers don't run under an on-device lead model. Do this step yourself.",
