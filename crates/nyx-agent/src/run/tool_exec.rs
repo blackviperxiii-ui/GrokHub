@@ -428,10 +428,33 @@ pub(super) fn execute_tool_batch(
             state.shell_image_cmds.insert(key.clone());
         }
         let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
+        let worker_fail_stop = !refused
+            && output.failed
+            && crate::route::local_worker::note_tool_fail(&call.name, &call.arguments);
         if refused {
             push_refusal(history, input.conversation_id, call, output);
         } else {
             push_output(history, input.conversation_id, call, output);
+        }
+        if worker_fail_stop && !cancelled && !halted {
+            call_i += 1;
+            abandon_calls(
+                &calls,
+                call_i,
+                "Stopped early: the same tool call failed twice",
+                history,
+                input.conversation_id,
+                on_event,
+            );
+            crate::route::local_pair::drop_worker();
+            stop_with_note(
+                history,
+                on_event,
+                "Stopped early: the same tool call failed twice".to_string(),
+            );
+            return BatchStepResult::Stop(
+                state.end(super::EndCause::WorkerFailRepeat, StopReason::MaxTurns),
+            );
         }
         // A new case for `preference`: the turn ends on its one question.
         let pause = (call.name == tools::preference::NAME)

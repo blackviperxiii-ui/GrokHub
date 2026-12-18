@@ -27,6 +27,8 @@ use crate::{CancelToken, Usage};
 
 /// Tries the same helper gets, on one rung, after an answer fails a check.
 pub const RETRIES_PER_RUNG: u32 = 2;
+/// Send-backs a local-pair worker gets before the order climbs to the lead.
+pub const RETRIES_LOCAL_WORKER: u32 = crate::route::local_worker::RETRIES_LOCAL_WORKER;
 
 /// How much of each written file the judge sees.
 const FILE_CLIP: usize = 4000;
