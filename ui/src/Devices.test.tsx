@@ -826,4 +826,12 @@ describe("Devices", () => {
     expect(rows[0]).toHaveTextContent("Online");
     expect(rows[1]).toHaveTextContent("Offline");
   });
+
+  it("handles a null nearbyShares response without crashing Devices", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue(SHARE_OFF_VIEW);
+    api.nearbyShares.mockResolvedValue(null as unknown as { name: string; address: string }[]);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    expect(await screen.findByText(NEARBY_EMPTY)).toBeVisible();
+  });
 });
