@@ -1,0 +1,1 @@
+- Pictures dragged from a web page now drop into the chat composer, and a link that can't be read says so instead of opening in the window. Switching chats while files are still being attached no longer drops them into the new chat, quick pastes stop at the attachment limit, and attach errors read as a plain sentence.
