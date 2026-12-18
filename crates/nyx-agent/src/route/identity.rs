@@ -1,10 +1,8 @@
-//! Who is answering. The prompt names the assistant Grok, so a reply from the
-//! device or a provider model used to insist it was Grok when asked which
-//! model it is. A call the router sends anywhere but an xAI Grok model gets
-//! one paragraph at the end of its first system message naming the model the
-//! router actually picked, who serves it, and the reasoning effort the call is
-//! sent with. The app shows neither anywhere, so asking in chat is how a user
-//! finds out. Only the sent copy changes, never the session's history.
+//! Who is answering. Nyx is the app's assistant persona, independent of its
+//! underlying model. A call routed outside direct xAI gets a paragraph naming
+//! the actual model, provider and reasoning effort for questions about them.
+//! Only the sent copy changes, never the session's history. Direct xAI keeps
+//! its stable prompt and receives truthful route facts only when asked.
 
 use nyx_core::model_registry::discover::split_provider_model;
 
@@ -61,22 +59,10 @@ fn provider_name(id: &str) -> String {
     }
 }
 
-/// An xAI Grok model: the prompt's persona is already true.
+/// An xAI Grok model reached directly (no provider stamp needed).
 pub fn is_grok(model: &str) -> bool {
     let m = model.trim();
     !super::local::is_local(m) && split_provider_model(m).is_none()
-}
-
-/// A Grok model reached through a provider (`openrouter/x-ai/grok-4`).
-fn grok_family(model: &str) -> bool {
-    split_provider_model(model.trim()).is_some_and(|(_, wire)| {
-        let wire = wire.to_ascii_lowercase();
-        wire.starts_with("x-ai/")
-            || wire
-                .rsplit('/')
-                .next()
-                .is_some_and(|s| s.starts_with("grok"))
-    })
 }
 
 /// How the paragraph states the call's reasoning effort: empty when the call
@@ -96,15 +82,13 @@ pub fn line(model: &str, local_name: Option<&str>, effort: Option<&str>) -> Stri
     let who = describe(model, local_name);
     let how = effort_words(effort);
     let ask = if how.is_empty() {
-        "When the user asks which model or AI is answering, name this model plainly"
+        "Only when the user asks which model or AI is answering, name this model plainly"
     } else {
-        "When the user asks which model or AI is answering, or at what effort, name this model and effort plainly"
+        "Only when the user asks which model or AI is answering, or at what effort, name this model and effort plainly"
     };
-    if grok_family(model) {
-        return format!("{OPENS}{who}, which {product} sent this turn to{how}. {ask}.");
-    }
+    let companion = nyx_core::brand::companion_name();
     format!(
-        "{OPENS}{who}, which {product} sent this turn to{how}. \"Grok\" above is this app's assistant name, not your model. {ask}, and never insist you are Grok or made by xAI."
+        "{OPENS}{who}, which {product} sent this turn to{how}. {companion} is the assistant persona, not the underlying model. {ask}, without claiming a different model or provider."
     )
 }
 
@@ -260,16 +244,43 @@ mod tests {
     }
 
     #[test]
+    fn real_system_prompt_keeps_nyx_on_local_and_online_routes() {
+        let prompt = crate::prompt::system_prompt_chat_parts("", "");
+        for model in [
+            "grok-4.7",
+            "local:small",
+            "openrouter/vendor/model",
+            "openrouter/x-ai/grok-4",
+        ] {
+            let mut input = vec![system(&prompt), user("hi")];
+            stamp(&mut input, model, Some("Qwen3-8B"), Some("high"));
+            let first = text_of(&input[0]);
+            assert!(
+                first.starts_with("You are Nyx inside Nyx Agent."),
+                "{model}"
+            );
+            assert!(
+                first.contains("Stay Nyx across voices and models"),
+                "{model}"
+            );
+            if !is_grok(model) {
+                assert!(first.contains("Nyx is the assistant persona"), "{model}");
+                assert!(first.contains("Only when the user asks"), "{model}");
+            }
+        }
+    }
+
+    #[test]
     fn the_stamp_rides_the_first_system_message_once_and_skips_grok() {
         let mut input = vec![
-            system("You are Grok inside Nyx Agent."),
+            system("You are Nyx inside Nyx Agent."),
             user("which model are you?"),
         ];
         stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
         assert_eq!(input.len(), 2, "no second system message");
         let first = text_of(&input[0]).to_string();
-        assert!(first.starts_with("You are Grok inside Nyx Agent.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
-        assert!(first.contains("never insist you are Grok"));
+        assert!(first.starts_with("You are Nyx inside Nyx Agent.\n\n[Model identity] This reply comes from Qwen3-8B, an open model"), "{first}");
+        assert!(first.contains("Nyx is the assistant persona, not the underlying model."));
         // A second stamp (xAI fell back to another route) replaces the first.
         stamp(&mut input, "openrouter/vendor/model", None, None);
         let again = text_of(&input[0]);
@@ -281,9 +292,9 @@ mod tests {
         assert!(!again.contains("Qwen3-8B"));
         assert_eq!(text_of(&input[1]), "which model are you?");
         // A Grok model keeps the prompt untouched.
-        let mut grok = vec![system("You are Grok inside Nyx Agent."), user("hi")];
+        let mut grok = vec![system("You are Nyx inside Nyx Agent."), user("hi")];
         stamp(&mut grok, "grok-4.7", None, Some("high"));
-        assert_eq!(text_of(&grok[0]), "You are Grok inside Nyx Agent.");
+        assert_eq!(text_of(&grok[0]), "You are Nyx inside Nyx Agent.");
         // No system message: one is added up front.
         let mut bare = vec![user("hi")];
         stamp(&mut bare, "anthropic/claude-x", None, None);
@@ -300,7 +311,7 @@ mod tests {
         assert_eq!(
             text_of(&with[0]),
             format!(
-                "[Model identity] This reply comes from `vendor/model`, served through OpenRouter, which {product} sent this turn to at High reasoning effort. \"Grok\" above is this app's assistant name, not your model. When the user asks which model or AI is answering, or at what effort, name this model and effort plainly, and never insist you are Grok or made by xAI."
+                "[Model identity] This reply comes from `vendor/model`, served through OpenRouter, which {product} sent this turn to at High reasoning effort. Nyx is the assistant persona, not the underlying model. Only when the user asks which model or AI is answering, or at what effort, name this model and effort plainly, without claiming a different model or provider."
             )
         );
         let mut without = vec![user("which model are you?")];
@@ -308,32 +319,32 @@ mod tests {
         assert_eq!(
             text_of(&without[0]),
             format!(
-                "[Model identity] This reply comes from `vendor/model`, served through OpenRouter, which {product} sent this turn to. \"Grok\" above is this app's assistant name, not your model. When the user asks which model or AI is answering, name this model plainly, and never insist you are Grok or made by xAI."
+                "[Model identity] This reply comes from `vendor/model`, served through OpenRouter, which {product} sent this turn to. Nyx is the assistant persona, not the underlying model. Only when the user asks which model or AI is answering, name this model plainly, without claiming a different model or provider."
             )
         );
         assert_eq!(
             line("local:small", Some("Qwen3-8B"), Some("none")),
             format!(
-                "[Model identity] This reply comes from Qwen3-8B, an open model running on this computer through llama.cpp, which {product} sent this turn to with reasoning off. \"Grok\" above is this app's assistant name, not your model. When the user asks which model or AI is answering, or at what effort, name this model and effort plainly, and never insist you are Grok or made by xAI."
+                "[Model identity] This reply comes from Qwen3-8B, an open model running on this computer through llama.cpp, which {product} sent this turn to with reasoning off. Nyx is the assistant persona, not the underlying model. Only when the user asks which model or AI is answering, or at what effort, name this model and effort plainly, without claiming a different model or provider."
             )
         );
         assert_eq!(
             line("openrouter/x-ai/grok-4", None, Some("low")),
             format!(
-                "[Model identity] This reply comes from `x-ai/grok-4`, served through OpenRouter, which {product} sent this turn to at Low reasoning effort. When the user asks which model or AI is answering, or at what effort, name this model and effort plainly."
+                "[Model identity] This reply comes from `x-ai/grok-4`, served through OpenRouter, which {product} sent this turn to at Low reasoning effort. Nyx is the assistant persona, not the underlying model. Only when the user asks which model or AI is answering, or at what effort, name this model and effort plainly, without claiming a different model or provider."
             )
         );
     }
 
     #[test]
     fn grok_through_a_provider_and_the_tag_in_a_prompt() {
-        // Grok through OpenRouter is still Grok: no "never insist you are Grok".
+        // Grok through OpenRouter is still an actual Grok model, but the assistant is Nyx.
         let grok = line("openrouter/x-ai/grok-4", None, None);
         assert!(
             grok.contains("`x-ai/grok-4`, served through OpenRouter"),
             "{grok}"
         );
-        assert!(!grok.contains("never insist"), "{grok}");
+        assert!(grok.contains("Nyx is the assistant persona"), "{grok}");
         // A prompt that merely names the tag keeps its text; only a stamp goes.
         let mut input = vec![
             system("Rules mention [Model identity] lines. Keep this."),
@@ -349,11 +360,11 @@ mod tests {
 
     #[test]
     fn falling_back_to_grok_strips_a_prior_non_grok_identity_stamp() {
-        let mut input = vec![system("You are Grok inside Nyx Agent."), user("hi")];
+        let mut input = vec![system("You are Nyx inside Nyx Agent."), user("hi")];
         stamp(&mut input, "local:small", Some("Qwen3-8B"), None);
         assert!(text_of(&input[0]).contains(TAG));
         stamp(&mut input, "grok-4.7", None, Some("high"));
-        assert_eq!(text_of(&input[0]), "You are Grok inside Nyx Agent.");
+        assert_eq!(text_of(&input[0]), "You are Nyx inside Nyx Agent.");
 
         let mut bare = vec![user("hi")];
         stamp(&mut bare, "openrouter/vendor/model", None, None);
