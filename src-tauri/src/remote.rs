@@ -1512,7 +1512,10 @@ fn chat_alert_from_event(chat: &str, event: &Value, seq: u64) -> Option<RemoteAl
         }
         "done" => {
             let stop = event["stop"].as_str().unwrap_or("");
-            if stop == "cancelled" || stop == crate::agent::HALTED {
+            if !nyx_core::work_chat::reply_finished_eligible(
+                stop,
+                event["worked"].as_bool().unwrap_or(false),
+            ) {
                 return None;
             }
             Some(RemoteAlert {
@@ -3425,6 +3428,22 @@ mod tests {
     }
 
     #[test]
+    fn remote_reply_finished_requires_work_and_a_finished_turn() {
+        for (worked, stop, expected) in [
+            (false, "end_turn", false),
+            (true, "end_turn", true),
+            (true, "halted", false),
+            (true, "cancelled", false),
+        ] {
+            let event = json!({"kind": "done", "stop": stop, "worked": worked});
+            assert_eq!(
+                chat_alert_from_event("chat-a", &event, 1).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn needs_you_and_run_done_emit_scoped_remote_alerts_over_sse() {
         let access = WebAccess::default();
         let view = access
@@ -3491,7 +3510,7 @@ mod tests {
             "chat://event",
             &json!({
                 "conversationId": "web-chat-1",
-                "event": { "kind": "done", "stop": "end_turn" }
+                "event": { "kind": "done", "stop": "end_turn", "worked": true }
             })
             .to_string(),
         );
