@@ -8224,4 +8224,91 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(tx);
     }
+
+    /// Hard Send / Delete for every worker kind: the child gate is never
+    /// looser than the parent, so Always + latched still refuse, attended or
+    /// not, including a continued general, a worktree helper, a background
+    /// helper and a local-model step.
+    #[test]
+    fn every_worker_kind_refuses_hard_send_and_delete() {
+        let send_refuse = Decision::Refuse(
+            "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool"
+                .into(),
+        );
+        let delete_refuse = Decision::Refuse(crate::harness::BACKUP_RAIL.into());
+        let ws = Path::new(".");
+        let ask = |gate: &Gate, name: &str| {
+            crate::gate::decide_with(gate, name, "{}", true, None, ws, None)
+        };
+
+        let parent_attended = chat(PermMode::Always, false, true);
+        let parent_away = chat(PermMode::Always, false, false);
+
+        // Foreground general: copies the parent gate.
+        let foreground = child_gate(&parent_attended, false);
+        assert_eq!(foreground, parent_attended);
+        assert_eq!(ask(&foreground, "hard_send_stub"), send_refuse);
+        assert_eq!(ask(&foreground, "drive__delete_file"), delete_refuse);
+
+        // Background: same copy, whether the parent is here or away.
+        for parent in [parent_attended, parent_away] {
+            let background = child_gate(&parent, false);
+            assert_eq!(background, parent);
+            assert_eq!(ask(&background, "hard_send_stub"), send_refuse);
+            assert_eq!(ask(&background, "drive__delete_file"), delete_refuse);
+        }
+
+        // Worktree and continued are general children: never looser.
+        let worktree = child_gate(&parent_attended, false);
+        let continued = child_gate(&parent_attended, false);
+        assert_eq!(worktree, parent_attended);
+        assert_eq!(continued, parent_attended);
+        for gate in [worktree, continued] {
+            assert_eq!(ask(&gate, "hard_send_stub"), send_refuse);
+            assert_eq!(ask(&gate, "drive__delete_file"), delete_refuse);
+        }
+
+        // Explore tightens (read-only) and still never runs a hard send.
+        let explore = child_gate(&parent_attended, true);
+        assert!(explore.readonly_session);
+        assert!(!explore.desktop);
+        assert_eq!(ask(&explore, "hard_send_stub"), send_refuse);
+        assert_eq!(ask(&explore, "drive__delete_file"), delete_refuse);
+
+        // Local-model step: the gate reads the call, never which model wrote it.
+        let _local = crate::route::live::StepOnDeviceForTests::set(true);
+        let local = child_gate(&parent_attended, false);
+        assert_eq!(ask(&local, "hard_send_stub"), send_refuse);
+        assert_eq!(ask(&local, "drive__delete_file"), delete_refuse);
+    }
+
+    /// AC-4: `gh pr merge` stays hard-class Ship for every worker kind's gate.
+    #[test]
+    fn every_worker_kind_keeps_gh_pr_merge_as_hard_class_ship() {
+        let call = serde_json::json!({ "command": "gh pr merge 3 --squash" }).to_string();
+        let parent = chat(PermMode::Always, false, true);
+        for explore in [false, true] {
+            let gate = child_gate(&parent, explore);
+            assert_eq!(
+                crate::harness::hard_class("run_terminal_command", &call),
+                Some(crate::harness::HardClass::Ship),
+                "explore={explore}"
+            );
+            // Explore refuses the shell tool itself; general hits the ship rail
+            // (runs only when the rail accepts a named non-protected branch merge).
+            let hit = crate::gate::decide_with(&gate, "run_terminal_command", &call, true, None, Path::new("."), None);
+            match (explore, hit) {
+                (true, Decision::Refuse(why)) => {
+                    assert!(why.contains(READ_ONLY_PHASE), "{why}");
+                }
+                (false, Decision::Run | Decision::Refuse(_)) => {}
+                (explore, other) => panic!("explore={explore}: {other:?}"),
+            }
+        }
+        let _local = crate::route::live::StepOnDeviceForTests::set(true);
+        assert_eq!(
+            crate::harness::hard_class("run_terminal_command", &call),
+            Some(crate::harness::HardClass::Ship)
+        );
+    }
 }

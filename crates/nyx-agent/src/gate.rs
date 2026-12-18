@@ -1185,6 +1185,66 @@ mod tests {
         assert!(inbox.waiting.lock().unwrap().is_empty());
     }
 
+    /// AC-2: an Allow meant for worker A never unlocks worker B's wait, and a
+    /// hard Send still refuses under Always for both workers.
+    #[test]
+    fn approval_for_worker_a_does_not_let_worker_b_run_a_hard_call() {
+        let (tx, inbox) = PermitInbox::pair();
+        let inbox = std::sync::Arc::new(inbox.with_ttl(Duration::from_millis(80)));
+        let cancel = CancelToken::new();
+        let inbox_b = std::sync::Arc::clone(&inbox);
+        let cancel_b = cancel.clone();
+        let b = std::thread::spawn(move || inbox_b.wait("worker-b-send", &cancel_b, &|| false));
+        while inbox.waiting.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // An Allow for worker A arrives while B waits: B must not take it.
+        tx.send(note("worker-a-send", PermAnswer::Allow)).unwrap();
+        assert_eq!(b.join().unwrap(), Waited::TimedOut);
+        assert!(
+            inbox
+                .parked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.id == "worker-a-send" && n.answer == PermAnswer::Allow),
+            "worker A's Allow stays parked for A, not consumed by B"
+        );
+
+        let always = gate(PermMode::Always, false, true, true);
+        let send_refuse = Decision::Refuse(
+            "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool"
+                .into(),
+        );
+        // Even with Always latched, neither worker's hard Send runs.
+        for _worker in ["worker-a", "worker-b"] {
+            assert_eq!(
+                decide_with(
+                    &always,
+                    "hard_send_stub",
+                    "{}",
+                    true,
+                    None,
+                    Path::new("."),
+                    None
+                ),
+                send_refuse
+            );
+            assert_eq!(
+                decide_with(
+                    &always,
+                    "drive__delete_file",
+                    "{}",
+                    true,
+                    None,
+                    Path::new("."),
+                    None
+                ),
+                Decision::Refuse(crate::harness::BACKUP_RAIL.into())
+            );
+        }
+    }
+
     #[test]
     fn drain_drops_stale_answers_but_keeps_a_waiting_helpers() {
         let (tx, inbox) = PermitInbox::pair();
