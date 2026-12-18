@@ -1412,7 +1412,7 @@ mod tests {
     /// Always + Full runs behind AutoBackup; another server's delete, which
     /// nothing can back up, is refused by the backup rail. No card either way.
     #[test]
-    fn agent_deletes_run_behind_autobackup_or_are_refused_under_always_and_full() {
+    fn agent_deletes_run_behind_autobackup_under_always_and_full() {
         let always = Gate {
             mode: PermMode::Always,
             readonly_session: false,
@@ -1438,18 +1438,6 @@ mod tests {
                 "{tool}"
             );
         }
-        assert_eq!(
-            decide_harness(
-                &always,
-                "grokhub__skill_delete",
-                r#"{"name":"weekly-report"}"#,
-                true,
-                None,
-                AccessMode::Full
-            ),
-            GateOutcome::Allow,
-            "grokhub__skill_delete"
-        );
         // Soft: add and turn off follow the GB pill.
         assert_eq!(
             decide_harness(

@@ -235,6 +235,9 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         Err(e) => return ToolOutput::err(super::workspace_unavailable_error(ctx.workspace, &e)),
     };
     let timeout = timeout_from(args);
+    // The script can write anywhere, so `/rewind step` gets the workspace as
+    // it was before it, as for a shell command.
+    crate::file_checkpoint::before_shell(&cwd, "python3 -");
     let mut child = match spawn_python(&cwd) {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(e),

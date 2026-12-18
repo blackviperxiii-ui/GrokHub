@@ -13,9 +13,8 @@
 - the retired cabin's change_undo.rs: LedgerWatch reads ledger lines the server process wrote.
 ## Change recipe
 - New tool: add a `SELF_TOOLS` row and its `mcp_tools` entry (same order), its arm in `run`, and a test that asks `harness::decide` for both the bare and `grokhub-self__` names.
-- New guarded target: add it to `GUARDED` in `crates/nyx-agent/src/self_manage/mod.rs`; the guard runs as a hard floor, before any ledger write.
 ## What breaks it
-- A side path around `harness::decide`: the classes live in `hard_class` / `hard_floor` (`crates/nyx-agent/src/harness/hard.rs`), so paths A and E agree.
+- A side path around `harness::decide`: the classes live in `hard_class` (`crates/nyx-agent/src/harness/hard.rs`), so paths A and E agree.
 - A token in args, a span, the ledger, a park file, or `mcp.json`. It comes only from the elicit card and is sealed by `seal_connection_token`; the entry keeps `tokenRef`.
 - Writing into the user's `~/.grok`: GrokHub never touches the Grok Build CLI's config or credentials.
 - Building an `UndoAsk` here: no tool can undo; Undo stays a click or typing (only_typing_or_a_click_builds_an_undo_ask).

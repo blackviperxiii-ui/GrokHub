@@ -1576,12 +1576,7 @@ fn run_readonly_tool_batch(
 
 /// Trail span for a structured tool failure. `retried` marks the second attempt
 /// after a transient backoff.
-fn note_tool_error_span(
-    session_id: &str,
-    call: &FunctionCall,
-    kind: ToolErrorKind,
-    retried: bool,
-) {
+fn note_tool_error_span(session_id: &str, call: &FunctionCall, kind: ToolErrorKind, retried: bool) {
     let result = if retried {
         format!("failed:{}:retried", kind.as_str())
     } else {

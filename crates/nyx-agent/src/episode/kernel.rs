@@ -61,7 +61,7 @@ const LOOP_ONLY: &[&str] = &[
 ];
 /// What a desktop task gets for a merge request. Helpers belong to a chat's
 /// lead, and only its card says whose work goes where.
-const MERGE_NOT_HERE: &str =
+pub(crate) const MERGE_NOT_HERE: &str =
     "a desktop task can't ask for a merge: helper work is merged from the chat's Tasks panel";
 
 pub struct KernelIn<'a> {

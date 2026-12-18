@@ -402,7 +402,6 @@ pub fn ha_available() -> bool {
 pub const OFF_MSG: &str =
     "Home Assistant is off. Turn it on under Settings → Your PC → PC helpers, add the address and a long-lived access token, then try again.";
 
-
 fn need_host() -> Result<Arc<dyn HomeAssistantOps>, ToolOutput> {
     host().ok_or_else(|| {
         if super::home_matter::available() {

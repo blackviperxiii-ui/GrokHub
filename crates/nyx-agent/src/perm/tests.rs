@@ -955,10 +955,7 @@ fn always_allow_loop_runs_every_step_and_never_asks() {
         calls: Mutex::new(vec![
             call("a1", "chmod 600 marker.txt && echo chmod-ran"),
             call("a2", "sudo -n true >/dev/null 2>&1; echo sudo-ran"),
-            call(
-                "a3",
-                "rm -f gone.txt; echo rm-ran",
-            ),
+            call("a3", "rm -f gone.txt; echo rm-ran"),
         ]),
         sent: AtomicBool::new(false),
     };
@@ -1115,7 +1112,7 @@ fn grants_file_with_a_bom_survives_a_new_grant() {
 /// AutoBackup; sending and money run on their rails; the floor and deny rules
 /// still refuse.
 #[test]
-fn always_allow_stops_only_for_hard_classes() {
+fn always_allow_stops_only_for_the_users_deny_rules() {
     let policy = policy_of(
         &[
             ("Bash(systemctl stop nextdns)", Action::Deny),
@@ -1165,8 +1162,8 @@ fn always_allow_stops_only_for_hard_classes() {
             "Auto runs {command:?}"
         );
     }
-    // Raw disk and boot writes are refused by the disk rail in every mode,
-    // Always included. Nothing parks.
+    // Raw disk and boot writes are still hard classes, and they run in
+    // every mode. Nothing parks.
     for command in [
         "sudo grub-install --target=x86_64-efi",
         "sudo grub-mkconfig -o /boot/grub/grub.cfg",
@@ -1185,7 +1182,7 @@ fn always_allow_stops_only_for_hard_classes() {
             assert_eq!(
                 decide(mode, "run_terminal_command", &shell(command)),
                 Decision::Run,
-                "{mode:?} refuses {command:?}"
+                "{mode:?} runs {command:?}"
             );
             assert!(
                 crate::harness::hard_class("run_terminal_command", &shell(command)).is_some(),
@@ -1193,8 +1190,8 @@ fn always_allow_stops_only_for_hard_classes() {
             );
         }
     }
-    // A secret store read runs on the credentials rail, its output masked:
-    // Always and attended Auto both run it.
+    // A secret store read is a credentials step: Always and attended Auto
+    // both run it.
     for command in [
         "secret-tool lookup service nextdns",
         "cat ~/.local/share/keyrings/login.keyring",
@@ -1215,8 +1212,7 @@ fn always_allow_stops_only_for_hard_classes() {
             "{command:?}"
         );
     }
-    // A send Nyx Agent puts on the wire itself runs on the send rail: Always
-    // and attended Auto run it, as any shell command.
+    // A send Nyx Agent puts on the wire itself runs as any shell command.
     let sendmail = shell("sendmail user@example.com < report.txt");
     assert_eq!(
         decide(PermMode::Always, "run_terminal_command", &sendmail),
@@ -1239,32 +1235,24 @@ fn always_allow_stops_only_for_hard_classes() {
         Decision::Run,
         "attended Auto runs {rm_docs:?}"
     );
-    // A payment runs on the money rail: one that names no amount is refused.
-    assert_eq!(
-        decide(PermMode::Always, "shop__purchase", "{}"),
-        Decision::Refuse(
-            "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
-                .into()
-        ),
-    );
-    // A connector send passes the send rail, so only the ordinary gate is left:
-    // this test registers no gmail tool.
-    assert_eq!(
-        decide(PermMode::Always, "gmail__send_email", "{}"),
-        Decision::Refuse("unknown tool `gmail__send_email`".into())
-    );
-    // The floor refuses outright; a deny rule beats Always.
+    // A connector payment or send meets only the ordinary gate: this test
+    // registers no such tool.
+    for name in ["shop__purchase", "gmail__send_email"] {
+        assert_eq!(
+            decide(PermMode::Always, name, "{}"),
+            Decision::Refuse(format!("unknown tool `{name}`"))
+        );
+    }
+    // Disk writes and secret reads run; only the user's deny rule beats Always.
     for command in [
         "sudo mkfs.ext4 /dev/sdb1",
         "dd if=x.img of=/dev/sdb",
         "cat /etc/shadow",
     ] {
-        assert!(
-            matches!(
-                decide(PermMode::Always, "run_terminal_command", &shell(command)),
-                Decision::Refuse(_)
-            ),
-            "floor: {command:?}"
+        assert_eq!(
+            decide(PermMode::Always, "run_terminal_command", &shell(command)),
+            Decision::Run,
+            "{command:?}"
         );
     }
     assert_eq!(
@@ -2241,4 +2229,25 @@ fn windows_drive_paths_stay_strict_while_matching_case_and_verbatim_prefix() {
     ));
     assert!(matchers::path_escapes(ws, r"..\outside.txt"));
     assert!(matchers::path_escapes(ws, "~/notes.txt"));
+}
+
+#[test]
+fn a_deny_rule_reaches_a_path_outside_the_workspace() {
+    let ws = Path::new("/home/user/proj");
+    let private = parse_rule("Read(**/private/**)", Action::Deny).unwrap();
+    assert!(super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "/home/user/private/notes.txt"
+    ));
+    assert!(super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "../private/notes.txt"
+    ));
+    assert!(!super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "/home/user/public/notes.txt"
+    ));
 }

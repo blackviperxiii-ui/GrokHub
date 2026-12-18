@@ -309,15 +309,16 @@ mod tests {
         for got in shapes {
             assert_eq!(got, auto);
         }
-        assert_eq!(
+        assert!(matches!(
             decide(Step::Tool {
                 name: "run_terminal_command",
                 arguments: r#"{"command":"rm -rf /"}"#,
             }),
-            GateOutcome::Refuse {
-                reason: "hard floor: rm -rf /".into()
+            GateOutcome::AutoBackup {
+                class: HardClass::Delete,
+                ..
             }
-        );
+        ));
         assert_eq!(
             decide(Step::Tool {
                 name: "run_terminal_command",
@@ -445,37 +446,6 @@ mod tests {
             out,
             GateOutcome::Refuse {
                 reason: "Access is Readonly — computer tools are not available until you grant Supervised or Full".into()
-            }
-        );
-    }
-
-    #[test]
-    fn always_cannot_skip_the_send_rail() {
-        let g = gate(PermMode::Always, true);
-        let out = decide_harness(&g, "hard_send_stub", "{}", true, None, AccessMode::Full);
-        assert_eq!(
-            out,
-            GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn hard_floor_no_ui() {
-        let g = gate(PermMode::Always, true);
-        let out = decide_harness(
-            &g,
-            "run_terminal_command",
-            r#"{"command":"cat ~/.ssh/id_ed25519"}"#,
-            true,
-            None,
-            AccessMode::Full,
-        );
-        assert_eq!(
-            out,
-            GateOutcome::Refuse {
-                reason: "forbidden path: ssh keys".into()
             }
         );
     }

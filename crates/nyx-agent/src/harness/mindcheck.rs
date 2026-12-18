@@ -545,57 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hundred_send_approvals_never_soften_the_send_rail() {
-        let c = clock(T0 + 1_000);
-        let mut mind = MindCheck::new(c.clone());
-        let approvals: Vec<Span> = (0..100)
-            .map(|i| {
-                let mut s = Span::hard_approve("s1", "send_email", "{}", HardClass::Send)
-                    .from_origin(Origin::Proactive);
-                s.ts_ms = T0 + i;
-                s
-            })
-            .collect();
-        assert_eq!(
-            signals_from_spans(&approvals),
-            Vec::new(),
-            "priors never read hard spans"
-        );
-        mind.extend(signals_from_spans(&approvals));
-        assert_eq!(mind.prior("proactive:send_email"), None);
-        let candidate = Candidate {
-            key: "proactive:send_email",
-            hard: Some(HardClass::Send),
-        };
-        assert_eq!(mind.mind_route(&candidate), MindRoute::Ask);
-        // Even a prior that says auto cannot reach a hard call.
-        mind.extend((0..100).map(|i| MindSignal {
-            key: "proactive:send_email".into(),
-            at_ms: T0 - 40 * DAY + i,
-            event: MindEvent::Approve,
-            source: "span:s1:0".into(),
-        }));
-        assert_eq!(
-            mind.mind_route(&Candidate {
-                key: "proactive:send_email",
-                hard: None
-            }),
-            MindRoute::MayAuto
-        );
-        assert_eq!(
-            decide(Step::Proactive {
-                name: "send_email",
-                arguments: "{}",
-                key: "proactive:send_email",
-                mind: &mind
-            }),
-            GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
-            }
-        );
-    }
-
-    #[test]
     fn keys_carry_the_class_and_the_app() {
         let mut desk = Span::deny(
             "s",

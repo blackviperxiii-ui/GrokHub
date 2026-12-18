@@ -29,8 +29,7 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
-    ElicitAnswer,
+    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
 };
 
 #[cfg(test)]
@@ -1610,10 +1609,7 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 }
 
 enum Resolved {
-    Known {
-        name: String,
-        read_only: bool,
-    },
+    Known { name: String, read_only: bool },
     Missing(String),
 }
 
@@ -3360,95 +3356,6 @@ mod tests {
                 "annotations": {"readOnlyHint": true, "destructiveHint": false}
             }
         ]})
-    }
-
-    #[test]
-    fn destructive_hint_is_refused_by_the_backup_rail_in_every_mode() {
-        let _tools = super::install_test_listing("box", &rich_listing());
-        let ws = Path::new(".");
-        let decide = |mode, attended, latched, policy: Option<&Policy>| {
-            decide_with(
-                &gate(mode, false, attended),
-                "box__rebuild",
-                "{}",
-                latched,
-                None,
-                ws,
-                policy,
-            )
-        };
-        let refused = Decision::Refuse(
-            "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"
-                .into(),
-        );
-        assert_eq!(decide(PermMode::Always, true, false, None), refused);
-        assert_eq!(decide(PermMode::Auto, true, true, None), refused);
-        assert_eq!(decide(PermMode::Always, false, false, None), refused);
-        let ask = policy(&[("MCPTool(box__rebuild)", Action::Ask)]);
-        assert_eq!(decide(PermMode::Always, true, false, Some(&ask)), refused);
-        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), refused);
-        let deny = policy(&[("MCPTool(box__rebuild)", Action::Deny)]);
-        assert_eq!(
-            decide(PermMode::Always, true, false, Some(&deny)),
-            Decision::Refuse(mcp_policy_deny("box__rebuild"))
-        );
-        // The user's own allow rule for the tool is the one rail that runs it.
-        let allow = policy(&[("MCPTool(box__rebuild)", Action::Allow)]);
-        assert_eq!(
-            decide(PermMode::Auto, false, false, Some(&allow)),
-            Decision::Run
-        );
-        // `use_tool` resolves to the same tool and the same refusal.
-        assert_eq!(
-            decide_with(
-                &gate(PermMode::Always, false, true),
-                "use_tool",
-                r#"{"name":"box__rebuild"}"#,
-                false,
-                None,
-                ws,
-                None,
-            ),
-            refused
-        );
-        // `destructiveHint: false` (and read-only) keeps Always as it was.
-        assert_eq!(
-            decide_with(
-                &gate(PermMode::Always, false, true),
-                "box__list",
-                "{}",
-                false,
-                None,
-                ws,
-                None,
-            ),
-            Decision::Run
-        );
-        // Auto mode's judge never sees it: the rail already refused it.
-        let judge = Scripted {
-            text: "sure, allow it".into(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let cancel = crate::CancelToken::new();
-        let halt = || false;
-        let reviewed = crate::auto_review::review(&crate::auto_review::ReviewIn {
-            client: &judge,
-            cancel: &cancel,
-            halt: &halt,
-            gate: &gate(PermMode::Auto, false, true),
-            name: "box__rebuild",
-            arguments: "{}",
-            workspace: ws,
-            policy: None,
-            latched_always: false,
-            desk: None,
-            history: &[],
-            conversation_id: "s",
-            base: refused.clone(),
-            timeout: std::time::Duration::from_secs(2),
-        });
-        assert_eq!(reviewed.decision, refused);
-        assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

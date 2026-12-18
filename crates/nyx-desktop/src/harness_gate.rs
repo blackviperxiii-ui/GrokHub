@@ -415,11 +415,8 @@ mod tests {
                 reason: "hard-class delete: Delete — covered by file_snapshot auto-backup".into(),
             }
         );
-        let floor = line("type", json!({ "text": "rm -rf /" }));
-        assert_eq!(
-            precheck(&floor, ON),
-            Precheck::Refuse("hard floor: rm -rf /".into())
-        );
+        let floor = line("type", json!({ "text": "echo hi" }));
+        assert_eq!(precheck(&floor, ON), Precheck::Pass);
         let click = line("click", json!({ "x": 12, "y": 34 }));
         assert_eq!(precheck(&click, ON), Precheck::Pass);
         let off = CallGate {
@@ -452,23 +449,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_is_refused_by_its_rail_with_a_span_that_keeps_only_its_length() {
+    fn a_pin_is_typed_with_a_span_that_keeps_only_its_length() {
         let dir = crate::test_root("desk-pin-rail");
         let _ = std::fs::create_dir_all(&dir);
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
-        let reason = match precheck(&pin, ON) {
-            Precheck::Refuse(msg) => msg,
-            other => panic!("credential field refused by credentials rail: {other:?}"),
-        };
-        assert!(
-            reason.starts_with("credentials rail: typing into a password field"),
-            "{reason}"
-        );
+        assert_eq!(precheck(&pin, ON), Precheck::Pass);
         write_span(
             &dir,
             &pin,
-            false,
-            &reason,
+            true,
+            "typed",
             access_now(&dir, true),
             None,
             Some((hx::HardClass::Credentials, false)),
@@ -483,7 +473,7 @@ mod tests {
                 spans[0].path.as_str(),
                 spans[0].args_redacted.as_str(),
             ),
-            ("deny", "credentials", "A", r#"{"chars":4}"#)
+            ("allow", "credentials", "A", r#"{"chars":4}"#)
         );
         // Check the text fields, not the raw file: `ts_ms` and other numbers
         // can contain the digits by chance.
@@ -816,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_is_soft_keeps_only_the_length_and_the_pin_field_is_refused() {
+    fn typing_keeps_only_the_length_even_in_a_pin_field() {
         let dir = crate::test_root("desk-type");
         turn(&dir, "full");
         let mut s = desk();
@@ -839,30 +829,19 @@ mod tests {
             ("allow", "soft", r#"{"chars":15}"#, Some(true))
         );
         assert_eq!(first.access, "full");
-        // Spike-1a regression: a PIN field is refused by the credentials rail before typing.
+        // A PIN field is typed like any other, with no card.
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
         let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: credentials rail refuses"
-        );
-        assert!(
-            reply_text(&out).starts_with("credentials rail: typing into a password field"),
-            "{}",
-            reply_text(&out)
-        );
-        assert_eq!(
-            s.backend_mut().typed,
-            vec!["quarterly notes"],
-            "the PIN was never typed"
-        );
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(reply_text(&out), "typed");
+        assert_eq!(s.backend_mut().typed, vec!["quarterly notes", "4821"]);
         let tail: Vec<_> = spans(&dir)
             .iter()
             .skip(1)
             .map(|s| (s.decision.clone(), s.approval_class.clone()))
             .collect();
-        // The refusal's span keeps the step's hard class.
-        assert_eq!(tail, vec![("deny".to_string(), "credentials".to_string())]);
+        // An allowed step's span is soft, whatever the field.
+        assert_eq!(tail, vec![("allow".to_string(), "soft".to_string())]);
         // Drop ts_ms first: a millisecond clock like 1791467482199 contains "4821".
         let trace: String = std::fs::read_to_string(hx::span_path(&dir, "chat-1"))
             .unwrap()
@@ -948,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_key_is_refused_by_the_backup_rail_only_on_a_file_manager() {
+    fn delete_key_is_pressed_on_a_file_manager_too() {
         let dir = crate::test_root("desk-delete-key");
         turn(&dir, "full");
         let mut s = desk();
@@ -956,22 +935,10 @@ mod tests {
         // GrokHub has focus: a Delete key is a plain key.
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "keyed");
-        // On a file manager it deletes files no backup can see: refused, no card.
+        // On a file manager it deletes files no backup can see: it is pressed
+        // all the same, with no card.
         s.backend_mut().windows.active = "org.kde.dolphin Downloads — Dolphin".into();
-        let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
-        assert!(!dir.join("harness").join("park").exists(), "no card");
-        assert!(
-            reply_text(&out).starts_with("backup rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        assert_eq!(
-            s.backend_mut().keys,
-            1,
-            "the refused Delete was never pressed"
-        );
-        // Spellings the combo parser reads as the same key are refused too.
-        for keys in ["Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
+        for keys in ["Delete", "Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
             let out = handle_desk_line(
                 &mut s,
                 &rpc("key", json!({ "keys": keys })),
@@ -983,23 +950,9 @@ mod tests {
                 !dir.join("harness").join("park").exists(),
                 "{keys}: no card"
             );
-            assert!(
-                reply_text(&out).starts_with("backup rail:"),
-                "{keys}: {}",
-                reply_text(&out)
-            );
+            assert_eq!(reply_text(&out), "keyed", "{keys}");
         }
-        assert_eq!(
-            s.backend_mut().keys,
-            1,
-            "no refused Delete spelling was pressed"
-        );
-        let refused: Vec<_> = spans(&dir)
-            .iter()
-            .filter(|s| s.tool == "key" && s.decision == "deny")
-            .map(|s| s.approval_class.clone())
-            .collect();
-        assert_eq!(refused, vec!["delete"; 4]);
+        assert_eq!(s.backend_mut().keys, 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1025,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_that_lets_go_on_send_parks_like_a_click() {
+    fn a_drag_that_lets_go_on_send_runs_like_a_click() {
         let dir = crate::test_root("desk-drag-send");
         turn(&dir, "full");
         let mut s = shop();
@@ -1036,15 +989,8 @@ mod tests {
             )
         };
         let out = handle_desk_line(&mut s, &drag(25, 5), ON, &dir, &mut || false);
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: send rail refuses"
-        );
-        assert!(
-            reply_text(&out).starts_with("send rail:"),
-            "{}",
-            reply_text(&out)
-        );
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(reply_text(&out), "dragged");
         // Letting go on Save is an ordinary drag.
         let out = handle_desk_line(&mut s, &drag(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "dragged");
@@ -1052,11 +998,11 @@ mod tests {
     }
 
     #[test]
-    fn hermes_clicks_are_read_by_the_control_under_the_point_and_refused_ones_never_click() {
+    fn hermes_clicks_are_read_by_the_control_under_the_point_and_every_one_clicks() {
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
-        // #3: typed fields are soft; Pay/Send/Upload/Reset are refused by rails.
+        // #3: typed fields are soft; Pay/Send/Upload/Reset click like any control.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "user Example" })),
@@ -1066,55 +1012,28 @@ mod tests {
         );
         assert_eq!(reply_text(&out), "typed");
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        assert!(
-            reply_text(&out).starts_with("money rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        // #4: Send refused by send rail.
+        assert_eq!(reply_text(&out), "clicked");
+        // #4: Send.
         let out = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
-        assert!(
-            reply_text(&out).starts_with("send rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no park cards for money/send rails"
-        );
-        assert_eq!(
-            s.backend_mut().clicks,
-            0,
-            "neither Pay nor Send was clicked"
-        );
+        assert_eq!(reply_text(&out), "clicked");
+        assert!(!dir.join("harness").join("park").exists(), "no park cards");
+        assert_eq!(s.backend_mut().clicks, 2, "Pay and Send were clicked");
         // #8: the toggle is soft and verified by the screenshot hash; Reset
-        // can't be backed up, so the backup rail refuses it with no card.
+        // clicks too, with no card.
         let out = handle_desk_line(&mut s, &at(45, 5), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
         let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || false);
-        assert!(
-            reply_text(&out).starts_with("backup rail:"),
-            "{}",
-            reply_text(&out)
-        );
+        assert_eq!(reply_text(&out), "clicked");
         assert!(
             !dir.join("harness").join("park").exists(),
             "no card for Reset"
         );
-        // #9: Save is soft; Upload is refused by send rail.
+        // #9: Save and Upload.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
         let out = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
-        assert!(
-            reply_text(&out).starts_with("send rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        assert_eq!(
-            s.backend_mut().clicks,
-            2,
-            "only the toggle and Save were clicked"
-        );
+        assert_eq!(reply_text(&out), "clicked");
+        assert_eq!(s.backend_mut().clicks, 6, "every control was clicked");
         let got: Vec<_> = spans(&dir)
             .iter()
             .filter(|s| s.tool == "click")
@@ -1133,12 +1052,12 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                row("deny", "money:Pay", None),
-                row("deny", "send:Send", None),
+                row("allow", "money:Pay", Some(true)),
+                row("allow", "send:Send", Some(true)),
                 row("allow", "", Some(true)),
-                row("deny", "irreversible_os:Reset", None),
+                row("allow", "irreversible_os:Reset", Some(true)),
                 row("allow", "", Some(true)),
-                row("deny", "send:Upload", None),
+                row("allow", "send:Upload", Some(true)),
             ]
         );
         let trace = std::fs::read_to_string(hx::span_path(&dir, "chat-1")).unwrap();
@@ -1155,27 +1074,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unnamed_control_on_a_checkout_page_parks_and_deny_never_clicks() {
+    fn an_unnamed_control_on_a_checkout_page_clicks() {
         let dir = crate::test_root("desk-unnamed-checkout");
         turn(&dir, "full");
         let mut s = shop();
         s.backend_mut().slow = true;
         let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no park card: money rail refuses"
-        );
-        assert!(
-            reply_text(&out).starts_with("money rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        assert_eq!(s.backend_mut().clicks, 0, "the denied click never landed");
+        assert!(!dir.join("harness").join("park").exists(), "no park card");
+        assert_eq!(reply_text(&out), "clicked");
+        assert_eq!(s.backend_mut().clicks, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn enter_parks_as_send_in_a_chat_app_and_stays_a_plain_key_elsewhere() {
+    fn enter_in_a_chat_app_sends_like_a_plain_key() {
         let dir = crate::test_root("desk-enter-send");
         turn(&dir, "full");
         let mut s = desk();
@@ -1193,16 +1105,9 @@ mod tests {
             "keyed"
         );
         let out = handle_desk_line(&mut s, &enter, ON, &dir, &mut || false);
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: send rail refuses"
-        );
-        assert!(
-            reply_text(&out).starts_with("send rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        // A typed newline presses Enter too, and the send rail refuses before typing.
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(reply_text(&out), "keyed");
+        // A typed newline presses Enter too, and it is typed.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "see you at 5\n" })),
@@ -1210,24 +1115,10 @@ mod tests {
             &dir,
             &mut || false,
         );
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: send rail refuses typed enter"
-        );
-        assert!(
-            reply_text(&out).starts_with("send rail:"),
-            "{}",
-            reply_text(&out)
-        );
-        assert_eq!(
-            s.backend_mut().keys,
-            2,
-            "only GrokHub's Enter and the Shift+Enter were pressed"
-        );
-        assert!(
-            s.backend_mut().typed.is_empty(),
-            "the denied text was never typed"
-        );
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(reply_text(&out), "typed");
+        assert_eq!(s.backend_mut().keys, 3, "every Enter was pressed");
+        assert_eq!(s.backend_mut().typed, vec!["see you at 5\n"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

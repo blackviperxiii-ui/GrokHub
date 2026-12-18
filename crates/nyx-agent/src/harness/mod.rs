@@ -172,7 +172,7 @@ pub use git_words::{
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,
-    delete_targets, desk_classify, hard_class, sends_on_wire, needs_window, set_mod_roots,
+    delete_targets, desk_classify, hard_class, needs_window, sends_on_wire, set_mod_roots,
     ClickRule, ClickTarget, HardClass, HardHit, NO_BIN_HINT, TARGET_HINT,
 };
 pub use ladder::{hard_target, ladder_span, Ladder, LadderStep, Rung, RECOVERY_TOOL};

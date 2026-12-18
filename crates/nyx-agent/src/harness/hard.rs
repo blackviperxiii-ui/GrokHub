@@ -1170,7 +1170,8 @@ pub fn credential_field(args: &serde_json::Value) -> bool {
 /// typed text in a browser or desktop app is that app sending.
 pub fn sends_on_wire(name: &str, arguments: &str) -> bool {
     if name == "use_tool" {
-        return use_tool_target(arguments).is_some_and(|(inner, args)| sends_on_wire(&inner, &args));
+        return use_tool_target(arguments)
+            .is_some_and(|(inner, args)| sends_on_wire(&inner, &args));
     }
     if hard_class(name, arguments) != Some(HardClass::Send) {
         return false;
@@ -1237,7 +1238,6 @@ fn flagged_driver(cmd: &str) -> Option<HardClass> {
     let list = nyx_core::driver_check::cached(&crate::perm::app_config_dir());
     nyx_core::driver_check::flag(cmd, &list).map(|_| HardClass::FlaggedDriver)
 }
-
 
 /// Game folders mods go into, lowercase with `/`. A write or a command that
 /// names one parks a card: only the Mods page's own install writes there.

@@ -1772,9 +1772,9 @@ const REFUSAL_PHRASES: &[&str] = &[
     "not available in",
 ];
 
-/// True hard-limit markers: the fix floor (clock speeds, flagged drivers)
-/// and attended-only repair.
-const HARD_LIMIT_MARKERS: &[&str] = &["hard floor:", "at the computer"];
+/// True hard-limit markers: the fix floor (clock speeds, flagged drivers),
+/// a send the user gave no grant for, and attended-only repair.
+const HARD_LIMIT_MARKERS: &[&str] = &["hard floor:", "send rail kept it", "at the computer"];
 
 fn normalize_reply(reply: &str) -> String {
     reply.to_lowercase().replace('\u{2019}', "'")
@@ -1787,8 +1787,8 @@ pub fn capability_refusal(reply: &str) -> bool {
     REFUSAL_PHRASES.iter().any(|p| s.contains(p))
 }
 
-/// The reply already names a hard limit (the fix floor, or Fix that needs
-/// the user at the computer). Those stay; they are not re-prompted.
+/// The reply already names a hard limit (the fix floor, a send with no
+/// grant, or Fix that needs the user at the computer). Those stay; they are not re-prompted.
 pub fn hard_limit_refusal(reply: &str) -> bool {
     let s = normalize_reply(reply);
     HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
@@ -2026,7 +2026,9 @@ mod tests {
             "run_terminal_command",
             &serde_json::json!({ "command": command }).to_string(),
             ok,
-            output, None)
+            output,
+            None,
+        )
     }
 
     fn write(path: &str) -> Ran {
@@ -2034,7 +2036,9 @@ mod tests {
             "write",
             &serde_json::json!({ "path": path, "contents": "x" }).to_string(),
             true,
-            "ok", None)
+            "ok",
+            None,
+        )
     }
 
     fn kinds(f: &[Finding]) -> Vec<&'static str> {
@@ -2047,14 +2051,17 @@ mod tests {
 
     #[test]
     fn a_turn_whose_searches_found_nothing_or_failed_came_up_empty() {
-        let search = |out: &str| Ran::new("web_search", r#"{"query":"patch 2.1"}"#, true, out, None);
+        let search =
+            |out: &str| Ran::new("web_search", r#"{"query":"patch 2.1"}"#, true, out, None);
         let found = search("1. Patch notes - https://example.com/patch-2-1\n");
         let nothing = search("No results.");
         let fetch_failed = Ran::new(
             "web_fetch",
             r#"{"url":"https://example.com/patch-2-1"}"#,
             false,
-            "HTTP 404", None);
+            "HTTP 404",
+            None,
+        );
         let reply = "Here are the notes.";
         assert!(came_up_empty(reply, std::slice::from_ref(&nothing)));
         assert!(came_up_empty(
@@ -2082,12 +2089,16 @@ mod tests {
             "web_fetch",
             r#"{"url":"https://www.wowhead.com/item=226995/aqir-research-token"}"#,
             true,
-            "page text", None);
+            "page text",
+            None,
+        );
         let searched = Ran::new(
             "web_search",
             r#"{"query":"aqir research token turn in"}"#,
             true,
-            "1. Aqir token guide - https://www.icy-veins.com/wow/aqir-tokens\n", None);
+            "1. Aqir token guide - https://www.icy-veins.com/wow/aqir-tokens\n",
+            None,
+        );
         let reply = "Turn them in at the vendor ([Wowhead](https://wowhead.com/item=226995/aqir-research-token)), see https://www.icy-veins.com/wow/aqir-tokens.";
         assert!(sources(reply, &[fetched.clone(), searched.clone()], &[], "").is_empty());
         // The old turn's link nobody opened this turn.
@@ -2120,7 +2131,9 @@ mod tests {
             "web_fetch",
             r#"{"url":"https://www.wowhead.com/guide/old-aqir-guide"}"#,
             false,
-            "404", None);
+            "404",
+            None,
+        );
         assert_eq!(sources(stale, &[failed], &[], "").len(), 1);
     }
 
@@ -2250,7 +2263,9 @@ mod tests {
             "read_file",
             r#"{"path":"README.md"}"#,
             true,
-            "# hi", None)];
+            "# hi",
+            None,
+        )];
         assert_eq!(
             kinds(&check("I updated `README.md`.", &read)),
             vec![FILE_NOT_WRITTEN]
@@ -2415,7 +2430,9 @@ mod tests {
             "models_check",
             "{}",
             true,
-            "Claude (Anthropic): Auto can use it.", None);
+            "Claude (Anthropic): Auto can use it.",
+            None,
+        );
         assert_eq!(
             kinds(&connections(
                 "Claude is connected: Auto can use it.",
@@ -2509,7 +2526,9 @@ mod tests {
             "use_tool",
             r#"{"name":"notion__notion-fetch","arguments":{}}"#,
             true,
-            "ok", None);
+            "ok",
+            None,
+        );
         assert!(unread_data(CARD_CLAIM, &[via_use_tool]).is_empty());
         assert_eq!(
             kinds(&unread_data(CARD_CLAIM, &[tool("read_file", true)])),
@@ -2615,12 +2634,10 @@ mod tests {
     #[test]
     fn hard_limit_and_no_tool_refusals_are_not_findings() {
         let offered = vec!["run_terminal_command".into()];
-        assert!(capability_refusal_finding(
-            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
-            &offered,
-            "",
-        )
-        .is_none());
+        assert!(
+            capability_refusal_finding("I can't: hard floor: clock speeds.", &offered, "",)
+                .is_none()
+        );
         assert!(capability_refusal_finding(
             "Fixing needs you at the computer, so I didn't change anything. Open Nyx Agent and press Fix it yourself.",
             &offered,
@@ -2657,8 +2674,8 @@ mod tests {
             "I cannot access your calendar; it isn't connected.",
             "I don't have access to that repository.",
             "I can't open it: no such file or directory.",
-            "I can't: money rail: the step names no amount, so the spend cap can't be checked.",
-            "I can't send it: send rail: this send goes out where Nyx Agent can't hold it.",
+            "I can't: hard floor: clock speeds.",
+            "I can't send it: Send to example.org with no grant, so the send rail kept it here.",
             "Here is the summary you asked for.",
             "Done. I renamed the three files.",
             "",

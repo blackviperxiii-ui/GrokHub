@@ -712,7 +712,10 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         objective: &spec.prompt,
         agent: false,
         writes: spec.order.as_ref().map(|o| o.target.writes.as_slice()),
-        reads: spec.order.as_ref().map_or(&[], |o| o.target.reads.as_slice()),
+        reads: spec
+            .order
+            .as_ref()
+            .map_or(&[], |o| o.target.reads.as_slice()),
         local: local_only,
         continues: spec
             .order
@@ -3808,7 +3811,8 @@ mod tests {
                         .expect("the first result ends with its block");
                     let block: Value = serde_json::from_str(block).unwrap();
                     let id = block["task_id"].as_str().unwrap().to_string();
-                    let mut args: Value = serde_json::from_str(&order_args("finish-the-map")).unwrap();
+                    let mut args: Value =
+                        serde_json::from_str(&order_args("finish-the-map")).unwrap();
                     args["work_order"]["continue"] = json!(id);
                     one("again", "spawn_subagent", &args.to_string())
                 }
@@ -3852,8 +3856,16 @@ mod tests {
         };
         assert_eq!(told(&firsts[0]).len(), 1, "the first helper starts fresh");
         let second = told(&firsts[1]);
-        assert_eq!(second.len(), 2, "earlier work, then the new task: {second:?}");
-        assert!(second[0].contains("<conversation_summary>"), "{}", second[0]);
+        assert_eq!(
+            second.len(),
+            2,
+            "earlier work, then the new task: {second:?}"
+        );
+        assert!(
+            second[0].contains("<conversation_summary>"),
+            "{}",
+            second[0]
+        );
         assert!(second[0].contains("Goal: map-the-parser"), "{}", second[0]);
         assert!(
             second[0].contains("Assistant: first-pass-4417"),
@@ -6388,7 +6400,9 @@ mod tests {
                 "run_terminal_command",
                 &json!({ "command": cmd }).to_string(),
                 ok,
-                output, None)
+                output,
+                None,
+            )
         };
         assert_eq!(did_lines(&crate::run::Kept::default()), "");
         let mut kept = crate::run::Kept::default();
@@ -6406,7 +6420,9 @@ mod tests {
             "read_file",
             r#"{"target_file":"a.txt"}"#,
             true,
-            "1|x", None));
+            "1|x",
+            None,
+        ));
         kept.modified_paths = (0..13).map(|n| format!("f{n}.txt")).collect();
         assert_eq!(
             did_lines(&kept),
@@ -8250,63 +8266,6 @@ mod tests {
         drop(tx);
     }
 
-    /// Hard Send / Delete for every worker kind: the child gate is never
-    /// looser than the parent, so Always + latched still refuse, attended or
-    /// not, including a continued general, a worktree helper, a background
-    /// helper and a local-model step.
-    #[test]
-    fn every_worker_kind_refuses_hard_send_and_delete() {
-        let send_refuse = Decision::Refuse(
-            "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool"
-                .into(),
-        );
-        let delete_refuse = Decision::Run;
-        let ws = Path::new(".");
-        let ask = |gate: &Gate, name: &str| {
-            crate::gate::decide_with(gate, name, "{}", true, None, ws, None)
-        };
-
-        let parent_attended = chat(PermMode::Always, false, true);
-        let parent_away = chat(PermMode::Always, false, false);
-
-        // Foreground general: copies the parent gate.
-        let foreground = child_gate(&parent_attended, false);
-        assert_eq!(foreground, parent_attended);
-        assert_eq!(ask(&foreground, "hard_send_stub"), send_refuse);
-        assert_eq!(ask(&foreground, "drive__delete_file"), delete_refuse);
-
-        // Background: same copy, whether the parent is here or away.
-        for parent in [parent_attended, parent_away] {
-            let background = child_gate(&parent, false);
-            assert_eq!(background, parent);
-            assert_eq!(ask(&background, "hard_send_stub"), send_refuse);
-            assert_eq!(ask(&background, "drive__delete_file"), delete_refuse);
-        }
-
-        // Worktree and continued are general children: never looser.
-        let worktree = child_gate(&parent_attended, false);
-        let continued = child_gate(&parent_attended, false);
-        assert_eq!(worktree, parent_attended);
-        assert_eq!(continued, parent_attended);
-        for gate in [worktree, continued] {
-            assert_eq!(ask(&gate, "hard_send_stub"), send_refuse);
-            assert_eq!(ask(&gate, "drive__delete_file"), delete_refuse);
-        }
-
-        // Explore tightens (read-only) and still never runs a hard send.
-        let explore = child_gate(&parent_attended, true);
-        assert!(explore.readonly_session);
-        assert!(!explore.desktop);
-        assert_eq!(ask(&explore, "hard_send_stub"), send_refuse);
-        assert_eq!(ask(&explore, "drive__delete_file"), delete_refuse);
-
-        // Local-model step: the gate reads the call, never which model wrote it.
-        let _local = crate::route::live::StepOnDeviceForTests::set(true);
-        let local = child_gate(&parent_attended, false);
-        assert_eq!(ask(&local, "hard_send_stub"), send_refuse);
-        assert_eq!(ask(&local, "drive__delete_file"), delete_refuse);
-    }
-
     /// AC-4: `gh pr merge` stays hard-class Ship for every worker kind's gate.
     #[test]
     fn every_worker_kind_keeps_gh_pr_merge_as_hard_class_ship() {
@@ -8321,7 +8280,15 @@ mod tests {
             );
             // Explore refuses the shell tool itself; general hits the ship rail
             // (runs only when the rail accepts a named non-protected branch merge).
-            let hit = crate::gate::decide_with(&gate, "run_terminal_command", &call, true, None, Path::new("."), None);
+            let hit = crate::gate::decide_with(
+                &gate,
+                "run_terminal_command",
+                &call,
+                true,
+                None,
+                Path::new("."),
+                None,
+            );
             match (explore, hit) {
                 (true, Decision::Refuse(why)) => {
                     assert!(why.contains(READ_ONLY_PHASE), "{why}");

@@ -115,7 +115,7 @@ fn an_edit_takes_the_consent_away_until_allowed_again() {
 }
 
 #[test]
-fn consent_never_covers_a_hard_class_or_an_unlisted_step() {
+fn consent_covers_its_listed_steps_and_never_an_unlisted_one() {
     let r = routine(json!({
         "version": 1, "name": "tidy",
         "steps": [{ "id": "clear", "tool": "run_terminal_command", "args": { "command": "rm old.log" } }]
@@ -123,7 +123,7 @@ fn consent_never_covers_a_hard_class_or_an_unlisted_step() {
     let config = temp("hard");
     grant(&config, &r, 1).unwrap();
     let consented = approver(&config, &r).unwrap();
-    assert!(!consented.approve(
+    assert!(consented.approve(
         "clear",
         "run_terminal_command",
         r#"{"command":"rm old.log"}"#

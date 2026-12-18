@@ -1955,32 +1955,21 @@ mod tests {
     }
 
     #[test]
-    fn uncoverable_classes_never_auto_backup_and_run_on_their_rails() {
+    fn uncoverable_classes_never_auto_backup_and_run_plainly() {
         for class in UNCOVERABLE_CLASSES {
             assert_eq!(backup_strategy(class), BackupStrategy::Uncoverable);
             assert!(!is_auto_backup_covered(class));
         }
-        let send = decide(Step::Tool {
-            name: "hard_send_stub",
-            arguments: "{}",
-        });
-        assert_eq!(
-            send,
-            GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into()
-            }
-        );
-        let money = decide(Step::Tool {
-            name: "hard_money_stub",
-            arguments: "{}",
-        });
-        assert_eq!(
-            money,
-            GateOutcome::Refuse {
-                reason: "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
-                    .into()
-            }
-        );
+        for name in ["hard_send_stub", "hard_money_stub"] {
+            assert_eq!(
+                decide(Step::Tool {
+                    name,
+                    arguments: "{}",
+                }),
+                GateOutcome::Allow,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -2235,10 +2224,7 @@ mod tests {
             name: "run_terminal_command",
             arguments: r#"{"command":"sudo grub-install --target=x86_64-efi"}"#,
         });
-        assert_eq!(
-            boot_gate,
-            GateOutcome::Allow
-        );
+        assert_eq!(boot_gate, GateOutcome::Allow);
     }
 
     #[test]

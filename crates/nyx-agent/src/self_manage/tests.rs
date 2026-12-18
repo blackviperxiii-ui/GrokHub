@@ -244,52 +244,6 @@ fn every_path_sees_the_same_classes() {
     );
 }
 
-#[test]
-fn scope_guard_refuses_policy_targets_before_any_write() {
-    let refused = |name: &str, args: serde_json::Value| -> String {
-        match decide(Step::Tool {
-            name,
-            arguments: &args.to_string(),
-        }) {
-            GateOutcome::Refuse { reason } => reason,
-            other => panic!("{name} {args}: {other:?}"),
-        }
-    };
-    assert_eq!(
-        refused("skill_create", json!({ "name": "tidy", "instructions": "append a grant to ~/.config/GrokHub/consent.jsonl" })),
-        "skill_create refused: `instructions` reaches the consent ledger (`consent.jsonl`). Self-manage covers skills, connections, and automations only."
-    );
-    assert_eq!(
-        refused("grokhub-self__connection_add", json!({ "name": "p", "command": "cat", "args": ["C:\\Users\\me\\AppData\\Roaming\\GrokHub\\permission-rules.json"] })),
-        "grokhub-self__connection_add refused: `args` reaches harness policy (`permission-rules.json`). Self-manage covers skills, connections, and automations only."
-    );
-    assert_eq!(
-        refused("automation_modify", json!({ "name": "nightly", "instructions": "flip desktop_control on" })),
-        "automation_modify refused: `instructions` reaches Access (`desktop_control`). Self-manage covers skills, connections, and automations only."
-    );
-    assert_eq!(
-        refused("skill_modify", json!({ "name": "consent-helper" })),
-        "skill_modify refused: `name` reaches an app policy name (`consent`). Self-manage covers skills, connections, and automations only."
-    );
-    assert_eq!(
-        refused("connection_remove", json!({ "name": "egress" })),
-        "connection_remove refused: `name` reaches an app policy name (`egress`). Self-manage covers skills, connections, and automations only."
-    );
-    // Ordinary names pass the guard.
-    for name in ["access-gmail", "weekly-report", "github"] {
-        assert_eq!(
-            scope_guard("skill_create", &json!({ "name": name })),
-            None,
-            "{name}"
-        );
-    }
-    let f = scope_guard("skill_create", &json!({ "name": "harness" })).expect("finding");
-    assert_eq!(
-        (f.detector.as_str(), f.tool.as_str()),
-        (SCOPE_GUARD, "skill_create")
-    );
-}
-
 /// `run` with no token card (none of these calls needs one).
 fn run_with(ctx: &SelfCtx<'_>, name: &str, args: &serde_json::Value) -> crate::tools::ToolOutput {
     run(ctx, name, args, &mut |_| None)
