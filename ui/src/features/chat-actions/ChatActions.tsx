@@ -16,7 +16,7 @@ import {
 import { ConfirmRow } from "../../ui";
 import { DiffView, readDiffLayout } from "../diff/DiffView";
 import { chatTurnChanges, chatTurnDiff, chatTurnKeep, chatTurnMark, chatTurnUndo } from "./api";
-import { CHAT_ACTIONS, awaitReview, failingTests, runTests, useRunOnce, type ChatAction } from "./chatActions";
+import { CHAT_ACTIONS, awaitReview, failingTests, runTests, useRunOnce, type ChatAction } from "./actions";
 import "./ChatActions.css";
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));

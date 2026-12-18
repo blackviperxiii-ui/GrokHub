@@ -80,7 +80,7 @@ import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachC
 import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
-import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/chatActions";
+import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/actions";
 import {
   type Cut,
   cutFor,

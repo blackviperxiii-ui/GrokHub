@@ -2480,11 +2480,6 @@ button.md-copy {
   align-items: flex-end;
 }
 
-/* Every composer control is a red outline; Send is the one amber fill. */
-.composer button.quiet:not(:disabled):not(.recording) {
-  border-color: var(--red);
-}
-
 /* Push to talk: held, it reads as on. */
 .composer .mic {
   position: relative;
@@ -5023,39 +5018,87 @@ span.chip.quiet {
 .quick-chip-item {
   display: inline-flex;
   flex: none;
-  align-items: stretch;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--red-dim) 55%, var(--border));
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  overflow: hidden;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+:root[data-theme="light"] .quick-chip-item {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .quick-chip-item {
+    border-color: var(--border);
+    background: var(--panel);
+  }
 }
 
 .quick-chip {
   flex: none;
-  min-height: 48px;
-  padding: 0 16px;
-  font-size: var(--font-prose);
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
   white-space: nowrap;
   border-radius: 999px;
   background: transparent;
   color: var(--text);
-  border: 1px solid var(--red-dim);
+  border: 1px solid color-mix(in srgb, var(--red-dim) 55%, var(--border));
 }
 
 .quick-chip-item .quick-chip {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+  border: none;
+  border-radius: 0;
+  padding: 0 8px 0 12px;
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .quick-chip-item:hover {
+    background: var(--hover);
+    border-color: var(--red);
+  }
+
   .quick-chip:hover:not(:disabled) {
     background: var(--hover);
     border-color: var(--red);
   }
+
+  .quick-chip-item .quick-chip:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
 }
 
-/* The suggested chip: red border so amber stays on the primary CTA. */
+.quick-chip-item:has(:focus-visible) {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+  border-color: var(--red);
+}
+
+.quick-chip-item :is(.quick-chip, .quick-chip-hide):focus-visible {
+  outline: none;
+  background: var(--selected);
+  color: var(--text);
+}
+
+/* The suggested chip: red accent so amber stays on the primary CTA. */
 .quick-chip.primary {
   background: transparent;
   border-color: var(--red);
   color: var(--text);
   font-weight: 600;
+}
+
+.quick-chip-item:has(.quick-chip.primary) {
+  border-color: color-mix(in srgb, var(--red) 78%, var(--border));
+  background: color-mix(in srgb, var(--red-wash) 65%, var(--panel));
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -5064,34 +5107,35 @@ span.chip.quiet {
     border-color: var(--red-hover);
     box-shadow: none;
   }
+
+  .quick-chip-item:has(.quick-chip.primary):hover {
+    background: var(--red-wash);
+    border-color: var(--red-hover);
+  }
+
+  .quick-chip-item .quick-chip.primary:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
 }
 
-/* The × sits tight against its chip, still a full-height target. */
+/* The × sits inline on the right edge without an internal vertical seam. */
 .quick-chip-hide {
   flex: none;
-  min-width: 36px;
-  min-height: 48px;
-  margin-left: -8px;
-  padding: 0;
-  font-size: var(--font-section);
-  letter-spacing: var(--tracking-section);
+  min-width: 30px;
+  min-height: 34px;
+  margin-left: 0;
+  padding: 0 8px 0 4px;
+  font-size: var(--font-prose);
+  line-height: 1;
   border: none;
   background: transparent;
   color: var(--muted);
 }
 
 .quick-chip-item .quick-chip-hide {
-  margin-left: -1px;
-  min-width: 28px;
-  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-top-right-radius: 999px;
-  border-bottom-right-radius: 999px;
-}
-
-.quick-chip-item .quick-chip.primary + .quick-chip-hide {
-  border-color: var(--red);
+  border: none;
+  border-radius: 0;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -5465,6 +5509,7 @@ label.toggle-row {
   font-weight: 600;
   line-height: var(--lh-prose);
   padding-top: 2px;
+  text-wrap: balance;
 }
 
 /* A title with a source page opens it. */
@@ -5571,6 +5616,7 @@ a.feed-title:focus-visible {
 .snippet {
   margin: 0;
   line-height: var(--lh-body);
+  text-wrap: pretty;
 }
 
 .snippet a {
@@ -8307,6 +8353,7 @@ button.primary:not(.quick-chip) {
   font-size: var(--font-caption);
   text-transform: uppercase;
   color: var(--muted);
+  text-wrap: balance;
 }
 
 .home-go {
@@ -8348,7 +8395,6 @@ button.primary:not(.quick-chip) {
 }
 
 .home-stack,
-.home-rows,
 .home-steps {
   display: flex;
   flex-direction: column;
@@ -8357,6 +8403,10 @@ button.primary:not(.quick-chip) {
 }
 
 .home-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -8377,9 +8427,11 @@ button.primary:not(.quick-chip) {
 }
 
 .home-row {
-  width: 100%;
-  padding: 4px 0;
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 4px 8px;
   border: none;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -8387,13 +8439,21 @@ button.primary:not(.quick-chip) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: background-color var(--t-fast) var(--ease-out);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .home-row:hover:not(:disabled) {
     filter: none;
-    text-decoration: underline;
+    background: var(--hover);
+    text-decoration: none;
   }
+}
+
+.home-row:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
+  background: var(--hover);
 }
 
 .home-strong {
@@ -9493,12 +9553,38 @@ fieldset.channel label {
   overflow: visible;
 }
 
+.card.feed-card .feed-foot {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--red-dim) 34%, transparent);
+}
+
+:root[data-theme="light"] .card.feed-card .feed-foot {
+  border-top-color: color-mix(in srgb, var(--border) 85%, transparent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .card.feed-card .feed-foot {
+    border-top-color: color-mix(in srgb, var(--border) 85%, transparent);
+  }
+}
+
 .card-row > button {
   flex: 0 0 auto;
   min-height: 40px;
   padding: 0 16px;
   font-size: var(--font-body);
   white-space: nowrap;
+}
+
+/* Reserve width matching "♡ Like" so Discuss and sibling actions stay aligned after liking. */
+.card-row > .card-like {
+  min-width: 82px;
+  justify-content: center;
+}
+
+.card-like[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--amber-wash) 75%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--red-dim));
 }
 
 /* Like → filled heart. The heart keeps the accent colour; a one-shot pop plays
@@ -11270,7 +11356,7 @@ fieldset.channel label {
 .home.page-shell > .home-grid {
   flex: 0 0 auto;
   gap: var(--page-gap);
-  grid-auto-rows: minmax(120px, auto);
+  grid-auto-rows: minmax(96px, auto);
 }
 
 @container page (min-width: 1680px) {
@@ -11711,6 +11797,11 @@ fieldset.channel label {
   max-width: min(100%, 72ch);
 }
 
+.pulse.page-shell .feed-body p,
+.card.feed-card p {
+  text-wrap: pretty;
+}
+
 .memory.page-shell pre,
 .pulse.page-shell pre,
 .journal.page-shell pre,
@@ -11843,7 +11934,7 @@ fieldset.channel label {
 /* Home: 3-tier hierarchy — objective hero leads, secondary bento tiles & footer strip recede. */
 .home.page-shell .home-tile:not(.objective-tile) {
   border-width: 1px;
-  border-color: color-mix(in srgb, var(--red-dim) 42%, var(--border));
+  border-color: color-mix(in srgb, var(--red-dim) 34%, var(--border));
   box-shadow: none;
   transition:
     border-color var(--t-fast) var(--ease-out),
@@ -11864,11 +11955,13 @@ fieldset.channel label {
 @media (hover: hover) and (pointer: fine) {
   .home.page-shell .home-tile:not(.objective-tile):hover {
     border-color: var(--red-dim);
+    background: color-mix(in srgb, var(--raised) 55%, var(--panel));
     box-shadow: var(--elev-1);
   }
 
   :root[data-theme="light"] .home.page-shell .home-tile:not(.objective-tile):hover {
     border-color: var(--red);
+    background: var(--panel);
   }
 }
 
@@ -11882,7 +11975,7 @@ fieldset.channel label {
 
 .home.page-shell .home-tile.objective-tile {
   border-width: 1px;
-  border-color: color-mix(in srgb, var(--red) 62%, var(--border));
+  border-color: color-mix(in srgb, var(--red) 72%, var(--border));
   box-shadow: var(--elev-1);
 }
 
@@ -11940,23 +12033,6 @@ fieldset.channel label {
 .chat-frame.page-shell > .chat-left > .card:focus-within,
 .chat-frame.page-shell > .chat-snapshot > .card:focus-within {
   border-color: var(--red-dim);
-}
-
-.chat-frame.page-shell .composer button.quiet,
-.code-tab.page-shell .composer button.quiet {
-  border-color: color-mix(in srgb, var(--red-dim) 50%, transparent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .chat-frame.page-shell .composer button.quiet:hover:not(:disabled),
-  .code-tab.page-shell .composer button.quiet:hover:not(:disabled) {
-    border-color: var(--red);
-  }
-}
-
-.chat-frame.page-shell .composer button.quiet:focus-visible,
-.code-tab.page-shell .composer button.quiet:focus-visible {
-  border-color: var(--red);
 }
 
 /* Code: replace loud 6px divider bar with centered 1px hairline; de-box inactive side tabs. */
@@ -12066,6 +12142,10 @@ fieldset.channel label {
 
 @media (prefers-reduced-motion: reduce) {
   .home.page-shell .home-tile,
+  .home-row,
+  .quick-chip-item,
+  .chat-frame .composer,
+  .code-tab .composer,
   .chat-frame.page-shell .card,
   .code-tab.page-shell > .code-split-handle,
   .library.page-shell .library-tile {
@@ -12078,6 +12158,10 @@ fieldset.channel label {
 }
 
 :root[data-reduce-motion="true"] .home.page-shell .home-tile,
+:root[data-reduce-motion="true"] .home-row,
+:root[data-reduce-motion="true"] .quick-chip-item,
+:root[data-reduce-motion="true"] .chat-frame .composer,
+:root[data-reduce-motion="true"] .code-tab .composer,
 :root[data-reduce-motion="true"] .chat-frame.page-shell .card,
 :root[data-reduce-motion="true"] .code-tab.page-shell > .code-split-handle,
 :root[data-reduce-motion="true"] .library.page-shell .library-tile {
@@ -12922,44 +13006,90 @@ fieldset.channel label {
   }
 }
 
-/* Composer & quick chips: consistent heights, calm secondary buttons, grounded input */
+/* Composer & quick chips: unified two-tier composer dock, calm secondary controls, aligned Send CTA */
 .chat-frame .composer,
 .code-tab .composer {
-  align-items: flex-end;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--red-dim) 70%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--elev-1);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    box-shadow var(--t-base) var(--ease-out);
 }
 
-.chat-frame .composer textarea,
-.code-tab .composer textarea {
-  min-height: 44px;
-  border-width: 1px;
-  border-color: color-mix(in srgb, var(--red-dim) 70%, var(--border));
-}
-
-:root[data-theme="light"] .chat-frame .composer textarea,
-:root[data-theme="light"] .code-tab .composer textarea {
+:root[data-theme="light"] .chat-frame .composer,
+:root[data-theme="light"] .code-tab .composer {
   border-color: var(--field-border);
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .chat-frame .composer textarea,
-  :root:not([data-theme]) .code-tab .composer textarea {
+  :root:not([data-theme]) .chat-frame .composer,
+  :root:not([data-theme]) .code-tab .composer {
     border-color: var(--field-border);
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .chat-frame .composer:hover,
+  .code-tab .composer:hover {
+    border-color: var(--red);
+  }
+}
+
+.chat-frame .composer:focus-within,
+.code-tab .composer:focus-within {
+  border-color: var(--red);
+  box-shadow: var(--elev-2);
+}
+
+.chat-frame .composer:has(textarea:focus-visible),
+.code-tab .composer:has(textarea:focus-visible) {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.chat-frame .composer .composer-ghost-wrap,
+.code-tab .composer .composer-ghost-wrap {
+  order: -1;
+  flex: 1 0 100%;
+  width: auto;
+}
+
+.chat-frame .composer .composer-ghost-wrap + *,
+.code-tab .composer .composer-ghost-wrap + * {
+  margin-left: auto;
+}
+
+.chat-frame .composer textarea,
+.code-tab .composer textarea,
+.chat-frame .composer .composer-ghost,
+.code-tab .composer .composer-ghost {
+  min-height: 44px;
+  padding: 4px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
   .chat-frame .composer textarea:hover:not(:disabled):not(:focus),
   .code-tab .composer textarea:hover:not(:disabled):not(:focus) {
-    border-color: var(--red);
+    border-color: transparent;
   }
 }
 
 .chat-frame .composer textarea:focus-visible,
 .code-tab .composer textarea:focus-visible {
-  border-color: var(--red);
-  outline: 2px solid var(--red);
-  outline-offset: 1px;
-  box-shadow: var(--elev-2);
+  border-color: transparent;
+  outline: none;
+  box-shadow: none;
 }
 
 .chat-frame .composer button.cta,
@@ -12967,25 +13097,48 @@ fieldset.channel label {
   font-weight: 600;
 }
 
-.chat-frame .composer .attach-plus,
-.chat-frame .composer .mic,
-.chat-frame .composer .voice-mode,
-.chat-frame .composer button,
-.code-tab .composer .attach-plus,
-.code-tab .composer .mic,
-.code-tab .composer .voice-mode,
-.code-tab .composer button {
-  min-height: 44px;
+.chat-frame .composer :is(.attach-plus, .mic, .voice-mode, button),
+.code-tab .composer :is(.attach-plus, .mic, .voice-mode, button) {
+  min-height: 36px;
+  height: 36px;
+  padding-block: 0;
 }
 
-.chat-frame .composer .mic:not(.recording),
-.chat-frame .composer .voice-mode:not([aria-pressed="true"]),
-.chat-frame .composer button.quiet,
-.code-tab .composer .mic:not(.recording),
-.code-tab .composer .voice-mode:not([aria-pressed="true"]),
-.code-tab .composer button.quiet {
-  border-color: color-mix(in srgb, var(--border) 85%, transparent);
+.chat-frame .composer .attach-plus,
+.code-tab .composer .attach-plus {
+  min-width: 36px;
+  padding: 0 8px;
+  font-size: var(--font-prose);
+}
+
+.chat-frame .composer :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
+.code-tab .composer :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
+  border-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
   color: var(--muted);
+}
+
+:root[data-theme="light"]
+  .chat-frame
+  .composer
+  :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
+:root[data-theme="light"]
+  .code-tab
+  .composer
+  :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme])
+    .chat-frame
+    .composer
+    :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
+  :root:not([data-theme])
+    .code-tab
+    .composer
+    :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
+    border-color: var(--border);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -13008,19 +13161,6 @@ fieldset.channel label {
 .code-tab .composer button.quiet:focus-visible {
   border-color: var(--red);
   color: var(--text);
-}
-
-.quick-chip {
-  min-height: 36px;
-  font-size: var(--font-body);
-  line-height: var(--lh-body);
-  border-color: color-mix(in srgb, var(--border) 90%, transparent);
-}
-
-.quick-chip-hide {
-  min-width: 28px;
-  min-height: 36px;
-  font-size: var(--font-prose);
 }
 
 /* SlashMenu, ChatFindBar, Palette, Dock & ChatSide */
@@ -13275,21 +13415,22 @@ fieldset.channel label {
 
   .chat-frame.page-shell .composer {
     gap: 4px;
+    padding: 8px;
   }
 
   .chat-frame.page-shell .composer-ghost {
-    padding: 8px 12px;
+    padding: 4px;
   }
 
   .chat-frame.page-shell .composer textarea {
     min-height: 36px;
-    padding: 8px 12px;
+    padding: 4px;
   }
 
   .chat-frame.page-shell .composer :is(.attach-plus, .mic, .voice-mode, button) {
-    min-height: 34px;
-    height: 34px;
-    padding-block: 4px;
+    min-height: 32px;
+    height: 32px;
+    padding-block: 0;
   }
 
   .chat-frame.page-shell .quick-chips[data-open="true"],
@@ -13486,8 +13627,9 @@ fieldset.channel label {
   .needs-you-actions button,
   .agents-toolbar button,
   .agents .card.agent .card-buttons button,
-  .composer button {
+  .composer :is(.attach-plus, .mic, .voice-mode, button) {
     min-height: 44px;
+    height: auto;
   }
 
   .inbox {
