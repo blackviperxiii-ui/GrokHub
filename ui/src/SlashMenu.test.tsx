@@ -590,4 +590,14 @@ describe("composer slash commands", () => {
     );
     expect(await screen.findByRole("option", { name: /\/vstack/ })).toBeInTheDocument();
   });
+
+  it("ignores null slashHits responses without crashing the composer", async () => {
+    api.slashHits.mockResolvedValue(null as unknown as SlashHit[]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "/");
+    await waitFor(() => expect(api.slashHits).toHaveBeenCalledWith("/"));
+    expect(box).toHaveValue("/");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
 });

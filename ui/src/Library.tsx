@@ -963,7 +963,22 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
           )}
           {page === null && bnet.length === 0 && !note && <p className="empty">Loading your games…</p>}
           {emptyLibrary && <p className="empty">{emptyLibrary}</p>}
-          {emptyFilter && !emptyLibrary && <p className="empty">{emptyFilter}</p>}
+          {emptyFilter && !emptyLibrary && (
+            <div className="empty">
+              <p>{emptyFilter}</p>
+              {query.trim() !== "" ? (
+                <button type="button" className="quiet" onClick={() => setQuery("")}>
+                  Clear search
+                </button>
+              ) : (
+                tab !== "all" && (
+                  <button type="button" className="quiet" onClick={() => setTab("all")}>
+                    Show all games
+                  </button>
+                )
+              )}
+            </div>
+          )}
           {tile && (
             <SplitPane className="library-body" ratio="minmax(0, 1fr) clamp(280px, 24cqi, 420px)">
               <FluidGrid

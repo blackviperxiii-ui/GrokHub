@@ -40,7 +40,9 @@ export function useSlashHits(
     const req = codeSession ? slashHits(draft, { codeSession: true }) : slashHits(draft);
     req.then(
       (rows) => {
-        if (n === asked.current) setHits({ for: draft, code: codeSession, rows });
+        if (n === asked.current) {
+          setHits({ for: draft, code: codeSession, rows: Array.isArray(rows) ? rows : [] });
+        }
       },
       () => {
         if (n === asked.current) setHits({ for: draft, code: codeSession, rows: [] });
