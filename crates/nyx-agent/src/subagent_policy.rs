@@ -245,15 +245,21 @@ pub fn worker_model(
         return pick(m, "worker:explore_model");
     }
     if ask.rung == Some(Rung::Lead) {
+        // Local lead → escalate a heavy (strong/Lead) subtask online when
+        // online is usable. An online lead keeps strong work on itself.
+        if ask.dynamic
+            && !ask.local_only
+            && is_local_model(reg, ask.parent)
+            && let Some(m) = cheap_online(reg, ask)
+        {
+            return pick(m, "worker:online_escalate");
+        }
         return pick(ask.parent.to_string(), "worker:strong");
     }
     if let Some(m) = setting(config_dir, WORKER_MODEL_KEY).filter(|m| runs(m)) {
         return pick(m, "worker:setting");
     }
-    // The router never moves an on-device lead's helpers to another model
-    // on its own: it would swap the lead out mid-turn. A setting the user
-    // chose still wins above, and runs beside the lead as the pair's worker
-    // when there is room (`route::local_pair`).
+    // Online lead → eligible local worker (Dynamic on, device ready).
     if ask.dynamic
         && ask.device_ready
         && !ask.bench.blocks_local()
@@ -481,11 +487,17 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
         rule,
         text: text.to_string(),
     };
+    // A local lead keeps light work inline, but may escalate a Long (heavy)
+    // subtask online when the chat is not local-only (`ask.local`).
     if crate::route::local::is_local(ask.lead_model) {
-        return refuse(
-            "lead-on-device",
-            "Helpers don't run under an on-device lead model. Do this step yourself.",
-        );
+        if facts.size == Some(TaskSize::Long) && !ask.local {
+            // Fall through: worker_model picks an online helper.
+        } else {
+            return refuse(
+                "lead-on-device",
+                "Helpers don't run under an on-device lead model. Do this step yourself.",
+            );
+        }
     }
     // An agent message isn't the model choosing to split its own work, and a
     // warm continue goes on with work already split, so a small turn doesn't
@@ -581,6 +593,9 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     }
     if facts.same_target_running {
         return Verdict::Allow("deleg:bundle_hint");
+    }
+    if crate::route::local::is_local(ask.lead_model) {
+        return Verdict::Allow("lead-local-escalate-online");
     }
     Verdict::Allow(match (ask.explore, ask.worktree, ask.background) {
         (true, _, false) => "explore",
@@ -1034,20 +1049,38 @@ mod tests {
             lead_model: "local:gemma-26b",
             ..agent
         };
+        // A Long ask under a local lead escalates online; light sizes stay inline.
         assert_eq!(
             rule(decide(&local, &facts(TaskSize::Long))),
+            "lead-local-escalate-online"
+        );
+        assert_eq!(
+            rule(decide(&local, &facts(TaskSize::Tiny))),
             "lead-on-device"
         );
     }
 
     #[test]
-    fn an_on_device_lead_never_delegates() {
+    fn an_on_device_lead_keeps_light_work_inline_and_escalates_long_online() {
         let local = Ask {
             lead_model: "local:gemma-26b",
             ..ask(true)
         };
         assert_eq!(
+            rule(decide(&local, &facts(TaskSize::Medium))),
+            "lead-on-device"
+        );
+        assert_eq!(
             rule(decide(&local, &facts(TaskSize::Long))),
+            "lead-local-escalate-online"
+        );
+        let local_only = Ask {
+            lead_model: "local:gemma-26b",
+            local: true,
+            ..ask(true)
+        };
+        assert_eq!(
+            rule(decide(&local_only, &facts(TaskSize::Long))),
             "lead-on-device"
         );
     }
@@ -1270,17 +1303,27 @@ mod tests {
     }
 
     #[test]
-    fn an_on_device_lead_session_still_never_delegates() {
+    fn an_on_device_lead_session_escalates_long_online() {
         use crate::lead::set_lead_session;
         let session = "policy-lead-local-test";
         set_lead_session(session, true);
+        // A lead session is sized Long, so a local lead may escalate online.
         let local = Ask {
             session,
             lead_model: "local:gemma-26b",
             ..ask(true)
         };
+        let ticket = admit(&local).expect("Long local lead escalates online");
+        drop(ticket);
+        // Local-only still refuses.
+        let local_only = Ask {
+            session,
+            lead_model: "local:gemma-26b",
+            local: true,
+            ..ask(true)
+        };
         assert_eq!(
-            admit(&local).err().as_deref(),
+            admit(&local_only).err().as_deref(),
             Some("Helpers don't run under an on-device lead model. Do this step yourself.")
         );
         set_lead_session(session, false);
@@ -1410,13 +1453,21 @@ mod tests {
             warm.loaded = Some("devstral-small2-24b");
             let p = worker_model(&cfg("ac1b"), &warm, &r, &BTreeMap::new());
             assert_eq!(p.model, "devstral-small2-24b");
-            // An on-device lead keeps its helpers on its own model.
+            // An on-device lead keeps light helpers on its own model.
             let mut on_device = ask(true, false);
             on_device.parent = "devstral-small2-24b";
             let p = worker_model(&cfg("ac1c"), &on_device, &r, &BTreeMap::new());
             assert_eq!(
                 (p.model.as_str(), p.rule),
                 ("devstral-small2-24b", "worker:parent")
+            );
+            // A heavy (Lead/strong) subtask under a local lead escalates online.
+            let mut heavy = on_device;
+            heavy.rung = Some(Rung::Lead);
+            let p = worker_model(&cfg("ac1d"), &heavy, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("grok-4.7", "worker:online_escalate")
             );
         }
 
