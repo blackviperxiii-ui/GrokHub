@@ -76,7 +76,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 16
+version = 17
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -98,6 +98,13 @@ optional = true
 abliterated = { by = "AtomicChat", method = "abliteration" }
 badges = ["tools", "moe", "reasoning"]
 skills = { quality = 80, chat = 80, code = 84, reason = 82, write = 76, long = 86, adult = 86 }
+best_for = ["reasoning", "long_context", "code", "adult"]
+avoid_for = ["chat_quick"]
+speed_tier = "slow"
+cost_efficiency = 40
+tool_reliability = 88
+why = "Large local reasoner; escalate only when smaller locals cannot."
+uncensored = true
 tier = "T4"
 route = "local:small"
 ctx_default = 16_384
@@ -140,6 +147,13 @@ min_budget = { gpu = 8192, unified = 24576, cpu = 24576 }
 tok_s = { gpu = 45, unified = 30, cpu = 22 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max"]
+best_for = ["reasoning", "chat", "adult"]
+avoid_for = ["chat_quick"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "Mid-large local for hard offline reasoning."
+uncensored = true
 # Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
 # It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
 # hidden ("Needs llama.cpp b12969 or newer") on an older engine; the pinned
@@ -186,6 +200,13 @@ tok_s = { gpu = 28, unified = 14, cpu = 5 }
 tok_s_tier = { T4 = 30 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["reasoning", "agentic", "tools", "adult"]
+avoid_for = ["chat_quick"]
+speed_tier = "slow"
+cost_efficiency = 38
+tool_reliability = 86
+why = "Large Hermes for agentic offline work."
+uncensored = true
 
 [[model]]
 id = "qwen3-coder-30b-a3b-heretic-q4_k_m"
@@ -217,6 +238,12 @@ tok_s = { gpu = 48, unified = 32, cpu = 18 }
 tok_s_tier = { T4 = 201 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["code", "tools"]
+avoid_for = ["chat_quick", "vision"]
+speed_tier = "standard"
+cost_efficiency = 50
+tool_reliability = 90
+why = "Local coding specialist when tools and edits matter."
 
 [[model]]
 id = "muse-glimmer-30b-heretic-q4_k_m"
@@ -252,6 +279,13 @@ tok_s = { gpu = 35, unified = 18, cpu = 7 }
 tok_s_tier = { T4 = 35 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat", "write", "adult"]
+avoid_for = ["hardest"]
+speed_tier = "standard"
+cost_efficiency = 48
+tool_reliability = 80
+why = "General local chat when mid size fits."
+uncensored = true
 
 [[model]]
 id = "gemma-4-26b-a4b-it-abliterated-q4_k"
@@ -287,6 +321,13 @@ tok_s = { gpu = 60, unified = 50, cpu = 6 }
 tok_s_tier = { T4 = 172 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat", "code", "adult"]
+avoid_for = ["hardest"]
+speed_tier = "standard"
+cost_efficiency = 55
+tool_reliability = 82
+why = "Solid mid local for everyday offline chat and light code."
+uncensored = true
 
 [[model]]
 id = "devstral-small2-24b-abliterated-q4_k_m"
@@ -318,6 +359,12 @@ tok_s = { gpu = 32, unified = 14, cpu = 4 }
 tok_s_tier = { T4 = 41 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["code"]
+avoid_for = ["chat_quick", "long_reasoning"]
+speed_tier = "standard"
+cost_efficiency = 58
+tool_reliability = 88
+why = "Local code model for mid edits offline."
 
 [[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
@@ -349,6 +396,13 @@ tok_s = { gpu = 50, unified = 20, cpu = 8 }
 tok_s_tier = { T3 = 42, T4 = 66 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat", "tools", "adult"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 70
+tool_reliability = 84
+why = "Compact local generalist; prefer over large models for routine asks."
+uncensored = true
 
 [[model]]
 id = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
@@ -380,6 +434,12 @@ tok_s = { gpu = 50, unified = 22, cpu = 9 }
 tok_s_tier = { T3 = 46, T4 = 72 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["reasoning"]
+avoid_for = ["chat_quick"]
+speed_tier = "fast"
+cost_efficiency = 68
+tool_reliability = 82
+why = "Smaller local reasoner when E2B is not enough."
 
 [[model]]
 id = "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl"
@@ -410,6 +470,13 @@ tok_s = { gpu = 85, unified = 40, cpu = 16 }
 tok_s_tier = { T2 = 64, T3 = 137, T4 = 214 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat_quick", "chat", "adult"]
+avoid_for = ["hardest", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 78
+why = "Fast small local for light offline chat."
+uncensored = true
 
 [[model]]
 id = "gemma-4-e4b-it-abliterated-q4_k"
@@ -443,6 +510,13 @@ tok_s = { gpu = 40, unified = 30, cpu = 5 }
 tok_s_tier = { T2 = 61, T3 = 130, T4 = 202 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat_quick", "chat", "adult"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 88
+tool_reliability = 80
+why = "Small-fast Gemma for everyday local chat."
+uncensored = true
 
 [[model]]
 id = "gemma-4-e2b-it-abliterated-q4_k"
@@ -478,6 +552,12 @@ tok_s = { gpu = 60, unified = 35, cpu = 7 }
 tok_s_tier = { T1 = 74, T2 = 115, T3 = 246, T4 = 384 }
 gaming_safe = true
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat_quick", "classification", "chat"]
+avoid_for = ["hardest", "long_reasoning", "hard_code"]
+speed_tier = "instant"
+cost_efficiency = 98
+tool_reliability = 75
+why = "Smallest everyday local; keep warm for instant light asks."
 
 [[model]]
 id = "ibm-granite4.2-3b-heretic-q4_k_m"
@@ -508,6 +588,12 @@ tok_s = { gpu = 130, unified = 55, cpu = 28 }
 tok_s_tier = { T1 = 51, T2 = 79, T3 = 168, T4 = 263 }
 gaming_safe = true
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["chat_quick", "classification"]
+avoid_for = ["hardest", "hard_code", "long_reasoning"]
+speed_tier = "instant"
+cost_efficiency = 97
+tool_reliability = 72
+why = "Tiny gaming-safe local; warm resident for light offline turns."
 
 [[model]]
 id = "mistral-ministral3-3b-heretic-drafter-q4_k_m"

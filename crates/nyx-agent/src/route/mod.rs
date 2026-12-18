@@ -3108,6 +3108,9 @@ mod tests {
             card.caps.search = Some(search);
             card.caps.tools = tools;
         };
+        // Bundled search scores fill on list; pin every candidate so the
+        // test's ranking (not the table) decides.
+        set(&mut reg, "grok-4.5", 70, None);
         set(&mut reg, "grok-4.7", 80, None);
         // The best search score, but it can't call tools: never picked for research.
         set(&mut reg, "grok-4.3", 95, Some(0));
@@ -3120,11 +3123,13 @@ mod tests {
 
     #[test]
     fn research_with_unknown_search_scores_excludes_nobody() {
-        let reg = listed(&["grok-4.5", "grok-4.7"]);
+        // Ids with no bundled search row: research must not prefer by search.
+        let reg = listed(&["acme/research-a", "acme/research-b"]);
         let none = BTreeMap::new();
         let plain = Router::choose(
             &RouteInput {
                 ask_kind: None,
+                current_model: "acme/research-a",
                 ..research_input()
             },
             &reg,
@@ -3132,7 +3137,16 @@ mod tests {
             &no_table(),
             10,
         );
-        let r = Router::choose(&research_input(), &reg, &none, &no_table(), 10);
+        let r = Router::choose(
+            &RouteInput {
+                current_model: "acme/research-a",
+                ..research_input()
+            },
+            &reg,
+            &none,
+            &no_table(),
+            10,
+        );
         assert!(!r.no_route, "{:?}", r.rule_ids);
         assert_eq!(r.model, plain.model, "{:?}", r.rule_ids);
         assert_eq!(r.candidates_n, plain.candidates_n);

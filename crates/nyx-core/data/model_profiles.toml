@@ -5,7 +5,7 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-12-08"
+updated = "2026-12-18"
 
 [[model]]
 key = "grok-4.7"
@@ -17,6 +17,12 @@ intelligence = 35
 roles = ["long", "agentic", "failover_first"]
 caps = { chat = 95, code = 95, tools = 95, reasoning = 95, long_context = 90, vision = 90 }
 lane = { reasoning = 96, code = 80, long_context = 85, tools = 90 }
+best_for = ["reasoning", "agentic", "long_context", "tools"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 40
+tool_reliability = 95
+why = "xAI flagship for hard agentic work; not the everyday default."
 prompt = 20_000
 cached = 5_000
 completion = 60_000
@@ -34,7 +40,7 @@ default_effort = "high"
 cutoff = "2026-05"
 source = "docs.x.ai (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
-estimate = ["caps", "lane"]
+estimate = ["caps", "lane", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Caps are the router's tuned priors; the intelligence index ranks it mid-pack, so live scores decide."
 
 [[model]]
@@ -43,7 +49,16 @@ name = "Grok 4.6"
 provider = "xai"
 mirror = "x-ai/grok-4.6"
 tier = "flagship"
+intelligence = 34
+roles = ["long", "agentic"]
+caps = { chat = 94, code = 94, tools = 94, reasoning = 94, long_context = 90, vision = 90 }
 lane = { reasoning = 90, code = 86 }
+best_for = ["reasoning", "agentic", "tools"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 40
+tool_reliability = 93
+why = "Near-flagship Grok; keep off light chat."
 prompt = 20_000
 cached = 5_000
 completion = 60_000
@@ -61,7 +76,7 @@ default_effort = "high"
 cutoff = "2026-05"
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
-estimate = ["lane"]
+estimate = ["lane", "caps", "roles", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "No card caps yet: the router learns it from live calls."
 
 [[model]]
@@ -71,9 +86,16 @@ provider = "xai"
 mirror = "x-ai/grok-4.5"
 aliases = ["grok-4.5-latest", "grok-build-latest"]
 tier = "flagship"
+intelligence = 33
 roles = ["long", "agentic"]
 caps = { chat = 93, code = 93, tools = 93, reasoning = 93, long_context = 90, vision = 88 }
 lane = { reasoning = 84, code = 82, speed_floor = 55 }
+best_for = ["reasoning", "agentic"]
+avoid_for = ["chat_quick"]
+speed_tier = "standard"
+cost_efficiency = 42
+tool_reliability = 92
+why = "Capable Grok for mid-hard work; prefer cheaper when the ask is light."
 prompt = 20_000
 cached = 3_000
 completion = 60_000
@@ -91,7 +113,7 @@ default_effort = "high"
 cutoff = "2026-05"
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
-estimate = ["caps", "lane"]
+estimate = ["caps", "lane", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "grok-4.3"
@@ -99,9 +121,16 @@ name = "Grok 4.3"
 provider = "xai"
 aliases = ["grok-4.3-latest"]
 tier = "workhorse"
+intelligence = 30
 roles = ["long", "long_context", "agentic"]
 caps = { chat = 93, code = 92, tools = 93, reasoning = 92, long_context = 100, vision = 88 }
 lane = { reasoning = 80, code = 99, tools = 95 }
+best_for = ["code", "long_context", "agentic", "tools"]
+avoid_for = ["chat_quick"]
+speed_tier = "standard"
+cost_efficiency = 55
+tool_reliability = 93
+why = "Workhorse Grok with strong tools and long context."
 prompt = 12_500
 cached = 2_000
 completion = 25_000
@@ -118,13 +147,22 @@ efforts = ["none", "low", "medium", "high", "xhigh"]
 default_effort = "low"
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
-estimate = ["caps", "lane"]
+estimate = ["caps", "lane", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "grok-4.20-0309-reasoning"
 name = "Grok 4.20 (reasoning)"
 provider = "xai"
 tier = "workhorse"
+intelligence = 28
+roles = ["long", "agentic"]
+caps = { chat = 86, code = 88, tools = 90, reasoning = 90, long_context = 95, vision = 70 }
+best_for = ["reasoning", "tools"]
+avoid_for = ["chat_quick"]
+speed_tier = "standard"
+cost_efficiency = 58
+tool_reliability = 92
+why = "Reasoning 4.20 family for mid agentic work."
 prompt = 12_500
 cached = 2_000
 completion = 25_000
@@ -138,6 +176,7 @@ structured = true
 reasoning = true
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
+estimate = ["caps", "roles", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Lane numbers come from the 4.20 family rule in capabilities.rs."
 
 [[model]]
@@ -145,6 +184,15 @@ key = "grok-4.20-0309-non-reasoning"
 name = "Grok 4.20 (non-reasoning)"
 provider = "xai"
 tier = "fast"
+intelligence = 22
+roles = ["cheap_fast", "low_latency"]
+caps = { chat = 82, code = 80, tools = 85, reasoning = 55, long_context = 90, vision = 70 }
+best_for = ["chat_quick", "classification", "bulk"]
+avoid_for = ["hardest", "long_reasoning"]
+speed_tier = "instant"
+cost_efficiency = 90
+tool_reliability = 85
+why = "Non-reasoning 4.20: fast everyday Grok when thinking is not needed."
 prompt = 12_500
 cached = 2_000
 completion = 25_000
@@ -158,12 +206,22 @@ structured = true
 reasoning = false
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
+estimate = ["caps", "roles", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "grok-4.20-multi-agent-0309"
 name = "Grok 4.20 Multi-Agent"
 provider = "xai"
 tier = "workhorse"
+intelligence = 27
+roles = ["agentic", "long"]
+caps = { chat = 85, code = 86, tools = 92, reasoning = 88, long_context = 90, vision = 70 }
+best_for = ["agentic", "tools", "code"]
+avoid_for = ["chat_quick"]
+speed_tier = "standard"
+cost_efficiency = 55
+tool_reliability = 92
+why = "Multi-agent 4.20 for tool-heavy collaborative steps."
 prompt = 12_500
 cached = 2_000
 completion = 25_000
@@ -173,6 +231,7 @@ long_threshold = 200_000
 output = ["text"]
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-12"
+estimate = ["caps", "roles", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Price verified; window and tool support not stated in the docs read."
 
 [[model]]
@@ -181,6 +240,15 @@ name = "Grok Code Fast 1"
 provider = "xai"
 aliases = ["grok-code-fast", "grok-code-fast-1-0825"]
 tier = "fast"
+intelligence = 26
+roles = ["cheap_code", "low_latency"]
+caps = { chat = 75, code = 90, tools = 88, reasoning = 70, long_context = 80, vision = 40 }
+best_for = ["code", "tools"]
+avoid_for = ["long_reasoning", "vision"]
+speed_tier = "instant"
+cost_efficiency = 88
+tool_reliability = 88
+why = "Fast coding specialist; prefer over flagship for small edits."
 prompt = 10_000
 cached = 2_000
 completion = 20_000
@@ -191,6 +259,7 @@ structured = true
 reasoning = false
 source = "docs.x.ai (models, pricing)"
 verified = "2026-11-19"
+estimate = ["caps", "roles", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Coding model; grok-build-0.1 retired 2026-11-19 and is not a known id."
 
 [[model]]
@@ -203,6 +272,12 @@ tier = "frontier"
 intelligence = 64
 roles = ["escalation", "never_default"]
 caps = { chat = 97, code = 98, tools = 96, reasoning = 99, long_context = 100, vision = 95 }
+best_for = ["hardest", "reasoning"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 10
+tool_reliability = 97
+why = "Top escalation Claude; never a default pick."
 prompt = 80_000
 cached = 2_000
 cache_write = 100_000
@@ -216,7 +291,7 @@ default_effort = "high"
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Adaptive thinking is always on."
 
 [[model]]
@@ -229,6 +304,12 @@ tier = "frontier"
 intelligence = 59
 roles = ["hardest", "escalation"]
 caps = { chat = 96, code = 99, tools = 96, reasoning = 99, long_context = 100, vision = 95 }
+best_for = ["hardest", "reasoning", "hard_code"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 12
+tool_reliability = 96
+why = "Hardest Claude; only escalate when Sonnet is not enough."
 prompt = 40_000
 cached = 2_000
 cache_write = 50_000
@@ -242,7 +323,7 @@ default_effort = "medium"
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "claude-sonnet-5.5"
@@ -254,6 +335,12 @@ tier = "flagship"
 intelligence = 54
 roles = ["hard_code", "long"]
 caps = { chat = 95, code = 98, tools = 95, reasoning = 95, long_context = 100, vision = 95 }
+best_for = ["code", "long_context", "tools", "design", "plan", "reasoning"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 96
+why = "Strong coding/long workhorse; skip for tiny chat."
 prompt = 20_000
 cached = 1_000
 cache_write = 25_000
@@ -267,7 +354,7 @@ default_effort = "high"
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "claude-haiku-5.5"
@@ -279,6 +366,12 @@ tier = "fast"
 intelligence = 36
 roles = ["cheap_fast", "tools", "vision"]
 caps = { chat = 85, code = 85, tools = 90, reasoning = 80, long_context = 100, vision = 90 }
+best_for = ["chat_quick", "tools", "vision", "classification"]
+avoid_for = ["hardest", "long_reasoning"]
+speed_tier = "instant"
+cost_efficiency = 92
+tool_reliability = 90
+why = "Cheapest Anthropic capable of tools and vision; default light online pick."
 prompt = 1_000
 cached = 100
 cache_write = 1_250
@@ -295,7 +388,7 @@ default_effort = "medium"
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Prompts over 100k tokens bill at 5x."
 
 [[model]]
@@ -305,8 +398,15 @@ provider = "anthropic"
 mirror = "anthropic/claude-fable-5.1"
 aliases = ["claude-fable-5-1"]
 tier = "frontier"
+intelligence = 60
 roles = ["escalation", "never_default"]
 caps = { chat = 96, code = 97, tools = 95, reasoning = 99, long_context = 100, vision = 95 }
+best_for = ["hardest", "reasoning"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "slow"
+cost_efficiency = 10
+tool_reliability = 96
+why = "Prior Fable escalation tier; keep off routine asks."
 prompt = 100_000
 cached = 2_500
 cache_write = 125_000
@@ -318,15 +418,22 @@ tools = true
 reasoning = true
 source = "platform.claude.com (models, pricing)"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "x-ai/grok-4.7"
 name = "xAI: Grok 4.7"
 provider = "openrouter"
 tier = "paid"
+intelligence = 30
 roles = ["stand_in"]
 caps = { chat = 95, code = 95, tools = 95, reasoning = 95, long_context = 90, vision = 90 }
+best_for = ["chat", "code", "bulk", "failover"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 75
+tool_reliability = 88
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 20_000
 cached = 5_000
 completion = 60_000
@@ -343,7 +450,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "A stand-in at direct prices when xAI direct is down."
 
 [[model]]
@@ -353,7 +460,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 32
 roles = ["bulk", "cheap", "long_context"]
-caps = { chat = 75, code = 80, tools = 80, reasoning = 75, long_context = 100 }
+caps = { chat = 75, code = 80, tools = 80, reasoning = 75, long_context = 100, vision = 75 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 90
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 200
 cached = 10
 completion = 2_000
@@ -368,7 +481,7 @@ moderated = false
 hosts = 40
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps", "hosts"]
+estimate = ["caps", "hosts", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "z-ai/glm-5.3-flash"
@@ -377,7 +490,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 27
 roles = ["cheap_code"]
-caps = { chat = 70, code = 80, tools = 75, reasoning = 70 }
+caps = { chat = 70, code = 80, tools = 75, reasoning = 70, long_context = 80, vision = 75 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 82
+tool_reliability = 86
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 399
 cached = 300
 completion = 784
@@ -391,7 +510,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "z-ai/glm-5.3"
@@ -399,7 +518,14 @@ name = "Z.ai: GLM 5.3"
 provider = "openrouter"
 tier = "paid"
 intelligence = 31
-caps = { chat = 72, code = 78, tools = 75, reasoning = 72 }
+roles = ["cheap"]
+caps = { chat = 72, code = 78, tools = 75, reasoning = 72, long_context = 80, vision = 75 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 697
 cached = 689
 completion = 14_000
@@ -413,7 +539,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps"]
+estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "minimax/minimax-m3.1-flash"
@@ -422,7 +548,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 29
 roles = ["cheap", "ui", "vision"]
-caps = { chat = 70, code = 70, tools = 70, reasoning = 65, vision = 85 }
+caps = { chat = 70, code = 70, tools = 70, reasoning = 65, long_context = 80, vision = 85 }
+best_for = ["chat", "code", "bulk", "vision"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 85
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 1_500
 cached = 150
 completion = 6_000
@@ -436,7 +568,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "openai/gpt-6-luna"
@@ -445,7 +577,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 27
 roles = ["classifier", "cheap"]
-caps = { chat = 60, code = 55, tools = 65, reasoning = 55 }
+caps = { chat = 60, code = 55, tools = 65, reasoning = 55, long_context = 80, vision = 75 }
+best_for = ["chat", "code", "bulk", "classification"]
+avoid_for = ["hardest"]
+speed_tier = "instant"
+cost_efficiency = 92
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 1_000
 cached = 100
 cache_write = 1_250
@@ -460,7 +598,7 @@ reasoning = true
 moderated = true
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "openai/gpt-6.1-terra"
@@ -468,7 +606,14 @@ name = "OpenAI: GPT-6.1 Terra"
 provider = "openrouter"
 tier = "paid"
 intelligence = 51
-caps = { chat = 88, code = 88, tools = 85, reasoning = 88 }
+roles = ["cheap"]
+caps = { chat = 88, code = 88, tools = 85, reasoning = 88, long_context = 80, vision = 75 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 85
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 10_000
 cached = 500
 cache_write = 12_500
@@ -483,7 +628,7 @@ reasoning = true
 moderated = true
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "openai/gpt-6.1-sol"
@@ -492,7 +637,13 @@ provider = "openrouter"
 tier = "frontier"
 intelligence = 54
 roles = ["frontier"]
-caps = { chat = 95, code = 95, tools = 90, reasoning = 95, vision = 90 }
+caps = { chat = 95, code = 95, tools = 90, reasoning = 95, long_context = 95, vision = 90 }
+best_for = ["reasoning", "hard_code", "agentic"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 15
+tool_reliability = 95
+why = "Frontier only for genuinely hard work; too slow/expensive for routine asks."
 prompt = 20_000
 cached = 1_000
 cache_write = 25_000
@@ -507,7 +658,7 @@ reasoning = true
 moderated = true
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "openai/gpt-6-astra"
@@ -515,7 +666,14 @@ name = "OpenAI: GPT-6 Astra"
 provider = "openrouter"
 tier = "frontier"
 intelligence = 56
-caps = { chat = 93, code = 93, tools = 90, reasoning = 94 }
+roles = ["escalation"]
+caps = { chat = 93, code = 93, tools = 90, reasoning = 94, long_context = 95, vision = 90 }
+best_for = ["reasoning", "hard_code", "agentic", "hardest"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 12
+tool_reliability = 96
+why = "Frontier only for genuinely hard work; too slow/expensive for routine asks."
 prompt = 100_000
 cached = 10_000
 cache_write = 125_000
@@ -530,7 +688,7 @@ reasoning = true
 moderated = true
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "google/gemini-3.8-flash"
@@ -540,6 +698,12 @@ tier = "paid"
 intelligence = 30
 roles = ["code", "agents", "mid_price"]
 caps = { chat = 85, code = 88, tools = 88, reasoning = 85, long_context = 90, vision = 90 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 75
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 8_250
 cached = 825
 cache_write = 417
@@ -554,7 +718,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "google/gemini-3.5-flash-lite"
@@ -563,7 +727,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 11
 roles = ["backup", "low_latency"]
-caps = { chat = 75, code = 75, tools = 75, reasoning = 70, vision = 80 }
+caps = { chat = 75, code = 75, tools = 75, reasoning = 70, long_context = 80, vision = 80 }
+best_for = ["chat", "code", "bulk", "chat_quick"]
+avoid_for = ["hardest"]
+speed_tier = "instant"
+cost_efficiency = 88
+tool_reliability = 82
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 3_000
 cached = 300
 cache_write = 833
@@ -578,7 +748,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "google/gemini-4-argon"
@@ -588,6 +758,12 @@ tier = "frontier"
 intelligence = 50
 roles = ["documents", "vision", "long_context"]
 caps = { chat = 90, code = 85, tools = 85, reasoning = 90, long_context = 100, vision = 97 }
+best_for = ["reasoning", "hard_code", "agentic", "vision"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "standard"
+cost_efficiency = 15
+tool_reliability = 95
+why = "Frontier only for genuinely hard work; too slow/expensive for routine asks."
 prompt = 40_000
 cached = 2_000
 cache_write = 3_750
@@ -602,7 +778,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "google/gemini-4-carbon"
@@ -610,7 +786,14 @@ name = "Google: Gemini 4 Carbon"
 provider = "openrouter"
 tier = "frontier"
 intelligence = 60
+roles = ["escalation"]
 caps = { chat = 92, code = 90, tools = 88, reasoning = 93, long_context = 100, vision = 97 }
+best_for = ["reasoning", "hard_code", "agentic", "hardest"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 12
+tool_reliability = 96
+why = "Frontier only for genuinely hard work; too slow/expensive for routine asks."
 prompt = 40_000
 cached = 2_000
 cache_write = 3_750
@@ -625,7 +808,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps"]
+estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "moonshotai/kimi-k3.1-pro"
@@ -634,7 +817,13 @@ provider = "openrouter"
 tier = "paid"
 intelligence = 46
 roles = ["long_code"]
-caps = { chat = 85, code = 93, tools = 90, reasoning = 90, long_context = 95 }
+caps = { chat = 85, code = 93, tools = 90, reasoning = 90, long_context = 95, vision = 75 }
+best_for = ["chat", "code", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 75
+tool_reliability = 80
+why = "Cost-efficient paid stand-in when plan models are busy or unfit."
 prompt = 2_530
 cached = 1_800
 completion = 81_000
@@ -648,7 +837,7 @@ reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-12-08"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "nvidia/nemotron-3.5-super-vl:free"
@@ -658,6 +847,12 @@ tier = "free"
 intelligence = 13
 roles = ["free_primary", "short_chat", "vision", "screenshots", "tools"]
 caps = { chat = 78, code = 75, tools = 85, reasoning = 75, long_context = 100, vision = 92 }
+best_for = ["chat_quick", "bulk", "vision", "tools"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 90
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -674,15 +869,22 @@ hosts = 1
 speed_tps = 96
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps", "speed_tps"]
+estimate = ["caps", "speed_tps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "cohere/north-mini-code:free"
 name = "Cohere: North Mini Code (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["free_code", "private"]
-caps = { chat = 70, code = 80, tools = 75, reasoning = 70, long_context = 85 }
+caps = { chat = 70, code = 80, tools = 75, reasoning = 70, long_context = 85, vision = 60 }
+best_for = ["chat_quick", "bulk", "code"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 72
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -695,7 +897,7 @@ hosts = 1
 speed_tps = 136
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
-estimate = ["caps", "speed_tps"]
+estimate = ["caps", "speed_tps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-26"
 
 [[model]]
@@ -705,7 +907,13 @@ provider = "openrouter"
 tier = "free"
 intelligence = 5
 roles = ["fast_chat", "classification"]
-caps = { chat = 65, code = 60, tools = 65, reasoning = 40 }
+caps = { chat = 65, code = 60, tools = 65, reasoning = 40, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -721,15 +929,22 @@ moderated = false
 hosts = 1
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
 name = "NVIDIA: Nemotron 3 Nano Omni (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["perception", "screenshots", "audio", "clips"]
-caps = { chat = 55, code = 45, tools = 55, reasoning = 35, vision = 80, audio = 85 }
+caps = { chat = 55, code = 45, tools = 55, reasoning = 35, long_context = 65, vision = 80, audio = 85 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -745,7 +960,7 @@ moderated = false
 hosts = 1
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "nvidia/nemotron-3-ultra-550b-a55b:free"
@@ -754,7 +969,13 @@ provider = "openrouter"
 tier = "free"
 intelligence = 11
 roles = ["free_reasoning", "background", "long_free"]
-caps = { chat = 85, code = 85, tools = 80, reasoning = 92 }
+caps = { chat = 85, code = 85, tools = 80, reasoning = 92, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk", "reasoning"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 68
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -771,15 +992,22 @@ moderated = false
 hosts = 1
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "nvidia/nemotron-3-super-120b-a12b:free"
 name = "NVIDIA: Nemotron 3 Super 120B (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
-caps = { chat = 80, code = 78, tools = 78, reasoning = 82, long_context = 100 }
+caps = { chat = 80, code = 78, tools = 78, reasoning = 82, long_context = 100, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -789,7 +1017,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-12"
 
 [[model]]
@@ -797,7 +1025,15 @@ key = "thinkingmachines/inkling:free"
 name = "Thinking Machines: Inkling (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -805,6 +1041,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-12"
 note = "Replaced on OpenRouter by Inkling 2 Small."
 
@@ -815,6 +1052,13 @@ provider = "openrouter"
 tier = "free"
 intelligence = 30
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -825,6 +1069,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
+estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-26"
 
 [[model]]
@@ -832,7 +1077,15 @@ key = "baidu/ernie-5.5-flash-preview:free"
 name = "Baidu: ERNIE 5.5 Flash Preview (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -848,6 +1101,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-12-08"
 note = "Reasoning can't be turned off."
 
@@ -856,8 +1110,15 @@ key = "poolside/laguna-s-2.1:free"
 name = "Poolside: Laguna S 2.1 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
-caps = { code = 78, tools = 80 }
+caps = { chat = 70, code = 78, tools = 80, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -865,7 +1126,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-12"
 
 [[model]]
@@ -873,8 +1134,15 @@ key = "dots-studio/dots-3-note-preview:free"
 name = "Dots: Dots 3 Note Preview (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["code_fallback", "temporary"]
-caps = { chat = 60, code = 65, tools = 60, reasoning = 55 }
+caps = { chat = 60, code = 65, tools = 60, reasoning = 55, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -883,7 +1151,7 @@ expires = "2026-12-31"
 hosts = 1
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-26"
 
 [[model]]
@@ -891,8 +1159,15 @@ key = "recursive/flint-v1.0:free"
 name = "Recursive: Flint 1.0 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["free_code", "unstable"]
-caps = { chat = 60, code = 65, tools = 60, reasoning = 55 }
+caps = { chat = 60, code = 65, tools = 60, reasoning = 55, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk", "code"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 72
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -908,7 +1183,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-12-08"
 
 [[model]]
@@ -916,7 +1191,15 @@ key = "stealth/crouton-alpha:free"
 name = "Stealth: Crouton Alpha (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -924,6 +1207,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-12"
 
 [[model]]
@@ -931,7 +1215,15 @@ key = "liquid/lfm-3-1.7b:free"
 name = "Liquid: LFM 3 1.7B (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -948,13 +1240,22 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "liquid/lfm-2.5-2.6b:free"
 name = "Liquid: LFM 2.5 2.6B (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -964,6 +1265,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-26"
 
 [[model]]
@@ -971,8 +1273,15 @@ key = "xingchen-agi/xing4.0-29b-a4b:free"
 name = "Xingchen: Xing 4.0 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["avoid"]
-caps = { chat = 30, code = 25, tools = 25, reasoning = 25 }
+caps = { chat = 30, code = 25, tools = 25, reasoning = 25, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning", "chat", "code", "reasoning", "tools"]
+speed_tier = "fast"
+cost_efficiency = 50
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -980,7 +1289,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-12"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-11-12"
 
 [[model]]
@@ -988,8 +1297,15 @@ key = "google/gemma-4-31b-it:free"
 name = "Google: Gemma 4 31B (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["run_local"]
-caps = { chat = 70, code = 65, tools = 65, reasoning = 65, vision = 70 }
+caps = { chat = 70, code = 65, tools = 65, reasoning = 65, long_context = 65, vision = 70 }
+best_for = ["chat_quick", "bulk", "chat"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 70
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -1005,7 +1321,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "The free endpoint answered only 429s in testing; the priors are for running it locally."
 
 [[model]]
@@ -1013,8 +1329,15 @@ key = "google/gemma-4-26b-a4b-it:free"
 name = "Google: Gemma 4 26B A4B (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["run_local"]
-caps = { chat = 68, code = 63, tools = 63, reasoning = 63, vision = 68 }
+caps = { chat = 68, code = 63, tools = 63, reasoning = 63, long_context = 65, vision = 68 }
+best_for = ["chat_quick", "bulk", "chat"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 70
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 cached = 0
 completion = 0
@@ -1030,7 +1353,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
-estimate = ["caps"]
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "The free endpoint answered only 429s in testing; the priors are for running it locally."
 
 [[model]]
@@ -1038,7 +1361,15 @@ key = "inclusionai/ling-3.2-flash:free"
 name = "inclusionAI: Ling 3.2 Flash (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_048_576
@@ -1053,6 +1384,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 gone_since = "2026-12-08"
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
@@ -1061,7 +1393,15 @@ key = "particle-ai/particle-1:free"
 name = "Particle AI: Particle-1 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_048_576
@@ -1076,6 +1416,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1083,7 +1424,15 @@ key = "recursive/flint-v1.1:free"
 name = "Recursive: Flint 1.1 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 262_144
@@ -1098,6 +1447,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-12-08"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1105,7 +1455,15 @@ key = "scaledown/toolcall:free"
 name = "ScaleDown: Toolcall (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_000_000
@@ -1120,6 +1478,7 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-12-08"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1127,7 +1486,15 @@ key = "~recursive/flint-latest:free"
 name = "Recursive: Flint Latest (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 262_144
@@ -1142,4 +1509,5 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-12-08"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."

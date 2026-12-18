@@ -28,6 +28,13 @@ Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-son
 | `trains`, `retains`, `moderated` | Data policy |
 | `expires`, `hosts`, `probation`, `speed_tps` | Lifecycle and speed priors |
 | `source`, `verified` | Where the facts came from and the day they were checked |
+| `best_for` | Task tags the model fits (`chat`, `code`, `reasoning`, `chat_quick`, …) |
+| `avoid_for` | Task tags to skip when a better fit exists |
+| `speed_tier` | `instant`, `fast`, `standard`, or `slow` |
+| `cost_efficiency` | How far the price goes for the capability (0–100) |
+| `tool_reliability` | Prior that tool calls land correctly (0–100) |
+| `why` | Concise routing rationale the scorer and hybrid quote |
+| `uncensored` | Dedicated uncensored/abliterated route target (local subset only; cloud rows omit it) |
 | `estimate` | Fields that are judgment, not a provider's stated fact |
 | `pin` | Fields that beat a provider's listing |
 | `gone_since` | The day the provider stopped listing the model |
@@ -66,6 +73,8 @@ Every on-device chat model in `crates/nyx-core/data/local_catalog.toml` carries 
 - `ctx_max`: the context window it was trained for, known before the download.
 - `tok_s_tier`: estimated tok/s on each hardware tier's reference GPU (T1 6 GB, T2 8 GB, T3 16 GB, T4 24 GB), only on tiers whose VRAM holds it. The hot-swap lineup (`model_lineup::est_tok_s`) starts from the figure for this PC's tier; the setup wizard's default still uses `tok_s`, and a speed test replaces either.
 - `gaming_safe`: at most 4.5 GiB at the default context and quality 38 or more. A game swaps to the lightest gaming-safe model below the one in use, and to the lightest one when none is.
+- Selection metadata (same shape as cloud): `best_for`, `avoid_for`, `speed_tier`, `cost_efficiency`, `tool_reliability`, `why`.
+- `uncensored = true`: dedicated route target for refusal-prone (Explicit 18+) asks. Only a subset of abliterated chat rows set this — coding specialists and the weakest gaming-safe rows do not. The auto-router sends refusal-prone asks there first; `refusal_retry` stays the safety-net after an online refusal.
 - Tool calling, memory need, quality and tier were already on the row (`badges`, `run_mb`, `min_budget`, `skills`, `tier`); `LocalModel::tools()` reads the badge.
 
 Everything above is an estimate until measured: `estimate` lists the fields, and a field moves to `measured` once someone measures it. To add or change a model, set its `params_b`, `active_b` and `ctx_max`, then:

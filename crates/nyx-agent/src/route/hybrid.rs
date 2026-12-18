@@ -63,6 +63,76 @@ pub fn route_step(lead_is_local: bool, online_usable: bool, step_heavy: bool) ->
     }
 }
 
+/// Human-readable hybrid reason using unified profile selection metadata.
+///
+/// Prefers local `why` / `best_for` / speed / cost_efficiency for light steps and
+/// online flagship profiles only when the step is heavy.
+pub fn route_step_reason(
+    step: &HybridStep,
+    lead_is_local: bool,
+    online_usable: bool,
+    local_why: Option<&str>,
+    local_best_for: &[String],
+    local_speed_tier: Option<&str>,
+    local_cost_efficiency: Option<u8>,
+    online_why: Option<&str>,
+) -> String {
+    let route = route_step(lead_is_local, online_usable, step_is_heavy(step));
+    let heavy = step_is_heavy(step);
+    let fit = if heavy {
+        local_best_for
+            .iter()
+            .any(|t| matches!(t.as_str(), "reasoning" | "hard_code" | "agentic" | "hardest"))
+    } else {
+        local_best_for.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "chat_quick" | "chat" | "code" | "tools" | "classification"
+            )
+        })
+    };
+    match route {
+        StepRoute::Local { rule } if rule == DELEGATE_LOCAL_RULE => {
+            let mut bits = vec!["delegate light step to local".to_string()];
+            if let Some(w) = local_why.map(str::trim).filter(|s| !s.is_empty()) {
+                bits.push(w.to_string());
+            }
+            if let Some(st) = local_speed_tier {
+                bits.push(format!("speed={st}"));
+            }
+            if let Some(ce) = local_cost_efficiency {
+                bits.push(format!("cost_eff={ce}"));
+            }
+            if fit {
+                bits.push("best_for matches light work".into());
+            }
+            bits.join("; ")
+        }
+        StepRoute::Online { rule } if rule == LOCAL_ESCALATE_ONLINE_RULE => {
+            let mut bits = vec!["escalate heavy local step online".to_string()];
+            if let Some(w) = online_why.map(str::trim).filter(|s| !s.is_empty()) {
+                bits.push(w.to_string());
+            }
+            bits.join("; ")
+        }
+        StepRoute::Online { rule } if rule == ESCALATE_RULE => {
+            let mut bits = vec!["keep heavy step online".to_string()];
+            if let Some(w) = online_why.map(str::trim).filter(|s| !s.is_empty()) {
+                bits.push(w.to_string());
+            }
+            bits.join("; ")
+        }
+        StepRoute::Local { .. } => {
+            let mut bits = vec!["stay on local lead".to_string()];
+            if let Some(w) = local_why.map(str::trim).filter(|s| !s.is_empty()) {
+                bits.push(w.to_string());
+            }
+            bits.join("; ")
+        }
+        StepRoute::Online { .. } => "run online".into(),
+    }
+}
+
 /// Heuristic: a step is heavy when its title/how names multi-file, design,
 /// proof, migration, or architecture work the local lead should escalate.
 pub fn step_is_heavy(step: &HybridStep) -> bool {
@@ -582,6 +652,46 @@ mod tests {
         };
         assert!(step_is_heavy(&heavy));
         assert!(!step_is_heavy(&sample_steps()[0]));
+    }
+
+    #[test]
+    fn hybrid_route_reason_uses_profile_selection_metadata() {
+        let light = sample_steps()[0].clone();
+        let reason = route_step_reason(
+            &light,
+            false,
+            true,
+            Some("Smallest everyday local; keep warm for instant light asks."),
+            &["chat_quick".into(), "chat".into()],
+            Some("instant"),
+            Some(98),
+            Some("xAI flagship for hard agentic work"),
+        );
+        assert!(reason.contains("delegate light step to local"), "{reason}");
+        assert!(reason.contains("speed=instant"), "{reason}");
+        assert!(reason.contains("cost_eff=98"), "{reason}");
+        assert!(reason.contains("best_for matches light work"), "{reason}");
+
+        let heavy = HybridStep {
+            id: "h".into(),
+            title: "Migrate schema across files".into(),
+            how: "multi-file migration".into(),
+            target_files: vec!["a.rs".into(), "b.rs".into(), "c.rs".into(), "d.rs".into()],
+            allowed_tools: vec!["search_replace".into()],
+            done_check: "compiles".into(),
+        };
+        let escalate = route_step_reason(
+            &heavy,
+            true,
+            true,
+            Some("local mid"),
+            &["chat".into()],
+            Some("fast"),
+            Some(70),
+            Some("Strong coding/long workhorse; skip for tiny chat."),
+        );
+        assert!(escalate.contains("escalate heavy local step online"), "{escalate}");
+        assert!(escalate.contains("Strong coding"), "{escalate}");
     }
 
     #[test]

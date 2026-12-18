@@ -272,6 +272,21 @@ pub struct LocalModel {
     pub skills: crate::local_skills::Skills,
     /// What the catalog knows of it before it runs here.
     pub profile: LocalProfile,
+    /// Task tags this model fits (`chat`, `code`, `reasoning`, …).
+    pub best_for: &'static [&'static str],
+    /// Task tags to avoid when a better fit is available.
+    pub avoid_for: &'static [&'static str],
+    /// Relative speed band: `instant`, `fast`, `standard`, or `slow`.
+    pub speed_tier: Option<&'static str>,
+    /// How far local capacity goes for the capability (0–100).
+    pub cost_efficiency: Option<u8>,
+    /// Prior that tool calls land correctly (0–100).
+    pub tool_reliability: Option<u8>,
+    /// Concise routing rationale for the scorer and hybrid.
+    pub why: Option<&'static str>,
+    /// Dedicated uncensored route target for refusal-prone asks (subset of
+    /// abliterated catalog rows — not every chat model).
+    pub uncensored: bool,
     /// Optional vetted chat template file under `data/templates/`.
     pub template_file: Option<&'static str>,
     /// Expected lowercase hex SHA-256 of `template_file`.
@@ -404,6 +419,21 @@ struct CatalogRow {
     tok_s_tier: TierSpeeds,
     #[serde(default)]
     gaming_safe: bool,
+    #[serde(default)]
+    best_for: Vec<String>,
+    #[serde(default)]
+    avoid_for: Vec<String>,
+    #[serde(default)]
+    speed_tier: Option<String>,
+    #[serde(default)]
+    cost_efficiency: Option<u8>,
+    #[serde(default)]
+    tool_reliability: Option<u8>,
+    #[serde(default)]
+    why: Option<String>,
+    /// Explicit route tag; only a dedicated subset sets this true.
+    #[serde(default)]
+    uncensored: bool,
     #[serde(default)]
     parts: Vec<PartRow>,
     #[serde(default)]
@@ -652,6 +682,23 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
                 tok_s_tier: r.tok_s_tier,
                 gaming_safe: r.gaming_safe,
             },
+            best_for: r
+                .best_for
+                .into_iter()
+                .map(leak)
+                .collect::<Vec<_>>()
+                .leak(),
+            avoid_for: r
+                .avoid_for
+                .into_iter()
+                .map(leak)
+                .collect::<Vec<_>>()
+                .leak(),
+            speed_tier: r.speed_tier.filter(|s| !s.trim().is_empty()).map(leak),
+            cost_efficiency: r.cost_efficiency,
+            tool_reliability: r.tool_reliability,
+            why: r.why.filter(|s| !s.trim().is_empty()).map(leak),
+            uncensored: r.uncensored,
             parts,
             skills: r.skills,
             template_file,
@@ -1240,10 +1287,43 @@ mod tests {
                     m.id
                 );
             }
+            assert!(
+                !m.best_for.is_empty() && m.why.is_some(),
+                "{}: selection metadata required",
+                m.id
+            );
+            assert!(
+                matches!(
+                    m.speed_tier,
+                    Some("instant" | "fast" | "standard" | "slow")
+                ),
+                "{}: speed_tier {:?}",
+                m.id,
+                m.speed_tier
+            );
         }
         assert!(
             standard_models().any(|m| m.profile.gaming_safe && !m.optional),
             "a game always has a recommended model to swap to"
+        );
+        // Dedicated uncensored route subset: tagged, and never every chat/big row.
+        let chat_rows: Vec<_> = local_models().iter().filter(|m| m.is_chat()).collect();
+        let tagged: Vec<_> = chat_rows.iter().copied().filter(|m| m.uncensored).collect();
+        assert!(
+            !tagged.is_empty() && tagged.len() < chat_rows.len(),
+            "uncensored route tag must be a dedicated subset, got {} of {}",
+            tagged.len(),
+            chat_rows.len()
+        );
+        assert!(
+            tagged.iter().all(|m| m.abliterated.is_some()),
+            "uncensored route targets must be abliterated builds"
+        );
+        assert!(
+            !chat_rows
+                .iter()
+                .any(|m| m.uncensored && use_case(m.id) == UseCase::Coding),
+            "coding specialists are not uncensored route targets"
         );
         assert_eq!(
             model_by_id("gemma-4-e2b-it-abliterated-q4_k").map(|m| m.tools()),
@@ -1725,7 +1805,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 16);
+        assert_eq!(v_base, 17);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"

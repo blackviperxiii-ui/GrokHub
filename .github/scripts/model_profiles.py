@@ -35,6 +35,8 @@ SCHEMA = 1
 FIELDS = [
     "key", "name", "provider", "mirror", "aliases", "tier", "intelligence",
     "roles", "caps", "lane",
+    "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why",
+    "uncensored",
     "prompt", "cached", "cache_write", "completion",
     "prompt_long", "completion_long", "long_threshold",
     "context", "max_output", "input", "output",
