@@ -1254,7 +1254,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 30, "catalog parsed");
+        assert_eq!(all.len(), 28, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1725,12 +1725,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 15);
+        assert_eq!(v_base, 16);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 2);
+        assert_eq!(big_models_in(&catalog).count(), 1);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -1748,7 +1748,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 4);
+        assert_eq!(big_models_in(&combined).count(), 3);
     }
 
     #[test]
@@ -1803,7 +1803,6 @@ bytes = 3221225472
             "muse-glimmer-30b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
             "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
-            "qwen3.5-0.8b-heretic-drafter-q4_k_m",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
             "kokoro-82m-multi-lang-v1_0",
@@ -1885,37 +1884,15 @@ place = "disk"
 
     #[test]
     fn s6_big_catalog_rows_pin_shards_build_and_trusted_uploaders() {
-        // AC-1: Qwen3.8-Flash-Next abliterated row pins min_llama_build = 12_233,
-        // exact 3-shard AtomicChat split, and exactly one `place = "disk"` shard.
-        let flash = model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
-            .expect("qwen3.8-flash-next row present");
-        assert_eq!(flash.kind, ModelKind::Big);
-        assert_eq!(flash.min_llama_build, Some(12_233));
-        assert_eq!(flash.shards.len(), 3);
-        assert_eq!(
-            flash
-                .shards
-                .iter()
-                .filter(|s| s.place == ShardPlace::Disk)
-                .count(),
-            1
-        );
-        assert_eq!(
-            flash.disk_shard().map(|s| s.file),
-            Some("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf")
-        );
-        assert_eq!(flash.evidence, Evidence::Published);
-        assert_eq!(flash.license, "Qwen Community License 1.0");
-        assert_eq!(
-            flash.license_url,
-            Some("https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE")
-        );
+        // Flash-Next was curated out; the only Big row is Qwen4 Uncensored.
+        assert!(model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").is_none());
+        assert!(model_by_id("qwen3.5-0.8b-heretic-drafter-q4_k_m").is_none());
 
         // AC-2: curated Big rows stay outside STANDARD_MODEL_CAP and pass TRUSTED_UPLOADERS.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         assert_eq!(standard_models().count(), 12);
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 2);
+        assert_eq!(big_models().count(), 1);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -1938,6 +1915,7 @@ place = "disk"
         // The uncensored Qwen4-35B-A3B is one pinned AtomicChat file, an
         // optional pool candidate that no lineup preselects.
         let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
+        assert_eq!(q4u.kind, ModelKind::Big);
         assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
         assert_eq!(
             q4u.revision,
@@ -2019,7 +1997,6 @@ place = "disk"
     fn curated_chat_and_big_ids_match_the_keep_list() {
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
-            "qwen3.8-flash-next-abliterated-iq4_xs",
             "qwen4-35b-a3b-uncensored-q4_k_m",
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
