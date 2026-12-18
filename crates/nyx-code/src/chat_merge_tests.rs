@@ -51,6 +51,20 @@ fn every_pull_request_merge_waits_for_the_person() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hard-action gate AC-4: the merge rule stays hard for a worker that is
+/// already on the default branch (any kind hits the same `decide`).
+#[test]
+fn a_worker_on_main_still_cannot_merge_unattended() {
+    let dir = repo("worker-main", "main");
+    for command in ["gh pr merge 3", "git merge feature-x", "git pull origin feature-x"] {
+        assert!(
+            decide(&dir, &cfg(), command).is_some(),
+            "{command} must stay hard on main"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reading_a_pull_request_is_not_a_merge() {
     let dir = repo("ghread", "feature-x");
