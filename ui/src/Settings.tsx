@@ -475,7 +475,20 @@ export function Settings({
               aria-label="Matching settings"
             >
               {searchResults.length === 0 ? (
-                <li className="settings-search-empty">No settings match “{trimmedSearch}”.</li>
+                <li className="settings-search-empty">
+                  <span>No settings match “{trimmedSearch}”.</span>
+                  <button
+                    type="button"
+                    className="quiet"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setSearchPick(0);
+                    }}
+                  >
+                    Clear search
+                  </button>
+                </li>
               ) : (
                 searchResults.map((entry, i) => (
                   <li

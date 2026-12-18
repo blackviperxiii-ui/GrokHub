@@ -965,6 +965,11 @@ describe("Settings", () => {
     await userEvent.type(search, "zzzzunknown");
     expect(screen.getByText(/No settings match/)).toBeInTheDocument();
 
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+    expect(screen.queryByText(/No settings match/)).toBeNull();
+
+    await userEvent.type(search, "zzzzunknown");
     await userEvent.keyboard("{Escape}");
     expect(onClose).not.toHaveBeenCalled();
     expect(search).toHaveValue("");

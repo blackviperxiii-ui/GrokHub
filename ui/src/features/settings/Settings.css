@@ -106,7 +106,18 @@
 }
 
 .settings-page.page-shell .settings-search-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  flex-wrap: wrap;
   padding: var(--space-8) var(--space-12);
+}
+
+.settings-page.page-shell .settings-search-empty button.quiet {
+  min-height: 28px;
+  padding: 2px var(--space-8);
+  font-size: var(--font-caption);
 }
 
 .settings-page.page-shell .setting-search-hit {

@@ -1601,6 +1601,15 @@ describe("Pulse", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
+  it("SavedPage shows the empty message instead of perpetual skeletons on a null response", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseSaved.mockResolvedValue(null as unknown as SavedFind[]);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+  });
+
   it("navigates the feed with j/k using roving tabindex and opens with Enter", async () => {
     const first = post({ id: "post-1", title: "First post", more: "Full first report" });
     const second = post({ id: "post-2", title: "Second post", why: "", more: "", link: "https://example.com/2" });

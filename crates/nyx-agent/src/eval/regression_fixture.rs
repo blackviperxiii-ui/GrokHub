@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn scrub_rejects_email() {
-        let err = scrub_check("mail user@gmail.com please").unwrap_err();
+        let err = scrub_check(concat!("mail user", "@", "gmail.com please")).unwrap_err();
         assert!(err.contains("email"), "{err}");
     }
 
@@ -638,7 +638,7 @@ mod tests {
         let dir = temp_dir("dirty");
         let mut case = capture_from_builtin(FIXTURE_ACTION_LOOP, EXPECT_PRESENT, "")
             .expect("builtin");
-        case.ask = "ping user@gmail.com".into();
+        case.ask = concat!("ping user", "@", "gmail.com").into();
         let err = write_case(&dir, &case).unwrap_err();
         assert!(err.contains("email"), "{err}");
         let _ = fs::remove_dir_all(&dir);

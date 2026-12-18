@@ -22,7 +22,6 @@ describe("Connectors nav", () => {
       "home",
       "objectives",
       "chat",
-      "code",
       "history",
       "pulse",
       "journal",
