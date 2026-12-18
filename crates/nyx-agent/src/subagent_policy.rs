@@ -481,6 +481,16 @@ fn quick(facts: &Facts) -> bool {
     }
 }
 
+/// Whether a lead on `lead_model` may start helpers at all.
+///
+/// Online leads always may. On-device leads may escalate Long (heavy)
+/// subtasks online when the chat is not local-only; [`decide`] enforces that
+/// gate. Callers that only know the model (the lead note) treat every lead as
+/// able to escalate Long work — the note is already gated on Long ask size.
+pub fn lead_delegates(_lead_model: &str) -> bool {
+    true
+}
+
 /// The decision itself. Pure, so every rule has a test.
 pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     let refuse = |rule: &'static str, text: &str| Verdict::Refuse {
@@ -489,15 +499,13 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     };
     // A local lead keeps light work inline, but may escalate a Long (heavy)
     // subtask online when the chat is not local-only (`ask.local`).
-    if crate::route::local::is_local(ask.lead_model) {
-        if facts.size == Some(TaskSize::Long) && !ask.local {
-            // Fall through: worker_model picks an online helper.
-        } else {
-            return refuse(
-                "lead-on-device",
-                "Helpers don't run under an on-device lead model. Do this step yourself.",
-            );
-        }
+    if crate::route::local::is_local(ask.lead_model)
+        && !(facts.size == Some(TaskSize::Long) && !ask.local)
+    {
+        return refuse(
+            "lead-on-device",
+            "Helpers don't run under an on-device lead model. Do this step yourself.",
+        );
     }
     // An agent message isn't the model choosing to split its own work, and a
     // warm continue goes on with work already split, so a small turn doesn't

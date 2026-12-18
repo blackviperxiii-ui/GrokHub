@@ -19,7 +19,8 @@ describe("theme", () => {
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#f6f6f4");
   });
 
-  it("forgets the theme when Settings goes back to System", () => {
+  it("forgets the theme when Settings goes back to System with no media preference", () => {
+    vi.stubGlobal("matchMedia", undefined);
     applyTheme("oled-black");
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#000000");
     applyTheme("system");
