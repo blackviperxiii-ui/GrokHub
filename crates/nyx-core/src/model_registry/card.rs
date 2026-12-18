@@ -95,6 +95,33 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
     if pin("roles") {
         meta.card.roles.clone_from(&card.roles);
     }
+    if pin("best_for") {
+        meta.card.best_for.clone_from(&card.best_for);
+    }
+    if pin("avoid_for") {
+        meta.card.avoid_for.clone_from(&card.avoid_for);
+    }
+    take(
+        &mut meta.card.speed_tier,
+        &card.speed_tier,
+        pin("speed_tier"),
+    );
+    take(
+        &mut meta.card.cost_efficiency,
+        &card.cost_efficiency,
+        pin("cost_efficiency"),
+    );
+    take(
+        &mut meta.card.tool_reliability,
+        &card.tool_reliability,
+        pin("tool_reliability"),
+    );
+    take(&mut meta.card.why, &card.why, pin("why"));
+    take(
+        &mut meta.card.uncensored,
+        &card.uncensored,
+        pin("uncensored"),
+    );
     take(
         &mut meta.card.data_policy.trains,
         &card.data_policy.trains,

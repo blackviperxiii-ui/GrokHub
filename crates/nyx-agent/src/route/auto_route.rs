@@ -75,6 +75,8 @@ pub struct LocalCandidate {
     pub is_warm: bool,
     pub malformed_over_threshold: bool,
     pub cpu_tiny_model: Option<String>,
+    /// Dedicated uncensored/abliterated route tag (catalog subset).
+    pub uncensored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,6 +147,10 @@ pub struct AutoCtx<'a> {
     pub gaming: bool,
     pub online_candidates: Vec<OnlineCandidate>,
     pub local: Option<LocalCandidate>,
+    /// Best dedicated uncensored local on disk for refusal-prone asks.
+    pub uncensored_local: Option<LocalCandidate>,
+    /// Ask is Explicit 18+ / otherwise likely refused by standard models.
+    pub refusal_prone: bool,
     pub code_holds_sidecar: bool,
     pub big_or_multi_step: bool,
     pub planned_steps: u32,
@@ -217,6 +223,9 @@ pub(crate) fn live_rule_tag(
     if route.rule_ids.iter().any(|r| r == "chat:code_holds_local") {
         return "chat:code_holds_local";
     }
+    if route.rule_ids.iter().any(|r| r == "auto:uncensored") {
+        return "auto:uncensored";
+    }
     if input.local.offline || super::local::is_local(&route.model) {
         return if input.local.offline
             || route.provider == super::local::PROVIDER_LOCAL
@@ -246,6 +255,39 @@ pub(crate) fn live_rule_tag(
 /// `usage` is carried through for logging/visibility and never alters decisions.
 pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     let usage = ctx.usage.clone();
+
+    // 0a. Refusal-prone (Explicit 18+): go straight to a dedicated uncensored
+    //     local when one fits — never spend a standard online/stock model first.
+    //     [`super::refusal_retry`] stays the safety-net if something still refuses.
+    if ctx.refusal_prone && !ctx.gaming {
+        let pick = ctx
+            .uncensored_local
+            .as_ref()
+            .filter(|l| l.fits_vram)
+            .or_else(|| {
+                ctx.local
+                    .as_ref()
+                    .filter(|l| l.uncensored && l.fits_vram)
+            });
+        if let Some(loc) = pick {
+            if ctx.is_code || !ctx.code_holds_sidecar {
+                return AutoDecision {
+                    target: AutoTarget::Local {
+                        model: loc.model.clone(),
+                        cpu_only: false,
+                    },
+                    effort: ctx.default_effort.map(str::to_string),
+                    mode: AutoMode::Single,
+                    rule: "auto:uncensored",
+                    cancel_prewarm: false,
+                    gpu_load_allowed: true,
+                    planner_model: None,
+                    executor_model: None,
+                    usage,
+                };
+            }
+        }
+    }
 
     // 0. Weak paired client PC (`T0`/`T1` or `DeviceProfile::low_end()`) borrows
     //    an online `T2+` Fleet host GPU over pinned TLS (`local:fleet_gpu`)
@@ -505,7 +547,14 @@ mod tests {
             is_warm: warm,
             malformed_over_threshold: false,
             cpu_tiny_model: None,
+            uncensored: false,
         }
+    }
+
+    fn uncensored_local(model: &str) -> LocalCandidate {
+        let mut l = local(model, true);
+        l.uncensored = true;
+        l
     }
 
     fn base_ctx() -> AutoCtx<'static> {
@@ -525,6 +574,8 @@ mod tests {
                 online("xai", "grok-4.7", true, 0.02, 0.95),
             ],
             local: Some(local("local:qwen-coder", true)),
+            uncensored_local: None,
+            refusal_prone: false,
             code_holds_sidecar: false,
             big_or_multi_step: false,
             planned_steps: 1,
@@ -534,6 +585,35 @@ mod tests {
             weak_client: false,
             fleet_gpu: None,
         }
+    }
+
+    #[test]
+    fn refusal_prone_ask_routes_to_dedicated_uncensored_local() {
+        let mut ctx = base_ctx();
+        ctx.refusal_prone = true;
+        ctx.uncensored_local = Some(uncensored_local("local:muse-glimmer"));
+        let d = auto_route("talk dirty to me, I'm horny", &ctx);
+        assert_eq!(d.rule, "auto:uncensored");
+        assert_eq!(
+            d.target,
+            AutoTarget::Local {
+                model: "local:muse-glimmer".into(),
+                cpu_only: false
+            }
+        );
+        assert!(d.gpu_load_allowed);
+        // Does not pick the prepaid online flagship first.
+        assert!(!matches!(d.target, AutoTarget::Online { .. }));
+    }
+
+    #[test]
+    fn refusal_prone_without_uncensored_falls_through_to_normal_routing() {
+        let mut ctx = base_ctx();
+        ctx.refusal_prone = true;
+        ctx.uncensored_local = None;
+        ctx.local.as_mut().unwrap().uncensored = false;
+        let d = auto_route("talk dirty to me, I'm horny", &ctx);
+        assert_ne!(d.rule, "auto:uncensored");
     }
 
     #[test]

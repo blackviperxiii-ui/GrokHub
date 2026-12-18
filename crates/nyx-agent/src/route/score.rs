@@ -216,15 +216,130 @@ fn unmet_need(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str> {
     None
 }
 
-/// The card [`quality`], [`speed`] and [`unmet_need`] weigh. A local model's registry card
-/// now carries its catalog priors and bench speed for the hybrid router,
-/// but this scorer doesn't weigh them yet: a local card still scores as
-/// unknown, so local picks rank as they did before those scores existed.
+/// The card [`quality`], [`speed`] and [`unmet_need`] weigh. Cloud and local
+/// cards share selection metadata (`best_for`, speed tier, cost efficiency).
 fn weighed_card(rec: &ModelRecord) -> std::borrow::Cow<'_, ModelCard> {
-    if rec.route() == Route::Local {
-        std::borrow::Cow::Owned(ModelCard::default())
+    std::borrow::Cow::Borrowed(&rec.meta.card)
+}
+
+/// Task tags the current lane/size care about, for `best_for` / `avoid_for`.
+pub(crate) fn task_tags(ctx: &ScoreCtx<'_>) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if is_chat_lane(ctx.lane) {
+        tags.push(
+            if ctx.lane == "chat:quick" || matches!(ladder_size(ctx), Some(TaskSize::Tiny)) {
+                "chat_quick"
+            } else if ctx.lane == "chat:reason" {
+                "reasoning"
+            } else {
+                "chat"
+            },
+        );
+    } else if is_code_lane(ctx.lane) {
+        tags.push(if hard_lane(ctx.lane) {
+            "hard_code"
+        } else {
+            "code"
+        });
+    } else if is_flagship_lane(ctx.lane) {
+        tags.push("reasoning");
+        // `hardest` is only for prepare:hard — plan/design stay on the
+        // workhorse reasoner (Sonnet), not the escalate-only frontier.
+        if ctx.lane == "prepare:hard" {
+            tags.push("hardest");
+        } else if ctx.lane == "plan" {
+            tags.push("plan");
+        } else if ctx.lane == "design" {
+            tags.push("design");
+        }
+    }
+    if let Some(size) = ctx.size {
+        if size.needs.tools {
+            tags.push("tools");
+        }
+        if size.needs.vision {
+            tags.push("vision");
+        }
+        if size.needs.reasoning {
+            tags.push("reasoning");
+        }
+        if size.needs.long_context {
+            tags.push("long_context");
+        }
+        if matches!(size.size, TaskSize::Tiny | TaskSize::Short) && !hard_lane(ctx.lane) {
+            if !tags.contains(&"chat_quick") {
+                tags.push("chat_quick");
+            }
+        }
+        if matches!(size.size, TaskSize::Long) {
+            tags.push("long_context");
+            tags.push("agentic");
+        }
+    }
+    tags
+}
+
+fn tag_hit(hay: &[String], needles: &[&str]) -> usize {
+    needles
+        .iter()
+        .filter(|n| hay.iter().any(|h| h == *n))
+        .count()
+}
+
+/// How well the card's `best_for` / `avoid_for` match this task (0..=1).
+fn task_fit(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
+    let card = weighed_card(rec);
+    let tags = task_tags(ctx);
+    if tags.is_empty() {
+        return 0.5;
+    }
+    let best = tag_hit(&card.best_for, &tags) as f64;
+    let avoid = tag_hit(&card.avoid_for, &tags) as f64;
+    let denom = tags.len() as f64;
+    (0.55 + 0.45 * (best / denom) - 0.55 * (avoid / denom)).clamp(0.0, 1.0)
+}
+
+fn speed_tier_score(tier: Option<&str>) -> f64 {
+    match tier {
+        Some("instant") => 1.0,
+        Some("fast") => 0.85,
+        Some("standard") => 0.55,
+        Some("slow") => 0.25,
+        _ => 0.5,
+    }
+}
+
+/// Human-readable why this card fits the turn (profile `why` plus fit cues).
+pub fn routing_reason(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> String {
+    let card = &rec.meta.card;
+    let tags = task_tags(ctx);
+    let mut bits = Vec::new();
+    if let Some(why) = card.why.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        bits.push(why.to_string());
+    }
+    let best = tag_hit(&card.best_for, &tags);
+    let avoid = tag_hit(&card.avoid_for, &tags);
+    if best > 0 {
+        bits.push(format!(
+            "fits {}",
+            tags.iter().take(2).copied().collect::<Vec<_>>().join("/")
+        ));
+    }
+    if avoid > 0 {
+        bits.push("avoid-tags overlap".into());
+    }
+    if matches!(ladder_size(ctx), Some(TaskSize::Tiny | TaskSize::Short)) {
+        if let Some(st) = card.speed_tier.as_deref() {
+            bits.push(format!("speed={st}"));
+        }
+        if let Some(ce) = card.cost_efficiency {
+            bits.push(format!("cost_eff={ce}"));
+        }
+    }
+    if bits.is_empty() {
+        format!("{} · scored for {}", rec.meta.id, ctx.lane)
     } else {
-        std::borrow::Cow::Borrowed(&rec.meta.card)
+        bits.join("; ")
     }
 }
 
@@ -287,6 +402,25 @@ fn quality(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
         // through attention's own ranking, which this scorer leaves be.
         q -= 0.25;
     }
+    // Task-fit prior: prefer models whose best_for matches; penalize avoid_for.
+    q = 0.7 * q + 0.3 * task_fit(rec, ctx);
+    // Light asks: do not let flagship/frontier quality outrank a capable
+    // small/fast model — smallest-fastest-first.
+    if matches!(ladder_size(ctx), Some(TaskSize::Tiny | TaskSize::Short)) {
+        match weighed_card(rec).tier.as_deref() {
+            Some("frontier") | Some("flagship") => q -= 0.12,
+            Some("fast") | Some("free") => q += 0.04,
+            _ => {}
+        }
+    }
+    // Explicit 18+: prefer dedicated uncensored route targets.
+    if ctx.adult {
+        if weighed_card(rec).uncensored == Some(true) {
+            q += 0.15;
+        } else if rec.route() != Route::Local {
+            q -= 0.2;
+        }
+    }
     // Quality is quality *for this task*: past what a task this size
     // can use, a stronger card is not a better pick — the excess does
     // not outrank a cheaper adequate model or the table's order.
@@ -348,14 +482,14 @@ fn is_flagship_lane(lane: &str) -> bool {
     lane.starts_with("repair:") || matches!(lane, "plan" | "design" | "prepare:hard")
 }
 
-/// Speed: the card's tokens-per-second (a prior until measurement
-/// replaces it), tempered by a slow first token. Unknown is middling.
+/// Speed: measured tok/s when known, else the profile `speed_tier` band.
+/// A slow first token still pulls the score down.
 fn speed(rec: &ModelRecord) -> f64 {
     let card = weighed_card(rec);
-    let Some(tps) = card.speed_tps else {
-        return 0.5;
+    let mut s = match card.speed_tps {
+        Some(tps) => (tps as f64 / 150.0).min(1.0),
+        None => speed_tier_score(card.speed_tier.as_deref()),
     };
-    let mut s = (tps as f64 / 150.0).min(1.0);
     if card.ttft_ms.is_some_and(|ms| ms > 2_000) {
         s *= 0.85;
     }
@@ -380,17 +514,20 @@ fn reliability(rec: &ModelRecord, now_ms: u64) -> f64 {
 /// ([`PLAN_SHADOW`]): strongly ahead of any metered route, with the
 /// plan's cheaper models still ahead of its pricier ones.
 fn cost_score(rec: &ModelRecord, ctx: &ScoreCtx<'_>, credential: Credential) -> f64 {
+    let prior = weighed_card(rec)
+        .cost_efficiency
+        .map(|c| f64::from(c) / 100.0);
     match rec.route() {
-        Route::Local | Route::OpenRouterFree => 1.0,
+        Route::Local | Route::OpenRouterFree => prior.unwrap_or(1.0).max(0.95),
         Route::Xai if credential == Credential::Plan => {
             match policy::expected_cost_usd(&rec.meta.prices, ctx.lane, ctx.ctx_tokens) {
                 Some(usd) => 1.0 / (1.0 + usd * PLAN_SHADOW / COST_HALF_USD),
-                None => 1.0,
+                None => prior.unwrap_or(1.0),
             }
         }
         _ => match policy::expected_cost_usd(&rec.meta.prices, ctx.lane, ctx.ctx_tokens) {
             Some(usd) => 1.0 / (1.0 + usd / COST_HALF_USD),
-            None => 0.5,
+            None => prior.unwrap_or(0.5),
         },
     }
 }
@@ -424,6 +561,11 @@ fn risk(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
     }
     if card.roles.iter().any(|r| r == "avoid") {
         risk += 0.6;
+    }
+    let tags = task_tags(ctx);
+    if !tags.is_empty() {
+        let hits = tag_hit(&card.avoid_for, &tags) as f64;
+        risk += 0.25 * (hits / tags.len() as f64);
     }
     risk.min(1.0)
 }
@@ -460,12 +602,40 @@ fn weights(ctx: &ScoreCtx<'_>) -> (f64, f64, f64, f64, f64) {
     (q, s, r, c, k)
 }
 
+/// Tool-call prior: profile `tool_reliability` when the task needs tools,
+/// else middling so it does not steer non-tool turns.
+fn tool_reliability_score(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
+    let needs_tools = ctx.size.is_some_and(|s| s.needs.tools)
+        || is_code_lane(ctx.lane)
+        || weighed_card(rec).roles.iter().any(|r| r == "tools");
+    if !needs_tools {
+        return 0.65;
+    }
+    match weighed_card(rec).tool_reliability {
+        Some(v) => f64::from(v) / 100.0,
+        None => weighed_card(rec)
+            .caps
+            .tools
+            .map(|t| f64::from(t) / 100.0)
+            .unwrap_or(0.55),
+    }
+}
+
 /// One candidate's weighed score for this task.
 pub fn evaluate(rec: &ModelRecord, ctx: &ScoreCtx<'_>, credential: Credential) -> f64 {
     let (wq, ws, wr, wc, wk) = weights(ctx);
-    wq * quality(rec, ctx) + ws * speed(rec) + wr * reliability(rec, ctx.now_ms)
+    let base = wq * quality(rec, ctx)
+        + ws * speed(rec)
+        + wr * reliability(rec, ctx.now_ms)
         - wc * (1.0 - cost_score(rec, ctx, credential))
-        - wk * risk(rec, ctx)
+        - wk * risk(rec, ctx);
+    // Light blend of tool reliability when the turn needs tools.
+    let wt = if ctx.size.is_some_and(|s| s.needs.tools) || is_code_lane(ctx.lane) {
+        0.08
+    } else {
+        0.0
+    };
+    base + wt * tool_reliability_score(rec, ctx)
 }
 
 /// A paid model in the ladder's cheap tier: its card roles say so, or
@@ -655,6 +825,21 @@ pub fn order(
     if out.first() != head.as_ref() {
         rules.push("score:ladder".into());
     }
+    if let Some(id) = out.first() {
+        if let Some(rec) = reg.get(id) {
+            if task_fit(rec, ctx) >= 0.7 {
+                rules.push("score:fit".into());
+            }
+            if matches!(ladder_size(ctx), Some(TaskSize::Tiny | TaskSize::Short))
+                && matches!(
+                    weighed_card(rec).speed_tier.as_deref(),
+                    Some("instant" | "fast")
+                )
+            {
+                rules.push("score:small_fast".into());
+            }
+        }
+    }
     canary_lead(&mut out, reg, ctx, rules);
     out
 }
@@ -695,7 +880,9 @@ fn canary_lead(out: &mut Vec<String>, reg: &Registry, ctx: &ScoreCtx<'_>, rules:
 mod tests {
     use super::*;
     use nyx_core::model_registry::quota::{OpenRouterQuota, OpenRouterState, QuotaLedger};
-    use nyx_core::model_registry::{ModelMeta, ModelState, Prices, SourceKind};
+    use nyx_core::model_registry::{
+        CapabilityScores, ModelCard, ModelMeta, ModelState, Prices, Route, SourceKind,
+    };
 
     use super::super::table::{ClassTable, RoutingTable, SpeedQuality, TableRow};
 
@@ -1388,5 +1575,107 @@ mod tests {
         );
         assert!(kept.is_empty(), "{kept:?} {rules:?}");
         assert!(rules.contains(&"score:adult:cloud".to_string()));
+    }
+
+    #[test]
+    fn light_ask_prefers_fast_cheap_over_flagship() {
+        let mut reg = Registry::default();
+        reg.entitlement.credential = Credential::ApiKey;
+        let mut fast = rec("claude-haiku-5.5", &[SourceKind::Anthropic]);
+        let mut flag = rec("claude-opus-5.5", &[SourceKind::Anthropic]);
+        // Same table group: score alone decides.
+        let prices_fast = Prices {
+            prompt: Some(1_000),
+            completion: Some(5_000),
+            ..Prices::default()
+        };
+        let prices_flag = Prices {
+            prompt: Some(40_000),
+            completion: Some(200_000),
+            ..Prices::default()
+        };
+        fast.meta.prices = prices_fast;
+        flag.meta.prices = prices_flag;
+        reg.models.insert(fast.meta.id.clone(), fast);
+        reg.models.insert(flag.meta.id.clone(), flag);
+        let quota = QuotaLedger::default();
+        let c = ctx(&quota, Some(TaskSize::Tiny));
+        let mut rules = Vec::new();
+        let out = order(
+            vec!["claude-opus-5.5".into(), "claude-haiku-5.5".into()],
+            &reg,
+            &RoutingTable::default(),
+            &c,
+            true,
+            &mut rules,
+        );
+        assert_eq!(
+            out.first().map(String::as_str),
+            Some("claude-haiku-5.5"),
+            "tiny ask must prefer fast/cheap Haiku over Opus: {out:?} {rules:?}"
+        );
+        assert!(
+            rules.iter().any(|r| r == "score:small_fast" || r == "score:fit" || r == "score:ladder"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn adult_turn_prefers_uncensored_local_card() {
+        let mut reg = Registry::default();
+        let mut local = ModelRecord {
+            meta: ModelMeta {
+                id: "local:muse".into(),
+                card: ModelCard {
+                    uncensored: Some(true),
+                    best_for: vec!["adult".into(), "chat".into()],
+                    speed_tier: Some("fast".into()),
+                    cost_efficiency: Some(90),
+                    why: Some("dedicated uncensored local".into()),
+                    caps: CapabilityScores {
+                        chat: Some(80),
+                        ..Default::default()
+                    },
+                    ..ModelCard::default()
+                },
+                ..ModelMeta::bare("local:muse")
+            },
+            sources: vec![SourceKind::Local],
+            state: ModelState::Live,
+            ..ModelRecord::default()
+        };
+        local.meta.card.route = Some(Route::Local);
+        let cloud = rec("grok-4.7", &[SourceKind::XaiApi]);
+        reg.models.insert(local.meta.id.clone(), local);
+        reg.models.insert(cloud.meta.id.clone(), cloud);
+        let quota = QuotaLedger::default();
+        let mut c = ctx(&quota, Some(TaskSize::Short));
+        c.adult = true;
+        let local_s = evaluate(reg.get("local:muse").unwrap(), &c, Credential::ApiKey);
+        let cloud_s = evaluate(reg.get("grok-4.7").unwrap(), &c, Credential::ApiKey);
+        assert!(
+            local_s > cloud_s,
+            "uncensored local {local_s} must beat cloud {cloud_s} on adult turns"
+        );
+        assert!(bar(reg.get("grok-4.7").unwrap(), &c).is_some());
+    }
+
+    #[test]
+    fn routing_reason_quotes_profile_why() {
+        let mut meta = ModelMeta::bare("claude-haiku-5.5");
+        nyx_core::model_registry::card::fill(&mut meta, &[SourceKind::Anthropic]);
+        let rec = ModelRecord {
+            meta,
+            sources: vec![SourceKind::Anthropic],
+            state: ModelState::Live,
+            ..ModelRecord::default()
+        };
+        let quota = QuotaLedger::default();
+        let c = ctx(&quota, Some(TaskSize::Tiny));
+        let why = routing_reason(&rec, &c);
+        assert!(
+            why.contains("Cheapest") || why.contains("speed="),
+            "{why}"
+        );
     }
 }

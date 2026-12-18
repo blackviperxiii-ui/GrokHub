@@ -1120,6 +1120,11 @@ fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
         return ModelCard::default();
     };
     let s = nyx_core::local_skills::resolved(m);
+    // Tool reliability is selection metadata; caps.tools stays unset so a
+    // catalog card's skills stay chat/code/reason/long (local_router_tests).
+    let tool_prior = m
+        .tool_reliability
+        .or_else(|| m.tools().then_some(s.code.max(s.chat)));
     ModelCard {
         caps: CapabilityScores {
             chat: Some(s.chat),
@@ -1130,6 +1135,18 @@ fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
             ..CapabilityScores::default()
         },
         intelligence: Some(s.quality),
+        best_for: m.best_for.iter().map(|t| (*t).to_string()).collect(),
+        avoid_for: m.avoid_for.iter().map(|t| (*t).to_string()).collect(),
+        speed_tier: m.speed_tier.map(str::to_string),
+        cost_efficiency: m.cost_efficiency.or(Some(90)),
+        tool_reliability: tool_prior,
+        why: m.why.map(str::to_string),
+        uncensored: m.uncensored.then_some(true),
+        tier: Some(if m.profile.gaming_safe {
+            "fast".into()
+        } else {
+            "workhorse".into()
+        }),
         ..ModelCard::default()
     }
 }

@@ -309,8 +309,9 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
     // Curated non-Gemma pairs: Simple same-vocab drafters plus Qwen4 MTP.
-    assert_eq!(others.len(), 7, "{others:?}");
-    assert_eq!(simple.len(), 6, "{others:?}");
+    // Count dropped by one when Qwen3.8-Flash-Next left the catalog (#3088).
+    assert_eq!(others.len(), 6, "{others:?}");
+    assert_eq!(simple.len(), 5, "{others:?}");
     let qwen4_mtp: Vec<(&str, &str)> = pairs()
         .iter()
         .filter(|p| p.target.id.starts_with("qwen4-35b-a3b-"))
