@@ -1,4 +1,5 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { viewingReply, shouldNotifyReplyFinished } from "./features/chat/replyNotifications";
+import { Activity, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { openProjectPicker } from "./features/projects/ProjectChip";
@@ -16,6 +17,7 @@ import {
   listChats,
   onAutomationRan,
   onChatEvent,
+  setViewedChat,
   onCompanionEvent,
   onHalt,
   onLocalEngineEvent,
@@ -289,6 +291,19 @@ export function App() {
   const syncedDockLayout = dockOn
     ? focusPage(cleanLayout(dockLayout, dockableViews(caps)), nav.dockView)
     : dockLayout;
+  // A dock pane can show Chat without holding the focused tab; a full-page
+  // non-dockable view hides the whole dock. The last event is not the viewed chat.
+  const chatShown = dockOn
+    ? isDockable(view) && syncedDockLayout.panes.some((pane) => pane.tabs[pane.active] === "chat")
+    : view === "chat";
+  const viewedChat = chatShown ? chatSession : undefined;
+  const viewedChatRef = useRef<string | undefined>(undefined);
+  const remoteRef = useRef(Boolean(caps.remote));
+  useLayoutEffect(() => {
+    viewedChatRef.current = viewedChat;
+    remoteRef.current = Boolean(caps.remote);
+    if (inShell() && !caps.remote) void setViewedChat(viewedChat ?? null).catch(() => {});
+  }, [viewedChat, caps.remote]);
   const opened = (() => {
     if (!dockOn) return nav.opened;
     const tabs = syncedDockLayout.panes.flatMap((pane) => pane.tabs) as View[];
@@ -434,16 +449,14 @@ export function App() {
     let dropped = false;
     void onChatEvent((envelope) => {
       setOpenChat(envelope.conversationId);
-      // While the window is in the background, what a reply did lands in the
-      // bell too, so it is there on return (the OS notification is the echo).
-      if (!document.hasFocus()) {
-        const { event } = envelope;
-        const id = envelope.conversationId;
-        if (event.kind === "done" && event.stop !== "halted" && event.stop !== "cancelled")
-          notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
-        else if (event.kind === "error")
-          notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
-      }
+      const { event, conversationId: id } = envelope;
+      const focused = document.hasFocus() && !document.hidden;
+      // Remote clients receive completion alerts over their dedicated stream.
+      // A local bell is for real work that finished while the chat was not visible.
+      if (!remoteRef.current && shouldNotifyReplyFinished(event, focused, viewedChatRef.current, id))
+        notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
+      else if (!focused && event.kind === "error")
+        notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
       setActivity((now) => {
         const key = `chat:${envelope.conversationId}`;
         const next = chatActivity(now[key], envelope, Date.now());
@@ -611,6 +624,9 @@ export function App() {
     let stop: (() => void) | undefined;
     void onRemoteAlert((alert: RemoteAlert) => {
       if (dropped) return;
+      if (alert.kind === "run_done" && alert.conversationId &&
+          viewingReply(document.hasFocus() && !document.hidden, viewedChatRef.current, alert.conversationId))
+        return;
       const action = alert.conversationId
         ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
         : undefined;
