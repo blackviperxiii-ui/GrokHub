@@ -268,6 +268,41 @@ fn a_run_that_stopped_mid_turn_resumes_at_the_first_unfinished_row() {
 }
 
 #[test]
+fn mark_checking_sets_the_verdict_while_the_row_stays_in_progress() {
+    let cfg = scratch("checking");
+    let _guard = crate::perm::ConfigGuard::set(&cfg);
+    let session = sid("checking");
+    send(&session, &order("Fix the parser", ""), "s1", 1);
+    mark_checking(&session, "s1");
+    let row = &todos_for(&session)[0];
+    assert_eq!(row.status, "in_progress");
+    assert_eq!(
+        row.verification.as_ref().map(|v| v.verdict.as_str()),
+        Some("checking")
+    );
+}
+
+#[test]
+fn a_stalled_landing_fails_with_failed_stalled_finding() {
+    let cfg = scratch("stalled");
+    let _guard = crate::perm::ConfigGuard::set(&cfg);
+    let session = sid("stalled");
+    send(&session, &order("Fix the parser", ""), "s1", 1);
+    end(&session, "s1", "failed:stalled", "got as far as the lexer", &[]);
+    let row = &todos_for(&session)[0];
+    assert_eq!(row.status, "failed");
+    assert!(
+        row.findings.iter().any(|f| f == "failed: stalled"),
+        "{:?}",
+        row.findings
+    );
+    assert_eq!(
+        row.verification.as_ref().map(|v| v.verdict.as_str()),
+        Some("fail")
+    );
+}
+
+#[test]
 fn compaction_keeps_every_ledger_row_and_drops_closed_plain_rows() {
     let cfg = scratch("compact");
     let _guard = crate::perm::ConfigGuard::set(&cfg);

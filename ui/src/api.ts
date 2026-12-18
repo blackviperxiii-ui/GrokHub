@@ -5233,6 +5233,15 @@ export interface QueueTodo {
   owner?: string;
   /** Where the task stands, from its status and its helper. */
   state: TodoState;
+  /** The work order's goal, on a row a helper works. */
+  order?: string;
+  /** The helper's task id from the ledger. */
+  worker?: string;
+  model?: string;
+  rung?: number;
+  findings?: string[];
+  decisions?: string[];
+  verification?: { checks?: string[]; verdict: string };
 }
 
 /** What became of a helper's work in a worktree. */

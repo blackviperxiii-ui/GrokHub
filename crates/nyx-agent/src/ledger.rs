@@ -165,7 +165,7 @@ pub fn dispatch(session: &str, d: &Dispatch<'_>) -> Option<String> {
 /// How a helper's run ended, for its row.
 pub struct Landing<'a> {
     pub worker: &'a str,
-    /// done, partial, failed or stopped.
+    /// done, partial, failed, failed:stalled or stopped.
     pub status: &'a str,
     pub report: &'a str,
     /// What the run or its report failed; empty when it met the order.
@@ -174,16 +174,38 @@ pub struct Landing<'a> {
     pub rung: Option<u8>,
 }
 
+/// Mark a helper's row as checking its acceptance before the verdict lands.
+pub fn mark_checking(session: &str, worker: &str) {
+    if session.trim().is_empty() || worker.trim().is_empty() {
+        return;
+    }
+    crate::session_tools::update_todos(session, |rows| {
+        let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.worker.as_deref() == Some(worker))
+        else {
+            return false;
+        };
+        let before = row.verification.clone();
+        row.verification
+            .get_or_insert_with(Verification::default)
+            .verdict = "checking".into();
+        row.verification != before
+    });
+}
+
 /// Put a helper's report and verdict on its row. A report that met the
 /// order completes it; a failed run or report fails it; a stopped run is
-/// cancelled; a partial run stays in progress.
+/// cancelled; a partial run stays in progress. A stall lands as failed
+/// with a `failed: stalled` finding for the Plan card.
 pub fn land(session: &str, l: &Landing<'_>) {
     if session.trim().is_empty() {
         return;
     }
+    let stalled = l.status == "failed:stalled";
     let (state, verdict) = match l.status {
         "done" if l.defects.is_empty() => (State::Completed, "pass"),
-        "done" | "failed" => (State::Failed, "fail"),
+        "done" | "failed" | "failed:stalled" => (State::Failed, "fail"),
         "stopped" => (State::Cancelled, "incomplete"),
         _ => (State::InProgress, "incomplete"),
     };
@@ -198,8 +220,10 @@ pub fn land(session: &str, l: &Landing<'_>) {
         row.model = Some(l.model.to_string()).filter(|m| !m.is_empty());
         row.rung = l.rung.or(row.rung);
         let said = one_line(l.report, FINDING_CHARS);
-        let found = std::iter::once(said)
-            .filter(|s| !s.is_empty())
+        let stalled_line = stalled.then(|| "failed: stalled".to_string());
+        let found = stalled_line
+            .into_iter()
+            .chain(std::iter::once(said).filter(|s| !s.is_empty()))
             .chain(l.defects.iter().map(|d| format!("defect: {d}")));
         for line in found {
             if !row.findings.contains(&line) {

@@ -1987,6 +1987,11 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
     {
         session.cancel();
     }
+    // Composer Stop ends the orchestrator and every live helper of the chat
+    // (foreground, background, worktree), then marks open plan rows stopped.
+    let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
+    nyx_agent::halt_session(&conversation_id);
+    let _ = nyx_agent::cancel_open_todos(&conversation_id);
 }
 
 /// Steer now from the Activity menu: the queued words join the running
