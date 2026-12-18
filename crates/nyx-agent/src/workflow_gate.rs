@@ -29,17 +29,18 @@ const TAIL_LINES: usize = 6;
 const PIXEL_TOLERANCE: u8 = 16;
 
 /// A gate command that is a hard-class action must be marked risky (it runs
-/// behind its rail or not at all), and one GrokHub never runs is refused
-/// outright.
+/// behind its auto-backup), and one that changes clocks or installs a driver
+/// anti-cheats flag is refused outright.
 pub fn command_check(step: &str, run: &str, risky: bool) -> Result<(), String> {
-    match repair_hit(run) {
-        HardHit::Floor(f) => Err(format!(
-            "step \"{step}\" runs a command {product} never runs ({})",
-            f.reason,
+    if let Some(reason) = crate::repair::repair_floor(run) {
+        return Err(format!(
+            "step \"{step}\" runs a command {product} never runs ({reason})",
             product = nyx_core::brand::product_name()
-        )),
+        ));
+    }
+    match repair_hit(run) {
         HardHit::Class(c) if !risky => Err(format!(
-            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
+            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it runs behind its auto-backup",
             c.label()
         )),
         _ => Ok(()),

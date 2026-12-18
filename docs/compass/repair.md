@@ -21,7 +21,7 @@
 - A probe that takes user text, a shell (`sh -c`, `cmd /c`, `Invoke-Expression`), a pipe or `;` in a PowerShell script, or a refresh that writes package caches.
 - Running anything before `Step::Scope` for `system_state` allows it, or skipping the per-probe `harness::decide` tool step.
 - Output reaching a span or the model before `redact_output`, or a span without `Origin::Repair`.
-- A step sent before the `restore_point` span, a hard-floor step that runs, wrapping elevated commands in `pkexec` / `Start-Process` strings again, an `UndoAsk` built outside a click or typing (only_typing_or_a_click_builds_an_undo_ask), or a "fixed" line without a `pass` verify span.
+- A step sent before the `restore_point` span, a hard-floor step (clocks, power limits, voltages, a driver anti-cheats flag) that runs, wrapping elevated commands in `pkexec` / `Start-Process` strings again, an `UndoAsk` built outside a click or typing (only_typing_or_a_click_builds_an_undo_ask), or a "fixed" line without a `pass` verify span.
 ## What depends on it
 - The native registry (`tool_schemas`, `dispatch` in `crates/nyx-agent/src/tools/mod.rs`), `Slash::Diagnose` in `crates/nyx-core/src/slash/mod.rs`, and the send path in the retired cabin's chat_kick.rs.
 ## Non-obvious

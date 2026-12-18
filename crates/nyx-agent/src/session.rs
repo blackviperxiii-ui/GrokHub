@@ -4970,9 +4970,6 @@ mod tests {
         }
         let events = cfg.join(crate::harness::safety_events::EVENTS_FILE);
         fs::write(&events, "e\n").unwrap();
-        let holds = cfg.join(crate::harness::send_hold::HOLDS_DIR);
-        fs::create_dir_all(&holds).unwrap();
-        fs::write(holds.join("h.json"), "{}").unwrap();
 
         delete_session(id).unwrap();
 
@@ -4980,7 +4977,6 @@ mod tests {
         assert!(!span_path(&cfg, id).exists());
         assert!(span_path(&cfg, "shell-keep-spans").exists());
         assert_eq!(fs::read_to_string(&events).unwrap(), "e\n");
-        assert_eq!(fs::read_to_string(holds.join("h.json")).unwrap(), "{}");
 
         say_hi("shell-no-spans");
         assert_eq!(delete_session("shell-no-spans"), Ok(()));
@@ -5038,8 +5034,7 @@ mod tests {
         let id = "native-mid-turn-kill";
         let [c1, o1] = read_call("b1");
         let [c2, o2] = read_call("b2");
-        append_turn_progress(id, "/work", "grok-4.7", &[user("fix both")], &[], true)
-            .unwrap();
+        append_turn_progress(id, "/work", "grok-4.7", &[user("fix both")], &[], true).unwrap();
         append_turn_progress(id, "/work", "grok-4.7", &[c1, o1], &[], false).unwrap();
         append_turn_progress(id, "/work", "grok-4.7", &[c2, o2], &[], false).unwrap();
         let info = load_session(id).unwrap();
@@ -5073,10 +5068,24 @@ mod tests {
         let id = "native-mid-turn-finish";
         let [c1, o1] = read_call("f1");
         let ask = user("one batch then done");
-        append_turn_progress(id, "/work", "grok-4.7", std::slice::from_ref(&ask), &[], true)
-            .unwrap();
-        append_turn_progress(id, "/work", "grok-4.7", &[c1.clone(), o1.clone()], &[], false)
-            .unwrap();
+        append_turn_progress(
+            id,
+            "/work",
+            "grok-4.7",
+            std::slice::from_ref(&ask),
+            &[],
+            true,
+        )
+        .unwrap();
+        append_turn_progress(
+            id,
+            "/work",
+            "grok-4.7",
+            &[c1.clone(), o1.clone()],
+            &[],
+            false,
+        )
+        .unwrap();
         let reply = assistant("Done.");
         record_turn_with(
             id,
@@ -5093,11 +5102,7 @@ mod tests {
         assert!(!turn_is_open(&info));
         assert!(!turn_was_interrupted(&info));
         let items = info.input();
-        assert_eq!(
-            items,
-            vec![ask, c1, o1, reply],
-            "exactly one of each item"
-        );
+        assert_eq!(items, vec![ask, c1, o1, reply], "exactly one of each item");
         let shown = shown_pairs(&info);
         assert!(
             !shown.iter().any(|(_, t)| t == INTERRUPTED_HERE),
@@ -5162,8 +5167,7 @@ mod tests {
     fn open_turn_with_live_reply_is_not_interrupted() {
         let (_dir, _guard) = isolated("mid-turn-live");
         let id = "native-mid-turn-live";
-        append_turn_progress(id, "/work", "grok-4.7", &[user("still going")], &[], true)
-            .unwrap();
+        append_turn_progress(id, "/work", "grok-4.7", &[user("still going")], &[], true).unwrap();
         let _reply = mark_replying(id);
         let info = load_session(id).unwrap();
         assert!(turn_is_open(&info));

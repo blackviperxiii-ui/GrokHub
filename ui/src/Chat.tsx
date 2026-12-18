@@ -134,7 +134,6 @@ import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
 import { useScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
-import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
 import { ACTIVITY_DENSITY_EVENT } from "./features/activity-density/ActivityDensityPicker";
 import {
   hiddenRows,
@@ -269,9 +268,6 @@ export type Item =
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
   | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
-  /** An approved send waiting out its Undo window. `since` is when the bar
-   * appeared, for the countdown. */
-  | SendHoldItem
   | ElicitItem;
 
 type Ended = "ended" | "halted";
@@ -659,12 +655,6 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items, { ...event }];
     case "reasoningWhereConfirm":
       return [...items, { ...event, remember: false }];
-    case "sendHold":
-      return items.some((it) => it.kind === "sendHold" && it.id === event.id)
-        ? items.map((it) =>
-            it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
-          )
-        : [...items, { ...event, since: Date.now() }];
     // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
@@ -1490,8 +1480,6 @@ function LogItem({
           </div>
         </div>
       );
-    case "sendHold":
-      return <SendHoldBar item={item} />;
     case "heavySkillConfirm":
       return (
         <div

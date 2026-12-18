@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 
 use super::*;
 use crate::harness::safety_events::EVENTS_FILE;
-use crate::harness::send_hold::HOLDS_DIR;
 use crate::harness::{append_span, audit_file, search_spans, span_path, AccessMode, Audit, Span};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -152,24 +151,18 @@ fn remove_session_spans_takes_the_chat_file_and_is_quiet_without_one() {
 }
 
 #[test]
-fn safety_events_and_send_holds_outlive_the_sweep_and_a_chat_delete() {
+fn safety_events_outlive_the_sweep_and_a_chat_delete() {
     let dir = crate::harness::test_dir("span-ret-safety");
     let now = SystemTime::now();
     trace(&dir, "chat-s", 0, 90 * DAY, now);
     let events = dir.join(EVENTS_FILE);
     fs::write(&events, "{\"kind\":\"refused\"}\n").unwrap();
-    let holds = dir.join(HOLDS_DIR);
-    fs::create_dir_all(&holds).unwrap();
-    let hold = holds.join("chat-s.json");
-    fs::write(&hold, "{}").unwrap();
-    for f in [&events, &hold] {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(f)
-            .unwrap()
-            .set_modified(now - 90 * DAY)
-            .unwrap();
-    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&events)
+        .unwrap()
+        .set_modified(now - 90 * DAY)
+        .unwrap();
 
     sweep_spans(&dir, &none(), SPAN_KEEP_DAYS, 0, now);
     remove_session_spans(&dir, "chat-s").unwrap();
@@ -179,7 +172,6 @@ fn safety_events_and_send_holds_outlive_the_sweep_and_a_chat_delete() {
         fs::read_to_string(&events).unwrap(),
         "{\"kind\":\"refused\"}\n"
     );
-    assert_eq!(fs::read_to_string(&hold).unwrap(), "{}");
     let _ = fs::remove_dir_all(&dir);
 }
 

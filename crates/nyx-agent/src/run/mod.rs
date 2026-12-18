@@ -293,14 +293,6 @@ pub enum LoopEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
-    /// Undo-send hold on call `id`: `state` is holding, sent, undone or
-    /// stopped; `seconds` is the window the bar counts down.
-    SendHold {
-        id: String,
-        label: String,
-        state: String,
-        seconds: u64,
-    },
 }
 
 /// Maximum pending mid-turn steering interjections buffered per turn.
@@ -714,12 +706,7 @@ fn finish(
 
 /// Append history since the last mid-turn save. `open` writes the in-progress
 /// marker (ask start only).
-fn flush_turn_disk(
-    input: &LoopIn<'_>,
-    history: &[InputItem],
-    state: &mut TurnState,
-    open: bool,
-) {
+fn flush_turn_disk(input: &LoopIn<'_>, history: &[InputItem], state: &mut TurnState, open: bool) {
     let Some(at) = state.disk_at else {
         return;
     };
@@ -864,7 +851,15 @@ fn run_turn(
         match prepare::prepare_turn_context(input, history, user_text, images, on_event) {
             Ok(ctx) => ctx,
             Err(stop) => {
-                return finish(input, stop, None, input.usage_base.clone(), None, None, true)
+                return finish(
+                    input,
+                    stop,
+                    None,
+                    input.usage_base.clone(),
+                    None,
+                    None,
+                    true,
+                )
             }
         };
     // Plain root chats checkpoint the ask (and later each tool batch) so a

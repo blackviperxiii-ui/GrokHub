@@ -77,15 +77,18 @@ fn every_builtin_passes_the_hard_class_lock() {
 fn a_hard_class_gate_command_must_be_marked_risky() {
     assert_eq!(
         lock_check(&one_command("rm -rf ~/Downloads/old", false)),
-        Err("step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all".into())
+        Err("step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup".into())
     );
     assert_eq!(
         lock_check(&one_command("rm -rf ~/Downloads/old", true)),
         Ok(())
     );
     assert_eq!(
-        lock_check(&one_command("mkfs.ext4 /dev/sdb1", true)),
-        Err("step \"Clean up\" runs a command Nyx Agent never runs (hard floor: mkfs)".into())
+        lock_check(&one_command("cpupower frequency-set -u 3GHz", true)),
+        Err(
+            "step \"Clean up\" runs a command Nyx Agent never runs (hard floor: clock speeds)"
+                .into()
+        )
     );
 }
 
@@ -101,7 +104,7 @@ fn a_filled_in_hard_class_command_is_refused_when_it_runs() {
     assert_eq!(
         run_gate("Test", &gate, &ctx(&dir, &NoGithub)),
         GateRun::Refused(
-            "step \"Test\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all".into()
+            "step \"Test\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup".into()
         )
     );
 }

@@ -2,8 +2,8 @@
 //! `nyx_core::workflow::BUILTIN`; the user's live in `{config}/workflows/`
 //! as `<id>.toml`, and one with a shipped id replaces it, like playbooks.
 //! Every one passes the shape check and the hard-class lock: a hard-class
-//! command must be marked risky, and a risky one runs behind its rail (backed
-//! up first, or refused) every time, whatever a shared file says.
+//! command must be marked risky, and a risky one runs behind its auto-backup
+//! where one can cover it, whatever a shared file says.
 
 use std::path::{Path, PathBuf};
 
@@ -166,8 +166,8 @@ pub fn preview(text: &str) -> Result<Preview, String> {
     Ok(Preview { template, commands })
 }
 
-/// Save a shared file as one of yours. Its commands run on their rails like
-/// any other gate. It never replaces a workflow you already have.
+/// Save a shared file as one of yours. Its commands meet the same gate as
+/// any other. It never replaces a workflow you already have.
 pub fn import(config_dir: &Path, text: &str) -> Result<Template, String> {
     let p = preview(text)?;
     if find(config_dir, &p.template.id).is_some() {
@@ -268,7 +268,7 @@ mod tests {
     fn a_hard_class_command_not_marked_risky_is_refused_on_import() {
         let to = test_dir("wf-store-hard");
         let file = text(&cleanup("rm -rf ~/Downloads/old", false));
-        let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all";
+        let refused = "step \"Clean up\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup";
         assert_eq!(preview(&file).unwrap_err(), refused);
         assert_eq!(import(&to, &file).unwrap_err(), refused);
         assert!(!dir(&to).join("tidy-downloads.toml").exists());

@@ -20,10 +20,9 @@ use crate::agent::UiEvent;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Decision {
-    /// The ask's id: a tool call id, an elicit id, or a held send's id.
+    /// The ask's id: a tool call id or an elicit id.
     pub id: String,
-    /// "permission", "elicit", or "unsent" (a held send the app closed on:
-    /// it never left).
+    /// "permission" or "elicit".
     pub kind: String,
     /// The chat the ask belongs to.
     pub chat_id: String,
@@ -170,7 +169,7 @@ pub fn decisions(config_dir: &Path) -> Vec<Decision> {
 }
 
 fn build(
-    config_dir: &Path,
+    _config_dir: &Path,
     live: Vec<(String, UiEvent)>,
     helper: Vec<(String, UiEvent)>,
 ) -> Vec<Decision> {
@@ -207,17 +206,6 @@ fn build(
     }
     let mut rows = permissions;
     rows.extend(elicits);
-    rows.extend(
-        nyx_agent::harness::send_hold::unsent(config_dir)
-            .into_iter()
-            .map(|held| Decision {
-                id: held.id,
-                kind: "unsent".to_string(),
-                chat_id: held.chat,
-                what: clip(&format!("Not sent: {}", held.label)),
-                hard: false,
-            }),
-    );
     rows
 }
 

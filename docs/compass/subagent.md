@@ -6,8 +6,7 @@
 - Required (`REQUIRED`): goal, at least one acceptance check, report.format, and a target with writes or reads. A refusal names every missing field.
 ## Quick commands
 - `cargo test -p nyx-agent work_order`
-- `cargo test -p nyx-agent subagent::`
-- `cargo test -p nyx-agent subagent_policy`
+- `cargo test -p nyx-agent subagent` (`subagent::` and `subagent_policy`)
 ## Key files
 - `crates/nyx-agent/src/work_order.rs`: `WorkOrder`, `parse`, `missing`, `schema`, `render` (the helper's whole task), `Check::gate`, `result_block`.
 - `crates/nyx-agent/src/order_check.rs`: `check` runs an order's checks on the finished work (each a `WorkStep` with a proof stamped by `workflow_gate::paths_version`), `Row` (verified or NOT VERIFIED + blocked), `record` / `take_unverified` (the lead's reply banner). `judge.rs`: `order_criteria`, `grade_order` (sees only the order and the artifact).

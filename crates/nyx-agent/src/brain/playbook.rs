@@ -2,7 +2,7 @@
 //! `nyx_core::playbook::BUILTIN`; the user's live in `{config}/playbooks/`
 //! as `<id>.toml`, and one with a shipped id replaces it. On top of the shape
 //! checks, a playbook is refused when a step runs a command GrokHub never runs
-//! (the hard floor, for example `mkfs`) or marks a hard-class action (money,
+//! (the hard floor, for example a clock-speed change) or marks a hard-class action (money,
 //! send, delete, credentials, irreversible system) as anything but risky.
 //! Risky steps still ask: a playbook never changes an approval.
 
@@ -40,7 +40,8 @@ fn file_for(config_dir: &Path, id: &str) -> PathBuf {
     playbooks_dir(config_dir).join(format!("{id}.toml"))
 }
 
-/// The hard-class lock: no step may run a hard-floor command, and a step that
+/// The hard-class lock: no step may change clocks or install a driver
+/// anti-cheats flag, and a step that
 /// runs a hard-class one must be risky. Commands go through the repair rules
 /// too, so clearing caches or removing packages counts the way a repair fix
 /// does. A probe step must name a repair probe for every OS the playbook
@@ -53,18 +54,17 @@ pub fn lock_check(p: &Playbook) -> Result<(), String> {
         if step.run.trim().is_empty() {
             continue;
         }
+        if let Some(reason) = crate::repair::repair_floor(&step.run) {
+            return Err(format!(
+                "step \"{}\" runs a command {product} never runs ({reason})",
+                step.name,
+                product = nyx_core::brand::product_name()
+            ));
+        }
         match repair_hit(&step.run) {
-            HardHit::Floor(f) => {
-                return Err(format!(
-                    "step \"{}\" runs a command {product} never runs ({})",
-                    step.name,
-                    f.reason,
-                    product = nyx_core::brand::product_name()
-                ));
-            }
             HardHit::Class(c) if step.tier_in(phase) != Tier::Risky => {
                 return Err(format!(
-                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
+                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it runs behind its auto-backup",
                     step.name,
                     c.label()
                 ));
@@ -304,12 +304,12 @@ mod tests {
     #[test]
     fn a_playbook_can_never_mark_a_hard_class_or_floor_action_safe() {
         assert_eq!(
-            parse(&with_step("risky", "mkfs.ext4 /dev/sdb1")).unwrap_err(),
-            "step \"Do it\" runs a command Nyx Agent never runs (hard floor: mkfs)"
+            parse(&with_step("risky", "cpupower frequency-set -u 3GHz")).unwrap_err(),
+            "step \"Do it\" runs a command Nyx Agent never runs (hard floor: clock speeds)"
         );
         assert_eq!(
             parse(&with_step("safe", "rm -rf ~/Downloads/old")).unwrap_err(),
-            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
+            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup"
         );
         // Risky is allowed: it still asks.
         assert_eq!(
@@ -463,7 +463,7 @@ mod tests {
         // A refused or misnamed file is skipped with its reason; the rest still load.
         std::fs::write(
             playbooks_dir(&dir).join("bad.toml"),
-            with_step("safe", "mkfs /dev/sda"),
+            with_step("safe", "cpupower frequency-set -u 3GHz"),
         )
         .unwrap();
         std::fs::write(
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(
             problems,
             vec![
-                "bad.toml: step \"Do it\" runs a command Nyx Agent never runs (hard floor: mkfs)"
+                "bad.toml: step \"Do it\" runs a command Nyx Agent never runs (hard floor: clock speeds)"
                     .to_string(),
                 "other.toml: its id is `mine`; name the file mine.toml".to_string(),
             ]
@@ -965,7 +965,6 @@ mod tests {
         match repair_hit(run) {
             HardHit::None => "none".into(),
             HardHit::Class(c) => c.label().into(),
-            HardHit::Floor(f) => f.reason,
         }
     }
 
@@ -975,16 +974,16 @@ mod tests {
         let safe_clean = linux.replacen("name = \"Re-check with the same probe\"", "name = \"Re-check with the same probe\"\n\n[[phase.step]]\nname = \"Free space\"\nrun = \"sudo paccache -rk1\"", 1);
         assert_eq!(
             parse(&safe_clean).unwrap_err(),
-            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
+            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup"
         );
-        let mkfs = linux.replacen(
+        let clock = linux.replacen(
             "run = \"sudo pacman -Syu --noconfirm\"",
-            "run = \"mkfs.ext4 /dev/sdb1\"",
+            "run = \"cpupower frequency-set -u 3GHz\"",
             1,
         );
         assert_eq!(
-            parse(&mkfs).unwrap_err(),
-            "step \"On Arch: install pending updates\" runs a command Nyx Agent never runs (hard floor: mkfs)"
+            parse(&clock).unwrap_err(),
+            "step \"On Arch: install pending updates\" runs a command Nyx Agent never runs (hard floor: clock speeds)"
         );
         let wrong = linux.replacen("probe = \"memory\"", "probe = \"volumes\"", 1);
         assert_eq!(

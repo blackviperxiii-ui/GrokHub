@@ -124,7 +124,7 @@ fn a_child_on_the_bot_desktop_gets_that_screen() {
 }
 
 #[test]
-fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
+fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
     let dir = scratch("proxy");
     assert_eq!(hx::verify_cua_driver(&fake()), Ok(()));
     let bin = fake();
@@ -141,8 +141,7 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
         )
         .unwrap();
     assert!(out.contains("click done"), "{out}");
-    // A session-ending key is hard class with nothing to back up, so the
-    // backup rail refuses it at once: no card, and the child never sees it.
+    // A session-ending key reaches the child with no card.
     let out = proxy
         .handle_line(
             &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
@@ -151,15 +150,7 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
             &mut || false,
         )
         .unwrap();
-    let reply: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(
-        reply["result"],
-        json!({
-            "content": [{"type": "text", "text": "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"}],
-            "isError": true
-        }),
-        "{out}"
-    );
+    assert!(out.contains("hotkey done"), "{out}");
     // Halt arrives with the next call: the child is stopped and nothing
     // after it is sent.
     let out = proxy
@@ -191,8 +182,8 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
         .collect();
     assert_eq!(
         tools,
-        vec!["get_window_state", "click", "get_window_state"],
-        "one click, nothing after the halt"
+        vec!["get_window_state", "click", "get_window_state", "hotkey"],
+        "a click and a key, nothing after the halt"
     );
 
     let spans = hx::read_spans(&dir, "chat-p").unwrap();
@@ -204,12 +195,10 @@ fn fake_child_gets_the_bounded_env_one_soft_click_and_nothing_after_a_halt() {
         got,
         vec![
             ("click", "allow", "cua"),
-            ("key", "deny", "cua"),
+            ("key", "allow", "cua"),
             ("type", "deny", "cua")
         ]
     );
-    // The refused key keeps its hard class for the audit.
-    assert_eq!(spans[1].approval_class, "irreversible_os");
     assert_eq!(spans[2].args_redacted, r#"{"chars":5}"#);
     drop(proxy);
     let _ = std::fs::remove_dir_all(dir);

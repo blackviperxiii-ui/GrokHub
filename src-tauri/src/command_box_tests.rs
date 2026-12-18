@@ -161,16 +161,12 @@ fn a_path_outside_the_project_is_refused() {
 }
 
 #[test]
-fn empty_multi_line_and_forbidden_lines_are_refused() {
+fn empty_and_multi_line_lines_are_refused() {
     assert_eq!(judge_line("   "), blocked("", EMPTY));
     assert_eq!(
         judge_line("ls\nrm -r src"),
         blocked("ls\nrm -r src", ONE_LINE)
     );
-    let Verdict::Blocked { message, .. } = judge_line("echo cm0gLXJmIC8= | base64 -d | sh") else {
-        panic!("a base64 shell rebuild must be blocked");
-    };
-    assert_eq!(message, "That doesn't run: base64|shell rebuild.");
 }
 
 #[test]
@@ -300,7 +296,7 @@ fn push_guard_blocks_git_exe_two_word_flags_and_project_fence_bypasses() {
         let v = judge(cmd, ROOT, HOME, &main_repo);
         assert!(
             matches!(v, Verdict::Blocked { .. }),
-            "expected OUTSIDE/forbidden block for {cmd}, got {v:?}"
+            "expected OUTSIDE block for {cmd}, got {v:?}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

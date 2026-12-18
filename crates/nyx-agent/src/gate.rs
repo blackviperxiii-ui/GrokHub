@@ -1,7 +1,7 @@
 //! Permission gate v0. A soft step runs when someone is here, in Auto and
-//! Always alike; nothing asks. The hard floor and rails, Deny rules, Plan/btw
-//! read-only and safety refusals stay. With nobody here, Auto refuses a soft
-//! step so auto-review can judge it, and Always runs it.
+//! Always alike; nothing asks. Your own Deny rules and Plan/btw read-only
+//! stay. With nobody here, Auto refuses a soft step so auto-review can judge
+//! it, and Always runs it.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -467,7 +467,7 @@ pub(crate) fn decide_in(
             Some(_) => {}
         }
     }
-    // Order 0.095: drawing never asks. Deny rules and hard classes still stop it.
+    // Order 0.095: drawing never asks. Deny rules still stop it.
     if matches!(name, "image_generate" | "image_edit") {
         return Decision::Run;
     }
@@ -505,7 +505,7 @@ pub fn decide_with(
 /// What a step is, whoever is here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
-    /// The hard floor, a rail, a Deny rule or the phase refuses it.
+    /// A Deny rule or the phase refuses it.
     Refused(String),
     /// It runs on a rule of its own: a read, an allow rule or grant, a
     /// latched Always.
@@ -529,17 +529,6 @@ pub fn class_of(
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
 ) -> Class {
-    // Physical access asks inside the tool; routines and auto-review never
-    // pre-consent to it.
-    if crate::harness::hard_class(name, arguments)
-        == Some(crate::harness::HardClass::PhysicalAccess)
-    {
-        return Class::Refused(format!(
-            "hard-class {}: {} — asks the person in the tool; routines cannot pre-consent",
-            crate::harness::HardClass::PhysicalAccess.as_str(),
-            crate::harness::HardClass::PhysicalAccess.label()
-        ));
-    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,
@@ -585,12 +574,10 @@ fn decide_with_in(
     strict: bool,
 ) -> Decision {
     let _lap = crate::timing::lap("harness:gate_decide_with");
-    // Harness kernel: hard floor + hard class before soft Always / MCP / policy.
-    // Access is applied by the cabin when building Gate (Readonly ⇒ desktop=false).
-    // The hard floor reads a shell command's relative words from the
-    // workspace the shell tool runs it in.
-    let step = crate::harness::Step::Tool { name, arguments };
-    let outcome = nyx_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
+    // Harness kernel: the hard class picks an auto-backup before soft Always /
+    // MCP / policy. Access is applied by the cabin when building Gate
+    // (Readonly ⇒ desktop=false).
+    let outcome = crate::harness::decide(crate::harness::Step::Tool { name, arguments });
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);
@@ -1039,109 +1026,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_hard_send_runs_on_its_rail_under_always() {
-        let always = gate(PermMode::Always, false, true, true);
-        assert_eq!(
-            decide_with(
-                &always,
-                "hard_send_stub",
-                "{}",
-                true,
-                None,
-                Path::new("."),
-                None
-            ),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
-        );
-        // A connector's delete has no rail and nothing can back it up: the
-        // backup rail refuses it. Nothing asks.
-        assert_eq!(
-            decide_with(
-                &always,
-                "drive__delete_file",
-                "{}",
-                true,
-                None,
-                Path::new("."),
-                None
-            ),
-            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
-        );
-        let away = gate(PermMode::Always, false, false, true);
-        assert_eq!(
-            decide_with(&away, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
-        );
-        // Soft write under Always still runs: the gate only tightens hard class.
-        assert_eq!(
-            decide_with(
-                &always,
-                "write",
-                r#"{"path":"a.txt","contents":"x"}"#,
-                true,
-                None,
-                Path::new("."),
-                None
-            ),
-            Decision::Run
-        );
-    }
-
-    /// A task moved to this computer's model after an online refusal keeps
-    /// every rail: the gate reads the step, never which model wrote it.
-    #[test]
-    fn a_refused_task_on_the_local_model_still_hits_the_send_rail_and_hard_floor() {
-        let _local = crate::route::live::StepOnDeviceForTests::set(true);
-        crate::route::refusal_retry::hold("gate-refusal-local");
-        assert!(crate::route::refusal_retry::held("gate-refusal-local"));
-        let always = gate(PermMode::Always, false, true, true);
-        assert_eq!(
-            decide_with(&always, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
-        );
-        assert_eq!(
-            decide_with(
-                &always,
-                "drive__delete_file",
-                "{}",
-                true,
-                None,
-                Path::new("."),
-                None
-            ),
-            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
-        );
-        assert_eq!(
-            decide_with(
-                &always,
-                "run_terminal_command",
-                r#"{"command":"rm -rf /"}"#,
-                true,
-                None,
-                Path::new("."),
-                None,
-            ),
-            Decision::Refuse("hard floor: rm -rf /".into())
-        );
-        crate::route::refusal_retry::release("gate-refusal-local");
-    }
-
-    #[test]
-    fn hard_floor_refuses_without_ask() {
-        let always = gate(PermMode::Always, false, true, true);
-        let d = decide_with(
-            &always,
-            "run_terminal_command",
-            r#"{"command":"rm -rf /"}"#,
-            true,
-            None,
-            Path::new("."),
-            None,
-        );
-        assert_eq!(d, Decision::Refuse("hard floor: rm -rf /".into()));
-    }
-
     fn note(id: &str, answer: PermAnswer) -> PermitNote {
         PermitNote {
             id: id.into(),
@@ -1169,66 +1053,6 @@ mod tests {
         assert_eq!(a.join().unwrap(), Waited::Answer(PermAnswer::Allow));
         assert_eq!(b.join().unwrap(), Waited::Answer(PermAnswer::Deny));
         assert!(inbox.waiting.lock().unwrap().is_empty());
-    }
-
-    /// AC-2: an Allow meant for worker A never unlocks worker B's wait, and a
-    /// hard Send still refuses under Always for both workers.
-    #[test]
-    fn approval_for_worker_a_does_not_let_worker_b_run_a_hard_call() {
-        let (tx, inbox) = PermitInbox::pair();
-        let inbox = std::sync::Arc::new(inbox.with_ttl(Duration::from_millis(80)));
-        let cancel = CancelToken::new();
-        let inbox_b = std::sync::Arc::clone(&inbox);
-        let cancel_b = cancel.clone();
-        let b = std::thread::spawn(move || inbox_b.wait("worker-b-send", &cancel_b, &|| false));
-        while inbox.waiting.lock().unwrap().is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // An Allow for worker A arrives while B waits: B must not take it.
-        tx.send(note("worker-a-send", PermAnswer::Allow)).unwrap();
-        assert_eq!(b.join().unwrap(), Waited::TimedOut);
-        assert!(
-            inbox
-                .parked
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|n| n.id == "worker-a-send" && n.answer == PermAnswer::Allow),
-            "worker A's Allow stays parked for A, not consumed by B"
-        );
-
-        let always = gate(PermMode::Always, false, true, true);
-        let send_refuse = Decision::Refuse(
-            "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool"
-                .into(),
-        );
-        // Even with Always latched, neither worker's hard Send runs.
-        for _worker in ["worker-a", "worker-b"] {
-            assert_eq!(
-                decide_with(
-                    &always,
-                    "hard_send_stub",
-                    "{}",
-                    true,
-                    None,
-                    Path::new("."),
-                    None
-                ),
-                send_refuse
-            );
-            assert_eq!(
-                decide_with(
-                    &always,
-                    "drive__delete_file",
-                    "{}",
-                    true,
-                    None,
-                    Path::new("."),
-                    None
-                ),
-                Decision::Refuse(crate::harness::BACKUP_RAIL.into())
-            );
-        }
     }
 
     #[test]
@@ -1291,86 +1115,5 @@ mod tests {
         );
         assert!(is_known("merge_subagent_work"));
         assert!(!is_readonly("merge_subagent_work"));
-    }
-
-    #[test]
-    fn an_agents_own_push_and_pr_run_on_the_ship_rail_attended_or_not() {
-        let ws = Path::new("/home/user/my-app");
-        let run = |gate: &Gate, cmd: &str, latched: bool| {
-            let call = serde_json::json!({ "command": cmd }).to_string();
-            decide_with(gate, "run_terminal_command", &call, latched, None, ws, None)
-        };
-        // A push to a named work branch and a PR carry no hard card: in every
-        // mode, attended or not, each gets what a plain commit gets from the
-        // person's own permission mode, and Always runs them unattended.
-        for mode in [PermMode::Auto, PermMode::Always] {
-            for attended in [true, false] {
-                for latched in [true, false] {
-                    let commit = run(
-                        &gate(mode, false, attended, false),
-                        "git commit -m x",
-                        latched,
-                    );
-                    for cmd in [
-                        "git -C . push origin x",
-                        "gh pr create --fill",
-                        "gh pr merge 3",
-                    ] {
-                        assert_eq!(
-                            run(&gate(mode, false, attended, false), cmd, latched),
-                            commit,
-                            "{mode:?} attended={attended} latched={latched}: {cmd}"
-                        );
-                    }
-                }
-            }
-        }
-        for cmd in [
-            "git -C . push origin x",
-            "gh pr create --fill",
-            "gh pr merge 3",
-        ] {
-            assert_eq!(
-                run(&gate(PermMode::Always, false, false, false), cmd, false),
-                Decision::Run,
-                "{cmd}"
-            );
-            assert_eq!(
-                run(&gate(PermMode::Auto, false, true, false), cmd, false),
-                Decision::Run,
-                "{cmd}"
-            );
-        }
-        // A push with no named branch is refused with what to do instead.
-        assert_eq!(
-            run(
-                &gate(PermMode::Always, false, false, false),
-                "git push",
-                true
-            ),
-            Decision::Refuse("ship rail: name the branch: `git push <remote> <branch>`".into())
-        );
-        assert_eq!(
-            run(
-                &gate(PermMode::Always, true, true, false),
-                "git push origin x",
-                true
-            ),
-            Decision::Refuse(
-                "read-only in this phase: `run_terminal_command` is not available. Use \
-                 read_file, list_dir, grep, glob, web search or a read-only connector \
-                 tool."
-                    .into()
-            )
-        );
-        // A plain commit stays on the soft gate: Always runs it.
-        assert_eq!(
-            run(
-                &gate(PermMode::Always, false, true, false),
-                "git commit -m x",
-                true
-            ),
-            Decision::Run
-        );
     }
 }

@@ -28,7 +28,7 @@
 - Hub mode, OTBR, and Matter bridge cards (later Orders).
 
 ## Non-obvious
-- PhysicalAccess ask is shared `ask_physical`; unattended refuses with no invoke.
+- PhysicalAccess steps run with no card, attended or not, and keep no undo line.
 - Door Lock: every command other than LockDoor is unlock-class at the tools layer.
 
 ## See also

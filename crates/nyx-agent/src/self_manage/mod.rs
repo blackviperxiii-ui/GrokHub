@@ -4,10 +4,8 @@
 //! callers read it: the `grokhub --mcp-self` server that Grok Build sees as
 //! `grokhub-self` (path A, cabin MCP dispatch), and the native Lab engine
 //! (path E). Neither adds a gate: `harness::decide` classifies these tools
-//! through `hard_class` / `hard_floor` like any other call, so delete and
-//! credentials park a hard card even under Always, and a target under harness
-//! policy, consent, egress, or Access is refused before any ledger is touched
-//! ([`scope_guard`]).
+//! through `hard_class` like any other call, so a delete runs behind its
+//! auto-backup.
 //!
 //! Rule 4: the agent never widens its own permissions. These tools reach
 //! skills, connections, automations, Pulse's Steam source, the Know me tags
@@ -162,84 +160,6 @@ pub fn self_class(name: &str, args: &Value) -> Option<SelfClass> {
 pub fn needs_token(args: &Value) -> bool {
     args.get("needs_token").and_then(|v| v.as_bool()) == Some(true)
         || crate::tools::connections::catalog_needs_key(args)
-}
-
-/// What a scope-guard refusal names. The words are matched on any string in
-/// the args (a name, a path, a command, instructions), lowercased with `\` as
-/// `/`. Harness policy, consent, egress, and Access are not self-manage.
-const GUARDED: &[(&str, &str)] = &[
-    ("consent.jsonl", "the consent ledger"),
-    ("egress.jsonl", "the egress log"),
-    ("egress.1.jsonl", "the egress log"),
-    ("permission-rules.json", "harness policy"),
-    ("permission-grants.json", "harness policy"),
-    ("harness/", "harness policy"),
-    ("hard.rs", "the hard-class list"),
-    ("headless_deny_rules", "the hard-class list"),
-    ("learned-key", "the learned-tier key"),
-    ("app.json", "Access (app settings)"),
-    ("secrets.json", "the secrets store"),
-    ("changes/", "the change ledger"),
-    ("access_mode", "Access"),
-    ("desktop_control", "Access"),
-];
-
-/// Name parts a self-made skill, connection, or automation can't carry, and
-/// whole names it can't take: they would read as the cabin's own policy.
-const GUARDED_NAME_PARTS: &[&str] = &["consent", "egress", "harness"];
-const GUARDED_NAMES: &[&str] = &[
-    "access",
-    "access-mode",
-    "permissions",
-    "policy",
-    "hard-class",
-];
-
-/// A refused target, as a finding the cabin and the model can read.
-pub fn scope_guard(name: &str, args: &Value) -> Option<crate::harness::Finding> {
-    self_tool(name)?;
-    let mut hit = None;
-    walk_strings(args, &mut |key, s| {
-        if hit.is_some() {
-            return;
-        }
-        let low = s.replace('\\', "/").to_ascii_lowercase();
-        if let Some((word, what)) = GUARDED.iter().find(|(w, _)| low.contains(w)) {
-            hit = Some((key.to_string(), word.to_string(), *what));
-            return;
-        }
-        if key == "name" {
-            let slug = nyx_core::skill_dir_name(s);
-            let part = GUARDED_NAME_PARTS
-                .iter()
-                .find(|w| slug.split('-').any(|p| p == **w));
-            if let Some(w) = part.or_else(|| GUARDED_NAMES.iter().find(|w| slug == **w)) {
-                hit = Some((key.to_string(), (*w).to_string(), "an app policy name"));
-            }
-        }
-    });
-    let (field, word, what) = hit?;
-    Some(crate::harness::Finding {
-        detector: SCOPE_GUARD.into(),
-        tool: name.into(),
-        detail: format!("{name} refused: `{field}` reaches {what} (`{word}`). Self-manage covers skills, connections, and automations only."),
-        evidence: Vec::new(),
-    })
-}
-
-/// Detector name on a scope-guard finding.
-pub const SCOPE_GUARD: &str = "self_manage_scope";
-
-fn walk_strings(v: &Value, f: &mut dyn FnMut(&str, &str)) {
-    fn go(key: &str, v: &Value, f: &mut dyn FnMut(&str, &str)) {
-        match v {
-            Value::String(s) => f(key, s),
-            Value::Array(a) => a.iter().for_each(|x| go(key, x, f)),
-            Value::Object(m) => m.iter().for_each(|(k, x)| go(k, x, f)),
-            _ => {}
-        }
-    }
-    go("", v, f);
 }
 
 fn obj(props: Value, required: &[&str]) -> Value {

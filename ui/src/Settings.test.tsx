@@ -323,7 +323,7 @@ describe("Settings", () => {
     expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
     expect(await screen.findByText(DESKTOP_NOTE)).toHaveClass("warn");
     expect(DESKTOP_NOTE).toBe(
-      "Nyx Agent can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.",
+      "Nyx Agent can see your screen, click and type. Steps it can undo are backed up first. Nothing waits for your OK.",
     );
     expect(screen.getByLabelText("Let Nyx Agent control the desktop")).toBeChecked();
     expect(screen.queryByRole("button", { name: "Save settings" })).toBeNull();

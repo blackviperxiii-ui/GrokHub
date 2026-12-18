@@ -159,8 +159,7 @@ export interface ReplyChipData {
 /** One decision waiting in the decision inbox (Order 733). */
 export interface Decision {
   id: string;
-  /** "unsent": a held send the app closed on; it never left. */
-  kind: "permission" | "elicit" | "unsent";
+  kind: "permission" | "elicit";
   /** The chat the ask belongs to. */
   chatId: string;
   what: string;
@@ -301,15 +300,6 @@ export type ChatEvent =
       kind: "unverified";
       paths: string[];
       replacedText?: string;
-    }
-  /** Undo-send hold on an approved send: the bar counts `seconds` down
-   * while it is holding, then reads sent, undone or stopped. */
-  | {
-      kind: "sendHold";
-      id: string;
-      label: string;
-      state: "holding" | "sent" | "undone" | "stopped";
-      seconds: number;
     }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
@@ -906,10 +896,6 @@ export function answerInbox(
   return invoke<string>("answer_inbox", { conversationId, id, kind, approve });
 }
 
-/** Undo on a held send's bar. Errs once the send has left or stopped. */
-export function undoSendHold(id: string): Promise<void> {
-  return invoke<void>("undo_send_hold", { id });
-}
 
 /** Remembers a picked reply chip, so the next waiting card ranks it higher. */
 export function replyPick(key: string): Promise<void> {

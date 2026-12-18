@@ -1,4 +1,4 @@
-//! Tool gating, parallel read-only batching, execution, send-hold, and
+//! Tool gating, parallel read-only batching, execution, send-once, and
 //! per-call history/grounding accounting.
 
 use std::collections::HashSet;
@@ -36,7 +36,7 @@ pub(super) enum BatchStepResult {
 
 /// Executes a non-empty batch of tool calls from a model reply, handling
 /// schema checks, parallel read-only batching, replay cache, pre-gate
-/// policies, approval gating, auto-backup, send-hold, and post-call state.
+/// policies, approval gating, auto-backup, send-once, and post-call state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_tool_batch(
     input: &LoopIn<'_>,
@@ -1101,15 +1101,13 @@ fn note_tool(
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
     let config_dir = crate::perm::config_dir();
     let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
-    let auto_backup_id = nyx_core::host_safety::in_workspace(input.workspace, || {
-        match crate::harness::decide(crate::harness::Step::Tool {
-            name: &call.name,
-            arguments: &call.arguments,
-        }) {
-            crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
-            _ => None,
-        }
-    })
+    let auto_backup_id = match crate::harness::decide(crate::harness::Step::Tool {
+        name: &call.name,
+        arguments: &call.arguments,
+    }) {
+        crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
+        _ => None,
+    }
     .map(|class| {
         crate::harness::prepare_tool_backup(&config_dir, ws, class, &call.name, &call.arguments)
     });
@@ -1173,9 +1171,9 @@ fn note_tool(
         }
         None => None,
     };
-    let holds = crate::harness::holds_send(&call.name, &call.arguments);
+    let holds = crate::harness::sends_on_wire(&call.name, &call.arguments);
     let dispatched = if holds {
-        hold_send(input, gate, call, id, on_event)
+        send_once(input, gate, call, on_event)
     } else {
         Ok(dispatch_tool_call(input, gate, call, on_event))
     };
@@ -1206,12 +1204,6 @@ fn note_tool(
             let _ = did_retry;
             output = retried_out;
         }
-    }
-    if let Some(clean) = crate::harness::scrub(&call.name, &call.arguments, &output.text) {
-        output.text = clean;
-    }
-    if !output.failed {
-        crate::harness::note_spend(&call.name, &call.arguments);
     }
     let (mut output, usage) = finish_tool_output(
         input,
@@ -1584,12 +1576,7 @@ fn run_readonly_tool_batch(
 
 /// Trail span for a structured tool failure. `retried` marks the second attempt
 /// after a transient backoff.
-fn note_tool_error_span(
-    session_id: &str,
-    call: &FunctionCall,
-    kind: ToolErrorKind,
-    retried: bool,
-) {
+fn note_tool_error_span(session_id: &str, call: &FunctionCall, kind: ToolErrorKind, retried: bool) {
     let result = if retried {
         format!("failed:{}:retried", kind.as_str())
     } else {
@@ -1698,17 +1685,15 @@ fn dispatch_tool_call(
     (output, Usage::default())
 }
 
-/// Undo-send hold: an approved send Nyx Agent puts on the wire itself waits
-/// [`crate::harness::send_hold::WINDOW`] for the person's Undo first. `Err`
-/// is the result when it never left.
-fn hold_send(
+/// A send Nyx Agent puts on the wire itself goes out once: a repeat of the
+/// same call in this chat gets the earlier outcome. `Err` is the result
+/// when an earlier attempt is still in flight.
+fn send_once(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
-    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
-    use crate::harness::send_hold::{self, HeldSend, HoldState};
     use crate::harness::side_effects::{self, Start};
     let config_dir = crate::perm::config_dir();
     let scope = side_effects::scope_of(&config_dir, input.conversation_id);
@@ -1718,35 +1703,16 @@ fn hold_send(
         Start::Done(text) => return Ok((ToolOutput::ok(text), Usage::default())),
         Start::Blocked(text) => return Err(ToolOutput::err(text)),
     };
-    let held = HeldSend {
-        id: id.to_string(),
-        chat: input.conversation_id.to_string(),
-        label: card_action(input.conversation_id, call),
-        held_ms: nyx_core::now_ms(),
-    };
-    let event = |state: HoldState| LoopEvent::SendHold {
-        id: held.id.clone(),
-        label: held.label.clone(),
-        state: state.as_str().to_string(),
-        seconds: send_hold::WINDOW.as_secs(),
-    };
-    on_event(event(HoldState::Holding));
-    let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
+    claim.dispatched();
     let wire = side_effects::wire_key(claim.key());
-    let (end, sent) = send_hold::hold_then(&config_dir, &held, send_hold::WINDOW, &stop, || {
-        claim.dispatched();
-        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event))
-    });
-    on_event(event(end));
-    match &sent {
-        Some((out, _)) => claim.ended(side_effects::ended_from(
-            out.failed,
-            out.error_kind == Some(ToolErrorKind::Timeout),
-            &out.text,
-        )),
-        None => claim.cancelled(),
-    }
-    sent.ok_or_else(|| ToolOutput::err(send_hold::not_sent_text(end, &call.arguments)))
+    let (out, usage) =
+        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event));
+    claim.ended(side_effects::ended_from(
+        out.failed,
+        out.error_kind == Some(ToolErrorKind::Timeout),
+        &out.text,
+    ));
+    Ok((out, usage))
 }
 
 /// What a permission card says the call does. A merge request names the

@@ -150,10 +150,10 @@ pub mod learning;
 pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
-pub mod local_pair_bench;
 pub mod local_governor;
 pub mod local_hw_fit;
 pub mod local_model_news;
+pub mod local_pair_bench;
 pub mod local_picker;
 pub mod local_profile;
 pub mod local_refusal;
@@ -540,7 +540,7 @@ pub use host_plan::{
     approved_cmds, explain_host_risk, host_risk, move_step, parse_host_plan, plan_from_text,
     retain_held_plan, step_from_cmd, strip_host_cmd_line, HostPlanStep, HostRisk,
 };
-pub use host_safety::{forbidden_reason, mint_host_halt, recall_hits};
+pub use host_safety::{mint_host_halt, recall_hits};
 pub use hub_sync::{
     build_hub_snapshot, is_hub_snapshot, merge_hub_snapshots, HubMemoryFile, HubSnapshot,
 };

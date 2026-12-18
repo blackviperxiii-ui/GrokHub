@@ -1243,7 +1243,7 @@ mod tests {
         assert_eq!(chat, "chat-s");
         assert_eq!(
             prompt,
-            "Save these steps as the skill /export-the-report?\n\n1. Open the Reports menu.\n2. Click Export.\n3. Choose PDF.\n\nHard steps in it run on their rail or are refused, every time it runs."
+            "Save these steps as the skill /export-the-report?\n\n1. Open the Reports menu.\n2. Click Export.\n3. Choose PDF.\n\nHard steps in it are backed up first where they can be, every time it runs."
         );
         assert!(yes.starts_with("/record --save-skill "), "{yes}");
         assert!(delivered.lock().unwrap().is_empty());
@@ -1254,7 +1254,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             Effect::Notice {
-                text: "Saved the skill /export-the-report. /skills undo export-the-report takes it back. Hard steps in it run on their rail or are refused, every time it runs.".into()
+                text: "Saved the skill /export-the-report. /skills undo export-the-report takes it back. Hard steps in it are backed up first where they can be, every time it runs.".into()
             }
         );
         let saved = std::fs::read_to_string(&file).unwrap();
@@ -1394,7 +1394,7 @@ mod tests {
         let _ = events_now();
         assert_eq!(
             learn_in(&cfg, "chat-s", STEPS).unwrap(),
-            "Save these steps as the skill /export-the-report?\n\n1. Open the Reports menu.\n2. Click Export.\n3. Choose PDF.\n\nHard steps in it run on their rail or are refused, every time it runs.",
+            "Save these steps as the skill /export-the-report?\n\n1. Open the Reports menu.\n2. Click Export.\n3. Choose PDF.\n\nHard steps in it are backed up first where they can be, every time it runs.",
             "the sent recording, not the halted or the local one"
         );
         assert_eq!(

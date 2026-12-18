@@ -3,7 +3,7 @@
 //! and docker — including launching or testing an MCP server or a user tool.
 //! The one thing it does not do is change a git repository (commit, push,
 //! reset and the like): reading one is fine, writing one is a Code session's
-//! job. The gate and the backup rails still decide first for
+//! job. The gate still decides first, and backs up what it can, for
 //! everything that does run.
 
 use super::set::CHAT_CODE_TOOL_REFUSED;

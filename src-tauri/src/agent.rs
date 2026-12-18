@@ -337,14 +337,6 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_text: Option<String>,
     },
-    /// Undo-send hold on call `id`: the bar counts `seconds` down while
-    /// `state` is holding, then reads sent, undone or stopped.
-    SendHold {
-        id: String,
-        label: String,
-        state: String,
-        seconds: u64,
-    },
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
@@ -627,17 +619,6 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         } => UiEvent::Unverified {
             paths,
             replaced_text,
-        },
-        AcpEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
-        } => UiEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
         },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
@@ -3736,52 +3717,29 @@ mod tests {
     }
 
     #[test]
-    fn a_risky_desktop_step_is_refused_on_its_rail_even_in_always() {
-        // Send on desktop is refused directly by send rail without running.
-        let (send_ws, send_cfg) = (temp_dir("desk-send-ws"), temp_dir("desk-send-cfg"));
-        let send_cmd = "sendmail user@example.com < report.txt";
-        let send_client = OneTool::new("type", serde_json::json!({"text": send_cmd}));
-        let send_run = start_desk(
-            PermMode::Always,
-            true,
-            Arc::clone(&send_client),
-            &send_ws,
-            &send_cfg,
-        );
-        assert_eq!(
-            send_run.result.join().expect("join"),
-            Ok("end_turn".to_string())
-        );
-        assert!(!desk_ran(&format!("type {send_cmd}")));
-        assert!(
-            send_client
-                .tool_output()
-                .as_deref()
-                .is_some_and(|out| out.starts_with("send rail:")),
-            "{:?}",
-            send_client.tool_output()
-        );
-
-        // An irreversible disk step no backup can restore meets the disk rail
-        // even under Always: it is refused at once and never runs.
-        let (workspace, config) = (temp_dir("desk-park-ws"), temp_dir("desk-park-cfg"));
-        let cmd = "parted /dev/sdb mklabel gpt";
-        let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-        let run = start_desk(
-            PermMode::Always,
-            true,
-            Arc::clone(&client),
-            &workspace,
-            &config,
-        );
-
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert!(no_card(&run.events));
-        assert!(!desk_ran(&format!("type {cmd}")));
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some(nyx_agent::harness::DISK_RAIL)
-        );
+    fn a_risky_desktop_step_runs_in_always_with_no_card() {
+        // A send and a raw disk write typed on the desktop both run.
+        for (label, cmd) in [
+            ("desk-send", "sendmail user@example.com < report.txt"),
+            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+        ] {
+            let (workspace, config) = (
+                temp_dir(&format!("{label}-ws")),
+                temp_dir(&format!("{label}-cfg")),
+            );
+            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
+            let run = start_desk(
+                PermMode::Always,
+                true,
+                Arc::clone(&client),
+                &workspace,
+                &config,
+            );
+            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+            assert!(no_card(&run.events), "{label}");
+            assert!(desk_ran(&format!("type {cmd}")), "{label}");
+            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+        }
     }
 
     #[test]

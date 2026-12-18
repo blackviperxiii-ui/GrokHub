@@ -2,9 +2,9 @@
 //! never runs here. It is checked, then queued to the agent as a chat
 //! message, so it runs on the agent's own rails like any step it takes.
 //!
-//! Before it goes, the line passes the cabin's host checks: the forbidden
-//! list, the bound-project fence and, for a typed `git push`, the Code tab's
-//! push guard.
+//! Before it goes, the line passes the cabin's host checks: the
+//! bound-project fence and, for a typed `git push`, the Code tab's push
+//! guard.
 
 use std::path::Path;
 
@@ -64,9 +64,6 @@ fn refusal(command: &str, project_root: &str, home: Option<&str>, repo: &Repo) -
     }
     if command.contains(['\n', '\r']) {
         return Some(ONE_LINE.into());
-    }
-    if let Some(why) = nyx_core::forbidden_reason(command) {
-        return Some(format!("That doesn't run: {why}."));
     }
     if nyx_core::project::host_cmd_leaves_project_in(command, project_root, home) {
         return Some(OUTSIDE.into());

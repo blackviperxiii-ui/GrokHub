@@ -196,7 +196,6 @@ pub mod screenshot_offer;
 pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
-mod send_hold;
 pub mod sessions_board;
 pub mod settings;
 pub mod shell_update;
@@ -1936,12 +1935,6 @@ fn answer_inbox(
             session.answer_elicit(&id, "cancel", None, "");
             Ok("answered".to_string())
         }
-        // A send the app closed on during its Undo window: it never left.
-        // Either button only clears the row.
-        "unsent" => {
-            nyx_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
-            Ok("answered".to_string())
-        }
         _ => Err(format!("unknown decision kind: {kind}")),
     }
 }
@@ -2157,7 +2150,7 @@ fn episode_armed(state: State<'_, ShellState>, conversation_id: String) -> bool 
 /// What OK or Deny on an episode card answers now: no desktop step waits on
 /// an OK, so there is no card to answer. Kept until the page stops calling it.
 pub(crate) const NO_EPISODE_CARD: &str =
-    "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused.";
+    "Nothing on this chat waits for an OK: desktop steps run without one.";
 
 /// The page's OK or Deny on an episode card. No step parks one any more, so
 /// this always answers [`NO_EPISODE_CARD`].
@@ -5364,7 +5357,6 @@ pub fn run() {
             voice_live::get_voice_route,
             voice_live::set_voice_route,
             answer_elicit,
-            send_hold::undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,
