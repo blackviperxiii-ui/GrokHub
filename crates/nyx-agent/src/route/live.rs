@@ -1154,7 +1154,12 @@ fn decide_inspect_inner(
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
     if !retry {
-        super::sizing::note_latest(call.session, turn, size_est.size);
+        super::sizing::note_latest(
+            call.session,
+            turn,
+            size_est.size,
+            size_est.expected_tool_steps,
+        );
     }
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {

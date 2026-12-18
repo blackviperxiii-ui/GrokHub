@@ -229,6 +229,10 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         lead_model: call.model,
         objective: &task.asked.message,
         agent: true,
+        writes: None,
+        reads: &[],
+        local: false,
+        continues: None,
     }) {
         Ok(ticket) => ticket,
         Err(text) => return refuse(text),
@@ -291,6 +295,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         review: None,
         order: None,
         ladder: None,
+        resume: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -460,6 +465,10 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         lead_model: &turn.model,
         objective: &task.asked.message,
         agent: true,
+        writes: None,
+        reads: &[],
+        local: false,
+        continues: None,
     }) {
         Ok(ticket) => ticket,
         Err(text) => return refuse(text),
@@ -521,6 +530,7 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         review: None,
         order: None,
         ladder: None,
+        resume: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -688,8 +698,12 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         return (ToolOutput::err(order_refusal()), Usage::default());
     }
     let briefed = general && orchestrated;
+    let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
+    let local_only = crate::code_panel::call_code_local_only(call.session, "")
+        || crate::code_panel::app_wide_local_only(&cfg_dir)
+        || nyx_core::offline::enabled();
     // The harness decides: the model only proposed this helper.
-    let ticket = match crate::subagent_policy::admit(&crate::subagent_policy::Ask {
+    let mut ticket = match crate::subagent_policy::admit(&crate::subagent_policy::Ask {
         session: root_session(call.session),
         explore: spec.explore,
         background: spec.background,
@@ -697,10 +711,20 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         lead_model: call.model,
         objective: &spec.prompt,
         agent: false,
+        writes: spec.order.as_ref().map(|o| o.target.writes.as_slice()),
+        reads: spec.order.as_ref().map_or(&[], |o| o.target.reads.as_slice()),
+        local: local_only,
+        continues: spec
+            .order
+            .as_ref()
+            .map(|o| o.continues.trim())
+            .filter(|task| !task.is_empty()),
     }) {
         Ok(ticket) => ticket,
         Err(text) => return (ToolOutput::err(text), Usage::default()),
     };
+    let note = ticket.note();
+    let resume = ticket.take_resume();
     let child_cancel = CancelToken::child_of(call.cancel);
     let steer = SteerQueue::new();
     let id_cell = Arc::new(Mutex::new(String::new()));
@@ -717,7 +741,6 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             kill_hub.kill_owner(&id);
         }
     });
-    let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
     let (reg, profiles) = crate::route::live::snapshot(&cfg_dir);
     let bench = crate::route::user_bench::load(&cfg_dir);
     let loaded = crate::route::local_sidecar::loaded()
@@ -732,9 +755,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             code: !chat_only,
             dynamic: crate::route::local_task::dynamic(&cfg_dir),
             device_ready: crate::subagent_policy::device_ready(),
-            local_only: crate::code_panel::call_code_local_only(call.session, "")
-                || crate::code_panel::app_wide_local_only(&cfg_dir)
-                || nyx_core::offline::enabled(),
+            local_only,
             loaded,
             bench: &bench,
             rung,
@@ -946,10 +967,11 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         review,
         order: spec.order,
         ladder,
+        resume,
     };
     if spec.background {
         thread::spawn(move || run_job(job, None));
-        return (ToolOutput::ok(running), Usage::default());
+        return (ToolOutput::ok(with_note(running, note)), Usage::default());
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -1003,7 +1025,15 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         &done.stop,
         done.cause,
     );
-    (ToolOutput::ok(text), done.usage)
+    (ToolOutput::ok(with_note(text, note)), done.usage)
+}
+
+/// The spawn's result with the policy's note for the model after it.
+fn with_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{text}\n\n{note}"),
+        None => text,
+    }
 }
 
 /// The route class a child runs under. A child of a background, scheduled or
@@ -1113,6 +1143,8 @@ struct ChildJob {
     review: Option<crate::review::Run>,
     order: Option<crate::work_order::WorkOrder>,
     ladder: Option<Ladder>,
+    /// The compacted messages of the finished task this helper continues.
+    resume: Option<String>,
 }
 
 /// A work order's model ladder: the rung its helper is on, and what the
@@ -1510,6 +1542,17 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         .as_ref()
         .map(|parent| parent.input.clone())
         .unwrap_or_default();
+    // A continued task picks up from its earlier messages, compacted.
+    if let Some(text) = job
+        .resume
+        .as_deref()
+        .and_then(crate::compact::fallback_digest_message)
+    {
+        history.push(InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(text)],
+        });
+    }
     let inherited = history.len();
     let policy = job.policy.clone();
     let desktop = job.desktop.as_ref().map(erase_desktop);
@@ -1621,6 +1664,12 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         }
     }
     let own = own_of(&out, &history);
+    crate::subagent_policy::keep_warm(
+        root_session(&job.parent_session),
+        &agent_id,
+        job.resume.as_deref(),
+        &history[own..],
+    );
     let mut text = child_text(&history[own..]);
     let did = did_lines(&out.kept);
     if !did.is_empty() {
@@ -3688,6 +3737,81 @@ mod tests {
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_work_order_continues_a_finished_helper_from_its_compacted_messages() {
+        let dir = scratch("continue");
+        let sid = session("continue");
+        let parent_id = sid.clone();
+        let firsts: Arc<Mutex<Vec<Vec<InputItem>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&firsts);
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => one("first", "spawn_subagent", &order_args("map-the-parser")),
+                (0, 1) => {
+                    let outputs = joined_outputs(&req.input);
+                    let block = outputs
+                        .lines()
+                        .find_map(|line| line.strip_prefix("result block: "))
+                        .expect("the first result ends with its block");
+                    let block: Value = serde_json::from_str(block).unwrap();
+                    let id = block["task_id"].as_str().unwrap().to_string();
+                    let mut args: Value = serde_json::from_str(&order_args("finish-the-map")).unwrap();
+                    args["work_order"]["continue"] = json!(id);
+                    one("again", "spawn_subagent", &args.to_string())
+                }
+                (1, 0) => {
+                    let mut seen = log.lock().unwrap();
+                    seen.push(req.input.clone());
+                    let answer = if seen.len() == 1 {
+                        "first-pass-4417"
+                    } else {
+                        "second-pass-5520"
+                    };
+                    Ok(text_turn(answer, Usage::default()))
+                }
+                _ => Ok(text_turn("parent-done", Usage::default())),
+            }
+        });
+        let (out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let outputs = joined_outputs(&history);
+        assert!(outputs.contains("second-pass-5520"), "{outputs}");
+        assert!(
+            !outputs.contains("first-pass-4417\nsecond-pass-5520"),
+            "the second answer is its own: {outputs}"
+        );
+        let firsts = firsts.lock().unwrap().clone();
+        assert_eq!(firsts.len(), 2);
+        let told = |input: &[InputItem]| -> Vec<String> {
+            input
+                .iter()
+                .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+                .map(crate::compact::message_text)
+                .collect()
+        };
+        assert_eq!(told(&firsts[0]).len(), 1, "the first helper starts fresh");
+        let second = told(&firsts[1]);
+        assert_eq!(second.len(), 2, "earlier work, then the new task: {second:?}");
+        assert!(second[0].contains("<conversation_summary>"), "{}", second[0]);
+        assert!(second[0].contains("Goal: map-the-parser"), "{}", second[0]);
+        assert!(
+            second[0].contains("Assistant: first-pass-4417"),
+            "{}",
+            second[0]
+        );
+        assert!(second[1].contains("Goal: finish-the-map"), "{}", second[1]);
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

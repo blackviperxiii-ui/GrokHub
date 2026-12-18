@@ -1,10 +1,11 @@
 //! Spawn policy (subagents card, A1 and A2): the model proposes a helper and
 //! the harness decides. Helpers pay off for wide reading and for keeping big
 //! output out of the chat; they cost several times the tokens and multiply
-//! mistakes when they write in parallel. So a small turn gets none, a
-//! background helper that writes in place runs alone, each chat runs at most a wave of four, a turn's
-//! helpers share one token allowance, and every decision is logged with its
-//! rule id so evals can tune the numbers.
+//! mistakes when they write in parallel. So a quick ask gets none, writers
+//! that may touch the same files never run side by side in place, each chat
+//! runs at most a wave of four, a turn's helpers share one token allowance, a
+//! finished helper's work can be continued, and every decision is logged
+//! with its rule id so evals can tune the numbers.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -21,6 +22,14 @@ pub const WAVE: usize = 4;
 pub const APP_RUNNING: usize = 8;
 /// Tokens all of one turn's helpers may use together.
 pub const TURN_TOKENS: u64 = 400_000;
+/// A turn the router expects to take at most this many tool rounds is a quick
+/// ask: the lead answers it in the turn, with no helper.
+pub const QUICK_ROUNDS: u32 = 2;
+/// A finished helper's work stays open to `continue` for the rest of its turn
+/// and this many turns after.
+pub const WARM_TURNS: u64 = 2;
+/// Finished helpers kept open to `continue`, across chats.
+const WARM_CAP: usize = 64;
 /// Model turns an explore helper gets.
 pub const EXPLORE_TURNS: u32 = 20;
 /// `app.json` key configuring a smaller/faster model for read-only Explore helpers.
@@ -402,6 +411,27 @@ pub struct Ask<'a> {
     /// A message to one of the person's agents, which the person or an agent
     /// asked for by name rather than the model choosing to split the work.
     pub agent: bool,
+    /// The files the helper's work order says it writes. `None` when it has
+    /// no order: a prompt helper may write anywhere.
+    pub writes: Option<&'a [String]>,
+    /// The files the work order reads, which with `writes` make its target.
+    pub reads: &'a [String],
+    /// The chat routes local only: one writing helper at a time.
+    pub local: bool,
+    /// The work order continues this finished helper's task.
+    pub continues: Option<&'a str>,
+}
+
+/// How the ask's writes meet a writing helper already running in the chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Clash {
+    #[default]
+    None,
+    /// Both name what they write and a file is in both, and they don't both
+    /// work in their own worktree.
+    Overlap,
+    /// One side doesn't say what it writes and both would write in place.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,13 +447,32 @@ pub struct Facts {
     pub spawned_this_turn: u32,
     pub tokens_this_turn: u64,
     pub running_here: usize,
-    /// A background helper that writes in place runs in this chat. A
-    /// foreground helper pauses whoever started it, so only background ones
-    /// write alongside other work.
-    pub writer_running_here: bool,
+    /// The tool rounds the router expects the turn to take, when it sized it.
+    pub rounds: Option<u32>,
+    /// Background helpers that write (in place or in a worktree) running in
+    /// this chat. A foreground helper pauses whoever started it, so only
+    /// background ones write alongside other work.
+    pub writers_running: usize,
+    /// How the ask's writes meet those writers'.
+    pub clash: Clash,
     pub running_in_app: usize,
     /// A helper with the same objective already runs in this chat.
     pub duplicate_running: bool,
+    /// A running helper's work order has the same target as the ask's.
+    pub same_target_running: bool,
+    /// The task the ask continues finished recently enough to reopen.
+    pub warm: bool,
+}
+
+/// A quick ask: a tiny turn, or a short one the router expects to take at
+/// most [`QUICK_ROUNDS`] tool rounds. Medium and long turns are never quick:
+/// every turn that offers tools expects a couple of rounds.
+fn quick(facts: &Facts) -> bool {
+    match facts.size {
+        Some(TaskSize::Tiny) => true,
+        Some(TaskSize::Short) => facts.rounds.is_some_and(|rounds| rounds <= QUICK_ROUNDS),
+        _ => false,
+    }
 }
 
 /// The decision itself. Pure, so every rule has a test.
@@ -438,19 +487,21 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
             "Helpers don't run under an on-device lead model. Do this step yourself.",
         );
     }
-    // An agent message isn't the model choosing to split its own work, so a
-    // small turn doesn't refuse it: it gets at least a medium turn's helpers,
-    // and a long turn keeps its own cap.
-    let size = if ask.agent { None } else { facts.size };
-    let cap = if ask.agent {
+    // An agent message isn't the model choosing to split its own work, and a
+    // warm continue goes on with work already split, so a small turn doesn't
+    // refuse either: each gets at least a medium turn's helpers, and a long
+    // turn keeps its own cap.
+    let exempt = ask.agent || facts.warm;
+    let size = if exempt { None } else { facts.size };
+    let cap = if exempt {
         turn_cap(facts.size).max(turn_cap(None))
     } else {
         turn_cap(size)
     };
-    if cap == 0 {
+    if !exempt && (cap == 0 || quick(facts)) {
         return refuse(
-            "small-turn",
-            "This is a small task. Do it yourself instead of starting a helper.",
+            "deleg:quick_inline",
+            "This is a quick ask. Answer it yourself in this turn instead of starting a helper.",
         );
     }
     if size == Some(TaskSize::Short) && !ask.explore {
@@ -497,13 +548,39 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
              result instead of starting another.",
         );
     }
-    let writer = !ask.explore && !ask.worktree;
-    if writer && facts.writer_running_here {
+    if !ask.explore && ask.local && facts.writers_running > 0 {
         return refuse(
-            "one-writer",
-            "Another helper may be changing files here, and writes stay one at a time. Wait \
-             for it, use an explore helper to read, or give this helper isolation worktree.",
+            "deleg:local_writer",
+            "This chat runs on this device only, where one helper writes at a time. Wait for \
+             the writing helper to finish, or use an explore helper to read.",
         );
+    }
+    match if ask.explore { Clash::None } else { facts.clash } {
+        Clash::Overlap => {
+            return refuse(
+                "deleg:overlap",
+                "A running helper writes some of the same files. Send both changes as one \
+                 work order, wait for it to finish, or give both helpers isolation worktree.",
+            )
+        }
+        Clash::Unknown if !ask.worktree => {
+            return refuse(
+                "one-writer",
+                "Another helper may be changing files here, and writes stay one at a time. \
+                 Wait for it, use an explore helper to read, or give this helper isolation \
+                 worktree.",
+            )
+        }
+        _ => {}
+    }
+    if facts.warm {
+        return Verdict::Allow("deleg:continue");
+    }
+    if ask.continues.is_some() {
+        return Verdict::Allow("deleg:continue_cold");
+    }
+    if facts.same_target_running {
+        return Verdict::Allow("deleg:bundle_hint");
     }
     Verdict::Allow(match (ask.explore, ask.worktree, ask.background) {
         (true, _, false) => "explore",
@@ -516,9 +593,74 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
 
 struct Running {
     number: u64,
-    /// It writes in place in the background.
-    background_writer: bool,
+    /// It may write, in the background (in place or in its worktree).
+    writer: bool,
+    worktree: bool,
+    /// What its work order writes, normalized. `None`: it may write anywhere.
+    writes: Option<Vec<String>>,
+    /// Its work order's writes and reads, normalized and sorted.
+    target: Option<Vec<String>>,
     objective: String,
+}
+
+/// A path as a work order names it, compared with others: no leading `./`,
+/// no trailing `/`, forward slashes. The project root is the empty path.
+fn norm_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let mut path = path.as_str();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    let path = path.trim_end_matches('/');
+    if path == "." { String::new() } else { path.to_string() }
+}
+
+/// Two paths overlap when they are the same or one is a folder holding the other.
+fn overlaps(a: &str, b: &str) -> bool {
+    let within = |inner: &str, outer: &str| {
+        outer.is_empty() || inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+    };
+    within(a, b) || within(b, a)
+}
+
+fn norm_paths(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the ask's writes mean next to the chat's running writers.
+fn clash(ask: &Ask<'_>, running: &[Running]) -> Clash {
+    if ask.explore {
+        return Clash::None;
+    }
+    let mine = ask.writes.map(norm_paths);
+    let mut out = Clash::None;
+    for run in running.iter().filter(|run| run.writer) {
+        match (&mine, &run.writes) {
+            (Some(mine), Some(theirs)) => {
+                let shared = mine.iter().any(|a| theirs.iter().any(|b| overlaps(a, b)));
+                if shared && !(ask.worktree && run.worktree) {
+                    return Clash::Overlap;
+                }
+            }
+            _ if !ask.worktree && !run.worktree => out = Clash::Unknown,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A work order's target: what it writes and reads, normalized and sorted.
+/// `None` without an order or when it names nothing.
+fn target_of(ask: &Ask<'_>) -> Option<Vec<String>> {
+    let writes = ask.writes?;
+    let mut all = norm_paths(writes);
+    all.extend(norm_paths(ask.reads));
+    all.sort();
+    all.dedup();
+    (!all.is_empty()).then_some(all)
 }
 
 #[derive(Default)]
@@ -539,9 +681,26 @@ pub struct Ticket {
     session: String,
     turn: u64,
     number: u64,
+    note: Option<&'static str>,
+    resume: Option<String>,
 }
 
+/// What the spawn result tells the model when another running helper has the
+/// same target.
+pub const BUNDLE_NOTE: &str = "Another running helper has this same target. Coupled asks on one \
+     target go faster as one work order: next time, send them together.";
+
 impl Ticket {
+    /// A line for the model to read with the spawn's result.
+    pub fn note(&self) -> Option<&'static str> {
+        self.note
+    }
+
+    /// The compacted context of the finished task this helper continues.
+    pub fn take_resume(&mut self) -> Option<String> {
+        self.resume.take()
+    }
+
     /// What the helper used, counted against the turn that started it.
     pub fn spent(&self, tokens: u64) {
         let mut chats = CHATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -566,11 +725,15 @@ impl Drop for Ticket {
 /// and returns its ticket. Either way the decision is logged.
 pub fn admit(ask: &Ask<'_>) -> Result<Ticket, String> {
     // A lead's turn is the host's own count, with a long turn's share.
+    let latest = sized(ask.session);
     let sized = match crate::lead::lead_turn(ask.session) {
-        Some(turn) => Some((turn, TaskSize::Long)),
-        None => sized(ask.session),
+        Some(turn) => Some((turn, TaskSize::Long, None)),
+        None => latest.map(|seen| (seen.turn, seen.size, Some(seen.rounds))),
     };
-    let turn = sized.map_or(0, |(turn, _)| turn);
+    let turn = sized.map_or(0, |(turn, ..)| turn);
+    let resume = ask
+        .continues
+        .and_then(|task| warm_context(ask.session, task));
     let mut chats = CHATS.lock().unwrap_or_else(|e| e.into_inner());
     if chats.len() >= CHATS_CAP && !chats.contains_key(ask.session) {
         chats.retain(|_, chat| !chat.running.is_empty());
@@ -582,37 +745,110 @@ pub fn admit(ask: &Ask<'_>) -> Result<Ticket, String> {
         chat.spawned = 0;
         chat.tokens = 0;
     }
+    let target = target_of(ask);
     let facts = Facts {
-        size: sized.map(|(_, size)| size),
+        size: sized.map(|(_, size, _)| size),
+        rounds: sized.and_then(|(.., rounds)| rounds),
         spawned_this_turn: chat.spawned,
         tokens_this_turn: chat.tokens,
         running_here: chat.running.len(),
-        writer_running_here: chat.running.iter().any(|run| run.background_writer),
+        writers_running: chat.running.iter().filter(|run| run.writer).count(),
+        clash: clash(ask, &chat.running),
         running_in_app,
         duplicate_running: chat
             .running
             .iter()
             .any(|run| run.objective == objective_key(ask.objective)),
+        same_target_running: target.is_some()
+            && chat.running.iter().any(|run| run.target == target),
+        warm: resume.is_some(),
     };
     let verdict = decide(ask, &facts);
     log(ask, &facts, &verdict);
     match verdict {
         Verdict::Refuse { text, .. } => Err(text),
-        Verdict::Allow(_) => {
+        Verdict::Allow(rule) => {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             chat.spawned += 1;
             chat.running.push(Running {
                 number,
-                background_writer: ask.background && !ask.explore && !ask.worktree,
+                writer: ask.background && !ask.explore,
+                worktree: ask.worktree,
+                writes: ask.writes.map(norm_paths),
+                target,
                 objective: objective_key(ask.objective),
             });
             Ok(Ticket {
                 session: ask.session.to_string(),
                 turn,
                 number,
+                note: (rule == "deleg:bundle_hint").then_some(BUNDLE_NOTE),
+                resume,
             })
         }
     }
+}
+
+/// A finished helper's work, kept so a later work order can `continue` it.
+struct Warm {
+    /// The chat's turn when the helper finished.
+    ordinal: u64,
+    /// Its messages, compacted.
+    digest: String,
+}
+
+static WARM: Mutex<BTreeMap<(String, String), Warm>> = Mutex::new(BTreeMap::new());
+
+/// The chat's turn count from the router, 0 before it sized one.
+fn ordinal(session: &str) -> u64 {
+    sized(session).map_or(0, |seen| seen.ordinal)
+}
+
+/// Keeps finished helper `task`'s messages, compacted, for a `continue` in
+/// `session` this turn or the next [`WARM_TURNS`]. `earlier` is the
+/// compacted work it itself continued, which stays in front.
+pub fn keep_warm(session: &str, task: &str, earlier: Option<&str>, own: &[crate::InputItem]) {
+    let mut digest = crate::compact::fallback_digest(own);
+    if let Some(earlier) = earlier.filter(|e| !e.trim().is_empty()) {
+        digest = format!("{earlier}\n{digest}");
+    }
+    let max = crate::compact::FALLBACK_DIGEST_MAX_CHARS;
+    if digest.chars().count() > max {
+        let skip = digest.chars().count() - max;
+        digest = digest.chars().skip(skip).collect();
+    }
+    if digest.trim().is_empty() {
+        return;
+    }
+    let now = ordinal(session);
+    let mut warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
+    warm.retain(|(chat, _), kept| ordinal(chat) <= kept.ordinal + WARM_TURNS);
+    if warm.len() >= WARM_CAP {
+        if let Some(oldest) = warm
+            .iter()
+            .min_by_key(|(_, kept)| kept.ordinal)
+            .map(|(key, _)| key.clone())
+        {
+            warm.remove(&oldest);
+        }
+    }
+    warm.insert(
+        (session.to_string(), task.to_string()),
+        Warm {
+            ordinal: now,
+            digest,
+        },
+    );
+}
+
+/// The compacted messages of finished helper `task` in `session`, while it
+/// is still warm.
+pub fn warm_context(session: &str, task: &str) -> Option<String> {
+    let now = ordinal(session);
+    let warm = WARM.lock().unwrap_or_else(|e| e.into_inner());
+    warm.get(&(session.to_string(), task.trim().to_string()))
+        .filter(|kept| now <= kept.ordinal + WARM_TURNS)
+        .map(|kept| kept.digest.clone())
 }
 
 /// An objective with case and spacing folded, so a re-worded copy of a
@@ -624,8 +860,8 @@ fn objective_key(text: &str) -> String {
         .join(" ")
 }
 
-/// The router's size for the chat's latest turn.
-fn sized(session: &str) -> Option<(u64, TaskSize)> {
+/// What the router saw of the chat's latest turn.
+fn sized(session: &str) -> Option<crate::route::sizing::TurnSize> {
     let latest = crate::route::sizing::latest(session);
     #[cfg(test)]
     if let Some(size) = PINNED
@@ -633,7 +869,16 @@ fn sized(session: &str) -> Option<(u64, TaskSize)> {
         .unwrap_or_else(|e| e.into_inner())
         .get(session)
     {
-        return Some((latest.map_or(0, |(turn, _)| turn), *size));
+        return Some(crate::route::sizing::TurnSize {
+            size: *size,
+            rounds: u32::MAX,
+            ..latest.unwrap_or(crate::route::sizing::TurnSize {
+                turn: 0,
+                size: *size,
+                rounds: u32::MAX,
+                ordinal: 0,
+            })
+        });
     }
     latest
 }
@@ -677,6 +922,8 @@ fn log(ask: &Ask<'_>, facts: &Facts, verdict: &Verdict) {
         "tokens_this_turn": facts.tokens_this_turn,
         "running_here": facts.running_here,
         "running_in_app": facts.running_in_app,
+        "rounds": facts.rounds,
+        "continue": ask.continues.is_some(),
     });
     let _ = append(&crate::perm::config_dir().join("subagents"), &line);
 }
@@ -721,6 +968,10 @@ mod tests {
             lead_model: "grok-4.7",
             objective: "read the router",
             agent: false,
+            writes: None,
+            reads: &[],
+            local: false,
+            continues: None,
         }
     }
 
@@ -741,7 +992,7 @@ mod tests {
     fn small_and_short_turns_mostly_do_the_work_themselves() {
         assert_eq!(
             rule(decide(&ask(true), &facts(TaskSize::Tiny))),
-            "small-turn"
+            "deleg:quick_inline"
         );
         assert_eq!(
             rule(decide(&ask(false), &facts(TaskSize::Short))),
@@ -844,7 +1095,8 @@ mod tests {
     fn writes_stay_one_at_a_time_unless_isolated() {
         let writing = Facts {
             running_here: 1,
-            writer_running_here: true,
+            writers_running: 1,
+            clash: Clash::Unknown,
             ..facts(TaskSize::Long)
         };
         assert_eq!(rule(decide(&ask(false), &writing)), "one-writer");
@@ -862,7 +1114,7 @@ mod tests {
         assert_eq!(rule(decide(&ask(false), &Facts::default())), "general");
         // A foreground writer doesn't block its own foreground helper.
         let session = "policy-nested-test";
-        crate::route::sizing::note_latest(session, 5, TaskSize::Medium);
+        crate::route::sizing::note_latest(session, 5, TaskSize::Medium, 10);
         let nested = Ask {
             session,
             ..ask(false)
@@ -889,7 +1141,7 @@ mod tests {
     #[test]
     fn admit_counts_running_helpers_and_frees_them_on_drop() {
         let session = "policy-admit-test";
-        crate::route::sizing::note_latest(session, 77, TaskSize::Long);
+        crate::route::sizing::note_latest(session, 77, TaskSize::Long, 10);
         let general = Ask {
             session,
             background: true,
@@ -929,7 +1181,7 @@ mod tests {
             Some("This turn's helpers have used their share of tokens. Finish with what you have.")
         );
         // A new turn starts its own count.
-        crate::route::sizing::note_latest(session, 78, TaskSize::Long);
+        crate::route::sizing::note_latest(session, 78, TaskSize::Long, 10);
         assert!(admit(&general).is_ok());
     }
 
@@ -937,12 +1189,12 @@ mod tests {
     fn a_lead_turn_starts_helpers_on_a_small_message() {
         use crate::lead::set_lead_session;
         let session = "policy-lead-small-test";
-        crate::route::sizing::note_latest(session, 5, TaskSize::Tiny);
+        crate::route::sizing::note_latest(session, 5, TaskSize::Tiny, 2);
         let general = Ask {
             session,
             ..ask(false)
         };
-        let small = "This is a small task. Do it yourself instead of starting a helper.";
+        let small = "This is a quick ask. Answer it yourself in this turn instead of starting a helper.";
         assert_eq!(admit(&general).err().as_deref(), Some(small));
         set_lead_session(session, true);
         drop(admit(&general).expect("a lead turn delegates"));
@@ -957,7 +1209,7 @@ mod tests {
     fn a_second_equal_message_gets_a_fresh_lead_allowance() {
         use crate::lead::set_lead_session;
         let session = "policy-lead-again-test";
-        crate::route::sizing::note_latest(session, 5, TaskSize::Tiny);
+        crate::route::sizing::note_latest(session, 5, TaskSize::Tiny, 2);
         set_lead_session(session, true);
         let objectives: Vec<String> = (0..11).map(|n| format!("read part {n}")).collect();
         for objective in &objectives[..10] {
@@ -1362,5 +1614,263 @@ mod tests {
                 ("grok-4-fast", "worker:setting")
             );
         }
+    }
+
+    fn writer<'a>(session: &'a str, objective: &'a str, writes: &'a [String]) -> Ask<'a> {
+        Ask {
+            session,
+            objective,
+            background: true,
+            writes: Some(writes),
+            ..ask(false)
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn a_quick_ask_is_answered_inline_not_delegated() {
+        let quick = Facts {
+            rounds: Some(1),
+            ..facts(TaskSize::Short)
+        };
+        assert_eq!(
+            decide(&ask(true), &quick),
+            Verdict::Refuse {
+                rule: "deleg:quick_inline",
+                text: "This is a quick ask. Answer it yourself in this turn instead of starting \
+                       a helper."
+                    .into(),
+            }
+        );
+        let two = Facts {
+            rounds: Some(2),
+            ..facts(TaskSize::Short)
+        };
+        assert_eq!(rule(decide(&ask(true), &two)), "deleg:quick_inline");
+        let three = Facts {
+            rounds: Some(3),
+            ..facts(TaskSize::Short)
+        };
+        assert_eq!(rule(decide(&ask(true), &three)), "explore");
+        // Every turn that offers tools expects a couple of rounds, so the
+        // estimate alone never makes a medium turn quick.
+        let medium = Facts {
+            rounds: Some(2),
+            ..facts(TaskSize::Medium)
+        };
+        assert_eq!(rule(decide(&ask(false), &medium)), "general");
+        let agent = Ask {
+            agent: true,
+            ..ask(false)
+        };
+        assert_eq!(rule(decide(&agent, &two)), "general");
+        let warm = Facts { warm: true, ..two };
+        let resumed = Ask {
+            continues: Some("agent-7"),
+            ..ask(false)
+        };
+        assert_eq!(rule(decide(&resumed, &warm)), "deleg:continue");
+    }
+
+    #[test]
+    fn a_one_round_ask_that_tries_to_spawn_gets_told_to_answer_inline() {
+        let session = "policy-quick-admit-test";
+        crate::route::sizing::note_latest(session, 31, TaskSize::Short, 1);
+        let explore = Ask {
+            session,
+            ..ask(true)
+        };
+        assert_eq!(
+            admit(&explore).err().as_deref(),
+            Some("This is a quick ask. Answer it yourself in this turn instead of starting a helper.")
+        );
+        // The same turn's later call expecting more rounds lifts it.
+        crate::route::sizing::note_latest(session, 31, TaskSize::Short, 4);
+        drop(admit(&explore).expect("no longer quick"));
+    }
+
+    #[test]
+    fn writers_on_the_same_file_need_worktrees_to_run_together() {
+        let overlap = Some(
+            "A running helper writes some of the same files. Send both changes as one work \
+             order, wait for it to finish, or give both helpers isolation worktree.",
+        );
+        let session = "policy-overlap-test";
+        crate::route::sizing::note_latest(session, 40, TaskSize::Long, 10);
+        let lib = paths(&["src/lib.rs"]);
+        let lib_again = paths(&["./src/lib.rs"]);
+        let folder = paths(&["src/"]);
+        let main = paths(&["src/main.rs"]);
+        let first = admit(&writer(session, "fix the parser", &lib)).expect("first writer");
+        assert_eq!(
+            admit(&writer(session, "rename the parser", &lib_again)).err().as_deref(),
+            overlap
+        );
+        assert_eq!(
+            admit(&writer(session, "move the module", &folder)).err().as_deref(),
+            overlap
+        );
+        let half = Ask {
+            worktree: true,
+            ..writer(session, "rename in a tree", &lib)
+        };
+        assert_eq!(admit(&half).err().as_deref(), overlap, "both need worktrees");
+        let apart = admit(&writer(session, "fix main", &main)).expect("other files run alongside");
+        drop((first, apart));
+
+        let session = "policy-overlap-tree-test";
+        crate::route::sizing::note_latest(session, 41, TaskSize::Long, 10);
+        let tree = |objective| Ask {
+            worktree: true,
+            ..writer(session, objective, &lib)
+        };
+        let a = admit(&tree("fix the parser")).expect("first tree");
+        let b = admit(&tree("rename the parser")).expect("both in worktrees run together");
+        drop((a, b));
+    }
+
+    #[test]
+    fn a_chat_runs_at_most_four_helpers_and_local_only_one_writer() {
+        let session = "policy-cap-test";
+        crate::route::sizing::note_latest(session, 50, TaskSize::Long, 10);
+        let objectives: Vec<String> = (0..5).map(|n| format!("read part {n}")).collect();
+        let reader = |objective| Ask {
+            session,
+            objective,
+            background: true,
+            ..ask(true)
+        };
+        let four: Vec<Ticket> = objectives[..4]
+            .iter()
+            .map(|o| admit(&reader(o)).expect("within four"))
+            .collect();
+        assert_eq!(
+            admit(&reader(&objectives[4])).err().as_deref(),
+            Some(
+                "Four helpers are already running in this chat. Wait for one to finish, or do \
+                 this step yourself."
+            )
+        );
+        drop(four);
+
+        let session = "policy-local-writer-test";
+        crate::route::sizing::note_latest(session, 51, TaskSize::Long, 10);
+        let a = paths(&["src/a.rs"]);
+        let b = paths(&["src/b.rs"]);
+        let local = |objective, writes| Ask {
+            local: true,
+            ..writer(session, objective, writes)
+        };
+        let first = admit(&local("fix a", &a)).expect("first local writer");
+        assert_eq!(
+            admit(&local("fix b", &b)).err().as_deref(),
+            Some(
+                "This chat runs on this device only, where one helper writes at a time. Wait \
+                 for the writing helper to finish, or use an explore helper to read."
+            )
+        );
+        let read = Ask {
+            session,
+            local: true,
+            ..ask(true)
+        };
+        drop(admit(&read).expect("reading still runs beside it"));
+        drop(first);
+        drop(admit(&local("fix b", &b)).expect("the writer finished"));
+    }
+
+    #[test]
+    fn coupled_orders_on_one_target_get_a_bundle_hint() {
+        let session = "policy-bundle-test";
+        crate::route::sizing::note_latest(session, 60, TaskSize::Long, 10);
+        let none: [String; 0] = [];
+        let reads = paths(&["docs/router.md", "src/route.rs"]);
+        let order = |objective| Ask {
+            session,
+            objective,
+            background: true,
+            writes: Some(&none),
+            reads: &reads,
+            ..ask(false)
+        };
+        let first = admit(&order("explain the router")).expect("first");
+        assert_eq!(first.note(), None);
+        let second = admit(&order("list the router's rules")).expect("a hint, not a refusal");
+        assert_eq!(second.note(), Some(BUNDLE_NOTE));
+        drop((first, second));
+    }
+
+    fn said(role: &str, text: &str) -> crate::InputItem {
+        crate::InputItem::Message {
+            role: role.into(),
+            content: vec![crate::ContentPart::InputText(text.into())],
+        }
+    }
+
+    #[test]
+    fn a_finished_task_stays_warm_for_two_more_turns() {
+        let session = "policy-warm-test";
+        crate::route::sizing::note_latest(session, 70, TaskSize::Tiny, 2);
+        keep_warm(
+            session,
+            "agent-41",
+            None,
+            &[said("user", "map the parser"), said("assistant", "parser-map-3318")],
+        );
+        let resumed = Ask {
+            session,
+            continues: Some("agent-41"),
+            ..ask(false)
+        };
+        let mut ticket = admit(&resumed).expect("a warm continue runs on a quick turn");
+        let resume = ticket.take_resume().expect("its earlier work");
+        assert_eq!(resume, "User: map the parser\nAssistant: parser-map-3318");
+        drop(ticket);
+        crate::route::sizing::note_latest(session, 71, TaskSize::Tiny, 2);
+        crate::route::sizing::note_latest(session, 72, TaskSize::Tiny, 2);
+        assert!(warm_context(session, "agent-41").is_some(), "two turns on");
+        crate::route::sizing::note_latest(session, 73, TaskSize::Tiny, 2);
+        assert_eq!(warm_context(session, "agent-41"), None);
+        assert_eq!(
+            admit(&resumed).err().as_deref(),
+            Some("This is a quick ask. Answer it yourself in this turn instead of starting a helper."),
+            "a cold continue is a fresh helper"
+        );
+        assert_eq!(warm_context("another-chat", "agent-41"), None);
+    }
+
+    #[test]
+    fn every_decision_is_logged_with_its_rule() {
+        let cfg = std::env::temp_dir().join(format!("nyx-policy-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = "policy-log-test";
+        crate::route::sizing::note_latest(session, 80, TaskSize::Long, 10);
+        let lib = paths(&["src/lib.rs"]);
+        let first = admit(&writer(session, "fix the parser", &lib)).expect("first");
+        assert!(admit(&writer(session, "rename the parser", &lib)).is_err());
+        crate::route::sizing::note_latest(session, 81, TaskSize::Short, 1);
+        assert!(admit(&Ask { session, ..ask(true) }).is_err());
+        drop(first);
+        let log = std::fs::read_to_string(cfg.join("subagents/spawns.jsonl")).unwrap();
+        let rules: Vec<(bool, String)> = log
+            .lines()
+            .map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                (v["allowed"].as_bool().unwrap(), v["rule"].as_str().unwrap().to_string())
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                (true, "general-background".to_string()),
+                (false, "deleg:overlap".to_string()),
+                (false, "deleg:quick_inline".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
