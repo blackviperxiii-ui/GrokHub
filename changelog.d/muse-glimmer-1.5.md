@@ -1,0 +1,1 @@
+- Local AI: replace Muse Glimmer 30B Heretic with Meta's official Muse Glimmer 1.5 30B INT4 GGUF (`meta-models/Muse-Glimmer-1.5-30B-GGUF`), including its DFlash drafter and vision projector, pinned by SHA-256.

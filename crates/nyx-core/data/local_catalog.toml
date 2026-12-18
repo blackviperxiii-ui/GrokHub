@@ -76,7 +76,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 17
+version = 18
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -246,48 +246,6 @@ tool_reliability = 90
 why = "Local coding specialist when tools and edits matter."
 
 [[model]]
-id = "muse-glimmer-30b-heretic-q4_k_m"
-name = "Muse Glimmer 30B"
-vocab = "muse-glimmer"
-repo = "0bserverx/Muse-Glimmer-30B-Heretic-Uncensored-GGUF"
-revision = "eaf39674f48ffd90734bcb795f1b1beb19712e4e"
-uploader = "0bserverx"
-evidence = "none"
-file = "Muse-Glimmer-30B-Heretic-Q4_K_M.gguf"
-sha256 = "7562b95c5f043d366b262edba3cf8c18531cd85b820dc086dac7bbe15afd426c"
-download_mb = 16150
-quant = "Q4_K_M"
-license = "Apache-2.0"
-license_url = "https://www.apache.org/licenses/LICENSE-2.0"
-kind = "chat"
-use_case = "general-chat"
-optional = true
-abliterated = { by = "0bserverx", method = "heretic" }
-badges = ["tools", "reasoning"]
-skills = { quality = 78, chat = 76, code = 80, reason = 78, write = 74, long = 72, adult = 86 }
-tier = "T4"
-route = "local:small"
-ctx_default = 8192
-params_b = 30
-active_b = 30
-ctx_max = 262_144
-run_mb = 18160   # 16150 weights + 1410 KV (~40 layers x 8 KV x hd128 at 8192; approx) + 600
-needs_avx2 = true
-min_llama_build = 12_233
-min_budget = { gpu = 16384, unified = 20480, cpu = 20480 }
-tok_s = { gpu = 35, unified = 18, cpu = 7 }
-tok_s_tier = { T4 = 35 }
-gaming_safe = false
-estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
-best_for = ["chat", "write", "adult"]
-avoid_for = ["hardest"]
-speed_tier = "standard"
-cost_efficiency = 48
-tool_reliability = 80
-why = "General local chat when mid size fits."
-uncensored = true
-
-[[model]]
 id = "gemma-4-26b-a4b-it-abliterated-q4_k"
 name = "Gemma 4 26B-A4B"
 vocab = "gemma4"
@@ -328,6 +286,55 @@ cost_efficiency = 55
 tool_reliability = 82
 why = "Solid mid local for everyday offline chat and light code."
 uncensored = true
+
+[[model]]
+# Meta's official Muse Glimmer 1.5 (INT4 Q4_K). Kept as publisher stock — not
+# abliterated — so the Auto pool can still pick it for coding/agent work.
+# Its DFlash-2 drafter uses llama.cpp `--spec-type draft-dflash` (Meta's
+# getting-started recipe); bundled b13368 lists that kind. The mmproj needs
+# llama.cpp with muse-glimmer-1.5 projector support (ggml-org/llama.cpp#35153,
+# merged after b13368): download it with the chat model; the router loads it
+# only when the engine can.
+id = "muse-glimmer-1.5-30b-q4_k"
+name = "Muse Glimmer 1.5 30B"
+vocab = "muse-glimmer"
+repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+revision = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+uploader = "meta-models"
+evidence = "published"
+file = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+sha256 = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+download_mb = 14_959
+quant = "Q4_K"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "chat"
+use_case = "general-chat"
+optional = true
+badges = ["tools", "reasoning"]
+skills = { quality = 84, chat = 78, code = 88, reason = 86, write = 76, long = 90, adult = 40 }
+tier = "T4"
+route = "local:small"
+ctx_default = 8_192
+params_b = 29.6
+active_b = 29.6
+ctx_max = 1_048_576
+run_mb = 16_970   # 14959 weights + ~1410 KV at 8192 + 600
+needs_avx2 = true
+min_llama_build = 13_368
+min_budget = { gpu = 16_384, unified = 20_480, cpu = 20_480 }
+tok_s = { gpu = 38, unified = 20, cpu = 8 }
+tok_s_tier = { T4 = 38 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["code", "tools", "reasoning", "long_context"]
+avoid_for = ["chat_quick", "adult"]
+speed_tier = "standard"
+cost_efficiency = 52
+tool_reliability = 90
+why = "Meta's official local agent/coding model with 1M context and a DFlash drafter."
+drafter = "muse-glimmer-1.5-30b-dflash"
+projector = "muse-glimmer-1.5-30b-mmproj"
 
 [[model]]
 id = "devstral-small2-24b-abliterated-q4_k_m"
@@ -615,6 +622,61 @@ route = "local:small"
 ctx_default = 8_192
 run_mb = 2497   # 2047 weights + ~150 KV + 300 overhead (shares the target's context)
 needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "muse-glimmer-1.5-30b-dflash"
+name = "Muse Glimmer 1.5 30B DFlash"
+vocab = "muse-glimmer"
+repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+revision = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+uploader = "meta-models"
+evidence = "published"
+file = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+sha256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+download_mb = 1_796
+quant = "Q4_K"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "drafter"
+use_case = "general-chat"
+pairs_with = "muse-glimmer-1.5-30b-q4_k"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 8_192
+run_mb = 2_100   # 1796 weights + shared KV/overhead
+needs_avx2 = true
+min_llama_build = 13_368
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "muse-glimmer-1.5-30b-mmproj"
+name = "Muse Glimmer 1.5 30B vision projector"
+repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+revision = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+uploader = "meta-models"
+evidence = "published"
+# Repo ships this name; no remote_file rename (unlike Gemma's mmproj-model-bf16).
+file = "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+sha256 = "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+download_mb = 1_587
+quant = "INT4"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "muse-glimmer-1.5-30b-q4_k"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 8_192
+# Its file plus about 15% for the picture encoder's compute buffer.
+run_mb = 1_825
+needs_avx2 = true
+min_llama_build = 13_368
 min_budget = {}
 tok_s = { gpu = 0, unified = 0, cpu = 0 }
 

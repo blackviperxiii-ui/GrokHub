@@ -155,7 +155,7 @@ mod tests {
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| x.id == MID);
         let rows = [
             row("qwen3-coder-30b-a3b-heretic-q4_k_m", Fit::No),
-            row("muse-glimmer-30b-heretic-q4_k_m", Fit::Tight),
+            row("muse-glimmer-1.5-30b-q4_k", Fit::Tight),
             row("devstral-small2-24b-abliterated-q4_k_m", Fit::Yes),
             row("gemma-4-26b-a4b-it-abliterated-q4_k", Fit::Yes),
         ];

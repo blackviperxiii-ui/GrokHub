@@ -101,7 +101,7 @@ import { PRODUCT_NAME } from "./brand";
 // Catalog ids as `local_setup` names them (every build is abliterated).
 const IDS: Record<string, string> = {
   "Hermes 4.3 36B": "hermes-4.3-36b-heretic-i1-iq4_xs",
-  "Muse Glimmer 30B": "muse-glimmer-30b-heretic-q4_k_m",
+  "Muse Glimmer 1.5 30B": "muse-glimmer-1.5-30b-q4_k",
   "Gemma 4 26B-A4B": "gemma-4-26b-a4b-it-abliterated-q4_k",
   "Gemma 4 E4B": "gemma-4-e4b-it-abliterated-q4_k",
   "Gemma 4 E2B": "gemma-4-e2b-it-abliterated-q4_k",
@@ -146,7 +146,7 @@ function model(
     bucket,
     reason,
     preselected: false,
-    optional: name === "Muse Glimmer 30B",
+    optional: name === "Muse Glimmer 1.5 30B",
     ...over,
   };
 }
@@ -257,7 +257,7 @@ const PROFILES: Record<string, LocalAiView> = {
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow.",
       ),
       model("Hermes 4.3 36B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
-      model("Muse Glimmer 30B", "wontFit", "Needs 18.3 GB of memory; this PC has 6 GB."),
+      model("Muse Glimmer 1.5 30B", "wontFit", "Needs 16.6 GB of memory; this PC has 6 GB."),
       model("Gemma 4 26B-A4B", "wontFit", "Needs 17 GB of memory; this PC has 6 GB."),
       model("IBM Granite 4.2 3B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
     ],
@@ -287,7 +287,7 @@ const PROFILES: Record<string, LocalAiView> = {
       ),
       model("Gemma 4 E4B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
       model(
-        "Muse Glimmer 30B",
+        "Muse Glimmer 1.5 30B",
         "slow",
         "Needs 22 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow.",
       ),
@@ -300,7 +300,7 @@ const PROFILES: Record<string, LocalAiView> = {
         preselected: true,
       }),
       model(
-        "Muse Glimmer 30B",
+        "Muse Glimmer 1.5 30B",
         "fast",
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: GrokHub never picks it for you.",
       ),
