@@ -118,11 +118,12 @@ cases like empty input, zero and a missing value that the current code gets wron
     }
 
     #[test]
-    fn an_on_device_lead_is_never_told_to_hand_work_to_helpers() {
+    fn an_on_device_lead_gets_the_note_for_long_asks_to_escalate_online() {
         let dir = fresh("leads-local");
         adopt_after_pass(&dir).unwrap();
         assert!(leads_turn(&dir, CLOUD, LONG_ASK));
-        assert!(!leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK));
+        // Local leads escalate Long/heavy subtasks online; the lead note applies.
+        assert!(leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

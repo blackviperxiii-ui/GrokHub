@@ -1329,8 +1329,6 @@ function LogItem({
   onFix,
   onChipPick,
   onAnswerHeavySkill,
-  onAnswerReasoningWhere,
-  onToggleReasoningRemember,
   nyxUrl,
   thoughtsFolded,
   onFold,
@@ -1368,12 +1366,6 @@ function LogItem({
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
   ) => void;
-  /** Decision on a long-reasoning online/offline confirmation card. */
-  onAnswerReasoningWhere: (
-    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
-    choice: ReasoningWhereConfirmChoice,
-  ) => void;
-  onToggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -1555,60 +1547,9 @@ function LogItem({
         </div>
       );
     case "reasoningWhereConfirm":
-      return (
-        <div
-          className="card notice confirm-window"
-          role="group"
-          aria-label="Choose online or offline for this reasoning ask"
-        >
-          <span className="card-title">Online or offline?</span>
-          <p className="card-detail-line plain">
-            This looks like a longer reasoning ask. Run it online or on this computer?
-          </p>
-          {item.answered ? (
-            <p className="note">{item.answered}</p>
-          ) : (
-            <>
-              {item.failed && <p className="note">{ASK_FAILED}</p>}
-              <label className="card-detail-line plain">
-                <input
-                  type="checkbox"
-                  checked={Boolean(item.remember)}
-                  disabled={busy || item.saving}
-                  onChange={() => onToggleReasoningRemember(item)}
-                />{" "}
-                Remember my choice
-              </label>
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className="cta"
-                  disabled={busy || item.saving}
-                  onClick={() => onAnswerReasoningWhere(item, "online")}
-                >
-                  Online
-                </button>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={busy || item.saving}
-                  onClick={() => onAnswerReasoningWhere(item, "offline")}
-                >
-                  Offline
-                </button>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={busy || item.saving}
-                  onClick={() => onAnswerReasoningWhere(item, "cancel")}
-                >
-                  Cancel
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      );
+      // Retired: the auto-router picks online vs offline. Keep the event kind
+      // so older transcripts still load; render nothing.
+      return null;
     case "saved":
       return <SavedCard saved={item.saved} />;
     case "halted":
@@ -1915,8 +1856,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onPanelDismiss={() => handlers.dismissPanel(index)}
         onChipPick={handlers.chipPick}
         onAnswerHeavySkill={handlers.answerHeavySkill}
-        onAnswerReasoningWhere={handlers.answerReasoningWhere}
-        onToggleReasoningRemember={handlers.toggleReasoningRemember}
       />
     </>
   );

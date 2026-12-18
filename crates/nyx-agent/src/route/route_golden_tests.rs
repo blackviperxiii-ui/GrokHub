@@ -41,6 +41,11 @@ const CASES: &[(&str, &str, [Expected; 3])] = &[
     ("greeting", "hi", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
     ("quick_fact", "what's the capital of France?", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
     ("chat", "Grabbing some coffee, what a long day", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
+    (
+        "chat",
+        "lol no i said boo because that error that came back saying you couldnt run the local model due to context issues",
+        [CHAT_ONLINE, CHAT_WARM, FALLBACK],
+    ),
     ("creative", "write me a short story about a dragon who learns to cook", [CHAT_ONLINE, CHAT_WARM, FALLBACK]),
     ("research", "What are the patch notes for today's update?", [RESEARCH, RESEARCH, FALLBACK]),
     ("debug", "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable", [CODE, CODE, FALLBACK]),

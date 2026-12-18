@@ -1,0 +1,1 @@
+- Auto-router picks online vs offline itself (no "Online or offline?" card); casual follow-ups that mention an earlier error stay chat, not high-effort reasoning; local leads escalate heavy subtasks online and online leads still hand light steps to local workers.
