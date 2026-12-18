@@ -96,6 +96,55 @@ describe("NyxDock desktop controls", () => {
     await waitFor(() => expect(api.desktopNyxSetOutfit).toHaveBeenCalledWith("working"));
   });
 
+  it("shows a plain error when she can't go out, keeps her docked, and clears it on the next success", async () => {
+    api.desktopNyxGet.mockResolvedValue(state());
+    api.desktopNyxUndock
+      .mockRejectedValueOnce(new Error("The desktop window could not open."))
+      .mockResolvedValueOnce(state({ undocked: true }));
+    render(<NyxDock url="/nyx.jpg" mood="hanging-out" />);
+    await userEvent.click(await screen.findByRole("button", { name: "Put her on the desktop" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("The desktop window could not open.");
+    const put = screen.getByRole("button", { name: "Put her on the desktop" });
+    expect(put).toBeEnabled();
+    await userEvent.click(put);
+    expect(await screen.findByRole("button", { name: "Bring her back" })).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(api.desktopNyxUndock).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends one request for rapid clicks and locks the controls until it answers", async () => {
+    api.desktopNyxGet.mockResolvedValue(state());
+    let answer: (s: DesktopNyxState) => void = () => {};
+    api.desktopNyxUndock.mockReturnValue(
+      new Promise<DesktopNyxState>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(<NyxDock url="/nyx.jpg" mood="hanging-out" />);
+    const put = await screen.findByRole("button", { name: "Put her on the desktop" });
+    await userEvent.click(put);
+    await userEvent.click(put);
+    expect(api.desktopNyxUndock).toHaveBeenCalledTimes(1);
+    expect(put).toBeDisabled();
+    expect(screen.getByLabelText("Outfit")).toBeDisabled();
+    await act(async () => answer(state({ undocked: true })));
+    const back = screen.getByRole("button", { name: "Bring her back" });
+    expect(back).toBeEnabled();
+    expect(screen.getByLabelText("Outfit")).toBeEnabled();
+  });
+
+  it("keeps the saved outfit showing when a wardrobe pick fails", async () => {
+    api.desktopNyxGet.mockResolvedValue(state({ outfit: "hanging-out" }));
+    api.desktopNyxSetOutfit.mockRejectedValue("Outfit file is missing");
+    render(<NyxDock url="/nyx.jpg" mood="hanging-out" />);
+    const select = await screen.findByLabelText<HTMLSelectElement>("Outfit");
+    await userEvent.selectOptions(select, "working");
+    expect(await screen.findByRole("status")).toHaveTextContent("Outfit file is missing");
+    expect(api.desktopNyxSetOutfit).toHaveBeenCalledWith("working");
+    expect(select.value).toBe("hanging-out");
+    expect(select).toBeEnabled();
+  });
+
   it("hides desktop controls while the Labs switch is off", async () => {
     api.desktopNyxGet.mockResolvedValue(state({ enabled: false }));
     render(<NyxDock url="/nyx.jpg" mood="hanging-out" />);
