@@ -2781,3 +2781,14 @@ fn actual_loaded_backend_rekeys_the_performance_arm() {
     assert_eq!(actual.arm, arm);
     forget_profile();
 }
+
+#[test]
+fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() {
+    let model = std::path::Path::new("/home/user/models/gemma-4-31b-q4_k.gguf");
+    assert_eq!(
+        slow_split_reason(true, model, 2.04).as_deref(),
+        Some("gemma-4-31b-q4_k.gguf is split between the GPU and the CPU and decoded 2.0 tok/s")
+    );
+    assert_eq!(slow_split_reason(true, model, 6.1), None);
+    assert_eq!(slow_split_reason(false, model, 2.0), None);
+}

@@ -2602,3 +2602,52 @@ fn a_task_swap_waits_out_its_measured_load_and_a_hard_reason_still_swaps_now() {
         assert_eq!(plan(n), Plan::Keep, "{why}: never swaps");
     }
 }
+
+#[test]
+fn auto_steps_a_dense_pick_that_would_split_slowly_down_and_a_pinned_pick_stays() {
+    const DENSE: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
+    let disk: Vec<_> = [DENSE, BIG, MID, SMALL]
+        .iter()
+        .map(|id| (m(id), file(id)))
+        .collect();
+    let home = file(DENSE);
+    // What Windows lets one process use on a 16 GB RX 9070 XT.
+    let windows_cap = local_scale::Room {
+        free_vram_mb: Some(13_369),
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(windows_cap),
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Tight)
+        },
+        "the mixture of experts keeps its layers on the GPU"
+    );
+    assert_eq!(
+        plan(Now {
+            scale: with_room(windows_cap),
+            dynamic: false,
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "Dynamic off keeps the user's pick"
+    );
+    // 16,000 MiB free splits it at 13 tok/s, over the floor: it stays.
+    assert_eq!(
+        plan(Now {
+            scale: with_room(free_room()),
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: home,
+            stand_in: None
+        }
+    );
+}

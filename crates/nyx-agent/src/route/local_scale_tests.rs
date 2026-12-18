@@ -81,7 +81,7 @@ fn a_pair_fits_only_when_the_model_and_its_drafter_both_fit() {
     };
     let mid = m("gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(est_tok_s(mid, 8_399, &gpu, 0), 40);
-    assert_eq!(est_tok_s(mid, 9_477, &gpu, 0), 21);
+    assert_eq!(est_tok_s(mid, 9_477, &gpu, 0), 29);
 }
 
 #[test]

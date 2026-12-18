@@ -1034,3 +1034,40 @@ fn backend_scoped_bench_cache_never_reuses_legacy_or_other_backend_rows() {
     assert_eq!(cache.clone().for_machine(&cpu).get("m"), Some(6.1));
     assert_eq!(cache.for_machine(&rocm).get("m"), Some(42.0));
 }
+
+#[test]
+fn auto_home_never_picks_a_big_dense_file_that_would_split_with_the_cpu() {
+    let mib = 1_024 * 1_024;
+    let big = AutoFile {
+        path: PathBuf::from("/home/user/models/gemma-4-31b-q4_k.gguf"),
+        model: None,
+        bytes: 17_821 * mib,
+        measured: None,
+    };
+    let small = AutoFile {
+        path: PathBuf::from("/home/user/models/gemma-12b-q4_k.gguf"),
+        model: None,
+        bytes: 7_000 * mib,
+        measured: Some(9.0),
+    };
+    let rx_9070_xt = gpu(&[16_304], 65_536);
+    let both = [big.clone(), small.clone()];
+    assert_eq!(
+        auto_home(&both),
+        Some(big.path.clone()),
+        "by size alone it looks fast"
+    );
+    // On a 16 GB card it splits with the CPU: about 6.2 tok/s.
+    assert!((own_speed_on(Some(&rx_9070_xt), big.bytes) - 6.21).abs() < 0.01);
+    assert_eq!(auto_home_for(Some(&rx_9070_xt), &both), Some(small.path));
+    // Alone it stays home: there's nothing else to load.
+    assert_eq!(
+        auto_home_for(Some(&rx_9070_xt), std::slice::from_ref(&big)),
+        Some(big.path.clone())
+    );
+    // A 24 GB card holds it, so it's scored by size as before.
+    assert!(
+        (own_speed_on(Some(&gpu(&[24_576], 65_536)), big.bytes) - own_speed(big.bytes)).abs()
+            < 1e-9
+    );
+}

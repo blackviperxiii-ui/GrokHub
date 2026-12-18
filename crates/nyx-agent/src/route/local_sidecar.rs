@@ -2055,7 +2055,8 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
-    if let Some(p) = nyx_core::local_picker::auto_home(&files) {
+    let machine = super::local_autoconfig::profile().map(|lp| lp.picker_profile(None));
+    if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
         return Some(p);
     }
     for dir in dirs.into_iter().flatten() {

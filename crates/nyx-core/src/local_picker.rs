@@ -788,12 +788,41 @@ pub fn own_speed(bytes: u64) -> f64 {
     (OWN_REF_TOK_S * (OWN_REF_MB / mb)).clamp(1.0, OWN_REF_TOK_S * 2.5)
 }
 
+/// An added file runs this many times slower on the CPU than on the GPU: a
+/// 7B speed test on an RX 9070 XT ran 108 tok/s on the GPU and 10.8 on the
+/// CPU (docs/audits/local-runtime-measured-2026-12.md).
+pub const OWN_CPU_DIVISOR: f64 = 10.0;
+
+/// The dedicated VRAM on `p` when a model needing `need_mb` would not fit
+/// it and split with the CPU; `None` when it fits or `p` has no such GPU.
+fn split_vram(p: &Profile, need_mb: u64) -> Option<u64> {
+    match p.budget() {
+        (Memory::Gpu, vram) if need_mb > vram => Some(vram),
+        _ => None,
+    }
+}
+
+/// Rough tok/s for an added file on `p`: [`own_speed`], or its GPU/CPU
+/// split speed when the file is bigger than the GPU.
+pub fn own_speed_on(p: Option<&Profile>, bytes: u64) -> f64 {
+    let gpu = own_speed(bytes);
+    let mb = bytes / (1_024 * 1_024);
+    match p.and_then(|p| split_vram(p, mb)) {
+        Some(vram) => {
+            let cpu = gpu / OWN_CPU_DIVISOR;
+            let (on_gpu, on_cpu) = (vram as f64, (mb - vram) as f64);
+            gpu * cpu * mb as f64 / (on_gpu * cpu + on_cpu * gpu)
+        }
+        None => gpu,
+    }
+}
+
 fn estimate_speed(m: &LocalModel, measured: Option<f64>, p: Option<&Profile>) -> f64 {
     if let Some(t) = measured.filter(|t| t.is_finite() && *t >= 0.0) {
         return t;
     }
-    if let Some(p) = p {
-        return speed_here(p, m, None);
+    if let Some(p) = p.filter(|p| split_vram(p, m.run_mb).is_some()) {
+        return f64::from(crate::model_lineup::est_tok_s(p, m));
     }
     f64::from(m.tok_s.gpu.max(m.tok_s.unified).max(m.tok_s.cpu))
 }
@@ -801,8 +830,11 @@ fn estimate_speed(m: &LocalModel, measured: Option<f64>, p: Option<&Profile>) ->
 /// Auto's home among `files`: the same quality × speed^SPEED_WEIGHT rule as
 /// the recommended default. An added file with no catalog row is scored from
 /// its size (smaller → faster) at [`CAPABLE_QUALITY`], so it can beat a
-/// slower download. `p` is optional: without it, catalog speed uses the
-/// highest published estimate.
+/// slower download. Catalog speed uses the highest published estimate. With
+/// a machine profile `p`, a model bigger than its GPU is scored at its
+/// GPU/CPU split speed instead, and one that would split under
+/// [`crate::model_lineup::PERFORMANCE_FLOOR_TOK_S`] loses to any model that
+/// doesn't: Auto never plans a slow split as home.
 pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
@@ -810,31 +842,35 @@ pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf>
     let has_nonempty_chat = files
         .iter()
         .any(|f| f.bytes > 0 && f.model.is_none_or(|m| m.is_chat()));
-    let pool: Vec<(usize, f64, u8)> = files
+    let floor = f64::from(crate::model_lineup::PERFORMANCE_FLOOR_TOK_S);
+    let pool: Vec<(usize, f64, u8, bool)> = files
         .iter()
         .enumerate()
         .filter(|(_, f)| !has_nonempty_chat || (f.bytes > 0 && f.model.is_none_or(|m| m.is_chat())))
         .map(|(i, f)| {
             let finite_measured = f.measured.filter(|t| t.is_finite() && *t >= 0.0);
-            let (speed, quality) = match f.model {
+            let (speed, quality, need_mb) = match f.model {
                 Some(m) => (
                     estimate_speed(m, finite_measured, p),
                     crate::local_skills::resolved(m).quality,
+                    m.run_mb,
                 ),
                 None => {
-                    let speed = finite_measured.unwrap_or_else(|| own_speed(f.bytes));
+                    let speed = finite_measured.unwrap_or_else(|| own_speed_on(p, f.bytes));
                     let quality = if finite_measured.is_some() || f.bytes >= 256 * 1_024 * 1_024 {
                         CAPABLE_QUALITY
                     } else {
                         0
                     };
-                    (speed, quality)
+                    (speed, quality, f.bytes / (1_024 * 1_024))
                 }
             };
-            (i, speed, quality)
+            let slow_split = speed < floor && p.is_some_and(|p| split_vram(p, need_mb).is_some());
+            (i, speed, quality, slow_split)
         })
         .collect();
-    let narrowed = |keep: &dyn Fn(&(usize, f64, u8)) -> bool, from: Vec<(usize, f64, u8)>| {
+    type Row = (usize, f64, u8, bool);
+    let narrowed = |keep: &dyn Fn(&Row) -> bool, from: Vec<Row>| {
         let kept: Vec<_> = from.iter().copied().filter(|r| keep(r)).collect();
         if kept.is_empty() {
             from
@@ -842,8 +878,9 @@ pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf>
             kept
         }
     };
+    let pool = narrowed(&|r| !r.3, pool);
     let pool = narrowed(&|r| r.2 >= CAPABLE_QUALITY, pool);
-    let value = |r: &(usize, f64, u8)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
+    let value = |r: &Row| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
     let best = pool
         .into_iter()
         .max_by(|a, b| value(a).total_cmp(&value(b)).then(a.1.total_cmp(&b.1)))?;

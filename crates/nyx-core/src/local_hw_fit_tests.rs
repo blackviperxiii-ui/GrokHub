@@ -1,5 +1,5 @@
 use super::*;
-use crate::local_picker::{BenchCache, Bucket, CpuSimd, Profile};
+use crate::local_picker::{own_speed, BenchCache, Bucket, CpuSimd, Profile};
 use crate::local_setup::{local_models, Evidence, LocalModel, ModelKind};
 use std::path::PathBuf;
 
@@ -158,10 +158,13 @@ fn own_gguf_without_catalog_uses_own_speed_and_bigger_is_never_faster() {
         (rows[1].est_tok_s - own_speed(small.bytes)).abs() < 1e-9,
         "small uses own_speed"
     );
+    // 20,000 MB on a 12,288 MB GPU splits with the CPU: about 2.19 tok/s, Slow.
     assert!(
-        (rows[0].est_tok_s - own_speed(big.bytes)).abs() < 1e-9,
-        "big uses own_speed"
+        (rows[0].est_tok_s - 2.186).abs() < 0.001,
+        "big splits: {}",
+        rows[0].est_tok_s
     );
+    assert_eq!(rows[0].bucket, Bucket::Slow);
     assert!(
         rows[0].est_tok_s < rows[1].est_tok_s,
         "bigger file never estimates faster: big={} small={}",

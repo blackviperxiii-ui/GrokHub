@@ -1675,13 +1675,15 @@ fn backend_for(p: &LocalProfile, binary: &Path) -> Backend {
     })
 }
 
-/// The backend and placement of the start that is running now.
-static LAST_START: Mutex<Option<(Backend, Placement)>> = Mutex::new(None);
+/// The backend and placement of the start that is running now, and whether
+/// it is a dense split ([`dense_split`]).
+static LAST_START: Mutex<Option<(Backend, Placement, bool)>> = Mutex::new(None);
 
-/// Record the launch that just came up, for [`note_slow_gpu`].
+/// Record the launch that just came up, for [`note_slow_gpu`] and
+/// [`note_slow_split`].
 pub fn note_started(l: &LaunchArgs) {
     if let Ok(mut last) = LAST_START.lock() {
-        *last = Some((l.backend, l.placement));
+        *last = Some((l.backend, l.placement, dense_split(l)));
     }
 }
 
@@ -1708,9 +1710,34 @@ pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
     } else {
         Placement::Split // actual layer distribution is unknown
     };
+    let dense = l.backend == backend && backend != Backend::Cpu && dense_split(l);
     if let Ok(mut last) = LAST_START.lock() {
-        *last = Some((backend, placement));
+        *last = Some((backend, placement, dense));
     }
+}
+
+/// A dense model with some layers on the CPU: every token waits on the CPU
+/// part. A mixture of experts with its experts in RAM isn't one.
+pub fn dense_split(l: &LaunchArgs) -> bool {
+    l.placement == Placement::Split && l.experts_mb.is_none() && l.n_cpu_moe.is_none()
+}
+
+/// After the first-load bench: a dense split that decoded under
+/// [`super::local_live::SLOW_TOK_S`], for the health log. Nothing is swapped:
+/// a pinned model stays where it is.
+pub fn note_slow_split(model: &Path, decode_tok_s: f64) -> Option<String> {
+    let (_, _, dense) = (*LAST_START.lock().ok()?)?;
+    slow_split_reason(dense, model, decode_tok_s)
+}
+
+fn slow_split_reason(dense: bool, model: &Path, decode_tok_s: f64) -> Option<String> {
+    if !dense || decode_tok_s >= super::local_live::SLOW_TOK_S {
+        return None;
+    }
+    let name = model.file_name()?.to_string_lossy();
+    Some(format!(
+        "{name} is split between the GPU and the CPU and decoded {decode_tok_s:.1} tok/s"
+    ))
 }
 
 /// After the first-load bench: when the model ran wholly on a GPU backend and
@@ -1718,7 +1745,7 @@ pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
 /// backend as failed so the next start plans on the next one, then the CPU.
 /// Returns the reason it recorded.
 pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
-    let (backend, placement) = (*LAST_START.lock().ok()?)?;
+    let (backend, placement, _) = (*LAST_START.lock().ok()?)?;
     if placement != Placement::Gpu {
         return None;
     }

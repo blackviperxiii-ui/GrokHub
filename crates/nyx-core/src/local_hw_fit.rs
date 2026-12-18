@@ -1,9 +1,9 @@
 //! Hardware fit for the router: which catalog models and added GGUFs can run
 //! here, and about how fast. Pure wrapper over the picker's [`score`],
-//! [`speed_here`], and [`own_speed`]. Nothing routes on this yet.
+//! [`speed_here`], and [`own_speed_on`]. Nothing routes on this yet.
 
 use crate::local_picker::{
-    own_speed, score, speed_here, AutoFile, BenchCache, Bucket, Pick, Profile,
+    own_speed_on, score, speed_here, AutoFile, BenchCache, Bucket, Pick, Profile,
 };
 use crate::local_setup::LocalModel;
 
@@ -39,7 +39,7 @@ pub fn fits(
         if file.model.is_some() {
             continue;
         }
-        out.push(from_own(file));
+        out.push(from_own(profile, file));
     }
 
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -55,11 +55,11 @@ fn from_pick(profile: &Profile, pick: &Pick, bench: &BenchCache) -> HwFit {
     }
 }
 
-fn from_own(file: &AutoFile) -> HwFit {
+fn from_own(profile: &Profile, file: &AutoFile) -> HwFit {
     let est = file
         .measured
         .filter(|t| t.is_finite() && *t >= 0.0)
-        .unwrap_or_else(|| own_speed(file.bytes));
+        .unwrap_or_else(|| own_speed_on(Some(profile), file.bytes));
     let (bucket, reason) = if est < 2.0 {
         (
             Bucket::TooSlow,
