@@ -1,0 +1,1 @@
+- Desktop companion: the dock's "Put her on the desktop", "Bring her back" and Outfit controls now show a plain error line when the change fails, keep showing what is really set, and lock while a change is under way so fast clicks don't send it twice.
