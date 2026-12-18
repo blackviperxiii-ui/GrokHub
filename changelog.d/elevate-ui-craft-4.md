@@ -1,0 +1,1 @@
+- Elevate Marketplace (calm unified tabs, vertical card rhythm with `16px` padding, proportional sans descriptions, aligned `Install` buttons, softer resting borders), align `Agents` card footer buttons across grid rows, and soften `Updates & Drivers` resting card borders (`ops-dark` and `light`).

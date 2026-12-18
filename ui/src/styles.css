@@ -11697,6 +11697,10 @@ fieldset.channel label {
     align-items: start;
   }
 
+  .team.page-shell .rows {
+    align-items: stretch;
+  }
+
   .agents.page-shell:not(.helpers-panel) .rows {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
@@ -11732,67 +11736,89 @@ fieldset.channel label {
 }
 
 .skills.page-shell .card,
-.connectors.page-shell .card {
+.connectors.page-shell .card,
+.marketplace.page-shell .card,
+.updates-page.page-shell .card {
   border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
   box-shadow: var(--elev-1);
 }
 
 :root[data-theme="light"] .skills.page-shell .card,
-:root[data-theme="light"] .connectors.page-shell .card {
+:root[data-theme="light"] .connectors.page-shell .card,
+:root[data-theme="light"] .marketplace.page-shell .card,
+:root[data-theme="light"] .updates-page.page-shell .card {
   border-color: var(--border);
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) .skills.page-shell .card,
-  :root:not([data-theme]) .connectors.page-shell .card {
+  :root:not([data-theme]) .connectors.page-shell .card,
+  :root:not([data-theme]) .marketplace.page-shell .card,
+  :root:not([data-theme]) .updates-page.page-shell .card {
     border-color: var(--border);
   }
 }
 
 .skills.page-shell input[type="search"],
-.connectors.page-shell input {
+.connectors.page-shell input,
+.marketplace.page-shell input,
+.marketplace.page-shell select {
   border-color: color-mix(in srgb, var(--red-dim) 50%, var(--border));
 }
 
 :root[data-theme="light"] .skills.page-shell input[type="search"],
-:root[data-theme="light"] .connectors.page-shell input {
+:root[data-theme="light"] .connectors.page-shell input,
+:root[data-theme="light"] .marketplace.page-shell input,
+:root[data-theme="light"] .marketplace.page-shell select {
   border-color: var(--field-border);
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) .skills.page-shell input[type="search"],
-  :root:not([data-theme]) .connectors.page-shell input {
+  :root:not([data-theme]) .connectors.page-shell input,
+  :root:not([data-theme]) .marketplace.page-shell input,
+  :root:not([data-theme]) .marketplace.page-shell select {
     border-color: var(--field-border);
   }
 }
 
 .skills.page-shell input[type="search"]:focus-visible,
-.connectors.page-shell input:focus-visible {
+.connectors.page-shell input:focus-visible,
+.marketplace.page-shell input:focus-visible,
+.marketplace.page-shell select:focus-visible {
   border-color: var(--red);
   outline: none;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
 }
 
-.connectors.page-shell button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+.connectors.page-shell button:not(.danger):not(.primary):not(.cta):not(:disabled),
+.marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
   border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
 }
 
 :root[data-theme="light"]
   .connectors.page-shell
-  button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+  button:not(.danger):not(.primary):not(.cta):not(:disabled),
+:root[data-theme="light"]
+  .marketplace.page-shell
+  button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
   border-color: var(--border);
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme])
     .connectors.page-shell
-    button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+    button:not(.danger):not(.primary):not(.cta):not(:disabled),
+  :root:not([data-theme])
+    .marketplace.page-shell
+    button:not(.danger):not(.primary):not(.cta):not([role="tab"]):not(:disabled) {
     border-color: var(--border);
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .connectors.page-shell button:not(.danger):not(.primary):not(.cta):hover:not(:disabled) {
+  .connectors.page-shell button:not(.danger):not(.primary):not(.cta):hover:not(:disabled),
+  .marketplace.page-shell button:not(.danger):not(.primary):not(.cta):not([role="tab"]):hover:not(:disabled) {
     border-color: var(--red);
   }
 }
@@ -11822,6 +11848,73 @@ fieldset.channel label {
   flex-wrap: wrap;
 }
 
+.marketplace.page-shell .marketplace-tabs {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+}
+
+.marketplace.page-shell .marketplace-tabs [role="tab"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .marketplace.page-shell .marketplace-tabs [role="tab"]:hover {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: transparent;
+  }
+}
+
+.marketplace.page-shell .marketplace-tabs [role="tab"][aria-selected="true"] {
+  border-color: transparent;
+  background: var(--selected);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--amber);
+}
+
+:root[data-theme="light"] .marketplace.page-shell .marketplace-tabs [role="tab"][aria-selected="true"] {
+  background: var(--red-wash);
+  color: var(--text);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .marketplace.page-shell .marketplace-tabs [role="tab"][aria-selected="true"] {
+    background: var(--red-wash);
+    color: var(--text);
+  }
+}
+
+.marketplace.page-shell .marketplace-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.marketplace.page-shell .card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.marketplace.page-shell .card p,
+.marketplace.page-shell .card code {
+  margin: 0;
+}
+
+.marketplace.page-shell .rows > .card {
+  height: 100%;
+}
+
+.marketplace.page-shell .rows > .card .card-buttons {
+  margin-top: auto;
+  padding-top: 8px;
+}
+
 .mods.page-shell .mods-requested {
   max-width: min(100%, 72ch);
 }
@@ -11843,6 +11936,10 @@ fieldset.channel label {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
     gap: var(--page-gap);
     align-items: start;
+  }
+
+  .marketplace.page-shell .rows {
+    align-items: stretch;
   }
 }
 

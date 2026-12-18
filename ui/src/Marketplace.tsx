@@ -528,7 +528,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
                   {status === "update" && <span className="badge warn">Update</span>}
                 </div>
                 {entry.author && <p className="card-detail-line plain">by {entry.author}</p>}
-                {entry.description && <p className="card-detail-line">{entry.description}</p>}
+                {entry.description && <p className="card-detail-line plain">{entry.description}</p>}
                 <code className="card-detail-line">{entry.source}</code>
                 {status === "update" && (
                   <>
