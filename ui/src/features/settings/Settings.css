@@ -2241,3 +2241,68 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 .skills-empty-state .note {
   margin: 0;
 }
+
+/* -------------------------------------------------------------------------
+   Calm resting borders on Settings form controls and secondary buttons,
+   plus compact sizing for standalone action buttons in Privacy & data.
+   ------------------------------------------------------------------------- */
+
+.settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+) {
+  border: 1px solid color-mix(in srgb, var(--red-dim) 50%, var(--border));
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+) {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea,
+    select
+  ) {
+    border-color: var(--field-border);
+  }
+}
+
+.settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+):focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+
+.settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+  border: 1px solid color-mix(in srgb, var(--red-dim) 55%, var(--border));
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+    border-color: var(--border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):hover:not(:disabled) {
+    border-color: var(--red);
+  }
+}
+
+.settings-page.page-shell .settings .privacy > button {
+  align-self: flex-start;
+}
