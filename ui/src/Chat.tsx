@@ -2810,7 +2810,20 @@ function ChatInner({
           if (dropped || !q) return;
           setSessionTodos({
             chat: conversationId,
-            todos: q.todos.map((t) => ({ id: t.id, content: t.content, status: t.status, how: t.how, source: t.source })),
+            todos: q.todos.map((t) => ({
+              id: t.id,
+              content: t.content,
+              status: t.status,
+              how: t.how,
+              source: t.source,
+              order: t.order,
+              worker: t.worker ?? t.owner,
+              model: t.model,
+              rung: t.rung,
+              findings: t.findings,
+              decisions: t.decisions,
+              verification: t.verification,
+            })),
           });
         },
         () => {},

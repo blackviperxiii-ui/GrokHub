@@ -94,6 +94,31 @@ pub struct Todo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     pub state: TodoState,
+    /// The work order's goal, on a row a helper works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    /// The helper's task id from the ledger (may differ from `owner`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rung: Option<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<TodoVerification>,
+}
+
+/// Acceptance checks and verdict on a work-order plan row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoVerification {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    pub verdict: String,
 }
 
 /// Where a to-do stands on the Tasks panel, from its status and its helper.
@@ -510,12 +535,22 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
                 .map(|record| &record.state);
             Todo {
                 state: todo_state(&todo.status, owner, waiting, working, needs_you),
-                owner: owner.map(|row| row.id.clone()),
+                owner: owner.map(|row| row.id.clone()).or_else(|| todo.worker.clone()),
                 id: todo.id,
                 content: todo.content,
                 status: todo.status,
                 how: todo.how,
                 source: todo.source,
+                order: todo.order,
+                worker: todo.worker,
+                model: todo.model,
+                rung: todo.rung,
+                findings: todo.findings,
+                decisions: todo.decisions,
+                verification: todo.verification.map(|v| TodoVerification {
+                    checks: v.checks,
+                    verdict: v.verdict,
+                }),
             }
         })
         .collect();
@@ -709,6 +744,13 @@ mod tests {
                     state: TodoState::Done,
                     how: None,
                     source: None,
+                    order: None,
+                    worker: None,
+                    model: None,
+                    rung: None,
+                    findings: Vec::new(),
+                    decisions: Vec::new(),
+                    verification: None,
                 },
                 // The session is not running, so nothing works on it now.
                 Todo {
@@ -719,6 +761,13 @@ mod tests {
                     state: TodoState::Planned,
                     how: None,
                     source: None,
+                    order: None,
+                    worker: None,
+                    model: None,
+                    rung: None,
+                    findings: Vec::new(),
+                    decisions: Vec::new(),
+                    verification: None,
                 },
             ]
         );

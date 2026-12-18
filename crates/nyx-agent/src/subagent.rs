@@ -1139,7 +1139,7 @@ fn rung_why(rung: u8, why: &str) -> String {
 /// else its report contract. A partial or stopped run climbs nothing.
 fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<String> {
     match status_kind(&done.stop, done.cause) {
-        "failed" => vec![format!(
+        "failed" | "failed:stalled" => vec![format!(
             "the run ended {}",
             status_line(&done.stop, done.cause)
         )],
@@ -1270,6 +1270,10 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         crate::judge::bind_rubric(&job.conversation_id, crate::judge::order_rubric(order))
     });
     let done = run_child_retrying(&job, &tx);
+    // Acceptance / climb: the plan row shows checking until the verdict lands.
+    if job.order.is_some() {
+        crate::ledger::mark_checking(&job.parent_session, &job.agent_id);
+    }
     // A work order that failed a check runs again one rung up.
     let mut done = climb(&mut job, done, &tx);
     // The language servers the helper started end with it, before its
@@ -2161,9 +2165,10 @@ fn format_result(
     out
 }
 
-/// How a child ended, in one word: done, partial, failed or stopped.
+/// How a child ended, in one word: done, partial, failed, failed:stalled or stopped.
 fn status_kind(stop: &StopReason, cause: EndCause) -> &'static str {
     match stop {
+        _ if cause == EndCause::Stalled => "failed:stalled",
         _ if cause.cut_short() => "failed",
         StopReason::EndTurn => "done",
         StopReason::MaxTurns => "partial",
@@ -4922,6 +4927,10 @@ mod tests {
         assert_eq!(
             status_kind(&StopReason::MaxTurns, EndCause::RepeatCut),
             "failed"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::Stalled),
+            "failed:stalled"
         );
         assert_eq!(
             status_kind(&StopReason::MaxTurns, EndCause::TurnCap),
