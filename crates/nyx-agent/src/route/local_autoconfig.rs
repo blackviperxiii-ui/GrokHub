@@ -1685,6 +1685,34 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
+/// Re-key the selected arm using the backend that actually allocated model
+/// weights. Preserve the settings it really ran, not a different future arm.
+pub(crate) fn observed_tune_tag(
+    l: &LaunchArgs,
+    model: &Path,
+    backend: Backend,
+) -> Option<super::local_tune::Tag> {
+    let mut tag = l.run.tune.as_deref()?.clone();
+    let (_, mode) = tag.key.rsplit_once('|')?;
+    let profile = profile()?;
+    let key = tune_key(model, gguf::model_bytes(model), &profile, backend);
+    tag.key = super::local_tune::performance_key(&key, mode);
+    Some(tag)
+}
+
+pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
+    let placement = if backend == Backend::Cpu {
+        Placement::Cpu
+    } else if l.backend == backend {
+        l.placement
+    } else {
+        Placement::Split // actual layer distribution is unknown
+    };
+    if let Ok(mut last) = LAST_START.lock() {
+        *last = Some((backend, placement));
+    }
+}
+
 /// After the first-load bench: when the model ran wholly on a GPU backend and
 /// decoded under half of what the catalog says the CPU does, remember that
 /// backend as failed so the next start plans on the next one, then the CPU.
@@ -1961,7 +1989,7 @@ fn tune(
         ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
     };
     let cands = t::candidates(base, options.contains("--ubatch-size"));
-    let key = format!("{key}|{state:?}");
+    let key = t::performance_key(key, &format!("{state:?}"));
     let arm = t::current(dir, &key, &cands, base);
     if arm.slots != base.slots {
         args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);

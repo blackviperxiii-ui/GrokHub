@@ -596,13 +596,13 @@ impl LocalRuntime for HttpLocalRuntime {
         }
         let ctype = resp.content_type().to_string();
         if ctype.contains("text/event-stream") || ctype.contains("stream") {
-            return read_sse(resp, on_delta);
+            return read_sse(resp, on_delta, &self.token);
         }
         // Non-streaming servers (and the fake): one JSON body.
         let v: Value = resp
             .into_json()
             .map_err(|e| format!("local model JSON: {e}"))?;
-        note_chat_timings(&v);
+        note_chat_timings(&v, Some(&self.token));
         let text = content_from_completion(&v)
             .ok_or_else(|| "local model returned no content".to_string())?;
         if !text.is_empty() {
@@ -772,7 +772,7 @@ impl HttpLocalRuntime {
                 }
             }
         };
-        read_tool_reply(resp, cancel, stop)
+        read_tool_reply(resp, cancel, stop, &self.token)
     }
 }
 
@@ -808,11 +808,12 @@ fn read_tool_reply(
     resp: nyx_core::http::Response,
     cancel: &CancelToken,
     stop: &nyx_core::http::StopSwitch,
+    token: &str,
 ) -> Result<TurnOutput, String> {
     let text = if resp.content_type().contains("event-stream") {
         let body = nyx_core::http::with_stop(stop, || resp.into_reader());
         let reply = assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?;
-        note_chat_timings(&reply);
+        note_chat_timings(&reply, Some(token));
         reply.to_string()
     } else {
         // A server (or the test fake) that answers in one body.
@@ -1291,6 +1292,7 @@ fn parse_json_object(text: &str) -> Option<Value> {
 fn read_sse(
     resp: nyx_core::http::Response,
     on_delta: &mut dyn FnMut(&str),
+    token: &str,
 ) -> Result<String, String> {
     let reader = BufReader::new(resp.into_reader());
     let mut full = String::new();
@@ -1337,7 +1339,7 @@ fn read_sse(
         full.push_str(super::local_repeat::REPEAT_NOTE);
     }
     if let Some(v) = timings {
-        note_chat_timings(&v);
+        note_chat_timings(&v, Some(token));
     }
     if full.is_empty() {
         if let Some(why) = super::local_sidecar::cut_reason() {
@@ -1357,7 +1359,7 @@ fn note_timings(v: &Value) {
 
 /// [`note_timings`] for a chat reply, which also scores the auto-tune arm
 /// the server runs (a background label is too short to say much).
-fn note_chat_timings(v: &Value) {
+fn note_chat_timings(v: &Value, token: Option<&str>) {
     note_timings(v);
     if let Some((ms, prompt_n, cache_n)) = super::local_warm::take_first_reply(v) {
         let detail = super::local_warm::first_reply_detail(prompt_n, cache_n);
@@ -1367,8 +1369,12 @@ fn note_chat_timings(v: &Value) {
     let t = &v["timings"];
     // Route metrics: stash for the model-call span that closes this turn.
     super::log::note_reply_timings(t);
-    if let Some(tok_s) = t["predicted_per_second"].as_f64() {
+    if let Some(token) = token
+        && super::local_sidecar::confirm_loaded_backend(token).is_some()
+        && let Some(tok_s) = t["predicted_per_second"].as_f64()
+    {
         super::local_tune::observe(
+            token,
             tok_s,
             t["prompt_per_second"].as_f64().unwrap_or(0.0),
             t["predicted_n"].as_u64().unwrap_or(0),
@@ -1693,7 +1699,7 @@ impl FleetGpuRuntime {
             if !finished {
                 return Err(self.fail_peer("fleet GPU host disconnected before completion".into()));
             }
-            note_chat_timings(&reply);
+            note_chat_timings(&reply, None);
             reply.to_string()
         } else {
             resp.into_string()
@@ -1755,7 +1761,7 @@ impl LocalRuntime for FleetGpuRuntime {
             if !finished {
                 return Err(self.fail_peer("fleet GPU host disconnected before completion".into()));
             }
-            note_chat_timings(&reply);
+            note_chat_timings(&reply, None);
             return reply["choices"][0]["message"]["content"]
                 .as_str()
                 .map(str::to_string)
@@ -1764,7 +1770,7 @@ impl LocalRuntime for FleetGpuRuntime {
         let v: Value = resp
             .into_json()
             .map_err(|e| self.fail_peer(format!("fleet compute JSON: {e}")))?;
-        note_chat_timings(&v);
+        note_chat_timings(&v, None);
         let text = content_from_completion(&v)
             .ok_or_else(|| self.fail_peer("fleet compute returned no content".into()))?;
         if !text.is_empty() {

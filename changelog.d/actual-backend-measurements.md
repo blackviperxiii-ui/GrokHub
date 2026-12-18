@@ -1,0 +1,1 @@
+- Separate local tuning and first-load benchmark measurements by the backend that actually allocated the model weights, rather than labeling silent CPU fallbacks as GPU runs. Ignore unattributable older data and retest when backend evidence is available.
