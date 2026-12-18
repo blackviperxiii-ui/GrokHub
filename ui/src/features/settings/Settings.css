@@ -2304,3 +2304,12 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 .settings-page.page-shell .settings .privacy > button {
   align-self: flex-start;
 }
+
+.settings-page.page-shell .settings .permissions .empty {
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  color: var(--muted);
+}

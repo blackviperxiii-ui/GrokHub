@@ -33,8 +33,14 @@ export function Diagnostics() {
   const { note, ok, fail } = useNote();
 
   useEffect(() => {
-    getDiagnostics().then(setPage, fail);
-    listChats().then(setChats, () => setChats([]));
+    getDiagnostics().then(
+      (next) => {
+        if (next && typeof next === "object") setPage(next);
+        else fail("Diagnostics aren't available here.");
+      },
+      fail,
+    );
+    listChats().then((rows) => setChats(Array.isArray(rows) ? rows : []), () => setChats([]));
   }, [fail]);
 
   async function change(mode: boolean, includeLogs: boolean) {
