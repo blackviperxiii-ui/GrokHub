@@ -60,6 +60,10 @@ pub enum Split {
     NoFile,
     /// The worker's server didn't start.
     NoStart(String),
+    /// The pair speed test found the worker didn't help on this device.
+    BenchOff,
+    /// The fit planner refused the pair (dense spill or VRAM) — role split.
+    RoleSplit(&'static str),
 }
 
 impl Split {
@@ -74,8 +78,19 @@ impl Split {
             Self::Unmeasured => "free memory hasn't been read yet".to_string(),
             Self::NoFile => "its model file isn't on this computer".to_string(),
             Self::NoStart(e) => format!("its server didn't start ({e})"),
+            Self::BenchOff => {
+                "the pair speed test found the worker didn't help".to_string()
+            }
+            Self::RoleSplit(reason) => (*reason).to_string(),
         };
-        format!("Worker model: off, so helper steps run on the main model, because {why}.")
+        let role = matches!(self, Self::RoleSplit(_));
+        if role {
+            format!(
+                "Worker model: off (role split), so helper steps run on the main model, because {why}."
+            )
+        } else {
+            format!("Worker model: off, so helper steps run on the main model, because {why}.")
+        }
     }
 }
 
@@ -123,6 +138,10 @@ struct State {
     worker: Option<Worker>,
     split: Option<Split>,
     failed: Option<(String, Instant, String)>,
+    /// Last fit-planner / bench reason for Settings → AI rows.
+    plan_line: Option<String>,
+    /// Last bench verdict line, when one was taken.
+    bench_line: Option<String>,
 }
 
 #[cfg(not(test))]
@@ -223,6 +242,10 @@ fn worker_for(host: &dyn Host, model: &str) -> Result<Arc<dyn LocalRuntime>, Spl
     if let Some(reason) = host.holds_back() {
         return Err(Split::Governor(reason));
     }
+    // A negative pair-bench verdict (or apply_verdict(false)) keeps the worker off.
+    if with_state(|s| matches!(s.split, Some(Split::BenchOff))) {
+        return Err(Split::BenchOff);
+    }
     let (resident, recent_fail) = with_state(|s| {
         let resident = s
             .worker
@@ -242,6 +265,23 @@ fn worker_for(host: &dyn Host, model: &str) -> Result<Arc<dyn LocalRuntime>, Spl
     drop_worker();
     if let Some(e) = recent_fail {
         return Err(Split::NoStart(e));
+    }
+    // Per-device pair bench: a negative verdict disables the worker.
+    if let (Some(loaded), Some(file)) = (host.loaded(), worker_file(model)) {
+        let orch = Path::new(&loaded)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let worker = file
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(device) = pair_device_key() {
+            if verdict_keep(&device, &orch, &worker) == Some(false) {
+                note_bench(Split::BenchOff.line());
+                return Err(Split::BenchOff);
+            }
+        }
     }
     let (need, name) = host.need(model).ok_or(Split::NoFile)?;
     let room = host.room(with_margin(need)).map_err(|e| match e {
@@ -317,18 +357,83 @@ pub fn worker_name() -> Option<String> {
 }
 
 /// The pair's running-model rows: the worker beside the main model, or why
-/// helper steps run on the main model.
+/// helper steps run on the main model. Includes the fit-planner reason and
+/// the last pair-bench verdict when known.
 pub fn rows() -> Vec<String> {
     with_state(|s| {
-        match (&s.worker, &s.split) {
-        (Some(w), _) => vec![format!(
-            "Worker model: {}, loaded beside the main model for helper steps. The main model plans and the worker does the steps; they take turns and never answer at once.",
-            w.name
-        )],
-        (None, Some(split)) => vec![split.line()],
-        (None, None) => Vec::new(),
-    }
+        let mut out = match (&s.worker, &s.split) {
+            (Some(w), _) => vec![format!(
+                "Worker model: {}, loaded beside the main model for helper steps. The main model plans and the worker does the steps; they take turns and never answer at once.",
+                w.name
+            )],
+            (None, Some(split)) => vec![split.line()],
+            (None, None) => Vec::new(),
+        };
+        if let Some(plan) = &s.plan_line {
+            if out.iter().all(|l| l != plan) {
+                out.push(plan.clone());
+            }
+        }
+        if let Some(bench) = &s.bench_line {
+            if out.iter().all(|l| l != bench) {
+                out.push(bench.clone());
+            }
+        }
+        out
     })
+}
+
+/// Record the fit-planner reason for Settings → AI running-model rows.
+pub fn note_plan(line: impl Into<String>) {
+    with_state(|s| s.plan_line = Some(line.into()));
+}
+
+/// Record the pair-bench verdict line for Settings → AI.
+pub fn note_bench(line: impl Into<String>) {
+    with_state(|s| s.bench_line = Some(line.into()));
+}
+
+/// Apply a stored pair-bench verdict: `keep == false` disables the worker
+/// ([`Split::BenchOff`]) and returns that split; `keep == true` clears a
+/// prior bench-off. Used by the planner and by tests (AC-3).
+pub fn apply_verdict(keep: bool) -> Option<Split> {
+    if keep {
+        with_state(|s| {
+            if matches!(s.split, Some(Split::BenchOff)) {
+                s.split = None;
+            }
+        });
+        None
+    } else {
+        split(Split::BenchOff);
+        Some(Split::BenchOff)
+    }
+}
+
+/// Whether a negative pair-bench verdict for `orch_file` + `worker_file` on
+/// this device disables the pair. `None` when there is no standing verdict.
+pub fn verdict_keep(device: &str, orch_file: &str, worker_file: &str) -> Option<bool> {
+    let dir = super::local_autoconfig::tune_dir()?;
+    let key = nyx_core::local_pair_bench::verdict_key(device, orch_file, worker_file);
+    let v = nyx_core::local_pair_bench::load_verdicts(&dir).remove(&key)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    v.standing(now).then_some(v.keep)
+}
+
+/// Device key for pair-bench verdicts (same shape as the drafter bench).
+fn pair_device_key() -> Option<String> {
+    let dir = super::local_autoconfig::tune_dir()?;
+    let profile = super::local_autoconfig::profile()?;
+    let backend = if profile.device_plan().gpus.is_empty() {
+        nyx_core::local_profile::Backend::Cpu
+    } else {
+        nyx_core::local_profile::Backend::Cuda
+    };
+    let label = super::local_autoconfig::device_label(&profile, backend);
+    Some(super::local_spec::verdict_device(&label, &dir))
 }
 
 /// The main model's runtime, taking turns with the worker.
@@ -511,7 +616,28 @@ impl Host for Machine {
 
     fn need(&self, model: &str) -> Option<(Mem, String)> {
         let file = worker_file(model)?;
-        let mb = nyx_core::gguf::model_bytes(&file) / (1024 * 1024) + WORKER_OVERHEAD_MB;
+        let name = super::local_swap::catalog_for(&file).map_or_else(
+            || {
+                file.file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+            |m| m.name.to_string(),
+        );
+        // Hybrid-aware worker size from the fit planner when the header reads.
+        let mb = nyx_core::gguf::read_meta(&file)
+            .ok()
+            .map(|meta| {
+                let launch = super::local_pair_fit::worker_launch(
+                    &meta,
+                    WORKER_CTX as u32,
+                    super::local_autoconfig::KvType::Q8,
+                );
+                super::local_pair_fit::worker_gpu_mb(&meta, &launch)
+            })
+            .unwrap_or_else(|| {
+                nyx_core::gguf::model_bytes(&file) / (1024 * 1024) + WORKER_OVERHEAD_MB
+            });
         let on_gpu = super::local_scale::room_at(super::local_sidecar::unix_ms())
             .is_some_and(|(r, _)| r.free_vram_mb.is_some_and(|v| v > 0) && !r.unified);
         let need = if on_gpu {
@@ -522,14 +648,6 @@ impl Host for Machine {
         } else {
             Mem::ram(mb)
         };
-        let name = super::local_swap::catalog_for(&file).map_or_else(
-            || {
-                file.file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            },
-            |m| m.name.to_string(),
-        );
         Some((need, name))
     }
 

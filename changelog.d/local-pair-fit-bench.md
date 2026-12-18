@@ -1,0 +1,1 @@
+- Local AI picks an orchestrator + small worker pair that fits VRAM (MoE expert offload allowed, never dense-layer spill), times a 6-task single vs pair bench per device, and keeps the pair only when pass rate stays within 5 points and wall time improves by at least 20%. Settings → AI shows the fit reason and verdict; a negative verdict disables the worker (role split).

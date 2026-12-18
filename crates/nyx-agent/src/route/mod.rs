@@ -60,6 +60,7 @@ pub mod local_kv;
 pub mod local_ladder;
 pub mod local_live;
 pub mod local_pair;
+pub mod local_pair_fit;
 pub mod local_perf;
 pub mod local_pin;
 pub mod local_preset;
