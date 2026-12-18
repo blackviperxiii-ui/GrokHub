@@ -3205,8 +3205,12 @@ button.md-copy {
   gap: 8px;
 }
 
-/* Inset actions use the concentric radius, not the global button radius. */
+/* Inset actions use the concentric radius inside a card; otherwise keep the standard button radius. */
 .card-buttons button {
+  border-radius: var(--radius-sm);
+}
+
+.card .card-buttons button {
   border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
 }
 
@@ -8692,8 +8696,8 @@ button.primary:not(.quick-chip) {
 }
 
 .streak-days li.on.today {
-  outline: 1.5px solid var(--text);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px var(--amber);
 }
 
 /* Objectives: one centered column, as the cabin's page. */
@@ -11727,9 +11731,70 @@ fieldset.channel label {
   min-width: 0;
 }
 
-.skills.page-shell .card {
-  border: 1px solid var(--border);
+.skills.page-shell .card,
+.connectors.page-shell .card {
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
   box-shadow: var(--elev-1);
+}
+
+:root[data-theme="light"] .skills.page-shell .card,
+:root[data-theme="light"] .connectors.page-shell .card {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .skills.page-shell .card,
+  :root:not([data-theme]) .connectors.page-shell .card {
+    border-color: var(--border);
+  }
+}
+
+.skills.page-shell input[type="search"],
+.connectors.page-shell input {
+  border-color: color-mix(in srgb, var(--red-dim) 50%, var(--border));
+}
+
+:root[data-theme="light"] .skills.page-shell input[type="search"],
+:root[data-theme="light"] .connectors.page-shell input {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .skills.page-shell input[type="search"],
+  :root:not([data-theme]) .connectors.page-shell input {
+    border-color: var(--field-border);
+  }
+}
+
+.skills.page-shell input[type="search"]:focus-visible,
+.connectors.page-shell input:focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+
+.connectors.page-shell button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+  border-color: color-mix(in srgb, var(--red-dim) 55%, var(--border));
+}
+
+:root[data-theme="light"]
+  .connectors.page-shell
+  button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme])
+    .connectors.page-shell
+    button:not(.danger):not(.primary):not(.cta):not(:disabled) {
+    border-color: var(--border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .connectors.page-shell button:not(.danger):not(.primary):not(.cta):hover:not(:disabled) {
+    border-color: var(--red);
+  }
 }
 
 .skills .skill-group > label.toggle-row {

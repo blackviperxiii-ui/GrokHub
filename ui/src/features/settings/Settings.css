@@ -2012,6 +2012,28 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   box-shadow: none;
 }
 
+/* Keep New skill as the single solid primary CTA; per-card Use actions stay calmer until hovered. */
+.skills .card.skill .skills-primary-action:not(:disabled) {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--red) 60%, var(--border));
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .skills .card.skill .skills-primary-action:hover:not(:disabled) {
+    background: var(--red);
+    border-color: var(--red);
+    color: var(--on-red);
+    box-shadow: var(--red-glow);
+  }
+}
+
+.skills .card.skill .skills-primary-action:focus-visible:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: var(--on-red);
+}
+
 .skills .skill-group {
   display: flex;
   flex-direction: column;
