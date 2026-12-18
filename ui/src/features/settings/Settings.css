@@ -238,6 +238,24 @@
   box-shadow: none;
 }
 
+:root[data-theme="light"] .settings-page.page-shell .settings-tabs button[aria-pressed="true"],
+:root[data-theme="light"] .settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: transparent;
+  border-bottom-color: var(--amber);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings-tabs button[aria-pressed="true"],
+  :root:not([data-theme]) .settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: transparent;
+    border-bottom-color: var(--amber);
+  }
+}
+
 .settings-page.page-shell .settings-tabs button:focus-visible,
 .settings-page.page-shell .settings-nav button:focus-visible {
   outline: 2px solid var(--red);
@@ -343,6 +361,24 @@
   background: var(--tab-open-bg);
   color: var(--tab-open-text);
   box-shadow: inset 2px 0 0 var(--amber);
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+:root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+  :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: transparent;
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
 }
 
 .settings-page.page-shell .settings-side[data-single="true"] {

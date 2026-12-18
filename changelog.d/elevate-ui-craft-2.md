@@ -1,0 +1,2 @@
+- The Command Palette now uses a single focus ring, an amber active-row bar matching the rail and slash menu, and a soft bottom fade so peeking rows never clip above Close.
+- Light Settings tabs and side navigation now use a soft red wash with amber indicators matching dark mode, Library keeps Play as the single red primary action with red selection outlines in light mode, and Personal and History restrain resting destructive buttons and soften resting borders.
