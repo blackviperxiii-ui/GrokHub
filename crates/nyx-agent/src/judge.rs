@@ -150,12 +150,12 @@ fn ask(
     if cancel.is_cancelled() {
         return Verdict::Cancelled;
     }
-    let turn = match crate::route::live::stream_routed(client, req, cancel, &mut |_| {}, JUDGE_CLASS)
-    {
-        Ok(turn) => turn,
-        Err(ClientError::Cancelled) => return Verdict::Cancelled,
-        Err(err) => return Verdict::Failed(format!("the call failed: {err}")),
-    };
+    let turn =
+        match crate::route::live::stream_routed(client, req, cancel, &mut |_| {}, JUDGE_CLASS) {
+            Ok(turn) => turn,
+            Err(ClientError::Cancelled) => return Verdict::Cancelled,
+            Err(err) => return Verdict::Failed(format!("the call failed: {err}")),
+        };
     usage.add(&turn.usage);
     match parse_verdict(&turn.text, criteria) {
         Some(unmet) if unmet.is_empty() => Verdict::Satisfied,

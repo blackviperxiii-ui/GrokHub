@@ -476,7 +476,11 @@ const VERSION_FILES: usize = 5000;
 /// `cwd`): SHA-256 over every file's path and its own SHA-256, in path
 /// order, a missing path counted as missing. `None` when `paths` is empty.
 pub fn paths_version(cwd: &Path, paths: &[String]) -> Option<String> {
-    let paths: Vec<&str> = paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let paths: Vec<&str> = paths
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
     if paths.is_empty() {
         return None;
     }
