@@ -10,7 +10,7 @@ mod config;
 mod elicit;
 mod headers;
 mod http;
-mod idem;
+pub(crate) mod idem;
 mod launch;
 mod names;
 mod oauth;

@@ -81,6 +81,7 @@ pub mod safety_events;
 mod self_improve;
 mod self_manage;
 pub mod send_hold;
+pub mod side_effects;
 mod span;
 pub mod span_retention;
 mod span_search;

@@ -1704,6 +1704,15 @@ fn hold_send(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
     use crate::harness::send_hold::{self, HeldSend, HoldState};
+    use crate::harness::side_effects::{self, Start};
+    let config_dir = crate::perm::config_dir();
+    let scope = side_effects::scope_of(&config_dir, input.conversation_id);
+    let key = side_effects::action_key(&scope, &call.name, &call.arguments);
+    let claim = match side_effects::start(&config_dir, &key, &call.name, gate.attended) {
+        Start::Go(claim) => claim,
+        Start::Done(text) => return Ok((ToolOutput::ok(text), Usage::default())),
+        Start::Blocked(text) => return Err(ToolOutput::err(text)),
+    };
     let held = HeldSend {
         id: id.to_string(),
         chat: input.conversation_id.to_string(),
@@ -1718,14 +1727,20 @@ fn hold_send(
     };
     on_event(event(HoldState::Holding));
     let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-    let (end, sent) = send_hold::hold_then(
-        &crate::perm::config_dir(),
-        &held,
-        send_hold::WINDOW,
-        &stop,
-        || dispatch_tool_call(input, gate, call, on_event),
-    );
+    let wire = side_effects::wire_key(claim.key());
+    let (end, sent) = send_hold::hold_then(&config_dir, &held, send_hold::WINDOW, &stop, || {
+        claim.dispatched();
+        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event))
+    });
     on_event(event(end));
+    match &sent {
+        Some((out, _)) => claim.ended(side_effects::ended_from(
+            out.failed,
+            out.error_kind == Some(ToolErrorKind::Timeout),
+            &out.text,
+        )),
+        None => claim.cancelled(),
+    }
     sent.ok_or_else(|| ToolOutput::err(send_hold::not_sent_text(end, &call.arguments)))
 }
 
