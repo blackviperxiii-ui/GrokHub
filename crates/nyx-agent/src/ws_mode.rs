@@ -59,6 +59,25 @@ const CONNECT_ADDRS: usize = 2;
 const CONNECT_POLL: Duration = Duration::from_millis(50);
 /// How often a read wakes to check Stop and the idle limit.
 const READ_POLL: Duration = Duration::from_millis(250);
+/// A socket quiet this long gets a ping before a turn rides it: a router or
+/// proxy can drop the path under an idle socket without a word, and a turn
+/// sent into it would wait out the whole idle clock.
+#[cfg(not(test))]
+const PROBE_AFTER: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const PROBE_AFTER: Duration = Duration::from_millis(100);
+/// How long that ping waits for its pong before the socket is replaced.
+#[cfg(not(test))]
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const PROBE_WAIT: Duration = Duration::from_millis(300);
+/// The server answers a request it took at once (`response.created`). One
+/// that brings no frame at all this long after it went out was lost on the
+/// way: HTTP carries it instead of the idle clock running out.
+#[cfg(not(test))]
+const ACCEPT_DEADLINE: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const ACCEPT_DEADLINE: Duration = Duration::from_millis(600);
 
 /// Whether WebSocket mode is on (it is unless `websocket.toml` says
 /// `enabled = false`).
@@ -216,10 +235,11 @@ impl WsPool {
         // with the whole input on a fresh chain, once.
         for _ in 0..2 {
             let now = Instant::now();
-            if guard
-                .as_mut()
-                .is_some_and(|c| c.stale(now) || !still_open(&mut c.socket))
-            {
+            if guard.as_mut().is_some_and(|c| {
+                c.stale(now)
+                    || !still_open(&mut c.socket)
+                    || (now.duration_since(c.used) >= PROBE_AFTER && !answers_ping(&mut c.socket))
+            }) {
                 close(guard.take());
             }
             if guard.is_none() {
@@ -442,7 +462,8 @@ fn read_turn(
     let mut parser = SseParser::new();
     let mut out = TurnOutput::default();
     let mut id: Option<String> = None;
-    let mut last = Instant::now();
+    let sent = Instant::now();
+    let mut last = sent;
     loop {
         if cancel.is_cancelled() {
             // The reply is still coming on this socket: drop it.
@@ -455,6 +476,11 @@ fn read_turn(
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
+                if !*accepted && sent.elapsed() >= ACCEPT_DEADLINE.min(idle) {
+                    // Nothing came back: the request never reached the
+                    // server, so HTTP may carry it.
+                    return Read::Failed(ClientError::Disconnect, false);
+                }
                 if last.elapsed() >= idle {
                     return Read::Failed(ClientError::IdleTimeout, false);
                 }
@@ -692,6 +718,28 @@ fn still_open(socket: &mut Socket) -> bool {
     let restored = tcp_of(socket).is_some_and(|tcp| tcp.set_nonblocking(false).is_ok());
     // Send any pong the reads queued.
     open && restored && socket.flush().is_ok()
+}
+
+/// Whether the server still answers on this socket: a ping, then up to
+/// [`PROBE_WAIT`] for its pong. A socket whose path is gone looks open to
+/// [`still_open`] because no close ever arrives.
+fn answers_ping(socket: &mut Socket) -> bool {
+    let token = *b"nyx-alive";
+    if socket.send(Message::Ping(token.to_vec().into())).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + PROBE_WAIT;
+    while Instant::now() < deadline {
+        match socket.read() {
+            Ok(Message::Pong(p)) if p.as_ref() == token.as_slice() => return true,
+            Ok(Message::Close(_)) => return false,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The client TLS config every socket here uses: rustls on the ring

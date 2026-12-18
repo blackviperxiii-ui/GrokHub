@@ -19,6 +19,10 @@ enum Answer {
     Hang,
     /// Stream these events, then close the socket.
     EventsThenClose(Vec<Value>),
+    /// Stream these events, then go quiet with the socket still open: no
+    /// more reads, so no pongs and no replies, as when the path under an
+    /// idle socket is dropped without a close.
+    EventsThenSilent(Vec<Value>),
 }
 
 type Script = dyn Fn(usize, &Value) -> Answer + Send + Sync;
@@ -83,6 +87,13 @@ fn server(script: impl Fn(usize, &Value) -> Answer + Send + Sync + 'static) -> S
                             }
                             let _ = ws.close(None);
                             let _ = ws.flush();
+                            return;
+                        }
+                        Answer::EventsThenSilent(events) => {
+                            for ev in events {
+                                let _ = ws.send(Message::text(ev.to_string()));
+                            }
+                            std::thread::sleep(Duration::from_secs(30));
                             return;
                         }
                     }
@@ -587,6 +598,49 @@ fn a_socket_the_server_closed_between_turns_reopens_cleanly() {
 }
 
 /// A reply `id` that asks for one `read_file` call.
+#[test]
+fn a_quiet_socket_that_stopped_answering_is_replaced_before_the_turn() {
+    let srv = server(|seq, _| match (seq, reply(&format!("resp_{seq}"), "ok")) {
+        (0, Answer::Events(events)) => Answer::EventsThenSilent(events),
+        (_, answer) => answer,
+    });
+    let pool = WsPool::new(&srv.url);
+    assert_eq!(
+        done_text(&run(&pool, "chat-quiet", &body(vec![user("a")]))),
+        "ok"
+    );
+    std::thread::sleep(PROBE_AFTER + Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let second = run(
+        &pool,
+        "chat-quiet",
+        &body(vec![user("a"), said("ok"), user("b")]),
+    );
+    assert_eq!(done_text(&second), "ok");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "waited {:?} on a dead socket",
+        started.elapsed()
+    );
+    assert_eq!(srv.sockets.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_request_the_server_never_acknowledges_goes_to_http_before_the_idle_limit() {
+    let srv = server(|_, _| Answer::EventsThenSilent(Vec::new()));
+    let pool = WsPool::new(&srv.url);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        run(&pool, "chat-unheard", &body(vec![user("a")])).turn,
+        WsTurn::Http
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "waited {:?} for a reply that was never coming",
+        started.elapsed()
+    );
+}
+
 fn wants_read(id: &str, call_id: &str, file: &str) -> Answer {
     let item = json!({
         "type": "function_call",
