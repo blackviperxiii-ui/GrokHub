@@ -1047,12 +1047,34 @@ pub fn fetch_openrouter_key(config_dir: &Path, p: &Provider) -> Result<Value, St
     serde_json::from_str(&r.body).map_err(|e| e.to_string())
 }
 
-/// Anthropic's `usage.cache_creation_input_tokens`, which [`Usage`] has
-/// no field for; the quota spend ledger prices the write.
-fn anthropic_cache_write(body: &str) -> u64 {
-    serde_json::from_str::<Value>(body)
-        .map(|v| u64_at(&v["usage"], &["cache_creation_input_tokens"]))
-        .unwrap_or(0)
+/// Anthropic's cache write, which [`Usage`] has no field for: the tokens
+/// written (`usage.cache_creation_input_tokens`, priced by the quota spend
+/// ledger) and whether any went to the 1 hour cache
+/// (`usage.cache_creation.ephemeral_1h_input_tokens`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CacheWrite {
+    tokens: u64,
+    one_hour: bool,
+}
+
+impl CacheWrite {
+    /// Fold one `usage` object in; a field it lacks keeps what came before.
+    fn read(&mut self, u: &Value) {
+        if let Some(n) = u["cache_creation_input_tokens"].as_u64() {
+            self.tokens = n;
+        }
+        if let Some(n) = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64() {
+            self.one_hour = n > 0;
+        }
+    }
+}
+
+fn anthropic_cache_write(body: &str) -> CacheWrite {
+    let mut w = CacheWrite::default();
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        w.read(&v["usage"]);
+    }
+    w
 }
 
 /// One source per provider you added.
@@ -2175,9 +2197,8 @@ struct StreamTool {
 #[derive(Default)]
 struct AnthropicStream {
     out: TurnOutput,
-    /// `usage.cache_creation_input_tokens`, which [`Usage`] has no
-    /// field for; the spend ledger prices the write.
-    cache_write: u64,
+    /// The cache write, which [`Usage`] has no field for.
+    cache_write: CacheWrite,
     tools: BTreeMap<usize, StreamTool>,
     stop_reason: Option<String>,
     refusal_category: Option<String>,
@@ -2198,9 +2219,7 @@ impl AnthropicStream {
         if let Some(n) = u["cache_read_input_tokens"].as_u64() {
             self.out.usage.cached_tokens = n;
         }
-        if let Some(n) = u["cache_creation_input_tokens"].as_u64() {
-            self.cache_write = n;
-        }
+        self.cache_write.read(u);
     }
 
     fn event(&mut self, v: &Value, sink: &mut dyn FnMut(StreamEvent)) -> Result<(), ClientError> {
@@ -2325,7 +2344,7 @@ impl AnthropicStream {
 
     /// The finished turn and its cache-write count. A stream that ended
     /// without `message_stop` is a disconnect, like the native parser's.
-    fn finish(mut self) -> Result<(TurnOutput, u64), ClientError> {
+    fn finish(mut self) -> Result<(TurnOutput, CacheWrite), ClientError> {
         if !self.finished {
             return Err(ClientError::Disconnect);
         }
@@ -2753,7 +2772,7 @@ fn read_anthropic_stream(
     reader: impl Read + Send + 'static,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
-) -> Result<(TurnOutput, u64), ClientError> {
+) -> Result<(TurnOutput, CacheWrite), ClientError> {
     let mut st = AnthropicStream::default();
     read_stream(reader, cancel, sink, &mut st)?;
     let shown = st.shown;
@@ -3438,9 +3457,22 @@ fn note_anthropic_turn(
     ready: &ReadyCall,
     model: &str,
     turn: &mut TurnOutput,
-    cache_write: u64,
+    write: CacheWrite,
     headers: &[(String, String)],
 ) {
+    let cache_write = write.tokens;
+    // A write shows which cache the reply used: Anthropic's 1 hour cache, or
+    // its documented 5 minute default for a plain `ephemeral` breakpoint.
+    if cache_write > 0 {
+        super::switch_cost::note_cache_lifetime(
+            model,
+            if write.one_hour {
+                super::switch_cost::ANTHROPIC_LONG_CACHE_MS
+            } else {
+                super::switch_cost::DEFAULT_CACHE_LIFETIME_MS
+            },
+        );
+    }
     let prices = ready
         .reg
         .get(model)

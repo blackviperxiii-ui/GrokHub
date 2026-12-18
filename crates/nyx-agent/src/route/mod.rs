@@ -93,6 +93,7 @@ pub mod sizing;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
+pub mod switch_cost;
 pub mod table;
 pub mod task_steer;
 pub mod trial;
@@ -630,6 +631,9 @@ pub struct RouteInput<'a> {
     /// saving over the rest of the chat beats re-sending its history
     /// ([`policy::pin_switch`]).
     pub pin_turns: Option<u32>,
+    /// Why a switch away from `episode_model` costs no cache this call (its
+    /// cache went cold, a compaction rebuilt its prefix), if it does.
+    pub switch_free: Option<switch_cost::SwitchFree>,
     /// R2b: what this call may spend (cost classes, the Fast policy, grants, budget).
     pub spend: spend::Spend,
     /// R3a DE2: the rung this task's signature is known to succeed at, for a fresh pick.
@@ -1455,33 +1459,45 @@ impl Router {
                 );
                 let stronger = attn.kind.breaks_episode_sticky()
                     && ranked.first().is_some_and(|m| m.as_str() != ep);
-                if !stronger {
-                    if let Some(turns) = input.pin_turns {
-                        // D12: a long chat moves to a cheaper model only when
-                        // the saving over its rest beats the uncached re-send.
-                        let price = |m: &str| reg.get(m).map(|r| &r.meta.prices);
-                        let down = ranked.first().filter(|m| {
-                            m.as_str() != ep
-                                && sound(m)
-                                && price(ep)
-                                    .zip(price(m))
-                                    .and_then(|(old, new)| {
-                                        policy::pin_switch(
-                                            old,
-                                            new,
-                                            input.lane(),
-                                            input.ctx_tokens,
-                                            turns,
-                                        )
-                                    })
-                                    .is_some_and(|s| s.pays())
-                        });
-                        if let Some(m) = down {
-                            rules.push("pin:downgrade".into());
-                            return keep(m);
+                if !stronger && (input.pin_turns.is_some() || input.switch_free.is_some()) {
+                    // D12: a long chat moves to a cheaper model only when
+                    // the saving over its rest beats the uncached re-send.
+                    // A cold cache or a rebuilt prefix re-sends it uncached
+                    // anyway, so then any saving pays, mid-turn too.
+                    let free = input.switch_free;
+                    let turns = input.pin_turns.unwrap_or(1);
+                    let price = |m: &str| reg.get(m).map(|r| &r.meta.prices);
+                    let down = ranked.first().filter(|m| {
+                        m.as_str() != ep
+                            && sound(m)
+                            && price(ep)
+                                .zip(price(m))
+                                .and_then(|(old, new)| {
+                                    policy::pin_switch(
+                                        old,
+                                        new,
+                                        input.lane(),
+                                        input.ctx_tokens,
+                                        turns,
+                                    )
+                                })
+                                .map(|s| if free.is_some() { s.free() } else { s })
+                                .is_some_and(|s| s.pays())
+                    });
+                    if let Some(m) = down {
+                        if let Some(f) = free {
+                            rules.push(f.rule().into());
                         }
+                        if input.pin_turns.is_some() {
+                            rules.push("pin:downgrade".into());
+                        }
+                        return keep(m);
+                    }
+                    if input.pin_turns.is_some() {
                         rules.push("pin:keep".into());
                     }
+                }
+                if !stronger {
                     rules.push("episode:keep".into());
                     return keep(ep);
                 }

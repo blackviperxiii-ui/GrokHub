@@ -213,6 +213,9 @@ pub(super) fn run_compact_pass(
                 input.depth,
                 input.agent_id,
             ));
+            // The next call re-sends a rebuilt prefix: a model switch then
+            // costs no cache.
+            crate::route::switch_cost::note_compacted(input.conversation_id);
             // Item 34: a compaction is a boundary where the route may move.
             crate::route::boundary::note_compaction(input.conversation_id);
             usage.add(&done.usage);

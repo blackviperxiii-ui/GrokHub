@@ -55,7 +55,8 @@ pub struct RouteSwitch {
     /// How long the on-device model took to load or swap, ms.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub load_ms: u64,
-    /// Why the switch happened (`model_switch`, a pin rule, a handoff rule).
+    /// Why the switch happened (`model_switch`, a free-switch rule such as
+    /// `switch:cold`, a pin rule, a handoff rule).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
 }
@@ -305,7 +306,8 @@ pub fn switch_reason(
         return h.rule.clone();
     }
     for id in rule_ids {
-        if id.starts_with("pin:")
+        if id.starts_with("switch:")
+            || id.starts_with("pin:")
             || id.starts_with("handoff:")
             || id == "model:stronger"
             || id == "model:next"

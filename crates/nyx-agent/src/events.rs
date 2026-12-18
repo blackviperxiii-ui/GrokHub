@@ -1044,6 +1044,7 @@ impl NativeEngine {
                 0,
                 None,
             ));
+            crate::route::switch_cost::note_compacted(&self.conversation_id);
         }
         match compact_result {
             Ok(done) => {

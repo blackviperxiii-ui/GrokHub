@@ -363,6 +363,11 @@ pub const BEST_MARGIN: u8 = 8;
 /// that flips back and forth doesn't reload the model each time.
 pub const SWAP_COOLDOWN_SECS: u64 = 120;
 
+/// A swap's lead on the task's score grows by one point for each second the
+/// new model is expected to take to load ([`Now::load_ms_per_gb`]): a big
+/// file has to be clearly better to be worth the wait.
+pub const LOAD_MS_PER_POINT: u64 = 1_000;
+
 /// What the idle timer needs to know to step a warm model back down.
 pub struct SwapBack<'a> {
     pub running: &'a Path,
@@ -471,6 +476,10 @@ pub struct Now<'a> {
     pub start: Option<Start>,
     /// Seconds since the local model last answered anything.
     pub secs_since_use: u64,
+    /// The last load this computer measured, ms per GB of model file
+    /// ([`super::switch_cost::local_load_rate`]). `None` before any load:
+    /// a swap then only has to beat [`BEST_MARGIN`].
+    pub load_ms_per_gb: Option<u64>,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -1236,7 +1245,11 @@ fn best_for(
                 .then(b.run_mb.cmp(&a.run_mb))
         })?;
     let best_score = task_score(n, best, kind);
-    if best_score < home_score.saturating_add(BEST_MARGIN) {
+    let swap = n
+        .loaded
+        .is_some_and(|(running, _)| running != best_path.as_path());
+    let wait = if swap { load_points(n, best) } else { 0 };
+    if best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
         return None;
     }
     if let Some((running, why)) = n.loaded {
@@ -1250,6 +1263,15 @@ fn best_for(
         }
     }
     Some((best_path.clone(), Some(StandIn::BestFor(kind))))
+}
+
+/// The points a swap to `m` has to add to its lead: one per second of its
+/// estimated load ([`LOAD_MS_PER_POINT`]).
+fn load_points(n: &Now<'_>, m: &LocalModel) -> u8 {
+    n.load_ms_per_gb.map_or(0, |rate| {
+        let secs = super::switch_cost::est_load_ms(m.download_mb, rate) / LOAD_MS_PER_POINT;
+        u8::try_from(secs).unwrap_or(u8::MAX)
+    })
 }
 
 /// The model to start when `failed` ran out of memory: the largest chat model
