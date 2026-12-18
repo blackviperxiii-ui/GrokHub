@@ -967,7 +967,7 @@
   content: "";
   position: absolute;
   inset: auto var(--space-8) 0;
-  border-block-end: 2px solid var(--red);
+  border-block-end: 2px solid var(--amber);
 }
 
 .pulse-head-actions {

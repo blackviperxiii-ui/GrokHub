@@ -11952,10 +11952,36 @@ fieldset.channel label {
 .marketplace.page-shell .rows > .card,
 .skills.page-shell .rows > .card,
 .connectors.page-shell .rows > .card,
-.journal.page-shell .rows > .card {
+.journal.page-shell .rows > .card,
+.history.page-shell .rows > .card,
+.memory.page-shell .rows > .card,
+.devices.page-shell .rows > .card,
+.fleet.page-shell .rows > .card,
+.updates-page.page-shell .rows > .card,
+.automations.page-shell .rows > .card {
   align-self: stretch;
   width: 100%;
   box-sizing: border-box;
+}
+
+.history.page-shell .rows > .card {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.history.page-shell .rows > .card .chat-row-head {
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.history.page-shell .rows > .card .chat-open {
+  flex: 1 1 auto;
+  text-align: left;
+  justify-content: flex-start;
 }
 
 .marketplace.page-shell .rows > .card .card-buttons {
