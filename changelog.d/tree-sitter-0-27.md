@@ -1,0 +1,1 @@
+- Dependencies: bump tree-sitter to 0.27.2 and the Go/JavaScript/Python grammars to 0.25.0 (Rust/TypeScript grammars still load under 0.27).
