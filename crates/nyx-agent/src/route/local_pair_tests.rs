@@ -521,3 +521,43 @@ fn dropping_the_worker_frees_its_room() {
     assert_eq!(f.host.freed(), 1);
     assert_eq!(rows(), Vec::<String>::new());
 }
+
+#[test]
+fn ac3_negative_verdict_disables_the_pair() {
+    let _one = one_at_a_time();
+    let f = fakes(Duration::ZERO);
+    let _host = HostGuard::install(f.host.clone());
+    assert!(matches!(helper_pick(SMALL), Pick::Worker(_)));
+    assert_eq!(apply_verdict(false), Some(Split::BenchOff));
+    assert_eq!(worker_name(), None);
+    let lines = rows();
+    assert!(
+        lines.iter().any(|l| l.contains("didn't help") || l.contains("BenchOff") || l.contains("pair speed test")),
+        "{lines:?}"
+    );
+    // A negative standing verdict also blocks a fresh start via the host path
+    // when files are present; here apply_verdict already role-splits.
+    assert!(matches!(helper_pick(SMALL), Pick::Orchestrator(_)));
+}
+
+#[test]
+fn ac4_planner_and_bench_reasons_appear_in_running_model_rows() {
+    let _one = one_at_a_time();
+    let f = fakes(Duration::ZERO);
+    let _host = HostGuard::install(f.host.clone());
+    note_plan(
+        "Pair fit: Small Worker 3B beside the main model with 21 expert layers in RAM (4096 + 2048 + 1024 MB margin ≤ 16384 MB VRAM; KV q8 keys, q8 values, q8 keys, q8 values).",
+    );
+    note_bench(
+        "Worker Small Worker 3B: kept (pass 100% vs single 100%, wall 1.4× faster).",
+    );
+    let lines = rows();
+    assert!(
+        lines.iter().any(|l| l.contains("Pair fit:")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("kept") && l.contains("wall")),
+        "{lines:?}"
+    );
+}

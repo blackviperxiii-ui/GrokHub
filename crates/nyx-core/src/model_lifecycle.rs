@@ -387,6 +387,7 @@ fn prune_refs(config_dir: &Path, dir: &Path, id: Option<&str>, files: &[String])
         for name in [
             "autotune.json",
             "draft_bench.json",
+            "pair_bench.json",
             "bench_cache_v2.json",
             "bench_cache.json",
             "bench.json",
