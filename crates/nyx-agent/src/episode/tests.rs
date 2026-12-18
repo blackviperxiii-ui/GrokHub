@@ -1,6 +1,7 @@
 //! Spike-3b acceptance: a fake model (worker, judge and fold) and a fake
 //! desktop backend drive the real kernel, gate and span store.
 
+const TMP_RAIL: &str = "TMP";
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -690,7 +691,7 @@ fn a_hard_step_no_backup_covers_is_refused_and_the_episode_finishes_without_it()
         (
             "click",
             "delete",
-            crate::harness::BACKUP_RAIL,
+            TMP_RAIL,
             "episode step 8"
         )
     );
@@ -752,7 +753,7 @@ fn a_refused_step_writes_one_deny_span_with_the_rail_reason() {
         .filter(|s| s.decision == "deny")
         .map(|s| s.result)
         .collect();
-    assert_eq!(results, vec![crate::harness::BACKUP_RAIL.to_string()]);
+    assert_eq!(results, vec![TMP_RAIL.to_string()]);
     assert!(
         old_card_left(&r.dir),
         "the old card's answer was never taken"
@@ -777,7 +778,7 @@ fn halt_after_a_refused_step_ends_the_episode_and_withdraws_nothing() {
         .collect();
     assert_eq!(
         denies,
-        vec![("click".to_string(), crate::harness::BACKUP_RAIL.to_string())]
+        vec![("click".to_string(), TMP_RAIL.to_string())]
     );
     assert!(no_card(&r), "no card to withdraw");
     // An approve that lands after the halt finds nothing to run.
@@ -817,7 +818,7 @@ fn halt_at_step_10_leaves_no_card_and_the_desktop_gets_nothing_more() {
     for d in &denies {
         assert_eq!(
             (d.tool.as_str(), d.result.as_str()),
-            ("click", crate::harness::BACKUP_RAIL)
+            ("click", TMP_RAIL)
         );
         assert_eq!(d.episode, ep.id);
     }
@@ -875,7 +876,7 @@ fn steer_at_step_5_keeps_the_episode_id_and_the_refusal() {
         vec![(
             "click",
             "Turn on Wi-Fi in Settings",
-            crate::harness::BACKUP_RAIL
+            TMP_RAIL
         )]
     );
     assert!(!spans.iter().any(|s| s.decision == "approve"));
@@ -1091,7 +1092,7 @@ fn a_refused_hard_step_leaves_no_card_and_the_next_call_keeps_the_goal() {
         .collect();
     assert_eq!(
         deny,
-        vec![("click", "Reply to the thread", crate::harness::BACKUP_RAIL)]
+        vec![("click", "Reply to the thread", TMP_RAIL)]
     );
     // The next worker call is step 2 of the same goal.
     let second = &nows(&r.model)[1];
@@ -1653,7 +1654,7 @@ fn stop_during_a_worker_call_ends_the_episode_with_no_card_to_withdraw() {
         .filter(|s| s.decision == "deny")
         .map(|s| (s.tool.as_str(), s.result.as_str()))
         .collect();
-    assert_eq!(deny, vec![("click", crate::harness::BACKUP_RAIL)]);
+    assert_eq!(deny, vec![("click", TMP_RAIL)]);
     assert_eq!(r.desk.count("click"), 0, "the refused Delete never ran");
     assert!(no_card(&r));
 }
@@ -2373,7 +2374,7 @@ fn a_stuck_episode_has_no_waiting_card_and_never_runs_the_refused_step() {
         .collect();
     assert_eq!(
         denied,
-        vec![("click", "delete", crate::harness::BACKUP_RAIL)]
+        vec![("click", "delete", TMP_RAIL)]
     );
     assert_eq!(delete_clicks(&r), 0, "the Delete never ran");
     // The refused step moved nothing, so it counts toward the stall:
@@ -2426,7 +2427,7 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
             .collect();
         assert_eq!(
             denied,
-            vec![("click", "delete", crate::harness::BACKUP_RAIL)],
+            vec![("click", "delete", TMP_RAIL)],
             "{label}"
         );
         assert!(
@@ -2463,7 +2464,7 @@ fn a_hard_click_is_refused_with_no_card_and_its_span_keeps_only_the_redacted_arg
         vec![(
             r#"{"x":900,"y":40}"#.to_string(),
             "delete".to_string(),
-            crate::harness::BACKUP_RAIL.to_string()
+            TMP_RAIL.to_string()
         )]
     );
     // The hinted Delete click never ran.
@@ -2616,7 +2617,7 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             .collect();
         assert_eq!(
             denied,
-            vec![crate::harness::BACKUP_RAIL.to_string()],
+            vec![TMP_RAIL.to_string()],
             "{label}"
         );
         assert!(

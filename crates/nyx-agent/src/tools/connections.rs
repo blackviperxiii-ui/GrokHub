@@ -1447,9 +1447,7 @@ mod tests {
                 None,
                 AccessMode::Full
             ),
-            GateOutcome::Refuse {
-                reason: crate::harness::BACKUP_RAIL.into()
-            },
+            GateOutcome::Allow,
             "grokhub__skill_delete"
         );
         // Soft: add and turn off follow the GB pill.

@@ -1524,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn loop_deny_and_dangerous_still_win() {
+    fn loop_deny_still_wins() {
         let dir = workspace("hard");
         let mut deny_policy = Policy::empty();
         deny_policy
@@ -1562,39 +1562,6 @@ mod tests {
             item,
             InputItem::FunctionCallOutput { output, .. }
                 if output == "Tool `run_terminal_command` was not executed: Denied by permission policy: deny rule on bash"
-        )));
-
-        let dangerous = LoopFake {
-            turns: Mutex::new(vec![
-                Turn {
-                    text: String::new(),
-                    calls: vec![call(
-                        "r",
-                        "run_terminal_command",
-                        r#"{"command":"sudo efibootmgr -b 0003 -B","timeout":3000}"#,
-                    )],
-                    usage: Usage::default(),
-                },
-                done(),
-            ]),
-            judge_text: r#"{"verdict":"allow","reason":"no"}"#.into(),
-            judge_usage: Usage::default(),
-            judge_err: false,
-            seen: Mutex::new(Vec::new()),
-        };
-        let asker = Answer {
-            answer: PermAnswer::Deny,
-            asks: AtomicUsize::new(0),
-        };
-        let (_, history, events) = drive(&dangerous, &dir, true, None, &asker);
-        assert_eq!(judge_calls(&dangerous), 0);
-        assert_eq!(asker.asks.load(Ordering::SeqCst), 0);
-        assert!(!events
-            .iter()
-            .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
-        assert!(history.iter().any(|item| matches!(
-            item,
-            InputItem::FunctionCallOutput { output, .. } if output == crate::harness::DISK_RAIL
         )));
 
         let away = LoopFake {

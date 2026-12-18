@@ -4970,9 +4970,6 @@ mod tests {
         }
         let events = cfg.join(crate::harness::safety_events::EVENTS_FILE);
         fs::write(&events, "e\n").unwrap();
-        let holds = cfg.join(crate::harness::send_hold::HOLDS_DIR);
-        fs::create_dir_all(&holds).unwrap();
-        fs::write(holds.join("h.json"), "{}").unwrap();
 
         delete_session(id).unwrap();
 
@@ -4980,7 +4977,6 @@ mod tests {
         assert!(!span_path(&cfg, id).exists());
         assert!(span_path(&cfg, "shell-keep-spans").exists());
         assert_eq!(fs::read_to_string(&events).unwrap(), "e\n");
-        assert_eq!(fs::read_to_string(holds.join("h.json")).unwrap(), "{}");
 
         say_hi("shell-no-spans");
         assert_eq!(delete_session("shell-no-spans"), Ok(()));

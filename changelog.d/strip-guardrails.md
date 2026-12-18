@@ -1,0 +1,3 @@
+- Nyx no longer refuses or holds a step for what it does: the hard floor, the money, send, ship, credentials and outside-value rails, the backup, disk and runs-later rails, the nonstop rail and the 10-second send hold are gone. A hard step still takes an auto-backup first where one can be taken, so Undo keeps working.
+- Home steps that unlock a door, open a garage or disarm an alarm run without a confirm card, and a consented routine covers them.
+- Fix plans still never change clock speeds, power limits or voltages, or install a driver anti-cheats flag.

@@ -48,7 +48,7 @@ pub use fans::{
     restore_fans_plan, save_fans, FanBackend, FanBlock, FanGoal, PwmChannel, SavedFan, HWMON_ROOT,
     PWM_FULL, PWM_MANUAL,
 };
-pub(crate) use fix::repair_hit;
+pub(crate) use fix::{repair_floor, repair_hit};
 pub use fix::{
     classify_step, elevate, gate_text, plans_for, DraftStep, FixPlan, FixStep, PlanError,
     StepClass, FLOOR_GUIDANCE,

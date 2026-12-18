@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::harness::{self, classify, GateOutcome, HardClass, HardFloor, HardHit};
+use crate::harness::{self, classify, GateOutcome, HardClass, HardHit};
 
 use super::interpret::{Finding, Severity};
 use super::probes::{Os, PackageManager, ProbeId};
@@ -99,7 +99,7 @@ impl FixStep {
 }
 
 /// What a hard-floor step's card says instead of an Apply button.
-pub const FLOOR_GUIDANCE: &str = "I won't do this step: it can erase a disk or stop your computer from starting, and it can't be undone. If you really need it, get help from someone you trust or follow your system's manual.";
+pub const FLOOR_GUIDANCE: &str = "I won't do this step: it changes clock speeds, power limits or voltages, or installs a driver anti-cheats flag. If you really need it, do it yourself in the vendor's own tool.";
 
 /// A fix for one finding: plain words for the card, then the steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,12 +215,14 @@ impl FixPlan {
 
 /// Classify one step through the gate (`Step::Repair`).
 pub fn classify_step(command: &str, touches: &[PathBuf]) -> StepClass {
+    if repair_floor(command).is_some() {
+        return StepClass::HardFloor;
+    }
     match harness::decide(harness::Step::Repair {
         command: &gate_text(command, touches),
     }) {
-        GateOutcome::Refuse { .. } | GateOutcome::Park { .. } => StepClass::HardFloor,
         GateOutcome::AutoBackup { class, .. } => StepClass::Hard(class),
-        GateOutcome::Allow => StepClass::Soft,
+        _ => StepClass::Soft,
     }
 }
 
@@ -235,27 +237,24 @@ pub fn gate_text(command: &str, touches: &[PathBuf]) -> String {
     text
 }
 
-/// `harness::decide` for `Step::Repair`: the shell floor and hard class first,
-/// then the repair floor, then the repair table. Floor wins.
+/// `harness::decide` for `Step::Repair`: the shell's hard class, then the
+/// repair table.
 pub(crate) fn repair_hit(command: &str) -> HardHit {
     let shell = serde_json::json!({ "command": command }).to_string();
     let base = classify("run_terminal_command", &shell);
-    if let HardHit::Floor(_) = base {
-        return base;
-    }
-    let words = words(command);
-    if let Some(reason) = repair_floor(&words) {
-        return HardHit::Floor(HardFloor {
-            reason: reason.into(),
-        });
-    }
     if let HardHit::Class(_) = base {
         return base;
     }
-    match repair_class(&words, command) {
+    match repair_class(&words(command), command) {
         Some(class) => HardHit::Class(class),
         None => HardHit::None,
     }
+}
+
+/// The one thing a fix never does in the app: clock speeds, power limits,
+/// undervolts, or a driver anti-cheats flag.
+pub(crate) fn repair_floor(command: &str) -> Option<&'static str> {
+    clock_or_driver_floor(&words(command))
 }
 
 /// Lowercase words with quotes, commas and shell separators taken out and
@@ -284,17 +283,6 @@ fn has_seq(words: &[String], seq: &[&str]) -> bool {
         })
     })
 }
-
-/// Never in-app, on top of the shell floor (`mkfs`, `dd` to a disk, `rm -rf /`).
-const REPAIR_FLOOR: &[(&[&str], &str)] = &[
-    (&["format-volume"], "hard floor: format a drive"),
-    (&["clear-disk"], "hard floor: wipe a disk"),
-    (&["initialize-disk"], "hard floor: wipe a disk"),
-    (&["wipefs"], "hard floor: wipe a disk"),
-    (&["blkdiscard"], "hard floor: wipe a disk"),
-    (&["shred", "/dev/*"], "hard floor: wipe a disk"),
-    (&["diskpart"], "hard floor: disk partitioning"),
-];
 
 /// Clock speeds, power limits and undervolts: never, in any fix.
 const CLOCK_FLOOR: &str = "hard floor: clock speeds";
@@ -361,20 +349,6 @@ fn clock_or_driver_floor(words: &[String]) -> Option<&'static str> {
         .iter()
         .any(|w| FLAGGED_DRIVERS.iter().any(|d| w.contains(d)))
         .then_some("hard floor: a driver that anti-cheats flag")
-}
-
-fn repair_floor(words: &[String]) -> Option<&'static str> {
-    if let Some((_, why)) = REPAIR_FLOOR.iter().find(|(seq, _)| has_seq(words, seq)) {
-        return Some(why);
-    }
-    if let Some(why) = clock_or_driver_floor(words) {
-        return Some(why);
-    }
-    // `format C:` (cmd's format, not PowerShell's Format-Table and friends).
-    let drive = words
-        .windows(2)
-        .any(|w| w[0] == "format" && w[1].len() == 2 && w[1].ends_with(':'));
-    drive.then_some("hard floor: format a drive")
 }
 
 /// Package removal and cleaning that deletes files.

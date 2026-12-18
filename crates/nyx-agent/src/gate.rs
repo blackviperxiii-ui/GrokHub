@@ -1,7 +1,7 @@
 //! Permission gate v0. A soft step runs when someone is here, in Auto and
-//! Always alike; nothing asks. The hard floor and rails, Deny rules, Plan/btw
-//! read-only and safety refusals stay. With nobody here, Auto refuses a soft
-//! step so auto-review can judge it, and Always runs it.
+//! Always alike; nothing asks. Your own Deny rules and Plan/btw read-only
+//! stay. With nobody here, Auto refuses a soft step so auto-review can judge
+//! it, and Always runs it.
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -467,7 +467,7 @@ pub(crate) fn decide_in(
             Some(_) => {}
         }
     }
-    // Order 0.095: drawing never asks. Deny rules and hard classes still stop it.
+    // Order 0.095: drawing never asks. Deny rules still stop it.
     if matches!(name, "image_generate" | "image_edit") {
         return Decision::Run;
     }
@@ -505,7 +505,7 @@ pub fn decide_with(
 /// What a step is, whoever is here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
-    /// The hard floor, a rail, a Deny rule or the phase refuses it.
+    /// A Deny rule or the phase refuses it.
     Refused(String),
     /// It runs on a rule of its own: a read, an allow rule or grant, a
     /// latched Always.
@@ -529,17 +529,6 @@ pub fn class_of(
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
 ) -> Class {
-    // Physical access asks inside the tool; routines and auto-review never
-    // pre-consent to it.
-    if crate::harness::hard_class(name, arguments)
-        == Some(crate::harness::HardClass::PhysicalAccess)
-    {
-        return Class::Refused(format!(
-            "hard-class {}: {} — asks the person in the tool; routines cannot pre-consent",
-            crate::harness::HardClass::PhysicalAccess.as_str(),
-            crate::harness::HardClass::PhysicalAccess.label()
-        ));
-    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,
@@ -585,12 +574,10 @@ fn decide_with_in(
     strict: bool,
 ) -> Decision {
     let _lap = crate::timing::lap("harness:gate_decide_with");
-    // Harness kernel: hard floor + hard class before soft Always / MCP / policy.
-    // Access is applied by the cabin when building Gate (Readonly ⇒ desktop=false).
-    // The hard floor reads a shell command's relative words from the
-    // workspace the shell tool runs it in.
-    let step = crate::harness::Step::Tool { name, arguments };
-    let outcome = nyx_core::host_safety::in_workspace(workspace, || crate::harness::decide(step));
+    // Harness kernel: the hard class picks an auto-backup before soft Always /
+    // MCP / policy. Access is applied by the cabin when building Gate
+    // (Readonly ⇒ desktop=false).
+    let outcome = crate::harness::decide(crate::harness::Step::Tool { name, arguments });
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
             return Decision::Refuse(reason);
@@ -1052,7 +1039,7 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+            Decision::Run
         );
         // A connector's delete has no rail and nothing can back it up: the
         // backup rail refuses it. Nothing asks.
@@ -1066,12 +1053,12 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
+            Decision::Run
         );
         let away = gate(PermMode::Always, false, false, true);
         assert_eq!(
             decide_with(&away, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+            Decision::Run
         );
         // Soft write under Always still runs: the gate only tightens hard class.
         assert_eq!(
@@ -1098,7 +1085,7 @@ mod tests {
         let always = gate(PermMode::Always, false, true, true);
         assert_eq!(
             decide_with(&always, "hard_send_stub", "{}", true, None, Path::new("."), None),
-            Decision::Refuse("send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into())
+            Decision::Run
         );
         assert_eq!(
             decide_with(
@@ -1110,36 +1097,9 @@ mod tests {
                 Path::new("."),
                 None
             ),
-            Decision::Refuse(crate::harness::BACKUP_RAIL.into())
-        );
-        assert_eq!(
-            decide_with(
-                &always,
-                "run_terminal_command",
-                r#"{"command":"rm -rf /"}"#,
-                true,
-                None,
-                Path::new("."),
-                None,
-            ),
-            Decision::Refuse("hard floor: rm -rf /".into())
+            Decision::Run
         );
         crate::route::refusal_retry::release("gate-refusal-local");
-    }
-
-    #[test]
-    fn hard_floor_refuses_without_ask() {
-        let always = gate(PermMode::Always, false, true, true);
-        let d = decide_with(
-            &always,
-            "run_terminal_command",
-            r#"{"command":"rm -rf /"}"#,
-            true,
-            None,
-            Path::new("."),
-            None,
-        );
-        assert_eq!(d, Decision::Refuse("hard floor: rm -rf /".into()));
     }
 
     fn note(id: &str, answer: PermAnswer) -> PermitNote {
@@ -1226,7 +1186,7 @@ mod tests {
                     Path::new("."),
                     None
                 ),
-                Decision::Refuse(crate::harness::BACKUP_RAIL.into())
+                Decision::Run
             );
         }
     }

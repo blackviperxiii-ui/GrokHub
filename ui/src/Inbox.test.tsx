@@ -25,14 +25,6 @@ const PERMISSION: Decision = {
   hard: false,
 };
 
-const UNSENT: Decision = {
-  id: "held-1",
-  kind: "unsent",
-  chatId: "chat-1",
-  what: "Not sent: Reply to Sam",
-  hard: false,
-};
-
 describe("Inbox", () => {
   beforeEach(() => {
     api.decisionInbox.mockReset().mockResolvedValue([]);
@@ -47,7 +39,7 @@ describe("Inbox", () => {
   });
 
   it("shows the needs-attention line and answers a row through its card's path", async () => {
-    api.decisionInbox.mockResolvedValue([PERMISSION, UNSENT]);
+    api.decisionInbox.mockResolvedValue([PERMISSION, { ...PERMISSION, id: "c2", what: "write: notes.md" }]);
     const onOpenChat = vi.fn();
     render(<Inbox onOpenChat={onOpenChat} />);
     expect(await screen.findByText("2 things need a decision")).toBeVisible();
@@ -55,13 +47,11 @@ describe("Inbox", () => {
     await userEvent.click(screen.getByRole("button", { name: /2 things need a decision/ }));
     expect(screen.getByText("run_command: cargo test")).toBeVisible();
     expect(screen.getAllByText("Port fix")).toHaveLength(2);
-    expect(screen.getByText("Not sent: Reply to Sam")).toBeVisible();
+    expect(screen.getByText("write: notes.md")).toBeVisible();
     // No Always anywhere in the inbox.
     expect(screen.queryByRole("button", { name: /always/i })).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await userEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
     await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "c1", "permission", true));
-    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    await waitFor(() => expect(api.answerInbox).toHaveBeenCalledWith("chat-1", "held-1", "unsent", true));
   });
 
   it("ignores double clicks on Approve while answering", async () => {

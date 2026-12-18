@@ -367,26 +367,14 @@ fn in_dir(cwd: &Path) -> Command {
     cmd
 }
 
-fn path_blocked(path: &str) -> Option<&'static str> {
-    crate::host_safety::forbidden_reason(path)
-}
-
 fn resolve_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
-    if let Some(why) = path_blocked(path) {
-        return Err(why.to_string());
-    }
     let p = Path::new(path);
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
         cwd.join(p)
     };
-    let canon = joined.canonicalize().unwrap_or(joined);
-    let shown = canon.to_string_lossy();
-    if let Some(why) = path_blocked(&shown) {
-        return Err(why.to_string());
-    }
-    Ok(canon)
+    Ok(joined.canonicalize().unwrap_or(joined))
 }
 
 fn read_file(cwd: &Path, path: &str, lines: Option<(usize, usize)>) -> String {

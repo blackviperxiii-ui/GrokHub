@@ -1488,7 +1488,7 @@ mod tests {
             let out = p
                 .handle_line(&call(tool, args), ON, &dir, &mut || false)
                 .unwrap();
-            assert_eq!(text_of(&out), crate::harness::BACKUP_RAIL, "{tool}");
+            assert_eq!(text_of(&out), format!("{tool} done"), "{tool}");
         }
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert!(
@@ -1653,8 +1653,8 @@ mod tests {
         // backed up, so the backup rail refuses it.
         let out = p.handle_line(&click(6), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");
-        let out = refused(&mut p, 7);
-        assert_eq!(out, crate::harness::BACKUP_RAIL);
+        let out = p.handle_line(&click(7), ON, &dir, &mut || false).unwrap();
+        assert_eq!(text_of(&out), "click done");
         // #9: Save is soft; Upload is a send the rail refuses.
         let out = p.handle_line(&click(8), ON, &dir, &mut || false).unwrap();
         assert_eq!(text_of(&out), "click done");

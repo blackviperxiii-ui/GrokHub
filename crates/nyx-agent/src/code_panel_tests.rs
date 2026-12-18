@@ -645,7 +645,7 @@ fn ac6_retention_limit_only_warns_and_never_auto_deletes_backups() {
 }
 
 #[test]
-fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_on() {
+fn ac7_nonstop_runs_deletes_pushes_and_risky_commands() {
     let _scope = TestSessionScope::enter();
     let root = scratch_dir("ac7-hard-and-dangerous");
     let cfg = root.join("config");
@@ -663,7 +663,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
     .unwrap();
     bind_session("code-chat-ac7", &cfg, Some(&ws));
 
-    // Hard-class delete (`rm`) is still refused even if base were Run.
+    // A delete (`rm`) runs on nonstop like any step.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -673,9 +673,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Hard-class ship (`git push`) is still refused.
+    // A push runs too.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -685,9 +685,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Dangerous command (`chmod 777`) is still refused under Allow always + both toggles on.
+    // `chmod 777` runs under Allow always with both toggles on.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -697,9 +697,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Dangerous subshell (`sh -c ...`) is still refused under Allow always + both toggles on.
+    // A subshell (`sh -c ...`) runs too.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -709,7 +709,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
     // Non-hard, non-dangerous risky action (e.g. `npm install`) continues as Run under Allow always.
     assert_eq!(

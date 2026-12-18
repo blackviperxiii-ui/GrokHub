@@ -92,13 +92,12 @@ pub fn answer_span(key: &str, decision: &str, access: AccessMode) -> Span {
     )
 }
 
-/// The harness class of a step: `send`, `delete`, …, `floor`, or `None`
+/// The harness class of a step: `send`, `delete`, …, or `None`
 /// when it is soft. Same `classify` the gate runs.
 pub fn step_class(tool: &str, arguments: &str) -> Option<String> {
     match classify(tool, arguments) {
         HardHit::None => None,
         HardHit::Class(class) => Some(class.as_str().into()),
-        HardHit::Floor(_) => Some("floor".into()),
     }
 }
 

@@ -40,7 +40,8 @@ fn file_for(config_dir: &Path, id: &str) -> PathBuf {
     playbooks_dir(config_dir).join(format!("{id}.toml"))
 }
 
-/// The hard-class lock: no step may run a hard-floor command, and a step that
+/// The hard-class lock: no step may change clocks or install a driver
+/// anti-cheats flag, and a step that
 /// runs a hard-class one must be risky. Commands go through the repair rules
 /// too, so clearing caches or removing packages counts the way a repair fix
 /// does. A probe step must name a repair probe for every OS the playbook
@@ -53,18 +54,17 @@ pub fn lock_check(p: &Playbook) -> Result<(), String> {
         if step.run.trim().is_empty() {
             continue;
         }
+        if let Some(reason) = crate::repair::repair_floor(&step.run) {
+            return Err(format!(
+                "step \"{}\" runs a command {product} never runs ({reason})",
+                step.name,
+                product = nyx_core::brand::product_name()
+            ));
+        }
         match repair_hit(&step.run) {
-            HardHit::Floor(f) => {
-                return Err(format!(
-                    "step \"{}\" runs a command {product} never runs ({})",
-                    step.name,
-                    f.reason,
-                    product = nyx_core::brand::product_name()
-                ));
-            }
             HardHit::Class(c) if step.tier_in(phase) != Tier::Risky => {
                 return Err(format!(
-                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
+                    "step \"{}\" is a hard-class action ({}) and must be marked risky; it runs behind its auto-backup",
                     step.name,
                     c.label()
                 ));
@@ -309,7 +309,7 @@ mod tests {
         );
         assert_eq!(
             parse(&with_step("safe", "rm -rf ~/Downloads/old")).unwrap_err(),
-            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
+            "step \"Do it\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup"
         );
         // Risky is allowed: it still asks.
         assert_eq!(
@@ -965,7 +965,6 @@ mod tests {
         match repair_hit(run) {
             HardHit::None => "none".into(),
             HardHit::Class(c) => c.label().into(),
-            HardHit::Floor(f) => f.reason,
         }
     }
 
@@ -975,7 +974,7 @@ mod tests {
         let safe_clean = linux.replacen("name = \"Re-check with the same probe\"", "name = \"Re-check with the same probe\"\n\n[[phase.step]]\nname = \"Free space\"\nrun = \"sudo paccache -rk1\"", 1);
         assert_eq!(
             parse(&safe_clean).unwrap_err(),
-            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it runs behind its rail or not at all"
+            "step \"Free space\" is a hard-class action (Delete) and must be marked risky; it runs behind its auto-backup"
         );
         let mkfs = linux.replacen(
             "run = \"sudo pacman -Syu --noconfirm\"",

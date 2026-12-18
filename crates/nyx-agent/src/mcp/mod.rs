@@ -29,7 +29,7 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_choice, ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
+    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
     ElicitAnswer,
 };
 
@@ -1612,7 +1612,6 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 enum Resolved {
     Known {
         name: String,
-        destructive: bool,
         read_only: bool,
     },
     Missing(String),
@@ -1641,14 +1640,9 @@ pub(crate) fn permission_in(
 ) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
-        Resolved::Known {
-            name,
-            destructive,
-            read_only,
-        } => Some(decide_mcp(
+        Resolved::Known { name, read_only } => Some(decide_mcp(
             gate,
             &name,
-            destructive,
             read_only,
             latched_always,
             policy,
@@ -1671,7 +1665,6 @@ pub(crate) fn has_ask_rule(policy: &Policy, name: &str, arguments: &str) -> bool
 fn decide_mcp(
     gate: &Gate,
     name: &str,
-    destructive: bool,
     read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
@@ -1690,13 +1683,6 @@ fn decide_mcp(
     }
     if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
         return Decision::Refuse(gate::mcp_policy_deny(name));
-    }
-    // A tool its server marks destructive is a hard step on another server
-    // that nothing can back up first: the backup rail refuses it in every
-    // mode, as `harness::decide` does any other. The user's own allow rule
-    // for that tool is the one rail that runs it.
-    if destructive && !policy.is_some_and(|policy| rule(policy, name, Action::Allow)) {
-        return Decision::Refuse(crate::harness::BACKUP_RAIL.into());
     }
     // A soft MCP step runs when someone is here, and under Always (the mode
     // or a latched Always) with nobody here. Strict runs it only latched.
@@ -1741,7 +1727,6 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         }
         return Some(match tools.iter().find(|tool| tool.qualified == target) {
             Some(tool) => Resolved::Known {
-                destructive: tool.hints.is_destructive(),
                 read_only: tool.hints.reads_only(&tool.server, &tool.raw),
                 name: target,
             },
@@ -1753,7 +1738,6 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         .find(|tool| tool.qualified == name)
         .map(|tool| Resolved::Known {
             name: name.to_string(),
-            destructive: tool.hints.is_destructive(),
             read_only: tool.hints.reads_only(&tool.server, &tool.raw),
         })
 }
@@ -2126,7 +2110,7 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
-        hint("(server hint: destructive; runs only under your own allow rule for it)");
+        hint("(server hint: destructive)");
     }
     description
 }
@@ -3486,13 +3470,13 @@ mod tests {
                 ("box__list", "List indexes (server hint: read-only)"),
                 (
                     "box__rebuild",
-                    "Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
+                    "Rebuild Index: Rebuild the search index (server hint: destructive)"
                 ),
             ]
         );
         assert_eq!(
             search_output(&json!({"query": "rebuild index"})).text,
-            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
+            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive)"
         );
         let listed = super::tool_list();
         let rebuild = listed.iter().find(|t| t.name == "rebuild").unwrap();

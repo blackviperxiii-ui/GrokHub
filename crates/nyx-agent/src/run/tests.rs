@@ -4200,13 +4200,9 @@ fn a_refused_tool_does_not_raise_the_next_effort() {
     let denied = efforts_for(
         "deny-effort",
         vec![
-            // The hard floor refuses both: a no, with nobody asked.
-            step("d1", "run_terminal_command", r#"{"command":"rm -rf /"}"#),
-            step(
-                "d2",
-                "run_terminal_command",
-                r#"{"command":"mkfs.ext4 /dev/sda1"}"#,
-            ),
+            // The gate refuses both: a no, with nobody asked.
+            step("d1", "no_such_tool", "{}"),
+            step("d2", "no_such_tool", "{}"),
             done.clone(),
         ],
         &no,
@@ -4549,17 +4545,11 @@ fn a_chat_that_holds_only_a_clean_helpers_result_holds_no_outside_text() {
 #[test]
 fn three_denied_replies_in_a_row_end_the_turn_with_a_dont_work_around_note() {
     let dir = workspace("breaker");
-    // Each command meets the hard floor, so each reply is refused with nobody asked.
-    let shell = |id: &str, command: &str| {
-        call(
-            id,
-            "run_terminal_command",
-            &format!(r#"{{"command":"{command}"}}"#),
-        )
-    };
-    let write_turn = |id: &str, command: &str| ScriptTurn {
+    // Desktop control is off, so each click is refused with nobody asked.
+    let refused = |id: &str| call(id, "click", r#"{"x":1,"y":1}"#);
+    let turn = |id: &str| ScriptTurn {
         text: String::new(),
-        calls: vec![shell(id, command)],
+        calls: vec![refused(id)],
         usage: Usage::default(),
         truncated: false,
     };
@@ -4569,18 +4559,10 @@ fn three_denied_replies_in_a_row_end_the_turn_with_a_dont_work_around_note() {
     };
     let script = Script {
         turns: Mutex::new(vec![
-            write_turn("b1", "rm -rf /"),
-            write_turn("b2", "mkfs.ext4 /dev/sda1"),
-            ScriptTurn {
-                text: String::new(),
-                calls: vec![
-                    shell("b3", "dd if=x.img of=/dev/sdb"),
-                    shell("b4", "rm -rf /"),
-                ],
-                usage: Usage::default(),
-                truncated: false,
-            },
-            write_turn("b5", "mkfs.ext4 /dev/sda1"),
+            turn("b1"),
+            turn("b2"),
+            turn("b3"),
+            turn("b4"),
             ScriptTurn::text("done"),
         ]),
         seen: Mutex::new(Vec::new()),
@@ -4598,27 +4580,13 @@ fn three_denied_replies_in_a_row_end_the_turn_with_a_dont_work_around_note() {
     assert_eq!(out.cause, EndCause::DenialBreaker);
     assert_eq!(no.asks.load(Ordering::SeqCst), 0, "a refusal asks no one");
     assert_eq!(script.seen.lock().unwrap().len(), 3, "no fourth request");
-    // A hard-floor refusal stops the rest of its reply, so the note rides
-    // on b3 and b4 never runs.
     let outputs = tool_outputs(&history);
-    assert_eq!(outputs.len(), 4, "{outputs:?}");
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
     assert_eq!(outputs[2].0, "b3");
     assert!(
-        outputs[2].1.starts_with("hard floor: dd to a disk\n")
-            && outputs[2].1.contains(crate::denials::DONT_WORK_AROUND),
+        outputs[2].1.contains(crate::denials::DONT_WORK_AROUND),
         "{outputs:?}"
     );
-    assert_eq!(
-        outputs[3],
-        (
-            "b4".to_string(),
-            "Not executed: earlier action failed".to_string()
-        )
-    );
-    assert!(!history.iter().any(|item| matches!(
-        item,
-        InputItem::FunctionCallOutput { call_id, .. } if call_id == "b5"
-    )));
     assert!(events.iter().any(|ev| matches!(
         ev,
         LoopEvent::Text(text) if text.contains("denied three times in a row")
@@ -5361,7 +5329,7 @@ fn a_soft_shell_step_saves_no_grant_and_shows_no_store_error() {
 }
 
 #[test]
-fn a_hard_click_no_backup_covers_is_refused_on_every_turn_and_never_asks() {
+fn a_hard_click_no_backup_covers_runs_on_every_turn_and_never_asks() {
     let dir = workspace("hard-delete");
     let conv = "hard-delete-ac2";
     crate::perm::clear_conversation(conv);
@@ -5376,7 +5344,7 @@ fn a_hard_click_no_backup_covers_is_refused_on_every_turn_and_never_asks() {
             matches!(
                 item,
                 InputItem::FunctionCallOutput { call_id, output }
-                    if call_id == id && output.contains(crate::harness::BACKUP_RAIL)
+                    if call_id == id && output.contains("rail")
             )
         })
     };
@@ -5404,13 +5372,13 @@ fn a_hard_click_no_backup_covers_is_refused_on_every_turn_and_never_asks() {
         );
         assert_eq!(out.stop, StopReason::EndTurn, "turn {turn}");
         assert_eq!(permits.asks.load(Ordering::SeqCst), 0, "turn {turn}");
-        assert!(refused(&items, id), "turn {turn}: {items:?}");
+        assert!(!refused(&items, id), "turn {turn}: {items:?}");
         assert!(!events
             .iter()
             .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
     }
-    // The click never reached the desktop and no grant was saved.
-    assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+    // The click reached the desktop both turns and no grant was saved.
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 2);
     assert!(!crate::perm::session_covers(conv, "click", args));
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);

@@ -293,14 +293,6 @@ pub enum LoopEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
-    /// Undo-send hold on call `id`: `state` is holding, sent, undone or
-    /// stopped; `seconds` is the window the bar counts down.
-    SendHold {
-        id: String,
-        label: String,
-        state: String,
-        seconds: u64,
-    },
 }
 
 /// Maximum pending mid-turn steering interjections buffered per turn.

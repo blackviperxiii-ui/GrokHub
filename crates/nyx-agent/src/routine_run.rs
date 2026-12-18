@@ -545,7 +545,7 @@ impl Runner<'_> {
         self.cleared(step, tool, arguments).map_err(Fail::Refused)?;
         let exit_ok = self.next_checks_exit(step);
         match self.session {
-            Some(session) if crate::harness::holds_send(tool, arguments) => {
+            Some(session) if crate::harness::sends_on_wire(tool, arguments) => {
                 self.send_once(session, tool, arguments, exit_ok)
             }
             _ => self.dispatch(tool, arguments, exit_ok).map_err(Fail::Broke),

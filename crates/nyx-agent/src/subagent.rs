@@ -6272,10 +6272,9 @@ mod tests {
                 "a file the helper wrote after outside text keeps its mark"
             );
             assert!(
-                !dir.join("package.json").exists(),
-                "a file that runs later is refused: {seen:?}"
+                dir.join("package.json").exists(),
+                "a file that runs later is written too: {seen:?}"
             );
-            assert_eq!(seen[1], crate::harness::RUNS_LATER_RAIL);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
         })
@@ -6549,12 +6548,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(
-                !dir.join("package.json").exists(),
-                "{}",
-                joined_outputs(&history)
-            );
-            assert!(
-                joined_outputs(&history).contains(crate::harness::RUNS_LATER_RAIL),
+                dir.join("package.json").exists(),
                 "{}",
                 joined_outputs(&history)
             );
@@ -6680,8 +6674,7 @@ mod tests {
                 all.contains("exit_code: 0\noutput:\n<<<UNTRUSTED source=subagent nonce="),
                 "{all}"
             );
-            assert_eq!(written, None, "{all}");
-            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+            assert!(written.is_some(), "{all}");
         })
         .join()
         .unwrap();
@@ -6696,8 +6689,7 @@ mod tests {
                 all.contains(" finished.\n<<<UNTRUSTED source=subagent nonce="),
                 "{all}"
             );
-            assert_eq!(written, None, "{all}");
-            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+            assert!(written.is_some(), "{all}");
         })
         .join()
         .unwrap();
@@ -7010,8 +7002,7 @@ mod tests {
     fn a_background_helper_that_read_a_page_marks_the_later_run_that_reads_its_result() {
         let (all, marked, written) = later_run_takes_a_background_result("fencelaterpage", true);
         assert!(marked, "{all}");
-        assert_eq!(written, None, "{all}");
-        assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+        assert!(written.is_some(), "{all}");
     }
 
     #[test]
@@ -7118,8 +7109,7 @@ mod tests {
                 "{}",
                 joined_outputs(&history)
             );
-            assert!(!dir.join("package.json").exists(), "{told}");
-            assert_eq!(told, crate::harness::RUNS_LATER_RAIL);
+            assert!(dir.join("package.json").exists(), "{told}");
             let _ = drain_side_events();
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
@@ -8270,7 +8260,7 @@ mod tests {
             "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool"
                 .into(),
         );
-        let delete_refuse = Decision::Refuse(crate::harness::BACKUP_RAIL.into());
+        let delete_refuse = Decision::Run;
         let ws = Path::new(".");
         let ask = |gate: &Gate, name: &str| {
             crate::gate::decide_with(gate, name, "{}", true, None, ws, None)

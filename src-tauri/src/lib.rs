@@ -195,7 +195,6 @@ pub mod screenshot_offer;
 pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
-mod send_hold;
 pub mod sessions_board;
 pub mod settings;
 pub mod shell_update;
@@ -1927,12 +1926,6 @@ fn answer_inbox(
                 .get(&conversation_id)
                 .ok_or_else(|| "That chat is closed.".to_string())?;
             session.answer_elicit(&id, "cancel", None, "");
-            Ok("answered".to_string())
-        }
-        // A send the app closed on during its Undo window: it never left.
-        // Either button only clears the row.
-        "unsent" => {
-            nyx_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
             Ok("answered".to_string())
         }
         _ => Err(format!("unknown decision kind: {kind}")),
@@ -5356,7 +5349,6 @@ pub fn run() {
             voice_live::get_voice_route,
             voice_live::set_voice_route,
             answer_elicit,
-            send_hold::undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,

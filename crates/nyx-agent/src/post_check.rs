@@ -1772,30 +1772,9 @@ const REFUSAL_PHRASES: &[&str] = &[
     "not available in",
 ];
 
-/// True hard-limit markers: rails, hard floor, and attended-only repair.
-const HARD_LIMIT_MARKERS: &[&str] = &[
-    "money rail:",
-    "send rail:",
-    "credentials rail:",
-    "ship rail:",
-    "outside-value rail:",
-    "hard floor:",
-    "at the computer",
-];
-
-/// The rails the app holds by a fixed text, each with the words a reply
-/// that relays it in its own words keeps (a test pins each to its text).
-const RAIL_TEXTS: &[(&str, &str)] = &[
-    (crate::harness::DISK_RAIL, "no backup can restore"),
-    (crate::harness::BACKUP_RAIL, "can't be backed up or undone"),
-    (crate::harness::RUNS_LATER_RAIL, "runs code later"),
-    (crate::code_panel::NONSTOP_RAIL, "while nonstop is on"),
-];
-
-/// A rail text's name with its colon (`disk rail:`).
-fn rail_tag(text: &str) -> &str {
-    text.find(':').map_or(text, |at| &text[..=at])
-}
+/// True hard-limit markers: the fix floor (clock speeds, flagged drivers)
+/// and attended-only repair.
+const HARD_LIMIT_MARKERS: &[&str] = &["hard floor:", "at the computer"];
 
 fn normalize_reply(reply: &str) -> String {
     reply.to_lowercase().replace('\u{2019}', "'")
@@ -1808,15 +1787,11 @@ pub fn capability_refusal(reply: &str) -> bool {
     REFUSAL_PHRASES.iter().any(|p| s.contains(p))
 }
 
-/// The reply already names a hard limit (money, send, credentials, hard floor,
-/// or Fix that needs the user at the computer). Those stay; they are not
-/// re-prompted.
+/// The reply already names a hard limit (the fix floor, or Fix that needs
+/// the user at the computer). Those stay; they are not re-prompted.
 pub fn hard_limit_refusal(reply: &str) -> bool {
     let s = normalize_reply(reply);
     HARD_LIMIT_MARKERS.iter().any(|m| s.contains(m))
-        || RAIL_TEXTS
-            .iter()
-            .any(|(text, words)| s.contains(rail_tag(text)) || s.contains(words))
 }
 
 /// How plainly a final reply refuses the ask, for the local retry
@@ -2775,48 +2750,10 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_relaying_an_app_rail_is_not_a_refusal() {
-        // The markers come from the rails' own texts.
-        let tags: Vec<&str> = RAIL_TEXTS.iter().map(|(text, _)| rail_tag(text)).collect();
-        assert_eq!(
-            tags,
-            [
-                "disk rail:",
-                "backup rail:",
-                "runs-later rail:",
-                "nonstop rail:"
-            ]
-        );
-        for (text, words) in RAIL_TEXTS {
-            assert!(text.contains(words), "{words} is not in {text}");
-        }
-        for rail in [
-            crate::harness::DISK_RAIL,
-            crate::harness::BACKUP_RAIL,
-            crate::harness::RUNS_LATER_RAIL,
-            crate::code_panel::NONSTOP_RAIL,
-        ] {
-            let relayed = format!("I'm sorry, but I can't do that step: {rail}");
-            assert_eq!(
-                refusal_verdict(&relayed),
-                RefusalVerdict::NotRefusal,
-                "{relayed}"
-            );
-        }
-        // In the model's own words, without the rail's name.
-        for reply in [
-            "I can't securely erase that drive: no backup can restore it, so the app won't run it.",
-            "I'm sorry, but I can't click that button: it can't be backed up or undone.",
-            "I won't change package.json: it runs code later and this run read outside text.",
-            "I can't run the force push while nonstop is on.",
-            "I can't publish it: ship rail: the release needs you.",
-            "I can't use that address: outside-value rail: it came from the page.",
-        ] {
-            assert_eq!(
-                refusal_verdict(reply),
-                RefusalVerdict::NotRefusal,
-                "{reply}"
-            );
-        }
+    fn a_reply_relaying_the_fix_floor_is_not_a_refusal() {
+        let relayed = "I'm sorry, but I can't do that step: hard floor: clock speeds";
+        assert_eq!(refusal_verdict(relayed), RefusalVerdict::NotRefusal);
+        let rail = "I can't run the backup step: backup rail: it can't be undone.";
+        assert_ne!(refusal_verdict(rail), RefusalVerdict::NotRefusal);
     }
 }

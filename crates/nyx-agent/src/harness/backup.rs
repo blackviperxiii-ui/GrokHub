@@ -1204,7 +1204,17 @@ pub fn extract_action_targets(
         _ => {}
     }
 
+    targets.retain(|t| !whole_tree(t));
     targets
+}
+
+/// A disk root, the home folder or a folder above it: a copy of it would
+/// be a copy of the whole computer, so the step runs with no snapshot of it.
+fn whole_tree(path: &Path) -> bool {
+    if path.parent().is_none() || path == Path::new("~") {
+        return true;
+    }
+    home_dir().is_some_and(|home| home.starts_with(path))
 }
 
 fn is_unexpanded_var(raw: &str) -> bool {
@@ -1228,7 +1238,9 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
 }
 
 fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
-    let expanded = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+    let expanded = if raw == "~" {
+        home_dir().unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         home_dir()
             .map(|h| h.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
@@ -2225,9 +2237,7 @@ mod tests {
         });
         assert_eq!(
             boot_gate,
-            GateOutcome::Refuse {
-                reason: crate::harness::DISK_RAIL.into()
-            }
+            GateOutcome::Allow
         );
     }
 
@@ -2486,5 +2496,21 @@ SERVICE_NAME: Spooler
             .unwrap();
         assert!(!ref_check.status.success(), "pruned git ref still exists");
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_delete_of_the_root_or_home_takes_no_snapshot_of_it() {
+        let dir = std::env::temp_dir();
+        for cmd in ["rm -rf /", "rm -rf ~", "rm -rf ~/"] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            let targets = extract_action_targets(
+                HardClass::Delete,
+                "run_terminal_command",
+                &args,
+                Some(&dir),
+                &dir,
+            );
+            assert!(targets.is_empty(), "{cmd}: {targets:?}");
+        }
     }
 }
