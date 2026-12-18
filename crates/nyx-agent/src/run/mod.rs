@@ -1019,3 +1019,5 @@ fn run_turn(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_error_span_tests;

@@ -3501,7 +3501,8 @@ impl DesktopOps for Spy {
                 image_data_url: Some("data:image/png;base64,YQ==".into()),
                 failed: false,
                 mcp_app: None,
-            }
+            ..Default::default()
+        }
         } else {
             ToolOutput::ok("ok")
         }

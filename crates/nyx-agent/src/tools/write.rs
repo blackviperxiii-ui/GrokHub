@@ -50,9 +50,9 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     crate::checkpoint::before_write(&path);
     let written = with_file_lock(&path, || {
         if super::seen::changed_on_disk(session, &path) {
-            return Err(super::seen::refusal(&raw));
+            return Err(WriteFail::Stale(super::seen::refusal(&raw)));
         }
-        let bytes = write_at(&path, &stored)?;
+        let bytes = write_at(&path, &stored).map_err(WriteFail::Other)?;
         super::seen::note(session, &path, stored.as_bytes());
         Ok(bytes)
     });
@@ -62,8 +62,18 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
             super::taint::after_write(workspace, &path, true);
             ToolOutput::ok(format!("wrote {bytes} bytes to {raw}{note}"))
         }
-        Err(err) => ToolOutput::err(err),
+        Err(WriteFail::Stale(err)) => ToolOutput::err_kind(
+            err,
+            super::ToolErrorKind::StaleOrConflict,
+            "Read the file again with read_file, then edit what is there now.",
+        ),
+        Err(WriteFail::Other(err)) => ToolOutput::err(err),
     }
+}
+
+enum WriteFail {
+    Stale(String),
+    Other(String),
 }
 
 fn path_arg(args: &Value) -> String {

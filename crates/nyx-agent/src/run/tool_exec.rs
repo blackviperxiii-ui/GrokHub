@@ -6,7 +6,8 @@ use std::path::Path;
 
 use crate::gate::{self, Decision, Gate};
 use crate::harness::safety_events;
-use crate::tools::{self, DesktopOps, ToolCtx, ToolOutput};
+use crate::harness::{append_span, AccessMode, Span};
+use crate::tools::{self, DesktopOps, ToolCtx, ToolErrorKind, ToolOutput};
 use crate::{ContentPart, FunctionCall, InputItem, Usage};
 
 use super::events::{
@@ -853,6 +854,7 @@ fn replay_result(conversation: &str, call: &FunctionCall) -> Option<ToolOutput> 
         image_data_url: held.image,
         failed: false,
         mcp_app: None,
+        ..Default::default()
     })
 }
 
@@ -1164,13 +1166,34 @@ fn note_tool(
     } else {
         Ok(dispatch_tool_call(input, gate, call, on_event))
     };
-    let (mut output, usage) = match dispatched {
+    let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
         Err(output) => {
             emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
             return (output, Usage::default());
         }
     };
+    // Structured kinds: write a span. A transient kind gets one backed-off
+    // retry; deterministic kinds are not repeated.
+    if let Some(kind) = output.error_kind {
+        note_tool_error_span(input.conversation_id, call, kind, false);
+        if !holds {
+            let first_kind = kind;
+            let (retried_out, did_retry) = tools::retry_transient_once(output, || {
+                let (retried, extra) = dispatch_tool_call(input, gate, call, on_event);
+                usage.add(&extra);
+                note_tool_error_span(
+                    input.conversation_id,
+                    call,
+                    retried.error_kind.unwrap_or(first_kind),
+                    true,
+                );
+                retried
+            });
+            let _ = did_retry;
+            output = retried_out;
+        }
+    }
     if let Some(clean) = crate::harness::scrub(&call.name, &call.arguments, &output.text) {
         output.text = clean;
     }
@@ -1552,6 +1575,32 @@ fn run_readonly_tool_batch(
     }
 
     ReadonlyBatchOutcome::Ran(calls.len())
+}
+
+/// Trail span for a structured tool failure. `retried` marks the second attempt
+/// after a transient backoff.
+fn note_tool_error_span(
+    session_id: &str,
+    call: &FunctionCall,
+    kind: ToolErrorKind,
+    retried: bool,
+) {
+    let result = if retried {
+        format!("failed:{}:retried", kind.as_str())
+    } else {
+        format!("failed:{}", kind.as_str())
+    };
+    let span = Span::soft_allow(
+        session_id,
+        &call.name,
+        &call.arguments,
+        &result,
+        kind.as_str(),
+        AccessMode::Supervised,
+        "native",
+    )
+    .on_path("E");
+    let _ = append_span(&crate::perm::config_dir(), &span);
 }
 
 fn dispatch_tool_call(

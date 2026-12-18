@@ -769,6 +769,11 @@ fn cut_middle(text: &str, saved: Option<&str>, max_chars: usize) -> String {
     )
 }
 
+#[cfg(test)]
+pub(super) fn finish_for_test(status: &str, raw: &[u8], failed: bool) -> ToolOutput {
+    finish(status, raw, failed)
+}
+
 fn finish(status: &str, raw: &[u8], failed: bool) -> ToolOutput {
     let text_raw = String::from_utf8_lossy(raw);
     // Cut later, in `run_adoptable`, where the whole text can be saved.
@@ -778,11 +783,56 @@ fn finish(status: &str, raw: &[u8], failed: bool) -> ToolOutput {
     } else {
         format!("{status}\n{body}")
     };
+    if failed {
+        if let Some((kind, hint)) = shell_error_kind(status, body) {
+            return ToolOutput::err_kind(text, kind, hint);
+        }
+    }
     ToolOutput {
         text,
         image_data_url: None,
         failed,
         mcp_app: None,
+        ..Default::default()
+    }
+}
+
+/// Exit 126/127/9009, a timeout, or shell "command not found" prose.
+fn shell_error_kind(status: &str, body: &str) -> Option<(super::ToolErrorKind, &'static str)> {
+    use super::ToolErrorKind;
+    if status.starts_with("timed out") {
+        return Some((
+            ToolErrorKind::Timeout,
+            "Raise the timeout or split the command.",
+        ));
+    }
+    let code = status
+        .strip_prefix("exit ")
+        .and_then(|code| code.trim().parse::<i64>().ok());
+    match code {
+        Some(127 | 9009) => Some((
+            ToolErrorKind::NotFound,
+            "Install the command or fix its path.",
+        )),
+        Some(126) => Some((
+            ToolErrorKind::Denied,
+            "Make the file executable or choose another command.",
+        )),
+        _ => {
+            const SIGNS: &[&str] = &[
+                "command not found",
+                "is not recognized as",
+                "CommandNotFoundException",
+                "ParserError",
+            ];
+            SIGNS
+                .iter()
+                .any(|sign| body.contains(sign))
+                .then_some((
+                    ToolErrorKind::NotFound,
+                    "Install the command or fix its path.",
+                ))
+        }
     }
 }
 

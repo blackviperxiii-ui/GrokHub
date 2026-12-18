@@ -376,7 +376,8 @@ impl DesktopOps for FakeDesk {
                 }),
                 failed: false,
                 mcp_app: None,
-            };
+            ..Default::default()
+        };
         }
         ToolOutput::ok(format!("{name} ok"))
     }
