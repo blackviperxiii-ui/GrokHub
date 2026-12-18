@@ -866,6 +866,9 @@ fn spawn_llama(
     let (mut args, use_router, embedding_model) = select_launch_args(
         binary, model, host, port, launch, bare_cpu, router_ok, &help,
     );
+    // Tool-call grammar needs --jinja; keep it only when this build lists it.
+    let options = super::local_flags::parse_options(&help);
+    super::local_worker::apply_tool_grammar(&mut args, &options);
     // A planned launch can save and restore its KV cache (see `local_kv`),
     // and a cold one wholly on the GPU with RAM short skips the page cache.
     if let Some(l) = launch {

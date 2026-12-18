@@ -64,6 +64,8 @@ pub enum Split {
     BenchOff,
     /// The fit planner refused the pair (dense spill or VRAM) — role split.
     RoleSplit(&'static str),
+    /// The order is too big for the small worker (size, writes, or rounds).
+    OrderTooBig,
 }
 
 impl Split {
@@ -82,8 +84,11 @@ impl Split {
                 "the pair speed test found the worker didn't help".to_string()
             }
             Self::RoleSplit(reason) => (*reason).to_string(),
+            Self::OrderTooBig => {
+                "the order is not size=small with at most one write and eight steps".to_string()
+            }
         };
-        let role = matches!(self, Self::RoleSplit(_));
+        let role = matches!(self, Self::RoleSplit(_) | Self::OrderTooBig);
         if role {
             format!(
                 "Worker model: off (role split), so helper steps run on the main model, because {why}."
@@ -224,6 +229,11 @@ pub fn pick(requested: Option<&str>) -> Pick {
     };
     if host.same(&loaded, model) {
         return Pick::Usual;
+    }
+    // A work order the small worker may not take runs on the orchestrator.
+    if super::live::worker_order_admits() == Some(false) {
+        split(Split::OrderTooBig);
+        return Pick::Orchestrator(loaded);
     }
     match worker_for(&*host, model) {
         Ok(rt) => Pick::Worker(Arc::new(Gated {
@@ -676,7 +686,9 @@ impl Host for Machine {
         } else {
             0
         };
-        let args = super::local_sidecar::llama_args_with_perf(&file, host, port, &perf);
+        let mut args = super::local_sidecar::llama_args_with_perf(&file, host, port, &perf);
+        let options = super::local_flags::engine_options(&binary);
+        super::local_worker::apply_tool_grammar(&mut args, &options);
         let mut cmd = nyx_core::proc_util::command(&binary);
         cmd.args(&args)
             .env("LLAMA_API_KEY", &token)

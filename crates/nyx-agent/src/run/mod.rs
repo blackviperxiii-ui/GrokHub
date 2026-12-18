@@ -107,6 +107,8 @@ pub enum EndCause {
     SchemaGaveUp,
     /// Two web searches in the turn came back empty.
     SearchGaveUp,
+    /// A local worker repeated the same failing tool call twice.
+    WorkerFailRepeat,
     /// A helper ran out of time.
     OutOfTime,
     Cancelled,
@@ -151,6 +153,7 @@ impl EndCause {
                 | Self::DenialBreaker
                 | Self::SchemaGaveUp
                 | Self::SearchGaveUp
+                | Self::WorkerFailRepeat
         )
     }
 
@@ -170,6 +173,7 @@ impl EndCause {
             Self::DenialBreaker => "denial_breaker",
             Self::SchemaGaveUp => "schema_gave_up",
             Self::SearchGaveUp => "search_gave_up",
+            Self::WorkerFailRepeat => "same_tool_failed_twice",
             Self::OutOfTime => "out_of_time",
             Self::Cancelled => "cancelled",
             Self::Halted => "halted",
@@ -193,6 +197,7 @@ impl EndCause {
             Self::DenialBreaker => "too many of its steps were denied",
             Self::SchemaGaveUp => "its tool calls stayed malformed",
             Self::SearchGaveUp => "its searches came back empty",
+            Self::WorkerFailRepeat => "the same tool call failed twice",
             Self::OutOfTime => "it ran out of time",
             Self::Cancelled => "it was cancelled",
             Self::Halted => "it was halted",

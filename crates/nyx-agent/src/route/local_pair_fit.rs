@@ -78,15 +78,18 @@ pub fn prefer_worker(meta: &GgufMeta) -> bool {
     hybrid && (PREFER_WORKER_B_MIN..=PREFER_WORKER_B_MAX).contains(&b)
 }
 
-fn worker_rank(meta: &GgufMeta) -> (u8, i64, u64) {
+fn worker_rank(cand: &WorkerCand) -> (u8, i64, u8, u64) {
+    let meta = &cand.meta;
     let preferred = prefer_worker(meta) as u8;
     let band = {
         let b = params_b(meta);
         let mid = 4.0;
         -((b - mid).abs() * 1000.0) as i64
     };
+    // Prefer Q8/Q6 when VRAM still fits (plan filters by GPU MB first).
+    let quant = super::local_worker::quant_pref(&file_name(&cand.file));
     // Prefer smaller file when tied.
-    (preferred, band, u64::MAX - meta.file_mb)
+    (preferred, band, quant, u64::MAX - meta.file_mb)
 }
 
 /// Launch args used only to size GPU/RAM need for the orchestrator.
@@ -241,7 +244,7 @@ pub fn plan(
         return Err(Decision::RoleSplit("no GPU memory to share between both models"));
     }
     let mut ranked: Vec<&WorkerCand> = workers.iter().collect();
-    ranked.sort_by_key(|a| std::cmp::Reverse(worker_rank(&a.meta)));
+    ranked.sort_by_key(|a| std::cmp::Reverse(worker_rank(a)));
 
     let mut last_dense = false;
     for w in ranked {

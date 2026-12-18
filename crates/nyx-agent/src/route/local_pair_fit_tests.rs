@@ -68,6 +68,38 @@ fn worker(id: &str, meta: GgufMeta) -> WorkerCand {
 }
 
 #[test]
+fn prefers_q8_worker_over_q4_when_both_fit() {
+    let orch = moe_a3b();
+    let q4 = {
+        let mut m = hybrid_4b();
+        m.file_mb = 2_450;
+        worker("qwen-4b-Q4_K_M", m)
+    };
+    let q8 = {
+        let mut m = hybrid_4b();
+        // Larger file, still under a 16 GB pair budget with MoE offload.
+        m.file_mb = 3_800;
+        WorkerCand {
+            id: "qwen-4b-Q8_0".into(),
+            file: PathBuf::from("/home/user/models/qwen-4b-Q8_0.gguf"),
+            meta: m,
+        }
+    };
+    let plan = plan(
+        &orch,
+        "moe-a3b.gguf",
+        16_384,
+        &[q4, q8],
+        16_384,
+        48_000,
+        "cuda:16gb",
+        &|_| None,
+    )
+    .expect("both quants should fit");
+    assert_eq!(plan.worker.id, "qwen-4b-Q8_0");
+}
+
+#[test]
 fn ac1_fake_16gb_moe_a3b_plus_4b_picks_pair_with_expert_offload() {
     let orch = moe_a3b();
     let workers = [worker("qwen-4b-hybrid", hybrid_4b())];

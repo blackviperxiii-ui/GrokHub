@@ -2226,18 +2226,28 @@ fn floored(effort: Option<String>) -> Option<String> {
 
 thread_local! {
     static HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, whether the helper's work order fits the local worker.
+    static WORKER_ADMITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Marks this thread's calls as a helper's (a subagent's) until dropped,
 /// so routing can keep helpers off a free route that is nearly spent.
 pub struct HelperScope {
     prev: bool,
+    prev_admits: Option<bool>,
 }
 
 impl HelperScope {
     pub fn enter() -> Self {
+        Self::enter_with(None)
+    }
+
+    /// `admits` is whether a work order may run on the local worker (`None`
+    /// when there is no order).
+    pub fn enter_with(admits: Option<bool>) -> Self {
         Self {
             prev: HELPER.with(|h| h.replace(true)),
+            prev_admits: WORKER_ADMITS.with(|a| a.replace(admits)),
         }
     }
 }
@@ -2245,12 +2255,18 @@ impl HelperScope {
 impl Drop for HelperScope {
     fn drop(&mut self) {
         HELPER.with(|h| h.set(self.prev));
+        WORKER_ADMITS.with(|a| a.set(self.prev_admits));
     }
 }
 
 /// This thread is running a helper's calls.
 pub fn in_helper() -> bool {
     HELPER.with(std::cell::Cell::get)
+}
+
+/// Whether the helper's order fits the local worker (`None` when unknown).
+pub fn worker_order_admits() -> Option<bool> {
+    WORKER_ADMITS.with(std::cell::Cell::get)
 }
 
 /// The model, effort and reason a step was sent with, for a helper's row.

@@ -747,7 +747,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         .and_then(|l| crate::route::local_swap::catalog_for(&l.model))
         .map(|m| m.id);
     let rung = spec.order.as_ref().map(crate::subagent_policy::Rung::start);
-    let worker = crate::subagent_policy::worker_model(
+    let mut worker = crate::subagent_policy::worker_model(
         &cfg_dir,
         &crate::subagent_policy::WorkerAsk {
             parent: call.model,
@@ -763,6 +763,19 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         &reg,
         &profiles,
     );
+    // Local pair: medium/large (or multi-write / long) orders run on the lead.
+    if let Some(order) = &spec.order {
+        if crate::route::local::is_local(call.model)
+            && crate::route::local::is_local(&worker.model)
+            && worker.model != call.model
+            && !crate::route::local_worker::admits(order)
+        {
+            worker = crate::subagent_policy::WorkerPick {
+                model: call.model.to_string(),
+                rule: "worker:order_orchestrator",
+            };
+        }
+    }
     crate::subagent_policy::log_worker(call.session, &worker);
     let child_model = worker.model;
     let id = match tasks.register_agent(
@@ -1195,6 +1208,24 @@ fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<
 /// rung fails too: the worker one effort up, then the lead's own model,
 /// effort and class. Each try is told what the last one failed, and their
 /// tokens add up.
+/// An order under a local-pair lead: one worker retry, then the orchestrator.
+fn local_pair_order(job: &ChildJob) -> bool {
+    job.order.is_some()
+        && job
+            .ladder
+            .as_ref()
+            .is_some_and(|l| crate::route::local::is_local(&l.lead_model))
+}
+
+/// Clears the local-worker repeat-after-error flag when the helper ends.
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        crate::route::local_worker::set_on_worker(false);
+    }
+}
+
 fn climb(job: &mut ChildJob, mut done: ChildDone, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     use crate::subagent_policy::Rung;
     loop {
@@ -1206,10 +1237,16 @@ fn climb(job: &mut ChildJob, mut done: ChildDone, tx: &Option<Sender<ChildNote>>
         if defects.is_empty() || job.cancel.is_cancelled() {
             return done;
         }
+        let local = local_pair_order(job);
         let Some(ladder) = job.ladder.as_mut() else {
             return done;
         };
-        let Some(next) = ladder.rung.next() else {
+        let next = if local {
+            crate::route::local_worker::next_rung_local(ladder.rung)
+        } else {
+            ladder.rung.next()
+        };
+        let Some(next) = next else {
             return done;
         };
         ladder.rung = next;
@@ -1510,7 +1547,16 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     };
     let agent_id = job.agent_id.clone();
     let _class = job.class.map(crate::route::live::ClassScope::enter);
-    let _helper = crate::route::live::HelperScope::enter();
+    let admits = job.order.as_ref().map(crate::route::local_worker::admits);
+    let _helper = crate::route::live::HelperScope::enter_with(admits);
+    let on_worker = local_pair_order(job)
+        && crate::route::local::is_local(&job.model)
+        && job
+            .ladder
+            .as_ref()
+            .is_some_and(|l| l.lead_model != job.model);
+    crate::route::local_worker::set_on_worker(on_worker);
+    let _worker_guard = WorkerGuard;
     // The Helpers tab shows the model and effort the router gave this
     // helper, and why.
     let _route = {
@@ -1636,6 +1682,11 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         };
         let mut ledger = nyx_core::defect_ledger::DefectLedger::default();
         let mut tries = 0;
+        let max_tries = if local_pair_order(job) {
+            crate::order_check::RETRIES_LOCAL_WORKER
+        } else {
+            crate::order_check::RETRIES_PER_RUNG
+        };
         loop {
             let said = last_said(&history[own_of(&out, &history)..]);
             if status_kind(&out.stop, out.cause) != "done"
@@ -1647,7 +1698,7 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
             let now = crate::order_check::check(order, &ctx, &said, &mut out.usage);
             if now.passed()
                 || now.unchecked.is_some()
-                || tries >= crate::order_check::RETRIES_PER_RUNG
+                || tries >= max_tries
                 || job.cancel.is_cancelled()
             {
                 checked = Some(now);

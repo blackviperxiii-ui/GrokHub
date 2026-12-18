@@ -523,6 +523,28 @@ fn dropping_the_worker_frees_its_room() {
 }
 
 #[test]
+fn medium_order_runs_on_orchestrator_not_worker() {
+    let _one = one_at_a_time();
+    let f = fakes(Duration::ZERO);
+    let _host = HostGuard::install(f.host.clone());
+    // size=medium (default admits false) forces the orchestrator path.
+    let _helper = HelperScope::enter_with(Some(false));
+    let Pick::Orchestrator(model) = pick(Some(SMALL)) else {
+        panic!("medium order must not load the worker");
+    };
+    assert_eq!(model, BIG);
+    let lines = rows();
+    assert!(
+        lines.iter().any(|l| l.contains("size=small") || l.contains("role split")),
+        "{lines:?}"
+    );
+    // A small-order admit still gets the worker.
+    drop(_helper);
+    let _helper = HelperScope::enter_with(Some(true));
+    assert!(matches!(pick(Some(SMALL)), Pick::Worker(_)));
+}
+
+#[test]
 fn ac3_negative_verdict_disables_the_pair() {
     let _one = one_at_a_time();
     let f = fakes(Duration::ZERO);
