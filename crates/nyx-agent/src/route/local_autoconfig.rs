@@ -779,7 +779,11 @@ fn autoconfig_beside(
     // the layers get what they leave.
     let gpu_left = gpu_mb.saturating_sub(beside.mb(ctx, kv, seqs));
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
-    let fit = gpu_mb > 0
+    // Windows driver-reported free VRAM may include shared memory. Use the
+    // explicit offload calculated from the OS dedicated-memory budget instead.
+    let windows_dedicated = p.os == "windows" && p.gpus.iter().any(|g| g.discrete());
+    let fit = !windows_dedicated
+        && gpu_mb > 0
         && o.ngl.is_none()
         && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
@@ -847,7 +851,17 @@ fn autoconfig_beside(
         ple,
         rocm_table,
         device: None,
-        tensor_split: p.device_plan().tensor_split,
+        tensor_split: if windows_dedicated {
+            let plan = p.device_plan();
+            (plan.gpus.len() > 1).then(|| {
+                plan.gpus
+                    .iter()
+                    .map(|g| g.free_vram_mb.unwrap_or(0))
+                    .collect()
+            })
+        } else {
+            p.device_plan().tensor_split
+        },
         draft: None,
         cpu_only: false,
         run: run_with_slots(seqs),
@@ -1722,6 +1736,8 @@ fn planned_as(
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
     let p = with_free_now(p, now);
+    #[cfg(windows)]
+    let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
     let backend = backend_for(&p, binary);
     let bytes = gguf::model_bytes(model);
@@ -1879,6 +1895,10 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    // The engine defaults to fit on, even for unset arguments in an explicit
+    // launch. Do not let it undo the Windows dedicated-budget plan.
+    args.run.fit_off =
+        p.os == "windows" && p.gpus.iter().any(|g| g.discrete()) && options.contains("--fit");
     if !shared {
         tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
     }

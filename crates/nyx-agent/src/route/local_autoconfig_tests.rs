@@ -2582,3 +2582,154 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
     };
     assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
 }
+
+#[test]
+fn windows_dedicated_budget_limits_explicit_fit_for_dense_and_moe() {
+    use crate::device::windows_vram::{constrain, room_mb, AdapterRoom};
+    let mib = 1024 * 1024;
+    // The driver reports essentially the full 16 GiB despite other apps
+    // consuming ~2 GiB. The OS process budget is only 13.4 GiB.
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(16_140);
+    let row = |used: u64| AdapterRoom {
+        vendor: GpuVendor::Amd,
+        total_mb: 16_384,
+        room_mb: room_mb(16_384 * mib, 13_400 * mib, 0, Some(used * mib)),
+    };
+    let idle = constrain(p.clone(), &[row(2100)]);
+    assert_eq!(idle.gpus[0].free_vram_mb, Some(13_400));
+    let busy = constrain(p.clone(), &[row(7000)]);
+    let mut low = p.clone();
+    low.gpus[0].free_vram_mb = Some(4000);
+    assert_eq!(
+        constrain(low, &[row(2100)]).gpus[0].free_vram_mb,
+        Some(4000)
+    );
+    let mut unknown = p.clone();
+    unknown.gpus[0].free_vram_mb = None;
+    assert_eq!(constrain(unknown, &[]).gpus[0].free_vram_mb, Some(0));
+    assert_eq!(busy.gpus[0].free_vram_mb, Some(9384));
+    assert_eq!(room_mb(16_384 * mib, 13_400 * mib, 200 * mib, None), 13_200);
+    assert_eq!(
+        room_mb(16_384 * mib, 100 * mib, 200 * mib, Some(20_000 * mib)),
+        0
+    );
+    let mut big = *nyx_core::local_setup::local_models()
+        .iter()
+        .find(|r| r.is_chat())
+        .unwrap();
+    big.fit = true;
+    let plan = |p: &LocalProfile, meta: &GgufMeta| {
+        autoconfig_beside(
+            p,
+            meta,
+            Backend::Rocm,
+            GovState::Normal,
+            &Overrides {
+                ctx: Some(4096),
+                ..Default::default()
+            },
+            Beside {
+                catalog: Some(&big),
+                ..Default::default()
+            },
+        )
+    };
+    let dense = GgufMeta {
+        file_mb: 13_350,
+        ..dense_12b()
+    };
+    let moe = coding_36l(24_000);
+    let a = plan(&idle, &dense);
+    let b = plan(&busy, &dense);
+    assert!(!a.fit && !b.fit);
+    assert!(a.ngl < a.all_layers && b.ngl < a.ngl);
+    assert!(launch_need_mb(&dense, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&dense, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    assert!(a
+        .to_args()
+        .windows(2)
+        .any(|w| w == ["-ngl", &a.ngl.to_string()]));
+    let a = plan(&idle, &moe);
+    let b = plan(&busy, &moe);
+    assert!(!a.fit && !b.fit);
+    assert!(b.ngl < a.ngl || b.n_cpu_moe.unwrap_or(0) > a.n_cpu_moe.unwrap_or(0));
+    assert!(launch_need_mb(&moe, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&moe, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    let mut linux = idle;
+    linux.os = "linux";
+    assert!(plan(&linux, &moe).fit, "non-Windows fit path is unchanged");
+}
+
+#[test]
+fn windows_dedicated_budget_does_not_borrow_from_another_adapter() {
+    use crate::device::windows_vram::{constrain, AdapterRoom};
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(14_000);
+    p.gpus
+        .push(gpu(GpuVendor::Amd, "Second AMD GPU", 16_384, None));
+    let rows = [
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 12_000,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 0,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Intel,
+            total_mb: 16_384,
+            room_mb: 16_384,
+        },
+    ];
+    let constrained = constrain(p, &rows);
+    assert!(constrained.gpus.iter().all(|g| g.free_vram_mb == Some(0)));
+    let a = autoconfig(
+        &constrained,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.ngl, 0);
+    assert!(!a.fit);
+}
+
+#[test]
+#[cfg(unix)]
+fn windows_dedicated_budget_disables_engine_fit_at_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_probe();
+    let root = crate::harness::test_dir("nyx-dedicated-fit");
+    let binary = root.join("llama-server");
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --fit --parallel\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let mut p = rtx_4070_laptop();
+    p.os = "windows";
+    p.gpus[0].free_vram_mb = Some(9000);
+    set_profile(p, root.join("local"));
+    set_state(GovState::Normal);
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    let argv = args.to_args();
+    assert!(argv.windows(2).any(|w| w == ["--fit", "off"]));
+    assert!(argv.iter().any(|w| w == "-ngl"));
+    assert!(!argv.windows(2).any(|w| w == ["--fit", "on"]));
+    // Older engines that do not advertise fit must not receive it.
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --parallel\n").unwrap();
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(!args.to_args().iter().any(|w| w == "--fit"));
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
