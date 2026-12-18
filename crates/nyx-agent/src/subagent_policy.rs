@@ -2,10 +2,10 @@
 //! the harness decides. Helpers pay off for wide reading and for keeping big
 //! output out of the chat; they cost several times the tokens and multiply
 //! mistakes when they write in parallel. So a quick ask gets none, writers
-//! that may touch the same files never run side by side in place, each chat
-//! runs at most a wave of four, a turn's helpers share one token allowance, a
-//! finished helper's work can be continued, and every decision is logged
-//! with its rule id so evals can tune the numbers.
+//! that may touch the same files never run side by side in place, a finished
+//! helper's work can be continued, and every decision is logged with its
+//! rule id so evals can tune the numbers. How many helpers run at once and
+//! how many tokens they spend is not capped.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,12 +16,6 @@ use std::time::Duration;
 
 use crate::route::sizing::TaskSize;
 
-/// Helpers one chat may have running at once (a wave).
-pub const WAVE: usize = 4;
-/// Helpers running at once across the whole app.
-pub const APP_RUNNING: usize = 8;
-/// Tokens all of one turn's helpers may use together.
-pub const TURN_TOKENS: u64 = 400_000;
 /// A turn the router expects to take at most this many tool rounds is a quick
 /// ask: the lead answers it in the turn, with no helper.
 pub const QUICK_ROUNDS: u32 = 2;
@@ -540,26 +534,6 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
                 if cap == 1 { "" } else { "s" }
             ),
         };
-    }
-    if facts.tokens_this_turn >= TURN_TOKENS {
-        return refuse(
-            "turn-budget",
-            "This turn's helpers have used their share of tokens. Finish with what you have.",
-        );
-    }
-    if facts.running_here >= WAVE {
-        return refuse(
-            "wave-full",
-            "Four helpers are already running in this chat. Wait for one to finish, or do \
-             this step yourself.",
-        );
-    }
-    if facts.running_in_app >= APP_RUNNING {
-        return refuse(
-            "app-full",
-            "The app is already running as many helpers as it allows. Do this step yourself, \
-             or try again when one finishes.",
-        );
     }
     if facts.duplicate_running {
         return refuse(
@@ -1094,18 +1068,19 @@ mod tests {
     }
 
     #[test]
-    fn caps_stop_the_fifth_running_and_the_eleventh_per_turn() {
-        let wave = Facts {
-            running_here: 4,
+    fn running_helpers_and_their_tokens_are_not_capped() {
+        let busy = Facts {
+            running_here: 12,
+            running_in_app: 40,
+            tokens_this_turn: 5_000_000,
             spawned_this_turn: 4,
             ..facts(TaskSize::Long)
         };
-        assert_eq!(rule(decide(&ask(true), &wave)), "wave-full");
-        let three = Facts {
-            running_here: 3,
-            ..wave
-        };
-        assert_eq!(rule(decide(&ask(true), &three)), "explore");
+        assert_eq!(rule(decide(&ask(true), &busy)), "explore");
+    }
+
+    #[test]
+    fn the_per_turn_spawn_count_still_stops_the_eleventh() {
         let ten = Facts {
             spawned_this_turn: 10,
             ..facts(TaskSize::Long)
@@ -1116,20 +1091,6 @@ mod tests {
             ..facts(TaskSize::Medium)
         };
         assert_eq!(rule(decide(&ask(true), &medium)), "turn-cap");
-        let app = Facts {
-            running_in_app: 8,
-            ..facts(TaskSize::Long)
-        };
-        assert_eq!(rule(decide(&ask(true), &app)), "app-full");
-    }
-
-    #[test]
-    fn a_turn_past_its_token_share_starts_no_more_helpers() {
-        let spent = Facts {
-            tokens_this_turn: 400_000,
-            ..facts(TaskSize::Long)
-        };
-        assert_eq!(rule(decide(&ask(true), &spent)), "turn-budget");
     }
 
     #[test]
@@ -1217,10 +1178,8 @@ mod tests {
         let second = admit(&general).expect("the writer finished");
         second.spent(1);
         drop(second);
-        assert_eq!(
-            admit(&general).err().as_deref(),
-            Some("This turn's helpers have used their share of tokens. Finish with what you have.")
-        );
+        // Tokens spent are not capped: the next helper still starts.
+        assert!(admit(&general).is_ok());
         // A new turn starts its own count.
         crate::route::sizing::note_latest(session, 78, TaskSize::Long, 10);
         assert!(admit(&general).is_ok());
@@ -1792,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_runs_at_most_four_helpers_and_local_only_one_writer() {
+    fn a_chat_runs_a_fifth_helper_and_local_only_one_writer() {
         let session = "policy-cap-test";
         crate::route::sizing::note_latest(session, 50, TaskSize::Long, 10);
         let objectives: Vec<String> = (0..5).map(|n| format!("read part {n}")).collect();
@@ -1802,18 +1761,12 @@ mod tests {
             background: true,
             ..ask(true)
         };
-        let four: Vec<Ticket> = objectives[..4]
+        let five: Vec<Ticket> = objectives
             .iter()
-            .map(|o| admit(&reader(o)).expect("within four"))
+            .map(|o| admit(&reader(o)).expect("no running cap"))
             .collect();
-        assert_eq!(
-            admit(&reader(&objectives[4])).err().as_deref(),
-            Some(
-                "Four helpers are already running in this chat. Wait for one to finish, or do \
-                 this step yourself."
-            )
-        );
-        drop(four);
+        assert_eq!(five.len(), 5);
+        drop(five);
 
         let session = "policy-local-writer-test";
         crate::route::sizing::note_latest(session, 51, TaskSize::Long, 10);

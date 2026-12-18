@@ -886,9 +886,11 @@ pub fn code_skills_section(block: &str) -> String {
     )
 }
 
-/// Real OS home and workspace paths so the model never guesses a username or
-/// user folder path. Stripped of Windows verbatim `\\?\` prefixes.
-pub fn paths_block(workspace: &Path, home: Option<&Path>) -> String {
+/// Real OS home, app data and workspace paths so the model never guesses a
+/// username, a user folder or where the app keeps its settings. Stripped of
+/// Windows verbatim `\\?\` prefixes.
+/// A Chat session passes no `workspace` and gets no workspace line.
+pub fn paths_block(workspace: Option<&Path>, home: Option<&Path>, data: Option<&Path>) -> String {
     let format_path = |p: &Path| {
         let raw = p.to_string_lossy();
         let windows = cfg!(windows)
@@ -903,14 +905,25 @@ pub fn paths_block(workspace: &Path, home: Option<&Path>) -> String {
             lines.push(format!("- Home: `{cleaned}`"));
         }
     }
-    if workspace.as_os_str().is_empty() {
-        lines.push(
-            "- Workspace: (none selected — ask the user to pick a folder before running file or shell tools)".to_string(),
-        );
-    } else {
-        let cleaned = format_path(workspace);
+    if let Some(d) = data.filter(|p| !p.as_os_str().is_empty()) {
+        let cleaned = format_path(d);
         if !cleaned.is_empty() {
-            lines.push(format!("- Workspace: `{cleaned}`"));
+            lines.push(format!(
+                "- {} settings and data: `{cleaned}`",
+                nyx_core::brand::product_name()
+            ));
+        }
+    }
+    match workspace {
+        None => {}
+        Some(ws) if ws.as_os_str().is_empty() => lines.push(
+            "- Workspace: (none selected — ask the user to pick a folder before running file or shell tools)".to_string(),
+        ),
+        Some(ws) => {
+            let cleaned = format_path(ws);
+            if !cleaned.is_empty() {
+                lines.push(format!("- Workspace: `{cleaned}`"));
+            }
         }
     }
     if lines.is_empty() {
@@ -966,7 +979,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// app relies on stays: tool honesty, hard-step rails, the cabin note, sealed
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
-- Use the tools in this turn's list or loaded via load_tool_schema. Workspace tools take workspace paths; reach other paths with another tool. Don't invent tools or search results.
+- Use the tools in this turn's list or loaded via load_tool_schema. File tools take workspace paths (in Chat a full path reaches the user's files too); reach other paths with the shell. Use the real OS and paths named here, never guessed ones. Don't invent tools or search results.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
@@ -990,7 +1003,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 
 const TOOLS_OPEN: &str = "<tools>";
 const TOOLS_CLOSE: &str = "</tools>";
-const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. Workspace tools take paths in the workspace the user named; other paths take another tool.";
+const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. File tools take workspace paths; in Chat a full path reaches the user's own files, in Code other paths take the shell.";
 
 /// The fixed prompt with less coaching: the same opening line and the same
 /// `<dangerous_actions>` block, word for word, then [`LEAN_RULES`]. Used only
@@ -1747,7 +1760,16 @@ mod tests {
     fn system_prompt_carries_real_os_home_and_workspace_paths() {
         let win_home = Path::new(r"C:\Users\alice");
         let win_ws = Path::new(r"\\?\C:\Users\alice\GrokHub-Work");
-        let block = paths_block(win_ws, Some(win_home));
+        let win_data = Path::new(r"C:\Users\alice\AppData\Roaming\NyxAgent");
+        let block = paths_block(Some(win_ws), Some(win_home), Some(win_data));
+        assert!(
+            block.contains(&format!(
+                r"- {} settings and data: `C:\Users\alice\AppData\Roaming\NyxAgent`",
+                nyx_core::brand::product_name()
+            )),
+            "{block}"
+        );
+        assert!(!block.contains("/home/"), "{block}");
         assert!(block.contains("<paths>"));
         assert!(block.contains(r"- Home: `C:\Users\alice`"), "{block}");
         assert!(
@@ -1757,8 +1779,12 @@ mod tests {
         assert!(!block.contains(r"\\?\"), "{block}");
 
         // Empty workspace explicitly tells the model to ask the user to pick a folder.
-        let empty_ws = paths_block(Path::new(""), Some(win_home));
+        let empty_ws = paths_block(Some(Path::new("")), Some(win_home), None);
         assert!(empty_ws.contains("pick a folder"), "{empty_ws}");
+        // A Chat session gets the home and data lines, never a workspace one.
+        let chat = paths_block(None, Some(win_home), Some(win_data));
+        assert!(chat.contains(r"- Home: `C:\Users\alice`"), "{chat}");
+        assert!(!chat.contains("Workspace"), "{chat}");
 
         // Peer and offline eval compose stay free of local OS paths unless injected.
         let peer = compose(
@@ -1935,7 +1961,7 @@ mod tests {
             "If a step is blocked, find another way (another tool, load_tool_schema, an install, Memory, sealed learnings, skills) and continue; name the block only when those run out, never looping on one fix."
         ));
         assert!(full.contains(
-            "For a path outside it, like ~/.steam, use the shell or another offered tool instead of stopping."
+            "For a path outside the workspace, like ~/.steam, give a file tool the full path in Chat or use the shell in Code instead of stopping."
         ));
         assert!(lean.contains(
             "If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out;"
@@ -1951,7 +1977,9 @@ mod tests {
         }
         let rail = "Money, sending, deleting and credential steps run on their rail or are refused with the reason.";
         assert!(full.contains(rail) && lean.contains(rail));
-        assert!(!no_tool_template_body().contains("other paths take another tool"));
+        assert!(!no_tool_template_body().contains("in Chat a full path reaches"));
+        assert!(full.contains("in Chat a full path reaches the user's own files"));
+        assert!(!full.contains("Paths stay inside the workspace"));
     }
 
     #[test]

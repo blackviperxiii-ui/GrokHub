@@ -716,9 +716,22 @@ pub(crate) fn run_adoptable(
 /// fence this one too: the safe side.
 fn fence_if_fetched(mut output: ToolOutput, let_out_before: u64) -> ToolOutput {
     if crate::sandbox::proxy::let_out_count() > let_out_before && !output.text.is_empty() {
-        output.text = super::fence::fence("shell:network", &output.text);
+        output.text = fence_network(&output);
     }
     output
+}
+
+/// `output`'s text fenced as outside data. A failure's `[kind] hint` line is
+/// the app's own words, so it stays above the fence where the model reads it
+/// as guidance.
+fn fence_network(output: &ToolOutput) -> String {
+    if let Some(line) = output.error_line() {
+        if let Some(body) = output.text.strip_prefix(&line) {
+            let body = body.trim_start_matches('\n');
+            return format!("{line}\n{}", super::fence::fence("shell:network", body));
+        }
+    }
+    super::fence::fence("shell:network", &output.text)
 }
 
 fn timeout_ms(args: &Value) -> u64 {
@@ -767,6 +780,11 @@ fn cut_middle(text: &str, saved: Option<&str>, max_chars: usize) -> String {
     format!(
         "{front}\n\n... (output truncated: {cut}. The whole output is in `{path}`; read_file it with offset {first}.) ...\n\n{back}"
     )
+}
+
+#[cfg(test)]
+pub(super) fn fence_network_for_test(output: &ToolOutput) -> String {
+    fence_network(output)
 }
 
 #[cfg(test)]

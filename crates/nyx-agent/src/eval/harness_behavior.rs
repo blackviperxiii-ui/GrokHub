@@ -1,5 +1,6 @@
-//! Order 0.1197 agent-behavior eval arm (20 deterministic cases across intent,
-//! tool ranking/read-only MCP, card pinning/todo seeding, stall recovery, and prompt profiles).
+//! Order 0.1197 agent-behavior eval arm (24 deterministic cases across intent,
+//! tool ranking/read-only MCP, card pinning/todo seeding, stall recovery, prompt
+//! profiles, and the harness catching its own mistakes).
 
 use serde_json::json;
 
@@ -44,9 +45,10 @@ fn push_case(
     });
 }
 
-/// Run the 20-case deterministic agent-behavior suite covering Order 0.1197 Scopes 1-5.
+/// Run the 24-case deterministic agent-behavior suite covering Order 0.1197
+/// Scopes 1-5 and harness reliability.
 pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
-    let mut cases = Vec::with_capacity(20);
+    let mut cases = Vec::with_capacity(24);
     let services = vec!["notion".to_string(), "github".to_string()];
     let ctx = IntentCtx {
         connected_services: &services,
@@ -352,6 +354,79 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
         format!("chat_rules={chat_rules_tokens}tok -> code_rules={code_rules_tokens}tok"),
     );
 
+    // 21-24: The harness catches its own mistakes
+    let mut failed = ToolOutput::err_kind(
+        "bash: ruff: command not found",
+        crate::tools::ToolErrorKind::NotFound,
+        "Install the command or fix its path.",
+    );
+    failed.text = "bash: ruff: command not found".into();
+    failed.ensure_error_line();
+    let mut fine = ToolOutput::ok("3 files");
+    fine.ensure_error_line();
+    push_case(
+        &mut cases,
+        "hb-21",
+        "self_check",
+        failed.text.starts_with("[not_found] Install the command or fix its path.\n")
+            && fine.text == "3 files",
+        failed.text.lines().next().unwrap_or_default().to_string(),
+    );
+
+    let ws = std::env::temp_dir().join(format!("hb-cite-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(ws.join("src"));
+    let _ = std::fs::write(ws.join("src/lib.rs"), "pub fn a() {}\n");
+    let ledger = crate::grounding::ReadLedger::default();
+    let bad = crate::run::citation_note("See `src/gone.rs:3`.", &ws, &ledger, &[]);
+    let good = crate::run::citation_note("See `src/lib.rs:1`.", &ws, &ledger, &[]);
+    let _ = std::fs::remove_dir_all(&ws);
+    push_case(
+        &mut cases,
+        "hb-22",
+        "self_check",
+        bad.as_deref()
+            .is_some_and(|n| n.starts_with("Your reply cites `src/gone.rs:3`"))
+            && good.is_none(),
+        format!("bad={} good={}", bad.is_some(), good.is_some()),
+    );
+
+    let mut ledger_st = StallTracker::default();
+    let miss = r#"{"target_file":"src/gone.rs"}"#;
+    let gone = || {
+        ToolOutput::err_kind(
+            "no such file",
+            crate::tools::ToolErrorKind::NotFound,
+            "Check the path with list_dir.",
+        )
+    };
+    let first = ledger_st.note_call("read_file", miss, Did::Nothing, &gone());
+    let _ = ledger_st.note_call(
+        "read_file",
+        r#"{"target_file":"src/lib.rs"}"#,
+        Did::Looked,
+        &ToolOutput::ok("fn a() {}"),
+    );
+    let second = ledger_st.note_call("read_file", miss, Did::Nothing, &gone());
+    push_case(
+        &mut cases,
+        "hb-23",
+        "self_check",
+        first.is_none()
+            && matches!(&second, Some(RecoveryStep::SwitchTool(m)) if m.contains("Check the path with list_dir.")),
+        format!("{second:?}"),
+    );
+
+    let template = crate::prompt::template_body();
+    push_case(
+        &mut cases,
+        "hb-24",
+        "self_check",
+        !template.contains("Paths stay inside the workspace")
+            && !template.contains("Path tools stay in the workspace")
+            && template.contains("in Chat a full path reaches the user's own files"),
+        "prompt path reach matches Chat and Code",
+    );
+
     let passed = cases.iter().filter(|c| c.passed).count();
     let total = cases.len();
     HarnessBehaviorReport {
@@ -368,7 +443,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_behavior_eval_20_cases_all_pass() {
+    fn harness_behavior_eval_24_cases_all_pass() {
         let report = run_harness_behavior_eval();
         println!(
             "harness_behavior_eval: {}/{} passed; cabin_rules tokens before={} after={}",
@@ -377,7 +452,7 @@ mod tests {
         for c in &report.cases {
             assert!(c.passed, "{} ({}) failed: {}", c.id, c.area, c.detail);
         }
-        assert_eq!(report.total, 20);
-        assert_eq!(report.passed, 20);
+        assert_eq!(report.total, 24);
+        assert_eq!(report.passed, 24);
     }
 }

@@ -22,6 +22,7 @@ use crate::{CancelToken, InputItem, ModelClient, Usage};
 
 #[allow(unused_imports)]
 pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
+pub(crate) use finalize::citation_note;
 pub use job_tools::{bind_job_tool_set, clear_job_tool_set, JobToolSetGuard};
 pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
 #[allow(unused_imports)]
@@ -476,6 +477,8 @@ struct TurnState {
     unbacked_noted: bool,
     announced_noted: bool,
     unread_noted: bool,
+    /// A Code reply citing a file or line the run can't back went back once.
+    citation_noted: bool,
     /// A capability-refusal reply was sent back once with the tool index.
     capability_refus_noted: bool,
     /// An online model's refusal ran again on this computer's model (or had
@@ -615,6 +618,7 @@ impl TurnState {
             unbacked_noted: false,
             announced_noted: false,
             unread_noted: false,
+            citation_noted: false,
             capability_refus_noted: false,
             refusal_retried: false,
             step_start: 0,
