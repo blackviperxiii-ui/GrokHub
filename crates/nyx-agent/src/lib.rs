@@ -236,9 +236,9 @@ pub use session::{
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
     list_sessions, load_session, local_title, merge_history, message_pairs, reaction_rows,
     record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
-    session_intact, shown_pairs, transcript_pairs, turn_routes, usage_label, user_lines, Forget,
-    Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo, TurnOrigin, TurnThought, UserKind,
-    UserLine, FORGET_BUSY,
+    session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
+    usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
+    TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,

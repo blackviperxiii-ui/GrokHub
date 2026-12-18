@@ -405,6 +405,9 @@ pub struct LoopOut {
     pub turn: Option<TurnKept>,
     /// What the run's own calls did, for a helper's result.
     pub(crate) kept: Kept,
+    /// Absolute history index of the next unsaved item after mid-turn
+    /// session appends. `None` when this turn did not checkpoint (helpers).
+    pub disk_at: Option<usize>,
 }
 
 /// What a run's own calls did, kept past every way the run ends.
@@ -437,6 +440,8 @@ struct TurnState {
     end: Option<EndCause>,
     gate: Gate,
     ask_at: usize,
+    /// Next history index not yet written by [`flush_turn_disk`].
+    disk_at: Option<usize>,
     compacted_once: Option<TurnKept>,
     last_tools: Vec<serde_json::Value>,
     turns_since_compact: u32,
@@ -574,6 +579,7 @@ impl TurnState {
             end: None,
             gate: input.gate,
             ask_at,
+            disk_at: None,
             compacted_once: None,
             last_tools: Vec::new(),
             turns_since_compact: 0,
@@ -666,6 +672,7 @@ fn finish(
     cause: Option<EndCause>,
     usage: Usage,
     compacted: Option<TurnKept>,
+    disk_at: Option<usize>,
     fire: bool,
 ) -> LoopOut {
     let cause = cause.unwrap_or_else(|| EndCause::from_stop(&stop));
@@ -692,7 +699,40 @@ fn finish(
         compacted: compacted.is_some(),
         turn: compacted,
         kept: Kept::default(),
+        disk_at,
     }
+}
+
+/// Append history since the last mid-turn save. `open` writes the in-progress
+/// marker (ask start only).
+fn flush_turn_disk(
+    input: &LoopIn<'_>,
+    history: &[InputItem],
+    state: &mut TurnState,
+    open: bool,
+) {
+    let Some(at) = state.disk_at else {
+        return;
+    };
+    if history.len() <= at && !open {
+        return;
+    }
+    let slice = &history[at.min(history.len())..];
+    let items = if open {
+        crate::session::with_typed_ask(input.conversation_id, slice)
+    } else {
+        slice.to_vec()
+    };
+    let cwd = input.workspace.display().to_string();
+    let _ = crate::session::append_turn_progress(
+        input.conversation_id,
+        &cwd,
+        input.model,
+        &items,
+        &[],
+        open,
+    );
+    state.disk_at = Some(history.len());
 }
 
 /// Trail span for a run the harness or the user stopped before it finished
@@ -814,8 +854,16 @@ fn run_turn(
     let (mut state, _trace, _recall) =
         match prepare::prepare_turn_context(input, history, user_text, images, on_event) {
             Ok(ctx) => ctx,
-            Err(stop) => return finish(input, stop, None, input.usage_base.clone(), None, true),
+            Err(stop) => {
+                return finish(input, stop, None, input.usage_base.clone(), None, None, true)
+            }
         };
+    // Plain root chats checkpoint the ask (and later each tool batch) so a
+    // crash keeps the work. Helpers stay end-of-turn only.
+    if input.depth == 0 && !input.conversation_id.is_empty() {
+        state.disk_at = Some(state.ask_at);
+        flush_turn_disk(input, history, &mut state, true);
+    }
     let ask_at = state.ask_at;
     loop {
         if input.max_turns != 0 && state.turns >= input.max_turns {
@@ -825,6 +873,7 @@ fn run_turn(
                 Some(EndCause::TurnCap),
                 state.usage,
                 state.compacted_once,
+                state.disk_at,
                 true,
             );
         }
@@ -838,6 +887,7 @@ fn run_turn(
                 None,
                 state.usage,
                 state.compacted_once,
+                state.disk_at,
                 true,
             );
         }
@@ -848,6 +898,7 @@ fn run_turn(
                 None,
                 state.usage,
                 state.compacted_once,
+                state.disk_at,
                 true,
             );
         }
@@ -860,6 +911,7 @@ fn run_turn(
             }
         }
         let config_dir = crate::perm::config_dir();
+        let before_compact = state.compacted_once;
         if let Some(stop) = compact::maybe_compact_before_step(
             input,
             history,
@@ -875,8 +927,14 @@ fn run_turn(
                 state.end,
                 state.usage,
                 state.compacted_once,
+                state.disk_at,
                 true,
             );
+        }
+        // Compaction rewrote history. Prior mid-turn lines stay on disk until
+        // the final compacted save; new batches append from here.
+        if state.disk_at.is_some() && state.compacted_once != before_compact {
+            state.disk_at = Some(history.len());
         }
         let prepared = match prepare::build_step_request(input, history, user_text, &mut state) {
             Ok(prepared) => prepared,
@@ -887,6 +945,7 @@ fn run_turn(
                     state.end,
                     state.usage,
                     state.compacted_once,
+                    state.disk_at,
                     true,
                 )
             }
@@ -918,6 +977,7 @@ fn run_turn(
                     state.end,
                     state.usage,
                     state.compacted_once,
+                    state.disk_at,
                     true,
                 );
             }
@@ -940,6 +1000,7 @@ fn run_turn(
                         state.end,
                         state.usage,
                         state.compacted_once,
+                        state.disk_at,
                         fire,
                     );
                 }
@@ -983,12 +1044,14 @@ fn run_turn(
                     step_ran_start,
                 ),
                 tool_exec::BatchStepResult::Stop(stop) => {
+                    flush_turn_disk(input, history, &mut state, false);
                     return finish(
                         input,
                         stop,
                         state.end,
                         state.usage,
                         state.compacted_once,
+                        state.disk_at,
                         true,
                     );
                 }
@@ -1005,15 +1068,20 @@ fn run_turn(
             &mut state,
             on_event,
         ) {
+            flush_turn_disk(input, history, &mut state, false);
             return finish(
                 input,
                 stop,
                 state.end,
                 state.usage,
                 state.compacted_once,
+                state.disk_at,
                 true,
             );
         }
+        // Safe point: the batch's calls, results, and any cabin notes are in
+        // history. One append + sync; never per-token.
+        flush_turn_disk(input, history, &mut state, false);
     }
 }
 
