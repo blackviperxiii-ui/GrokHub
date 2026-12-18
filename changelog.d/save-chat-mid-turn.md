@@ -1,0 +1,1 @@
+- Plain chat turns append the ask and each completed tool batch to the session as they go, so a crash mid-turn keeps the work and shows Interrupted here on reopen.
