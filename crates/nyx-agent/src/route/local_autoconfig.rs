@@ -585,6 +585,7 @@ fn ctx_steps(
 #[derive(Clone, Default)]
 struct Beside<'a> {
     drafter: Option<&'a GgufMeta>,
+    mtp: bool,
     projector_mb: u64,
     coding: bool,
     catalog: Option<&'a LocalModel>,
@@ -602,8 +603,13 @@ fn reserve_mb(reserve: Option<&GgufMeta>, ctx: u32, kv: KvType, seqs: u32) -> u6
 }
 
 impl Beside<'_> {
-    fn mb(&self, ctx: u32, kv: KvType, seqs: u32) -> u64 {
-        reserve_mb(self.drafter, ctx, kv, seqs) + self.projector_mb
+    fn mb(&self, meta: &GgufMeta, ctx: u32, kv: KvType, seqs: u32) -> u64 {
+        let draft = if self.mtp {
+            local_spec::mtp_need_mb(meta, self.drafter, ctx, seqs)
+        } else {
+            reserve_mb(self.drafter, ctx, kv, seqs)
+        };
+        draft + self.projector_mb
     }
 }
 
@@ -618,7 +624,7 @@ fn fits(
     slots: &dyn Fn(u32) -> u32,
 ) -> bool {
     let seqs = slots(ctx);
-    need_mb(meta, ctx, kv, seqs) + beside.mb(ctx, kv, seqs) <= total_mb
+    need_mb(meta, ctx, kv, seqs) + beside.mb(meta, ctx, kv, seqs) <= total_mb
 }
 
 /// Context past this splits KV across GPU and RAM badly; partial offload stops here.
@@ -688,6 +694,7 @@ pub fn autoconfig(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: false,
             catalog: None,
@@ -714,6 +721,7 @@ pub fn autoconfig_coding(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: true,
             catalog: None,
@@ -759,7 +767,7 @@ fn autoconfig_beside(
     }
     // A model split across GPU and RAM can't run its drafter, so a pair
     // takes a shorter context to stay whole on the GPU.
-    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some());
+    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some() || beside.mtp);
     let cap = if gpu_mb > 0 {
         PARTIAL_CTX_CAP
     } else {
@@ -777,7 +785,7 @@ fn autoconfig_beside(
     };
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
-    let gpu_left = gpu_mb.saturating_sub(beside.mb(ctx, kv, seqs));
+    let gpu_left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
     // Windows driver-reported free VRAM may include shared memory. Use the
     // explicit offload calculated from the OS dedicated-memory budget instead.
@@ -1792,6 +1800,7 @@ fn planned_as(
         let pairing = pairing_on(&device);
         let beside = Beside {
             drafter: pairing.reserve(),
+            mtp: pairing.is_mtp(),
             projector_mb,
             coding,
             catalog,
@@ -1813,6 +1822,14 @@ fn planned_as(
             Some(t) => apply_tuned(args, t),
             None => args,
         };
+        if pairing.is_mtp() && args.ngl > 0 && !args.cpu_only {
+            if args.fit {
+                args = fallback_from_fit(&args);
+            }
+            // Auto-fit may spend the headroom that was reserved for the MTP
+            // cache and drafter. Lock the already-sized target placement.
+            args.run.fit_off = true;
+        }
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
             args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
@@ -1843,6 +1860,7 @@ fn planned_as(
                 };
                 let beside = Beside {
                     drafter: Some(d),
+                    mtp: pairing.is_mtp(),
                     projector_mb,
                     coding,
                     catalog,
@@ -1888,6 +1906,7 @@ fn planned_as(
     let shared = state == GovState::Throttle;
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
+    let mtp_fit_off = args.run.fit_off;
     args.run = if state == GovState::Throttle {
         let on_gpu = !args.cpu_only && (args.fit || args.ngl > 0);
         super::local_flags::shared(&options, args.backend, on_gpu)
@@ -1897,8 +1916,8 @@ fn planned_as(
     args.run.slots = slots;
     // The engine defaults to fit on, even for unset arguments in an explicit
     // launch. Do not let it undo the Windows dedicated-budget plan.
-    args.run.fit_off =
-        p.os == "windows" && p.gpus.iter().any(|g| g.discrete()) && options.contains("--fit");
+    args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
+        && options.contains("--fit");
     if !shared {
         tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
     }

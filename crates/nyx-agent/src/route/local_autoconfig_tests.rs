@@ -1240,10 +1240,14 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     // A governor restart replans the model alone too, never refused.
     let (replanned, _, _) = replan_for(&binary, &model).expect("replanned");
     assert_eq!(replanned.draft, None);
-    // 1,563 MB free plans for 1,250: alone the model takes 8,192 tokens at
-    // q8 (712 MB), but the pair (1,424) fits only at 4,096 (1,224), so the
-    // context shrinks and the heads load beside it on the GPU.
+    // The old 1,250 MiB budget counted the draft KV as quantized. Actual
+    // F16 draft KV makes the pair exceed even the shortest q4 plan.
     set_profile(card(1_563, 24_000), root.join("local"));
+    let (short, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(short.draft.is_none());
+    // 1,700 MiB free gives 1,360: the genuine F16-reserved pair fits at
+    // 4,096 tokens but not 8,192, so the target shrinks before drafting.
+    set_profile(card(1_700, 24_000), root.join("local"));
     let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!(
         (args.ngl, args.all_layers, args.ctx, args.kv),
@@ -1291,10 +1295,10 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         ))
     );
     set_overrides(Overrides::default());
-    // In the gaming setup the pair moves to RAM: 1,563 MB free plans for
-    // 1,250 there too, so the context shrinks before the tier does.
+    // In the gaming setup the pair moves to RAM: a 1,360 MiB budget
+    // leaves room at 4,096 tokens after reserving the F16 draft KV.
     std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
-    set_profile(card(6_000, 1_563), root.join("local"));
+    set_profile(card(6_000, 1_700), root.join("local"));
     let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((gpu.ctx, gpu.kv), (8_192, KvType::Q8));
     set_gaming_test(true);
@@ -1358,6 +1362,13 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
 fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (root, binary, model) = pair_rig("pair-argv");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&binary)
+        .unwrap()
+        .write_all(b"printf '%s\\n' --fit\n")
+        .unwrap();
     let argv = |vram: u64| {
         set_profile(card(vram, 24_000), root.join("local"));
         set_free_probe(Arc::new(move || FreeNow {
@@ -1370,7 +1381,8 @@ fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let heads = root.join("drafters").join(G12B_MTP);
     let heads = heads.to_string_lossy();
     // Room for both: the heads go out with their draft flags.
-    let paired = argv(1_563);
+    let paired = argv(1_700);
+    assert!(paired.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(
         paired
             .windows(2)
@@ -1585,11 +1597,11 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
         }));
     };
     let probe = |vram: u64| free(vram, 24_000);
-    // 1,600 MB free plans for 1,280: the pair (1,160 at the shortest
-    // context) fits, and the pair with a 230 MB projector doesn't, so the
+    // 1,700 MB free plans for 1,360: the F16-reserved pair fits at the
+    // shortest context, and the pair with a 230 MB projector doesn't, so the
     // vision launch keeps its projector and starts without the drafter.
-    set_profile(card(1_600, 24_000), root.join("local"));
-    probe(1_600);
+    set_profile(card(1_700, 24_000), root.join("local"));
+    probe(1_700);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");
