@@ -51,7 +51,7 @@ vi.mock("./api", async () => {
 };
 });
 
-import { REMOTE_TOO_BIG, UNREADABLE_PASTE } from "./AttachChips";
+import { REMOTE_TOO_BIG, UNREADABLE_DROP, UNREADABLE_PASTE } from "./AttachChips";
 import { Chat } from "./Chat";
 
 function staged(name: string, extra: Partial<Staged> = {}): Staged {
@@ -200,6 +200,39 @@ describe("composer attachments", () => {
     expect(lane).not.toHaveClass("dropping");
     expect(api.stageAttachment).toHaveBeenCalledTimes(1);
     expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["b.txt", "Yg=="]);
+  });
+
+  it("a picture dragged from a web page is let in and staged", async () => {
+    api.stageAttachment.mockResolvedValue(staged("pasted.png"));
+    render(<Chat onOpenSettings={() => {}} />);
+    const lane = screen.getByLabelText("Message").closest("section");
+    if (!lane) throw new Error("no chat lane");
+    const html = '<img alt="chart" src="data:image/png;base64,iVA=">';
+    const dataTransfer = {
+      files: [],
+      types: ["text/html", "text/uri-list"],
+      getData: (t: string) => (t === "text/html" ? html : ""),
+    };
+    expect(fireEvent.dragOver(lane, { dataTransfer })).toBe(false);
+    expect(lane).toHaveClass("dropping");
+    expect(fireEvent.drop(lane, { dataTransfer })).toBe(false);
+    expect(await screen.findByText("Picture pasted.png")).toBeVisible();
+    expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["pasted.png", "iVA="]);
+  });
+
+  it("a web picture that can't be read says so instead of opening its link", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    const lane = screen.getByLabelText("Message").closest("section");
+    if (!lane) throw new Error("no chat lane");
+    const dataTransfer = {
+      files: [],
+      types: ["text/html", "text/uri-list", "text/plain"],
+      getData: (t: string) => (t === "text/html" ? '<img src="https://example.com/a.png">' : "https://example.com/a.png"),
+    };
+    fireEvent.dragOver(lane, { dataTransfer });
+    expect(fireEvent.drop(lane, { dataTransfer })).toBe(false);
+    expect(await screen.findByText(UNREADABLE_DROP)).toHaveAttribute("role", "status");
+    expect(api.stageAttachment).not.toHaveBeenCalled();
   });
 
   it("a picture only in the clipboard's items is staged, and the box takes no text", async () => {

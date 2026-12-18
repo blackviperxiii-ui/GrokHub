@@ -1,6 +1,7 @@
-import { memo } from "react";
+import { memo, useRef, useState } from "react";
 import { COMPANION_NAME } from "./brand";
-import { desktopNyxDock, desktopNyxSetOutfit, desktopNyxUndock } from "./desktopNyxApi";
+import { desktopNyxDock, desktopNyxSetOutfit, desktopNyxUndock, type DesktopNyxState } from "./desktopNyxApi";
+import { errorText } from "./errorText";
 import { NyxCard } from "./NyxCard";
 import { MOOD_LABEL, type Mood } from "./nyx";
 import { inShell } from "./transport";
@@ -30,16 +31,39 @@ export function NyxDeskControls({ framed = false, active = true }: { framed?: bo
   // Off the shell it stays null. Every change, from here, the desk or the
   // tray, arrives as an event.
   const [desk, setDesk] = useDesktopNyx(inShell() && active);
+  // One call at a time: the ref stops a second click before the re-render
+  // that disables the controls.
+  const inFlight = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = (call: () => Promise<DesktopNyxState>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    void call()
+      .then(
+        (next) => {
+          setDesk(next);
+          setError(null);
+        },
+        (err: unknown) => setError(errorText(err)),
+      )
+      .finally(() => {
+        inFlight.current = false;
+        setBusy(false);
+      });
+  };
 
   if (desk?.enabled !== true) return null;
   const controls = (
     <div className="nyx-dock-desktop">
       {desk.undocked ? (
-        <button type="button" className="ghost" onClick={() => void desktopNyxDock().then(setDesk, () => {})}>
+        <button type="button" className="ghost" disabled={busy} onClick={() => run(desktopNyxDock)}>
           Bring her back
         </button>
       ) : (
-        <button type="button" className="ghost" onClick={() => void desktopNyxUndock().then(setDesk, () => {})}>
+        <button type="button" className="ghost" disabled={busy} onClick={() => run(desktopNyxUndock)}>
           Put her on the desktop
         </button>
       )}
@@ -47,9 +71,10 @@ export function NyxDeskControls({ framed = false, active = true }: { framed?: bo
         Outfit
         <select
           value={desk.outfit ?? ""}
+          disabled={busy}
           onChange={(e) => {
             const id = e.target.value;
-            void desktopNyxSetOutfit(id === "" ? null : id).then(setDesk, () => {});
+            run(() => desktopNyxSetOutfit(id === "" ? null : id));
           }}
         >
           <option value="">Pick for me</option>
@@ -60,6 +85,11 @@ export function NyxDeskControls({ framed = false, active = true }: { framed?: bo
           ))}
         </select>
       </label>
+      {error ? (
+        <p className="note status--error" role="status">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
   if (!framed) return controls;

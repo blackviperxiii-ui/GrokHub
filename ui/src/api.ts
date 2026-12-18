@@ -4919,7 +4919,6 @@ export interface SkillRow {
   archived?: boolean;
   /** `active` / `stale` / `archived`. */
   lifecycle?: string;
-  curatorEnabled?: boolean;
 }
 
 export interface SkillLibraryPack {
@@ -4958,6 +4957,9 @@ export interface SkillLibraryInstall {
 
 export interface SkillPage {
   rows: SkillRow[];
+  /** Curator master switch from `app.json`; the shell always sends it. Absent
+   * in older test fixtures, where the UI falls back to the default (on). */
+  curatorEnabled?: boolean;
 }
 
 export function getSkills(): Promise<SkillPage> {

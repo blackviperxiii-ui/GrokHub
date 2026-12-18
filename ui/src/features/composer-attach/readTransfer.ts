@@ -19,6 +19,8 @@ export interface Transfer {
   files: File[];
   /** The clipboard held a picture, and none of it could be read. */
   unreadable: boolean;
+  /** It held a picture or a file, read or not. */
+  held: boolean;
   /** Text the box should still take the browser's way. */
   keepText: boolean;
 }
@@ -69,8 +71,14 @@ function onlyNames(text: string, files: File[]): boolean {
     .every((line) => names.has(line) || line.startsWith("file://"));
 }
 
+/** A drag shows only its types until the drop: a file, image data, or a web
+ * page's html (a picture dragged from a page) may carry a picture. */
+export function dragMayHoldPicture(types: ArrayLike<string> | null | undefined): boolean {
+  return Array.from(types ?? []).some((t) => t === "Files" || t === "text/html" || t.startsWith("image/"));
+}
+
 export function readTransfer(data: TransferLike | null | undefined): Transfer {
-  if (!data) return { files: [], unreadable: false, keepText: false };
+  if (!data) return { files: [], unreadable: false, held: false, keepText: false };
   const types = Array.from(data.types ?? []);
   const items = Array.from(data.items ?? []);
   const files = Array.from(data.files ?? []);
@@ -97,6 +105,7 @@ export function readTransfer(data: TransferLike | null | undefined): Transfer {
   return {
     files,
     unreadable: files.length === 0 && heldPicture && !text.trim(),
+    held: heldPicture,
     keepText: text.trim() !== "" && !onlyNames(text, files),
   };
 }
