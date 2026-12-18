@@ -234,17 +234,18 @@ export function History({
     ]).then(
       ([found, trashed]) =>
         current(() => {
-          setTrash(new Set(trashed.map((tab) => tab.id)));
-          setRows(found);
+          const safeTrashed = Array.isArray(trashed) ? trashed : [];
+          setTrash(new Set(safeTrashed.map((tab) => tab.id)));
+          setRows(Array.isArray(found) ? found : []);
         }),
       (err) => current(() => fail(err)),
     );
     listReadOnlyChats(text).then(
-      (found) => current(() => setReadOnly(found)),
+      (found) => current(() => setReadOnly(Array.isArray(found) ? found : [])),
       () => current(() => setReadOnly([])),
     );
     (text ? searchSteps(text) : Promise.resolve([] as StepRow[])).then(
-      (found) => current(() => setSteps(found)),
+      (found) => current(() => setSteps(Array.isArray(found) ? found : [])),
       () => current(() => setSteps([])),
     );
   }
@@ -375,7 +376,11 @@ export function History({
       return;
     }
     try {
-      setViewing(await viewReadOnlyChat(id));
+      const transcript = await viewReadOnlyChat(id);
+      setViewing({
+        ...transcript,
+        lines: Array.isArray(transcript?.lines) ? transcript.lines : [],
+      });
       clear();
     } catch (err) {
       fail(err);
@@ -420,10 +425,15 @@ export function History({
                 </span>
               )}
             </span>
-            <span className="card-status">
-              {row.pinned ? "Pinned · " : ""}
-              {whenLabel(row.updated)}
-            </span>
+            {(() => {
+              const status = [
+                row.pinned ? "Pinned" : "",
+                row.updated > 0 ? whenLabel(row.updated) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return status ? <span className="card-status">{status}</span> : null;
+            })()}
           </button>
           <ChatMenu
             title={row.title}
@@ -510,7 +520,14 @@ export function History({
       {saved && <SavedCard saved={saved} onClose={() => setSaved(null)} />}
       {rows === null && !note && <p className="empty">Loading chats…</p>}
       {nothing && (
-        <p className="empty">{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>
+        <div className="empty">
+          <p>{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>
+          {searching && (
+            <button type="button" className="quiet" onClick={() => setQuery("")}>
+              Clear search
+            </button>
+          )}
+        </div>
       )}
       {pinned.length > 0 && (
         <section className="history-group" aria-label="Pinned">

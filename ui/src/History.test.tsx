@@ -862,4 +862,20 @@ describe("Delete all and the open chat", () => {
     );
     expect(screen.queryByText("A missing import.")).toBeNull();
   });
+
+  it("hides epoch-0 dates, survives null IPC search results, and clears empty search", async () => {
+    api.listChats.mockResolvedValue([row("zero-ts", "Hangout", 0)]);
+    api.searchChats.mockResolvedValue(null as unknown as ChatRow[]);
+    api.listReadOnlyChats.mockResolvedValue(null as unknown as ReadOnlyRow[]);
+    api.searchSteps.mockResolvedValue(null as unknown as StepRow[]);
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+
+    const item = await screen.findByRole("listitem", { name: "Hangout" });
+    expect(item).not.toHaveTextContent(/1969|1970/);
+
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search chats" }), "zzzznomatch");
+    expect(await screen.findByText(HISTORY_NO_HITS)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(await screen.findByRole("listitem", { name: "Hangout" })).toBeVisible();
+  });
 });

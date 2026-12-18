@@ -291,6 +291,8 @@ describe("Library", () => {
     await userEvent.type(screen.getByRole("searchbox", { name: "Search games" }), "zelda");
     expect(screen.getByText(NO_MATCH)).toBeVisible();
     expect(screen.queryByRole("list", { name: "Games" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(gridNames()).toEqual(["Portal 2", "Hades", "Stardew Valley"]);
   });
 
   it("shows Battle.net tiles beside Steam and opens the companion frame", async () => {
