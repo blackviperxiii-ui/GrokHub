@@ -13,7 +13,8 @@
 //! `--provider local` for the four arms. Per arm the report gives pass rate,
 //! p50 wall time, tokens per try and cost per accepted result (a solved try).
 //! Only a cloud run can turn orchestration on: the router never sends a long
-//! ask to the device by default.
+//! ask to the device by default, and an on-device lead starts no helpers, so
+//! with `--provider local` both arms run the same turn.
 
 use std::path::Path;
 
@@ -270,8 +271,10 @@ pub fn render_section(report: &LiveReport) -> String {
         ));
     }
     let verdict = match decision(report) {
-        Decision::Adopt if report.provider == super::live_shape::Provider::Local => {
-            "clears the bar on this computer's model; only a cloud run turns it on".to_string()
+        _ if report.provider == super::live_shape::Provider::Local => {
+            "an on-device lead starts no helpers, so both arms ran the same turn; \
+             only a cloud run decides"
+                .to_string()
         }
         Decision::Adopt => "turn orchestration on for long asks".to_string(),
         Decision::Keep(why) => format!("keep it off: {why}"),

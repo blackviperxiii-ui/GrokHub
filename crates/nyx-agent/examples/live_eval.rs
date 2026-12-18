@@ -296,7 +296,11 @@ fn main() {
         Provider::Local => {
             let model =
                 provider_model.unwrap_or_else(|| fail("--provider local needs --provider-model"));
-            opts.model = model.clone();
+            let prefix = nyx_agent::route::local::LOCAL_PREFIX;
+            let model = model.trim().trim_start_matches(prefix).to_string();
+            // The app names an on-device model `local:<id>`, and the engine keys
+            // the on-device rules (no helpers, lean prompt) off that prefix.
+            opts.model = format!("{prefix}{model}");
             let token = std::env::var("GROKHUB_EVAL_LOCAL_TOKEN").unwrap_or_default();
             let url = env("GROKHUB_EVAL_LOCAL_URL");
             if opts.suite == nyx_agent::EvalSuite::Orchestrator {

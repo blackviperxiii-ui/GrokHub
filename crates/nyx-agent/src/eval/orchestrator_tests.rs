@@ -179,7 +179,7 @@ fn the_section_gives_each_arm_its_four_numbers() {
     assert!(text.contains("| large, orchestrated | 3/3 (100%) | 9000 ms | 1200 | $0.0500 | 5.0 |"));
     assert!(text.contains("**Long asks:** turn orchestration on for long asks."));
     let local = render_section(&report(Provider::Local, long_wins()));
-    assert!(local.contains("only a cloud run turns it on"));
+    assert!(local.contains("both arms ran the same turn; only a cloud run decides"));
 }
 
 #[test]
