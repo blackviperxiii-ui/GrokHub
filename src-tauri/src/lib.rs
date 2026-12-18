@@ -176,6 +176,7 @@ pub mod queue;
 pub mod remote;
 pub mod remote_devices;
 pub mod remote_tls;
+mod reply_notifications;
 #[cfg(test)]
 mod reply_sources_fixtures;
 pub mod review_cards;
@@ -1434,7 +1435,10 @@ pub(crate) async fn chat_turn(
                 },
             );
             let stop = "end_turn".to_string();
-            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            let done_ev = agent::UiEvent::Done {
+                stop: stop.clone(),
+                worked: false,
+            };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
@@ -1488,7 +1492,10 @@ pub(crate) async fn chat_turn(
                 },
             );
             let stop = "needs_confirm".to_string();
-            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            let done_ev = agent::UiEvent::Done {
+                stop: stop.clone(),
+                worked: false,
+            };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
@@ -5291,6 +5298,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            reply_notifications::set_viewed_chat,
             phone_smoke_report,
             #[cfg(desktop)]
             list_routines,

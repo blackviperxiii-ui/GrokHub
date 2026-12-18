@@ -158,6 +158,47 @@ pub fn verification_exhausted_reason(stop: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// A stopped or unverified turn is not a finished-work notification.
+pub fn reply_finished_eligible(stop: &str, worked: bool) -> bool {
+    worked
+        && stop != "cancelled"
+        && stop != "halted"
+        && verification_exhausted_reason(stop).is_none()
+}
+
+/// The main chat is on screen and focused (side answers belong to that chat).
+pub fn viewing_reply(focused: bool, viewed_chat: Option<&str>, completed_chat: &str) -> bool {
+    focused
+        && viewed_chat.is_some_and(|viewed| {
+            let parent = completed_chat
+                .split("~side-")
+                .next()
+                .unwrap_or(completed_chat);
+            viewed == parent
+        })
+}
+
+#[cfg(test)]
+mod reply_notification_tests {
+    use super::*;
+
+    #[test]
+    fn completed_work_notices_only_while_away() {
+        let notice = |worked, stop, focused, viewed| {
+            reply_finished_eligible(stop, worked) && !viewing_reply(focused, viewed, "chat-a")
+        };
+        assert!(!notice(true, "end_turn", true, Some("chat-a")));
+        assert!(notice(true, "end_turn", true, Some("chat-b")));
+        assert!(notice(true, "end_turn", false, Some("chat-a")));
+        assert!(notice(true, "end_turn", true, None));
+        assert!(!notice(false, "end_turn", false, None));
+        assert!(!notice(true, "halted", false, None));
+        assert!(!notice(true, "cancelled", false, None));
+        assert!(!notice(true, "verification_exhausted:tests", false, None));
+        assert!(viewing_reply(true, Some("chat-a"), "chat-a~side-1"));
+    }
+}
+
 /// How a card chat's turn ended, from the engine's stop reason: a halt or a
 /// cancel is a Stop, an error, exhausted verification or `Err` a failure,
 /// anything else done.
