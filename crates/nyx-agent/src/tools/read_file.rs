@@ -20,11 +20,11 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "read_file",
-        "description": "Read a workspace text file, or return a PNG or JPEG as an input_image data URL.",
+        "description": "Read a text file, or return a PNG or JPEG as an input_image data URL.",
         "parameters": {
             "type": "object",
             "properties": {
-                "target_file": {"type": "string", "description": "Path relative to the workspace."},
+                "target_file": {"type": "string", "description": "Relative to the workspace, or full."},
                 "offset": {"type": "integer", "description": "1-based line to start at."},
                 "limit": {"type": "integer", "description": "How many lines to return. Default 2000, max 5000."}
             },
@@ -55,7 +55,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     let spooled = super::spool::find(workspace, &raw);
     let path = match &spooled {
         Some((path, _)) => path.clone(),
-        None => match reach(workspace, session, &raw) {
+        None => match reach(workspace, &raw) {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e),
         },

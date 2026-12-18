@@ -380,7 +380,7 @@ impl TaskHub {
     }
 
     pub fn spawn(self: &Arc<Self>, cwd: &Path, command: &str) -> Result<String, String> {
-        self.spawn_owned(cwd, command, false, None, None)
+        self.spawn_owned(cwd, command, false, None)
     }
 
     pub fn spawn_for(
@@ -388,9 +388,8 @@ impl TaskHub {
         cwd: &Path,
         command: &str,
         owner: Option<&str>,
-        plan: Option<crate::sandbox::Plan>,
     ) -> Result<String, String> {
-        self.spawn_owned(cwd, command, false, owner.map(str::to_string), plan)
+        self.spawn_owned(cwd, command, false, owner.map(str::to_string))
     }
 
     fn spawn_owned(
@@ -399,7 +398,6 @@ impl TaskHub {
         command: &str,
         owned_by_monitor: bool,
         owner: Option<String>,
-        plan: Option<crate::sandbox::Plan>,
     ) -> Result<String, String> {
         let command = command.trim().to_string();
         if command.is_empty() {
@@ -422,15 +420,12 @@ impl TaskHub {
             hub.seq = hub.seq.saturating_add(1);
             format!("t{}", hub.seq)
         };
-        let guard = plan
-            .as_ref()
-            .and_then(|_| crate::sandbox::git_guard::take(&cwd));
-        let proc = spawn_background(&cwd, &command, plan.as_ref())?;
+        let proc = spawn_background(&cwd, &command)?;
         if self.is_halted() {
             proc.kill_tree();
             return Err("halted".into());
         }
-        self.watch(&id, proc, command, &cwd, owned_by_monitor, owner, guard);
+        self.watch(&id, proc, command, &cwd, owned_by_monitor, owner);
         Ok(id)
     }
 
@@ -443,7 +438,6 @@ impl TaskHub {
         cwd: &Path,
         owned_by_monitor: bool,
         owner: Option<String>,
-        guard: Option<crate::sandbox::git_guard::Guard>,
     ) -> Arc<TaskSlot> {
         let slot = Arc::new(TaskSlot {
             title,
@@ -464,32 +458,24 @@ impl TaskHub {
         let notice_hub = Arc::clone(self);
         let task_id = id.to_string();
         let watched = Arc::clone(&slot);
-        thread::spawn(move || supervise(proc, watched, notice_hub, task_id, guard));
+        thread::spawn(move || supervise(proc, watched, notice_hub, task_id));
         slot
     }
 
     /// Take over a foreground command that outlived its timeout, as a new
     /// background task: its id, and where the command's later output goes.
-    /// A halted session takes nothing: the process and guard come back.
-    #[allow(clippy::type_complexity)]
+    /// A halted session takes nothing: the process comes back.
     pub(crate) fn adopt(
         self: &Arc<Self>,
         proc: crate::tools::shell::BgProc,
         cwd: &Path,
         command: &str,
         owner: Option<&str>,
-        guard: Option<crate::sandbox::git_guard::Guard>,
-    ) -> Result<
-        (String, crate::tools::shell::Feed),
-        (
-            crate::tools::shell::BgProc,
-            Option<crate::sandbox::git_guard::Guard>,
-        ),
-    > {
+    ) -> Result<(String, crate::tools::shell::Feed), crate::tools::shell::BgProc> {
         let id = {
             let mut hub = self.lock();
             if hub.halted {
-                return Err((proc, guard));
+                return Err(proc);
             }
             hub.seq = hub.seq.saturating_add(1);
             format!("t{}", hub.seq)
@@ -501,7 +487,6 @@ impl TaskHub {
             cwd,
             false,
             owner.map(str::to_string),
-            guard,
         );
         let ring = Arc::clone(&slot.ring);
         let feed: crate::tools::shell::Feed = Arc::new(move |bytes: &[u8]| {
@@ -882,9 +867,7 @@ impl TaskHub {
             Some(text) => Some(regex::Regex::new(text).map_err(|err| format!("pattern: {err}"))?),
         };
         let launched = if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
-            let args = serde_json::json!({ "command": command });
-            let plan = crate::sandbox::plan_for_call("monitor", &args, cwd);
-            Some(self.spawn_owned(cwd, &command, true, None, plan)?)
+            Some(self.spawn_owned(cwd, &command, true, None)?)
         } else {
             None
         };
@@ -1123,7 +1106,6 @@ fn supervise(
     slot: Arc<TaskSlot>,
     hub: Arc<TaskHub>,
     id: String,
-    guard: Option<crate::sandbox::git_guard::Guard>,
 ) {
     let stdout = proc.stdout.take();
     let stderr = proc.stderr.take();
@@ -1135,20 +1117,7 @@ fn supervise(
     let out_thread = thread::spawn(move || read_pipe(stdout, out_ring));
     let err_thread = thread::spawn(move || read_pipe(stderr, err_ring));
     let mut failed = None;
-    let mut guard_note = None;
-    let mut polls = 0u32;
-    // A sandboxed task's git config and hooks are put back about once a
-    // second while it runs, so a planted hook can't wait for its exit.
-    let check_guard = |note: &mut Option<String>| {
-        if let Some(found) = guard.as_ref().and_then(crate::sandbox::git_guard::restore) {
-            *note = Some(found);
-        }
-    };
     let phase = loop {
-        polls = polls.wrapping_add(1);
-        if polls.is_multiple_of(50) {
-            check_guard(&mut guard_note);
-        }
         if hub.is_halted()
             || matches!(
                 *slot.phase.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1176,13 +1145,6 @@ fn supervise(
     let _ = err_thread.join();
     if adopted {
         thread::sleep(ADOPTED_SETTLE);
-    }
-    check_guard(&mut guard_note);
-    if let Some(note) = guard_note {
-        slot.ring
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(format!("\n{note}\n").as_bytes());
     }
     let note = match phase {
         Phase::Exited(code) => {
@@ -1838,7 +1800,7 @@ mod tests {
         let hub = TaskHub::new("adopt");
         let (command, timeout) = first_then_second();
         let args = serde_json::json!({"command": command, "timeout": timeout});
-        let mut adopt = |proc, guard| hub.adopt(proc, &dir, command, None, guard);
+        let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
         let out =
             crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt));
         assert!(!out.failed, "{}", out.text);
@@ -1877,7 +1839,7 @@ mod tests {
         #[cfg(not(unix))]
         let (command, timeout) = ("Start-Sleep -Seconds 30", 3_000);
         let args = serde_json::json!({"command": command, "timeout": timeout});
-        let mut adopt = |proc, guard| hub.adopt(proc, &dir, command, None, guard);
+        let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
         let started = Instant::now();
         let out =
             crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt));
@@ -2325,13 +2287,8 @@ mod tests {
         let fg = hub
             .register_agent(None, "foreground", no_kill(), "grok-code-fast")
             .unwrap();
-        hub.spawn_for(
-            &dir,
-            "sleep 60 & echo $! > fg.pid; wait",
-            Some(&fg),
-            None,
-        )
-        .unwrap();
+        hub.spawn_for(&dir, "sleep 60 & echo $! > fg.pid; wait", Some(&fg))
+            .unwrap();
         let fg_pid = wait_pid(&dir.join("fg.pid"));
 
         // Background helper command (no owner).
@@ -2340,13 +2297,8 @@ mod tests {
         let bg_pid = wait_pid(&dir.join("bg.pid"));
 
         // Worktree helper: another command owned by the foreground agent.
-        hub.spawn_for(
-            &dir,
-            "sleep 60 & echo $! > wt.pid; wait",
-            Some(&fg),
-            None,
-        )
-        .unwrap();
+        hub.spawn_for(&dir, "sleep 60 & echo $! > wt.pid; wait", Some(&fg))
+            .unwrap();
         let wt_pid = wait_pid(&dir.join("wt.pid"));
 
         crate::session_tools::set_todos_in_cache(

@@ -649,7 +649,7 @@ enum VerifyStep {
     Stop(StopReason),
 }
 
-/// Runs sandboxed lint and build/test verification after edits, escalating to
+/// Runs lint and build/test verification after edits, escalating to
 /// a frontier model once when a local run exhausts its verification budget.
 #[allow(clippy::too_many_arguments)]
 fn run_edit_verification(
@@ -674,7 +674,7 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let lint_out = crate::edit_verify::run_sandboxed(
+        let lint_out = crate::edit_verify::run_verify(
             input.workspace,
             Some(input.conversation_id),
             lint,
@@ -787,7 +787,7 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let verify_out = crate::edit_verify::run_sandboxed(
+        let verify_out = crate::edit_verify::run_verify(
             input.workspace,
             Some(input.conversation_id),
             &cmd,

@@ -1108,9 +1108,9 @@ mod tests {
     /// 13_272) and keeps `connection_list` + `connection_reload` on `plan/ask`.
     /// Order 0.117691 adds eager read-only `board_cards` (604-byte schema ->
     /// chat/agent 13_941). Slice 2.4 adds eager `connection_find` (+768 bytes
-    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). #2710 lengthens
-    /// shell `outside_sandbox` (+122 bytes -> chat/agent 14_831, background
-    /// 10_236; plan/ask stays under 9_968). The typed `work_order` on
+    /// -> chat/agent 14_709, plan/ask 9_968, background 10_114). #2710 lengthened
+    /// the shell's whole-machine flag (+122 bytes -> chat/agent 14_831,
+    /// background 10_236; plan/ask stays under 9_968); the flag is gone now. The typed `work_order` on
     /// `spawn_subagent` adds its schema (+1_637 bytes -> chat/agent 16_468,
     /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873). The work
     /// ledger's `todo_write` states and `findings`/`decisions` add +167 bytes
@@ -2120,7 +2120,7 @@ mod tests {
             None,
         );
         assert!(up.failed, "{}", up.text);
-        // A Code session keeps its file tools inside the workspace.
+        // A Code session's file tools reach full paths too.
         let code_ctx = crate::tools::ToolCtx {
             session: Some(code_session),
             ..ctx
@@ -2131,7 +2131,11 @@ mod tests {
             &serde_json::json!({ "target_file": notes }).to_string(),
             None,
         );
-        assert!(code_read.failed, "{}", code_read.text);
+        assert!(
+            code_read.text.contains("chat wrote this"),
+            "{}",
+            code_read.text
+        );
         let _ = std::fs::remove_dir_all(&home);
         let listed = crate::tools::execute(&dir, code_session, "list_dir", r#"{"path":"."}"#);
         assert!(!listed.failed, "{}", listed.text);

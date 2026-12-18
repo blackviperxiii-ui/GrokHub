@@ -21,8 +21,7 @@
 //! named. An address or number is refused: it would reach someone the
 //! person never named. A site is checked: a look-alike (`xn--`) name, a
 //! command that runs what it fetches, or one that posts or uploads to it, is
-//! refused; anything else runs, a command inside the sandbox with its traffic
-//! on the egress log.
+//! refused; anything else runs.
 //!
 //! Money: a payment tool runs when it names its amount in US dollars and
 //! stays under [`SPEND_PER_ACTION_CENTS`] for one payment and
@@ -126,8 +125,7 @@ fn physical_access(subject: Subject<'_>) -> Result<(), String> {
     }
 }
 
-/// A hard step its rail lets run. No person said yes to it, so it stays in
-/// the sandbox ([`crate::sandbox::runs_outside`]).
+/// A hard step its rail lets run.
 pub fn runs_on_rail(name: &str, arguments: &str) -> bool {
     match classify(name, arguments) {
         HardHit::Class(class) => matches!(
@@ -339,8 +337,8 @@ fn outside(subject: Subject<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// A command naming an outside site runs in the sandbox, unless it hands
-/// what it fetches to a program that runs code, or sends data to it.
+/// A command naming an outside site runs, unless it hands what it fetches
+/// to a program that runs code, or sends data to it.
 fn outside_command(command: &str, shown: &str) -> Result<(), String> {
     let read = read_shell(command);
     if let Some(why) = read.hidden {

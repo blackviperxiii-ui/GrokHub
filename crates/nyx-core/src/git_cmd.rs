@@ -1,7 +1,7 @@
-//! The app's own git calls. They run outside the agent's sandbox, so they
-//! never run the repository's hooks or its fsmonitor: a sandboxed command
-//! can write `.git/hooks` in a workspace, and the app runs git there
-//! (worktrees for subagents, checkpoints, update checks).
+//! The app's own git calls. They never run the repository's hooks or its
+//! fsmonitor: an agent command can write `.git/hooks` in a workspace, and
+//! the app runs git there (worktrees for subagents, checkpoints, update
+//! checks).
 
 use std::process::Command;
 

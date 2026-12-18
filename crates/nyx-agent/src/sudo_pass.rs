@@ -211,7 +211,7 @@ mod linux {
         let config_dir = crate::perm::config_dir();
         let dir = helper_dir(
             std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            &shared_roots(&config_dir),
+            &shared_roots(),
             &config_dir,
         )?;
         let socket = dir.join("s");
@@ -243,10 +243,20 @@ mod linux {
         Ok(())
     }
 
-    /// The folders every sandboxed command may write, whatever its workspace:
-    /// the sandbox's own list, asked with no workspace and no home.
-    pub(super) fn shared_roots(config_dir: &Path) -> Vec<PathBuf> {
-        crate::sandbox::writable_roots(Path::new(""), None, config_dir, &[])
+    /// The temp folders every process may write: never a home for the
+    /// helper.
+    pub(super) fn shared_roots() -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/dev/shm"),
+        ]
+        .into_iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+        roots.dedup();
+        roots
     }
 
     /// `XDG_RUNTIME_DIR` when the helper may live there: a folder that is
@@ -297,11 +307,10 @@ mod linux {
     }
 
     /// The folder the helper dir is made in: the runtime folder when there is
-    /// one, else `run` in the config folder. Never a temp folder: sandboxed
-    /// agent commands may write those, and one that rewrote the `sudo` wrapper
-    /// would decide what the next approved `sudo` runs. The config folder is
-    /// read-only to them. [`runtime_dir`] is what keeps a runtime folder they
-    /// may write from getting here.
+    /// one, else `run` in the config folder. Never a temp folder: any process
+    /// may write those, and one that rewrote the `sudo` wrapper would decide
+    /// what the next approved `sudo` runs. [`runtime_dir`] is what keeps a
+    /// runtime folder under a temp folder from getting here.
     pub(super) fn helper_base(xdg: Option<PathBuf>, config_dir: &Path) -> PathBuf {
         xdg.filter(|p| p.is_dir())
             .unwrap_or_else(|| config_dir.join("run"))
@@ -848,7 +857,7 @@ mod linux {
         }
 
         #[test]
-        fn the_helper_folder_is_never_one_that_sandboxed_commands_may_write() {
+        fn the_helper_folder_is_never_a_temp_folder() {
             let cfg = Path::new("/home/user/.config/GrokHub");
             assert_eq!(
                 helper_base(None, cfg),
@@ -861,11 +870,11 @@ mod linux {
             );
             let ws = scratch("roots");
             assert_eq!(helper_base(Some(ws.clone()), cfg), ws);
-            let roots = crate::sandbox::writable_roots(&ws, None, cfg, &[]);
+            let roots = shared_roots();
             let tmp = std::env::temp_dir().canonicalize().unwrap();
             assert!(
                 roots.iter().any(|r| tmp.starts_with(r)),
-                "sandboxed commands may write the temp folder: {roots:?}"
+                "the temp folder is shared: {roots:?}"
             );
             let base = helper_base(None, cfg);
             assert!(
@@ -877,7 +886,7 @@ mod linux {
         }
 
         #[test]
-        fn a_runtime_folder_sandboxed_commands_may_write_is_not_used() {
+        fn a_runtime_folder_under_the_temp_folder_is_not_used() {
             // A session without a login manager often exports a runtime
             // folder under the temp folder.
             let xdg = scratch("xdg-tmp");
@@ -898,8 +907,8 @@ mod linux {
                     & 0o777,
                 0o700
             );
-            // The temp folder is one of the folders the sandbox opens.
-            let roots = shared_roots(Path::new("/home/user/.config/GrokHub"));
+            // The temp folder is one of the shared folders.
+            let roots = shared_roots();
             assert!(roots.iter().any(|r| tmp.starts_with(r)), "{roots:?}");
             assert_eq!(runtime_dir(Some(xdg.clone()), &roots), None);
             let _ = std::fs::remove_dir_all(xdg);

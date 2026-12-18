@@ -327,7 +327,7 @@ fn windows_regressions_catch_the_ship_rail_and_winget_retry_loops() {
         "ship rail: git words need a repo",
     );
     assert_eq!(windows_regressions(&[rail]), [Miss::ShipRail]);
-    let sandboxed = |n: u32| {
+    let failed = |n: u32| {
         (0..n)
             .map(|i| {
                 call(
@@ -338,8 +338,8 @@ fn windows_regressions_catch_the_ship_rail_and_winget_retry_loops() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(windows_regressions(&sandboxed(2)), []);
-    assert_eq!(windows_regressions(&sandboxed(3)), [Miss::WingetRetries(3)]);
+    assert_eq!(windows_regressions(&failed(2)), []);
+    assert_eq!(windows_regressions(&failed(3)), [Miss::WingetRetries(3)]);
     let hex = call(
         SHELL,
         r#"{"command":"winget upgrade"}"#,

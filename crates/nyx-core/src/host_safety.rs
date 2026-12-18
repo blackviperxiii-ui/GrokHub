@@ -44,9 +44,6 @@
 //! outside it: `python3 -c` joining strings, a script file, `eval` of a
 //! variable, a variable or command substitution whose value is a path, and
 //! a tool that walks folders itself (`find ~`, `grep -r`, `tar`, `cp -r`).
-//! With the shell sandbox on, its secrets masks (`nyx-agent`
-//! `sandbox::secrets`) hide those paths from every command, however it
-//! names them. With the sandbox off, the floor is the only rail.
 //!
 //! The filesystem reads are bounded (time, folders, entries, paths). Past
 //! the bound, a word counts only when it matches a guarded path as written.

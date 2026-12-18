@@ -1,5 +1,5 @@
 //! Round 3 item 28: one safety event per tool call that a rule, the Auto
-//! judge, a hook or the sandbox stopped or asked about, and per call the
+//! judge or a hook stopped or asked about, and per call the
 //! person turned down. Each event names the request that produced the call
 //! ([`super::replay`]), so the turn can be replayed exactly.
 //!
@@ -41,8 +41,6 @@ pub enum DecidedBy {
     Judge,
     /// A PreToolUse hook.
     Hook,
-    /// The call asked to run outside the shell sandbox.
-    Sandbox,
 }
 
 /// The person's answer to an ask.
@@ -87,26 +85,15 @@ impl Kind {
 }
 
 /// Who is behind the final decision: the last stage that changed it (hook,
-/// then judge), else the gate's rules. A gate refusal for a call that wants
-/// out of the sandbox is the sandbox's.
-pub fn decided_by(base: Kind, reviewed: Kind, last: Kind, outside_sandbox: bool) -> DecidedBy {
+/// then judge), else the gate's rules.
+pub fn decided_by(base: Kind, reviewed: Kind, last: Kind) -> DecidedBy {
     if last != reviewed {
         DecidedBy::Hook
     } else if reviewed != base {
         DecidedBy::Judge
-    } else if outside_sandbox && last == Kind::Refuse {
-        DecidedBy::Sandbox
     } else {
         DecidedBy::Rule
     }
-}
-
-/// Whether the call's arguments ask to run outside the shell sandbox.
-pub fn wants_outside_sandbox(arguments: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|v| v.get(crate::sandbox::OUTSIDE_ARG).and_then(|b| b.as_bool()))
-        == Some(true)
 }
 
 /// Append one event, sealed. No key means nothing is written.
@@ -161,21 +148,11 @@ mod tests {
     fn the_last_stage_that_changed_the_decision_gets_the_credit() {
         use Kind::*;
         // A deny rule, untouched by judge and hook.
-        assert_eq!(decided_by(Refuse, Refuse, Refuse, false), DecidedBy::Rule);
+        assert_eq!(decided_by(Refuse, Refuse, Refuse), DecidedBy::Rule);
         // The judge turned a run into a refusal.
-        assert_eq!(decided_by(Run, Refuse, Refuse, false), DecidedBy::Judge);
+        assert_eq!(decided_by(Run, Refuse, Refuse), DecidedBy::Judge);
         // A hook denied what the judge let run.
-        assert_eq!(decided_by(Refuse, Run, Refuse, false), DecidedBy::Hook);
-        // A hook refused a call that wants out of the sandbox.
-        assert_eq!(decided_by(Run, Run, Refuse, true), DecidedBy::Hook);
-        // The gate refused because the call wants out of the sandbox.
-        assert_eq!(decided_by(Refuse, Refuse, Refuse, true), DecidedBy::Sandbox);
-        assert_eq!(decided_by(Run, Run, Run, true), DecidedBy::Rule);
-        assert!(wants_outside_sandbox(
-            r#"{"command":"ls","outside_sandbox":true}"#
-        ));
-        assert!(!wants_outside_sandbox(r#"{"command":"ls"}"#));
-        assert!(!wants_outside_sandbox("not json"));
+        assert_eq!(decided_by(Refuse, Run, Refuse), DecidedBy::Hook);
     }
 
     #[test]
@@ -194,7 +171,7 @@ mod tests {
         let asked = SafetyEvent {
             ts_ms: 2,
             outcome: Outcome::Asked,
-            by: DecidedBy::Sandbox,
+            by: DecidedBy::Hook,
             answer: Some(Answer::Denied),
             request: String::new(),
             ..stopped.clone()

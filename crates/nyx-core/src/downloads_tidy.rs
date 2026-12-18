@@ -309,7 +309,7 @@ fn move_offer(findings: &[Finding]) -> FixOffer {
         .map(|f| display_path(&f.file.path))
         .collect();
     // Pulse routes this chip as mode "tidy": approve the list, then
-    // pc_tidy_trash / trash_paths (outside the Windows shell sandbox).
+    // pc_tidy_trash / trash_paths.
     // `steps` carries the Downloads filenames for that native move.
     FixOffer {
         label: label.clone(),

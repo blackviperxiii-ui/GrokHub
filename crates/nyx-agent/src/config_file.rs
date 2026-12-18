@@ -1,5 +1,5 @@
 //! The flat `key = value` files in the config folder (`batched_tools.toml`,
-//! `shell_sandbox.toml` and the rest), read one way.
+//! `compaction.toml` and the rest), read one way.
 //!
 //! `#` starts a comment outside quotes, blank lines are skipped, a value may
 //! be quoted, and the last line for a key wins. A switch takes true or false

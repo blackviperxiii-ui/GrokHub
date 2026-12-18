@@ -371,7 +371,7 @@ fn slim_cabin_core() -> String {
     format!(
         "You are the assistant on {} through {}. {} Use tools directly. \
 Ask before deleting unnamed items, sending messages, paying, or publishing. \
-Never bypass the sandbox, access denied, or security protections. \
+Never bypass access denied or security protections. \
 Keep helper files out of AppData. Do not invent counts, outputs, or paths.",
         nyx_core::cabin_rules::HOST_PLACE,
         nyx_core::brand::product_name(),

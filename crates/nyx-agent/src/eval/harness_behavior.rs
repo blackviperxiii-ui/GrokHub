@@ -423,8 +423,8 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
         "self_check",
         !template.contains("Paths stay inside the workspace")
             && !template.contains("Path tools stay in the workspace")
-            && template.contains("in Chat a full path reaches the user's own files"),
-        "prompt path reach matches Chat and Code",
+            && template.contains("a full path reaches any file on the PC"),
+        "prompt says a full path reaches any file",
     );
 
     let passed = cases.iter().filter(|c| c.passed).count();

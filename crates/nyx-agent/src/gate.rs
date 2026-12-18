@@ -82,9 +82,7 @@ const CONTROL: &[&str] = &[
     "run_routine",
     // Saves the last turn's steps as a routine; it saves no consent.
     "save_routine",
-    // Runs a Python script. It runs on its own only where the OS sandbox fully
-    // holds it (see `decide_with`); anywhere else it is a soft step like a
-    // command.
+    // Runs a Python script: a soft step like a command.
     "run_tool_script",
     // Apply / undo a diagnose fix plan (attended, system_state).
     "repair_apply",
@@ -509,8 +507,8 @@ pub fn decide_with(
 pub enum Class {
     /// The hard floor, a rail, a Deny rule or the phase refuses it.
     Refused(String),
-    /// It runs on a rule of its own: a read, an allow rule or grant, the
-    /// sandbox holding a script, a latched Always.
+    /// It runs on a rule of its own: a read, an allow rule or grant, a
+    /// latched Always.
     Runs,
     /// It runs on the mode's say alone: when someone is here, or under
     /// Always. Unattended auto-review and a routine's consent judge these;
@@ -574,7 +572,7 @@ pub fn class_of(
 }
 
 /// [`decide_with`]; `strict` gives no step a pass on the mode's say: no
-/// soft run, no auto-backup or sandbox pass for Auto.
+/// soft run, no auto-backup pass for Auto.
 #[allow(clippy::too_many_arguments)]
 fn decide_with_in(
     gate: &Gate,
@@ -616,12 +614,6 @@ fn decide_with_in(
     // Explore is read-only work. It runs in plan mode and while unattended.
     // A general spawn stays on the normal gate, so it is never looser than the parent.
     if crate::subagent::spawn_is_explore(name, arguments) {
-        return Decision::Run;
-    }
-    // A tool script is Python, so it is read-only only where the OS sandbox
-    // holds it: writes fenced, the network only through the proxy, secrets
-    // hidden. Elsewhere (Windows, the sandbox off, no Landlock) it asks.
-    if name == crate::tools::ptc::NAME && crate::tools::ptc::sandbox_holds(workspace) {
         return Decision::Run;
     }
     // A routine's steps each meet this gate inside the run, so starting one
@@ -706,21 +698,15 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_script_asks_where_the_sandbox_does_not_hold_it() {
-        // Python can write, delete and reach the network, so with the sandbox
-        // off it runs like a command when someone is here, and plan mode and
-        // unattended runs refuse it.
+    fn a_tool_script_runs_like_a_command() {
+        // Python can write, delete and reach the network, so it runs like a
+        // command when someone is here, and plan mode and unattended runs
+        // refuse it.
         let config = std::env::temp_dir().join(format!("gate-ptc-{}", std::process::id()));
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(
-            config.join(crate::sandbox::CONFIG_NAME),
-            "enabled = false\n",
-        )
-        .unwrap();
         let _pin = crate::perm::ConfigGuard::set(&config);
         let ws = std::path::Path::new("/home/user/my-app");
         let args = r#"{"script":"print(1)"}"#;
-        assert!(!crate::tools::ptc::sandbox_holds(ws));
         let decide_ptc = |g: &Gate| decide_with(g, "run_tool_script", args, false, None, ws, None);
         assert_eq!(
             decide_ptc(&gate(PermMode::Auto, false, true, false)),

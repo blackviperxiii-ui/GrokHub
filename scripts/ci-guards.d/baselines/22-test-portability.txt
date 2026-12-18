@@ -35,13 +35,6 @@ crates/nyx-agent/src/perm/tests.rs:tmp-path:"/tmp/x/timeout 5 ls",
 crates/nyx-agent/src/perm/tests.rs:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
 crates/nyx-agent/src/repair/fix_tests.rs:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
 crates/nyx-agent/src/routine_draft_tests.rs:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:socket: PathBuf::from("/tmp/egress-7-0/s"),
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"/tmp/sudo true",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"/usr/bin/../../tmp/sudo true",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"exec -a sudo bash -c 'echo out > /tmp/x'",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"false && sudo true; echo out > /tmp/x",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"sudo ls $(touch /tmp/x)",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:bridge: Some((PathBuf::from("/tmp/s"), 1)),
 crates/nyx-agent/src/sudo_pass.rs:unquoted-echo:"echo ask pass",
 crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
 crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\

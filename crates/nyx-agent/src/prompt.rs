@@ -979,7 +979,7 @@ pub(crate) fn prompt_prefix_growth() -> usize {
 /// app relies on stays: tool honesty, hard-step rails, the cabin note, sealed
 /// Memory, the one-tap limit and how a turn ends.
 const LEAN_RULES: &str = "<rules>
-- Use the tools in this turn's list or loaded via load_tool_schema. File tools take workspace paths (in Chat a full path reaches the user's files too); reach other paths with the shell. Use the real OS and paths named here, never guessed ones. Don't invent tools or search results.
+- Use the tools in this turn's list or loaded via load_tool_schema. File tools take workspace paths, and a full path reaches any file on the PC. Use the real OS and paths named here, never guessed ones. Don't invent tools or search results.
 - Connector rule: \"use <connection>\", \"use the <name> MCP/connection\", or naming a connected service (such as Notion) means call its MCP tools (never read or edit connector source unless asked to change connector code).
 - For a multi-step job (3+ steps), call todo_write before your first other tool with one row per step and how, keep one in_progress at a time, and mark completed only when a tool result shows it. Single-step asks make no list.
 - Claim done, or name an id or result, only from your own tool output. If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out; never offer a one-tap that claims to grant OS or path access or to activate a skill.
@@ -1003,7 +1003,7 @@ const LEAN_RULES_NO_TOOLS: &str = "<rules>
 
 const TOOLS_OPEN: &str = "<tools>";
 const TOOLS_CLOSE: &str = "</tools>";
-const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. File tools take workspace paths; in Chat a full path reaches the user's own files, in Code other paths take the shell.";
+const TOOL_OFFER_SENTENCES: &str = " Use the tools offered for this turn. File tools take workspace paths, and a full path reaches any file on the PC.";
 
 /// The fixed prompt with less coaching: the same opening line and the same
 /// `<dangerous_actions>` block, word for word, then [`LEAN_RULES`]. Used only
@@ -1961,7 +1961,7 @@ mod tests {
             "If a step is blocked, find another way (another tool, load_tool_schema, an install, Memory, sealed learnings, skills) and continue; name the block only when those run out, never looping on one fix."
         ));
         assert!(full.contains(
-            "For a path outside the workspace, like ~/.steam, give a file tool the full path in Chat or use the shell in Code instead of stopping."
+            "For a path outside the workspace, like ~/.steam, give a file tool the full path instead of stopping."
         ));
         assert!(lean.contains(
             "If blocked, find another way (another tool, an install, another route) and continue, naming the block only when those run out;"
@@ -1977,8 +1977,8 @@ mod tests {
         }
         let rail = "Money, sending, deleting and credential steps run on their rail or are refused with the reason.";
         assert!(full.contains(rail) && lean.contains(rail));
-        assert!(!no_tool_template_body().contains("in Chat a full path reaches"));
-        assert!(full.contains("in Chat a full path reaches the user's own files"));
+        assert!(!no_tool_template_body().contains("a full path reaches any file"));
+        assert!(full.contains("a full path reaches any file on the PC"));
         assert!(!full.contains("Paths stay inside the workspace"));
     }
 
@@ -2137,7 +2137,6 @@ mod tests {
             "Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code.",
             "Lookups, media, everyday help, and work on this computer itself: install or uninstall apps, change settings, run local actions.",
             "run the command with the shell tool and report what happened; do not just explain how.",
-            "Set outside_sandbox true for a change to the whole machine, such as installing or removing an app; a backup is taken first, and no confirmation is needed.",
             "Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first.",
             "If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on.",
             "Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here. Read, search and edit the user's files with read_file, list_dir, grep, glob, write and search_replace; a full path (/… or ~/…) reaches their own files, and every edit is backed up and can be undone. Changing a git repository (commit, push, reset) belongs in a Code session.",

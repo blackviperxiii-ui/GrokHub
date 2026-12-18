@@ -194,7 +194,7 @@ pub enum StepKind {
         tool: String,
         args: Map<String, Value>,
     },
-    /// A file in the routine's folder, run in the script sandbox. `args`
+    /// A file in the routine's folder, run as a tool script. `args`
     /// reach it filled, as JSON.
     Script {
         file: String,

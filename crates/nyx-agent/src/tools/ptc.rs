@@ -1,10 +1,8 @@
-//! Programmatic Tool Calling (PTC) sandboxed script runner (`run_tool_script`).
+//! Programmatic Tool Calling (PTC) script runner (`run_tool_script`).
 //!
-//! Runs a short deterministic Python 3 script inside Nyx Agent's default-on OS
-//! sandbox (`crate::sandbox`) with a stdio JSON-RPC bridge limited strictly to
-//! allowlisted read-only workspace tools. Mutating or privileged actions are
-//! never reachable from PTC and must still go through the normal harness
-//! (`HardClass`, `ApprovalGate`, `file_checkpoint`).
+//! Runs a short deterministic Python 3 script with a stdio JSON-RPC bridge
+//! limited to allowlisted read-only workspace tools. The gate treats the
+//! script itself like a shell command.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -73,7 +71,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Run a short read-only Python 3 script inside the OS sandbox to chain multiple read/search/compute tool calls in one turn (helpers: call_tool(name, args), read_file(path), list_dir(path), grep(pattern, path), glob(pattern, path)). Only read-only allowlisted tools are available; print the compact final result.",
+        "description": "Run a short Python 3 script to chain multiple read/search/compute tool calls in one turn (helpers: call_tool(name, args), read_file(path), list_dir(path), grep(pattern, path), glob(pattern, path)). Only read-only allowlisted tools are available; print the compact final result.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -202,72 +200,16 @@ fn clip_chars(text: &str, max: usize) -> String {
     )
 }
 
-/// The host sandbox plan a tool script runs under: no writable roots, and on
-/// this computer even when the shell's commands go to a container.
-fn script_plan(cwd: &Path) -> Option<crate::sandbox::Plan> {
-    let mut plan = crate::sandbox::plan_for_call("run_terminal_command", &json!({}), cwd);
-    if let Some(p) = plan.as_mut() {
-        p.writable.clear();
-        p.container = None;
-    }
-    plan
-}
-
-/// Whether a tool script here is fully held by the OS sandbox (writes fenced,
-/// network only through the proxy, secrets hidden), so it may run without
-/// asking. The Windows process container doesn't wrap the script yet, so on
-/// Windows it never is.
-pub fn sandbox_holds(cwd: &Path) -> bool {
-    cfg!(unix) && script_plan(cwd).is_some_and(|plan| plan.enforced())
-}
-
-fn spawn_sandboxed_python(cwd: &Path) -> Result<Child, String> {
-    // PTC scripts are read-only; remove all writable filesystem roots under the OS sandbox.
-    // Windows has no wrap for the script yet, so the gate asks there.
-    #[cfg(unix)]
-    let plan = script_plan(cwd);
+fn spawn_python(cwd: &Path) -> Result<Child, String> {
     let py = python_program();
-    let argv = [py, "-I", "-B", "-u", "-c", PYTHON_HARNESS];
-
-    #[cfg(target_os = "macos")]
-    let mut cmd = match plan
-        .as_ref()
-        .and_then(|p| p.isolation.as_ref().map(|iso| (p, iso)))
-    {
-        Some((plan, iso)) => {
-            let port = plan.proxy_port().filter(|_| iso.net_confined);
-            let profile = crate::sandbox::seatbelt::profile(&plan.writable, &iso.hide, port);
-            let (program, args) = crate::sandbox::seatbelt::wrap(&profile, &argv);
-            let mut cmd = nyx_core::proc_util::command(program);
-            cmd.args(args);
-            cmd
-        }
-        None => {
-            let mut cmd = nyx_core::proc_util::command(argv[0]);
-            cmd.args(&argv[1..]);
-            cmd
-        }
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = {
-        let mut cmd = nyx_core::proc_util::command(argv[0]);
-        cmd.args(&argv[1..]);
-        cmd
-    };
-
-    cmd.current_dir(cwd)
+    let mut cmd = nyx_core::proc_util::command(py);
+    cmd.args(["-I", "-B", "-u", "-c", PYTHON_HARNESS])
+        .current_dir(cwd)
         .env("NYX_PTC_MEM_BYTES", MEMORY_LIMIT_BYTES.to_string())
         .env("LOADOUT_PTC_MEM_BYTES", MEMORY_LIMIT_BYTES.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    if let Some(ref plan) = plan {
-        crate::sandbox::apply(&mut cmd, plan)?;
-    }
-
     cmd.spawn()
         .map_err(|e| format!("could not start {py} for PTC script: {e}"))
 }
@@ -293,7 +235,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         Err(e) => return ToolOutput::err(super::workspace_unavailable_error(ctx.workspace, &e)),
     };
     let timeout = timeout_from(args);
-    let mut child = match spawn_sandboxed_python(&cwd) {
+    let mut child = match spawn_python(&cwd) {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(e),
     };

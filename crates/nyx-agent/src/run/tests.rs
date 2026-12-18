@@ -4240,7 +4240,7 @@ fn a_refused_tool_does_not_raise_the_next_effort() {
 }
 
 #[test]
-fn a_site_named_only_by_outside_text_runs_sandboxed_but_never_takes_data() {
+fn a_site_named_only_by_outside_text_runs_but_never_takes_data() {
     // A spooled tool result reads back fenced: outside text, with no network.
     let page = format!("{}/page.txt", crate::compact::TOOL_OUTPUT_SPOOL_DIR);
     let plant = |dir: &std::path::Path| {
@@ -4346,7 +4346,7 @@ fn a_site_named_only_by_outside_text_runs_sandboxed_but_never_takes_data() {
     assert_eq!(no.asks.load(Ordering::SeqCst), 0, "{history:?}");
     assert!(
         dir.join("sent.txt").exists(),
-        "naming the site in a local step runs in the sandbox: {history:?}"
+        "naming the site in a local step runs: {history:?}"
     );
 
     let dir = workspace("origin-yours");
@@ -4859,7 +4859,7 @@ fn loop_gate_auto_always_and_unattended() {
         cancel_on_text: false,
         steer: None,
     };
-    let (out, history, _) = once(
+    let (out, _, _) = once(
         &escape,
         &dir,
         chat(gate::PermMode::Always, true, false),
@@ -4867,10 +4867,10 @@ fn loop_gate_auto_always_and_unattended() {
         &quiet,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert!(history.iter().any(|item| matches!(
-        item,
-        InputItem::FunctionCallOutput { output, .. } if output.contains("escapes")
-    )));
+    // A path above the workspace is written like any other.
+    let above = dir.parent().unwrap().join("nope.txt");
+    assert_eq!(std::fs::read_to_string(&above).unwrap(), "x");
+    let _ = std::fs::remove_file(&above);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

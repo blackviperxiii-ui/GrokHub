@@ -4543,17 +4543,11 @@ mod tests {
         let key = old.key.clone();
 
         // The lead first names work this chat does not have, then the
-        // conflicted work. The helper tries to read the old worktree.
+        // conflicted work.
         let helper_task = Arc::new(Mutex::new(String::new()));
         let refusal = Arc::new(Mutex::new(String::new()));
-        let old_tree_read = Arc::new(Mutex::new(String::new()));
-        let (task, heard, read) = (
-            Arc::clone(&helper_task),
-            Arc::clone(&refusal),
-            Arc::clone(&old_tree_read),
-        );
+        let (task, heard) = (Arc::clone(&helper_task), Arc::clone(&refusal));
         let (parent_id, redo_key) = (sid.clone(), key.clone());
-        let old_file = old.tree.join("a.txt");
         let client = fake(&sid, move |req, _cancel, n| {
             let depth = depth_of(&parent_id, &req.conversation_id);
             match (depth, n) {
@@ -4564,14 +4558,6 @@ mod tests {
                 }
                 (1, 0) => {
                     *task.lock().unwrap() = task_of(req);
-                    one(
-                        "r",
-                        "read_file",
-                        &json!({"target_file": old_file.to_string_lossy()}).to_string(),
-                    )
-                }
-                (1, 1) => {
-                    *read.lock().unwrap() = last_output(req);
                     one("w", "write", r#"{"path":"note.txt","content":"redone"}"#)
                 }
                 _ => Ok(text_turn("done", Usage::default())),
@@ -4608,10 +4594,8 @@ mod tests {
             ),
             "{told}"
         );
-        // The helper is not sent to the old worktree: the file tools open
-        // only its own.
+        // The helper is not sent to the old worktree.
         assert!(!told.contains(&old.tree.display().to_string()), "{told}");
-        assert_eq!(*old_tree_read.lock().unwrap(), "path escapes the workspace");
 
         // One new record, for the redo: the refused call made none. Its
         // tree was cut from the project as the first merge left it.
@@ -7417,8 +7401,8 @@ mod tests {
                 "{name}: {outputs:?}"
             );
         }
-        // A script passes the read-only gate only where the OS sandbox holds
-        // it; then the set stops it. Either way it never runs.
+        // A script meets the read-only gate or the set. Either way it never
+        // runs.
         let script = &outputs["run_tool_script"];
         let read_only = "read-only in this phase: `run_tool_script` is not available. \
                          Use read_file, list_dir, grep, glob, web search or a read-only \

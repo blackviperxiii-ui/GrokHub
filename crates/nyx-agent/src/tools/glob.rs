@@ -23,7 +23,7 @@ pub fn schema() -> Value {
     })
 }
 
-pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
+pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     let pattern = str_field(args, "pattern");
     if pattern.is_empty() {
         return ToolOutput::err("pattern is required");
@@ -35,7 +35,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         Ok(g) => g.compile_matcher(),
         Err(e) => return ToolOutput::err(e.to_string()),
     };
-    let root = match reach(workspace, session, &str_field(args, "path")) {
+    let root = match reach(workspace, &str_field(args, "path")) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
