@@ -1,0 +1,1 @@
+- Calm resting borders on Settings form controls and secondary action buttons (while keeping active theme pills highlighted) and stop `"Open data folder"` in `Privacy & data` from stretching full width (`ops-dark` and `light`).
