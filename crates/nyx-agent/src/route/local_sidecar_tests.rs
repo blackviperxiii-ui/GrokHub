@@ -2980,3 +2980,36 @@ fn llama_args_honors_manual_ctx_override_and_clears() {
     );
     crate::route::local_perf::set_ctx_override(None);
 }
+
+#[test]
+fn a_gpu_backend_that_did_not_load_is_named_with_the_loader_reason() {
+    let log = "load_backend: failed to load C:\\Users\\user\\AppData\\Roaming\\app\\bin\\ggml-hip.dll: The specified module could not be found.\r\n\
+load_backend: loaded CPU backend from C:\\Users\\user\\AppData\\Roaming\\app\\bin\\ggml-cpu-zen4.dll\r\n\
+main: server is listening on http://127.0.0.1:8080\n";
+    assert_eq!(
+        unloaded_backends(log),
+        vec![(
+            Backend::Rocm,
+            "ggml-hip.dll: The specified module could not be found.".to_string()
+        )]
+    );
+    let linux = "ggml_backend_load_best: failed to load /home/user/.config/app/bin/libggml-vulkan.so: libvulkan.so.1: cannot open shared object file\n\
+load_backend: failed to load /home/user/.config/app/bin/libggml-vulkan.so\n";
+    assert_eq!(
+        unloaded_backends(linux),
+        vec![(
+            Backend::Vulkan,
+            "libggml-vulkan.so: libvulkan.so.1: cannot open shared object file".to_string()
+        )]
+    );
+    // A model that failed to load, or a healthy GPU start, names no backend.
+    assert!(unloaded_backends(
+        "llama_model_load: failed to load model from /home/user/models/m.gguf\n\
+load_backend: loaded Vulkan backend from /home/user/bin/libggml-vulkan.so\n"
+    )
+    .is_empty());
+    assert_eq!(
+        unloaded_backends("load_backend: failed to load C:\\bin\\ggml-cuda.dll\n"),
+        vec![(Backend::Cuda, "ggml-cuda.dll didn't load".to_string())]
+    );
+}
