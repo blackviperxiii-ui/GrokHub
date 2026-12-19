@@ -5282,7 +5282,7 @@ label.toggle-row {
 }
 
 .memory > label.toggle-row {
-  max-width: 360px;
+  max-width: min(100%, 640px);
 }
 
 .toggle {
@@ -11908,6 +11908,12 @@ fieldset.channel label {
 
 .skills .skill-group > label.toggle-row {
   max-width: min(100%, 640px);
+}
+
+.connectors form.card-buttons input[type="password"] {
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 440px;
 }
 
 .mods.page-shell .mods-list > .mods-row.card {
