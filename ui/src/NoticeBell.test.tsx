@@ -64,4 +64,14 @@ describe("NoticeBell", () => {
     expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
     expect(bell).toHaveFocus();
   });
+
+  it("hides the tooltip while the Notifications popover is open", async () => {
+    render(<NoticeBell notices={NO_NOTICES} onOpen={() => {}} onClear={() => {}} onAction={() => {}} />);
+    const bell = screen.getByRole("button", { name: "Notifications" });
+    await userEvent.hover(bell);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Notifications");
+    await userEvent.click(bell);
+    expect(screen.getByRole("region", { name: "Notifications" })).toBeInTheDocument();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
 });

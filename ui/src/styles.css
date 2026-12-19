@@ -1257,9 +1257,21 @@ button.pill:focus-visible {
   gap: 2px;
   flex: 1 1 auto;
   min-height: 0;
+  padding-bottom: 8px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
+}
+
+.rail-sections-scroll:has(.rail-overflow) {
+  padding-bottom: 24px;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+.rail-advanced .rail-end {
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
 }
 
 .rail-advanced .rail-mode {
@@ -1506,6 +1518,11 @@ span.profile-avatar {
   .rail-end {
     flex-direction: row;
     margin-top: 0;
+  }
+
+  .rail-advanced .rail-end {
+    padding-top: 0;
+    border-top: none;
   }
 
   /* The tab bar keeps its count; the profile stays in Settings → Account. */

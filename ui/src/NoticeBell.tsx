@@ -35,7 +35,7 @@ export function NoticeBell({
 
   return (
     <div ref={bell} className="notice-bell">
-      <Tooltip label={label}>
+      <Tooltip label={label} disabled={open}>
         <button
           ref={toggleRef}
           type="button"
