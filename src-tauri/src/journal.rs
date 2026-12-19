@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use nyx_core::{JournalEntry, JournalStatus};
+use nyx_core::{BoardCard, BoardStatus, JournalEntry, JournalStatus};
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "decisions.json";
@@ -46,6 +46,8 @@ pub struct Question {
     pub chosen: Option<String>,
     /// The chat its mission runs in.
     pub mission: Option<String>,
+    /// Its Workboard card, while that card is still on the board.
+    pub board_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -68,6 +70,9 @@ pub enum Act {
         label: String,
     },
     Lean {
+        option_id: String,
+    },
+    RemoveOption {
         option_id: String,
     },
     Defer,
@@ -123,7 +128,7 @@ fn label_of(entry: &JournalEntry, option_id: &str) -> Option<String> {
         .map(|o| o.label.clone())
 }
 
-fn question(entry: &JournalEntry) -> Question {
+fn question(entry: &JournalEntry, board: &[BoardCard]) -> Question {
     Question {
         id: entry.id.clone(),
         question: entry.question.clone(),
@@ -147,22 +152,35 @@ fn question(entry: &JournalEntry) -> Question {
             .as_ref()
             .and_then(|o| label_of(entry, &o.chosen_option_id)),
         mission: entry.mission_thread.clone(),
+        board_id: entry.board_id.clone().filter(|id| {
+            board
+                .iter()
+                .any(|c| c.id == *id && c.status != BoardStatus::Dismissed)
+        }),
     }
 }
 
-fn page(entries: &[JournalEntry]) -> Page {
+fn page_with(entries: &[JournalEntry], board: &[BoardCard]) -> Page {
     let (active, history) = entries
         .iter()
         .partition::<Vec<_>, _>(|e| e.status.is_active());
     Page {
-        active: active.into_iter().map(question).collect(),
-        history: history.into_iter().map(question).collect(),
+        active: active.into_iter().map(|e| question(e, board)).collect(),
+        history: history.into_iter().map(|e| question(e, board)).collect(),
     }
+}
+
+/// The page, with each link checked against the Workboard as it is now. A
+/// board that will not read shows no links; the journal still loads.
+fn page(config_dir: &Path, entries: &[JournalEntry]) -> Page {
+    let board =
+        nyx_core::work_file::read_board(&crate::workboard::path(config_dir)).unwrap_or_default();
+    page_with(entries, &board)
 }
 
 pub fn load(config_dir: &Path) -> Result<Page, String> {
     let _held = store();
-    Ok(page(&load_unlocked(config_dir)?))
+    Ok(page(config_dir, &load_unlocked(config_dir)?))
 }
 
 /// Adds an open question at the top.
@@ -171,7 +189,7 @@ pub fn add(config_dir: &Path, text: &str) -> Result<Page, String> {
     let mut entries = load_unlocked(config_dir)?;
     nyx_core::create_entry(&mut entries, text).ok_or("Type the question first.")?;
     save(config_dir, &entries)?;
-    Ok(page(&entries))
+    Ok(page(config_dir, &entries))
 }
 
 pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
@@ -208,6 +226,15 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
             }
             nyx_core::set_leaning(&mut entries, id, &option_id, "")
         }
+        Act::RemoveOption { option_id } if active && entry.status != JournalStatus::Deferred => {
+            if !has_option(&option_id) {
+                return Err("That option is gone. The page now shows what is left.".into());
+            }
+            if entry.options.len() <= 1 {
+                return Err("A question keeps at least one option.".into());
+            }
+            nyx_core::remove_option(&mut entries, id, &option_id)
+        }
         Act::Defer if active => nyx_core::defer_entry(&mut entries, id),
         Act::Abandon if active => nyx_core::abandon_entry(&mut entries, id),
         Act::Reopen if reopenable => nyx_core::set_status(&mut entries, id, JournalStatus::Open),
@@ -223,7 +250,36 @@ pub fn act(config_dir: &Path, id: &str, act: Act) -> Result<Page, String> {
         return Err("Nothing changed.".into());
     }
     save(config_dir, &entries)?;
-    Ok(page(&entries))
+    Ok(page(config_dir, &entries))
+}
+
+/// Files the question as a Workboard Todo and links it. A second press, or a
+/// question whose title already has an open card, keeps that card.
+pub fn to_board(config_dir: &Path, id: &str) -> Result<Page, String> {
+    let _held = store();
+    let mut entries = load_unlocked(config_dir)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or("That question is gone. The page now shows what is left.")?;
+    if entry.status == JournalStatus::Abandoned {
+        return Err("An abandoned question can't go on the Workboard.".into());
+    }
+    let (_, board) =
+        nyx_core::work_file::update_board(&crate::workboard::path(config_dir), |cards| {
+            let before = cards.len();
+            let rank = nyx_core::work_triage::end_rank(cards, nyx_core::KanbanColumn::Todo);
+            let card = nyx_core::promote_to_board(&mut entries, cards, id).ok_or_else(|| {
+                "That question is gone. The page now shows what is left.".to_string()
+            })?;
+            if cards.len() > before {
+                if let Some(new) = cards.iter_mut().find(|c| c.id == card) {
+                    new.rank = rank;
+                }
+            }
+            save(config_dir, &entries)
+        })?;
+    Ok(page_with(&entries, &board))
 }
 
 /// Links an active question to a chat and drafts its first message. A second
@@ -556,5 +612,122 @@ mod tests {
             "A question can have five options at most."
         );
         assert_eq!(on_disk(&config)[0].options.len(), 5);
+    }
+
+    #[test]
+    fn removing_an_option_drops_it_and_its_leaning_but_keeps_the_last_one() {
+        let config = dir("remove");
+        let page = add(&config, "Ship it?").unwrap();
+        let id = page.active[0].id.clone();
+        let opts = page.active[0].options.clone();
+        assert_eq!(opts.len(), 2);
+        act(
+            &config,
+            &id,
+            Act::Lean {
+                option_id: opts[1].id.clone(),
+            },
+        )
+        .unwrap();
+        let page = act(
+            &config,
+            &id,
+            Act::RemoveOption {
+                option_id: opts[1].id.clone(),
+            },
+        )
+        .unwrap();
+        let q = &page.active[0];
+        assert_eq!(q.options, vec![opts[0].clone()]);
+        assert_eq!(q.leaning, None);
+        assert_eq!(on_disk(&config)[0].options.len(), 1);
+
+        let err = act(
+            &config,
+            &id,
+            Act::RemoveOption {
+                option_id: opts[0].id.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "A question keeps at least one option.");
+        assert_eq!(on_disk(&config)[0].options.len(), 1);
+    }
+
+    #[test]
+    fn a_deferred_question_keeps_its_options() {
+        let config = dir("remove-deferred");
+        let page = add(&config, "Ship it?").unwrap();
+        let id = page.active[0].id.clone();
+        let option_id = page.active[0].options[0].id.clone();
+        act(&config, &id, Act::Defer).unwrap();
+        assert_eq!(
+            act(&config, &id, Act::RemoveOption { option_id }).unwrap_err(),
+            "Nothing changed."
+        );
+        assert_eq!(on_disk(&config)[0].options.len(), 2);
+    }
+
+    #[test]
+    fn to_board_files_one_todo_and_links_it_until_the_card_is_archived_or_deleted() {
+        let config = dir("board");
+        let page = add(&config, "Ship the shell before the cabin?").unwrap();
+        let id = page.active[0].id.clone();
+        assert_eq!(page.active[0].board_id, None);
+
+        let page = to_board(&config, &id).unwrap();
+        let card = page.active[0].board_id.clone().expect("linked");
+        let board_path = crate::workboard::path(&config);
+        let cards = nyx_core::work_file::read_board(&board_path).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, card);
+        assert_eq!(cards[0].title, "Ship the shell before the cabin?");
+        assert_eq!(cards[0].status, BoardStatus::Todo);
+        assert_eq!(on_disk(&config)[0].board_id.as_deref(), Some(card.as_str()));
+
+        let page = to_board(&config, &id).unwrap();
+        assert_eq!(page.active[0].board_id.as_deref(), Some(card.as_str()));
+        assert_eq!(
+            nyx_core::work_file::read_board(&board_path).unwrap().len(),
+            1
+        );
+
+        nyx_core::work_file::update_board(&board_path, |cards| {
+            cards[0].status = BoardStatus::Dismissed;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load(&config).unwrap().active[0].board_id, None);
+
+        nyx_core::work_file::update_board(&board_path, |cards| {
+            cards.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load(&config).unwrap().active[0].board_id, None);
+    }
+
+    #[test]
+    fn a_decided_question_goes_on_the_board_but_an_abandoned_one_does_not() {
+        let config = dir("board-closed");
+        let page = add(&config, "Decided one?").unwrap();
+        let decided = page.active[0].id.clone();
+        act(&config, &decided, Act::Decide { option_id: None }).unwrap();
+        let page = to_board(&config, &decided).unwrap();
+        assert!(page.history[0].board_id.is_some());
+
+        let page = add(&config, "Abandoned one?").unwrap();
+        let gone = page.active[0].id.clone();
+        act(&config, &gone, Act::Abandon).unwrap();
+        assert_eq!(
+            to_board(&config, &gone).unwrap_err(),
+            "An abandoned question can't go on the Workboard."
+        );
+        assert_eq!(
+            nyx_core::work_file::read_board(&crate::workboard::path(&config))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

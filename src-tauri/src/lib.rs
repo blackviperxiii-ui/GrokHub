@@ -3348,6 +3348,15 @@ async fn journal_act(
 }
 
 #[tauri::command]
+async fn journal_to_board(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<journal::Page, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || journal::to_board(&dir, &id)).await?
+}
+
+#[tauri::command]
 async fn journal_to_mission(
     state: State<'_, ShellState>,
     id: String,
@@ -5522,6 +5531,7 @@ pub fn run() {
             wake_word_push_pcm,
             journal_add,
             journal_act,
+            journal_to_board,
             journal_to_mission,
             get_permissions,
             get_github,

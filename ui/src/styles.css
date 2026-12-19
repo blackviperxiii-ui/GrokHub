@@ -4614,6 +4614,16 @@ textarea.code {
   font-weight: 600;
 }
 
+.choices .choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.choices .choice .quiet {
+  padding-inline: 6px;
+}
+
 .card.question.done {
   opacity: 0.8;
 }
