@@ -1975,7 +1975,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 }
 
 .skills-toolbar input[type="search"] {
-  flex: 1 1 220px;
+  flex: 1 1 320px;
   min-width: 0;
   min-height: 38px;
 }
