@@ -11,6 +11,7 @@ src-tauri/src/commands/channels.rs:allow_email_sender # todo(io-batch-2): email 
 src-tauri/src/lib.rs:allow_routine # todo(io-batch-2): routine permission write
 src-tauri/src/lib.rs:answer_elicit # in-memory: delivers reply over oneshot channel
 src-tauri/src/lib.rs:answer_heavy_skill_confirm # in-memory: delivers confirmation to waiting run
+src-tauri/src/lib.rs:answer_reasoning_where_confirm # in-memory: delivers confirmation to waiting run
 src-tauri/src/lib.rs:answer_inbox # in-memory: resolves inbox prompt channel
 src-tauri/src/commands/memory.rs:apply_memory_raw_tidy # todo(io-batch-2): memory raw tidy file write
 src-tauri/src/lib.rs:apply_routine_fix # todo(io-batch-2): routine fix file write
@@ -29,8 +30,6 @@ src-tauri/src/commands/code.rs:code_session_lead # todo(io-batch-2): updates cod
 src-tauri/src/commands/code.rs:code_session_left # in-memory: updates code session pane state
 src-tauri/src/commands/code.rs:code_session_plan # todo(io-batch-2): updates code plan state
 src-tauri/src/commands/code.rs:code_session_resume # todo(io-batch-2): resumes code session state
-src-tauri/src/commands/code.rs:code_term_resize # in-memory: sends PTY resize signal
-src-tauri/src/commands/code.rs:code_term_write # in-memory: writes bytes to PTY handle
 src-tauri/src/commands/personalities.rs:confirm_adult # todo(io-batch-2): persists adult mode toggle
 src-tauri/src/lib.rs:decision_inbox # in-memory: returns pending inbox questions
 src-tauri/src/commands/personalities.rs:delete_personality # todo(io-batch-2): deletes personality file

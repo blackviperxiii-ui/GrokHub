@@ -29,7 +29,7 @@ vi.mock("./api", async (orig) => ({
 }));
 
 import { EMPTY_ANSWERS, OPEN_EVENT } from "./onboardApi";
-import { FirstRunV2, SANDBOX_NOTE, TITLE } from "./FirstRunV2";
+import { FirstRunV2, TITLE } from "./FirstRunV2";
 import { finishFirstRunV2, loadFirstRunV2, reopenFirstRunV2 } from "./firstRunV2Api";
 
 const DONE: OnboardReply = {
@@ -77,13 +77,6 @@ describe("FirstRunV2", () => {
     expect(screen.getByRole("button", { name: "Skip setup" })).not.toHaveClass("cta");
   });
 
-  it("sandbox step never offers a turn-off control", async () => {
-    saveAt("sandbox");
-    render(<FirstRunV2 after onAsk={() => {}} />);
-    expect(await screen.findByText(SANDBOX_NOTE)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /turn .*off|disable sandbox/i })).toBeNull();
-  });
-
   it("first task sends the prompt and finishes", async () => {
     const ask = vi.fn();
     saveAt("task");
@@ -105,6 +98,6 @@ describe("FirstRunV2", () => {
   });
 });
 
-function saveAt(step: "sandbox" | "task") {
+function saveAt(step: "task") {
   localStorage.setItem("shell.firstRunV2", JSON.stringify({ stage: "pending", step }));
 }

@@ -7,6 +7,8 @@ import type { Capabilities, ChatRow, Profile, RecordStatus } from "./api";
 
 // The App's own chat listener (the Activity Dock); tests push events through it.
 const chatHandlers = vi.hoisted(() => [] as ((envelope: unknown) => void)[]);
+const remoteHandlers = vi.hoisted(() => [] as ((alert: unknown) => void)[]);
+const viewedChatHandler = vi.hoisted(() => ({ current: undefined as ((id: string) => void) | undefined }));
 // The tray's Halt and Super+Shift+Esc reach the window through this.
 const haltHandlers = vi.hoisted(() => [] as ((stopped: string[]) => void)[]);
 const ranHandlers = vi.hoisted(() => [] as ((run: unknown) => void)[]);
@@ -50,7 +52,11 @@ const api = vi.hoisted(() => ({
     return Promise.resolve(() => {});
   }),
   onLocalEngineEvent: vi.fn(() => Promise.resolve(() => {})),
-  onRemoteAlert: vi.fn(() => Promise.resolve(() => {})),
+  onRemoteAlert: vi.fn((handler: (alert: unknown) => void) => {
+    remoteHandlers.push(handler);
+    return Promise.resolve(() => {});
+  }),
+  setViewedChat: vi.fn(() => Promise.resolve()),
   onCompanionEvent: vi.fn((handler: (event: unknown) => void) => {
     companionHandlers.push(handler);
     return Promise.resolve(() => {});
@@ -96,13 +102,16 @@ vi.mock("./Chat", () => ({
     deleted,
     clear,
     onSignIn,
+    onConversation,
   }: {
     prefill?: { text: string; n: number; conversationId?: string; send?: boolean };
     open?: { id: string; n: number };
     deleted?: { id: string; ids?: string[]; n: number };
     clear?: { n: number };
     onSignIn: () => void;
+    onConversation: (id: string) => void;
   }) => {
+    viewedChatHandler.current = onConversation;
     if (paneThrows.chat) throw new Error("chat blew up");
     return (
       <div>
@@ -130,11 +139,9 @@ vi.mock("./Journal", () => ({
 vi.mock("./History", () => ({
   History: ({
     onOpen,
-    onOpenCode,
     onDeleted,
   }: {
     onOpen: (id: string) => void;
-    onOpenCode?: () => void;
     onDeleted: (id: string) => void;
   }) => (
     <div>
@@ -144,11 +151,6 @@ vi.mock("./History", () => ({
       <button type="button" onClick={() => onOpen("shell-code")}>
         Open code session
       </button>
-      {onOpenCode && (
-        <button type="button" onClick={onOpenCode}>
-          Open Code tab
-        </button>
-      )}
       <button type="button" onClick={() => onDeleted("shell-gone")}>
         Delete a chat
       </button>
@@ -203,23 +205,6 @@ vi.mock("./Memory", () => ({
     if (memoryThrows.current) throw new Error("Corrupt vector index");
     return <p>Memory page</p>;
   },
-}));
-vi.mock("./Code", () => ({
-  Code: (p: {
-    shown: boolean;
-    onSession?: (id: string) => void;
-    deleted?: { id: string };
-    open?: { id: string; n: number };
-  }) => (
-    <div hidden={!p.shown}>
-      <p>Code page</p>
-      {p.deleted && <p>Code heard deleted {p.deleted.id}</p>}
-      {p.open && <p>Code opened {p.open.id}</p>}
-      <button type="button" onClick={() => p.onSession?.("shell-old")}>
-        Agent window shows shell-old
-      </button>
-    </div>
-  ),
 }));
 vi.mock("./Agents", () => ({
   Agents: ({
@@ -283,7 +268,7 @@ vi.mock("./Pulse", () => ({
     <div>
       <p>Pulse page</p>
       {onOpenModel && (
-        <button type="button" onClick={() => onOpenModel("gemma-4-31b-it-abliterated-q4_k")}>
+        <button type="button" onClick={() => onOpenModel("gemma-4-26b-a4b-it-abliterated-q4_k")}>
           Open in Settings
         </button>
       )}
@@ -382,7 +367,6 @@ describe("App", () => {
       "Personal",
       "Pulse",
       "Journal",
-      "Meetings",
       "History",
       "Settings",
     ]);
@@ -397,7 +381,6 @@ describe("App", () => {
       "Personal",
       "Pulse",
       "Journal",
-      "Meetings",
       "History",
       "Workboard",
       "Automations",
@@ -600,7 +583,6 @@ describe("App", () => {
       "Chat",
       "Personal",
       "Journal",
-      "Meetings",
       "History",
       "Settings",
     ]);
@@ -610,7 +592,6 @@ describe("App", () => {
       "Chat",
       "Personal",
       "Journal",
-      "Meetings",
       "History",
       "Workboard",
       "Automations",
@@ -701,33 +682,16 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-description", "Pinned. Right-click to unpin.");
   });
 
-  it("a chat the Code tab's agent window has open shows there, not in Chat as a second copy", async () => {
-    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
-    render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "Code" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("History");
-    await userEvent.click(await screen.findByRole("button", { name: "Open old chat" }));
-    expect(view("Code")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("Code page")).toBeVisible();
-    expect(screen.queryByText("Opened shell-old")).not.toBeInTheDocument();
-    // A delete in History reaches the agent window too.
-    await openPage("History");
-    await userEvent.click(screen.getByRole("button", { name: "Delete a chat" }));
-    expect(screen.getByText("Code heard deleted shell-gone")).toBeInTheDocument();
-  });
-
-  it("a Code project session from History opens in the Editor, not Hangout Chat", async () => {
+  it("a chat with a project attached opens from History in Chat", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     api.listChats.mockResolvedValue([
-      { id: "shell-code", title: "Fix the build", created: 1, updated: 2, project: "p1" },
+      { id: "shell-code", title: "Fix the build", created: 1, updated: 2, project: "grokhub" },
     ]);
     render(<App />);
     await openPage("History");
     await userEvent.click(await screen.findByRole("button", { name: "Open code session" }));
-    await waitFor(() => expect(view("Code")).toHaveAttribute("aria-current", "page"));
-    expect(await screen.findByText("Code opened shell-code")).toBeVisible();
-    expect(screen.queryByText("Opened shell-code")).not.toBeInTheDocument();
+    expect(await screen.findByText("Opened shell-code")).toBeVisible();
+    expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
 
   it("Run on a queued job opens Chat in the job's chat and sends its prompt", async () => {
@@ -738,22 +702,6 @@ describe("App", () => {
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText("Chat page: Summarize the logs in shell-t7")).toBeInTheDocument();
     expect(screen.getByText("Sends Summarize the logs")).toBeInTheDocument();
-  });
-
-  it("Running now does not follow the agent window's session, which has its own Tasks panel", async () => {
-    api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
-    render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: "Code" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Agent window shows shell-old" }));
-    await openPage("Running now");
-    act(() => {
-      for (const handler of chatHandlers) handler({ conversationId: "shell-old", event: { kind: "text", text: "hi" } });
-    });
-    expect(await screen.findByRole("button", { name: "Agents for no chat" })).toBeVisible();
-    act(() => {
-      for (const handler of chatHandlers) handler({ conversationId: "shell-c7", event: { kind: "text", text: "hi" } });
-    });
-    expect(screen.getByRole("button", { name: "Agents for shell-c7" })).toBeVisible();
   });
 
   it("Running now follows the chat the window last heard from and links back to Chat", async () => {
@@ -807,7 +755,7 @@ describe("App", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Pulse" }));
     await userEvent.click(await screen.findByRole("button", { name: "Open in Settings" }));
     expect(
-      await screen.findByText("Settings for a desktop at localAi on gemma-4-31b-it-abliterated-q4_k"),
+      await screen.findByText("Settings for a desktop at localAi on gemma-4-26b-a4b-it-abliterated-q4_k"),
     ).toBeVisible();
   });
 
@@ -1315,7 +1263,7 @@ describe("App", () => {
     await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
     act(() => {
       for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "text", text: "Hi" } });
-      for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "done", stop: "end_turn" } });
+      for (const h of chatHandlers) h({ conversationId: "shell-c9", event: { kind: "done", stop: "end_turn", worked: true } });
     });
     focus.mockRestore();
     await userEvent.click(await screen.findByRole("button", { name: "Notifications, 2 new" }));
@@ -1333,6 +1281,64 @@ describe("App", () => {
       within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Open chat" }),
     );
     expect(await screen.findByText("Opened shell-c9")).toBeInTheDocument();
+  });
+
+  it("only adds a finished-work bell when the completed chat is not being viewed", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    chatHandlers.length = 0;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      render(<App />);
+      await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
+      act(() => viewedChatHandler.current?.("shell-c9"));
+      function finish(id: string, worked: boolean, stop = "end_turn") {
+        act(() => {
+          for (const h of chatHandlers) h({ conversationId: id, event: { kind: "done", stop, worked } });
+        });
+      }
+      finish("shell-c9", true);
+      finish("shell-other", false);
+      finish("shell-other", true, "halted");
+      expect(screen.queryByRole("button", { name: /Notifications, [1-9]/ })).toBeNull();
+      finish("shell-other", true);
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      focus.mockReturnValue(false);
+      finish("shell-c9", true);
+      await screen.findByRole("button", { name: "Notifications, 2 new" });
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+      expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent('Reply finished in "Trip plans"');
+    } finally {
+      focus.mockRestore();
+      hidden.mockRestore();
+    }
+  });
+
+  it("remote completion alerts are suppressed for the viewed chat and do not duplicate the bell", async () => {
+    api.getCapabilities.mockResolvedValue(api.WEB);
+    chatHandlers.length = 0;
+    remoteHandlers.length = 0;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      render(<App />);
+      await waitFor(() => expect(remoteHandlers.length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Halt" })).toBeNull());
+      act(() => viewedChatHandler.current?.("shell-c9"));
+      function complete(id: string) {
+        act(() => {
+          for (const handler of chatHandlers) handler({ conversationId: id, event: { kind: "done", stop: "end_turn", worked: true } });
+          remoteHandlers.at(-1)?.({ id: "done:" + id, kind: "run_done", title: "Reply finished", body: "Response is ready.", conversationId: id });
+        });
+      }
+      complete("shell-c9");
+      expect(screen.queryByRole("button", { name: /Notifications, [1-9]/ })).toBeNull();
+      complete("shell-other");
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+    } finally {
+      focus.mockRestore();
+      hidden.mockRestore();
+    }
   });
 
   it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
@@ -1392,7 +1398,7 @@ describe("App", () => {
     }
   });
 
-  it("hides Settings: Code in the command palette until the Code tab has been opened", async () => {
+  it("hides Settings: Code in the command palette until Code in a project has been used", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await screen.findByRole("navigation", { name: "Views" });
@@ -1402,8 +1408,10 @@ describe("App", () => {
     expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
     await userEvent.keyboard("{Escape}");
 
-    await openPage("Code");
-    expect(await screen.findByText("Code page")).toBeInTheDocument();
+    await userEvent.keyboard("{Control>}k{/Control}");
+    paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
+    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Code in a project" }));
+    expect(view("Chat")).toHaveAttribute("aria-current", "page");
 
     await userEvent.keyboard("{Control>}k{/Control}");
     paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });

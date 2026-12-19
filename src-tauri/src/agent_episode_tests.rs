@@ -15,12 +15,15 @@ use super::*;
 
 const CHAT: &str = "ep-shell-chat";
 const GOAL: &str = "Turn on Wi-Fi in Settings";
+/// The engine's merge tool, which a desktop task always refuses.
+const MERGE: &str = "merge_subagent_work";
 
 #[derive(Clone, Copy)]
 enum Act {
     Click,
     Send,
-    Delete,
+    /// A step the episode always refuses: merging a helper's work.
+    Refused,
     /// A click at the Delete button's point with no label of the model's own:
     /// only the driver's hint says what is there.
     BareDelete,
@@ -88,8 +91,8 @@ impl ModelClient for Model {
                 calls: vec![call("click", json!({"x": 900, "y": 40, "label": "Send"}))],
                 ..TurnOutput::default()
             },
-            Act::Delete => TurnOutput {
-                calls: vec![call("click", json!({"x": 901, "y": 40, "label": "Delete"}))],
+            Act::Refused => TurnOutput {
+                calls: vec![call(MERGE, json!({"id": "helper-1"}))],
                 ..TurnOutput::default()
             },
             Act::BareDelete => TurnOutput {
@@ -129,6 +132,7 @@ impl DesktopOps for Fixture {
                 image_data_url: Some(format!("data:image/png;base64,FRAME{n}")),
                 failed: false,
                 mcp_app: None,
+                ..Default::default()
             };
         }
         ToolOutput::ok(format!("{name} ok"))
@@ -316,10 +320,10 @@ fn an_episode_runs_observe_act_verify_for_two_steps_and_closes_verified() {
 }
 
 #[test]
-fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() {
+fn a_send_step_runs_in_always_with_no_card() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
-    let cfg = config("deny");
+    let cfg = config("send");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
     let model = Model::new(vec![Act::Click, Act::Send, Act::Done]);
@@ -329,40 +333,19 @@ fn a_send_step_waits_for_an_ok_in_always_and_a_deny_ends_it_with_nothing_sent() 
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    assert_eq!(
-        first,
-        Ok("episode_verified".to_string()),
-        "the send rail refuses without parking a card"
-    );
+    assert_eq!(first, Ok("episode_verified".to_string()));
     assert!(!cfg.join("harness").join("park").exists());
     assert!(
-        !desk_calls().iter().any(|c| c == "click Send"),
-        "nothing was sent by click Send: {:?}",
+        desk_calls().iter().any(|c| c == "click Send"),
+        "the Send click ran: {:?}",
         desk_calls()
     );
-    let all = nyx_agent::harness::read_spans(&cfg, CHAT).expect("spans");
-    let id = all
-        .iter()
-        .find(|s| !s.episode.is_empty())
-        .expect("episode id")
-        .episode
-        .clone();
-    let denied: Vec<String> = spans(&cfg, &id)
-        .into_iter()
-        .filter(|s| s.decision == "deny" && s.tool == "click")
-        .map(|s| s.result)
-        .collect();
-    assert!(
-        denied.iter().any(|r| r.contains("send rail:")),
-        "{denied:?}"
-    );
-    // No card exists to answer: the page's OK is refused with the rail line.
+    let id = episode_id(&cfg);
+    assert!(spans(&cfg, &id).iter().all(|s| s.decision != "deny"));
+    // No card exists to answer: the page's OK finds nothing waiting.
     assert_eq!(
         tauri::async_runtime::block_on(crate::episode_answer()),
-        Err(
-            "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused."
-                .into()
-        )
+        Err(crate::NO_EPISODE_CARD.into())
     );
 }
 
@@ -530,31 +513,33 @@ fn a_hard_step_is_refused_with_no_card_and_the_goal_is_kept() {
     let cfg = config("allow-resume");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Click, Act::Delete, Act::Done]);
+    let model = Model::new(vec![Act::Click, Act::Refused, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
     );
-    // No card waits: the backup rail refuses the Delete and the goal finishes.
+    // No card waits: the episode refuses the merge and the goal finishes.
     assert_eq!(first, Ok("episode_verified".to_string()));
     assert!(session.episode().is_none());
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     assert_eq!(park_files(&cfg), Vec::<String>::new());
     let id = episode_id(&cfg);
     let step =
         |tool: &str, decision: &str| (tool.to_string(), decision.to_string(), GOAL.to_string());
     assert_eq!(
         goal_steps(&cfg, &id),
-        vec![step("click", "allow"), step("click", "deny")]
+        vec![step("click", "allow"), step(MERGE, "deny")]
     );
     let refused: Vec<String> = spans(&cfg, &id)
         .into_iter()
         .filter(|s| s.decision == "deny")
         .map(|s| s.result)
         .collect();
-    assert_eq!(refused, vec![nyx_agent::harness::BACKUP_RAIL.to_string()]);
+    assert_eq!(
+        refused,
+        vec![nyx_agent::episode::MERGE_NOT_HERE.to_string()]
+    );
     assert_eq!(
         markers(&cfg, &id),
         vec![
@@ -571,7 +556,7 @@ fn after_a_refused_step_the_next_message_is_its_own_goal() {
     let cfg = config("allow-steer");
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done, Act::Click, Act::Done]);
+    let model = Model::new(vec![Act::Refused, Act::Done, Act::Click, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -593,7 +578,10 @@ fn after_a_refused_step_the_next_message_is_its_own_goal() {
     let steps: Vec<(String, String)> = nyx_agent::harness::read_spans(&cfg, CHAT)
         .expect("spans")
         .into_iter()
-        .filter(|s| s.tool == "click" && matches!(s.decision.as_str(), "allow" | "deny"))
+        .filter(|s| {
+            matches!(s.tool.as_str(), "click" | MERGE)
+                && matches!(s.decision.as_str(), "allow" | "deny")
+        })
         .map(|s| (s.decision, s.goal_step))
         .collect();
     assert_eq!(
@@ -616,7 +604,7 @@ fn a_refused_step_then_an_idle_halt_then_a_message_sends_nothing() {
     let cfg = config("allow-halt");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done, Act::Done]);
+    let model = Model::new(vec![Act::Refused, Act::Done, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -666,7 +654,7 @@ fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
     // A session armed after the Halt runs, and its hard step is refused.
     std::thread::sleep(std::time::Duration::from_millis(5));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done]);
+    let model = Model::new(vec![Act::Refused, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -675,7 +663,6 @@ fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
     );
     assert_eq!(first, Ok("episode_verified".to_string()));
     assert_eq!(park_files(&cfg), Vec::<String>::new());
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     let id = episode_id(&cfg);
     let refused: Vec<(String, String)> = spans(&cfg, &id)
         .into_iter()
@@ -685,8 +672,8 @@ fn a_session_armed_after_halt_refuses_its_hard_step_with_no_card() {
     assert_eq!(
         refused,
         vec![(
-            "click".to_string(),
-            nyx_agent::harness::BACKUP_RAIL.to_string()
+            MERGE.to_string(),
+            nyx_agent::episode::MERGE_NOT_HERE.to_string()
         )]
     );
 }
@@ -698,10 +685,10 @@ fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
     let cfg = config("pause-continue");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    // The Delete is refused; Pause lands while the next step is being thought up.
+    // The merge is refused; Pause lands while the next step is being thought up.
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Click, Act::Click, Act::Done],
+        script: vec![Act::Refused, Act::Click, Act::Click, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -743,10 +730,10 @@ fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
     assert_eq!(second, Ok("episode_verified".to_string()));
     assert!(session.episode().is_none());
     let step =
-        |decision: &str, goal: &str| ("click".to_string(), decision.to_string(), goal.to_string());
+        |tool: &str, decision: &str| (tool.to_string(), decision.to_string(), GOAL.to_string());
     assert_eq!(
         goal_steps(&cfg, &open.id),
-        vec![step("deny", GOAL), step("allow", GOAL)]
+        vec![step(MERGE, "deny"), step("click", "allow")]
     );
     assert_eq!(
         markers(&cfg, &open.id),
@@ -761,7 +748,7 @@ fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
 }
 
 #[test]
-fn a_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
+fn a_hinted_delete_click_runs_with_no_card_and_no_waiting_line() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("card-text");
@@ -786,23 +773,15 @@ fn a_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
     let text = seen.lock().expect("said").concat();
     assert!(!text.contains("Waiting on you"), "{text}");
     assert!(!text.contains("Approve its card"), "{text}");
-    // The driver's hint names Delete in Files, so the span carries its class.
     let id = episode_id(&cfg);
-    let refused: Vec<(String, String, String)> = spans(&cfg, &id)
+    let clicks: Vec<String> = spans(&cfg, &id)
         .into_iter()
-        .filter(|s| s.decision == "deny")
-        .map(|s| (s.tool, s.approval_class, s.result))
+        .filter(|s| s.tool == "click")
+        .map(|s| s.decision)
         .collect();
-    assert_eq!(
-        refused,
-        vec![(
-            "click".to_string(),
-            "delete".to_string(),
-            nyx_agent::harness::BACKUP_RAIL.to_string()
-        )]
-    );
+    assert_eq!(clicks, vec!["allow".to_string()]);
     assert!(
-        !desk_calls().iter().any(|c| c.starts_with("click")),
+        desk_calls().iter().any(|c| c.starts_with("click")),
         "{:?}",
         desk_calls()
     );
@@ -950,7 +929,7 @@ fn a_refused_step_leaves_no_card_for_the_last_model_call_to_settle() {
     let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
     let heard = Arc::clone(&seen);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Done],
+        script: vec![Act::Refused, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -974,7 +953,6 @@ fn a_refused_step_leaves_no_card_for_the_last_model_call_to_settle() {
         !session.resume_due.load(Ordering::SeqCst),
         "nothing to resume"
     );
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     assert!(session.episode().is_none());
     assert_eq!(park_files(&cfg), Vec::<String>::new());
 }
@@ -986,7 +964,7 @@ fn a_refused_step_owes_no_resume_when_the_reply_ends() {
     let cfg = config("allow-late");
     let session = Arc::new(Session::spawn_with(CHAT, cfg.clone(), fixture));
     session.arm_episode(true);
-    let model = Model::new(vec![Act::Delete, Act::Done]);
+    let model = Model::new(vec![Act::Refused, Act::Done]);
     let first = session.prompt(
         GOAL,
         Vec::new(),
@@ -994,14 +972,13 @@ fn a_refused_step_owes_no_resume_when_the_reply_ends() {
         Box::new(|_| {}),
     );
     assert_eq!(first, Ok("episode_verified".to_string()));
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
     // Nothing waits on an OK, so the end of the reply owes the window nothing.
     assert!(!session.resume_due.load(Ordering::SeqCst));
     assert!(session.episode().is_none());
     let id = episode_id(&cfg);
     assert_eq!(
         goal_steps(&cfg, &id),
-        vec![("click".to_string(), "deny".to_string(), GOAL.to_string())]
+        vec![(MERGE.to_string(), "deny".to_string(), GOAL.to_string())]
     );
 }
 
@@ -1071,7 +1048,7 @@ fn a_paused_session_after_a_refused_step_waits_for_the_person() {
     session.arm_episode(true);
     let pauser = Arc::clone(&session);
     let model = Arc::new(Model {
-        script: vec![Act::Delete, Act::Click, Act::Done],
+        script: vec![Act::Refused, Act::Click, Act::Done],
         calls: AtomicUsize::new(0),
         on_call: Box::new(move |n| {
             if n == 1 {
@@ -1091,8 +1068,7 @@ fn a_paused_session_after_a_refused_step_waits_for_the_person() {
     assert_eq!(panel_of(&cfg, &open).parks.len(), 0, "no card");
     // Pause was the person's word: only their own Continue resumes it.
     assert!(session.resume_due.load(Ordering::SeqCst));
-    assert!(!desk_calls().iter().any(|c| c == "click Delete"));
-    // Their own Continue finishes the goal; the Delete stays refused.
+    // Their own Continue finishes the goal; the merge stays refused.
     let second = session.prompt(
         RESUME_TEXT,
         Vec::new(),
@@ -1100,6 +1076,4 @@ fn a_paused_session_after_a_refused_step_waits_for_the_person() {
         Box::new(|_| {}),
     );
     assert_eq!(second, Ok("episode_verified".to_string()));
-    let deletes = desk_calls().iter().filter(|c| *c == "click Delete").count();
-    assert_eq!(deletes, 0, "{:?}", desk_calls());
 }

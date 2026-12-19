@@ -48,11 +48,11 @@ pub use fans::{
     restore_fans_plan, save_fans, FanBackend, FanBlock, FanGoal, PwmChannel, SavedFan, HWMON_ROOT,
     PWM_FULL, PWM_MANUAL,
 };
-pub(crate) use fix::repair_hit;
 pub use fix::{
     classify_step, elevate, gate_text, plans_for, DraftStep, FixPlan, FixStep, PlanError,
     StepClass, FLOOR_GUIDANCE,
 };
+pub(crate) use fix::{repair_floor, repair_hit};
 pub use interpret::{
     interpret, interpret_subject, pending_update_count, Finding, ProbeOutput, Severity,
     DISK_CRIT_PCT, DISK_WARN_PCT, LOG_WARN_LINES, MEM_WARN_PCT,

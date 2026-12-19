@@ -39,6 +39,7 @@ pub const BACKOFF_MAX_S: u64 = 15 * 60;
 pub const REASON_MAX: usize = 160;
 pub const EVIDENCE_ITEMS_MAX: usize = 4;
 pub const EVIDENCE_ITEM_MAX: usize = 200;
+pub const ARTIFACT_VERSION_MAX: usize = 128;
 pub const BY_MAX: usize = 64;
 /// Gate results kept on a step, newest last.
 pub const PROOF_KEEP: usize = 3;
@@ -234,6 +235,10 @@ pub struct Proof {
     /// A log tail, a diff stat, a screenshot path or a link.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// Artifact version judged by this check (git HEAD SHA, PR head SHA, or file SHA-256).
+    /// `None` for unversioned/legacy proofs, which remain backward-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_version: Option<String>,
     /// Who or what ran the check: `shell`, `GitHub`, `you`, a reviewer model.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by: String,
@@ -248,6 +253,7 @@ impl Proof {
             verdict,
             reason: reason.to_string(),
             evidence: Vec::new(),
+            artifact_version: None,
             by: by.to_string(),
             at_ms: 0,
         }
@@ -255,6 +261,13 @@ impl Proof {
 
     pub fn with_evidence(mut self, evidence: Vec<String>) -> Self {
         self.evidence = evidence;
+        self
+    }
+
+    /// Stamps the proof with the artifact version it judged; empty values clear it.
+    pub fn with_artifact_version(mut self, version: impl Into<String>) -> Self {
+        let v = clip_line(&version.into(), ARTIFACT_VERSION_MAX);
+        self.artifact_version = (!v.is_empty()).then_some(v);
         self
     }
 
@@ -270,6 +283,10 @@ impl Proof {
                 .filter(|e| !e.is_empty())
                 .take(EVIDENCE_ITEMS_MAX)
                 .collect(),
+            artifact_version: self.artifact_version.and_then(|v| {
+                let cleaned = clip_line(&v, ARTIFACT_VERSION_MAX);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }),
             by: clip_line(&self.by, BY_MAX),
             ..self
         }
@@ -476,6 +493,20 @@ pub struct CardWorkflow {
     pub backoff_s: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// The newest time a passed check re-opened later steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<ResetNote>,
+    /// The doer turn the controller last sent ([`drive`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<drive::Turn>,
+}
+
+/// Which step changed the work and the later steps that must run again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetNote {
+    pub by: String,
+    pub steps: Vec<String>,
 }
 
 impl CardWorkflow {
@@ -532,6 +563,8 @@ pub fn attach(
         retry_max: t.retry.max,
         backoff_s: t.retry.backoff_s,
         vars: BTreeMap::new(),
+        reset: None,
+        turn: None,
     };
     w.set_vars(&t.vars, vars)?;
     c.steps = t
@@ -577,10 +610,174 @@ pub fn done_allowed(step: &WorkStep) -> bool {
             .is_some_and(|p| p.verdict == Verdict::Pass && !p.reason.trim().is_empty())
 }
 
+/// Checks `done_allowed` and, when both a current artifact version and a
+/// stamped proof version exist, requires them to match. Unversioned legacy
+/// proofs (`artifact_version: None`) remain valid.
+pub fn done_allowed_for_version(step: &WorkStep, current_version: Option<&str>) -> bool {
+    if !done_allowed(step) {
+        return false;
+    }
+    let Some(cur) = current_version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    let Some(ver) = step
+        .proof
+        .last()
+        .and_then(|p| p.artifact_version.as_deref())
+    else {
+        return true;
+    };
+    ver == cur
+}
+
+fn same_version_domain(a: Option<&Gate>, b: Option<&Gate>) -> bool {
+    match (a, b) {
+        (Some(Gate::Command { .. }), Some(Gate::Command { .. })) => true,
+        (Some(Gate::CiGreen { target: t1 }), Some(Gate::CiGreen { target: t2 })) => t1 == t2,
+        (Some(Gate::FileExists { path: p1 }), Some(Gate::FileExists { path: p2 })) => p1 == p2,
+        (
+            Some(Gate::ScreenshotDiff { shot: s1, .. }),
+            Some(Gate::ScreenshotDiff { shot: s2, .. }),
+        ) => s1 == s2,
+        (Some(Gate::Command { .. }), Some(Gate::CiGreen { .. }))
+        | (Some(Gate::CiGreen { .. }), Some(Gate::Command { .. })) => true,
+        _ => false,
+    }
+}
+
+fn latest_upstream_version(card: &BoardCard, step_idx: usize) -> Option<&str> {
+    let target_gate = card.steps.get(step_idx).and_then(|s| s.gate.as_ref());
+    card.steps.iter().take(step_idx).rev().find_map(|s| {
+        (s.status == StepStatus::Done && same_version_domain(s.gate.as_ref(), target_gate)).then(
+            || {
+                s.proof
+                    .last()
+                    .filter(|p| p.verdict == Verdict::Pass)
+                    .and_then(|p| p.artifact_version.as_deref())
+            },
+        )?
+    })
+}
+
+fn step_is_stale_for(step: &WorkStep, current_version: &str) -> bool {
+    step.status == StepStatus::Done
+        && step.proof.last().is_some_and(|p| {
+            p.verdict == Verdict::Pass
+                && p.artifact_version
+                    .as_deref()
+                    .is_some_and(|ver| ver != current_version)
+        })
+}
+
+/// Resets downstream `Done` steps (`k > from_step`) when an upstream step produces
+/// a new artifact version (different from `prev_version`), or for steps sharing its
+/// version domain whose proof version differs from `current_version`. Returns their names.
+pub fn invalidate_stale_after(
+    card: &mut BoardCard,
+    from_step: usize,
+    current_version: &str,
+    prev_version: Option<&str>,
+) -> Vec<String> {
+    let cur = current_version.trim();
+    if cur.is_empty() || prev_version == Some(cur) {
+        return Vec::new();
+    }
+    let trigger_gate = card.steps.get(from_step).and_then(|s| s.gate.clone());
+    let version_changed = prev_version.is_some();
+    let mut reset = Vec::new();
+    for s in card.steps.iter_mut().skip(from_step.saturating_add(1)) {
+        let relevant =
+            version_changed || same_version_domain(trigger_gate.as_ref(), s.gate.as_ref());
+        if relevant && step_is_stale_for(s, cur) {
+            s.status = StepStatus::Planned;
+            s.attempts = 0;
+            s.retry_at_ms = 0;
+            s.parked_ms = 0;
+            reset.push(s.text.clone());
+        }
+    }
+    reset
+}
+
+/// Run finished step `step` of card `id` again: it re-opens with no tries and
+/// must pass its check again, later unfinished steps wait for it, and a Done
+/// or Blocked card goes back to Doing.
+pub fn redo(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<(), String> {
+    let i = find(cards, id)?;
+    if cards[i].workflow.is_none() {
+        return Err("This card runs no workflow.".into());
+    }
+    let s = cards[i]
+        .steps
+        .get_mut(step)
+        .ok_or_else(|| "That step is gone.".to_string())?;
+    if s.status != StepStatus::Done {
+        return Err(format!("\"{}\" has not finished yet.", s.text));
+    }
+    s.status = StepStatus::Doing;
+    s.attempts = 0;
+    s.retry_at_ms = 0;
+    s.parked_ms = 0;
+    let step_text = s.text.clone();
+    for later in cards[i].steps.iter_mut().skip(step + 1) {
+        if matches!(later.status, StepStatus::Doing | StepStatus::Failed) {
+            later.status = StepStatus::Planned;
+            later.attempts = 0;
+            later.retry_at_ms = 0;
+            later.parked_ms = 0;
+        }
+    }
+    if let Some(w) = cards[i].workflow.as_mut() {
+        w.reset = None;
+        w.turn = None;
+    }
+    if matches!(cards[i].status, BoardStatus::Done | BoardStatus::Blocked) {
+        place_card(cards, id, KanbanColumn::Doing, None, now);
+    }
+    let c = &mut cards[i];
+    let cp = checkpoint(c);
+    cp.next = step_text;
+    cp.at_ms = now;
+    clean_card(c);
+    Ok(())
+}
+
+/// Why later steps re-opened, in one plain sentence:
+/// "Test will run again because Build changed the work after it passed."
+pub fn reset_text(trigger: &str, steps: &[String]) -> Option<String> {
+    let (last, rest) = steps.split_last()?;
+    let (names, it) = if rest.is_empty() {
+        (last.clone(), "it")
+    } else {
+        (format!("{} and {last}", rest.join(", ")), "they")
+    };
+    Some(format!(
+        "{names} will run again because {trigger} changed the work after {it} passed."
+    ))
+}
+
+/// The card face's reset line: the newest reset, naming only the steps that
+/// have not passed again. None once they all have.
+pub fn reset_line(card: &BoardCard) -> Option<String> {
+    let note = card.workflow.as_ref()?.reset.as_ref()?;
+    let open: Vec<String> = note
+        .steps
+        .iter()
+        .filter(|name| {
+            card.steps
+                .iter()
+                .any(|s| &s.text == *name && s.status != StepStatus::Done)
+        })
+        .cloned()
+        .collect();
+    reset_text(&note.by, &open)
+}
+
 /// Mark step `step` of card `id` Done by hand: refused for a gated step
-/// whose newest proof is not a pass.
+/// whose newest proof is not a pass (or is stale relative to an upstream version).
 pub fn mark_done(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Result<(), String> {
     let i = find(cards, id)?;
+    let expected = latest_upstream_version(&cards[i], step).map(str::to_string);
     let c = &mut cards[i];
     let s = c
         .steps
@@ -589,6 +786,12 @@ pub fn mark_done(cards: &mut [BoardCard], id: &str, step: usize, now: u64) -> Re
     if !done_allowed(s) {
         return Err(format!(
             "\"{}\" needs a passing check before it is Done.",
+            s.text
+        ));
+    }
+    if !done_allowed_for_version(s, expected.as_deref()) {
+        return Err(format!(
+            "\"{}\" needs a passing check for the current artifact before it is Done.",
             s.text
         ));
     }
@@ -615,6 +818,9 @@ pub fn advance(cards: &mut [BoardCard], id: &str, now: u64) -> Result<usize, Str
             s.attempts = 0;
             s.retry_at_ms = 0;
             s.parked_ms = 0;
+            if let Some(w) = cards[i].workflow.as_mut() {
+                w.turn = None;
+            }
             if cards[i].status == BoardStatus::Blocked {
                 place_card(cards, id, KanbanColumn::Doing, None, now);
             }
@@ -697,6 +903,18 @@ pub fn record(
     proof: Proof,
     now: u64,
 ) -> Result<Outcome, String> {
+    record_with_invalidation(cards, id, step, proof, now).map(|(outcome, _)| outcome)
+}
+
+/// Like [`record`], also invalidating any downstream `Done` steps whose newest
+/// passing proof targets a stale artifact version and returning their names.
+pub fn record_with_invalidation(
+    cards: &mut [BoardCard],
+    id: &str,
+    step: usize,
+    proof: Proof,
+    now: u64,
+) -> Result<(Outcome, Vec<String>), String> {
     let i = find(cards, id)?;
     let gate = ready(&cards[i], step, now)?;
     if gate.kind() != proof.kind {
@@ -720,7 +938,28 @@ pub fn record(
         .unwrap_or((RETRY_DEFAULT, BACKOFF_DEFAULT_S));
     let verdict = proof.verdict;
     let reason = proof.reason.clone();
+    let artifact_version = proof.artifact_version.clone();
+    // Same defect signature + identical reason as the previous fail → stall.
+    let same_unchanged = if verdict == Verdict::Fail {
+        let new_sigs = crate::defect_ledger::extract_signatures(&reason);
+        cards[i].steps[step]
+            .proof
+            .iter()
+            .rev()
+            .find(|p| p.verdict == Verdict::Fail)
+            .is_some_and(|prev| {
+                prev.reason == reason
+                    && crate::defect_ledger::extract_signatures(&prev.reason) == new_sigs
+            })
+    } else {
+        false
+    };
     let s = &mut cards[i].steps[step];
+    let prev_pass_version = s
+        .proof
+        .last()
+        .filter(|p| p.verdict == Verdict::Pass)
+        .and_then(|p| p.artifact_version.clone());
     s.attempts = s.attempts.saturating_add(1);
     s.parked_ms = 0;
     s.proof.push(proof);
@@ -730,10 +969,26 @@ pub fn record(
     }
     let attempt = s.attempts;
     let name = s.text.clone();
+    let mut reset = Vec::new();
     let outcome = match verdict {
         Verdict::Pass => {
             s.status = StepStatus::Done;
             s.retry_at_ms = 0;
+            if let Some(cp) = cards[i].checkpoint.as_mut() {
+                cp.defects.clear();
+            }
+            if let Some(ref ver) = artifact_version {
+                reset =
+                    invalidate_stale_after(&mut cards[i], step, ver, prev_pass_version.as_deref());
+            }
+            if !reset.is_empty()
+                && let Some(w) = cards[i].workflow.as_mut()
+            {
+                w.reset = Some(ResetNote {
+                    by: name.clone(),
+                    steps: reset.clone(),
+                });
+            }
             match current(&cards[i]) {
                 Some(next) => {
                     let n = &mut cards[i].steps[next];
@@ -756,28 +1011,52 @@ pub fn record(
                 }
             }
         }
-        Verdict::Fail if attempt >= retry_max => {
+        Verdict::Fail if same_unchanged || attempt >= retry_max => {
             s.status = StepStatus::Failed;
             s.retry_at_ms = 0;
+            let defect_line = {
+                let mut ledger = crate::defect_ledger::DefectLedger::default();
+                let _ = ledger.observe(&reason, attempt as u64);
+                ledger.summary_line()
+            };
             block_card(
                 cards,
                 id,
                 &format!("{name} failed its check: {reason}"),
                 now,
             )?;
+            if let Some(cp) = cards
+                .iter_mut()
+                .find(|c| c.id == id)
+                .and_then(|c| c.checkpoint.as_mut())
+            {
+                if !defect_line.is_empty() {
+                    cp.defects = defect_line;
+                }
+            }
             Outcome::Blocked
         }
         Verdict::Fail => {
             let at_ms = now + backoff_ms(backoff_s, attempt);
             s.retry_at_ms = at_ms;
+            let defect_line = {
+                let mut ledger = crate::defect_ledger::DefectLedger::default();
+                for p in s.proof.iter().filter(|p| p.verdict == Verdict::Fail) {
+                    let _ = ledger.observe(&p.reason, p.at_ms);
+                }
+                ledger.summary_line()
+            };
             let cp = checkpoint(&mut cards[i]);
             cp.next = format!("Fix {name}, then check again: {reason}");
             cp.at_ms = now;
+            if !defect_line.is_empty() {
+                cp.defects = defect_line;
+            }
             Outcome::Retry { attempt, at_ms }
         }
     };
     clean_card(&mut cards[i]);
-    Ok(outcome)
+    Ok((outcome, reset))
 }
 
 /// The card's progress log line for a check: the step, the gate, the verdict,
@@ -800,6 +1079,7 @@ pub fn log_text(step: &str, proof: &Proof) -> String {
 }
 
 pub mod checkin;
+pub mod drive;
 pub mod share;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { HubMode, HUB_MODE_LABEL, SERVICE_LABEL } from "./HubMode";
+import { HubMode, HUB_MODE_LABEL, LEAD_PLAN, SERVICE_LABEL, SHARE_PLAN } from "./HubMode";
 import * as api from "./api";
 
 vi.mock("./api", () => ({
@@ -77,15 +77,35 @@ describe("HubMode", () => {
     );
   });
 
-  it("turning on shows detect, join default, and service offer", async () => {
+  it("turning on with a hub found says so, with no fake choice", async () => {
     const onNote = vi.fn();
-    render(<HubMode onNote={onNote} />);
+    const { container } = render(<HubMode onNote={onNote} />);
     await userEvent.click(await screen.findByRole("switch", { name: HUB_MODE_LABEL }));
     await waitFor(() => expect(api.setHubMode).toHaveBeenCalledWith(true));
-    expect(await screen.findByText(/Matter fabrics on the LAN: AABB/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Join as multi-admin" })).toHaveClass("active");
-    expect(screen.getByText(/Default offer from the scan:/)).toHaveTextContent("join");
+    expect(await screen.findByText(SHARE_PLAN)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /multi-admin|primary controller/i })).toBeNull();
+    expect(screen.getByText(/Matter fabrics on the LAN: AABB/)).not.toBeVisible();
     expect(screen.getByRole("switch", { name: SERVICE_LABEL })).toBeVisible();
+    const visible = container.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll("details").forEach((d) => d.remove());
+    const shown = visible.textContent ?? "";
+    expect(shown).not.toMatch(/fabric|commissionable|multi-admin|RCP|--automations/i);
+  });
+
+  it("with no hub found it says Nyx Agent will run the devices", async () => {
+    vi.mocked(api.getHubMode).mockResolvedValue({ ...OFF, enabled: true });
+    render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByText(LEAD_PLAN)).toBeVisible();
+  });
+
+  it("a failed read shows Try again instead of vanishing", async () => {
+    vi.mocked(api.getHubMode).mockClear();
+    vi.mocked(api.getHubMode).mockRejectedValueOnce(new Error("offline"));
+    render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: HUB_MODE_LABEL })).toBeVisible();
+    expect(api.getHubMode).toHaveBeenCalledTimes(2);
   });
 
   it("installs the login service from the hub panel", async () => {

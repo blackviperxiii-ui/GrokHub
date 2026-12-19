@@ -11,6 +11,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [slash](slash.md) | slash parsing and the picker rows (core) |
 | [nyx-agent](nyx-agent.md) | `crates/nyx-agent/`: the native Lab engine |
 | [harness](harness.md) | `crates/nyx-agent/src/harness/`: Spike-0 approval gate, paths A/B/C/E |
+| [subagent](subagent.md) | `crates/nyx-agent/src/subagent.rs`: helpers, `spawn_subagent` and the typed work order |
 | [repair](repair.md) | `crates/nyx-agent/src/repair/`: Spike-8b read-only diagnose, `/diagnose`, apply later |
 | [indexers](indexers.md) | `crates/nyx-agent/src/indexers/`: Spike-8a local indexers, scope nodes, Forget these |
 | [journal](journal.md) | decision backlog / experiment journal (`decisions.json`, `/journal`) |
@@ -18,7 +19,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [self-improve](self-improve.md) | Spike-7: task outcomes, the weekly self-review, skill drafts, the replay gate, revert offers |
 | [mission](mission.md) | foreground mission read model (`MissionView`) and Work-tree paint |
 | [nudge-watchers](nudge-watchers.md) | Command Centre card 42: proactive Pulse nudges from local watchers |
-| [board-watch](board-watch.md) | Code-tab board watcher: `BoardProvider`, Notion, GitHub, and Obsidian adapters, lease |
+| [board-watch](board-watch.md) | Board watcher: `BoardProvider`, Notion, GitHub, and Obsidian adapters, lease |
 | [pc-health](pc-health.md) | Opt-in PC health while gaming: temps, throttle flags, post-session tips |
 | [learn](learn.md) | `crates/nyx-core/src/learn/`: the learning engine's signal stream, beliefs, confidence ladder and files |
 | [ask-offers](ask-offers.md) | Repeated local asks → one Automate / Skill offer (intent × hour) |

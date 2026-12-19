@@ -54,6 +54,31 @@ describe("Tooltip", () => {
     vi.useRealTimers();
   });
 
+  it("cancels a pending touch hold on disable and does not revive it on re-enable", async () => {
+    vi.useFakeTimers();
+    try {
+      const tree = (disabled: boolean) => (
+        <Tooltip label="Devices" disabled={disabled}>
+          <button type="button" aria-describedby="hint">Devices</button>
+        </Tooltip>
+      );
+      const { rerender } = render(tree(false));
+      const trigger = screen.getByRole("button", { name: "Devices" });
+      fireEvent.pointerDown(trigger, { pointerType: "touch", pointerId: 1 });
+      rerender(tree(true));
+      await act(async () => vi.advanceTimersByTime(500));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+      expect(trigger).toHaveAttribute("aria-describedby", "hint");
+      rerender(tree(false));
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+      fireEvent.pointerDown(trigger, { pointerType: "touch", pointerId: 1 });
+      await act(async () => vi.advanceTimersByTime(500));
+      expect(screen.getByRole("tooltip")).toHaveTextContent("Devices");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides on scroll while open", async () => {
     render(
       <Tooltip label="Fleet">

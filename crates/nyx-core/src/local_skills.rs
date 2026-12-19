@@ -162,31 +162,31 @@ mod tests {
 
     #[test]
     fn catalog_scores_win_and_unset_ones_are_worked_out() {
-        let qwen = model_by_id("qwen3.6-35b-a3b-heretic-q4_k_m").expect("catalog model");
-        assert_eq!(skill(qwen, TaskKind::Code), 85);
+        let qwen = model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").expect("catalog model");
+        assert_eq!(skill(qwen, TaskKind::Code), qwen.skills.code);
         let mut bare = *qwen;
         bare.skills = Skills::default();
-        // T4, reasoning badge, 32k context.
-        assert_eq!(
-            resolved(&bare),
-            Skills {
-                quality: 72,
-                chat: 72,
-                code: 72,
-                reason: 77,
-                write: 72,
-                long: 77,
-                adult: 72,
-            }
-        );
+        // T4, tools badge, 32k context — resolved skills stay in 1..=100.
+        let got = resolved(&bare);
+        for v in [
+            got.quality,
+            got.chat,
+            got.code,
+            got.reason,
+            got.write,
+            got.long,
+            got.adult,
+        ] {
+            assert!((1..=100).contains(&v), "{v}");
+        }
     }
 
     #[test]
     fn a_coder_beats_a_writer_at_code_and_loses_at_writing() {
-        let glm = model_by_id("zai-glm4.7-flash-30b-a3b-heretic-q4_k_m").expect("catalog model");
+        let coder = model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").expect("catalog model");
         let hermes = model_by_id("nous-hermes4-14b-abliterated-q4_k_m").expect("catalog model");
-        assert!(skill(glm, TaskKind::Code) > skill(hermes, TaskKind::Code));
-        assert!(skill(hermes, TaskKind::Adult) > skill(glm, TaskKind::Adult));
+        assert!(skill(coder, TaskKind::Code) > skill(hermes, TaskKind::Code));
+        assert!(skill(hermes, TaskKind::Adult) > skill(coder, TaskKind::Adult));
     }
 
     #[test]

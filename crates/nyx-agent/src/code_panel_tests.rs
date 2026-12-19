@@ -645,7 +645,7 @@ fn ac6_retention_limit_only_warns_and_never_auto_deletes_backups() {
 }
 
 #[test]
-fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_on() {
+fn ac7_nonstop_runs_deletes_pushes_and_risky_commands() {
     let _scope = TestSessionScope::enter();
     let root = scratch_dir("ac7-hard-and-dangerous");
     let cfg = root.join("config");
@@ -663,7 +663,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
     .unwrap();
     bind_session("code-chat-ac7", &cfg, Some(&ws));
 
-    // Hard-class delete (`rm`) is still refused even if base were Run.
+    // A delete (`rm`) runs on nonstop like any step.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -673,9 +673,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Hard-class ship (`git push`) is still refused.
+    // A push runs too.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -685,9 +685,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Dangerous command (`chmod 777`) is still refused under Allow always + both toggles on.
+    // `chmod 777` runs under Allow always with both toggles on.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -697,9 +697,9 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
-    // Dangerous subshell (`sh -c ...`) is still refused under Allow always + both toggles on.
+    // A subshell (`sh -c ...`) runs too.
     assert_eq!(
         crate::code_guard::apply(
             "code-chat-ac7",
@@ -709,7 +709,7 @@ fn ac7_hard_class_and_dangerous_commands_still_ask_with_both_toggles_and_always_
             None,
             Decision::Run,
         ),
-        Decision::Refuse(crate::code_panel::NONSTOP_RAIL.into())
+        Decision::Run
     );
     // Non-hard, non-dangerous risky action (e.g. `npm install`) continues as Run under Allow always.
     assert_eq!(
@@ -1303,40 +1303,45 @@ fn every_catalog_coding_model_is_abliterated() {
     let ids: Vec<_> = coding.iter().map(|m| m.id).collect();
     assert!(ids.iter().any(|id| id.contains("qwen3-coder")));
     assert!(ids.iter().any(|id| id.contains("devstral")));
-    assert!(ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
+    assert!(ids.contains(&"qwen3-coder-30b-a3b-heretic-q4_k_m"));
+    assert!(ids.contains(&"devstral-small2-24b-abliterated-q4_k_m"));
+    assert!(!ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!ids.contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
     assert!(!ids.iter().any(|id| id.contains("hermes")));
 }
 
 #[test]
-fn coding_routing_prefers_gpt_oss_heretic_over_stock_and_excludes_qwen25_coder_7b() {
+fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     use crate::route::local::{best_local_for_heavy, is_coding_local_id};
 
-    // Qwen2.5-Coder-7B cannot reliably emit structured tool calls and is excluded from coding picks.
+    // Cut Qwen2.5-Coder-7B stays excluded from coding picks.
     assert!(!is_coding_local_id("qwen2.5-coder-7b-heretic-q4_k_m"));
     assert!(!is_coding_local_id("local:qwen2.5-coder:7b"));
     assert!(!is_coding_local_id(
         "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
     ));
 
-    // Only the heretic gpt-oss row qualifies as a coding local pick; stock gpt-oss does not.
-    assert!(is_coding_local_id("openai-gpt-oss-20b-heretic-mxfp4_moe"));
-    assert!(is_coding_local_id("local:gpt-oss-20b-heretic"));
+    // KEEP coding rows (and their local:/filename aliases) qualify.
+    assert!(is_coding_local_id("qwen3-coder-30b-a3b-heretic-q4_k_m"));
+    assert!(is_coding_local_id("local:qwen3-coder:30b"));
     assert!(is_coding_local_id(
-        "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
+        "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
     ));
+    assert!(is_coding_local_id("devstral-small2-24b-abliterated-q4_k_m"));
+    // Cut gpt-oss catalog id is no longer a coding pick.
+    assert!(!is_coding_local_id("openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!is_coding_local_id("local:gpt-oss:20b"));
 
     let mut reg = Registry::default();
     reg.entitlement.credential = Credential::ApiKey;
-    let stock = ModelMeta {
-        id: "local:gpt-oss:20b".into(),
+    let chat = ModelMeta {
+        id: "gemma-4-e4b-it-abliterated-q4_k".into(),
         context_length: Some(32_768),
         tool_calling: Some(true),
         ..ModelMeta::default()
     };
-    let heretic = ModelMeta {
-        id: "openai-gpt-oss-20b-heretic-mxfp4_moe".into(),
+    let coder = ModelMeta {
+        id: "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
         context_length: Some(32_768),
         tool_calling: Some(true),
         ..ModelMeta::default()
@@ -1344,7 +1349,7 @@ fn coding_routing_prefers_gpt_oss_heretic_over_stock_and_excludes_qwen25_coder_7
     reg.apply_refresh(
         &[Listing::new(
             SourceKind::Local,
-            vec![stock.clone(), heretic.clone()],
+            vec![chat.clone(), coder.clone()],
         )],
         &[],
         1_000,
@@ -1352,20 +1357,23 @@ fn coding_routing_prefers_gpt_oss_heretic_over_stock_and_excludes_qwen25_coder_7
     let profiles = BTreeMap::new();
     let table = RoutingTable::default();
 
-    // Tie-breaker in best_local_for_heavy prefers the heretic row over stock.
+    // Tie-breaker prefers the coding-tagged row over a chat local.
     assert_eq!(
         best_local_for_heavy(
-            &["local:gpt-oss:20b", "openai-gpt-oss-20b-heretic-mxfp4_moe"],
+            &[
+                "gemma-4-e4b-it-abliterated-q4_k",
+                "qwen3-coder-30b-a3b-heretic-q4_k_m"
+            ],
             &profiles,
             &reg,
         ),
-        Some("openai-gpt-oss-20b-heretic-mxfp4_moe")
+        Some("qwen3-coder-30b-a3b-heretic-q4_k_m")
     );
 
-    // Code local-only routing picks the heretic gpt-oss row, never stock gpt-oss.
+    // Code local-only routing picks the KEEP coder row.
     let gate = LocalGate {
         enabled: true,
-        tier: "local:gpt-oss:20b".into(),
+        tier: "local:small".into(),
         capacity: LocalCapacity {
             ready: true,
             level: nyx_core::local_governor::Level::Normal,
@@ -1385,5 +1393,5 @@ fn coding_routing_prefers_gpt_oss_heretic_over_stock_and_excludes_qwen25_coder_7
     };
     let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
     assert!(!route.no_route);
-    assert_eq!(route.model, "openai-gpt-oss-20b-heretic-mxfp4_moe");
+    assert_eq!(route.model, "qwen3-coder-30b-a3b-heretic-q4_k_m");
 }

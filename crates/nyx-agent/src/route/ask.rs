@@ -205,10 +205,47 @@ impl AskRead {
     }
 }
 
+impl AskKind {
+    /// Research needs the web, and code investigation and orchestration
+    /// need the stronger model: these never go to a device model.
+    pub fn online_only(self) -> bool {
+        matches!(
+            self,
+            AskKind::Research
+                | AskKind::Debug
+                | AskKind::CodeMulti
+                | AskKind::Plan
+                | AskKind::Design
+        )
+    }
+}
+
+pub const RULE_LIGHT_CHAT_LOCAL: &str = "route:light_chat_local";
+pub const RULE_LIGHT_CHAT_ONLINE: &str = "route:light_chat_online";
+pub const RULE_RESEARCH_ONLINE: &str = "route:research_online";
+pub const RULE_RESEARCH_BY_SEARCH: &str = "route:research_by_search";
+pub const RULE_CODE_ONLINE: &str = "route:code_online";
+
+/// The per-message rule a routed typed-chat turn records: which ask it was
+/// and where it went. `None` when the ask has no per-message rule.
+pub fn route_rule(
+    light_chat: bool,
+    kind: Option<AskKind>,
+    on_device: bool,
+) -> Option<&'static str> {
+    match (light_chat, kind, on_device) {
+        (true, _, true) => Some(RULE_LIGHT_CHAT_LOCAL),
+        (true, _, false) => Some(RULE_LIGHT_CHAT_ONLINE),
+        (false, Some(AskKind::Research), false) => Some(RULE_RESEARCH_ONLINE),
+        (false, Some(k), false) if k.online_only() => Some(RULE_CODE_ONLINE),
+        _ => None,
+    }
+}
+
 const NONE: usize = 0;
 pub(crate) const LOW: usize = 2;
 const MEDIUM: usize = 3;
-const HIGH: usize = 4;
+pub(crate) const HIGH: usize = 4;
 pub(crate) const XHIGH: usize = 5;
 
 fn rung_name(r: usize) -> &'static str {
@@ -943,6 +980,50 @@ const CORRECTION: &[&str] = &[
     "try again",
 ];
 
+/// Casual talk / reactions / narrative complaints. Mentions of an earlier
+/// "error" inside these are chat, not a fresh debug ask.
+const CASUAL_REACTION: &[&str] = &[
+    "lol",
+    "lmao",
+    "haha",
+    "hahaha",
+    "rofl",
+    "heh",
+    "i said",
+    "i meant",
+    "i was saying",
+    "because that",
+    "because the",
+    "that error that came",
+    "error that came back",
+    "came back saying",
+    "you couldnt",
+    "you couldn't",
+    "you said",
+    "saying you",
+];
+
+/// Words that mean the person is asking to debug or fix something now.
+const DEBUG_ASK: &[&str] = &[
+    "fix this",
+    "fix it",
+    "fix my",
+    "debug",
+    "diagnose",
+    "troubleshoot",
+    "figure out why",
+    "why does",
+    "why is",
+    "why isn't",
+    "why won't",
+    "what's wrong",
+    "whats wrong",
+    "stack trace",
+    "traceback",
+    "panicked at",
+    "error[e",
+];
+
 // ---------------------------------------------------------------- stakes
 
 /// Destructive or irreversible, matched as written (lowercase).
@@ -1162,6 +1243,8 @@ struct Features {
     steps: u32,
     follow: u32,
     correction: bool,
+    /// Casual reaction / narrative about a past reply (not a fresh debug ask).
+    casual_reaction: bool,
     proof: bool,
     greeting_only: bool,
     fact_opener: bool,
@@ -1264,6 +1347,23 @@ fn features(text: &str) -> Features {
     );
     f.follow = hits(&t, &tokens, FOLLOW);
     f.correction = CORRECTION.iter().any(|w| t.contains(w));
+    // A reaction or complaint about an earlier reply that happens to mention
+    // "error" is still chat — not a new debug job. Real debug asks keep
+    // DEBUG_ASK / traces / code fences.
+    let casual_hits = hits(&t, &tokens, CASUAL_REACTION);
+    let debug_ask = hits(&t, &tokens, DEBUG_ASK);
+    let codey_here = f.fenced > 0 || f.code_tokens >= 3 || f.paths >= 2;
+    f.casual_reaction = f.chars <= 240
+        && !codey_here
+        && f.trace == 0
+        && debug_ask == 0
+        && f.broken <= 1
+        && (casual_hits > 0
+            || t.starts_with("lol ")
+            || t.starts_with("lol,")
+            || t.starts_with("no ")
+            || t.starts_with("nah ")
+            || t.starts_with("nope "));
     f.proof = ["prove", "proof", "theorem", "lemma"]
         .iter()
         .any(|w| t.contains(w));
@@ -1300,7 +1400,14 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
             0.0
         },
     );
-    s.insert(AskKind::Chat, 1.5);
+    s.insert(
+        AskKind::Chat,
+        if f.casual_reaction {
+            6.0
+        } else {
+            1.5
+        },
+    );
     s.insert(AskKind::Creative, f.creative as f64 * 3.0);
     s.insert(
         AskKind::Explain,
@@ -1557,6 +1664,18 @@ pub fn read(text: &str, cx: &AskContext) -> AskRead {
             kind = prior;
             confidence = confidence.max(0.5);
         }
+    }
+    // Conversational reactions that name an earlier error stay chat; the
+    // keyword "error" alone must not force a high-effort debug lane. Runs
+    // after follow-up so a reaction never inherits a prior Debug kind.
+    if f.casual_reaction
+        && matches!(
+            kind,
+            AskKind::Debug | AskKind::Plan | AskKind::Math | AskKind::Design
+        )
+    {
+        kind = AskKind::Chat;
+        rules.push("ask:casual_reaction".to_string());
     }
     let d = difficulty(kind, &f, cx);
     let mut e = effort(kind, d, &f);
@@ -1845,6 +1964,29 @@ mod tests {
         assert_eq!(c.kind, AskKind::Debug);
         // A greeting after debugging is still a greeting.
         assert_eq!(read("thanks!", &cx).kind, AskKind::Greeting);
+    }
+
+    #[test]
+    fn casual_reaction_about_an_earlier_error_stays_chat_not_debug() {
+        let none = AskContext::default();
+        let line = "lol no i said boo because that error that came back saying you couldnt run the local model due to context issues";
+        let r = read(line, &none);
+        assert_eq!(r.kind, AskKind::Chat, "rules={:?}", r.rules);
+        assert!(r.rules.iter().any(|id| id == "ask:chat" || id == "ask:casual_reaction"));
+        assert!(
+            r.effort < HIGH,
+            "casual follow-up must not be high-effort reasoning (effort={})",
+            r.effort
+        );
+        // A real debug ask with a stack trace still lands on Debug.
+        assert_eq!(
+            read(
+                "cargo build fails with error[E0502]: cannot borrow `x` as mutable",
+                &none
+            )
+            .kind,
+            AskKind::Debug
+        );
     }
 
     #[test]

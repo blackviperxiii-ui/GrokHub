@@ -6,11 +6,9 @@ import type { SessionMode, Settings, Staged, StageOutcome } from "./api";
 const api = vi.hoisted(() => ({
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode, attachments?: string[]) => Promise<string>>(),
   stageAttachment: vi.fn<(id: string, name: string, data: string) => Promise<Staged>>(),
-  stageAttachmentPaths: vi.fn<(id: string, paths: string[]) => Promise<StageOutcome[]>>(),
   pickAttachments: vi.fn<(id: string) => Promise<StageOutcome[]>>(),
   removeAttachment: vi.fn<(id: string, path: string) => Promise<void>>(),
   runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "turn"; text: string }>>(),
-  drop: null as ((paths: string[]) => void) | null,
 }));
 
 vi.mock("./api", async () => {
@@ -24,15 +22,10 @@ vi.mock("./api", async () => {
   loadChat: vi.fn(),
   sendChat: api.sendChat,
   stageAttachment: api.stageAttachment,
-  stageAttachmentPaths: api.stageAttachmentPaths,
   pickAttachments: api.pickAttachments,
   removeAttachment: api.removeAttachment,
   runSlash: api.runSlash,
   slashHits: () => Promise.resolve([]),
-  onFileDrop: (handler: (paths: string[]) => void) => {
-    api.drop = handler;
-    return Promise.resolve(() => {});
-  },
   getSettings: () =>
     Promise.resolve({
       closeToTray: true,
@@ -58,7 +51,7 @@ vi.mock("./api", async () => {
 };
 });
 
-import { REMOTE_TOO_BIG } from "./AttachChips";
+import { REMOTE_TOO_BIG, UNREADABLE_DROP, UNREADABLE_PASTE } from "./AttachChips";
 import { Chat } from "./Chat";
 
 function staged(name: string, extra: Partial<Staged> = {}): Staged {
@@ -79,12 +72,11 @@ function paste(files: File[]) {
 
 describe("composer attachments", () => {
   beforeEach(() => {
-    for (const fn of [api.sendChat, api.stageAttachment, api.stageAttachmentPaths, api.pickAttachments, api.removeAttachment, api.runSlash]) {
+    for (const fn of [api.sendChat, api.stageAttachment, api.pickAttachments, api.removeAttachment, api.runSlash]) {
       fn.mockReset();
     }
     api.removeAttachment.mockResolvedValue();
     api.sendChat.mockResolvedValue("end_turn");
-    api.drop = null;
   });
 
   it("a pasted file becomes a chip, sent as base64 under its name", async () => {
@@ -184,12 +176,12 @@ describe("composer attachments", () => {
     expect(api.stageAttachment).not.toHaveBeenCalled();
   });
 
-  it("the + opens the picker; a drop on the window stages its paths", async () => {
+  it("the + opens the picker; a drop on the chat stages its file once", async () => {
     api.pickAttachments.mockResolvedValue([
       { staged: staged("a.txt"), error: null },
       { staged: null, error: "tool.exe: file type is not supported" },
     ]);
-    api.stageAttachmentPaths.mockResolvedValue([{ staged: staged("b.txt"), error: null }]);
+    api.stageAttachment.mockResolvedValue(staged("b.txt"));
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.click(screen.getByRole("button", { name: "Attach files" }));
     expect(await screen.findByText("File a.txt")).toBeVisible();
@@ -198,10 +190,113 @@ describe("composer attachments", () => {
       "status",
     );
 
-    await waitFor(() => expect(api.drop).not.toBeNull());
-    api.drop?.(["/home/user/b.txt"]);
+    const lane = screen.getByLabelText("Message").closest("section");
+    if (!lane) throw new Error("no chat lane");
+    const dataTransfer = { files: [new File(["b"], "b.txt", { type: "text/plain" })], types: ["Files"] };
+    fireEvent.dragOver(lane, { dataTransfer });
+    expect(lane).toHaveClass("dropping");
+    fireEvent.drop(lane, { dataTransfer });
     expect(await screen.findByText("File b.txt")).toBeVisible();
-    expect(api.stageAttachmentPaths).toHaveBeenCalledWith(expect.any(String), ["/home/user/b.txt"]);
+    expect(lane).not.toHaveClass("dropping");
+    expect(api.stageAttachment).toHaveBeenCalledTimes(1);
+    expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["b.txt", "Yg=="]);
+  });
+
+  it("a picture dragged from a web page is let in and staged", async () => {
+    api.stageAttachment.mockResolvedValue(staged("pasted.png"));
+    render(<Chat onOpenSettings={() => {}} />);
+    const lane = screen.getByLabelText("Message").closest("section");
+    if (!lane) throw new Error("no chat lane");
+    const html = '<img alt="chart" src="data:image/png;base64,iVA=">';
+    const dataTransfer = {
+      files: [],
+      types: ["text/html", "text/uri-list"],
+      getData: (t: string) => (t === "text/html" ? html : ""),
+    };
+    expect(fireEvent.dragOver(lane, { dataTransfer })).toBe(false);
+    expect(lane).toHaveClass("dropping");
+    expect(fireEvent.drop(lane, { dataTransfer })).toBe(false);
+    expect(await screen.findByText("Picture pasted.png")).toBeVisible();
+    expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["pasted.png", "iVA="]);
+  });
+
+  it("a web picture that can't be read says so instead of opening its link", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    const lane = screen.getByLabelText("Message").closest("section");
+    if (!lane) throw new Error("no chat lane");
+    const dataTransfer = {
+      files: [],
+      types: ["text/html", "text/uri-list", "text/plain"],
+      getData: (t: string) => (t === "text/html" ? '<img src="https://example.com/a.png">' : "https://example.com/a.png"),
+    };
+    fireEvent.dragOver(lane, { dataTransfer });
+    expect(fireEvent.drop(lane, { dataTransfer })).toBe(false);
+    expect(await screen.findByText(UNREADABLE_DROP)).toHaveAttribute("role", "status");
+    expect(api.stageAttachment).not.toHaveBeenCalled();
+  });
+
+  it("a picture only in the clipboard's items is staged, and the box takes no text", async () => {
+    api.stageAttachment.mockResolvedValue(staged("pasted.png"));
+    render(<Chat onOpenSettings={() => {}} />);
+    const shot = new File([new Uint8Array([0x89, 0x50])], "", { type: "image/png" });
+    const kept = fireEvent.paste(screen.getByLabelText("Message"), {
+      clipboardData: { files: [], items: [{ kind: "file", getAsFile: () => shot }], types: ["Files"] },
+    });
+    expect(kept).toBe(false);
+    expect(await screen.findByText("Picture pasted.png")).toBeVisible();
+    expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["pasted.png", "iVA="]);
+  });
+
+  it("a picture copied from a page comes from its html", async () => {
+    api.stageAttachment.mockResolvedValue(staged("pasted.png"));
+    render(<Chat onOpenSettings={() => {}} />);
+    const html = '<p><img alt="chart" src="data:image/png;base64,iVA="></p>';
+    fireEvent.paste(screen.getByLabelText("Message"), {
+      clipboardData: { files: [], types: ["text/html"], getData: (t: string) => (t === "text/html" ? html : "") },
+    });
+    expect(await screen.findByText("Picture pasted.png")).toBeVisible();
+    expect(api.stageAttachment.mock.calls[0].slice(1)).toEqual(["pasted.png", "iVA="]);
+  });
+
+  it("a text paste is never stopped, and text with a picture keeps both", async () => {
+    api.stageAttachment.mockResolvedValue(staged("shot.png"));
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    const text = { files: [], types: ["text/plain"], getData: () => "hello there" };
+    expect(fireEvent.paste(box, { clipboardData: text })).toBe(true);
+    expect(api.stageAttachment).not.toHaveBeenCalled();
+
+    const both = {
+      files: [new File([new Uint8Array([0x89, 0x50])], "shot.png", { type: "image/png" })],
+      types: ["Files", "text/plain"],
+      getData: (t: string) => (t === "text/plain" ? "see the chart" : ""),
+    };
+    expect(fireEvent.paste(box, { clipboardData: both })).toBe(true);
+    expect(await screen.findByText("Picture shot.png")).toBeVisible();
+  });
+
+  it("a picture the clipboard can't hand over says so", async () => {
+    render(<Chat onOpenSettings={() => {}} />);
+    fireEvent.paste(screen.getByLabelText("Message"), {
+      clipboardData: { files: [], items: [], types: ["image/png"], getData: () => "" },
+    });
+    expect(await screen.findByText(UNREADABLE_PASTE)).toHaveAttribute("role", "status");
+    expect(api.stageAttachment).not.toHaveBeenCalled();
+  });
+
+  it("a picture's chip shows its small copy and size, and the sent message keeps it", async () => {
+    const thumb = "data:image/png;base64,iVBORw0KGgo=";
+    api.stageAttachment.mockResolvedValue(staged("shot.png", { bytes: 2048, thumb }));
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([new File([new Uint8Array([0x89, 0x50])], "shot.png", { type: "image/png" })]);
+    const chip = (await screen.findByText("Picture shot.png")).closest(".chip");
+    expect(chip).toHaveAttribute("title", "shot.png, 2 KB");
+    expect(chip?.querySelector("img")).toHaveAttribute("src", thumb);
+
+    await userEvent.type(screen.getByLabelText("Message"), "what is this{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+    const bubble = screen.getByText(/what is this\s+Picture shot\.png/);
+    expect(bubble.querySelector("img.sent-picture")).toHaveAttribute("src", thumb);
   });
 
   it("an eleventh file is refused without asking the desktop", async () => {

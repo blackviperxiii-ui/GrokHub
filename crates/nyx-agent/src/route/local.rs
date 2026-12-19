@@ -37,7 +37,9 @@ use serde_json::Value;
 use nyx_core::local_governor::Level;
 use nyx_core::local_skills::TaskKind;
 use nyx_core::model_registry::profile::ModelProfile;
-use nyx_core::model_registry::{CatalogSource, Listing, ModelMeta, Prices, SourceKind};
+use nyx_core::model_registry::{
+    CapabilityScores, CatalogSource, Listing, ModelCard, ModelMeta, Prices, SourceKind,
+};
 
 use super::ladder::PREPARE_HARD;
 use super::policy::class_row;
@@ -305,6 +307,48 @@ impl LocalCapacity {
 pub fn hw_tier(config_dir: &std::path::Path) -> Option<&'static str> {
     let paths = super::local_sidecar::resolve_paths(config_dir)?;
     super::local_autoconfig::catalog_model_for(&paths.model).map(|m| m.tier)
+}
+
+/// Catalog and added-GGUF hardware fits for this machine. Builds the picker
+/// profile and bench cache the way the Local AI page does. Nothing consumes
+/// the result yet (router card 5).
+pub fn hardware_fits(config_dir: &std::path::Path) -> Vec<nyx_core::local_hw_fit::HwFit> {
+    let Some(lp) = super::local_autoconfig::profile() else {
+        return Vec::new();
+    };
+    let build = nyx_core::runtime_download::manifest_for_host()
+        .and_then(|m| nyx_core::local_picker::build_number(&m.version));
+    let profile = lp.picker_profile(build);
+    let machine = super::local_bench::machine_key_for_profile(&lp);
+    let bench = nyx_core::local_picker::BenchCache::load_for(config_dir, &machine);
+    let own = own_uncatalogued_files(config_dir);
+    nyx_core::local_hw_fit::fits(
+        &profile,
+        nyx_core::local_setup::local_models(),
+        &bench,
+        &own,
+    )
+}
+
+fn own_uncatalogued_files(config_dir: &std::path::Path) -> Vec<nyx_core::local_picker::AutoFile> {
+    super::local_sidecar::own_files(config_dir)
+        .into_iter()
+        .filter_map(|path| {
+            if !path.is_file() {
+                return None;
+            }
+            if super::local_swap::catalog_for(&path).is_some_and(|m| m.is_chat()) {
+                return None;
+            }
+            let bytes = nyx_core::gguf::model_bytes(&path);
+            Some(nyx_core::local_picker::AutoFile {
+                path,
+                model: None,
+                bytes,
+                measured: None,
+            })
+        })
+        .collect()
 }
 
 /// Settings → Local AI's status notes: whether the on-device model can take
@@ -901,9 +945,20 @@ pub fn fallback_active() -> bool {
     FALLBACK_ACTIVE.load(Ordering::SeqCst) && toggle_on()
 }
 
-/// The model should be loaded ahead of time: offline, or online with no cloud
-/// model answering. Online with the cloud up, it loads on demand only.
+/// The model should stay loaded: Local AI is on and a runtime is installed,
+/// or the cloud cannot answer. The sampler keep-warm tick loads it in the
+/// background and holds it; gaming, pause and quiet hours skip that tick.
 pub fn warm_wanted() -> bool {
+    if toggle_on() && installed() {
+        return true;
+    }
+    needed()
+}
+
+/// The on-device model is the only route that can answer: offline, or the
+/// cloud could not. A game then throttles it instead of unloading it.
+/// Keep-warm uses [`warm_wanted`] and does not set this.
+pub fn needed() -> bool {
     super::connectivity::sync_from_core();
     super::connectivity::state().prefer_local() || fallback_active()
 }
@@ -1067,8 +1122,57 @@ pub fn escalate_note_with_reason(
 /// The registry source for local tiers. Lists nothing (a no-op) while the flag is off.
 pub struct LocalSource;
 
+/// A catalog chat model's card: its resolved skills as capability scores
+/// and its overall quality as the intelligence score. Search comes from
+/// the sourced table when one exists; a non-chat model or an id with no
+/// catalog row gets no scores.
+fn catalog_card(m: Option<&nyx_core::local_setup::LocalModel>) -> ModelCard {
+    let Some(m) = m.filter(|m| m.is_chat()) else {
+        return ModelCard::default();
+    };
+    let s = nyx_core::local_skills::resolved(m);
+    // Tool reliability is selection metadata; caps.tools stays unset so a
+    // catalog card's skills stay chat/code/reason/long (local_router_tests).
+    let tool_prior = m
+        .tool_reliability
+        .or_else(|| m.tools().then_some(s.code.max(s.chat)));
+    ModelCard {
+        caps: CapabilityScores {
+            chat: Some(s.chat),
+            code: Some(s.code),
+            reasoning: Some(s.reason),
+            long_context: Some(s.long),
+            search: nyx_core::model_registry::search_score_for(m.id),
+            ..CapabilityScores::default()
+        },
+        intelligence: Some(s.quality),
+        best_for: m.best_for.iter().map(|t| (*t).to_string()).collect(),
+        avoid_for: m.avoid_for.iter().map(|t| (*t).to_string()).collect(),
+        speed_tier: m.speed_tier.map(str::to_string),
+        cost_efficiency: m.cost_efficiency.or(Some(90)),
+        tool_reliability: tool_prior,
+        why: m.why.map(str::to_string),
+        uncensored: m.uncensored.then_some(true),
+        tier: Some(if m.profile.gaming_safe {
+            "fast".into()
+        } else {
+            "workhorse".into()
+        }),
+        ..ModelCard::default()
+    }
+}
+
 pub fn tier_meta(id: &str) -> ModelMeta {
     let c = caps();
+    let mut card = catalog_card(nyx_core::local_setup::model_by_id(id));
+    // The bench measured the model the live tier runs, not the other tier.
+    if id == live_tier() {
+        card.speed_tps = c
+            .tokens_per_sec
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t.round() as u64);
+        card.ttft_ms = c.first_token_ms;
+    }
     let mut notice = None;
     if let Some(tps) = c.tokens_per_sec {
         let ft = c.first_token_ms.unwrap_or(0);
@@ -1096,6 +1200,7 @@ pub fn tier_meta(id: &str) -> ModelMeta {
             ..Prices::default()
         },
         notice,
+        card,
         ..ModelMeta::default()
     }
 }
@@ -1113,8 +1218,160 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
             completion: Some(0),
             ..Prices::default()
         },
+        card: catalog_card(Some(m)),
         ..ModelMeta::default()
     }
+}
+
+/// Provisional card for a non-catalog GGUF: size-bucket starter scores,
+/// `probation`, and the `starter` role. See [`nyx_core::local_starter`].
+pub fn starter_card(file_mb: u64) -> ModelCard {
+    let s = nyx_core::local_starter::starter_skills(file_mb);
+    ModelCard {
+        caps: CapabilityScores {
+            chat: Some(s.chat),
+            code: Some(s.code),
+            reasoning: Some(s.reason),
+            long_context: Some(s.long),
+            ..CapabilityScores::default()
+        },
+        intelligence: Some(s.quality),
+        roles: vec!["starter".into()],
+        probation: true,
+        ..ModelCard::default()
+    }
+}
+
+/// Stable registry id from a file name and a short hash prefix.
+pub fn discovered_model_id(path: &std::path::Path, sha256: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let mut safe = String::with_capacity(stem.len());
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            safe.push(c.to_ascii_lowercase());
+        } else if !safe.ends_with('-') {
+            safe.push('-');
+        }
+    }
+    if safe.is_empty() {
+        safe.push_str("model");
+    }
+    // Keep ids short: stem truncated, then an 8-char hash prefix.
+    let stem_part: String = safe.chars().take(48).collect();
+    let hash = match sha256.filter(|h| h.len() >= 8) {
+        Some(h) => h[..8].to_ascii_lowercase(),
+        None => {
+            let mut d = Sha256::new();
+            d.update(path.to_string_lossy().as_bytes());
+            if let Ok(meta) = std::fs::metadata(path) {
+                d.update(meta.len().to_le_bytes());
+            }
+            d.finalize()
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        }
+    };
+    format!("{LOCAL_PREFIX}{stem_part}-{hash}")
+}
+
+/// Registry row for one discovered / added GGUF with no catalog match.
+pub fn discovered_model_meta(
+    path: &std::path::Path,
+    sha256: Option<&str>,
+    bytes: u64,
+) -> Option<ModelMeta> {
+    let header = nyx_core::gguf::read_meta(path).ok();
+    let file_mb = header
+        .as_ref()
+        .map(|h| h.file_mb)
+        .unwrap_or(bytes / (1_024 * 1_024));
+    let ctx = header
+        .as_ref()
+        .map(|h| u64::from(h.context_length))
+        .filter(|&c| c > 0)
+        .unwrap_or(LOCAL_CTX_CAP);
+    let c = caps();
+    Some(ModelMeta {
+        id: discovered_model_id(path, sha256),
+        context_length: Some(ctx.max(c.context).max(LOCAL_CTX_CAP)),
+        efforts: Some(Vec::new()),
+        tool_calling: Some(true),
+        prices: Prices {
+            prompt: Some(0),
+            cached: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        card: starter_card(file_mb),
+        fingerprint: sha256.map(str::to_string),
+        ..ModelMeta::default()
+    })
+}
+
+/// Discovered and user-added GGUFs that have no catalog chat row: not
+/// blocked, not a helper (drafter / mmproj), and not already listed.
+fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
+    use std::collections::BTreeSet;
+
+    let home = match nyx_core::paths::user_home() {
+        Some(h) => h,
+        None => return Vec::new(),
+    };
+    let ollama = std::env::var("OLLAMA_MODELS").ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(user) = super::local_sidecar::user_models_dir_for_fetch(config_dir) {
+        dirs.push(user);
+    }
+    dirs.push(config_dir.join("models"));
+
+    let mut found = nyx_core::local_discover::discover(&home, ollama.as_deref(), &dirs);
+    // Added files from Settings → Local AI, when not already under a scanned root.
+    for path in super::local_sidecar::own_files(config_dir) {
+        if found.iter().any(|f| f.path == path) {
+            continue;
+        }
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let blocked = nyx_core::gguf_scan::scan_file(&path).err();
+        found.push(nyx_core::local_discover::FoundModel {
+            name,
+            path,
+            bytes,
+            source: nyx_core::local_discover::Source::Folder,
+            sha256: None,
+            blocked,
+        });
+    }
+
+    let mut seen_paths = BTreeSet::new();
+    let mut out = Vec::new();
+    for f in found {
+        if f.blocked.is_some() {
+            continue;
+        }
+        if !seen_paths.insert(f.path.clone()) {
+            continue;
+        }
+        if super::local_sidecar::helper_gguf(&f.path) {
+            continue;
+        }
+        if super::local_swap::catalog_for(&f.path).is_some_and(|m| m.is_chat()) {
+            continue;
+        }
+        if let Some(meta) = discovered_model_meta(&f.path, f.sha256.as_deref(), f.bytes) {
+            out.push(meta);
+        }
+    }
+    out
 }
 
 impl CatalogSource for LocalSource {
@@ -1135,6 +1392,11 @@ impl CatalogSource for LocalSource {
             for (m, _) in super::local_sidecar::on_disk(&dir) {
                 if !models.iter().any(|existing| existing.id == m.id) {
                     models.push(catalog_model_meta(m));
+                }
+            }
+            for meta in uncatalogued_local_models(&dir) {
+                if !models.iter().any(|existing| existing.id == meta.id) {
+                    models.push(meta);
                 }
             }
         }
@@ -1244,18 +1506,29 @@ pub fn runtime() -> Option<Arc<dyn LocalRuntime>> {
     runtime_for(None, false)
 }
 
-fn runtime_for(
+pub(crate) fn runtime_for(
     requested_model: Option<&str>,
     allow_loaded_reuse: bool,
 ) -> Option<Arc<dyn LocalRuntime>> {
     if !available() {
         return None;
     }
+    // A helper asking for another on-device model gets the worker beside
+    // the loaded one, or the loaded one itself when the pair is split.
+    let loaded;
+    let (requested_model, allow_loaded_reuse) = match super::local_pair::pick(requested_model) {
+        super::local_pair::Pick::Worker(rt) => return Some(rt),
+        super::local_pair::Pick::Orchestrator(model) => {
+            loaded = model;
+            (Some(loaded.as_str()), true)
+        }
+        super::local_pair::Pick::Usual => (requested_model, allow_loaded_reuse),
+    };
     if let Some(rt) = test_runtime() {
         return Some(rt);
     }
     let busy = ensure_production_runtime_for(requested_model, allow_loaded_reuse)?;
-    super::local_http::from_global_sidecar(busy)
+    super::local_http::from_global_sidecar(busy).map(super::local_pair::orchestrator)
 }
 
 /// [`runtime`], but only while the model is already loaded (a warmed test
@@ -1274,6 +1547,7 @@ pub fn warm_runtime() -> Option<Arc<dyn LocalRuntime>> {
     }
     super::local_sidecar::global_endpoint()?;
     super::local_http::from_global_sidecar(super::local_sidecar::busy())
+        .map(super::local_pair::orchestrator)
 }
 
 /// The chat should say [`LOCAL_LOADING_NOTE`]: this turn will cold-start the
@@ -1733,8 +2007,8 @@ pub(super) fn serve_request_streaming(
     } else if class_norm == super::ask::CHAT_CLASS && !super::local_sidecar::code_holds_sidecar() {
         super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Chat);
     }
-    // The prompt calls the assistant Grok: the device is told which model it
-    // is (the file the running sidecar loaded), so it says so when asked.
+    // Nyx stays the assistant persona; the loaded device model is identified
+    // separately so it can be named truthfully when asked.
     let mut req = req.clone();
     super::identity::stamp(
         &mut req.input,
@@ -1752,15 +2026,13 @@ pub(super) fn serve_request_streaming(
     // The device window is often 4k to 16k: send only what fits, with room to
     // answer. With or without tools, so a long chat is trimmed on the way
     // (the oldest turns first) instead of being refused for its length.
+    let launched_ctx = super::local_sidecar::loaded()
+        .and_then(|l| l.launch)
+        .map(|a| u64::from(a.ctx))
+        .filter(|&c| c > 0);
     let n_ctx = rt
         .context_tokens()
-        .or_else(|| {
-            super::local_sidecar::loaded()
-                .and_then(|l| l.launch)
-                .map(|a| u64::from(a.ctx))
-                .filter(|&c| c > 0)
-        })
-        .unwrap_or_else(|| super::local_perf::current_defaults().ctx);
+        .unwrap_or_else(|| launched_ctx.map_or(4_096, |c| c.min(4_096)));
     super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
@@ -2213,5 +2485,27 @@ mod w3_tests {
 
         super::super::local_sidecar::clear_paths_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_ai_on_keeps_the_installed_default_warm() {
+        struct WarmDummy;
+        impl LocalRuntime for WarmDummy {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+        }
+        let before = warm_wanted();
+        {
+            let _on = ForceOn::with(Some(Arc::new(WarmDummy)));
+            assert!(warm_wanted(), "Local AI on with a runtime stays warm");
+        }
+        assert_eq!(warm_wanted(), before);
     }
 }

@@ -348,6 +348,7 @@ mod tests {
 
     fn job(id: &str, name: &str, every: u32) -> Automation {
         Automation {
+            last_reply: String::new(),
             id: id.into(),
             name: name.into(),
             schedule: "heartbeat".into(),

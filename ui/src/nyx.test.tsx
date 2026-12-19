@@ -185,10 +185,27 @@ describe("Nyx in the chat", () => {
       return Promise.resolve({ set: mood, poses: SETS[mood], explicit: false, mood });
     });
     window.innerWidth = 1280;
+    // jsdom 31.3 has a fixed top-level media viewport: assigning innerWidth
+    // does not resize it. Model the width queries from the test viewport.
+    const nativeMatchMedia = window.matchMedia.bind(window);
+    vi.stubGlobal("matchMedia", (query: string) => {
+      const width = /^\(min-width: (\d+)px\)$/.exec(query);
+      if (!width) return nativeMatchMedia(query);
+      const min = Number(width[1]);
+      return {
+        media: query,
+        get matches() {
+          return window.innerWidth >= min;
+        },
+        addEventListener: (_type: string, listener: () => void) => window.addEventListener("resize", listener),
+        removeEventListener: (_type: string, listener: () => void) => window.removeEventListener("resize", listener),
+      };
+    });
   });
 
   afterEach(() => {
     window.innerWidth = 1024;
+    vi.unstubAllGlobals();
   });
 
   it("shows her face in the empty chat and by Grok's replies", async () => {

@@ -2050,8 +2050,8 @@ pub fn open_todos(items: &[InputItem]) -> Vec<OpenTodo> {
         }
     }
     todos.retain(|todo| {
-        let status = todo.status.to_ascii_lowercase();
-        status == "pending" || status == "in_progress"
+        crate::ledger::State::parse(&todo.status.to_ascii_lowercase())
+            .is_some_and(crate::ledger::State::is_unfinished)
     });
     todos
 }
@@ -3650,22 +3650,19 @@ mod tests {
                 "run_terminal_command",
                 r#"{"command":"cargo nextest run --workspace"}"#,
                 true,
-                &format!("{header}{kept}"),
-            ),
+                &format!("{header}{kept}"), None),
             crate::post_check::Ran::new(
                 "get_command_or_subagent_output",
                 r#"{"task_id":"t1"}"#,
                 true,
-                &format!("{header}{read_kept}"),
-            ),
+                &format!("{header}{read_kept}"), None),
         ];
         assert_eq!(crate::post_check::outcome(&ran, 0), "exit 0");
         let lone = crate::post_check::Ran::new(
             "run_terminal_command",
             r#"{"command":"make"}"#,
             true,
-            &format!("{header}{plain}"),
-        );
+            &format!("{header}{plain}"), None);
         assert_eq!(lone.ended(), "result not kept");
         set_tool_output_compact_for_tests(None);
         drop(_guard);

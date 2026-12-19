@@ -170,6 +170,15 @@ pub struct CompactDetail {
     pub dropped_message_count: u64,
 }
 
+/// Acceptance checks and verdict on a work-order plan row.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoVerification {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    pub verdict: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoWire {
@@ -180,6 +189,23 @@ pub struct TodoWire {
     pub how: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The work order's goal, on a row a helper works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    /// The helper's task id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The escalation rung the helper ran on, 1 to 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<TodoVerification>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,13 +265,6 @@ pub enum AcpEvent {
     Unverified {
         paths: Vec<String>,
         replaced_text: Option<String>,
-    },
-    /// Undo-send hold on call `id`: holding, sent, undone or stopped.
-    SendHold {
-        id: String,
-        label: String,
-        state: String,
-        seconds: u64,
     },
     Done {
         stop_reason: String,

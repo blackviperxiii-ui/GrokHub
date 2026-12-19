@@ -1,0 +1,42 @@
+.chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.chat-action-files,
+.chat-action-failed,
+.chat-action-findings,
+.chat-action-blocked {
+  margin: 4px 0;
+  padding-left: 0;
+  list-style: none;
+}
+
+.chat-action-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-action-file code {
+  overflow-wrap: anywhere;
+}
+
+.chat-action-tag {
+  font-size: 0.85em;
+  opacity: 0.8;
+}
+
+.chat-action-findings .sev-high .chat-action-tag {
+  font-weight: 600;
+  opacity: 1;
+}
+
+.chat-action-output pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+}

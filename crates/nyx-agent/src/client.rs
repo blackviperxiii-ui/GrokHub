@@ -691,6 +691,8 @@ fn context_length_message(message: &str) -> bool {
         || lower.contains("token limit")
         || lower.contains("max_tokens") && lower.contains("exceed")
         || lower.contains("exceeds the context")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("exceed_context_size")
 }
 
 pub fn map_http_status(
@@ -3651,5 +3653,25 @@ mod tests {
             !sanitized.contains("Your Grok account is out of credits."),
             "{sanitized}"
         );
+    }
+
+    #[test]
+    fn context_length_message_recognizes_llama_cpp_overflow_wording() {
+        let server_msg =
+            "request (6030 tokens) exceeds the available context size (4096 tokens), try increasing it";
+        assert!(ClientError::Server {
+            status: 400,
+            message: server_msg.into(),
+            retry_after_secs: None,
+        }
+        .is_context_length());
+        assert!(ClientError::Server {
+            status: 400,
+            message:
+                r#"{"error":{"type":"exceed_context_size_error","message":"exceed_context_size"}}"#
+                    .into(),
+            retry_after_secs: None,
+        }
+        .is_context_length());
     }
 }

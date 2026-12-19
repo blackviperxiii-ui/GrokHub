@@ -2488,6 +2488,97 @@ pub fn remove_find(list: &mut Vec<SavedFind>, url: &str) -> bool {
     list.len() != before
 }
 
+/// Short-lived snapshots of finds removed from the Saved page. The caller
+/// serializes access along with all other writes to the saved file. Only a
+/// previously removed find can be restored; no card data comes from the client.
+#[derive(Default)]
+pub struct SavedUndo {
+    pending: Vec<RemovedFind>,
+}
+
+struct RemovedFind {
+    path: std::path::PathBuf,
+    find: SavedFind,
+    index: usize,
+    removed_at: std::time::Instant,
+}
+
+impl SavedUndo {
+    pub const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        self.pending.retain(|entry| {
+            now.saturating_duration_since(entry.removed_at) < std::time::Duration::from_secs(60)
+        });
+    }
+
+    pub fn remove(
+        &mut self,
+        path: &std::path::Path,
+        url: &str,
+        now: std::time::Instant,
+    ) -> Result<Vec<SavedFind>, String> {
+        self.prune(now);
+        let mut list = load_saved(path)?;
+        let key = canonical_url(url);
+        if let Some(index) = list.iter().position(|find| canonical_url(&find.url) == key) {
+            let find = list[index].clone();
+            remove_find(&mut list, url);
+            save_saved(path, &list)?;
+            self.pending
+                .retain(|entry| entry.path != path || canonical_url(&entry.find.url) != key);
+            // Bound the in-memory undo history; the UI offers Undo for 8 seconds.
+            if self.pending.len() >= 32 {
+                self.pending.remove(0);
+            }
+            self.pending.push(RemovedFind {
+                path: path.to_owned(),
+                find,
+                index,
+                removed_at: now,
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn restore(
+        &mut self,
+        path: &std::path::Path,
+        url: &str,
+        now: std::time::Instant,
+    ) -> Result<Vec<SavedFind>, String> {
+        self.prune(now);
+        let mut list = load_saved(path)?;
+        let key = canonical_url(url);
+        let index = self
+            .pending
+            .iter()
+            .position(|entry| entry.path == path && canonical_url(&entry.find.url) == key)
+            .ok_or_else(|| "Undo is no longer available.".to_string())?;
+        let entry = &self.pending[index];
+        if !is_saved(&list, url) {
+            // Keep the original saved date and position among equal timestamps;
+            // newly saved cards remain ahead and other removals stay removed.
+            let first = list
+                .iter()
+                .position(|f| f.saved_ms <= entry.find.saved_ms)
+                .unwrap_or(list.len());
+            let end = list
+                .iter()
+                .position(|f| f.saved_ms < entry.find.saved_ms)
+                .unwrap_or(list.len());
+            list.insert(entry.index.clamp(first, end.max(first)), entry.find.clone());
+            save_saved(path, &list)?;
+        }
+        self.pending.remove(index);
+        Ok(list)
+    }
+}
+
 /// Whether this link is already saved.
 pub fn is_saved(list: &[SavedFind], url: &str) -> bool {
     let key = canonical_url(url);

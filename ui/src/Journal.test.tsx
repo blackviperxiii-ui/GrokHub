@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   getJournal: vi.fn<() => Promise<JournalPage>>(),
   journalAdd: vi.fn<(question: string) => Promise<JournalPage>>(),
   journalAct: vi.fn<(id: string, act: JournalAct) => Promise<JournalPage>>(),
+  journalToBoard: vi.fn<(id: string) => Promise<JournalPage>>(),
   journalToMission: vi.fn<(id: string, conversationId: string) => Promise<JournalMission>>(),
 }));
 
@@ -29,6 +30,7 @@ function question(over: Partial<JournalQuestion> = {}): JournalQuestion {
     leaning: null,
     chosen: null,
     mission: null,
+    boardId: null,
     ...over,
   };
 }
@@ -204,9 +206,8 @@ describe("Journal", () => {
     render(<Journal onMission={() => {}} />);
     await screen.findByText("History (2)");
     await userEvent.click(screen.getByText("History (2)"));
-    expect(
-      within(screen.getByRole("listitem", { name: "Ship the shell first?" })).queryByRole("button"),
-    ).toBeNull();
+    const decided = within(screen.getByRole("listitem", { name: "Ship the shell first?" }));
+    expect(decided.getAllByRole("button").map((b) => b.textContent)).toEqual(["To Workboard"]);
 
     await userEvent.click(
       within(screen.getByRole("listitem", { name: "Keep Imagine?" })).getByRole("button", {
@@ -217,5 +218,57 @@ describe("Journal", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Reopened.");
     expect(screen.getByText("History (1)")).toBeVisible();
     expect(card("Keep Imagine?").getByText("Open")).toBeVisible();
+  });
+
+  it("removes an option, and hides the × at one option or when deferred", async () => {
+    api.getJournal.mockResolvedValue({ active: [question({ leaning: "o2" })], history: [] });
+    api.journalAct.mockResolvedValue({
+      active: [question({ options: [{ id: "o1", label: "Yes" }] })],
+      history: [],
+    });
+    render(<Journal onMission={() => {}} />);
+    expect(await screen.findByText("Open · leaning Wait")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove option Wait" }));
+    expect(api.journalAct).toHaveBeenCalledWith("q1", { kind: "removeOption", optionId: "o2" });
+    expect(screen.queryByRole("button", { name: "Wait" })).toBeNull();
+    expect(screen.getByText("Open")).toBeVisible();
+    expect(screen.queryByText(/leaning/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Remove option/ })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Option removed.");
+  });
+
+  it("puts a question on the Workboard once, then shows On board", async () => {
+    api.getJournal.mockResolvedValue({ active: [question()], history: [] });
+    api.journalToBoard.mockResolvedValue({ active: [question({ boardId: "c1" })], history: [] });
+    render(<Journal onMission={() => {}} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "To Workboard" }));
+    expect(api.journalToBoard).toHaveBeenCalledWith("q1");
+    expect(screen.getByRole("button", { name: "On board" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "To Workboard" })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Added to the Workboard.");
+    expect(api.journalToBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a finished question's mission chat without drafting a message", async () => {
+    const onMission = vi.fn();
+    const onOpenChat = vi.fn();
+    api.getJournal.mockResolvedValue({
+      active: [],
+      history: [
+        question({ status: "Decided", active: false, mission: "chat-7" }),
+        question({ id: "q2", question: "Keep Imagine?", status: "Abandoned", active: false }),
+      ],
+    });
+    render(<Journal onMission={onMission} onOpenChat={onOpenChat} />);
+    await userEvent.click(await screen.findByText("History (2)"));
+
+    await userEvent.click(card("Ship the shell first?").getByRole("button", { name: "Open mission" }));
+    expect(onOpenChat).toHaveBeenCalledWith("chat-7");
+    expect(onMission).not.toHaveBeenCalled();
+    expect(api.journalToMission).not.toHaveBeenCalled();
+    expect(card("Keep Imagine?").queryByRole("button", { name: "Open mission" })).toBeNull();
+    expect(card("Keep Imagine?").queryByRole("button", { name: "To Workboard" })).toBeNull();
   });
 });

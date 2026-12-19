@@ -10,7 +10,7 @@ use nyx_core::local_draft::Decision;
 use nyx_core::local_setup;
 use nyx_core::local_skills::TaskKind;
 
-use super::local_autoconfig::LaunchArgs;
+use super::local_autoconfig::{KvType, LaunchArgs};
 use super::local_scale::Mode;
 use super::local_sidecar;
 use super::local_spec;
@@ -37,6 +37,8 @@ pub struct LocalLive {
     pub place: Option<Place>,
     pub size_mb: Option<u64>,
     pub ctx: Option<u32>,
+    /// KV cache rung shown as "KV: q8 keys, q4 values" when set.
+    pub kv: Option<KvType>,
     pub busy: bool,
     pub tok_s: Option<f64>,
     /// The drafter's name, the launch's decision and the share of its
@@ -83,6 +85,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
             place: None,
             size_mb: None,
             ctx: None,
+            kv: None,
             busy: false,
             tok_s: None,
             draft: None,
@@ -111,6 +114,7 @@ pub fn snapshot(config_dir: &Path) -> LocalLive {
             .is_file()
             .then(|| nyx_core::gguf::model_bytes(&l.model) / (1024 * 1024)),
         ctx: l.launch.as_ref().map(|a| a.ctx),
+        kv: l.launch.as_ref().map(|a| a.kv),
         busy,
         tok_s,
         draft: local_spec::draft_status().map(|(n, d)| (n, d, kept)),
@@ -172,6 +176,9 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
         speed.push_str(&format!(", with room for {} tokens of chat", group(c)));
     }
     out.push(format!("{speed}."));
+    if let Some(kv) = l.kv {
+        out.push(format!("KV: {}.", kv.label()));
+    }
     if let Some((drafter, decision, kept)) = &l.draft {
         out.push(match decision {
             Decision::On => match kept {
@@ -384,22 +391,44 @@ pub const SLOW_TOK_S: f64 = 5.0;
 /// loaded model and not under every reply.
 static SLOW_SAID: Mutex<Option<String>> = Mutex::new(None);
 
-/// The plain line for a model answering at `tok_s`.
-pub fn slow_line(tok_s: f64) -> String {
-    format!(
-        "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
-    )
+/// The plain line for a model answering at `tok_s`. `split` names what to
+/// try instead when part of a dense model runs on the CPU.
+pub fn slow_line(tok_s: f64, split: Option<&str>) -> String {
+    match split {
+        None => format!(
+            "This computer's model is answering slowly, about {tok_s:.1} tokens a second. A smaller model in Settings will feel quicker."
+        ),
+        Some(smaller) => format!(
+            "This computer's model is answering slowly, about {tok_s:.1} tokens a second, because part of it runs on the CPU. {smaller} that fits the GPU will feel much quicker. Your pick stays until you change it in Settings."
+        ),
+    }
 }
 
 /// [`slow_line`] when `model`'s reply ran under [`SLOW_TOK_S`] and `said`
 /// doesn't already hold `model`; it then holds it.
-fn slow_hint(said: &mut Option<String>, model: &str, tok_s: Option<f64>) -> Option<String> {
+fn slow_hint(
+    said: &mut Option<String>,
+    model: &str,
+    tok_s: Option<f64>,
+    split: Option<&str>,
+) -> Option<String> {
     let t = tok_s.filter(|t| *t > 0.0 && *t < SLOW_TOK_S)?;
     if said.as_deref() == Some(model) {
         return None;
     }
     *said = Some(model.to_string());
-    Some(slow_line(t))
+    Some(slow_line(t, split))
+}
+
+/// What to try instead of a dense model split with the CPU: the next smaller
+/// catalog model, else a smaller quant of the added file.
+fn smaller_than(model: Option<&local_setup::LocalModel>) -> String {
+    model
+        .and_then(|m| super::local_autoconfig::next_smaller(m.id))
+        .map_or_else(
+            || "A smaller quant of this model".to_string(),
+            |m| format!("A smaller model such as {}", m.name),
+        )
 }
 
 pub fn take_warning(conversation_id: &str) -> Option<String> {
@@ -440,10 +469,19 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         chat_line_with_reason(&name, draft, l.stand_in, ask, None),
     );
-    let slow = SLOW_SAID
-        .lock()
-        .ok()
-        .and_then(|mut said| slow_hint(&mut said, &name, local_spec::reply_stats().0));
+    let split = l
+        .launch
+        .as_ref()
+        .is_some_and(super::local_autoconfig::dense_split)
+        .then(|| smaller_than(catalog));
+    let slow = SLOW_SAID.lock().ok().and_then(|mut said| {
+        slow_hint(
+            &mut said,
+            &name,
+            local_spec::reply_stats().0,
+            split.as_deref(),
+        )
+    });
     if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
         warns.entry(conversation_id.to_string()).or_insert(line);
     }
@@ -671,6 +709,7 @@ mod tests {
             place: Some(Place::Gpu),
             size_mb: Some(7_039),
             ctx: Some(16_384),
+            kv: Some(KvType::Q8kQ4v),
             busy: false,
             tok_s: Some(41.3),
             draft: Some(("Gemma 4 12B draft model".into(), Decision::On, Some(0.634))),
@@ -690,6 +729,7 @@ mod tests {
                 "Running now: Gemma 4 12B (Q4_K), loaded on the GPU, 6.9 GB.",
                 "Mode: Balanced. The model is picked for each task from what's free right now.",
                 "Last reply: 41 tok/s, with room for 16,384 tokens of chat.",
+                "KV: q8 keys, q4 values.",
                 "Draft model: Gemma 4 12B draft model is on and kept 63% of its guesses so far.",
                 "Unloads after 4 minutes without replies.",
             ]
@@ -725,9 +765,10 @@ mod tests {
             got[2],
             "Last reply: none since it loaded, with room for 16,384 tokens of chat."
         );
-        assert_eq!(got[3], "Draft model: Gemma 4 31B draft model is off because the speed test found the draft model didn't help.");
+        assert_eq!(got[3], "KV: q8 keys, q4 values.");
+        assert_eq!(got[4], "Draft model: Gemma 4 31B draft model is off because the speed test found the draft model didn't help.");
         assert_eq!(
-            got[4],
+            got[5],
             "Stays loaded until you close the app or a game needs the memory."
         );
         let needs = LocalLive {
@@ -735,7 +776,7 @@ mod tests {
             ..loaded()
         };
         assert_eq!(
-            lines(&needs)[3],
+            lines(&needs)[4],
             "Draft model: X is on; its speed test is pending and runs on its own when the computer is idle."
         );
         let no_room = LocalLive {
@@ -743,7 +784,7 @@ mod tests {
             ..loaded()
         };
         assert_eq!(
-            lines(&no_room)[3],
+            lines(&no_room)[4],
             "Draft model: X is off because the draft model doesn't fit beside the model on this computer."
         );
         // What a launch now records when the drafter doesn't fit: the same line.
@@ -751,7 +792,7 @@ mod tests {
             draft: Some(("X".into(), Decision::Off(local_spec::DRAFT_NO_ROOM), None)),
             ..loaded()
         };
-        assert_eq!(lines(&alone)[3], lines(&no_room)[3]);
+        assert_eq!(lines(&alone)[4], lines(&no_room)[4]);
     }
 
     #[test]
@@ -771,6 +812,7 @@ mod tests {
             place: None,
             size_mb: None,
             ctx: None,
+            kv: None,
             busy: false,
             tok_s: None,
             draft: None,
@@ -824,10 +866,14 @@ mod tests {
         let draft = rows
             .iter()
             .position(|r| r.starts_with("Draft model:"))
-            .unwrap();
+            .expect("draft row");
         assert_eq!(
             rows[draft + 1],
             "Refusal check: answered 12 of 12 everyday asks on this PC."
+        );
+        assert!(
+            rows.iter().any(|r| r == "KV: q8 keys, q4 values."),
+            "KV rung shows on running rows: {rows:?}"
         );
         assert!(!lines(&loaded())
             .iter()
@@ -1077,16 +1123,45 @@ mod tests {
     #[test]
     fn a_slow_reply_says_so_once_per_model() {
         let mut said = None;
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None), None);
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0)), None);
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3)), None);
+        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", None, None), None);
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(5.0), None),
+            None
+        );
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(41.3), None),
+            None
+        );
         assert_eq!(said, None, "a fast reply says nothing and keeps nothing");
         assert_eq!(
-            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2)).as_deref(),
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(3.2), None).as_deref(),
             Some("This computer's model is answering slowly, about 3.2 tokens a second. A smaller model in Settings will feel quicker.")
         );
-        assert_eq!(super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0)), None);
-        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9)).is_some());
+        assert_eq!(
+            super::slow_hint(&mut said, "Gemma 4 12B", Some(2.0), None),
+            None
+        );
+        assert!(super::slow_hint(&mut said, "Qwen3 8B", Some(4.9), None).is_some());
         assert_eq!(said.as_deref(), Some("Qwen3 8B"));
+    }
+
+    #[test]
+    fn a_slow_split_names_the_cpu_and_a_smaller_model_once() {
+        let mut said = None;
+        let split = super::smaller_than(None);
+        assert_eq!(
+            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)).as_deref(),
+            Some("This computer's model is answering slowly, about 2.4 tokens a second, because part of it runs on the CPU. A smaller quant of this model that fits the GPU will feel much quicker. Your pick stays until you change it in Settings.")
+        );
+        assert_eq!(
+            super::slow_hint(&mut said, "gemma-4-31b-q4", Some(2.4), Some(&split)),
+            None
+        );
+        let seed = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs");
+        let next = crate::route::local_autoconfig::next_smaller(seed.unwrap().id).unwrap();
+        assert_eq!(
+            super::smaller_than(seed),
+            format!("A smaller model such as {}", next.name)
+        );
     }
 }

@@ -34,6 +34,14 @@ describe("railPrefs", () => {
     });
   });
 
+  it("drops saved pins for the removed Command line and Meetings pages, keeping the rest in order", () => {
+    localStorage.setItem(
+      "shell.railPrefs",
+      JSON.stringify({ pinned: ["command", "automations", "meetings", "skills"], collapsed: ["you"] }),
+    );
+    expect(loadRailPrefs()).toEqual({ pinned: ["automations", "skills"], collapsed: ["you"] });
+  });
+
   it("keeps pins and folds from a legacy simple-mode save and drops mode", () => {
     localStorage.setItem(
       "shell.railPrefs",

@@ -113,7 +113,11 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         ..row("/compact", "Summarize older turns to free room", "/compact")
     },
     row("/context", "How full this chat's context is", "/context"),
-    row("/usage", "Tokens and cost in this chat", "/usage"),
+    row(
+        "/usage",
+        "Tokens and cost in this chat, plus cost per accepted result",
+        "/usage",
+    ),
     ShellCmd {
         desktop_only: true,
         ..row("/rewind", "Look back at the agent's file edits", "/rewind")
@@ -480,8 +484,8 @@ pub enum Effect {
     /// `/download <model>`: queue that catalog model's download on this
     /// computer (the Yes of the card that offers a better model for a task).
     DownloadModel { id: String, name: String },
-    /// `/sh <line>` or `$ <line>`: the Command page's checks on the line. A
-    /// queued line goes to the agent at once.
+    /// `/sh <line>` or `$ <line>`: the host checks on the line. A queued
+    /// line goes to the agent at once.
     Shell { check: crate::command_box::Verdict },
 }
 
@@ -2140,13 +2144,13 @@ mod tests {
             parse("/plugins", true),
             Err("/plugins works on your computer.".into())
         );
-        let mid = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+        let mid = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
         let get = Ok(Action::Effect(Effect::DownloadModel {
             id: mid.id.into(),
             name: mid.name.into(),
         }));
         assert_eq!(
-            parse("/download gemma-4-12b-it-abliterated-q4_k", false),
+            parse("/download gemma-4-e4b-it-abliterated-q4_k", false),
             get
         );
         assert_eq!(
@@ -2162,7 +2166,7 @@ mod tests {
             Err("nope-7b isn't in the model list. /download alone opens Download models.".into())
         );
         assert_eq!(
-            parse("/download gemma-4-12b-it-abliterated-q4_k", true),
+            parse("/download gemma-4-e4b-it-abliterated-q4_k", true),
             Err("/download works on your computer.".into())
         );
         assert_eq!(parse("/resume", false), Ok(Action::Op(Op::Sessions)));

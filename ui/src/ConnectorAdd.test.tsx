@@ -177,6 +177,17 @@ describe("ConnectorAdd", () => {
     expect(paste).toHaveAttribute("aria-selected", "true");
   });
 
+  it("distinguishes an empty catalog from a search miss", async () => {
+    api.connectorCatalog.mockResolvedValue({ rows: [], note: null });
+    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    expect(await screen.findByText("No connectors in the catalog yet.")).toBeInTheDocument();
+    expect(screen.queryByText("No connector matches.")).not.toBeInTheDocument();
+
+    await userEvent.type(screen.getByRole("textbox", { name: "Search connectors" }), "zzz");
+    expect(screen.getByText("No connector matches.")).toBeInTheDocument();
+    expect(screen.queryByText("No connectors in the catalog yet.")).not.toBeInTheDocument();
+  });
+
   it("dismisses the tool picker first and then closes the dialog on Escape", async () => {
     const onClose = vi.fn();
     api.connectorCatalog.mockResolvedValue({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });

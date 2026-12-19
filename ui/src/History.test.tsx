@@ -57,7 +57,6 @@ import {
   grouped,
   History,
   HISTORY_CAPPED,
-  HISTORY_CODE_IN_EDITOR,
   HISTORY_EMPTY,
   HISTORY_NO_HITS,
   movedLine,
@@ -434,20 +433,16 @@ describe("Projects tree, Pinned group and read-only chats", () => {
     ]);
   });
 
-  it("keeps project sessions out of Chat History and points at the Code tab", async () => {
-    api.listChats.mockResolvedValue([{ ...TODAY, project: "p" }, WEEK]);
-    const onOpenCode = vi.fn();
-    render(<History onOpen={() => {}} onDeleted={() => {}} onOpenCode={onOpenCode} />);
-    const code = await screen.findByRole("region", { name: "Code sessions" });
-    expect(within(code).getByText(HISTORY_CODE_IN_EDITOR)).toBeVisible();
-    expect(screen.queryByRole("listitem", { name: "Fix the build" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Projects" })).toBeNull();
-    expect(
-      within(screen.getByRole("region", { name: "This week" })).getByText("Plan a trip"),
-    ).toBeVisible();
-    expect(screen.queryByRole("region", { name: "Today" })).toBeNull();
-    await userEvent.click(within(code).getByRole("button", { name: "Open Code" }));
-    expect(onOpenCode).toHaveBeenCalledTimes(1);
+  it("lists a chat with a project attached by day, with the project's name on it", async () => {
+    api.listChats.mockResolvedValue([{ ...TODAY, project: "grokhub" }, WEEK]);
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    const today = await screen.findByRole("region", { name: "Today" });
+    const row = within(today).getByRole("listitem", { name: "Fix the build" });
+    expect(within(row).getByText("grokhub")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Code sessions" })).toBeNull();
+    const week = screen.getByRole("region", { name: "This week" });
+    expect(within(week).getByText("Plan a trip")).toBeVisible();
+    expect(within(week).queryByText("grokhub")).toBeNull();
   });
 
   it("lists pinned chats first, and the menu pins and unpins", async () => {
@@ -866,5 +861,21 @@ describe("Delete all and the open chat", () => {
       expect(screen.queryByText("why does the build fail")).toBeNull(),
     );
     expect(screen.queryByText("A missing import.")).toBeNull();
+  });
+
+  it("hides epoch-0 dates, survives null IPC search results, and clears empty search", async () => {
+    api.listChats.mockResolvedValue([row("zero-ts", "Hangout", 0)]);
+    api.searchChats.mockResolvedValue(null as unknown as ChatRow[]);
+    api.listReadOnlyChats.mockResolvedValue(null as unknown as ReadOnlyRow[]);
+    api.searchSteps.mockResolvedValue(null as unknown as StepRow[]);
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+
+    const item = await screen.findByRole("listitem", { name: "Hangout" });
+    expect(item).not.toHaveTextContent(/1969|1970/);
+
+    await userEvent.type(screen.getByRole("searchbox", { name: "Search chats" }), "zzzznomatch");
+    expect(await screen.findByText(HISTORY_NO_HITS)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(await screen.findByRole("listitem", { name: "Hangout" })).toBeVisible();
   });
 });

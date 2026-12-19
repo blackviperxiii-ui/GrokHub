@@ -3,6 +3,7 @@ import {
   getJournal,
   journalAct,
   journalAdd,
+  journalToBoard,
   journalToMission,
   type JournalAct,
   type JournalMission,
@@ -16,9 +17,22 @@ import { PageHead, StatusLine, useNote } from "./ui";
 export const JOURNAL_EMPTY =
   "No open questions. Add a decision you're weighing and I'll help you test it.";
 
+function normalizeJournal(next: JournalPage | null | undefined): JournalPage {
+  return next && Array.isArray(next.active)
+    ? { active: next.active, history: Array.isArray(next.history) ? next.history : [] }
+    : { active: [], history: [] };
+}
+
 /** The cabin's decision journal, from the same file. `onMission` puts the
- * mission's first message in its chat; nothing is sent until you send it. */
-export function Journal({ onMission }: { onMission: (mission: JournalMission) => void }) {
+ * mission's first message in its chat; nothing is sent until you send it.
+ * `onOpenChat` opens a finished question's mission chat as History does. */
+export function Journal({
+  onMission,
+  onOpenChat,
+}: {
+  onMission: (mission: JournalMission) => void;
+  onOpenChat?: (conversationId: string) => void;
+}) {
   const [page, setPage] = useState<JournalPage | null>(null);
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState<Record<string, string>>({});
@@ -27,7 +41,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
 
   const load = useCallback(() => {
     getJournal().then((next) => {
-      setPage(next);
+      setPage(normalizeJournal(next));
       ok(null);
     }, fail);
   }, [ok, fail]);
@@ -37,13 +51,13 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
   async function run(work: () => Promise<JournalPage>, done?: string) {
     setBusy(true);
     try {
-      setPage(await work());
+      setPage(normalizeJournal(await work()));
       ok(done ?? null);
       return true;
     } catch (err) {
       fail(err);
       // The cabin may have changed it; show what the file holds now.
-      await getJournal().then(setPage, () => {});
+      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
       return false;
     } finally {
       setBusy(false);
@@ -78,8 +92,24 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
       fail(err);
     } finally {
       setBusy(false);
-      await getJournal().then(setPage, () => {});
+      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
     }
+  }
+
+  function boardButton(q: JournalQuestion) {
+    return q.boardId ? (
+      <button type="button" disabled>
+        On board
+      </button>
+    ) : (
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void run(() => journalToBoard(q.id), "Added to the Workboard.")}
+      >
+        To Workboard
+      </button>
+    );
   }
 
   function leaningLabel(q: JournalQuestion) {
@@ -124,16 +154,31 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
               {q.options.length > 0 && (
                 <div className="choices" role="group" aria-label={`Options for ${q.question}`}>
                   {q.options.map((o) => (
-                    <button
-                      key={o.id}
-                      type="button"
-                      aria-pressed={q.leaning === o.id}
-                      title="Lean to this option"
-                      disabled={busy}
-                      onClick={() => void act(q, { kind: "lean", optionId: o.id })}
-                    >
-                      {o.label}
-                    </button>
+                    <span key={o.id} className="choice">
+                      <button
+                        type="button"
+                        aria-pressed={q.leaning === o.id}
+                        title="Lean to this option"
+                        disabled={busy}
+                        onClick={() => void act(q, { kind: "lean", optionId: o.id })}
+                      >
+                        {o.label}
+                      </button>
+                      {q.options.length > 1 && q.status !== "Deferred" && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          aria-label={`Remove option ${o.label}`}
+                          title="Remove this option"
+                          disabled={busy}
+                          onClick={() =>
+                            void act(q, { kind: "removeOption", optionId: o.id }, "Option removed.")
+                          }
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
                   ))}
                 </div>
               )}
@@ -178,6 +223,7 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
                     >
                       {leaningLabel(q) ? `Decide on ${leaningLabel(q)}` : "Decide"}
                     </button>
+                    {boardButton(q)}
                     <button
                       type="button"
                       className="quiet"
@@ -212,8 +258,14 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
                   {q.chosen && ` · ${q.chosen}`}
                 </div>
                 <div className="card-title">{q.question}</div>
-                {q.status === "Abandoned" && (
-                  <div className="card-buttons">
+                <div className="card-buttons">
+                  {q.mission && onOpenChat && (
+                    <button type="button" disabled={busy} onClick={() => onOpenChat(q.mission!)}>
+                      Open mission
+                    </button>
+                  )}
+                  {q.status === "Decided" && boardButton(q)}
+                  {q.status === "Abandoned" && (
                     <button
                       type="button"
                       disabled={busy}
@@ -221,8 +273,8 @@ export function Journal({ onMission }: { onMission: (mission: JournalMission) =>
                     >
                       Reopen
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </li>
             ))}
           </ul>

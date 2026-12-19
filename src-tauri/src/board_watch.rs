@@ -1,7 +1,7 @@
-//! Shell host for the Code-tab board watcher. The loop polls only while the
-//! saved toggle is on (it defaults off) and this process holds the scheduler
-//! lease. A start writes a Code session in the project. It does not approve
-//! anything.
+//! Shell host for the board watcher. The loop polls only while the saved
+//! toggle is on (it defaults off) and this process holds the scheduler lease.
+//! A start writes a chat with the card's project attached. It does not
+//! approve anything.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,7 +34,7 @@ fn tick_once(config_dir: &Path) -> Duration {
     nyx_core::board_watch_wait(&tick)
 }
 
-/// Open a Code session for a claimed card. Ask only: no approval is granted.
+/// Opens a chat bound to the card's project. Ask only: no approval is granted.
 pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<String, String> {
     if order.grants_approval() || !matches!(order.permission, nyx_core::StartPermission::Ask) {
         return Err("board watcher never auto-approves".into());
@@ -62,7 +62,7 @@ pub fn start_code_session(config_dir: &Path, order: &StartOrder) -> Result<Strin
         &order.title,
     )?;
     nyx_agent::rename_session(&id, &order.title)?;
-    crate::code_sessions::Folders::open(config_dir).bind(&id, Path::new(&project.path));
+    crate::projects::chat::attach(config_dir, &id, Path::new(&project.path))?;
     Ok(id)
 }
 
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claimed_card_becomes_a_code_session_without_an_approval() {
+    fn a_claimed_card_becomes_a_project_chat_without_an_approval() {
         let d = dir("start");
         save_project(&d);
         let order = StartOrder::new(
@@ -135,7 +135,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "shell-board-20388a5d4954401c");
         assert_eq!(rows[0].title, "Mine card");
-        assert_eq!(rows[0].project.as_deref(), Some("proj-1"));
+        assert_eq!(rows[0].project.as_deref(), Some("repo"));
+        assert!(crate::projects::chat::folder(&d, &id).is_some());
         let saved = crate::history::load(&d, &id, 20).unwrap();
         assert_eq!(saved.lines.len(), 1);
         assert_eq!(

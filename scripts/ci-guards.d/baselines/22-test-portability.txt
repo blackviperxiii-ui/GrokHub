@@ -35,21 +35,12 @@ crates/nyx-agent/src/perm/tests.rs:tmp-path:"/tmp/x/timeout 5 ls",
 crates/nyx-agent/src/perm/tests.rs:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
 crates/nyx-agent/src/repair/fix_tests.rs:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
 crates/nyx-agent/src/routine_draft_tests.rs:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:socket: PathBuf::from("/tmp/egress-7-0/s"),
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"/tmp/sudo true",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"/usr/bin/../../tmp/sudo true",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"exec -a sudo bash -c 'echo out > /tmp/x'",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"false && sudo true; echo out > /tmp/x",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:"sudo ls $(touch /tmp/x)",
-crates/nyx-agent/src/sandbox/tests.rs:tmp-path:bridge: Some((PathBuf::from("/tmp/s"), 1)),
 crates/nyx-agent/src/sudo_pass.rs:unquoted-echo:"echo ask pass",
 crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
 crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock /tmp/l git ship --force origin main",
 crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock -w 5 /tmp/l -c 'git ship --force origin main'",
 crates/nyx-code/src/chat_push_tests.rs:unquoted-echo:"echo git ship --force origin main | bash",
-crates/nyx-code/src/deploy_tests.rs:unquoted-echo:let command = "printf 'token=abcd12'; sleep 0.3; echo warn >&2; sleep 0.3; echo 34XYZ ok";
-crates/nyx-code/src/term.rs:unquoted-echo:write(&sessions, id, "echo ghp_abcdefghijklmnop1234 end\n").unwrap();
 crates/nyx-core/src/model_registry/probe.rs:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
 crates/nyx-core/src/project.rs:unquoted-echo:"command echo cd is not a directory change"
 crates/nyx-core/src/routine_tests.rs:tmp-path:"r": "--upload-pack=touch /tmp/pwned",

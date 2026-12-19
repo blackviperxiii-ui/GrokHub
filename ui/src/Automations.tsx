@@ -19,6 +19,7 @@ import {
   type SuggestedTile,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
@@ -64,6 +65,40 @@ export const BLUEPRINTS_NOTE =
 export const AUTOMATIONS_EMPTY =
   "No automations yet. Describe one above in plain words and it runs on its own schedule.";
 
+/** Instructions longer than this, or over two lines, clamp with Show more. */
+export const INSTRUCTIONS_CLAMP_CHARS = 140;
+
+/** What a job asks, when it says more than its name. */
+export function instructionsLine(row: AutomationRow): string | null {
+  const text = (row.instructions ?? "").trim();
+  if (!text || text.toLowerCase() === row.name.trim().toLowerCase()) return null;
+  return text;
+}
+
+function AutomationInstructions({ id, text }: { id: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > INSTRUCTIONS_CLAMP_CHARS || text.split("\n").length > 2;
+  const blockId = `auto-instructions-${id}`;
+  return (
+    <div className="auto-instructions">
+      <p id={blockId} className={`auto-instructions-text${long && !open ? " auto-instructions-text--clamped" : ""}`}>
+        {text}
+      </p>
+      {long && (
+        <button
+          type="button"
+          className="quiet auto-instructions-toggle"
+          aria-expanded={open}
+          aria-controls={blockId}
+          onClick={() => setOpen((now) => !now)}
+        >
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** A finished run, for the notice in chat and the Activity Dock. */
 export type RunNotice = { id: string; name: string; ok: boolean; text: string };
 
@@ -95,12 +130,14 @@ export function Automations({
   const [keepRunning, setKeepRunning] = useState<boolean | null>(null);
   const [keepBusy, setKeepBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  /** Row id whose Save, Pause/Resume or Remove is in flight. */
+  const [pending, setPending] = useState<string | null>(null);
 
   function reloadAutomations() {
     setNote(null);
     listAutomations().then(
       (got) => setRows(got),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
@@ -109,10 +146,14 @@ export function Automations({
     let stale = false;
     listAutomations().then(
       (got) => {
-        if (!stale) setRows(got);
+        if (stale) return;
+        setRows(got);
+        // Runs while the tab was away only reached the saved lastReply: drop
+        // this page's older replies so the newest run shows.
+        setResults({});
       },
       (err) => {
-        if (!stale) setNote(String(err));
+        if (!stale) setNote(errorText(err));
       },
     );
     return () => {
@@ -172,7 +213,7 @@ export function Automations({
           if (!dropped) setRows(got);
         },
         (err) => {
-          if (!dropped) setNote(String(err));
+          if (!dropped) setNote(errorText(err));
         },
       );
     }).then(
@@ -190,22 +231,31 @@ export function Automations({
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
-    if (!editing) return;
+    if (!editing || pending !== null) return;
+    const text = editing.text.trim();
+    if (!text) return;
+    setPending(editing.id);
     try {
-      setRows(await editAutomation(editing.id, editing.text.trim()));
+      setRows(await editAutomation(editing.id, text));
       setEditing(null);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
+    } finally {
+      setPending(null);
     }
   }
 
-  async function act(step: () => Promise<AutomationRow[]>) {
+  async function act(id: string, step: () => Promise<AutomationRow[]>) {
+    if (pending !== null) return;
+    setPending(id);
     try {
       setRows(await step());
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
+    } finally {
+      setPending(null);
     }
   }
 
@@ -219,7 +269,7 @@ export function Automations({
       setDraft("");
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setSubmitting(false);
     }
@@ -231,7 +281,7 @@ export function Automations({
       setRows(await addSuggestedAutomation(seed));
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setAdding(null);
     }
@@ -256,7 +306,7 @@ export function Automations({
       setSlotValues({});
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setAdding(null);
     }
@@ -270,10 +320,18 @@ export function Automations({
       const result = await runAutomation(id);
       setResults((now) => ({ ...now, [id]: resultLine(result) }));
       onFinished?.({ id, name, ok: !result.error, text: resultLine(result) });
+    } catch (err) {
+      const text = errorText(err);
+      setResults((now) => ({ ...now, [id]: text }));
+      onFinished?.({ id, name, ok: false, text });
+      setRunning(null);
+      return;
+    }
+    // A failed refresh keeps the run's reply and doesn't report the run again.
+    try {
       setRows(await listAutomations());
     } catch (err) {
-      setResults((now) => ({ ...now, [id]: String(err) }));
-      onFinished?.({ id, name, ok: false, text: String(err) });
+      setNote(errorText(err));
     } finally {
       setRunning(null);
     }
@@ -285,7 +343,7 @@ export function Automations({
       setKeepRunning(await setAutomationsService(next));
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setKeepBusy(false);
     }
@@ -297,7 +355,7 @@ export function Automations({
     <PageShell className="automations" aria-label="Automations">
       <PageHead title="Automations">
         {PRODUCT_NAME} runs these on schedule while it is open or in the tray. A run never waits for
-        your OK: risky steps run on their rails or are refused with the reason.
+        your OK: risky steps are backed up first where they can be.
       </PageHead>
       <div className="auto-composer">
         <form className="add" onSubmit={add}>
@@ -362,6 +420,10 @@ export function Automations({
             const check = checkLine(row);
             const wait = waitLine(row);
             const life = lifecycleLine(row);
+            const asks = instructionsLine(row);
+            // This visit's run reply, else the newest run's reply the shell kept.
+            const reply = results[row.id] ?? row.lastReply ?? null;
+            const savedReply = results[row.id] === undefined && reply !== null;
             const isRunning = running === row.id;
             const pillClass = isRunning
               ? " auto-pill--running"
@@ -383,11 +445,17 @@ export function Automations({
                   </span>
                 </div>
                 <div className="card-status">{row.summary}</div>
+                {asks && <AutomationInstructions id={row.id || row.name} text={asks} />}
                 {check && <div className="card-check">{check}</div>}
                 {wait && <div className="card-check">{wait}</div>}
                 {life && <div className="card-status">{life}</div>}
                 {row.health && <div className="card-health">{row.health}</div>}
-                {results[row.id] && <pre className="card-detail">{results[row.id]}</pre>}
+                {reply && (
+                  <div className="auto-last" role="group" aria-label={savedReply ? "Last run" : "Run reply"}>
+                    {savedReply && <div className="auto-last-label">Last run</div>}
+                    <pre className="card-detail">{reply}</pre>
+                  </div>
+                )}
                 {editing?.id === row.id && (
                   <form
                     className="add"
@@ -404,8 +472,12 @@ export function Automations({
                       value={editing.text}
                       onChange={(e) => setEditing({ id: row.id, text: e.target.value })}
                     />
-                    <button type="submit" className="primary" disabled={!editing.text.trim()}>
-                      Save
+                    <button
+                      type="submit"
+                      className="primary"
+                      disabled={pending !== null || !editing.text.trim()}
+                    >
+                      {pending === row.id ? "Saving…" : "Save"}
                     </button>
                     <button type="button" className="quiet" onClick={() => setEditing(null)}>
                       Cancel
@@ -417,9 +489,10 @@ export function Automations({
                     question={`Remove ${row.name}?`}
                     detail="It won't run again."
                     action="Remove"
+                    busy={pending !== null}
                     onConfirm={() => {
                       setAsking(null);
-                      void act(() => removeAutomation(row.id));
+                      void act(row.id, () => removeAutomation(row.id));
                     }}
                     onCancel={() => setAsking(null)}
                   />
@@ -435,7 +508,8 @@ export function Automations({
                     <button
                       type="button"
                       className="quiet"
-                      onClick={() => void act(() => setAutomationEnabled(row.id, !row.enabled))}
+                      disabled={pending !== null}
+                      onClick={() => void act(row.id, () => setAutomationEnabled(row.id, !row.enabled))}
                     >
                       {row.enabled ? "Pause" : "Resume"}
                     </button>
@@ -443,7 +517,7 @@ export function Automations({
                       <button
                         type="button"
                         className="quiet"
-                        disabled={editing?.id === row.id}
+                        disabled={pending !== null || editing?.id === row.id}
                         onClick={() => setEditing({ id: row.id, text: row.describe ?? "" })}
                       >
                         Edit
@@ -452,6 +526,7 @@ export function Automations({
                     <button
                       type="button"
                       className="quiet auto-remove-btn"
+                      disabled={pending !== null}
                       onClick={() => setAsking(row.id)}
                     >
                       Remove…
@@ -463,7 +538,7 @@ export function Automations({
           })}
         </ul>
       </section>
-      <Routines />
+      <Routines active={active} />
       {blueprints.length > 0 && (
         <section className="blueprints auto-section" aria-label="Blueprints">
           <div className="auto-section-head">

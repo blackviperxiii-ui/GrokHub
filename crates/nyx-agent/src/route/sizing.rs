@@ -314,12 +314,25 @@ pub fn peek_turn_estimate(key: &str, turn: u64, fresh: SizeEstimate) -> (SizeEst
     }
 }
 
-/// Each chat's latest turn and its size, for the spawn policy: a helper's
-/// caps follow the size of the turn that starts it.
-static LATEST: Mutex<BTreeMap<String, (u64, TaskSize)>> = Mutex::new(BTreeMap::new());
+/// What the router saw of a chat's latest turn, for the spawn policy: a
+/// helper's caps follow the size of the turn that starts it, and a turn the
+/// router expects to take few tool rounds is answered without helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnSize {
+    /// The turn's key (a hash of its text).
+    pub turn: u64,
+    pub size: TaskSize,
+    /// The most tool rounds any of the turn's calls expected.
+    pub rounds: u32,
+    /// Counts the chat's turns: one more for each new turn the router sizes.
+    pub ordinal: u64,
+}
 
-/// The router sized `session`'s turn `turn` as `size`.
-pub fn note_latest(session: &str, turn: u64, size: TaskSize) {
+static LATEST: Mutex<BTreeMap<String, TurnSize>> = Mutex::new(BTreeMap::new());
+
+/// The router sized `session`'s turn `turn` as `size`, expecting `rounds`
+/// tool rounds. A later call of the same turn keeps the larger round count.
+pub fn note_latest(session: &str, turn: u64, size: TaskSize, rounds: u32) {
     if session.is_empty() {
         return;
     }
@@ -327,11 +340,30 @@ pub fn note_latest(session: &str, turn: u64, size: TaskSize) {
     if latest.len() >= TURNS_CAP && !latest.contains_key(session) {
         latest.clear();
     }
-    latest.insert(session.to_string(), (turn, size));
+    let next = match latest.get(session) {
+        Some(seen) if seen.turn == turn => TurnSize {
+            size,
+            rounds: seen.rounds.max(rounds),
+            ..*seen
+        },
+        Some(seen) => TurnSize {
+            turn,
+            size,
+            rounds,
+            ordinal: seen.ordinal + 1,
+        },
+        None => TurnSize {
+            turn,
+            size,
+            rounds,
+            ordinal: 1,
+        },
+    };
+    latest.insert(session.to_string(), next);
 }
 
-/// `session`'s latest turn and its size, if the router has sized one.
-pub fn latest(session: &str) -> Option<(u64, TaskSize)> {
+/// What the router saw of `session`'s latest turn, if it sized one.
+pub fn latest(session: &str) -> Option<TurnSize> {
     LATEST
         .lock()
         .unwrap_or_else(|e| e.into_inner())

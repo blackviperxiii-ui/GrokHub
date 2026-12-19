@@ -1,8 +1,7 @@
 //! Helper work: what a worktree helper changed, kept until the person merges
 //! or discards it.
 //!
-//! Everything here lives under `<config>/helper-work/`, which a sandboxed
-//! helper cannot write:
+//! Everything here lives under `<config>/helper-work/`:
 //! - `<session>/work.json`: that chat's records, written by rename.
 //! - `<session>/<key>/`: a helper's tree. `<session>/<key>.live`: its lock.
 //! - `<session>/<key>.exclude`: a copy of the project's `info/exclude`.
@@ -1882,14 +1881,12 @@ pub(crate) fn open(
     };
     let made = put(root, session, &work).and_then(|()| {
         fill(root, session, &project, &mut work)?;
-        crate::sandbox::git_guard::pin(&work.tree, &work.common);
         work.state = WorkState::Running;
         work.updated_ms = now_ms();
         put(root, session, &work)
     });
     if let Err(err) = made {
         // The helper was never given this tree, so all of it goes.
-        crate::sandbox::git_guard::unpin(&work.tree);
         clean_up(root, session, &work, &["base"]);
         let _ = drop_record(root, session, &work.key);
         drop(live);
@@ -2218,7 +2215,6 @@ pub(crate) fn settle(
     work.ended = Some(ended);
     work.updated_ms = now_ms();
     let written = put(root, session, &work);
-    crate::sandbox::git_guard::unpin(&work.tree);
     let swept = written.is_ok()
         && work.state == WorkState::Empty
         && clean_up(root, session, &work, &["base"]);
@@ -3698,8 +3694,7 @@ fn holds_marked(store: &Store, base: &str, tip: &str) -> Result<bool, String> {
 /// which work it redoes, the files that conflicted (the first
 /// [`REDO_NAMES_MAX`]), and the old work's changes as a diff, cut at
 /// [`REDO_DIFF_MAX`] characters with a line that says so. The old worktree
-/// is not named: the file tools open only the helper's own tree, and a
-/// sandboxed command reads the config folder as empty.
+/// is not named: the helper works in its own tree.
 ///
 /// Nothing is written and nothing is fenced here: the old record, its tree
 /// and its refs stay as they are until the person merges or discards that
@@ -5497,11 +5492,6 @@ mod tests {
         WorkState::Held { why }
     }
 
-    /// The repository folder the sandbox guards for a helper's tree.
-    fn pinned(tree: &Path) -> Option<PathBuf> {
-        crate::sandbox::git_guard::common_dir(tree).map(|common| real(&common))
-    }
-
     /// A path git reported and a path a test made name one folder when
     /// their real paths match (Windows also has short names).
     fn real(path: &Path) -> PathBuf {
@@ -5629,7 +5619,6 @@ mod tests {
             Live::take(&root, "chat", &work.key).err().as_deref(),
             Some("that helper is still running")
         );
-        assert_eq!(pinned(&tree), Some(real(&proj.join(".git"))));
 
         // A chat whose folder is a subfolder of the repository gets that
         // subfolder of a whole tree, in its root chat's folder.
@@ -5663,8 +5652,6 @@ mod tests {
         assert_eq!(read, [WorkState::Running, held(Held::Interrupted)]);
         assert!(sub.work.tree.join("README").is_file());
 
-        crate::sandbox::git_guard::unpin(&tree);
-        crate::sandbox::git_guard::unpin(&sub.work.tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5706,7 +5693,6 @@ mod tests {
             blob(&store, &base_commit, "outside"),
             slash(&base.join("secret.txt")).into_bytes()
         );
-        crate::sandbox::git_guard::unpin(tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5748,7 +5734,6 @@ mod tests {
         );
         assert_eq!(git(&main, &["rev-parse", "HEAD"]), main_head);
         assert_eq!(git(&linked, &["status", "--porcelain"]), "");
-        crate::sandbox::git_guard::unpin(&work.tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5834,7 +5819,6 @@ mod tests {
             std::slice::from_ref(&opened.work)
         );
 
-        crate::sandbox::git_guard::unpin(&opened.work.tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5910,7 +5894,6 @@ mod tests {
         assert!(waited >= Duration::from_millis(300), "{waited:?}");
         assert_eq!(opened.work.state, WorkState::Running);
         assert!(opened.work.tree.join("README").is_file());
-        crate::sandbox::git_guard::unpin(&opened.work.tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5938,7 +5921,6 @@ mod tests {
             "the folder is still there and the record already says Empty"
         );
         assert_eq!(result_line(&done), "no changes");
-        assert_eq!(pinned(&tree), None);
 
         // The next prune removes what is left.
         test_hooks::fail_removal(false);
@@ -6254,7 +6236,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        crate::sandbox::git_guard::unpin(&tree);
         drop(opened.live);
 
         // Folders with no record.
@@ -6965,7 +6946,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        crate::sandbox::git_guard::unpin(&opened.work.tree);
         drop(opened.live);
         // As after an open that stopped before it read the pointer.
         update_records(&root, "chat", |list| {
@@ -7109,7 +7089,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        crate::sandbox::git_guard::unpin(&tree);
         prune(&root);
         assert!(tree.join("README").is_file());
         assert_eq!(read_records(&root, "chat").unwrap().len(), 2);
@@ -7156,7 +7135,6 @@ mod tests {
             assert_eq!(opened.workspace, opened.work.tree.join(sub));
             assert!(opened.workspace.is_dir(), "{sub}");
             assert_eq!(names_in(&opened.workspace), Vec::<String>::new(), "{sub}");
-            crate::sandbox::git_guard::unpin(&opened.work.tree);
         }
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -7875,7 +7853,6 @@ mod tests {
         let (key, tree) = (opened.work.key.clone(), opened.work.tree.clone());
         write(&tree.join("a.txt"), "a\n");
         // The app closes: nothing is sealed and the lock is free.
-        crate::sandbox::git_guard::unpin(&tree);
         drop(opened.live);
         assert_eq!(
             records_for(&root, "chat").unwrap()[0].state,

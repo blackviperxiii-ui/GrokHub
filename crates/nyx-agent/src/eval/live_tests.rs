@@ -4,7 +4,8 @@ use crate::eval::live_shape::BOUNDARY_ROUTING;
 use std::sync::atomic::AtomicU32;
 
 /// Answers each request from a fixed table keyed by the last user text, and
-/// charges the same cost for every response.
+/// charges the same cost for every response. The independent judge gets a
+/// free pass, so these tests count only the producer's calls.
 struct Fixed {
     answers: Vec<(&'static str, &'static str)>,
     cost: i64,
@@ -17,6 +18,12 @@ impl ModelClient for Fixed {
         _cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
+        if crate::judge::is_judge_request(req) {
+            return Ok(TurnOutput {
+                text: crate::judge::passing_verdict(req),
+                ..Default::default()
+            });
+        }
         let last_user = req
             .input
             .iter()
@@ -207,8 +214,10 @@ fn cost_is_the_providers_figure_or_a_safe_estimate() {
 #[test]
 fn the_budget_stops_the_run_and_the_report_says_so() {
     // Each response costs $0.01 and holds its input's price (well under
-    // $0.01) before it goes out, so a $0.03 cap allows exactly three: the
-    // fourth can't be covered and is never sent.
+    // $0.01) before it goes out, so a $0.03 cap allows exactly three
+    // answers. The careful ask's independent check is free here but still
+    // holds its input's price, so the third answer's check can't be covered
+    // and that try stops at the budget; a fourth answer is never sent.
     let client: Arc<dyn ModelClient + Send + Sync> = Arc::new(Fixed {
         answers: vec![("exactly the word READY", "READY")],
         cost: 100_000_000,
@@ -221,8 +230,9 @@ fn the_budget_stops_the_run_and_the_report_says_so() {
     let report = run_live(client, &opts, parse_budget("0.03").unwrap());
     assert!(report.stopped_by_budget);
     assert_eq!(report.spent_ticks, 300_000_000);
+    assert_eq!(report.attempts.len(), 3);
     let passed = report.attempts.iter().filter(|a| a.pass).count();
-    assert_eq!(passed, 3);
+    assert_eq!(passed, 2);
     assert!(report.attempts.iter().all(|a| a.task == "exact-word"));
     let md = render_live(&report);
     assert!(
@@ -230,7 +240,7 @@ fn the_budget_stops_the_run_and_the_report_says_so() {
         "{md}"
     );
     assert!(md.contains("| cached share | 60.0% |"), "{md}");
-    assert!(md.contains("| regression | 100% (3/3) |"), "{md}");
+    assert!(md.contains("| regression | 67% (2/3) |"), "{md}");
     assert!(md.contains("| billed failures | 0 |"), "{md}");
 }
 
@@ -1150,7 +1160,7 @@ fn the_talk_cases_fail_a_bot_sounding_reply() {
 }
 
 /// Hangs on its first `stalls` calls until cancelled, like a stream that
-/// stops sending, then answers as `Fixed` does. Counts every call.
+/// stops sending, then answers as `Fixed` does. Counts every producer call.
 struct Stalling {
     inner: Fixed,
     stalls: AtomicU32,
@@ -1177,6 +1187,9 @@ impl ModelClient for Stalling {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
+        if crate::judge::is_judge_request(req) {
+            return self.inner.stream(req, cancel, sink);
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let stall = self
             .stalls

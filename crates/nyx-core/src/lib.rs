@@ -62,6 +62,7 @@ pub mod connector;
 pub mod consult;
 pub mod context;
 pub mod daily_drop;
+pub mod defect_ledger;
 pub mod desktop_entry;
 pub mod desktop_mcp;
 pub mod destiny_api;
@@ -150,16 +151,18 @@ pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
 pub mod local_governor;
+pub mod local_hw_fit;
 pub mod local_model_news;
+pub mod local_pair_bench;
 pub mod local_picker;
 pub mod local_profile;
 pub mod local_refusal;
 pub mod local_setup;
 pub mod local_skills;
+pub mod local_starter;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
-pub mod meetings;
 pub mod mission;
 pub mod model_download;
 pub mod model_drop;
@@ -324,13 +327,13 @@ pub use attach::{
 pub use automation::{
     automation_alert, automation_blocked_by_policy, automation_health_line,
     automation_schedule_label, automation_summary_line, chat_may_save_automation, compute_next_run,
-    describe_automation, due_automations, ensure_automation_schedule, loop_summary_line,
-    mark_automation_failed, mark_automation_ok, mark_automation_ran, mark_automation_skipped,
-    mark_automation_stopped, night_check_command, night_check_exit_code, night_check_may_fire,
-    night_check_stdout, night_counts_run, parse_clock_token, parse_nl_automation,
-    replay_automation_target, route_schedule, skip_automation, skip_night_check_receipt,
-    teach_routine, teachable_steps, user_asked_to_schedule, watch_once_keeps_running, AutoHealth,
-    AutoOutcome, Automation, AutomationAlert, ScheduleRoute,
+    describe_automation, due_automations, ensure_automation_schedule, keep_automation_reply,
+    loop_summary_line, mark_automation_failed, mark_automation_ok, mark_automation_ran,
+    mark_automation_skipped, mark_automation_stopped, night_check_command, night_check_exit_code,
+    night_check_may_fire, night_check_stdout, night_counts_run, parse_clock_token,
+    parse_nl_automation, replay_automation_target, route_schedule, skip_automation,
+    skip_night_check_receipt, teach_routine, teachable_steps, user_asked_to_schedule,
+    watch_once_keeps_running, AutoHealth, AutoOutcome, Automation, AutomationAlert, ScheduleRoute,
 };
 pub use automation_preflight::{
     check_binary, mark_automation_preflight_failed, mentioned_connectors, needs_model_route,
@@ -537,7 +540,7 @@ pub use host_plan::{
     approved_cmds, explain_host_risk, host_risk, move_step, parse_host_plan, plan_from_text,
     retain_held_plan, step_from_cmd, strip_host_cmd_line, HostPlanStep, HostRisk,
 };
-pub use host_safety::{forbidden_reason, mint_host_halt, recall_hits};
+pub use host_safety::{mint_host_halt, recall_hits};
 pub use hub_sync::{
     build_hub_snapshot, is_hub_snapshot, merge_hub_snapshots, HubMemoryFile, HubSnapshot,
 };
@@ -604,12 +607,6 @@ pub use learning::{
 pub use md::{
     code_tokens, md_blocks, md_link_ok, md_plain, md_spans, md_table_cells, md_wants_full_width,
     CodeTok, MdAlign, MdBlock, MdSpan,
-};
-pub use meetings::{
-    append_speech, end_meeting, extract_action_items, follow_notes, get_meeting,
-    search_transcripts, set_join_consent, set_record_consent, set_redact_pii, start_meeting, talk,
-    ActionItem, LineKind, Meeting, MeetingConsent, MeetingStatus, MeetingsStore, TranscriptHit,
-    TranscriptLine, ALREADY_LIVE, JOIN_OFF, MISSING, NO_LIVE, RECORD_OFF,
 };
 pub use mission::{
     mission_worthy_intent, MissionCheckItem, MissionCheckStatus, MissionOutcomeView, MissionSeed,

@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, ChatEnvelope, MemoryNotes, Settings } from "./api";
+import type { Capabilities, ChatEnvelope, HomePage, MemoryNotes, QuickChip, PulsePage, SavedFind, Settings } from "./api";
 
 // The real Chat, Settings and Memory pages in the real App: what a page keeps
 // while another one shows.
@@ -16,10 +16,15 @@ const api = vi.hoisted(() => ({
   } as Capabilities,
   chatHandlers: [] as ((envelope: ChatEnvelope) => void)[],
   sentTo: [] as string[],
+  sentTexts: [] as string[],
+  quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
+  getHomeLayout: vi.fn<() => Promise<HomePage>>(),
   getCapabilities: vi.fn<() => Promise<Capabilities>>(),
   getSettings: vi.fn<() => Promise<Settings>>(),
   saveDockLayout: vi.fn(() => Promise.resolve({} as Settings)),
   getMemory: vi.fn<() => Promise<MemoryNotes>>(),
+  getPulse: vi.fn<() => Promise<PulsePage>>(),
+  pulseSaved: vi.fn<() => Promise<SavedFind[]>>(),
   getStartChat: vi.fn<() => Promise<null>>(),
   // False for a plain browser, true for the desktop app's own window.
   shell: false,
@@ -36,7 +41,8 @@ vi.mock("./api", async () => {
   ...chatTabApiStubs(),
   // No chat saved from an earlier launch.
   getStartChat: api.getStartChat,
-  quickChips: () => Promise.resolve([]),
+  quickChips: api.quickChips,
+  getHomeLayout: api.getHomeLayout,
   chipOutcome: () => Promise.resolve(true),
   loadChat: vi.fn(),
   CORE_ONLY: api.CORE_ONLY,
@@ -46,6 +52,8 @@ vi.mock("./api", async () => {
   saveDockLayout: api.saveDockLayout,
   setDockPanels: () => Promise.resolve(settings()),
   getMemory: api.getMemory,
+  getPulse: api.getPulse,
+  pulseSaved: api.pulseSaved,
   getMemoryFiles: () =>
     Promise.resolve({
       soul: "",
@@ -80,8 +88,9 @@ vi.mock("./api", async () => {
   shareSchedulerClock: () => Promise.resolve(),
   onFileDrop: () => Promise.resolve(() => {}),
   // The turn stays open, so its events keep landing.
-  sendChat: (conversationId: string) => {
+  sendChat: (conversationId: string, text: string) => {
     api.sentTo.push(conversationId);
+    api.sentTexts.push(text);
     return new Promise<string>(() => {});
   },
 };
@@ -135,6 +144,8 @@ describe("App pages with dockable panels", () => {
   beforeEach(() => {
     api.chatHandlers.length = 0;
     api.sentTo.length = 0;
+    api.sentTexts.length = 0;
+    api.quickChips.mockReset().mockResolvedValue([]);
     api.getCapabilities.mockReset().mockResolvedValue(api.CORE_ONLY);
     api.getSettings.mockReset().mockResolvedValue(settings());
     api.saveDockLayout.mockReset().mockResolvedValue(settings());
@@ -202,6 +213,8 @@ describe("App pages", () => {
   beforeEach(() => {
     api.chatHandlers.length = 0;
     api.sentTo.length = 0;
+    api.sentTexts.length = 0;
+    api.quickChips.mockReset().mockResolvedValue([]);
     api.getCapabilities.mockReset().mockResolvedValue(api.CORE_ONLY);
     api.getSettings.mockReset().mockResolvedValue(settings());
     api.saveDockLayout.mockReset().mockResolvedValue(settings());
@@ -212,6 +225,50 @@ describe("App pages", () => {
 
   // The desktop refuses get_start_chat from a browser, so the web app must not
   // ask for it, not even in the render before its capabilities arrive.
+  it("tapping a real Home ask chip opens Chat and immediately dispatches the prompt", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      preset: "performance", xpBar: false, slots: [],
+      xp: { level: 1, title: "Rookie", xp: 0, nextLevelXp: 100, frac: 0, today: 0,
+        week: { days: [false, false, false, false, false, false, false], today: 0, active: 0, target: 3, inARow: 0, played: 0, freezes: 0 } },
+      glance: { memories: 0, proposed: 0, connectors: 0, connected: 0, failing: 0 },
+    });
+    api.quickChips.mockImplementation(async (surface) => surface === "home" ? [
+      { id: "home-ask", label: "Plan my day", value: "Help me plan my day", action: "ask", primary: true, hint: "" },
+    ] : []);
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Views" });
+    await openPage("Home");
+    await userEvent.click(await screen.findByRole("button", { name: "Plan my day" }));
+    await waitFor(() => expect(api.sentTexts).toEqual(["Help me plan my day"]));
+    expect(tab("Chat")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByLabelText("Message")).toHaveValue("");
+    expect(api.sentTo).toHaveLength(1);
+  });
+
+  it("Saved Discuss opens Chat with an editable draft and sends only on Send", async () => {
+    api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, pulse: true, remote: true });
+    api.getPulse.mockResolvedValue({ feed: [], today: 0, note: "", ideas: [] });
+    const find: SavedFind = {
+      title: "Saved independent find", url: "https://example.com/saved", sourceName: "Example",
+      summary: "The original summary", because: null, savedMs: 100,
+    };
+    api.pulseSaved.mockResolvedValue([find]);
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Views" });
+    await openPage("Pulse");
+    await userEvent.click(await screen.findByRole("button", { name: "Saved", pressed: false }));
+    const card = await screen.findByRole("listitem", { name: find.title });
+    await userEvent.click(within(card).getByRole("button", { name: "Discuss" }));
+    const message = await screen.findByLabelText("Message");
+    await waitFor(() => expect(message).toHaveValue(
+      "Let's talk about this saved Pulse find.\n\n**Saved independent find**\n\nThe original summary\n\nSource: https://example.com/saved",
+    ));
+    expect(tab("Chat")).toHaveAttribute("aria-current", "page");
+    expect(api.sentTo).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(api.sentTo).toHaveLength(1));
+  });
+
   it("a browser never asks the desktop for the last chat", async () => {
     api.getCapabilities.mockResolvedValue({ ...api.CORE_ONLY, pulse: true, remote: true });
     render(<App />);

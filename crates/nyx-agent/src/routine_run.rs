@@ -543,8 +543,46 @@ impl Runner<'_> {
     /// One gated call through the native dispatch.
     fn call(&self, step: &str, tool: &str, arguments: &str) -> Result<StepOut, Fail> {
         self.cleared(step, tool, arguments).map_err(Fail::Refused)?;
-        self.dispatch(tool, arguments, self.next_checks_exit(step))
-            .map_err(Fail::Broke)
+        let exit_ok = self.next_checks_exit(step);
+        match self.session {
+            Some(session) if crate::harness::sends_on_wire(tool, arguments) => {
+                self.send_once(session, tool, arguments, exit_ok)
+            }
+            _ => self.dispatch(tool, arguments, exit_ok).map_err(Fail::Broke),
+        }
+    }
+
+    /// A send step run in a chat goes out once: a re-run of the routine
+    /// in that chat gets the earlier outcome instead of a second message.
+    fn send_once(
+        &self,
+        session: &str,
+        tool: &str,
+        arguments: &str,
+        exit_ok: bool,
+    ) -> Result<StepOut, Fail> {
+        use crate::harness::side_effects::{self, Start};
+        let config_dir = crate::perm::config_dir();
+        let scope = side_effects::scope_of(&config_dir, session);
+        let key = side_effects::action_key(&scope, tool, arguments);
+        let claim = match side_effects::start(&config_dir, &key, tool, false) {
+            Start::Go(claim) => claim,
+            Start::Done(text) => {
+                return Ok(StepOut {
+                    stdout: text,
+                    ..StepOut::default()
+                })
+            }
+            Start::Blocked(text) => return Err(Fail::Refused(text)),
+        };
+        claim.dispatched();
+        let wire = side_effects::wire_key(claim.key());
+        let out = crate::mcp::idem::pinned(&wire, || self.dispatch(tool, arguments, exit_ok));
+        claim.ended(match &out {
+            Ok(_) => side_effects::Ended::Sent,
+            Err(text) => side_effects::ended_from(true, false, text),
+        });
+        out.map_err(Fail::Broke)
     }
 
     /// The gate's answer for one call; a soft step runs on `approve`.
@@ -553,7 +591,6 @@ impl Runner<'_> {
         if chat_only && tools::set::is_code_only_tool(tool) {
             return Err(tools::set::chat_code_tool_refusal(tool));
         }
-        let _wide = crate::perm::WideReach::enter(chat_only);
         let class = gate::class_of(
             &self.gate,
             tool,
@@ -618,7 +655,7 @@ impl Runner<'_> {
     }
 
     /// The script's file, with its filled `args` as `ARGS`, as the body of
-    /// the sandboxed `run_tool_script` call.
+    /// the `run_tool_script` call.
     fn script_call(
         &self,
         file: &str,
@@ -667,9 +704,6 @@ impl Runner<'_> {
     /// `{{step.field}}`.
     fn preview(&self, kind: &StepKind, values: &Values) -> String {
         // A dry run calls no `approve`: a soft step reads as what it needs.
-        let _wide = crate::perm::WideReach::enter(
-            self.session.is_some_and(crate::code_guard::is_chat_only),
-        );
         let gated = |tool: &str, arguments: &str| match gate::class_of(
             &self.gate,
             tool,
@@ -765,19 +799,11 @@ impl Runner<'_> {
 }
 
 /// `exit N` on the first line of a command's reply: the code and the rest.
-/// Skip a leading `[sandbox] ...` fallback notice line when present.
 fn exit_line<'t>(tool: &str, text: &'t str) -> Option<(i64, &'t str)> {
     if !gate::is_shell(tool) {
         return None;
     }
-    let body = match text
-        .strip_prefix("[sandbox] ")
-        .and_then(|after_tag| after_tag.split_once('\n'))
-    {
-        Some((_, after)) => after,
-        None => text,
-    };
-    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     let code = first.trim().strip_prefix("exit ")?.parse().ok()?;
     Some((code, rest))
 }

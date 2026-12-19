@@ -182,7 +182,7 @@ pub fn validate_exact_searches(workspace: &Path, edits: &[TextEditOp]) -> Result
                 "Text edit rejected for `{file_path}`: empty SEARCH block is not allowed; re-read `{file_path}` and provide the exact target lines."
             ));
         }
-        let path = crate::tools::confine(workspace, file_path)?;
+        let path = crate::tools::reach(workspace, file_path)?;
         let raw = fs::read_to_string(&path).map_err(|err| {
             format!(
                 "Text edit rejected for `{file_path}`: failed to read file ({err}). Re-check the path and retry."

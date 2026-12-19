@@ -1,15 +1,31 @@
 import { errorText } from "../../errorText";
 import { useEffect, useState } from "react";
+import { ErrorCard } from "../page-boundary/ErrorCard";
 import { enableThreadOtbr, getThreadOtbr, type OtbrView } from "./api";
 
 /** Thread border router (OTBR) detection and per-OS action panel. */
 export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
   const [view, setView] = useState<OtbrView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getThreadOtbr().then(setView, (err) => onNote(errorText(err)));
-  }, [onNote]);
+    let cancelled = false;
+    getThreadOtbr().then(
+      (v) => {
+        if (cancelled) return;
+        setView(v);
+        setLoadError(null);
+      },
+      (err) => {
+        if (!cancelled) setLoadError(errorText(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt]);
 
   async function runEnable() {
     setBusy(true);
@@ -24,7 +40,20 @@ export function ThreadOtbr({ onNote }: { onNote: (text: string) => void }) {
     }
   }
 
-  if (!view || view.action === "none") return null;
+  if (!view) {
+    return loadError ? (
+      <ErrorCard
+        message={`Couldn't check this PC's Thread support. ${loadError}`}
+        label="Thread border router error"
+        retryLabel="Try again"
+        onRetry={() => {
+          setLoadError(null);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : null;
+  }
+  if (view.action === "none") return null;
 
   const canOfferStart =
     view.action === "install_and_start" ||

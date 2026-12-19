@@ -33,6 +33,10 @@ struct VariantFile {
     /// Lowest NVIDIA driver (major version) the build runs on.
     #[serde(default)]
     min_driver: u32,
+    /// Libraries the GPU backend loads that no archive ships, so the
+    /// computer must have them (`hipblas.dll` from the AMD HIP SDK).
+    #[serde(default)]
+    needs: Vec<String>,
     assets: Vec<PlatformAsset>,
 }
 
@@ -42,6 +46,10 @@ pub struct PlatformAsset {
     pub size: u64,
     pub sha256: String,
     pub format: String,
+    /// When set, this platform stays on a different pin than the file-level
+    /// [`ManifestFile::version`] (Intel Macs keep b12977; b13368 dropped x64).
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +62,8 @@ pub struct Manifest {
     pub extras: Vec<PlatformAsset>,
     /// `None` for the standard build, `Some("cuda")` for a faster one.
     pub variant: Option<String>,
+    /// Libraries the build needs from the computer (see [`system_lib_found`]).
+    pub needs: Vec<String>,
 }
 
 impl Manifest {
@@ -139,12 +149,17 @@ pub fn manifest_for_key(key: &str) -> Option<Manifest> {
     let asset = file.platforms.get(key)?.clone();
     asset.archive_format()?;
     pinned_url_ok(&asset.url)?;
+    let version = asset
+        .version
+        .clone()
+        .unwrap_or_else(|| file.version.clone());
     Some(Manifest {
-        version: file.version,
+        version,
         asset,
         platform_key: key.to_string(),
         extras: Vec::new(),
         variant: None,
+        needs: Vec::new(),
     })
 }
 
@@ -161,22 +176,33 @@ pub fn variant_for_key(key: &str, backend: &str) -> Option<(Manifest, u32)> {
         pinned_url_ok(&a.url)?;
     }
     let (asset, extras) = v.assets.split_first()?;
+    let version = asset
+        .version
+        .clone()
+        .unwrap_or_else(|| file.version.clone());
     Some((
         Manifest {
-            version: file.version,
+            version,
             asset: asset.clone(),
             platform_key: key.to_string(),
             extras: extras.to_vec(),
             variant: Some(v.backend.clone()),
+            needs: v.needs.clone(),
         },
         v.min_driver,
     ))
 }
 
-/// The faster build for this machine, never chosen by itself (Settings
-/// offers it): CUDA when an NVIDIA GPU has a new enough driver, else ROCm
-/// when a discrete AMD card is one the ROCm build targets.
-pub fn faster_engine_for(key: &str, gpus: &[crate::local_profile::Gpu]) -> Option<Manifest> {
+/// The faster build for this machine: CUDA when an NVIDIA GPU has a new
+/// enough driver, else ROCm when a discrete AMD card is one the ROCm build
+/// targets. A build is skipped when `has_lib` doesn't find a library it
+/// [`Manifest::needs`]: without them its GPU backend never loads and every
+/// model runs on the CPU, while the standard (Vulkan) build uses the GPU.
+pub fn faster_engine_for(
+    key: &str,
+    gpus: &[crate::local_profile::Gpu],
+    has_lib: &dyn Fn(&str) -> bool,
+) -> Option<Manifest> {
     use crate::local_profile::GpuVendor;
     let cuda = variant_for_key(key, "cuda").filter(|(_, min_driver)| {
         gpus.iter()
@@ -188,7 +214,10 @@ pub fn faster_engine_for(key: &str, gpus: &[crate::local_profile::Gpu]) -> Optio
                 .any(|g| g.vendor == GpuVendor::Amd && !g.integrated && rocm_targets(&g.name))
         })
     };
-    cuda.or_else(rocm).map(|(m, _)| m)
+    let loads = |(m, _): &(Manifest, u32)| m.needs.iter().all(|n| has_lib(n));
+    cuda.filter(loads)
+        .or_else(|| rocm().filter(loads))
+        .map(|(m, _)| m)
 }
 
 /// AMD cards the pinned ROCm build has kernels for: RDNA1 and newer, so
@@ -207,7 +236,54 @@ fn rocm_targets(name: &str) -> bool {
 }
 
 pub fn faster_engine_for_host(gpus: &[crate::local_profile::Gpu]) -> Option<Manifest> {
-    faster_engine_for(platform_key()?, gpus)
+    faster_engine_for(platform_key()?, gpus, &system_lib_found)
+}
+
+/// Folders the system loader searches for a library the engine's GPU
+/// backend imports, after the engine's own folder: `System32` then `PATH`
+/// on Windows, `LD_LIBRARY_PATH` elsewhere. The engine's own folder doesn't
+/// count: installing a build clears its libraries.
+fn system_lib_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let search = if cfg!(windows) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            dirs.push(PathBuf::from(root).join("System32"));
+        }
+        "PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    if let Some(list) = std::env::var_os(search) {
+        dirs.extend(std::env::split_paths(&list));
+    }
+    dirs
+}
+
+/// `name` (`hipblas.dll`) is where the loader finds it on this computer.
+pub fn system_lib_found(name: &str) -> bool {
+    system_lib_dirs().iter().any(|d| d.join(name).is_file())
+}
+
+/// Libraries the installed build in `{config}/bin` needs that `has_lib`
+/// doesn't find, so its GPU backend can't load. Empty for the standard
+/// build, an unmarked install, or no install.
+fn missing_libs_for(config_dir: &Path, key: &str, has_lib: &dyn Fn(&str) -> bool) -> Vec<String> {
+    if !server_path(config_dir).is_file() {
+        return Vec::new();
+    }
+    let Some((m, _)) = installed_variant(config_dir).and_then(|v| variant_for_key(key, &v)) else {
+        return Vec::new();
+    };
+    m.needs.into_iter().filter(|n| !has_lib(n)).collect()
+}
+
+/// [`missing_libs_for`] on this host. A build with missing libraries runs
+/// every model on the CPU, so the app replaces it with the one
+/// [`selected_manifest_for_host`] picks now.
+pub fn missing_engine_libs(config_dir: &Path) -> Vec<String> {
+    platform_key()
+        .map(|key| missing_libs_for(config_dir, key, &system_lib_found))
+        .unwrap_or_default()
 }
 
 /// Quiet status note for a selected engine variant (`"cuda"`, `"rocm"`).
@@ -220,13 +296,15 @@ pub fn engine_variant_note(variant: Option<&str>) -> Option<&'static str> {
 }
 
 /// Automatically choose the faster CUDA/ROCm engine build for `key` when the
-/// hardware probe qualifies, falling back to the standard manifest otherwise,
-/// along with the quiet status note (no modal or Settings prompt).
+/// hardware probe qualifies and the computer has what it [`Manifest::needs`],
+/// falling back to the standard manifest otherwise, along with the quiet
+/// status note (no modal or Settings prompt).
 pub fn selected_manifest_for(
     key: &str,
     gpus: &[crate::local_profile::Gpu],
+    has_lib: &dyn Fn(&str) -> bool,
 ) -> Option<(Manifest, Option<&'static str>)> {
-    if let Some(m) = faster_engine_for(key, gpus) {
+    if let Some(m) = faster_engine_for(key, gpus, has_lib) {
         let note = engine_variant_note(m.variant.as_deref());
         return Some((m, note));
     }
@@ -237,7 +315,7 @@ pub fn selected_manifest_for(
 pub fn selected_manifest_for_host(
     gpus: &[crate::local_profile::Gpu],
 ) -> Option<(Manifest, Option<&'static str>)> {
-    selected_manifest_for(platform_key()?, gpus)
+    selected_manifest_for(platform_key()?, gpus, &system_lib_found)
 }
 
 /// `560.94` → 560. `None` when the driver version is unknown.
@@ -293,6 +371,16 @@ pub fn validate_manifest_urls() -> Result<(), String> {
         if v.assets.is_empty() {
             return Err(format!("{key}: no archives"));
         }
+        let os = v.platform.split('-').next().unwrap_or_default();
+        if let Some(bad) = v
+            .needs
+            .iter()
+            .find(|n| n.contains(['/', '\\']) || !lib_for_os(n, os))
+        {
+            return Err(format!(
+                "{key}: needs {bad}, which isn't a {os} library name"
+            ));
+        }
     }
     Ok(())
 }
@@ -342,6 +430,22 @@ pub fn installed_build(config_dir: &Path) -> Option<u32> {
     installed_version(config_dir)
         .and_then(|v| engine_build(&v))
         .or_else(|| manifest_for_host().and_then(|m| engine_build(&m.version)))
+}
+
+/// True when `{config}/bin` has the app's own `llama-server` marked below
+/// `pinned` (a `bNNNNN` tag). Unmarked installs and PATH/env engines are
+/// left alone. Used to background-upgrade without blocking chat.
+pub fn own_engine_below_pin(config_dir: &Path, pinned: &str) -> bool {
+    if !server_path(config_dir).is_file() {
+        return false;
+    }
+    let Some(have) = installed_version(config_dir).and_then(|v| engine_build(&v)) else {
+        return false;
+    };
+    let Some(want) = engine_build(pinned) else {
+        return false;
+    };
+    have < want
 }
 
 /// `llama-server` is available from env, `{config}/bin`, or `PATH`.
@@ -933,11 +1037,11 @@ mod tests {
         let _off = crate::offline::force_for_thread(true);
         assert_eq!(
             manifest_for_key("linux-x86_64").map(|m| m.version),
-            Some("b12977".to_string())
+            Some("b13368".to_string())
         );
         assert_eq!(
             variant_for_key("linux-x86_64", "cuda").map(|(m, _)| m.version),
-            Some("b12977".to_string())
+            Some("b13368".to_string())
         );
         // Downloading it is still refused.
         let m = manifest_for_key("linux-x86_64").unwrap();
@@ -956,21 +1060,22 @@ mod tests {
     fn manifest_parses_and_every_url_is_https_and_allowlisted() {
         validate_manifest_urls().expect("manifest");
         let m = manifest_for_key("linux-x86_64").expect("linux asset");
-        assert_eq!(m.version, "b12977");
+        assert_eq!(m.version, "b13368");
         assert!(m.asset.url.starts_with("https://github.com/"));
-        assert_eq!(m.asset.size, 36_505_403);
+        assert_eq!(m.asset.size, 29_003_767);
         // x86_64 gets the Vulkan build (GPU when a driver loads, CPU otherwise).
         assert_eq!(
             m.asset.archive_file_name(),
-            "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"
+            "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
         );
         let w = manifest_for_key("windows-x86_64").expect("windows asset");
         assert_eq!(
             w.asset.archive_file_name(),
-            "llama-b12977-bin-win-vulkan-x64.zip"
+            "llama-b13368-bin-win-vulkan-x64.zip"
         );
-        assert_eq!(w.asset.size, 38_599_391);
-        // Arm gets the Vulkan builds too; Macs get Metal (Apple Silicon) or CPU (Intel).
+        assert_eq!(w.asset.size, 30_696_248);
+        // Arm gets the Vulkan builds too; Apple Silicon gets Metal; Intel Mac
+        // stays on b12977 (no macos-x64 asset from b13368 onward).
         let names: Vec<String> = [
             "linux-aarch64",
             "windows-aarch64",
@@ -983,33 +1088,54 @@ mod tests {
         assert_eq!(
             names,
             [
-                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
-                "llama-b12977-bin-win-vulkan-arm64.zip",
-                "llama-b12977-bin-macos-arm64.tar.gz",
+                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b13368-bin-win-vulkan-arm64.zip",
+                "llama-b13368-bin-macos-arm64.tar.gz",
                 "llama-b12977-bin-macos-x64.tar.gz",
             ]
         );
     }
 
     #[test]
-    fn every_platform_and_variant_is_pinned_to_the_b12977_release_files() {
-        for (key, file) in [
-            ("windows-x86_64", "llama-b12977-bin-win-vulkan-x64.zip"),
-            ("windows-aarch64", "llama-b12977-bin-win-vulkan-arm64.zip"),
-            ("linux-x86_64", "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz"),
+    fn every_platform_and_variant_is_pinned_to_the_b13368_release_files() {
+        for (key, version, file) in [
+            (
+                "windows-x86_64",
+                "b13368",
+                "llama-b13368-bin-win-vulkan-x64.zip",
+            ),
+            (
+                "windows-aarch64",
+                "b13368",
+                "llama-b13368-bin-win-vulkan-arm64.zip",
+            ),
+            (
+                "linux-x86_64",
+                "b13368",
+                "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
+            ),
             (
                 "linux-aarch64",
-                "llama-b12977-bin-ubuntu-vulkan-arm64.tar.gz",
+                "b13368",
+                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
             ),
-            ("macos-aarch64", "llama-b12977-bin-macos-arm64.tar.gz"),
-            ("macos-x86_64", "llama-b12977-bin-macos-x64.tar.gz"),
+            (
+                "macos-aarch64",
+                "b13368",
+                "llama-b13368-bin-macos-arm64.tar.gz",
+            ),
+            (
+                "macos-x86_64",
+                "b12977",
+                "llama-b12977-bin-macos-x64.tar.gz",
+            ),
         ] {
             let m = manifest_for_key(key).expect(key);
-            assert_eq!(m.version, "b12977", "{key}");
+            assert_eq!(m.version, version, "{key}");
             assert_eq!(m.asset.archive_file_name(), file, "{key}");
             assert_eq!(
                 m.asset.url,
-                format!("https://github.com/ggml-org/llama.cpp/releases/download/b12977/{file}")
+                format!("https://github.com/ggml-org/llama.cpp/releases/download/{version}/{file}")
             );
         }
         for (key, backend, files) in [
@@ -1017,7 +1143,7 @@ mod tests {
                 "windows-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12977-bin-win-cuda-12.4-x64.zip",
+                    "llama-b13368-bin-win-cuda-12.4-x64.zip",
                     "cudart-llama-bin-win-cuda-12.4-x64.zip",
                 ],
             ),
@@ -1025,21 +1151,62 @@ mod tests {
                 "linux-x86_64",
                 "cuda",
                 vec![
-                    "llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                    "cudart-llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
                 ],
             ),
             (
                 "windows-x86_64",
                 "rocm",
-                vec!["llama-b12977-bin-win-rocm-10.0-x64.zip"],
+                vec!["llama-b13368-bin-win-rocm-10.0-x64.zip"],
             ),
         ] {
             let (m, _) = variant_for_key(key, backend).expect(backend);
-            assert_eq!(m.version, "b12977", "{key} {backend}");
+            assert_eq!(m.version, "b13368", "{key} {backend}");
             let names: Vec<String> = m.assets().map(|a| a.archive_file_name()).collect();
             assert_eq!(names, files, "{key} {backend}");
         }
+    }
+
+    #[test]
+    fn intel_mac_keeps_an_explicit_b12977_pin() {
+        let m = manifest_for_key("macos-x86_64").expect("macos-x86_64");
+        assert_eq!(m.version, "b12977");
+        assert_eq!(m.asset.version.as_deref(), Some("b12977"));
+        assert_eq!(m.asset.size, 12_780_508);
+        assert_eq!(
+            m.asset.sha256,
+            "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f"
+        );
+        let global = parse_manifest().expect("manifest").version;
+        assert_eq!(global, "b13368");
+        assert_ne!(m.version, global);
+    }
+
+    #[test]
+    fn own_engine_below_pin_detects_an_older_mark() {
+        let dir = tmp("below-pin");
+        fs::create_dir_all(bin_dir(&dir)).unwrap();
+        fs::write(server_path(&dir), b"x").unwrap();
+        assert!(
+            !own_engine_below_pin(&dir, "b13368"),
+            "no mark → leave alone"
+        );
+        let mark = |v: &str| {
+            fs::write(
+                bin_dir(&dir).join(ENGINE_MARK),
+                format!("{{\"version\":\"{v}\"}}"),
+            )
+            .unwrap()
+        };
+        mark("b12977");
+        assert!(own_engine_below_pin(&dir, "b13368"));
+        assert!(!own_engine_below_pin(&dir, "b12977"));
+        mark("b13368");
+        assert!(!own_engine_below_pin(&dir, "b13368"));
+        mark("b11995");
+        assert!(own_engine_below_pin(&dir, "b13368"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1050,9 +1217,9 @@ mod tests {
             Err("This llama.cpp build is b11995; the app needs b11996 or newer for safe model loading.".to_string())
         );
         assert_eq!(engine_ok("b11996"), Ok(()));
-        assert_eq!(engine_ok("b12977"), Ok(()));
+        assert_eq!(engine_ok("b13368"), Ok(()));
         assert_eq!(
-            engine_ok(&manifest_for_host().map_or("b12977".into(), |m| m.version)),
+            engine_ok(&manifest_for_host().map_or("b13368".into(), |m| m.version)),
             Ok(())
         );
         // What `llama-server --version` prints, old and new layouts.
@@ -1086,7 +1253,7 @@ mod tests {
         mark("b11602");
         assert!(!engine_installed(&dir));
         assert_eq!(find_engine(&dir).filter(|p| p.starts_with(&dir)), None);
-        mark("b12977");
+        mark("b13368");
         assert!(engine_installed(&dir));
         assert!(find_engine(&dir).is_some());
         let _ = fs::remove_dir_all(dir);
@@ -1343,9 +1510,11 @@ mod tests {
                 size: body.len() as u64,
                 sha256: model_download::sha256_hex(body),
                 format: format.into(),
+                version: None,
             },
             extras: Vec::new(),
             variant: None,
+            needs: Vec::new(),
         }
     }
 
@@ -1389,6 +1558,7 @@ mod tests {
             size: body.len() as u64,
             sha256: model_download::sha256_hex(body),
             format: "tar.gz".into(),
+            version: None,
         }
     }
 
@@ -1411,6 +1581,7 @@ mod tests {
             asset: main_asset,
             extras: vec![rt_asset],
             variant: Some("cuda".into()),
+            needs: Vec::new(),
         };
         (m, srv)
     }
@@ -1494,26 +1665,39 @@ mod tests {
         }
     }
 
+    /// A computer with the AMD HIP SDK's libraries on its loader path.
+    fn hip_sdk(_: &str) -> bool {
+        true
+    }
+
+    /// A computer with only the GPU driver.
+    fn driver_only(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn the_cuda_build_is_offered_only_for_an_nvidia_card_with_a_new_enough_driver() {
         use crate::local_profile::GpuVendor::*;
         for key in ["windows-x86_64", "linux-x86_64"] {
-            let m = faster_engine_for(key, &[gpu(Nvidia, "560.94")]).expect(key);
+            let m = faster_engine_for(key, &[gpu(Nvidia, "560.94")], &driver_only).expect(key);
             assert_eq!(m.variant.as_deref(), Some("cuda"));
             assert_eq!(m.extras.len(), 1, "{key}: the CUDA runtime comes with it");
             assert!(
                 m.total_size() > 400 * 1024 * 1024,
                 "{key}: it is a big download"
             );
-            assert!(faster_engine_for(key, &[gpu(Amd, "24.10")]).is_none());
-            assert!(faster_engine_for(key, &[gpu(Nvidia, "470.256")]).is_none());
-            assert!(faster_engine_for(key, &[gpu(Nvidia, "")]).is_none());
-            assert!(faster_engine_for(key, &[]).is_none());
+            assert!(faster_engine_for(key, &[gpu(Amd, "24.10")], &driver_only).is_none());
+            assert!(faster_engine_for(key, &[gpu(Nvidia, "470.256")], &driver_only).is_none());
+            assert!(faster_engine_for(key, &[gpu(Nvidia, "")], &driver_only).is_none());
+            assert!(faster_engine_for(key, &[], &driver_only).is_none());
         }
         // An NVIDIA card next to an iGPU still counts.
-        assert!(
-            faster_engine_for("linux-x86_64", &[gpu(Intel, "xe"), gpu(Nvidia, "575.64")]).is_some()
-        );
+        assert!(faster_engine_for(
+            "linux-x86_64",
+            &[gpu(Intel, "xe"), gpu(Nvidia, "575.64")],
+            &driver_only
+        )
+        .is_some());
         // No CUDA build is pinned for ARM or Macs.
         for key in [
             "linux-aarch64",
@@ -1522,7 +1706,7 @@ mod tests {
             "macos-x86_64",
         ] {
             assert!(
-                faster_engine_for(key, &[gpu(Nvidia, "560.94")]).is_none(),
+                faster_engine_for(key, &[gpu(Nvidia, "560.94")], &driver_only).is_none(),
                 "{key}"
             );
         }
@@ -1544,11 +1728,18 @@ mod tests {
             "AMD Radeon PRO W7900",
             "Radeon RX6800",
         ] {
-            let m = faster_engine_for("windows-x86_64", &[amd(name, false)]).expect(name);
+            let m = faster_engine_for("windows-x86_64", &[amd(name, false)], &hip_sdk).expect(name);
             assert_eq!(m.variant.as_deref(), Some("rocm"), "{name}");
             assert!(
                 m.extras.is_empty(),
                 "{name}: the HIP runtime ships in the zip"
+            );
+            // Without the HIP SDK the ROCm backend can't load, so the
+            // standard Vulkan build is the one that uses the card.
+            assert_eq!(
+                faster_engine_for("windows-x86_64", &[amd(name, false)], &driver_only),
+                None,
+                "{name}"
             );
         }
         for name in [
@@ -1559,25 +1750,33 @@ mod tests {
             "AMD Radeon 780M Graphics",
         ] {
             assert_eq!(
-                faster_engine_for("windows-x86_64", &[amd(name, false)]),
+                faster_engine_for("windows-x86_64", &[amd(name, false)], &hip_sdk),
                 None,
                 "{name}"
             );
         }
         // An iGPU shares system RAM, so the standard engine already covers it.
         assert_eq!(
-            faster_engine_for("windows-x86_64", &[amd("AMD Radeon RX 7600", true)]),
+            faster_engine_for(
+                "windows-x86_64",
+                &[amd("AMD Radeon RX 7600", true)],
+                &hip_sdk
+            ),
             None
         );
         // Linux's ROCm build needs a system ROCm install, so none is pinned.
         assert_eq!(
-            faster_engine_for("linux-x86_64", &[amd("AMD Radeon RX 7900 XTX", false)]),
+            faster_engine_for(
+                "linux-x86_64",
+                &[amd("AMD Radeon RX 7900 XTX", false)],
+                &hip_sdk
+            ),
             None
         );
         // With both cards, NVIDIA's CUDA build wins.
         let both = [amd("AMD Radeon RX 7900 XTX", false), gpu(Nvidia, "560.94")];
         assert_eq!(
-            faster_engine_for("windows-x86_64", &both).and_then(|m| m.variant),
+            faster_engine_for("windows-x86_64", &both, &hip_sdk).and_then(|m| m.variant),
             Some("cuda".into())
         );
     }
@@ -1686,7 +1885,8 @@ mod tests {
     fn selected_manifest_auto_picks_cuda_or_rocm_with_quiet_note() {
         use crate::local_profile::GpuVendor::*;
         let (cuda_m, cuda_note) =
-            selected_manifest_for("linux-x86_64", &[gpu(Nvidia, "560.94")]).expect("cuda");
+            selected_manifest_for("linux-x86_64", &[gpu(Nvidia, "560.94")], &driver_only)
+                .expect("cuda");
         assert_eq!(cuda_m.variant.as_deref(), Some("cuda"));
         assert_eq!(cuda_note, Some("Using CUDA engine for NVIDIA GPU"));
 
@@ -1695,13 +1895,98 @@ mod tests {
             integrated: false,
             ..gpu(Amd, "32.0.21001.9024")
         };
-        let (rocm_m, rocm_note) = selected_manifest_for("windows-x86_64", &[amd]).expect("rocm");
+        let (rocm_m, rocm_note) =
+            selected_manifest_for("windows-x86_64", std::slice::from_ref(&amd), &hip_sdk)
+                .expect("rocm");
         assert_eq!(rocm_m.variant.as_deref(), Some("rocm"));
         assert_eq!(rocm_note, Some("Using ROCm engine for AMD GPU"));
 
+        // The same card with only the driver gets the Vulkan build.
+        let (vk_m, vk_note) =
+            selected_manifest_for("windows-x86_64", &[amd], &driver_only).expect("vulkan");
+        assert_eq!(vk_m.variant, None);
+        assert_eq!(vk_note, None);
+        assert_eq!(
+            vk_m.asset.archive_file_name(),
+            "llama-b13368-bin-win-vulkan-x64.zip"
+        );
+
         let (std_m, std_note) =
-            selected_manifest_for("linux-x86_64", &[gpu(Intel, "xe")]).expect("standard");
+            selected_manifest_for("linux-x86_64", &[gpu(Intel, "xe")], &driver_only)
+                .expect("standard");
         assert_eq!(std_m.variant, None);
         assert_eq!(std_note, None);
+    }
+
+    #[test]
+    fn the_windows_rocm_build_declares_the_hip_sdk_libraries_its_zip_leaves_out() {
+        // ggml-hip.dll in the pinned win-rocm zip imports hipblas.dll (which
+        // loads rocblas.dll); the zip ships amdhip64 but neither of those.
+        let (m, _) = variant_for_key("windows-x86_64", "rocm").expect("rocm");
+        assert_eq!(m.needs, vec!["hipblas.dll", "rocblas.dll"]);
+        let (cuda, _) = variant_for_key("windows-x86_64", "cuda").expect("cuda");
+        assert!(cuda.needs.is_empty(), "the CUDA runtime ships beside it");
+        assert_eq!(
+            manifest_for_key("windows-x86_64").expect("std").needs,
+            Vec::<String>::new()
+        );
+        validate_manifest_urls().expect("manifest");
+    }
+
+    #[test]
+    fn an_installed_rocm_build_without_the_hip_sdk_reports_what_it_lacks() {
+        let dir = tmp("missing-libs");
+        let cfg = dir.join("cfg");
+        let bin = bin_dir(&cfg);
+        fs::create_dir_all(&bin).unwrap();
+        let mark = |variant: &str| {
+            fs::write(
+                bin.join(ENGINE_MARK),
+                format!(r#"{{"version":"b13368","variant":{variant}}}"#),
+            )
+            .unwrap()
+        };
+        mark(r#""rocm""#);
+        // No server: nothing installed, nothing to replace.
+        assert!(missing_libs_for(&cfg, "windows-x86_64", &driver_only).is_empty());
+        fs::write(server_path(&cfg), b"x").unwrap();
+        assert_eq!(
+            missing_libs_for(&cfg, "windows-x86_64", &driver_only),
+            vec!["hipblas.dll", "rocblas.dll"]
+        );
+        assert_eq!(
+            missing_libs_for(&cfg, "windows-x86_64", &|n: &str| n == "hipblas.dll"),
+            vec!["rocblas.dll"]
+        );
+        assert!(missing_libs_for(&cfg, "windows-x86_64", &hip_sdk).is_empty());
+        mark(r#""cuda""#);
+        assert!(missing_libs_for(&cfg, "windows-x86_64", &driver_only).is_empty());
+        mark("null");
+        assert!(missing_libs_for(&cfg, "windows-x86_64", &driver_only).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_library_on_the_loader_path_is_found() {
+        let dir = tmp("syslib");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hipblas.dll"), b"x").unwrap();
+        let var = if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let prev = std::env::var_os(var);
+        unsafe { std::env::set_var(var, &dir) };
+        let found = (
+            system_lib_found("hipblas.dll"),
+            system_lib_found("rocblas.dll"),
+        );
+        match prev {
+            Some(p) => unsafe { std::env::set_var(var, p) },
+            None => unsafe { std::env::remove_var(var) },
+        }
+        assert_eq!(found, (true, false));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,7 +3,7 @@
 //! Too slow and Won't fit with a plain reason, and pre-selects the tier default.
 //! Pure: the hardware probe and the speed test hand their readings here.
 //! Auto also scores user-added `.gguf` files ([`AutoFile`] / [`auto_home`])
-//! against downloads by the same quality × speed rule.
+//! against downloads by the same everyday-first rule.
 
 use crate::local_setup::{disk_needed_mb, local_models, size_label, Hardware, LocalModel};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -169,6 +169,21 @@ pub struct Pick {
 pub const BENCH_CACHE_FILE: &str = "local/bench_cache_v2.json";
 pub const LEGACY_BENCH_CACHE_FILE: &str = "local/bench_cache.json";
 pub const LEGACY_BENCH_FILE: &str = "local/bench.json";
+/// Versioned machine suffix distinguishes measured CPU/GPU backends from
+/// old hardware-only keys that were contaminated by silent CPU fallback.
+pub const LOADED_BACKEND_SCOPE: &str = "|loaded-backend-v1=";
+
+fn backend_scoped(machine: &str) -> bool {
+    machine
+        .rsplit_once(LOADED_BACKEND_SCOPE)
+        .is_some_and(|(_, b)| !b.is_empty())
+}
+
+fn attributed_backend(machine: &str) -> bool {
+    machine
+        .rsplit_once(LOADED_BACKEND_SCOPE)
+        .is_some_and(|(_, b)| matches!(b, "CPU" | "CUDA" | "ROCm" | "Metal" | "Vulkan" | "SYCL"))
+}
 
 /// One measured decode + optional prefill reading, optionally scoped to machine and engine build.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,6 +324,9 @@ impl BenchCache {
         engine_build: Option<u32>,
     ) -> Option<&BenchEntry> {
         if let Some(m) = machine {
+            if backend_scoped(m) && !attributed_backend(m) {
+                return None;
+            }
             if let Some(e) = self
                 .entries
                 .get(&Self::scoped_key(m, model_id, engine_build))
@@ -319,6 +337,9 @@ impl BenchCache {
                 && let Some(e) = self.entries.get(&Self::scoped_key(m, model_id, None))
             {
                 return Some(e);
+            }
+            if backend_scoped(m) {
+                return None; // never borrow a different or unverified backend
             }
         }
         self.entry(model_id)
@@ -357,9 +378,21 @@ impl BenchCache {
 
     /// The entries measured on `machine`, plus the ones with no machine.
     pub fn for_machine(mut self, machine: &str) -> Self {
-        self.entries
-            .retain(|_, e| e.machine.as_deref().is_none_or(|m| m == machine));
+        self.entries.retain(|_, e| {
+            if backend_scoped(machine) {
+                attributed_backend(machine) && e.machine.as_deref() == Some(machine)
+            } else {
+                e.machine.as_deref().is_none_or(|m| m == machine)
+            }
+        });
         self
+    }
+
+    /// Drop unverifiable legacy measurements when writing the new scoped
+    /// cache. We cannot infer which historical GPU-labeled rows ran on CPU.
+    pub fn prune_unattributed(&mut self) {
+        self.entries
+            .retain(|_, e| e.machine.as_deref().is_some_and(attributed_backend));
     }
 
     /// Saves the cache atomically under `local/bench_cache_v2.json` without
@@ -470,9 +503,17 @@ pub fn quick_floor(p: &Profile) -> f64 {
     }
 }
 
-/// The recommended everyday model: speedy first, then capable. Among the
-/// Recommended rows the app may pick (never an optional one), keep those
-/// that are quick here (`floor` tok/s) and capable enough, when any are,
+/// Small everyday chat: catalog `speed_tier` instant/fast, or tagged
+/// `chat_quick`. Bigger rows stay for step-up, not Auto home.
+fn everyday_model(m: &LocalModel) -> bool {
+    matches!(m.speed_tier, Some("instant") | Some("fast"))
+        || m.best_for.iter().copied().any(|t| t == "chat_quick")
+}
+
+/// The recommended everyday model: small and fast first, then capable.
+/// Among the Recommended rows the app may pick (never an optional one),
+/// keep those that are quick here (`floor` tok/s), then those tagged as
+/// everyday chat when any are, then those capable enough, when any are,
 /// then take the best `quality x speed ^ SPEED_WEIGHT`; a tie goes to the
 /// faster. The router steps up to a more capable model on disk when a task
 /// needs it, so the default doesn't have to be the biggest that fits.
@@ -482,6 +523,7 @@ struct DefaultCandidate {
     speed: f64,
     quality: u8,
     official: bool,
+    everyday: bool,
 }
 
 fn narrow_candidates(
@@ -509,6 +551,7 @@ fn recommended_default(
             speed: speed(x.model),
             quality: crate::local_skills::resolved(x.model).quality,
             official: crate::local_setup::is_official_build(x.model),
+            everyday: everyday_model(x.model),
         })
         .collect();
     best_default(pool, floor)
@@ -526,6 +569,7 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
             speed: speed_here(p, m, None),
             quality: crate::local_skills::resolved(m).quality,
             official: crate::local_setup::is_official_build(m),
+            everyday: everyday_model(m),
         })
         .collect();
     let id = best_default(pool, quick_floor(p))?;
@@ -535,6 +579,7 @@ pub fn default_among(p: &Profile, models: &[&'static LocalModel]) -> Option<&'st
 fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str> {
     let pool = narrow_candidates(pool, |r| r.official);
     let pool = narrow_candidates(pool, |r| r.speed >= floor);
+    let pool = narrow_candidates(pool, |r| r.everyday);
     let pool = narrow_candidates(pool, |r| r.quality >= CAPABLE_QUALITY);
     let value = |r: &DefaultCandidate| f64::from(r.quality) * r.speed.max(0.0).powf(SPEED_WEIGHT);
     pool.into_iter()
@@ -755,21 +800,54 @@ pub fn own_speed(bytes: u64) -> f64 {
     (OWN_REF_TOK_S * (OWN_REF_MB / mb)).clamp(1.0, OWN_REF_TOK_S * 2.5)
 }
 
+/// An added file runs this many times slower on the CPU than on the GPU: a
+/// 7B speed test on an RX 9070 XT ran 108 tok/s on the GPU and 10.8 on the
+/// CPU (docs/audits/local-runtime-measured-2026-12.md).
+pub const OWN_CPU_DIVISOR: f64 = 10.0;
+
+/// The dedicated VRAM on `p` when a model needing `need_mb` would not fit
+/// it and split with the CPU; `None` when it fits or `p` has no such GPU.
+fn split_vram(p: &Profile, need_mb: u64) -> Option<u64> {
+    match p.budget() {
+        (Memory::Gpu, vram) if need_mb > vram => Some(vram),
+        _ => None,
+    }
+}
+
+/// Rough tok/s for an added file on `p`: [`own_speed`], or its GPU/CPU
+/// split speed when the file is bigger than the GPU.
+pub fn own_speed_on(p: Option<&Profile>, bytes: u64) -> f64 {
+    let gpu = own_speed(bytes);
+    let mb = bytes / (1_024 * 1_024);
+    match p.and_then(|p| split_vram(p, mb)) {
+        Some(vram) => {
+            let cpu = gpu / OWN_CPU_DIVISOR;
+            let (on_gpu, on_cpu) = (vram as f64, (mb - vram) as f64);
+            gpu * cpu * mb as f64 / (on_gpu * cpu + on_cpu * gpu)
+        }
+        None => gpu,
+    }
+}
+
 fn estimate_speed(m: &LocalModel, measured: Option<f64>, p: Option<&Profile>) -> f64 {
     if let Some(t) = measured.filter(|t| t.is_finite() && *t >= 0.0) {
         return t;
     }
-    if let Some(p) = p {
-        return speed_here(p, m, None);
+    if let Some(p) = p.filter(|p| split_vram(p, m.run_mb).is_some()) {
+        return f64::from(crate::model_lineup::est_tok_s(p, m));
     }
     f64::from(m.tok_s.gpu.max(m.tok_s.unified).max(m.tok_s.cpu))
 }
 
-/// Auto's home among `files`: the same quality × speed^SPEED_WEIGHT rule as
-/// the recommended default. An added file with no catalog row is scored from
+/// Auto's home among `files`: the same everyday-first rule as the
+/// recommended default. An added file with no catalog row is scored from
 /// its size (smaller → faster) at [`CAPABLE_QUALITY`], so it can beat a
-/// slower download. `p` is optional: without it, catalog speed uses the
-/// highest published estimate.
+/// slower download. Catalog speed uses the highest published estimate. With
+/// a machine profile `p`, a model bigger than its GPU is scored at its
+/// GPU/CPU split speed instead, and one that would split under
+/// [`crate::model_lineup::PERFORMANCE_FLOOR_TOK_S`] loses to any model that
+/// doesn't: Auto never plans a slow split as home. Catalog rows tagged as
+/// everyday chat win over a heavier step-up model when both are on disk.
 pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
@@ -777,31 +855,36 @@ pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf>
     let has_nonempty_chat = files
         .iter()
         .any(|f| f.bytes > 0 && f.model.is_none_or(|m| m.is_chat()));
-    let pool: Vec<(usize, f64, u8)> = files
+    let floor = f64::from(crate::model_lineup::PERFORMANCE_FLOOR_TOK_S);
+    let pool: Vec<(usize, f64, u8, bool, bool)> = files
         .iter()
         .enumerate()
         .filter(|(_, f)| !has_nonempty_chat || (f.bytes > 0 && f.model.is_none_or(|m| m.is_chat())))
         .map(|(i, f)| {
             let finite_measured = f.measured.filter(|t| t.is_finite() && *t >= 0.0);
-            let (speed, quality) = match f.model {
+            let (speed, quality, need_mb, everyday) = match f.model {
                 Some(m) => (
                     estimate_speed(m, finite_measured, p),
                     crate::local_skills::resolved(m).quality,
+                    m.run_mb,
+                    everyday_model(m),
                 ),
                 None => {
-                    let speed = finite_measured.unwrap_or_else(|| own_speed(f.bytes));
+                    let speed = finite_measured.unwrap_or_else(|| own_speed_on(p, f.bytes));
                     let quality = if finite_measured.is_some() || f.bytes >= 256 * 1_024 * 1_024 {
                         CAPABLE_QUALITY
                     } else {
                         0
                     };
-                    (speed, quality)
+                    (speed, quality, f.bytes / (1_024 * 1_024), false)
                 }
             };
-            (i, speed, quality)
+            let slow_split = speed < floor && p.is_some_and(|p| split_vram(p, need_mb).is_some());
+            (i, speed, quality, slow_split, everyday)
         })
         .collect();
-    let narrowed = |keep: &dyn Fn(&(usize, f64, u8)) -> bool, from: Vec<(usize, f64, u8)>| {
+    type Row = (usize, f64, u8, bool, bool);
+    let narrowed = |keep: &dyn Fn(&Row) -> bool, from: Vec<Row>| {
         let kept: Vec<_> = from.iter().copied().filter(|r| keep(r)).collect();
         if kept.is_empty() {
             from
@@ -809,8 +892,10 @@ pub fn auto_home_for(p: Option<&Profile>, files: &[AutoFile]) -> Option<PathBuf>
             kept
         }
     };
+    let pool = narrowed(&|r| !r.3, pool);
+    let pool = narrowed(&|r| r.4, pool);
     let pool = narrowed(&|r| r.2 >= CAPABLE_QUALITY, pool);
-    let value = |r: &(usize, f64, u8)| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
+    let value = |r: &Row| f64::from(r.2) * r.1.max(0.0).powf(SPEED_WEIGHT);
     let best = pool
         .into_iter()
         .max_by(|a, b| value(a).total_cmp(&value(b)).then(a.1.total_cmp(&b.1)))?;
@@ -832,13 +917,15 @@ mod optional_slow_tests {
 
     #[test]
     fn optional_models_carry_the_optional_note_in_every_slow_branch() {
-        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
+        let mut opt = *crate::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
         assert!(opt.optional);
         let expected_tail = crate::brand::filled(" Optional: {product} never picks it for you.");
 
         // Arm 1: `Some(min) if budget < min` -> `Bucket::Slow` with `{optional}` suffix.
-        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need 23_552 MB),
-        // while GPU budget = 6 GB (< min_budget.gpu 8_192 MB).
+        // Capacity = 6 GB VRAM + 32 GB RAM = 38 GB (>= mem_need for a reduced run_mb),
+        // while GPU budget = 6 GB (< min_budget.gpu).
+        opt.run_mb = 20_000;
+        opt.min_budget.gpu = Some(8_192);
         let p_under_min = Profile {
             gpus_vram_mb: vec![6_144],
             unified: false,

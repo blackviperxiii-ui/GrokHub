@@ -26,6 +26,40 @@ fn chat_only_sessions() -> &'static Mutex<HashSet<String>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn project_chats() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Marks `session` as a Chat with a project attached, or unmarks it. Its
+/// general helpers then need a typed work order.
+pub fn set_project_chat(session: &str, on: bool) {
+    if session.is_empty() {
+        return;
+    }
+    let mut set = project_chats().lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        set.insert(session.to_string());
+    } else {
+        set.remove(session);
+    }
+}
+
+/// True when `session` (or its parent chat) is a Chat with a project attached.
+pub fn is_project_chat(session: &str) -> bool {
+    let set = project_chats().lock().unwrap_or_else(|e| e.into_inner());
+    let mut id = session;
+    loop {
+        if set.contains(id) {
+            return true;
+        }
+        let Some((parent, _)) = id.rsplit_once('/') else {
+            return false;
+        };
+        id = parent;
+    }
+}
+
 /// Gives `session` a guard, or takes it away with `None`.
 pub fn set(session: &str, guard: Option<Guard>) {
     if session.is_empty() {
@@ -107,19 +141,16 @@ pub fn apply(
     _policy: Option<&crate::perm::Policy>,
     base: Decision,
 ) -> Decision {
-    let base =
-        crate::code_panel::enforce_hard_and_dangerous(session, name, arguments, workspace, base);
     let Some(guard) = find(session) else {
         return base;
     };
     let Some(said) = guard(name, arguments, workspace) else {
         return base;
     };
-    let next = match (said, base) {
+    match (said, base) {
         (Decision::Refuse(why), _) | (_, Decision::Refuse(why)) => Decision::Refuse(why),
         (Decision::Run, Decision::Run) => Decision::Run,
-    };
-    crate::code_panel::enforce_hard_and_dangerous(session, name, arguments, workspace, next)
+    }
 }
 
 #[cfg(test)]

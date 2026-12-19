@@ -1,15 +1,49 @@
 import "@testing-library/jest-dom/vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TodoWire } from "../../api";
+import { steerTask, stopTask, type TodoWire } from "../../api";
 import { RailProvider } from "../rail/RailContext";
-import { DONE_EXIT_MS, RailTodoPlan, TodoPlan } from "./TodoPlan";
+import { DONE_EXIT_MS, RailTodoPlan, TodoPlan, workOrderPhase } from "./TodoPlan";
+
+vi.mock("../../api", () => ({
+  sessionToggleTodo: vi.fn(),
+  stopTask: vi.fn(),
+  steerTask: vi.fn(),
+}));
+
+function rail(todos: TodoWire[], conversationId = "c1") {
+  return (
+    <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
+      <RailTodoPlan todos={todos} conversationId={conversationId} />
+    </RailProvider>
+  );
+}
 
 const TODOS: TodoWire[] = [
   { id: "t1", content: "Inspect codebase", status: "completed", how: "rg search" },
   { id: "t2", content: "Wire TodoPlan component", status: "in_progress", how: "ui/src/features/todos" },
   { id: "t3", content: "Run full Vitest suite", status: "pending" },
 ];
+
+function orders(phase: "queued" | "working" | "checking" | "done"): TodoWire[] {
+  const status =
+    phase === "queued" ? "pending" : phase === "done" ? "completed" : "in_progress";
+  const verdict = phase === "checking" ? "checking" : phase === "done" ? "pass" : "pending";
+  return [1, 2, 3].map((n) => ({
+    id: `wo-${n}`,
+    content: `Work order ${n}`,
+    status,
+    order: `Goal for order ${n}`,
+    worker: `s${n}`,
+    model: "grok-code-fast",
+    rung: 1,
+    findings: phase === "done" ? [`Report for order ${n}`] : [],
+    verification: {
+      checks: [`check-${n}-command`, `check-${n}-file`],
+      verdict,
+    },
+  }));
+}
 
 describe("TodoPlan", () => {
   beforeEach(() => {
@@ -18,6 +52,7 @@ describe("TodoPlan", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.clearAllMocks();
   });
 
   it("renders count, TodoProgress bar, muted how text, and toggles steps", () => {
@@ -41,6 +76,25 @@ describe("TodoPlan", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Add to board" }));
     expect(onAddToBoard).toHaveBeenCalledTimes(1);
+  });
+
+  it("names rows that wait or failed", () => {
+    render(
+      <TodoPlan
+        todos={[
+          { id: "a", content: "Pick a color", status: "waiting_user" },
+          { id: "b", content: "Wait on CI", status: "waiting_external" },
+          { id: "c", content: "Fix the parser", status: "failed" },
+          { id: "d", content: "Ship docs", status: "pending" },
+        ]}
+        surface="pill"
+      />,
+    );
+
+    expect(screen.getByText("0/4")).toBeVisible();
+    expect(screen.getByText("Waiting on you")).toBeVisible();
+    expect(screen.getByText("Waiting on others")).toBeVisible();
+    expect(screen.getByText("Failed")).toBeVisible();
   });
 
   it("starts collapsed by default on non-Chat/non-Code inline surfaces", () => {
@@ -75,5 +129,151 @@ describe("TodoPlan", () => {
       vi.advanceTimersByTime(150);
     });
     expect(screen.queryByRole("region", { name: "Agent plan" })).toBeNull();
+  });
+
+  it("AC-1: one Plan card shows three work-order rows through queued → working → checking → done", () => {
+    const { rerender } = render(<TodoPlan todos={orders("queued")} surface="rail" conversationId="c1" />);
+    const list = screen.getByRole("list", { name: "Work orders" });
+    expect(within(list).getAllByTestId(/plan-row-/)).toHaveLength(3);
+    expect(within(list).getAllByText("queued")).toHaveLength(3);
+
+    rerender(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    expect(within(screen.getByRole("list", { name: "Work orders" })).getAllByText("working")).toHaveLength(3);
+
+    rerender(<TodoPlan todos={orders("checking")} surface="rail" conversationId="c1" />);
+    expect(within(screen.getByRole("list", { name: "Work orders" })).getAllByText("checking")).toHaveLength(3);
+
+    rerender(<TodoPlan todos={orders("done")} surface="rail" conversationId="c1" />);
+    expect(within(screen.getByRole("list", { name: "Work orders" })).getAllByText("done")).toHaveLength(3);
+    expect(screen.getByText("3/3")).toBeVisible();
+  });
+
+  it("AC-2: expanding a work-order row shows the order, report and check results", () => {
+    render(<TodoPlan todos={orders("done")} surface="rail" conversationId="c1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 2" }));
+    const detail = screen.getByTestId("plan-detail-wo-2");
+    expect(within(detail).getByText(/Goal for order 2/)).toBeVisible();
+    expect(within(detail).getByText("Report for order 2")).toBeVisible();
+    expect(within(detail).getByText("check-2-command")).toBeVisible();
+    expect(within(detail).getByText("check-2-file")).toBeVisible();
+    expect(within(detail).getByText(/Checks \(pass\)/)).toBeVisible();
+  });
+
+  it("AC-3: stopped work-order rows show stopped after cancel", () => {
+    const stopped = orders("working").map((t) => ({ ...t, status: "cancelled" }));
+    render(<TodoPlan todos={stopped} surface="rail" conversationId="c1" />);
+    expect(screen.getAllByText("Stopped")).toHaveLength(3);
+  });
+
+  it("AC-5: a stalled worker shows failed: stalled", () => {
+    const stalled: TodoWire[] = [
+      {
+        id: "wo-1",
+        content: "Stalled helper",
+        status: "failed",
+        worker: "s1",
+        order: "Finish the parse",
+        findings: ["failed: stalled", "got as far as the lexer"],
+        verification: { checks: ["cargo test"], verdict: "fail" },
+      },
+    ];
+    expect(workOrderPhase(stalled[0])).toBe("failed: stalled");
+    render(<TodoPlan todos={stalled} surface="rail" conversationId="c1" />);
+    expect(screen.getByText("failed: stalled")).toBeVisible();
+  });
+
+  it("keeps a plan with a failed or stopped helper in the rail", () => {
+    for (const bad of ["failed", "cancelled"]) {
+      const plan = orders("done").map((t, i) => (i === 1 ? { ...t, status: bad } : t));
+      const { unmount } = render(rail(plan));
+      act(() => {
+        vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+      });
+      expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
+      unmount();
+    }
+  });
+
+  it("keeps a done plan up while a row is open, then exits once it closes", () => {
+    render(rail(orders("done")));
+    fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 1" }));
+    act(() => {
+      vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+    });
+    expect(screen.getByTestId("plan-detail-wo-1")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide details for Work order 1" }));
+    act(() => {
+      vi.advanceTimersByTime(DONE_EXIT_MS + 50);
+    });
+    expect(screen.queryByRole("region", { name: "Agent plan" })).toBeNull();
+  });
+
+  it("closes Steer when the helper finishes, and on Escape or Cancel", () => {
+    const { rerender } = render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    const openSteer = () => fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    const input = () => screen.queryByRole("textbox", { name: "What Work order 1 should do next" });
+
+    openSteer();
+    fireEvent.keyDown(input()!, { key: "Escape" });
+    expect(input()).toBeNull();
+
+    openSteer();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(input()).toBeNull();
+
+    openSteer();
+    fireEvent.change(input()!, { target: { value: "use the cache" } });
+    rerender(<TodoPlan todos={orders("done")} surface="rail" conversationId="c1" />);
+    expect(input()).toBeNull();
+    expect(steerTask).not.toHaveBeenCalled();
+  });
+
+  it("drops the open row, Steer draft and error when the chat changes", async () => {
+    vi.mocked(stopTask).mockRejectedValueOnce(new Error("helper is gone"));
+    const { rerender } = render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "half typed" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stop Work order 3" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("helper is gone");
+
+    rerender(<TodoPlan todos={orders("working")} surface="rail" conversationId="c2" />);
+    expect(screen.queryByTestId("plan-detail-wo-2")).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("ignores repeat Stop and Steer clicks while a call is in flight", async () => {
+    let finish!: () => void;
+    vi.mocked(stopTask).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({} as never);
+      }),
+    );
+    render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    const stop = screen.getByRole("button", { name: "Stop Work order 1" });
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+    expect(stopTask).toHaveBeenCalledTimes(1);
+    expect(stop).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer Work order 1" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop Work order 2" })).toBeEnabled();
+
+    await act(async () => {
+      finish();
+    });
+    expect(stop).toBeEnabled();
+  });
+
+  it("shows the model without internal rung jargon", () => {
+    render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    expect(screen.getAllByText("grok-code-fast")).toHaveLength(3);
+    expect(screen.queryByText(/rung/)).toBeNull();
   });
 });

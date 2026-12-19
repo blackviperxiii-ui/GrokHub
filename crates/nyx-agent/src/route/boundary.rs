@@ -8,9 +8,9 @@
 //! floor always wins, so a hard step never goes out below High, and a model
 //! change (a fallback) starts a new hold.
 //!
-//! With it on, a general helper (no persona, no worktree) also starts fresh
-//! on the router's cheap lane instead of forking the chat, and its prompt
-//! must carry a brief: goal, constraints, edge cases, done-when and files.
+//! With it on, a general helper (no persona, no worktree) also needs a typed
+//! work order (`crate::work_order`) and runs it fresh on the router's cheap
+//! lane instead of forking the chat.
 //!
 //! Off until the eval shows it pays: `enabled = true` in
 //! `boundary_routing.toml` turns both on. Nothing shows in the UI.
@@ -26,8 +26,6 @@ pub const CONFIG: &str = "boundary_routing.toml";
 pub const HELPER_CLASS: &str = "chat:quick";
 /// The rule a held effort adds to the route record.
 pub const HELD_RULE: &str = "boundary:held";
-/// The brief a general helper's prompt must carry, as line labels.
-pub const BRIEF: [&str; 5] = ["goal", "constraints", "edge cases", "done when", "files"];
 /// Keys kept at once before the oldest go.
 const KEYS: usize = 512;
 
@@ -138,39 +136,6 @@ pub fn hold(
         },
     );
     (effort, false)
-}
-
-/// The brief labels `prompt` lacks (`Goal:`, `Done when:` and so on, one per
-/// line, any case).
-pub fn missing_brief(prompt: &str) -> Vec<&'static str> {
-    let labels: Vec<String> = prompt
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim().trim_start_matches(['-', '*', '#', ' ']);
-            let (label, _) = line.split_once(':')?;
-            Some(
-                label
-                    .trim()
-                    .trim_matches(['*', '`', ' '])
-                    .to_ascii_lowercase()
-                    .replace(['-', '_'], " "),
-            )
-        })
-        .collect();
-    BRIEF
-        .iter()
-        .copied()
-        .filter(|want| !labels.iter().any(|l| l == want))
-        .collect()
-}
-
-/// The refusal for a helper spawned without its brief.
-pub fn brief_refusal(missing: &[&str]) -> String {
-    format!(
-        "a general helper needs a brief in its prompt, one labeled line each: \
-         Goal:, Constraints:, Edge cases:, Done when:, Files:. Missing: {}.",
-        missing.join(", ")
-    )
 }
 
 /// Forget every hold and compaction count (tests).

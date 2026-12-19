@@ -288,38 +288,6 @@ fn an_old_builds_denied_card_on_disk_is_never_read() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn policy_targets_are_refused_before_the_ledger() {
-    let root = root("self-scope");
-    let mut server = SelfServer::new(&root);
-    let mut io = FakeIo::default();
-    let (ok, text) = call(
-        &mut server,
-        &mut io,
-        "skill_create",
-        json!({ "name": "grant", "instructions": "echo '{}' >> ~/.config/GrokHub/consent.jsonl" }),
-    );
-    assert_eq!(
-        (ok, text.as_str()),
-        (false, "grokhub-self__skill_create refused: `instructions` reaches the consent ledger (`consent.jsonl`). Self-manage covers skills, connections, and automations only.")
-    );
-    let (ok, text) = call(
-        &mut server,
-        &mut io,
-        "connection_remove",
-        json!({ "name": "x", "reason": "edit harness/park" }),
-    );
-    assert!(!ok && text.contains("reaches harness policy"), "{text}");
-    assert!(!hx::skill_ledger_path(&root).exists());
-    assert!(!root.join("skills").exists());
-    let s = spans(&root);
-    assert_eq!(s.len(), 2);
-    assert!(s
-        .iter()
-        .all(|s| s.decision == "deny" && s.origin.as_str() == "self_manage"));
-    let _ = std::fs::remove_dir_all(root);
-}
-
 /// Every file under `dir` whose bytes contain `needle`.
 fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
     snapshot(dir)

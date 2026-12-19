@@ -19,7 +19,7 @@
 .toast {
   pointer-events: auto;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 12px;
   min-width: 0;
@@ -35,9 +35,24 @@
   animation: toast-in var(--t-stroke, 160ms) var(--ease-out) backwards;
 }
 
+:root[data-theme="light"] .toast {
+  border-top-color: var(--border);
+  border-right-color: var(--border);
+  border-bottom-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .toast {
+    border-top-color: var(--border);
+    border-right-color: var(--border);
+    border-bottom-color: var(--border);
+  }
+}
+
 .toast-body {
+  flex: 1 1 auto;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 12px;
   min-width: 0;
@@ -52,7 +67,7 @@
 }
 
 .toast-text {
-  flex: 1 1 12rem;
+  flex: 1 1 0;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -131,29 +146,12 @@
   transform: scale(0.97);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .toast-close:hover:not(:disabled) {
-    color: var(--text);
-    border-color: var(--red);
-    background: var(--hover);
-  }
-}
-
 .toast-close:focus-visible {
   color: var(--text);
   border-color: var(--red);
   background: var(--hover);
   outline: 2px solid var(--red);
   outline-offset: 2px;
-}
-
-@media (pointer: coarse) {
-  .toast-close {
-    min-width: 32px;
-    min-height: 32px;
-    width: 32px;
-    height: 32px;
-  }
 }
 
 @media (pointer: coarse) {

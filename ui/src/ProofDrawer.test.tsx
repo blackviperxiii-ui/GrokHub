@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BoardCard, BoardPage, WorkflowPipeline, WorkflowProof, WorkStepView } from "./api";
@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   getWorkboard: vi.fn<() => Promise<BoardPage>>(),
   workflowPipeline: vi.fn<(id: string) => Promise<WorkflowPipeline>>(),
   workflowRunGate: vi.fn(),
+  workflowRedo: vi.fn<(id: string, step: number) => Promise<WorkflowPipeline>>(),
   workflowEvidenceImage: vi.fn<(id: string, path: string) => Promise<string>>(),
 }));
 vi.mock("./api", () => api);
@@ -180,5 +181,42 @@ describe("WorkflowDetail", () => {
     );
     expect(refreshAlert).toHaveAttribute("role", "alert");
     expect(onError).toHaveBeenCalledTimes(0);
+  });
+
+  it("Run this step again re-opens only a finished step, once per click burst", async () => {
+    let done: (p: WorkflowPipeline) => void = () => {};
+    api.workflowRedo.mockImplementationOnce(() => new Promise<WorkflowPipeline>((r) => (done = r)));
+    const onPage = vi.fn();
+    render(detail({ onPage }));
+
+    const again = screen.getAllByRole("button", { name: "Run this step again" });
+    expect(again).toHaveLength(STEPS.filter((s) => s.status === "done").length);
+    act(() => {
+      fireEvent.click(again[1]);
+      fireEvent.click(again[1]);
+    });
+    expect(api.workflowRedo).toHaveBeenCalledTimes(1);
+    expect(api.workflowRedo).toHaveBeenCalledWith("w-1", 1);
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
+
+    done(PIPE);
+    await waitFor(() => expect(onPage).toHaveBeenCalledWith(PAGE));
+    expect(screen.queryByRole("button", { name: "Starting…" })).toBeNull();
+  });
+
+  it("Run this step again hands a refusal to onError and can be tried again", async () => {
+    const refused = new Error("That step is gone.");
+    api.workflowRedo.mockRejectedValueOnce(refused);
+    const onError = vi.fn();
+    render(detail({ onError }));
+
+    await userEvent.click(screen.getAllByRole("button", { name: "Run this step again" })[0]);
+    await waitFor(() => expect(onError).toHaveBeenCalledWith(refused));
+    expect(screen.getAllByRole("button", { name: "Run this step again" })[0]).toBeEnabled();
+  });
+
+  it("offers no Run this step again while a check runs", () => {
+    render(detail({ checking: 2 }));
+    for (const b of screen.getAllByRole("button", { name: "Run this step again" })) expect(b).toBeDisabled();
   });
 });

@@ -16,6 +16,7 @@ use crate::workboard::{
     card_notes_hash, card_work_prompt, resume_inflight_card, take_card_notes_block, BoardCard,
     BoardStatus, KanbanColumn,
 };
+use crate::workflow::drive;
 
 /// How long the queue's gate must read clear before a queued card starts, so
 /// a stale game reading never starts one mid-game.
@@ -114,6 +115,20 @@ pub fn start_queued_chat(
         return Err("That card is no longer queued.".into());
     }
     let c = cards.iter_mut().find(|c| c.id == id).ok_or(NO_CARD)?;
+    start_card_chat(c, new_chat, ours, host, mode, now)
+}
+
+/// Start card `c`'s run as a turn in its own chat (when `ours`, else
+/// `new_chat`), begun and claimed by `host`. A workflow card's turn works its
+/// current step. Returns the chat and the first message.
+pub fn start_card_chat(
+    c: &mut BoardCard,
+    new_chat: &str,
+    ours: impl Fn(&str) -> bool,
+    host: &str,
+    mode: PermissionMode,
+    now: u64,
+) -> Result<CardSay, String> {
     let chat = c
         .thread_id
         .clone()
@@ -122,7 +137,8 @@ pub fn start_queued_chat(
     if chat.is_empty() {
         return Err("No chat to start it in.".into());
     }
-    let message = card_work_prompt(c);
+    let message = drive::work_order(c).unwrap_or_else(|| card_work_prompt(c));
+    drive::begin_turn(c);
     c.thread_id = Some(chat.clone());
     c.run = true;
     c.notes_sent = card_notes_hash(&c.notes);
@@ -133,19 +149,75 @@ pub fn start_queued_chat(
     Ok(CardSay { chat, message })
 }
 
+/// Stop-string prefix sent by the loop when edit verification exhausts retries.
+pub const VERIFICATION_EXHAUSTED_PREFIX: &str = "verification_exhausted:";
+
+/// Extracts the blocker detail when `stop` carries a verification-exhausted prefix.
+pub fn verification_exhausted_reason(stop: &str) -> Option<&str> {
+    stop.strip_prefix(VERIFICATION_EXHAUSTED_PREFIX)
+        .map(str::trim)
+}
+
+/// A stopped or unverified turn is not a finished-work notification.
+pub fn reply_finished_eligible(stop: &str, worked: bool) -> bool {
+    worked
+        && stop != "cancelled"
+        && stop != "halted"
+        && verification_exhausted_reason(stop).is_none()
+}
+
+/// The main chat is on screen and focused (side answers belong to that chat).
+pub fn viewing_reply(focused: bool, viewed_chat: Option<&str>, completed_chat: &str) -> bool {
+    focused
+        && viewed_chat.is_some_and(|viewed| {
+            let parent = completed_chat
+                .split("~side-")
+                .next()
+                .unwrap_or(completed_chat);
+            viewed == parent
+        })
+}
+
+#[cfg(test)]
+mod reply_notification_tests {
+    use super::*;
+
+    #[test]
+    fn completed_work_notices_only_while_away() {
+        let notice = |worked, stop, focused, viewed| {
+            reply_finished_eligible(stop, worked) && !viewing_reply(focused, viewed, "chat-a")
+        };
+        assert!(!notice(true, "end_turn", true, Some("chat-a")));
+        assert!(notice(true, "end_turn", true, Some("chat-b")));
+        assert!(notice(true, "end_turn", false, Some("chat-a")));
+        assert!(notice(true, "end_turn", true, None));
+        assert!(!notice(false, "end_turn", false, None));
+        assert!(!notice(true, "halted", false, None));
+        assert!(!notice(true, "cancelled", false, None));
+        assert!(!notice(true, "verification_exhausted:tests", false, None));
+        assert!(viewing_reply(true, Some("chat-a"), "chat-a~side-1"));
+    }
+}
+
 /// How a card chat's turn ended, from the engine's stop reason: a halt or a
-/// cancel is a Stop, an error or `Err` a failure, anything else done.
+/// cancel is a Stop, an error, exhausted verification or `Err` a failure,
+/// anything else done.
 pub fn turn_end(stop: &Result<String, String>) -> RunEnd {
     match stop {
         Ok(s) if s == "halted" || s == "cancelled" => RunEnd::Stopped,
         Ok(s) if s == "error" => RunEnd::Failed("the turn hit an error".into()),
-        Ok(_) => RunEnd::Done,
+        Ok(s) => match verification_exhausted_reason(s) {
+            Some("") => RunEnd::Failed("Verification failed.".to_string()),
+            Some(reason) => RunEnd::Failed(reason.to_string()),
+            None => RunEnd::Done,
+        },
         Err(why) => RunEnd::Failed(why.clone()),
     }
 }
 
 /// The turn in `chat` ended: its run card in Doing settles. Done moves to
-/// Done (the sweep archives it later); a Stop or a failure goes to Blocked
+/// Done (the sweep archives it later), except a workflow card, which stays in
+/// Doing for its check; a Stop or a failure goes to Blocked
 /// with its checkpoint, ready to Resume or Say again. The card's id when one
 /// settled.
 pub fn settle_card_chat(
@@ -165,6 +237,8 @@ pub fn settle_card_chat(
     end_run(c, end, now);
     c.updated_ms = now;
     c.status = match end {
+        // A workflow card is Done only when its last check passes.
+        RunEnd::Done if c.workflow.is_some() => BoardStatus::InProgress,
         RunEnd::Done => BoardStatus::Done,
         RunEnd::Stopped | RunEnd::Failed(_) => BoardStatus::Blocked,
     };
@@ -494,5 +568,34 @@ mod tests {
             Some("Queued work waits while you're gaming.")
         );
         assert_eq!(queue_game_wait(&GameGuard::default()), None);
+    }
+
+    #[test]
+    fn exhausted_verification_blocks_card_with_command_and_passing_turn_completes_it() {
+        let mut cards = vec![todo("a", "Fix failing check")];
+        say_on_card(&mut cards, "a", "", "shell-1", shell).expect("say");
+        let blocker = crate::work_resume::verify_exhausted_blocker("cargo test", 3);
+        let end = turn_end(&Ok(format!("{VERIFICATION_EXHAUSTED_PREFIX}{blocker}")));
+        assert_eq!(end, RunEnd::Failed(blocker.clone()));
+        assert_eq!(
+            settle_card_chat(&mut cards, "shell-1", &end, 10),
+            Some("a".to_string())
+        );
+        assert_eq!(cards[0].status, BoardStatus::Blocked);
+        assert_eq!(
+            cards[0].checkpoint.as_ref().map(|c| c.blocker.as_str()),
+            Some(
+                "Failed: Verification failed after 3 attempts (`cargo test`). Resume it yourself."
+            )
+        );
+
+        say_on_card(&mut cards, "a", "try again after fixing", "shell-2", shell).expect("resume");
+        assert_eq!(cards[0].status, BoardStatus::InProgress);
+        let pass = turn_end(&Ok("end_turn".into()));
+        assert_eq!(
+            settle_card_chat(&mut cards, "shell-1", &pass, 20),
+            Some("a".to_string())
+        );
+        assert_eq!(cards[0].status, BoardStatus::Done);
     }
 }

@@ -4,12 +4,15 @@ use super::fake_server::FakeServer;
 use super::tests::idle_child_sidecar;
 use super::*;
 
-/// The pinned model: a catalog chat model split in three shards.
-fn split_model() -> &'static LocalModel {
-    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").expect("catalog row");
-    assert_eq!(m.shards.len(), 3);
-    m
-}
+/// A custom three-shard GGUF entry (catalog Flash-Next is gone; path-based
+/// splits still pin through `gguf::split_shard_paths`).
+const SPLIT_ENTRY: &str = "custom-big-00001-of-00003.gguf";
+const SPLIT_SHARDS: [&str; 3] = [
+    "custom-big-00001-of-00003.gguf",
+    "custom-big-00002-of-00003.gguf",
+    "custom-big-00003-of-00003.gguf",
+];
+const SPLIT_NAME: &str = "custom-big-00001-of-00003.gguf";
 
 /// A shard of exactly `bytes` that passes today's safety scan: one int8
 /// tensor runs to the last byte. Sparse, so it takes no disk.
@@ -40,7 +43,7 @@ fn sized(path: &Path, bytes: u64) {
     std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
 }
 
-/// A config folder with an engine, the model pinned in Settings, and its
+/// A config folder with an engine, the split model pinned in Settings, and its
 /// shards 2 and 3 in the models folder.
 fn pinned_dir(label: &str) -> (PathBuf, PathBuf) {
     let dir = crate::harness::test_dir(label);
@@ -48,14 +51,14 @@ fn pinned_dir(label: &str) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(models.join("quarantine")).unwrap();
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("bin").join(llama_server_name()), b"stub").unwrap();
-    let m = split_model();
+    let entry = models.join(SPLIT_ENTRY);
     std::fs::write(
         dir.join("local_ai.json"),
-        serde_json::json!({ "preferredModel": m.id }).to_string(),
+        serde_json::json!({ "preferredModel": entry.to_string_lossy() }).to_string(),
     )
     .unwrap();
-    for s in &m.shards[1..] {
-        sized(&models.join(s.file), s.bytes);
+    for name in &SPLIT_SHARDS[1..] {
+        sized(&models.join(name), 4_096);
     }
     clear_paths_cache();
     (dir, models)
@@ -63,14 +66,13 @@ fn pinned_dir(label: &str) -> (PathBuf, PathBuf) {
 
 /// The runtime, the chat's offline line and Settings' chip all say the same.
 fn assert_says(dir: &Path, problem: &str) {
-    let name = split_model().name;
     assert_eq!(pin_state(dir).problem().as_deref(), Some(problem));
     assert_eq!(no_model_reason(dir), problem);
     assert_eq!(runtime(dir), Runtime::NoModel);
     assert_eq!(resolve_paths(dir), None, "no loose shard stands in");
     assert_eq!(
         preferred_label(dir),
-        Some(format!("Pinned model not fully on disk: {name}"))
+        Some(format!("Pinned model not fully on disk: {SPLIT_NAME}"))
     );
     assert!(model_choices(dir).is_empty());
 }
@@ -79,28 +81,26 @@ fn assert_says(dir: &Path, problem: &str) {
 fn a_missing_or_wrong_size_shard_is_named_and_everything_agrees() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, models) = pinned_dir("pin-missing-shard");
-    let m = split_model();
-    let name = m.name;
-    assert_says(&dir, &format!("shard 1 of 3 of {name} is missing"));
+    assert_says(&dir, &format!("shard 1 of 3 of {SPLIT_NAME} is missing"));
 
-    passing_shard(&models.join(m.shards[0].file), m.shards[0].bytes);
-    sized(&models.join(m.shards[1].file), m.shards[1].bytes - 1);
+    // Path-based splits do not pin exact byte sizes (catalog Flash-Next did).
+    // A present-but-tiny shard 1 still counts as present; fill it so the pin
+    // becomes Ready once all three exist.
+    passing_shard(&models.join(SPLIT_SHARDS[0]), 4_096);
     clear_paths_cache();
-    assert_says(
-        &dir,
-        &format!(
-            "shard 2 of 3 of {name} isn't the right size, so it's still downloading or damaged"
-        ),
+    assert_eq!(
+        pin_state(&dir),
+        PinState::Ready(models.join(SPLIT_SHARDS[0]))
     );
 
     // A pin that names nothing on disk says so instead of "no model".
-    for s in m.shards {
-        let _ = std::fs::remove_file(models.join(s.file));
+    for name in SPLIT_SHARDS {
+        let _ = std::fs::remove_file(models.join(name));
     }
     clear_paths_cache();
     assert_eq!(
         no_model_reason(&dir),
-        format!("the pinned model {name} isn't on disk")
+        format!("the pinned model {SPLIT_NAME} isn't on disk")
     );
     clear_paths_cache();
     let _ = std::fs::remove_dir_all(&dir);
@@ -110,12 +110,11 @@ fn a_missing_or_wrong_size_shard_is_named_and_everything_agrees() {
 fn a_quarantined_shard_that_fails_todays_scan_stays_there_and_is_named() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, models) = pinned_dir("pin-bad-quarantine");
-    let m = split_model();
-    let held = models.join("quarantine").join(m.shards[0].file);
-    sized(&held, m.shards[0].bytes);
+    let held = models.join("quarantine").join(SPLIT_SHARDS[0]);
+    sized(&held, 4_096);
     assert_says(
         &dir,
-        &format!("shard 1 of 3 of {} is in quarantine", m.name),
+        &format!("shard 1 of 3 of {SPLIT_NAME} is in quarantine"),
     );
     let pass = restore_quarantined(&dir);
     assert!(pass.back.is_empty());
@@ -133,10 +132,9 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
     local_gov::reset_for_test();
     super::super::local_scale::clear_room();
     let (dir, models) = pinned_dir("pin-restore-answers");
-    let m = split_model();
     passing_shard(
-        &models.join("quarantine").join(m.shards[0].file),
-        m.shards[0].bytes,
+        &models.join("quarantine").join(SPLIT_SHARDS[0]),
+        4_096,
     );
     clear_refusals();
 
@@ -154,9 +152,9 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
 
     // An offline turn asks for the model: the shard goes back and it loads.
     let busy = acquire(&dir).expect("the pinned model loads");
-    let shard1 = models.join(m.shards[0].file);
+    let shard1 = models.join(SPLIT_SHARDS[0]);
     assert!(shard1.is_file(), "shard 1 is back beside the others");
-    assert!(!models.join("quarantine").join(m.shards[0].file).exists());
+    assert!(!models.join("quarantine").join(SPLIT_SHARDS[0]).exists());
     assert_eq!(loaded().expect("loaded").model, shard1);
     let rt = super::super::local_http::from_global_sidecar(busy).expect("runtime");
     let mut deltas = String::new();
@@ -175,7 +173,7 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
     );
 
     assert_eq!(pin_state(&dir), PinState::Ready(shard1.clone()));
-    assert_eq!(preferred_label(&dir).as_deref(), Some(m.name));
+    assert_eq!(preferred_label(&dir).as_deref(), Some(SPLIT_NAME));
     assert_eq!(resolve_preferred_file(&dir), Some(shard1));
     assert!(matches!(runtime(&dir), Runtime::Running | Runtime::Ready));
 

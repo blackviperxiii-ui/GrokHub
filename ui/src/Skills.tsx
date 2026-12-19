@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type Ref } from "react";
 import {
   archiveSkill,
   createSkill,
@@ -25,6 +25,7 @@ import {
   type SkillDetail,
   type SkillLibraryItem,
   type SkillLibraryPage,
+  type SkillPage,
   type SkillRow,
   type SkillSource,
   type SkillsHubHit,
@@ -44,8 +45,9 @@ export const SKILLS_HUB_NOTE =
 export const SKILLS_LIBRARY_NOTE =
   "Browse curated workflows and install a whole pack in one click. Bundled and pack skills run through the same safety check as self-authored skills.";
 
+export const SKILLS_LIBRARY_LOADING = "Loading the skills library…";
 export const SKILLS_LIBRARY_FAILED =
-  "The Skills Library couldn't load. Refresh to try again.";
+  "The Skills Library couldn't load.";
 
 export const STORE_NOTE =
   "One-tap install for verified skills, packs, and offline knowledge. Everything passes a safety check and open-source license check before it can run.";
@@ -162,12 +164,14 @@ function Field({
   value,
   onChange,
   lines,
+  inputRef,
 }: {
   title: string;
   hint?: string;
   value: string;
   onChange: (value: string) => void;
   lines: number;
+  inputRef?: Ref<HTMLTextAreaElement>;
 }) {
   const inputId = useId();
   const hintId = useId();
@@ -182,6 +186,7 @@ function Field({
         </span>
       )}
       <textarea
+        ref={inputRef}
         id={inputId}
         aria-describedby={hint ? hintId : undefined}
         rows={lines}
@@ -203,7 +208,8 @@ export function Skills({
   /** The web app lists skills but can't open this computer's folders. */
   remote?: boolean;
 }) {
-  const [rows, setRows] = useState<SkillRow[] | null>(null);
+  const [page, setPage] = useState<SkillPage | null>(null);
+  const rows = page?.rows ?? null;
   const { note, fail, clear, ok } = useNote();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
@@ -236,6 +242,14 @@ export function Skills({
   const [storeFailed, setStoreFailed] = useState(false);
   const [storeActing, setStoreActing] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const editFirstRef = useRef<HTMLTextAreaElement>(null);
+  const editingName = edit?.name ?? null;
+
+  useEffect(() => {
+    if (editingName !== null) editFirstRef.current?.focus();
+  }, [editingName]);
 
   useEffect(() => {
     if (making) newNameRef.current?.focus();
@@ -271,7 +285,7 @@ export function Skills({
   async function refresh() {
     setBusy(true);
     try {
-      setRows((await getSkills()).rows);
+      setPage(await getSkills());
       await Promise.all([loadLibrary(), loadStore()]);
       clear();
     } catch (err) {
@@ -282,7 +296,7 @@ export function Skills({
   }
 
   useEffect(() => {
-    getSkills().then((page) => setRows(page.rows), fail);
+    getSkills().then(setPage, fail);
     if (!remote && typeof getSkillLibrary === "function") {
       void getSkillLibrary()
         ?.then((page) => {
@@ -325,14 +339,14 @@ export function Skills({
 
   async function switchSkill(row: SkillRow, on: boolean) {
     await runRowAction(async () => {
-      setRows((await setSkillOn(row.name, on)).rows);
+      setPage(await setSkillOn(row.name, on));
       clear();
     });
   }
 
   async function archiveRow(row: SkillRow) {
     await runRowAction(async () => {
-      setRows((await archiveSkill(row.name)).rows);
+      setPage(await archiveSkill(row.name));
       setEdit((open) => (open?.name === row.name ? null : open));
       ok(`Archived ${row.name}. Restore anytime — the files stay.`);
     });
@@ -340,58 +354,70 @@ export function Skills({
 
   async function restoreRow(row: SkillRow) {
     await runRowAction(async () => {
-      setRows((await restoreSkill(row.name)).rows);
+      setPage(await restoreSkill(row.name));
       ok(`Restored ${row.name}.`);
     });
   }
 
   async function removeChatRow(row: SkillRow) {
     await runRowAction(async () => {
-      setRows((await removeChatSkill(row.name)).rows);
+      setPage(await removeChatSkill(row.name));
       ok(`Removed ${row.name}. Restore it below anytime.`);
     });
   }
 
   async function restoreChatRow(row: SkillRow) {
     await runRowAction(async () => {
-      setRows((await restoreChatSkill(row.name)).rows);
+      setPage(await restoreChatSkill(row.name));
       ok(`Restored ${row.name}.`);
     });
   }
 
   async function pinRow(row: SkillRow, pinned: boolean) {
     await runRowAction(async () => {
-      setRows((await setSkillPinned(row.name, pinned)).rows);
+      setPage(await setSkillPinned(row.name, pinned));
       clear();
     });
   }
 
   async function lockRow(row: SkillRow, locked: boolean) {
     await runRowAction(async () => {
-      setRows((await setSkillLocked(row.name, locked)).rows);
+      setPage(await setSkillLocked(row.name, locked));
       clear();
     });
   }
 
   async function flipCurator(enabled: boolean) {
     await runRowAction(async () => {
-      setRows((await setSkillCuratorEnabled(enabled)).rows);
+      setPage(await setSkillCuratorEnabled(enabled));
       ok(enabled ? "Skill curator on." : "Skill curator off.");
     });
   }
 
+  async function whileSaving(fn: () => Promise<void>) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await fn();
+    } catch (err) {
+      fail(err);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
   async function saveNew(event: FormEvent) {
     event.preventDefault();
-    try {
-      setRows((await createSkill(newName, newWhat)).rows);
+    await whileSaving(async () => {
+      setPage(await createSkill(newName, newWhat));
       setMaking(false);
       setNewName("");
       setNewWhat("");
       await loadLibrary();
       clear();
-    } catch (err) {
-      fail(err);
-    }
+    });
   }
 
   async function startEdit(row: SkillRow) {
@@ -406,16 +432,27 @@ export function Skills({
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
     if (!edit) return;
-    try {
-      setRows(
-        (await editSkill(edit.name, edit.description, edit.trigger, edit.instructions))
-          .rows,
-      );
+    await whileSaving(async () => {
+      setPage(await editSkill(edit.name, edit.description, edit.trigger, edit.instructions));
       setEdit(null);
       clear();
-    } catch (err) {
-      fail(err);
-    }
+    });
+  }
+
+  /** Close the open Edit form and put focus back on that row's Edit button. */
+  function closeEdit(from: HTMLElement) {
+    const rowEl = from.closest("li");
+    setEdit(null);
+    requestAnimationFrame(() =>
+      Array.from(rowEl?.querySelectorAll("button") ?? [])
+        .find((b) => b.textContent?.trim() === "Edit")
+        ?.focus(),
+    );
+  }
+
+  function retryLibrary() {
+    setLibFailed(false);
+    void loadLibrary();
   }
 
   async function runHubSearch(event: FormEvent) {
@@ -439,7 +476,7 @@ export function Skills({
     setInstalling(`hub:${hit.source}:${hit.id}`);
     try {
       const done = await installSkillsHub(hit);
-      setRows(done.page.rows);
+      setPage(done.page);
       await loadLibrary();
       setHubHits((prev) =>
         prev ? prev.filter((row) => !(row.source === hit.source && row.id === hit.id)) : prev,
@@ -459,7 +496,7 @@ export function Skills({
     setInstalling(`item:${item.id}`);
     try {
       const done = await installLibrarySkill(item.id);
-      setRows(done.page.rows);
+      setPage(done.page);
       setLibrary(done.library);
       ok(done.note);
     } catch (err) {
@@ -476,7 +513,7 @@ export function Skills({
     setInstalling(`pack:${packId}`);
     try {
       const done = await installLibraryPack(packId);
-      setRows(done.page.rows);
+      setPage(done.page);
       setLibrary(done.library);
       await loadStore();
       ok(done.note);
@@ -494,7 +531,7 @@ export function Skills({
     setStoreActing(`install:${item.id}`);
     try {
       const done = await installStoreItem(item.id);
-      setRows(done.page.rows);
+      setPage(done.page);
       setLibrary(done.library);
       setStore(done.store);
       ok(done.note);
@@ -512,7 +549,7 @@ export function Skills({
     setStoreActing(`rollback:${item.id}`);
     try {
       const done = await rollbackStoreItem(item.id);
-      setRows(done.page.rows);
+      setPage(done.page);
       setLibrary(done.library);
       setStore(done.store);
       ok(done.note);
@@ -530,7 +567,7 @@ export function Skills({
     setStoreActing(`remove:${item.id}`);
     try {
       const done = await removeStoreItem(item.id);
-      setRows(done.page.rows);
+      setPage(done.page);
       setLibrary(done.library);
       setStore(done.store);
       ok(done.note);
@@ -549,8 +586,7 @@ export function Skills({
   const storeItems = store
     ? filterStoreItems(store.items, storeCategory, storeTier, storeKind, storeQuery)
     : [];
-  const curatorOn =
-    rows?.some((r) => r.source === "cabin" && r.curatorEnabled) ?? true;
+  const curatorOn = page?.curatorEnabled ?? true;
   const archivedShown = shown.filter((r) => r.source === "cabin" && r.archived);
   const removedChatShown = shown.filter((r) => r.source === "chat" && r.removed);
   const activeShown = shown.filter(
@@ -623,9 +659,9 @@ export function Skills({
           <div className="card-buttons">
             <button
               type="submit"
-              disabled={!newName.trim() || !newWhat.trim()}
+              disabled={saving || !newName.trim() || !newWhat.trim()}
             >
-              Save skill
+              {saving ? "Saving…" : "Save skill"}
             </button>
             <button
               type="button"
@@ -703,7 +739,7 @@ export function Skills({
                       row.source !== "chat" && (
                       <Toggle
                         checked={row.on}
-                        disabled={Boolean(row.quarantined)}
+                        disabled={acting || Boolean(row.quarantined)}
                         onChange={(on) => void switchSkill(row, on)}
                       >
                         Chat can use it
@@ -716,12 +752,14 @@ export function Skills({
                       <>
                         <Toggle
                           checked={!!row.pinned}
+                          disabled={acting}
                           onChange={(on) => void pinRow(row, on)}
                         >
                           Pin
                         </Toggle>
                         <Toggle
                           checked={!!row.locked}
+                          disabled={acting}
                           onChange={(on) => void lockRow(row, on)}
                         >
                           Lock
@@ -738,6 +776,7 @@ export function Skills({
                         <button
                           type="button"
                           className="quiet"
+                          disabled={acting}
                           onClick={() => void removeChatRow(row)}
                         >
                           Remove
@@ -756,6 +795,7 @@ export function Skills({
                         <button
                           type="button"
                           className="quiet"
+                          disabled={acting}
                           onClick={() => void archiveRow(row)}
                         >
                           Archive
@@ -772,7 +812,7 @@ export function Skills({
                         </button>
                       )}
                     </div>
-                    {edit?.name === row.name && (
+                    {row.source === "cabin" && edit?.name === row.name && (
                       <form
                         className="skill-edit"
                         aria-label={`Edit ${row.name}`}
@@ -780,18 +820,13 @@ export function Skills({
                         onKeyDown={(event) => {
                           if (event.key === "Escape") {
                             event.stopPropagation();
-                            const rowEl = event.currentTarget.parentElement;
-                            setEdit(null);
-                            requestAnimationFrame(() =>
-                              Array.from(rowEl?.querySelectorAll("button") ?? [])
-                                .find((b) => b.textContent?.trim() === "Edit")
-                                ?.focus(),
-                            );
+                            closeEdit(event.currentTarget);
                           }
                         }}
                       >
                         <Field
                           title="What it does"
+                          inputRef={editFirstRef}
                           value={edit.description}
                           onChange={(value) =>
                             setEdit({ ...edit, description: value })
@@ -817,11 +852,13 @@ export function Skills({
                           lines={6}
                         />
                         <div className="card-buttons">
-                          <button type="submit">Save changes</button>
+                          <button type="submit" disabled={saving}>
+                            {saving ? "Saving…" : "Save changes"}
+                          </button>
                           <button
                             type="button"
                             className="quiet"
-                            onClick={() => setEdit(null)}
+                            onClick={(event) => closeEdit(event.currentTarget)}
                           >
                             Cancel
                           </button>
@@ -849,7 +886,7 @@ export function Skills({
                     <div className="card-status">{row.description}</div>
                   )}
                   <div className="card-buttons">
-                    <button type="button" onClick={() => void restoreChatRow(row)}>
+                    <button type="button" disabled={acting} onClick={() => void restoreChatRow(row)}>
                       Restore
                     </button>
                   </div>
@@ -874,7 +911,7 @@ export function Skills({
                   )}
                   <div className="card-status">{skillCuratorStats(row)}</div>
                   <div className="card-buttons">
-                    <button type="button" onClick={() => void restoreRow(row)}>
+                    <button type="button" disabled={acting} onClick={() => void restoreRow(row)}>
                       Restore
                     </button>
                   </div>
@@ -1130,8 +1167,18 @@ export function Skills({
           </button>
           {addOpen && (
             <>
+              {!library && !libFailed && (
+                <p className="empty" aria-busy="true">
+                  {SKILLS_LIBRARY_LOADING}
+                </p>
+              )}
               {!library && libFailed && (
-                <p className="note">{SKILLS_LIBRARY_FAILED}</p>
+                <div className="skills-empty-state">
+                  <p className="note">{SKILLS_LIBRARY_FAILED}</p>
+                  <button type="button" className="quiet" onClick={retryLibrary}>
+                    Try again
+                  </button>
+                </div>
               )}
               {library && library.items.length > 0 && (
                 <section className="skill-group" aria-label="Skills Library">
@@ -1324,7 +1371,11 @@ export function Skills({
               <div className="skill-group" aria-label="Skill curator">
                 <h3>Skill curator</h3>
                 <p className="note">{SKILL_CURATOR_NOTE}</p>
-                <Toggle checked={curatorOn} onChange={(on) => void flipCurator(on)}>
+                <Toggle
+                  checked={curatorOn}
+                  disabled={acting}
+                  onChange={(on) => void flipCurator(on)}
+                >
                   Curator on
                 </Toggle>
               </div>

@@ -149,7 +149,7 @@ impl UseCase {
 
 /// The most standard (chat) models the catalog lists. Specialty kinds don't
 /// count.
-pub const STANDARD_MODEL_CAP: usize = 26;
+pub const STANDARD_MODEL_CAP: usize = 12;
 
 /// Who removed the model's refusals, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +272,21 @@ pub struct LocalModel {
     pub skills: crate::local_skills::Skills,
     /// What the catalog knows of it before it runs here.
     pub profile: LocalProfile,
+    /// Task tags this model fits (`chat`, `code`, `reasoning`, …).
+    pub best_for: &'static [&'static str],
+    /// Task tags to avoid when a better fit is available.
+    pub avoid_for: &'static [&'static str],
+    /// Relative speed band: `instant`, `fast`, `standard`, or `slow`.
+    pub speed_tier: Option<&'static str>,
+    /// How far local capacity goes for the capability (0–100).
+    pub cost_efficiency: Option<u8>,
+    /// Prior that tool calls land correctly (0–100).
+    pub tool_reliability: Option<u8>,
+    /// Concise routing rationale for the scorer and hybrid.
+    pub why: Option<&'static str>,
+    /// Dedicated uncensored route target for refusal-prone asks (subset of
+    /// abliterated catalog rows — not every chat model).
+    pub uncensored: bool,
     /// Optional vetted chat template file under `data/templates/`.
     pub template_file: Option<&'static str>,
     /// Expected lowercase hex SHA-256 of `template_file`.
@@ -404,6 +419,21 @@ struct CatalogRow {
     tok_s_tier: TierSpeeds,
     #[serde(default)]
     gaming_safe: bool,
+    #[serde(default)]
+    best_for: Vec<String>,
+    #[serde(default)]
+    avoid_for: Vec<String>,
+    #[serde(default)]
+    speed_tier: Option<String>,
+    #[serde(default)]
+    cost_efficiency: Option<u8>,
+    #[serde(default)]
+    tool_reliability: Option<u8>,
+    #[serde(default)]
+    why: Option<String>,
+    /// Explicit route tag; only a dedicated subset sets this true.
+    #[serde(default)]
+    uncensored: bool,
     #[serde(default)]
     parts: Vec<PartRow>,
     #[serde(default)]
@@ -652,6 +682,23 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
                 tok_s_tier: r.tok_s_tier,
                 gaming_safe: r.gaming_safe,
             },
+            best_for: r
+                .best_for
+                .into_iter()
+                .map(leak)
+                .collect::<Vec<_>>()
+                .leak(),
+            avoid_for: r
+                .avoid_for
+                .into_iter()
+                .map(leak)
+                .collect::<Vec<_>>()
+                .leak(),
+            speed_tier: r.speed_tier.filter(|s| !s.trim().is_empty()).map(leak),
+            cost_efficiency: r.cost_efficiency,
+            tool_reliability: r.tool_reliability,
+            why: r.why.filter(|s| !s.trim().is_empty()).map(leak),
+            uncensored: r.uncensored,
             parts,
             skills: r.skills,
             template_file,
@@ -797,6 +844,7 @@ const OFFICIAL_PUBLISHERS: &[&str] = &[
     "ggml-org",
     "google",
     "meta-llama",
+    "meta-models",
     "mistralai",
     "nvidia",
     "microsoft",
@@ -966,6 +1014,7 @@ pub const TRUSTED_UPLOADERS: &[&str] = &[
     "TrevorJS",
     "ggml-org",
     "IsValorum",
+    "meta-models",
 ];
 
 /// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
@@ -1197,9 +1246,14 @@ mod tests {
 
     #[test]
     fn every_catalog_chat_model_counts_as_uncensored() {
-        for m in standard_models() {
+        // Official publisher stock (Meta Muse Glimmer 1.5) keeps safety
+        // training; every other standard chat row is an uncensored build.
+        for m in standard_models().filter(|m| !is_official_build(m)) {
             assert!(file_is_uncensored(m.file), "{}", m.id);
         }
+        assert!(is_official_build(
+            model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap()
+        ));
     }
 
     #[test]
@@ -1240,10 +1294,43 @@ mod tests {
                     m.id
                 );
             }
+            assert!(
+                !m.best_for.is_empty() && m.why.is_some(),
+                "{}: selection metadata required",
+                m.id
+            );
+            assert!(
+                matches!(
+                    m.speed_tier,
+                    Some("instant" | "fast" | "standard" | "slow")
+                ),
+                "{}: speed_tier {:?}",
+                m.id,
+                m.speed_tier
+            );
         }
         assert!(
             standard_models().any(|m| m.profile.gaming_safe && !m.optional),
             "a game always has a recommended model to swap to"
+        );
+        // Dedicated uncensored route subset: tagged, and never every chat/big row.
+        let chat_rows: Vec<_> = local_models().iter().filter(|m| m.is_chat()).collect();
+        let tagged: Vec<_> = chat_rows.iter().copied().filter(|m| m.uncensored).collect();
+        assert!(
+            !tagged.is_empty() && tagged.len() < chat_rows.len(),
+            "uncensored route tag must be a dedicated subset, got {} of {}",
+            tagged.len(),
+            chat_rows.len()
+        );
+        assert!(
+            tagged.iter().all(|m| m.abliterated.is_some()),
+            "uncensored route targets must be abliterated builds"
+        );
+        assert!(
+            !chat_rows
+                .iter()
+                .any(|m| m.uncensored && use_case(m.id) == UseCase::Coding),
+            "coding specialists are not uncensored route targets"
         );
         assert_eq!(
             model_by_id("gemma-4-e2b-it-abliterated-q4_k").map(|m| m.tools()),
@@ -1252,10 +1339,13 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_stays_inside_26_standard_chat_models_and_checks_big_rows() {
+    fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 59, "catalog parsed");
+        assert_eq!(all.len(), 30, "catalog parsed");
+        // Literal floor: count() == CAP alone would pass for any matching pair.
+        assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
+        assert_eq!(chat.len(), 12, "exactly twelve standard chat models");
         assert_eq!(
             chat.len(),
             STANDARD_MODEL_CAP,
@@ -1264,12 +1354,13 @@ mod tests {
         // Every model that writes replies (`chat`, `big`, `drafter`) is
         // uncensored (abliterated, or Heretic's refusal-direction removal); a
         // speech or image model only reads or draws, so it has no refusals to
-        // remove. The one exception is the publisher's own Qwen4 builds and
-        // draft heads, offered beside the unrestricted community build.
+        // remove. Exceptions: the publisher's own Qwen4 draft heads kept for
+        // the AtomicChat Uncensored chat row, and Meta's official Muse
+        // Glimmer 1.5 chat + DFlash rows.
         const OFFICIAL_STOCK: &[&str] = &[
-            "qwen4-35b-a3b-q8_0",
-            "qwen4-35b-a3b-q4_k_m",
             "qwen4-35b-a3b-mtp",
+            "muse-glimmer-1.5-30b-q4_k",
+            "muse-glimmer-1.5-30b-dflash",
         ];
         for m in all.iter().filter(|m| {
             matches!(
@@ -1282,7 +1373,12 @@ mod tests {
             assert!(!m.badges.contains(&"vision"), "{}", m.id);
             if OFFICIAL_STOCK.contains(&m.id) {
                 assert!(m.abliterated.is_none(), "{}", m.id);
-                assert_eq!(m.uploader, Some("ggml-org"), "{}", m.id);
+                let want = if m.id.starts_with("muse-glimmer") {
+                    "meta-models"
+                } else {
+                    "ggml-org"
+                };
+                assert_eq!(m.uploader, Some(want), "{}", m.id);
                 continue;
             }
             let a = m
@@ -1339,17 +1435,16 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 7);
+        assert_eq!(projectors.len(), 4);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
-            // Qwen4's repos ship the projector as `mmproj-Qwen4-35B-A3B-Q8_0.gguf`.
-            let remote = if v.id.starts_with("qwen4-35b-a3b-") {
-                "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+            // Gemma repos share `mmproj-model-bf16.gguf`; Muse ships its own name.
+            if v.id.starts_with("gemma-") {
+                assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
             } else {
-                "mmproj-model-bf16.gguf"
-            };
-            assert_eq!(v.remote_name(), remote, "{}", v.id);
+                assert_eq!(v.remote_name(), v.file, "{}", v.id);
+            }
             // Every folder scan skips a file led by `mmproj`.
             assert!(v.file.starts_with("mmproj-"), "{}", v.file);
         }
@@ -1415,43 +1510,53 @@ mod tests {
             model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").map(|m| m.ctx_default),
             Some(32_768)
         );
-        let fit = model_by_id("qwen3.6-35b-a3b-abliterated-q2_k").unwrap();
-        assert_eq!(fit.ctx_default, 65_536);
-        assert_eq!(fit.run_mb, 14_513);
-        assert!(fit.run_mb <= 16_384, "the 16 GB build must fit in 16 GB");
+        // AC-3: Muse 1.5 (official Meta GGUF) and Hermes stay in the catalog.
+        let muse = model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap();
+        assert_eq!(muse.kind, ModelKind::Chat);
         assert_eq!(
-            fit.sha256,
-            "85f446fff19406aa81bd8333433fa11921038ba1b80523c2432d82623b73fb73"
+            muse.sha256,
+            "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
         );
-        assert_eq!(use_case(fit.id), UseCase::Coding);
-        let heads = model_by_id("qwen3.6-35b-a3b-mtp").unwrap();
+        assert_eq!(muse.download_mb, 14_959);
+        assert_eq!(muse.drafter, Some("muse-glimmer-1.5-30b-dflash"));
+        assert_eq!(muse.projector, Some("muse-glimmer-1.5-30b-mmproj"));
+        assert_eq!(muse.uploader, Some("meta-models"));
+        assert!(muse.abliterated.is_none());
+        assert_eq!(use_case(muse.id), UseCase::GeneralChat);
+        let dflash = model_by_id("muse-glimmer-1.5-30b-dflash").unwrap();
+        assert_eq!(dflash.kind, ModelKind::Drafter);
+        assert_eq!(
+            dflash.sha256,
+            "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+        );
+        assert_eq!(dflash.download_mb, 1_796);
+        let mmproj = model_by_id("muse-glimmer-1.5-30b-mmproj").unwrap();
+        assert_eq!(mmproj.kind, ModelKind::VisionProjector);
+        assert_eq!(
+            mmproj.sha256,
+            "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+        );
+        assert_eq!(mmproj.download_mb, 1_587);
+        let hermes43 = model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs").unwrap();
+        assert_eq!(hermes43.kind, ModelKind::Chat);
+        assert_eq!(
+            hermes43.sha256,
+            "1da8dbcb7855a2bfdd3050fd6ace24b37c394e31f79d068d35064a67110abd77"
+        );
+        assert_eq!(use_case(hermes43.id), UseCase::Reasoning);
+        let heads = model_by_id("qwen4-35b-a3b-mtp").unwrap();
         assert_eq!(heads.kind, ModelKind::Drafter);
         assert_eq!(
-            heads.sha256,
-            "623351aeccfb9a26991ea6a7f0d24ef993a975fb2a508e4d95d3be1f72bf58da"
-        );
-        assert_eq!(
-            model_by_id("qwen3.6-35b-a3b-heretic-q4_k_m").and_then(|m| m.drafter),
+            model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").and_then(|m| m.drafter),
             Some(heads.id)
         );
         assert_eq!(
-            model_by_id("qwen2.5-coder-7b-heretic-q4_k_m")
-                .map(|m| { (m.tier, m.sha256, use_case(m.id), m.badges, m.skills.code) }),
-            Some((
-                "T2",
-                "8053aeda222ba79e865a6eddd268332fd4e4dbe406371318d6df1f9beae9502b",
-                UseCase::GeneralChat,
-                &[][..],
-                42,
-            ))
-        );
-        assert_eq!(
-            model_by_id("openai-gpt-oss-20b-heretic-mxfp4_moe").map(|m| (
+            model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").map(|m| (
                 m.tier,
                 use_case(m.id),
                 m.abliterated.map(|a| a.method)
             )),
-            Some(("T3", UseCase::Coding, Some("heretic")))
+            Some(("T2", UseCase::GeneralChat, Some("heretic")))
         );
         let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();
         assert_eq!(video.kind, ModelKind::Image);
@@ -1471,19 +1576,24 @@ mod tests {
             FileCheck::Sha256("e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156")
         );
         assert_eq!(
-            use_case("gemma-4-12b-it-abliterated-q4_k"),
+            use_case("gemma-4-26b-a4b-it-abliterated-q4_k"),
             UseCase::GeneralChat
         );
         assert_eq!(
-            use_case("gemma-4-12b-it-abliterated-mmproj"),
+            use_case("gemma-4-26b-a4b-it-abliterated-mmproj"),
             UseCase::Vision
         );
         assert_eq!(use_case("z-image-turbo-q4_k"), UseCase::ImageGen);
         assert_eq!(use_case("parakeet-tdt-0.6b-v3-int8"), UseCase::Voice);
         assert_eq!(
-            use_case("deepseek-r1-0528-qwen3-8b-heretic-q4_k_m"),
+            use_case("mistral-ministral3-14b-reasoning-heretic-q4_k_m"),
             UseCase::Reasoning
         );
+        // CUT rows stay out of the curated catalog.
+        assert!(model_by_id("gpt-oss-120b-heretic-v2-mxfp4").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
+        assert!(model_by_id("gemma-4-31b-it-abliterated-q4_k").is_none());
+        assert!(model_by_id("gemma-4-12b-it-abliterated-q4_k").is_none());
     }
 
     #[test]
@@ -1606,7 +1716,7 @@ bytes = 9
         let pick = |h: &Hardware| suggest_for(h, CpuSimd::Avx2).map(|m| m.name);
         assert_eq!(
             pick(&hw("NVIDIA GeForce RTX 4070", 12_282, 32_768, 225_000)),
-            Some("Gemma 4 12B")
+            Some("Gemma 4 E4B")
         );
         assert_eq!(pick(&hw("", 0, 16_384, 7_105)), Some("Gemma 4 E4B"));
         // 1 MB short of the E4B's download plus headroom.
@@ -1734,14 +1844,14 @@ bytes = 9
     }
 
     #[test]
-    fn big_rows_stay_outside_the_standard_26_model_cap() {
+    fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 14);
+        assert_eq!(v_base, 18);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
-            "standard chat models stay within the 26-model cap"
+            "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 6);
+        assert_eq!(big_models_in(&catalog).count(), 1);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -1757,9 +1867,9 @@ bytes = 9
         combined.extend(big);
         assert!(
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
-            "standard chat models stay within the 26-model cap"
+            "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 8);
+        assert_eq!(big_models_in(&combined).count(), 3);
     }
 
     #[test]
@@ -1811,13 +1921,8 @@ bytes = 3221225472
     fn new_rows_must_use_trusted_uploaders() {
         const GRANDFATHERED: &[&str] = &[
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
-            "zai-glm4.7-flash-30b-a3b-heretic-q4_k_m",
-            "qwen3.8-27b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
             "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
-            "mistral-ministral3-3b-reasoning-heretic-q4_k_m",
-            "qwen3.6-35b-a3b-mtp",
-            "qwen3.5-0.8b-heretic-drafter-q4_k_m",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
             "kokoro-82m-multi-lang-v1_0",
@@ -1837,7 +1942,7 @@ bytes = 3221225472
         );
 
         let mut bad = local_models().to_vec();
-        let mut spoofed = *model_by_id("qwen3.8-27b-heretic-q4_k_m").unwrap();
+        let mut spoofed = *model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap();
         spoofed.id = "bad-new-big-row";
         spoofed.kind = ModelKind::Big;
         spoofed.repo = "Meta-muse/bad-model-GGUF";
@@ -1899,35 +2004,15 @@ place = "disk"
 
     #[test]
     fn s6_big_catalog_rows_pin_shards_build_and_trusted_uploaders() {
-        // AC-1: Qwen3.8-Flash-Next abliterated row pins min_llama_build = 12_233,
-        // exact 3-shard AtomicChat split, and exactly one `place = "disk"` shard.
-        let flash = model_by_id("qwen3.8-flash-next-abliterated-iq4_xs")
-            .expect("qwen3.8-flash-next row present");
-        assert_eq!(flash.kind, ModelKind::Big);
-        assert_eq!(flash.min_llama_build, Some(12_233));
-        assert_eq!(flash.shards.len(), 3);
-        assert_eq!(
-            flash
-                .shards
-                .iter()
-                .filter(|s| s.place == ShardPlace::Disk)
-                .count(),
-            1
-        );
-        assert_eq!(
-            flash.disk_shard().map(|s| s.file),
-            Some("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00003-of-00003.gguf")
-        );
-        assert_eq!(flash.evidence, Evidence::Published);
-        assert_eq!(flash.license, "Qwen Community License 1.0");
-        assert_eq!(
-            flash.license_url,
-            Some("https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE")
-        );
+        // Flash-Next was curated out; the only Big row is Qwen4 Uncensored.
+        assert!(model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").is_none());
+        assert!(model_by_id("qwen3.5-0.8b-heretic-drafter-q4_k_m").is_none());
 
-        // AC-2: both Big rows stay outside STANDARD_MODEL_CAP (26) and pass TRUSTED_UPLOADERS.
+        // AC-2: curated Big rows stay outside STANDARD_MODEL_CAP and pass TRUSTED_UPLOADERS.
+        assert_eq!(STANDARD_MODEL_CAP, 12);
+        assert_eq!(standard_models().count(), 12);
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 6);
+        assert_eq!(big_models().count(), 1);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -1950,6 +2035,7 @@ place = "disk"
         // The uncensored Qwen4-35B-A3B is one pinned AtomicChat file, an
         // optional pool candidate that no lineup preselects.
         let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
+        assert_eq!(q4u.kind, ModelKind::Big);
         assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
         assert_eq!(
             q4u.revision,
@@ -1966,124 +2052,52 @@ place = "disk"
         assert_eq!(q4u.evidence, Evidence::Published);
         assert!(q4u.optional);
 
-        // AC-3: gpt-oss-120b heretic v2 carries published evidence, Apache-2.0, and ~64 GB mem_mb.
-        let gpt = model_by_id("gpt-oss-120b-heretic-v2-mxfp4")
-            .expect("gpt-oss-120b heretic v2 row present");
-        assert_eq!(gpt.kind, ModelKind::Big);
-        assert_eq!(gpt.evidence, Evidence::Published);
-        assert_eq!(gpt.mem_mb, Some(65_536));
-        assert_eq!(gpt.license, "Apache-2.0");
+        // AC-3: Muse 1.5 official Meta GGUF + Hermes stay in the catalog.
         assert_eq!(
-            gpt.license_url,
-            Some("https://www.apache.org/licenses/LICENSE-2.0")
+            model_by_id("muse-glimmer-1.5-30b-q4_k").map(|m| m.repo),
+            Some("meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        );
+        assert!(model_by_id("muse-glimmer-30b-heretic-q4_k_m").is_none());
+        assert_eq!(
+            model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs").map(|m| m.repo),
+            Some("mradermacher/Hermes-4.3-36B-heretic-i1-GGUF")
         );
     }
 
     #[test]
-    fn qwen4_rows_pin_official_and_unrestricted_builds() {
-        let q4 = model_by_id("qwen4-35b-a3b-q4_k_m").expect("official Q4_K_M row");
-        let q8 = model_by_id("qwen4-35b-a3b-q8_0").expect("official Q8_0 row");
-        let un = model_by_id("qwen4-35b-a3b-miniplus-abliterated").expect("unrestricted row");
-        for m in [q4, q8, un] {
-            assert_eq!(m.kind, ModelKind::Big, "{}", m.id);
-            assert_eq!(m.min_llama_build, Some(12_969), "{}", m.id);
-            assert!(m.optional, "{} is offered, never picked for the user", m.id);
-            assert_eq!(m.license, "Apache-2.0", "{}", m.id);
-            assert!(m.shards.iter().all(|s| s.place == ShardPlace::Mem));
-            assert!(m.shards.iter().all(|s| s.sha256.len() == 64));
-        }
-        // The lowest acceptable quant leads; the step-up needs more room.
-        assert_eq!((q4.quant, q8.quant), ("Q4_K_M", "Q8_0"));
-        assert_eq!((q4.run_mb, q8.run_mb), (23_552, 39_680));
-        assert_eq!(q4.min_budget.unified, Some(24_576));
-        assert_eq!(q8.min_budget.unified, Some(40_960));
-        assert_eq!(total_download_mb(q4), 31_374);
-        assert_eq!(total_download_mb(q8), 46_734);
-        assert_eq!(total_download_mb(un), 25_496);
-        assert!(
-            model_by_id("qwen4-35b-a3b-q2_k").is_none(),
-            "Q2_K is not acceptable"
-        );
-        // Official builds are the publisher's own weights; the community
-        // build says so and is the only uncensored one.
-        assert_eq!(
-            (q4.uploader, q8.uploader),
-            (Some("ggml-org"), Some("ggml-org"))
-        );
-        assert!(!q4.uncensored() && !q8.uncensored());
-        assert!(!file_is_uncensored(q4.shards[0].file));
-        assert_eq!(un.uploader, Some("IsValorum"));
+    fn qwen4_uncensored_stays_and_official_stock_is_curated_out() {
+        let un = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored row");
+        assert_eq!(un.kind, ModelKind::Big);
+        assert_eq!(un.min_llama_build, Some(12_969));
+        assert!(un.optional);
+        assert_eq!(un.license, "Apache-2.0");
+        assert_eq!(un.uploader, Some("AtomicChat"));
         assert!(un.uncensored());
-        assert!(file_is_uncensored(un.shards[0].file));
-        assert!(un.badges.contains(&"community"));
-        assert!(!q4.badges.contains(&"community"));
-        assert_eq!(
-            q4.shards[1].sha256,
-            "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
-        );
-        assert_eq!(
-            un.shards[0].sha256,
-            "d1a0765317ef646c04ec6610346028574c6649511d4535c9b1d19305f817cab8"
-        );
+        assert_eq!(un.drafter, Some("qwen4-35b-a3b-mtp"));
+        assert_eq!(un.sha256.len(), 64);
+        assert!(model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-q8_0").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-miniplus-abliterated").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-mmproj").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-q2_k").is_none());
     }
 
     #[test]
-    fn qwen4_drafters_and_projectors_pair_one_to_one_with_distinct_local_files() {
-        for (chat, mtp, mmproj) in [
-            (
-                "qwen4-35b-a3b-q4_k_m",
-                "qwen4-35b-a3b-mtp",
-                "qwen4-35b-a3b-mmproj",
-            ),
-            (
-                "qwen4-35b-a3b-miniplus-abliterated",
-                "qwen4-35b-a3b-miniplus-mtp",
-                "qwen4-35b-a3b-miniplus-mmproj",
-            ),
-        ] {
-            let m = model_by_id(chat).unwrap();
-            assert_eq!((m.drafter, m.projector), (Some(mtp), Some(mmproj)));
-            let d = model_by_id(mtp).unwrap();
-            let v = model_by_id(mmproj).unwrap();
-            assert_eq!((d.kind, d.pairs_with), (ModelKind::Drafter, Some(chat)));
-            assert_eq!(
-                (v.kind, v.pairs_with),
-                (ModelKind::VisionProjector, Some(chat))
-            );
-            assert_eq!(d.remote_name(), "mtp-Qwen4-35B-A3B-Q4_0.gguf");
-            assert_eq!(v.remote_name(), "mmproj-Qwen4-35B-A3B-Q8_0.gguf");
-            assert_ne!(v.file, v.remote_name());
-            assert_eq!(d.min_llama_build, Some(12_969));
-        }
-        // Both sets share one folder, so no local file name repeats.
-        let files: Vec<&str> = ["qwen4-35b-a3b-mtp", "qwen4-35b-a3b-miniplus-mtp"]
-            .iter()
-            .chain(&["qwen4-35b-a3b-mmproj", "qwen4-35b-a3b-miniplus-mmproj"])
-            .map(|id| model_by_id(id).unwrap().file)
-            .collect();
+    fn qwen4_mtp_pairs_with_uncensored_only() {
+        let chat = "qwen4-35b-a3b-uncensored-q4_k_m";
+        let mtp = "qwen4-35b-a3b-mtp";
+        let m = model_by_id(chat).unwrap();
+        assert_eq!((m.drafter, m.projector), (Some(mtp), None));
+        let d = model_by_id(mtp).unwrap();
+        assert_eq!((d.kind, d.pairs_with), (ModelKind::Drafter, Some(chat)));
+        assert_eq!(d.remote_name(), "mtp-Qwen4-35B-A3B-Q4_0.gguf");
+        assert_eq!(d.min_llama_build, Some(12_969));
         assert_eq!(
-            files,
-            [
-                "mtp-Qwen4-35B-A3B-Q4_0.gguf",
-                "mtp-Qwen4-35B-A3B-miniplus-Q4_0.gguf",
-                "mmproj-Qwen4-35B-A3B-official-Q8_0.gguf",
-                "mmproj-Qwen4-35B-A3B-miniplus-Q8_0.gguf"
-            ]
-        );
-        // The Q8_0 step-up drafts with the official heads; no projector yet.
-        let q8 = model_by_id("qwen4-35b-a3b-q8_0").unwrap();
-        assert_eq!(
-            (q8.drafter, q8.projector),
-            (Some("qwen4-35b-a3b-mtp"), None)
-        );
-        assert_eq!(
-            model_by_id("qwen4-35b-a3b-mmproj").unwrap().sha256,
-            "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
-        );
-        assert_eq!(
-            model_by_id("qwen4-35b-a3b-mtp").unwrap().sha256,
+            d.sha256,
             "8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1"
         );
+        assert!(model_by_id("qwen4-35b-a3b-miniplus-mtp").is_none());
+        assert!(model_by_id("qwen4-35b-a3b-miniplus-mmproj").is_none());
     }
 
     #[test]
@@ -2094,9 +2108,47 @@ place = "disk"
         );
         assert_eq!(
             crate::model_download::download_url(
-                model_by_id("qwen4-35b-a3b-miniplus-mmproj").unwrap()
+                model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap()
             ),
-            "https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF/resolve/3a2f7bdf89ee1bac6d346e378c4fe89d31467ffe/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+            "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
         );
+    }
+
+    #[test]
+    fn curated_chat_and_big_ids_match_the_keep_list() {
+        assert_eq!(STANDARD_MODEL_CAP, 12);
+        const KEEP: &[&str] = &[
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "qwen3-coder-30b-a3b-heretic-q4_k_m",
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "muse-glimmer-1.5-30b-q4_k",
+            "devstral-small2-24b-abliterated-q4_k_m",
+            "nous-hermes4-14b-abliterated-q4_k_m",
+            "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "gemma-4-e4b-it-abliterated-q4_k",
+            "gemma-4-e2b-it-abliterated-q4_k",
+            "ibm-granite4.2-3b-heretic-q4_k_m",
+        ];
+        let got: Vec<&str> = local_models()
+            .iter()
+            .filter(|m| m.is_chat())
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(got, KEEP);
+        assert_eq!(
+            got.iter()
+                .filter(|id| model_by_id(id).is_some_and(|m| m.kind == ModelKind::Chat))
+                .count(),
+            12
+        );
+        for id in KEEP {
+            let m = model_by_id(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(!m.repo.is_empty(), "{id}");
+            assert!(!m.file.is_empty() || !m.shards.is_empty(), "{id}");
+            assert_eq!(m.sha256.len(), 64, "{id}");
+        }
     }
 }

@@ -29,19 +29,11 @@ import {
   type StepRow,
   type Transcript,
 } from "./api";
-import { isCodeSession } from "./features/code/codeSessionHelpers";
 import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useDismiss, useNote } from "./ui";
 import { groupOf, whenLabel, type Group } from "./when";
-
-/** Project sessions live in the Code Editor Projects tab, not here. */
-export const HISTORY_CODE_IN_EDITOR =
-  "Project sessions are in the Code tab's Projects panel, not in Chat History.";
-
-/** Opens the Code tab so project sessions can be opened there. */
-export type HistoryOpenCode = () => void;
 
 /** A search waits this long after the last key, like the cabin's History. */
 export const SEARCH_DELAY_MS = 250;
@@ -188,8 +180,8 @@ function ChatMenu({
 }
 
 /** The shell's saved chats with search. Pinned chats list first, then the
- * rest by day. Code project sessions are not listed: they live in the
- * Editor Projects tab, and chats in Recently deleted are left out. Grok
+ * rest by day; a chat with a project attached shows the project's name.
+ * Chats in Recently deleted are left out. Grok
  * CLI and cabin chats list read only below. A click opens a chat in Chat;
  * the menu pins, renames, exports or deletes it (Delete moves it to
  * Recently deleted at once, with Undo). Delete all asks twice: the first
@@ -199,12 +191,9 @@ function ChatMenu({
 export function History({
   onOpen,
   onDeleted,
-  onOpenCode,
 }: {
   onOpen: (id: string) => void;
   onDeleted: (id: string) => void;
-  /** Opens the Code tab when History points at project sessions there. */
-  onOpenCode?: HistoryOpenCode;
 }) {
   const [rows, setRows] = useState<ChatRow[] | null>(null);
   const [readOnly, setReadOnly] = useState<ReadOnlyRow[]>([]);
@@ -245,17 +234,18 @@ export function History({
     ]).then(
       ([found, trashed]) =>
         current(() => {
-          setTrash(new Set(trashed.map((tab) => tab.id)));
-          setRows(found);
+          const safeTrashed = Array.isArray(trashed) ? trashed : [];
+          setTrash(new Set(safeTrashed.map((tab) => tab.id)));
+          setRows(Array.isArray(found) ? found : []);
         }),
       (err) => current(() => fail(err)),
     );
     listReadOnlyChats(text).then(
-      (found) => current(() => setReadOnly(found)),
+      (found) => current(() => setReadOnly(Array.isArray(found) ? found : [])),
       () => current(() => setReadOnly([])),
     );
     (text ? searchSteps(text) : Promise.resolve([] as StepRow[])).then(
-      (found) => current(() => setSteps(found)),
+      (found) => current(() => setSteps(Array.isArray(found) ? found : [])),
       () => current(() => setSteps([])),
     );
   }
@@ -386,7 +376,11 @@ export function History({
       return;
     }
     try {
-      setViewing(await viewReadOnlyChat(id));
+      const transcript = await viewReadOnlyChat(id);
+      setViewing({
+        ...transcript,
+        lines: Array.isArray(transcript?.lines) ? transcript.lines : [],
+      });
       clear();
     } catch (err) {
       fail(err);
@@ -423,11 +417,23 @@ export function History({
             title={`Open ${row.title}`}
             onClick={() => onOpen(row.id)}
           >
-            <span className="card-title">{row.title}</span>
-            <span className="card-status">
-              {row.pinned ? "Pinned · " : ""}
-              {whenLabel(row.updated)}
+            <span className="card-title">
+              {row.title}
+              {row.project && (
+                <span className="badge history-project" title={`Project: ${row.project}`}>
+                  {row.project}
+                </span>
+              )}
             </span>
+            {(() => {
+              const status = [
+                row.pinned ? "Pinned" : "",
+                row.updated > 0 ? whenLabel(row.updated) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return status ? <span className="card-status">{status}</span> : null;
+            })()}
           </button>
           <ChatMenu
             title={row.title}
@@ -445,17 +451,12 @@ export function History({
 
   const all = rows ?? [];
   const live = all.filter((r) => !trash.has(r.id));
-  // Code project sessions stay in the Editor Projects tab; Chat History
-  // only lists Hangout chats (and pinned ones that are not project-bound).
-  const hangout = live.filter((r) => !isCodeSession(r));
-  const pinned = hangout.filter((r) => r.pinned);
-  const rest = hangout.filter((r) => !r.pinned);
-  const codeSessionCount = live.filter(isCodeSession).length;
+  const pinned = live.filter((r) => r.pinned);
+  const rest = live.filter((r) => !r.pinned);
   const searching = query.trim() !== "";
   const nothing =
     rows !== null &&
-    hangout.length === 0 &&
-    codeSessionCount === 0 &&
+    live.length === 0 &&
     readOnly.length === 0 &&
     steps.length === 0;
   const sourceLabel = (r: ReadOnlyRow) =>
@@ -519,23 +520,19 @@ export function History({
       {saved && <SavedCard saved={saved} onClose={() => setSaved(null)} />}
       {rows === null && !note && <p className="empty">Loading chats…</p>}
       {nothing && (
-        <p className="empty">{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>
+        <div className="empty">
+          <p>{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>
+          {searching && (
+            <button type="button" className="quiet" onClick={() => setQuery("")}>
+              Clear search
+            </button>
+          )}
+        </div>
       )}
       {pinned.length > 0 && (
         <section className="history-group" aria-label="Pinned">
           <h3>Pinned</h3>
           <ul className="rows">{pinned.map(renderRow)}</ul>
-        </section>
-      )}
-      {codeSessionCount > 0 && (
-        <section className="history-group" aria-label="Code sessions">
-          <h3>Code sessions</h3>
-          <p className="note">{HISTORY_CODE_IN_EDITOR}</p>
-          {onOpenCode && (
-            <button type="button" className="quiet" onClick={onOpenCode}>
-              Open Code
-            </button>
-          )}
         </section>
       )}
       {grouped(rest).map(([group, list]) => (

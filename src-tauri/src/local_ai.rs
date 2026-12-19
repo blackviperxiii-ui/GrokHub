@@ -276,6 +276,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 /// A preferred model keeps Keep loaded on across restarts of this process.
 pub fn apply(config: &LocalAiConfig) {
     local_autoconfig::set_overrides(config.overrides());
+    local_perf::set_ctx_override(config.manual.ctx.map(u64::from));
     let secs = config.idle_unload_secs();
     local_perf::set_idle_unload_secs(Some(secs));
     local_sidecar::set_idle_unload_secs(secs);
@@ -961,6 +962,7 @@ pub struct LocalAiView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
+    #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
 }
@@ -989,7 +991,9 @@ pub fn running(config_dir: &Path, on: bool) -> Running {
     let lines = if !on && live.model.is_none() {
         vec![RUNNING_OFF.to_string()]
     } else {
-        local_live::lines(&live)
+        let mut lines = local_live::lines(&live);
+        lines.extend(nyx_agent::route::local_pair::rows());
+        lines
     };
     Running {
         lines,
@@ -1002,10 +1006,23 @@ pub fn running(config_dir: &Path, on: bool) -> Running {
     }
 }
 
-/// Dynamic on or off, then the page again.
+/// Dynamic on or off, then the page again. Turning it on returns a manual
+/// pick to Auto so the pin cannot silently override the switch.
 pub fn set_dynamic(config_dir: &Path, on: bool) -> Result<LocalAiView, String> {
+    set_dynamic_with(config_dir, on, local_sidecar::ensure_preferred, refreshed)
+}
+
+fn set_dynamic_with(
+    config_dir: &Path,
+    on: bool,
+    ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
+    refresh: impl FnOnce(&Path) -> LocalAiView,
+) -> Result<LocalAiView, String> {
+    if on && !load(config_dir).preferred_model.trim().is_empty() {
+        return set_preferred_with(config_dir, "", ensure, refresh);
+    }
     local_task::set_dynamic(config_dir, on)?;
-    Ok(refreshed(config_dir))
+    Ok(refresh(config_dir))
 }
 
 /// Keep loaded / Let it unload, then the page again.
@@ -1409,6 +1426,7 @@ fn view_with(
         load_error,
         loading_model,
         loading_step,
+        #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
 }

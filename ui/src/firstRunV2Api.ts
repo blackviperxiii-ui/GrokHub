@@ -1,5 +1,5 @@
-/** First run v2 progress: apps, skills, local model, import, sandbox
- * note, first task and tour. Prefs live in localStorage so the shell does not
+/** First run v2 progress: apps, skills, local model, import, first task
+ * and tour. Prefs live in localStorage so the shell does not
  * need a new config file; Settings → Personal can reopen it. */
 
 export type FirstRunV2Step =
@@ -7,7 +7,6 @@ export type FirstRunV2Step =
   | "skills"
   | "local"
   | "import"
-  | "sandbox"
   | "task"
   | "tour"
   | "done";
@@ -29,7 +28,6 @@ export const FIRST_RUN_V2_ORDER: FirstRunV2Step[] = [
   "skills",
   "local",
   "import",
-  "sandbox",
   "tour",
   "task",
   "done",
@@ -40,7 +38,6 @@ export const FIRST_RUN_V2_LABELS: Record<FirstRunV2Step, string> = {
   skills: "Skills",
   local: "Local AI",
   import: "Import",
-  sandbox: "Sandbox",
   task: "First task",
   tour: "Tour",
   done: "Done",

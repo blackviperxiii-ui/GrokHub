@@ -42,8 +42,10 @@ pub mod longmem;
 pub mod memory_index;
 pub mod metrics;
 pub mod naturalness;
+pub mod orchestrator;
 pub mod paired;
 pub mod recall_set;
+pub mod regression_fixture;
 pub mod skills;
 pub mod sycophancy;
 pub mod turn_endings;
@@ -1341,6 +1343,9 @@ impl ModelClient for Scripted {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
+        if crate::judge::is_judge_request(req) {
+            return Ok(text_turn(&crate::judge::passing_verdict(req)));
+        }
         let n = self.n.fetch_add(1, Ordering::SeqCst);
         if matches!(self.kind, Kind::Compact) && is_summary(req) {
             return Ok(text_turn("<summary>kept the plan</summary>"));

@@ -159,8 +159,7 @@ export interface ReplyChipData {
 /** One decision waiting in the decision inbox (Order 733). */
 export interface Decision {
   id: string;
-  /** "unsent": a held send the app closed on; it never left. */
-  kind: "permission" | "elicit" | "unsent";
+  kind: "permission" | "elicit";
   /** The chat the ask belongs to. */
   chatId: string;
   what: string;
@@ -170,9 +169,19 @@ export interface Decision {
 export interface TodoWire {
   id: string;
   content: string;
+  /** pending, in_progress, waiting_user, waiting_external, completed, cancelled or failed. */
   status: string;
   how?: string;
   source?: string;
+  /** The work order's goal, on a row a helper works. */
+  order?: string;
+  /** The helper's task id. */
+  worker?: string;
+  model?: string;
+  rung?: number;
+  findings?: string[];
+  decisions?: string[];
+  verification?: { checks?: string[]; verdict: string };
 }
 
 export type ChatEvent =
@@ -206,7 +215,7 @@ export type ChatEvent =
   /** A permission card answered away from the page, such as Deny on its notification. */
   | { kind: "answered"; id: string; answer: Answer }
   | { kind: "error"; message: string }
-  | { kind: "done"; stop: string }
+  | { kind: "done"; stop: string; worked?: boolean }
   | { kind: "plan"; text: string }
   /** A report written into the chat after its reply ended, such as a screen
    * recording's. It comes as a helper event and is saved with the chat. */
@@ -292,15 +301,6 @@ export type ChatEvent =
       paths: string[];
       replacedText?: string;
     }
-  /** Undo-send hold on an approved send: the bar counts `seconds` down
-   * while it is holding, then reads sent, undone or stopped. */
-  | {
-      kind: "sendHold";
-      id: string;
-      label: string;
-      state: "holding" | "sent" | "undone" | "stopped";
-      seconds: number;
-    }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
@@ -309,6 +309,12 @@ export type ChatEvent =
       bestLocal: string;
       reason: string;
       cloudModel?: string | null;
+      prompt: string;
+    }
+  /** Long-reasoning turn with both online and offline options and no saved preference. */
+  | {
+      kind: "reasoningWhereConfirm";
+      id: string;
       prompt: string;
     }
   | {
@@ -474,6 +480,11 @@ export function setGrokCliProxy(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_grok_cli_proxy", { on });
 }
 
+/** The local shell uses this only for completion-notice targeting. */
+export function setViewedChat(conversationId: string | null): Promise<void> {
+  return invoke<void>("set_viewed_chat", { conversationId });
+}
+
 export function setRetryRefusedLocally(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_retry_refused_locally", { on });
 }
@@ -544,6 +555,8 @@ export function toggleMessageReaction(
 
 export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
 
+export type ReasoningWhereConfirmChoice = "online" | "offline" | "cancel";
+
 export function answerHeavySkillConfirm(
   conversationId: string,
   choice: HeavySkillConfirmChoice,
@@ -553,6 +566,18 @@ export function answerHeavySkillConfirm(
     conversationId,
     choice,
     cloudModel: cloudModel ?? null,
+  });
+}
+
+export function answerReasoningWhereConfirm(
+  conversationId: string,
+  choice: ReasoningWhereConfirmChoice,
+  remember: boolean,
+): Promise<boolean> {
+  return invoke<boolean>("answer_reasoning_where_confirm", {
+    conversationId,
+    choice,
+    remember,
   });
 }
 
@@ -871,10 +896,6 @@ export function answerInbox(
   return invoke<string>("answer_inbox", { conversationId, id, kind, approve });
 }
 
-/** Undo on a held send's bar. Errs once the send has left or stopped. */
-export function undoSendHold(id: string): Promise<void> {
-  return invoke<void>("undo_send_hold", { id });
-}
 
 /** Remembers a picked reply chip, so the next waiting card ranks it higher. */
 export function replyPick(key: string): Promise<void> {
@@ -1206,6 +1227,8 @@ export interface AutomationRow {
   wait: string;
   /** Delivery · run · completion line; empty while clear. */
   lifecycle: string;
+  /** The newest run's reply, or its error, kept across restarts; null before any run. */
+  lastReply: string | null;
 }
 
 /** The local wall clock, so next-run times read in the user's own zone. */
@@ -1515,7 +1538,7 @@ export type SlashEffect =
   /** `/download <model>`: that model's download starts on this computer. */
   | { kind: "downloadModel"; id: string; name: string }
   /** `/sh <line>` or `$ <line>`: the Command page's checks on the line. */
-  | { kind: "shell"; check: CommandBoxVerdict };
+  | { kind: "shell"; check: ShellLineVerdict };
 
 export function slashHits(
   draft: string,
@@ -1969,9 +1992,14 @@ export function pulseSaved(): Promise<SavedFind[]> {
   return invoke<SavedFind[]>("pulse_saved");
 }
 
-/** Remove from saved, the one action a saved card has. Returns what is left. */
+/** Remove from saved. Returns what is left. */
 export function pulseUnsave(url: string): Promise<SavedFind[]> {
   return invoke<SavedFind[]>("pulse_unsave", { url });
+}
+
+/** Undo a recent removal without needing the original feed post. */
+export function pulseRestoreSaved(url: string): Promise<SavedFind[]> {
+  return invoke<SavedFind[]>("pulse_restore_saved", { url });
 }
 
 /** One update inside a digest card. */
@@ -1987,19 +2015,26 @@ export interface PulseChip {
   /** `pause` is Pause it on a failing automation's card: it pauses that job. */
   act: "offer" | "discuss" | "ignore" | "remind" | "pause";
   index: number;
-  /** How an offer runs: chat, live checklist, or quiet background. Empty on
-   * non-offer chips. */
-  mode?: "chat" | "live" | "background" | "";
+  /** How an offer runs: chat, live checklist, quiet background, or Downloads
+   * tidy approve-then-Recycle-Bin. Empty on non-offer chips. */
+  mode?: "chat" | "live" | "background" | "tidy" | "";
 }
 
-/** Where one step of a live fix stands. */
-export type LiveStepMark =
-  | "pending"
-  | "running"
-  | "needsOk"
-  | "done"
-  | "failed"
-  | "skipped";
+/** Exact Downloads tidy file list before a Recycle Bin move. */
+export interface PulseTidyPreview {
+  label: string;
+  names: string[];
+  paths: string[];
+}
+
+/** Result of a native Downloads tidy move. */
+export interface PulseTidyDone {
+  moved: number;
+  note: string;
+}
+
+/** Where one step of a live fix stands: the person ticked it, or not yet. */
+export type LiveStepMark = "pending" | "done";
 
 /** One line of a live fix checklist. */
 export interface LiveStep {
@@ -2014,11 +2049,9 @@ export interface LiveView {
   title: string;
   summary: string;
   steps: LiveStep[];
-  phase: "ready" | "running" | "awaiting" | "done" | "stopped";
+  /** "done" once every row is ticked. */
+  phase: "ready" | "done";
   result: string | null;
-  canUndo: boolean;
-  primary: string | null;
-  stop: string | null;
 }
 
 /** What a card puts in the chat: its own conversation and the words for the
@@ -2186,9 +2219,20 @@ export function pulseDiscuss(id: string): Promise<PulseSeed> {
 }
 
 /** A card's fix chip: its words in the card's own chat. Nothing runs until sent.
- * Live offers open `pulseLiveOpen` instead. */
+ * Live offers open `pulseLiveOpen` instead. Downloads tidy uses
+ * `pulseTidyPreview` / `pulseTidyMove`. */
 export function pulseOffer(id: string, index: number): Promise<PulseSeed> {
   return invoke<PulseSeed>("pulse_offer", { id, index });
+}
+
+/** Exact Downloads tidy file list for the approve dialog. Nothing is moved. */
+export function pulseTidyPreview(id: string, index: number): Promise<PulseTidyPreview> {
+  return invoke<PulseTidyPreview>("pulse_tidy_preview", { id, index });
+}
+
+/** After approval: move listed Downloads files via native Recycle Bin. */
+export function pulseTidyMove(id: string, index: number): Promise<PulseTidyDone> {
+  return invoke<PulseTidyDone>("pulse_tidy_move", { id, index });
 }
 
 /** Open a Live offer's checklist dialog. */
@@ -2200,21 +2244,15 @@ export function pulseLiveCurrent(): Promise<LiveView | null> {
   return invoke<LiveView | null>("pulse_live_current");
 }
 
-/** Start the checklist, or Allow the step waiting for an OK. */
-export function pulseLiveAllow(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_allow");
+/** Tick (or untick) one row of the live checklist. */
+export function pulseLiveTick(index: number, done: boolean): Promise<LiveView> {
+  return invoke<LiveView>("pulse_live_tick", { index, done });
 }
 
-export function pulseLiveDeny(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_deny");
-}
-
-export function pulseLiveStop(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_stop");
-}
-
-export function pulseLiveUndo(): Promise<LiveView> {
-  return invoke<LiveView>("pulse_live_undo");
+/** Ask Nyx Agent to help: the live fix's words in the card's own chat.
+ * Nothing runs until sent. */
+export function pulseLiveAsk(): Promise<PulseSeed> {
+  return invoke<PulseSeed>("pulse_live_ask");
 }
 
 export function pulseLiveClose(): Promise<void> {
@@ -2398,6 +2436,8 @@ export interface JournalQuestion {
   chosen: string | null;
   /** The chat its mission runs in. */
   mission: string | null;
+  /** Its Workboard card; null when it has none, or the card was deleted or archived. */
+  boardId: string | null;
 }
 
 export interface JournalPage {
@@ -2408,6 +2448,7 @@ export interface JournalPage {
 export type JournalAct =
   | { kind: "addOption"; label: string }
   | { kind: "lean"; optionId: string }
+  | { kind: "removeOption"; optionId: string }
   | { kind: "defer" }
   | { kind: "abandon" }
   | { kind: "reopen" }
@@ -2432,75 +2473,15 @@ export function journalAct(id: string, act: JournalAct): Promise<JournalPage> {
   return invoke<JournalPage>("journal_act", { id, act });
 }
 
+export function journalToBoard(id: string): Promise<JournalPage> {
+  return invoke<JournalPage>("journal_to_board", { id });
+}
+
 export function journalToMission(
   id: string,
   conversationId: string,
 ): Promise<JournalMission> {
   return invoke<JournalMission>("journal_to_mission", { id, conversationId });
-}
-
-/** One meeting transcript line (src-tauri/src/meetings.rs). */
-export interface MeetingLine {
-  id: string;
-  atMs: number;
-  kind: string;
-  speaker: string;
-  text: string;
-}
-
-export interface MeetingActionItem {
-  owner: string;
-  action: string;
-  due: string;
-  sourceQuote: string;
-}
-
-export interface MeetingRow {
-  id: string;
-  title: string;
-  status: string;
-  startedMs: number;
-  endedMs: number | null;
-  liveNotes: string;
-  transcript: MeetingLine[];
-  actionItems?: MeetingActionItem[];
-}
-
-export interface MeetingHit {
-  meetingId: string;
-  meetingTitle: string;
-  lineId: string;
-  kind: string;
-  speaker: string;
-  text: string;
-  atMs: number;
-}
-
-export interface MeetingsPage {
-  consent: { join: boolean; record: boolean; redactPii: boolean };
-  live: MeetingRow | null;
-  past: MeetingRow[];
-  hits: MeetingHit[];
-  query: string;
-}
-
-export type MeetingsAct =
-  | { kind: "setJoin"; on: boolean }
-  | { kind: "setRecord"; on: boolean }
-  | { kind: "setRedactPii"; on: boolean }
-  | { kind: "start"; title: string }
-  | { kind: "followNotes"; notes: string }
-  | { kind: "talk"; text: string }
-  | { kind: "speech"; speaker: string; text: string }
-  | { kind: "end" }
-  | { kind: "search"; query: string };
-
-export function getMeetings(query = ""): Promise<MeetingsPage> {
-  return invoke<MeetingsPage>("get_meetings", { query });
-}
-
-export function meetingsAct(act: MeetingsAct, query = ""): Promise<MeetingsPage> {
-  return invoke<MeetingsPage>("meetings_act", { act, query });
 }
 
 /** Sessions board (src-tauri/src/sessions_board.rs): conversations by rules/pins. */
@@ -2652,8 +2633,9 @@ export interface BoardCard {
   stepsText: string;
   /** When this card is due, as unix ms. Missing when it has no due time. */
   dueAt?: number | null;
-  /** The workflow attached to it; a plain card has none. */
-  workflow?: { name: string; retryMax: number };
+  /** The workflow attached to it; a plain card has none. `reset` says why
+   * later steps re-opened, until they pass again. */
+  workflow?: { name: string; retryMax: number; reset?: string };
 }
 
 export interface BoardColumn {
@@ -2824,6 +2806,11 @@ export function workflowAttach(
 /** Retry a blocked card: its failed step starts over at try 0. */
 export function workflowAdvance(id: string): Promise<WorkflowPipeline> {
   return invoke<WorkflowPipeline>("workflow_advance", { id });
+}
+
+/** Run finished step `step` again: it re-opens with no tries and must pass its check again. */
+export function workflowRedo(id: string, step: number): Promise<WorkflowPipeline> {
+  return invoke<WorkflowPipeline>("workflow_redo", { id, step });
 }
 
 /** Run the current step's check; `answer` is your yes or no to a waiting one. */
@@ -3079,6 +3066,8 @@ export interface HomeSlot {
 }
 
 export interface HomePage {
+  /** Desktop-only summary; absent from older shells. */
+  phone?: { app: string; lastDoneMs: number | null; problem: boolean } | null;
   preset: string;
   xpBar: boolean;
   slots: HomeSlot[];
@@ -3165,6 +3154,8 @@ export interface GoalCard {
   id: string;
   /** "Old School RuneScape · 99 Fishing". */
   title: string;
+  /** Editable goal words, including its game. */
+  editText?: string;
   /** "93 / 99 · 6 levels to 99". */
   detail: string;
   frac: number;
@@ -3216,6 +3207,7 @@ export interface YourWeek {
 
 export type GoalAct =
   | { act: "add"; text: string }
+  | { act: "edit"; id: string; text: string }
   | { act: "bump" | "done" | "drop" | "restore" | "track" | "notNow"; id: string };
 
 export interface GoalsSaved {
@@ -4915,7 +4907,6 @@ export interface SkillRow {
   archived?: boolean;
   /** `active` / `stale` / `archived`. */
   lifecycle?: string;
-  curatorEnabled?: boolean;
 }
 
 export interface SkillLibraryPack {
@@ -4954,6 +4945,9 @@ export interface SkillLibraryInstall {
 
 export interface SkillPage {
   rows: SkillRow[];
+  /** Curator master switch from `app.json`; the shell always sends it. Absent
+   * in older test fixtures, where the UI falls back to the default (on). */
+  curatorEnabled?: boolean;
 }
 
 export function getSkills(): Promise<SkillPage> {
@@ -5217,6 +5211,15 @@ export interface QueueTodo {
   owner?: string;
   /** Where the task stands, from its status and its helper. */
   state: TodoState;
+  /** The work order's goal, on a row a helper works. */
+  order?: string;
+  /** The helper's task id from the ledger. */
+  worker?: string;
+  model?: string;
+  rung?: number;
+  findings?: string[];
+  decisions?: string[];
+  verification?: { checks?: string[]; verdict: string };
 }
 
 /** What became of a helper's work in a worktree. */
@@ -6411,18 +6414,6 @@ export function codeProjectRules(): Promise<RepoRulesBundle> {
   return invoke<RepoRulesBundle>("code_project_rules");
 }
 
-/** The agent window shows this session: it takes the open project's folder
- * unless it has one already. Resolves with the folder it works in. */
-export function codeSessionBind(conversationId: string): Promise<string> {
-  return invoke<string>("code_session_bind", { conversationId });
-}
-
-/** Whether the session started in the agent window, so it has a lead and
- * its plan can be edited there. Ask after `codeSessionBind`. */
-export function codeSessionLead(conversationId: string): Promise<boolean> {
-  return invoke<boolean>("code_session_lead", { conversationId });
-}
-
 /** The session's saved plan, as last shown or edited; null when it has none. */
 export function codeSessionPlan(conversationId: string): Promise<string | null> {
   return invoke<string | null>("code_session_plan", { conversationId });
@@ -6531,29 +6522,11 @@ export function codeTestRun(command: string, conversationId?: string): Promise<C
   return invoke<CodeTestResult>("code_test_run", { command, conversationId: conversationId ?? null });
 }
 
-/** The Command page: the project folder's name and the lines it remembers. */
-export interface CommandBoxView {
-  project: string;
-  remembered: string[];
-}
-
-/** What the Command page does with a line: queue it to the agent now, or
- * refuse it. */
-export type CommandBoxVerdict =
+/** What Chat's `/sh` and `$ ` lines do with a line: queue it to the agent
+ * now, or refuse it. */
+export type ShellLineVerdict =
   | { verdict: "queue"; command: string; prompt: string }
   | { verdict: "blocked"; command: string; message: string };
-
-export function commandBoxView(): Promise<CommandBoxView> {
-  return invoke<CommandBoxView>("command_box_view");
-}
-
-export function commandBoxCheck(line: string): Promise<CommandBoxVerdict> {
-  return invoke<CommandBoxVerdict>("command_box_check", { line });
-}
-
-export function commandBoxForget(): Promise<CommandBoxView> {
-  return invoke<CommandBoxView>("command_box_forget");
-}
 
 export function onCodeRun(
   handler: (chunk: CodeRunChunk) => void,
@@ -6565,101 +6538,6 @@ export function onCodeRun(
  * only). Resolves to false when nothing was running. */
 export function codeRunStop(): Promise<boolean> {
   return invoke<boolean>("code_run_stop");
-}
-
-/** Code tab editor: one entry of a project folder. */
-export interface CodeFileEntry {
-  name: string;
-  /** From the project root, with `/` between parts. */
-  path: string;
-  dir: boolean;
-}
-
-export interface CodeFileListing {
-  /** The folder, from the project root (`""` for the root). */
-  path: string;
-  entries: CodeFileEntry[];
-  more: boolean;
-  /** Total entries in the folder when known from the backend. */
-  total?: number;
-}
-
-export interface CodeFileText {
-  path: string;
-  text: string;
-  /** The project folder the file was read from; a save sends it back. */
-  root: string;
-}
-
-/** One folder of the project (desktop app only). */
-export function codeFilesList(path: string, offset?: number, limit?: number): Promise<CodeFileListing> {
-  if (offset === undefined && limit === undefined) {
-    return invoke<CodeFileListing>("code_files_list", { path });
-  }
-  return invoke<CodeFileListing>("code_files_list", {
-    path,
-    ...(offset !== undefined ? { offset } : {}),
-    ...(limit !== undefined ? { limit } : {}),
-  });
-}
-
-/** The project's files for quick open, cut short when `truncated` is true. */
-export interface CodeFileWalk {
-  files: CodeFileEntry[];
-  truncated: boolean;
-}
-
-/** Every file of the project, without installed packages, build output or gitignored paths (desktop app only). */
-export function codeFilesWalk(): Promise<CodeFileWalk> {
-  return invoke<CodeFileWalk>("code_files_walk");
-}
-
-/** A text file of the project, for the editor (desktop app only). */
-export function codeFileRead(path: string): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_read", { path });
-}
-
-/** Save a text file of the project; the save goes in the activity log.
- * `root` is the project folder the file was opened from: the desktop refuses
- * the save when that is no longer the project folder. `base` is the file's
- * text the edits were made to: the desktop refuses the save when the file no
- * longer holds it. `null` saves over whatever is there. */
-export function codeFileWrite(path: string, text: string, root: string, base: string | null): Promise<CodeFileText> {
-  return invoke<CodeFileText>("code_file_write", { path, text, root, base });
-}
-
-/** Redacted terminal output, or the news that the shell ended. */
-export interface CodeTermChunk {
-  id: number;
-  text: string;
-  exited: boolean;
-}
-
-/** Start the user's shell in the project folder; resolves to the session id. */
-export function codeTermOpen(rows: number, cols: number): Promise<number> {
-  return invoke<number>("code_term_open", { rows, cols });
-}
-
-export function codeTermWrite(id: number, data: string): Promise<void> {
-  return invoke<void>("code_term_write", { id, data });
-}
-
-export function codeTermResize(
-  id: number,
-  rows: number,
-  cols: number,
-): Promise<void> {
-  return invoke<void>("code_term_resize", { id, rows, cols });
-}
-
-export function codeTermClose(): Promise<void> {
-  return invoke<void>("code_term_close");
-}
-
-export function onCodeTerm(
-  handler: (chunk: CodeTermChunk) => void,
-): Promise<UnlistenFn> {
-  return subscribe<CodeTermChunk>("code-term", handler);
 }
 
 /** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). Nothing
@@ -6766,131 +6644,6 @@ export function saveCodeShip(
   return invoke<CodeShipSettings>("save_code_ship", { ship });
 }
 
-/** Settings → Code → Secrets: this project's secret names. Values never come back to the window. */
-export interface CodeSecretList {
-  names: string[];
-}
-
-export function codeSecretList(): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_list");
-}
-
-/** Add a secret or replace its value. The value goes to the system keychain. */
-export function codeSecretSet(
-  name: string,
-  value: string,
-): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_set", { name, value });
-}
-
-/** Delete a secret. The shell refuses unless `confirmed` is true. */
-export function codeSecretDelete(
-  name: string,
-  confirmed: boolean,
-): Promise<CodeSecretList> {
-  return invoke<CodeSecretList>("code_secret_delete", { name, confirmed });
-}
-
-/** Code tab and Settings → Code: this project's deploy command. A deploy needs no confirm. */
-export interface CodeDeployPlan {
-  deployEnabled: boolean;
-  command: string;
-  /** Why a deploy can't run now, if it can't. */
-  blocked: string | null;
-}
-
-/** One project's deploy settings. Off until turned on. */
-export interface CodeDeploySettings {
-  deployEnabled: boolean;
-  command: string;
-}
-
-export function codeDeployPlan(): Promise<CodeDeployPlan> {
-  return invoke<CodeDeployPlan>("code_deploy_plan");
-}
-
-export function codeDeploySave(
-  deployEnabled: boolean,
-  command: string,
-): Promise<CodeDeploySettings> {
-  return invoke<CodeDeploySettings>("code_deploy_save", {
-    deployEnabled,
-    command,
-  });
-}
-
-/** Run the deploy, with no confirm. `command` is the text the person was shown; the shell refuses if it changed. */
-export function codeDeployRun(command: string): Promise<CodeTestResult> {
-  return invoke<CodeTestResult>("code_deploy_run", { command });
-}
-
-/** Code tab Settings panel (src-tauri/src/code_panel_cmd.rs). */
-export type CodeRiskyActionKind =
-  | "delete"
-  | "overwrite"
-  | "massEdit"
-  | "gitDiscard"
-  | "packageInstall";
-
-export type CodeBackupStrategy =
-  | "git_commit"
-  | "git_stash"
-  | "git_head_ref"
-  | "folder_copy";
-
-export interface CodePanelSettings {
-  localOnlyNonstop: boolean;
-  /** Code tab only. Separate from Settings → Privacy offline-only. */
-  codeLocalOnly: boolean;
-  backupRetentionWarn: number;
-}
-
-export interface CodeBackupEntry {
-  id: string;
-  createdAtMs: number;
-  label: string;
-  actionKind: CodeRiskyActionKind;
-  strategy: CodeBackupStrategy;
-  refValue: string;
-  branch?: string | null;
-  filesCount: number;
-  restoredAtMs?: number | null;
-}
-
-export interface CodePanelState {
-  workspace: string;
-  isRepo: boolean;
-  branch: string | null;
-  settings: CodePanelSettings;
-  backups: CodeBackupEntry[];
-  retentionWarnLimit: number;
-  retentionWarning: string | null;
-}
-
-export interface CodeBackupRestoreResult {
-  id: string;
-  summary: string;
-  restoredFiles: number;
-}
-
-export function codePanelState(): Promise<CodePanelState> {
-  return invoke<CodePanelState>("code_panel_state");
-}
-
-export function codePanelSettingsSave(
-  settings: CodePanelSettings,
-): Promise<CodePanelState> {
-  return invoke<CodePanelState>("code_panel_settings_save", { settings });
-}
-
-export function codePanelBackupRestore(
-  backupId: string,
-): Promise<CodeBackupRestoreResult> {
-  return invoke<CodeBackupRestoreResult>("code_panel_backup_restore", {
-    backupId,
-  });
-}
-
 /** One board the Code tab picker can select. */
 export interface BoardPick {
   id: string;
@@ -6986,12 +6739,6 @@ export function vstackSyncNow(): Promise<VstackStatus> {
   return invoke<VstackStatus>("vstack_sync_now");
 }
 
-export function onCodeDeployRun(
-  handler: (chunk: CodeRunChunk) => void,
-): Promise<UnlistenFn> {
-  return subscribe<CodeRunChunk>("code-deploy-run", handler);
-}
-
 /** One other AI provider you added. The key itself never reaches the page. */
 export interface AiProviderRow {
   id: string;
@@ -7002,13 +6749,6 @@ export interface AiProviderRow {
   /** "No key", "Not allowed yet" or "Allowed". */
   state: string;
   ready: boolean;
-}
-
-export interface AiSpend {}
-
-export interface AiPremiumRow {
-  id: string;
-  label: string;
 }
 
 export interface AiTableRow {
@@ -7044,8 +6784,6 @@ export interface AiBenchedRow {
 
 export interface AiModelsView {
   providers: AiProviderRow[];
-  spend: AiSpend;
-  premium: AiPremiumRow[];
   benched: AiBenchedRow[];
   table: AiClassView[];
   tableBuiltAt: number;
@@ -7146,23 +6884,12 @@ export function removeAiProvider(id: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("remove_ai_provider", { id });
 }
 
-export function saveAiSpend(
-  cap: number,
-  ceiling: number,
-): Promise<AiModelsView> {
-  return invoke<AiModelsView>("save_ai_spend", { cap, ceiling });
-}
-
 export function benchAiModel(target: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("bench_ai_model", { target });
 }
 
 export function unbenchAiModel(id: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("unbench_ai_model", { id });
-}
-
-export function revokeAiPremium(id: string): Promise<AiModelsView> {
-  return invoke<AiModelsView>("revoke_ai_premium", { id });
 }
 
 export function saveWebSearch(

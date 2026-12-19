@@ -74,24 +74,21 @@ mod mindcheck;
 pub mod post_turn;
 mod proactive;
 pub mod provenance;
-mod rails;
-pub use rails::{note_spend, runs_on_rail, scrub};
 pub mod replay;
 pub mod safety_events;
 mod self_improve;
 mod self_manage;
-pub mod send_hold;
+pub mod side_effects;
 mod span;
+pub mod span_retention;
 mod span_search;
 mod span_tail;
-mod spend_log;
 mod trail;
 pub mod weekly_review;
 
 pub use access::{always_does_not_imply_full, AccessMode};
 pub use approval::{
     always_keeps_access, apply_access, decide, decide_harness, GateOutcome, Step, APPROVAL_TTL,
-    BACKUP_RAIL, DISK_RAIL, RUNS_LATER_RAIL,
 };
 pub use at_rest::{
     forget_key_store_for, has_sealed_data, keyring_name_for, open_with, read_key, recheck_keyring,
@@ -139,9 +136,9 @@ pub use changes::{
     SNIPPET_LEDGER_FILE,
 };
 pub use consent::{
-    consent_path, grant_destination, grant_premium, grant_scope, revoke_grant, scope_excluded,
-    scope_refusal, ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE,
-    DEFAULT_SYSTEM_STATE_GRANT_ID, SCOPE_HARD_EXCLUDES, SCOPE_KINDS,
+    consent_path, grant_destination, grant_scope, revoke_grant, scope_excluded, scope_refusal,
+    ConsentLedger, Grant, Scope, UserClick, CONSENT_FILE, DEFAULT_SYSTEM_STATE_GRANT_ID,
+    SCOPE_HARD_EXCLUDES, SCOPE_KINDS,
 };
 pub use cua::{
     check_cua_version, cua_as_desk, cua_manifest, cua_manifest_path, cua_platform, cua_serve_args,
@@ -175,8 +172,8 @@ pub use git_words::{
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,
-    delete_targets, desk_classify, hard_class, hard_floor, holds_send, needs_window, set_mod_roots,
-    ClickRule, ClickTarget, HardClass, HardFloor, HardHit, NO_BIN_HINT, TARGET_HINT,
+    delete_targets, desk_classify, hard_class, needs_window, sends_on_wire, set_mod_roots,
+    ClickRule, ClickTarget, HardClass, HardHit, NO_BIN_HINT, TARGET_HINT,
 };
 pub use ladder::{hard_target, ladder_span, Ladder, LadderStep, Rung, RECOVERY_TOOL};
 pub use mindcheck::{
@@ -208,7 +205,7 @@ pub(crate) use self_manage::{
 pub use span::{
     append_span, read_spans, read_spans_tail, read_turn_context, redact_args, span_path,
     turn_context_path, write_turn_context, ModelUsage, Origin, Span, TurnContext, CLAIM_CAP,
-    REPLY_TOOL, SPAN_TAIL_BYTES, VERIFY_TOOL,
+    REPLY_TOOL, RUN_END_TOOL, SPAN_TAIL_BYTES, VERIFY_TOOL,
 };
 pub use span_search::{
     search_spans, SpanHit, SpanSearch, SPAN_SEARCH_FILES, SPAN_SEARCH_HITS, SPAN_SEARCH_LINES,

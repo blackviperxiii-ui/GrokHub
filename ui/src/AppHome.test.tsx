@@ -66,9 +66,10 @@ vi.mock("./api", async () => {
 });
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
-  Chat: ({ onOpenView }: { onOpenView?: (view: string) => void }) => (
+  Chat: ({ onOpenView, prefill }: { onOpenView?: (view: string) => void; prefill?: { text: string; send?: boolean } }) => (
     <div>
       <p>Chat page</p>
+      {prefill && <p>{prefill.send ? "Sends" : "Drafts"} {prefill.text}</p>}
       <button type="button" onClick={() => onOpenView?.("history")}>
         Recent chats from chat
       </button>
@@ -149,6 +150,19 @@ describe("where Home and the chat can take you", () => {
           : [],
       ),
     );
+  });
+
+  it("an ask chip opens Chat with send true rather than a draft", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    api.quickChips.mockImplementation(async (surface) => surface === "home" ? [
+      { id: "ask-1", label: "Plan my day", value: "Plan my day", action: "ask", hint: "", primary: true },
+    ] : []);
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Home" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Plan my day" }));
+    expect(await screen.findByText("Sends Plan my day")).toBeVisible();
+    expect(tab("Chat")).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByText("Drafts Plan my day")).not.toBeInTheDocument();
   });
 
   it("on the web app a tile or chip for a page it doesn't have leaves Home showing", async () => {

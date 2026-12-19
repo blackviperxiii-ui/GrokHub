@@ -312,7 +312,7 @@ fn on_device_chat_sends_only_what_fits_the_device_window() {
 }
 
 #[test]
-fn an_unknown_window_falls_back_to_the_launch_default() {
+fn an_unknown_window_falls_back_to_the_conservative_safe_window() {
     let rt = std::sync::Arc::new(SmallWindow {
         n_ctx: None,
         sent: Default::default(),
@@ -321,11 +321,10 @@ fn an_unknown_window_falls_back_to_the_launch_default() {
     let req = real_request(vec![text("user", "hey")]);
     crate::route::local::serve_request("chat:default", &req, &crate::client::CancelToken::new())
         .unwrap();
-    let n_ctx = crate::route::local_perf::current_defaults().ctx;
-    assert!(fits(&rt.sent.lock().unwrap()[0], n_ctx));
+    assert!(fits(&rt.sent.lock().unwrap()[0], 4_096));
 }
 
-const CODE_ASK: &str = "In two sentences, what does src/sandbox.rs do? Read the file first.";
+const CODE_ASK: &str = "In two sentences, what does src/router.rs do? Read the file first.";
 
 /// A Code tab session's first ask as the cabin composes it: the chat prompt
 /// with the always-on skills in their section and the repo's AGENTS.md

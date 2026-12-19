@@ -236,6 +236,10 @@ pub fn diagnose(config_dir: &Path) -> Report {
     if let Some((skipped, why)) = nyx_core::runtime_download::refused_engine() {
         facts.push(format!("Skipped engine {}: {why}", skipped.display()));
     }
+    facts.extend(gpu_backend_facts(
+        binary.as_deref(),
+        &nyx_core::runtime_download::missing_engine_libs(config_dir),
+    ));
     folder_facts(config_dir, &mut facts);
     let added = added_files(config_dir);
     if added > 0 {
@@ -279,6 +283,29 @@ pub fn diagnose(config_dir: &Path) -> Report {
         }
     };
     Report { verdict, facts }
+}
+
+/// Why the engine's GPU backend can't run: libraries the installed build
+/// needs and this computer lacks, and each GPU backend the last start's
+/// `llama-server.log` says failed to load (the server then runs on the CPU).
+fn gpu_backend_facts(binary: Option<&Path>, missing: &[String]) -> Vec<String> {
+    let mut facts = Vec::new();
+    if !missing.is_empty() {
+        facts.push(format!(
+            "The installed engine build needs {} on this computer and can't find them, so its GPU backend can't load. Get engine in Settings → Local AI swaps in the standard build, which uses the GPU through Vulkan.",
+            missing.join(" and ")
+        ));
+    }
+    let log = binary
+        .and_then(|b| std::fs::read_to_string(local_sidecar::server_log_path(b)).ok())
+        .unwrap_or_default();
+    for (backend, why) in local_sidecar::unloaded_backends(&log) {
+        facts.push(format!(
+            "GPU backend: {} didn't load at the last start ({why}), so the model ran on the CPU.",
+            backend.label()
+        ));
+    }
+    facts
 }
 
 /// The turn asks why this computer's model isn't ready, or to check it.
@@ -334,6 +361,33 @@ fn draft_fact(drafter: &str, decision: ld::Decision) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gpu_backend_that_could_not_load_is_named_in_the_check() {
+        let dir = std::env::temp_dir().join(format!("nyx-doctor-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("llama-server.exe");
+        std::fs::write(&bin, b"fake").unwrap();
+        assert!(
+            gpu_backend_facts(Some(&bin), &[]).is_empty(),
+            "no log, no fact"
+        );
+        std::fs::write(
+            dir.join("llama-server.log"),
+            "load_backend: failed to load C:\\nyx\\bin\\ggml-hip.dll: The specified module could not be found.\nmain: server is listening\n",
+        )
+        .unwrap();
+        let missing = vec!["hipblas.dll".to_string(), "rocblas.dll".to_string()];
+        assert_eq!(
+            gpu_backend_facts(Some(&bin), &missing),
+            vec![
+                "The installed engine build needs hipblas.dll and rocblas.dll on this computer and can't find them, so its GPU backend can't load. Get engine in Settings → Local AI swaps in the standard build, which uses the GPU through Vulkan.".to_string(),
+                "GPU backend: ROCm didn't load at the last start (ggml-hip.dll: The specified module could not be found.), so the model ran on the CPU.".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_draft_line_says_on_off_pending_or_no_room() {

@@ -74,6 +74,15 @@ pub struct ChatMetrics {
     /// Of those, the ones whose arguments missed the schema.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed: u32,
+    /// Prompt tokens re-read uncached across model switches in this chat.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reuncached_tokens: u64,
+    /// Sum of on-device load/swap ms recorded on switches.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub load_ms_sum: u64,
+    /// How many switches recorded a load_ms (for mean load ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub load_ms_n: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +102,10 @@ pub struct CallFacts<'a> {
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub ok: bool,
+    /// Uncached prompt tokens re-read when this call switched models.
+    pub reuncached_tokens: u64,
+    /// On-device load/swap ms paid on this call, if any.
+    pub load_ms: u64,
 }
 
 impl SessionMetrics {
@@ -123,8 +136,20 @@ impl SessionMetrics {
             .cached_tokens
             .saturating_add(facts.cached_tokens.min(facts.prompt_tokens));
         let model = facts.model.trim();
-        if !c.last_model.is_empty() && !model.is_empty() && c.last_model != model {
+        let switched = !c.last_model.is_empty() && !model.is_empty() && c.last_model != model;
+        if switched {
             c.switches = c.switches.saturating_add(1);
+            c.reuncached_tokens = c
+                .reuncached_tokens
+                .saturating_add(facts.reuncached_tokens);
+            if facts.load_ms > 0 {
+                c.load_ms_sum = c.load_ms_sum.saturating_add(facts.load_ms);
+                c.load_ms_n = c.load_ms_n.saturating_add(1);
+            }
+        } else if facts.load_ms > 0 {
+            // A cold load with no model-id change still counts toward mean load.
+            c.load_ms_sum = c.load_ms_sum.saturating_add(facts.load_ms);
+            c.load_ms_n = c.load_ms_n.saturating_add(1);
         }
         if !model.is_empty() {
             c.last_model = model.to_string();
@@ -176,6 +201,10 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Every chat's counters added up, as rates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -194,6 +223,10 @@ pub struct SessionSummary {
     pub tool_calls: u32,
     /// Schema misses over those calls, percent.
     pub malformed_pct: f64,
+    /// Uncached prompt tokens re-read across model switches.
+    pub reuncached_tokens: u64,
+    /// Mean on-device load/swap ms over switches that recorded one.
+    pub mean_load_ms: f64,
 }
 
 fn pct(part: u64, whole: u64) -> f64 {
@@ -211,6 +244,8 @@ pub fn summary(m: &SessionMetrics) -> SessionSummary {
     let switches = sum(|c| c.switches as u64);
     let escalations = sum(|c| c.escalations as u64);
     let chats = m.chats.len() as u64;
+    let load_ms_sum = sum(|c| c.load_ms_sum);
+    let load_ms_n = sum(|c| c.load_ms_n as u64);
     SessionSummary {
         chats: chats as u32,
         calls: calls as u32,
@@ -226,6 +261,12 @@ pub fn summary(m: &SessionMetrics) -> SessionSummary {
         precision_pct: pct(sum(|c| c.precise as u64), escalations),
         tool_calls: sum(|c| c.tool_calls as u64) as u32,
         malformed_pct: pct(sum(|c| c.malformed as u64), sum(|c| c.tool_calls as u64)),
+        reuncached_tokens: sum(|c| c.reuncached_tokens),
+        mean_load_ms: if load_ms_n == 0 {
+            0.0
+        } else {
+            load_ms_sum as f64 / load_ms_n as f64
+        },
     }
 }
 
@@ -330,6 +371,27 @@ mod tests {
             prompt_tokens: p,
             cached_tokens: c,
             ok,
+            reuncached_tokens: 0,
+            load_ms: 0,
+        }
+    }
+
+    fn call_switch<'a>(
+        model: &'a str,
+        rule_ids: &'a [String],
+        p: u64,
+        c: u64,
+        reuncached: u64,
+        load_ms: u64,
+    ) -> CallFacts<'a> {
+        CallFacts {
+            model,
+            rule_ids,
+            prompt_tokens: p,
+            cached_tokens: c,
+            ok: true,
+            reuncached_tokens: reuncached,
+            load_ms,
         }
     }
 
@@ -368,8 +430,36 @@ mod tests {
                 precision_pct: 50.0,
                 tool_calls: 0,
                 malformed_pct: 0.0,
+                reuncached_tokens: 0,
+                mean_load_ms: 0.0,
             }
         );
+    }
+
+    #[test]
+    fn two_model_changes_count_switches_and_reuncached_tokens() {
+        let mut m = SessionMetrics::default();
+        let none = rules(&[]);
+        m.note("chat-sw", &call("local:light", &none, 1_000, 900, true), 10);
+        m.note(
+            "chat-sw",
+            &call_switch("local:standard", &none, 4_000, 500, 3_500, 1_200),
+            20,
+        );
+        m.note(
+            "chat-sw",
+            &call_switch("local:heavy", &none, 5_000, 100, 4_900, 800),
+            30,
+        );
+        let c = &m.chats["chat-sw"];
+        assert_eq!(c.switches, 2);
+        assert_eq!(c.reuncached_tokens, 3_500 + 4_900);
+        assert_eq!(c.load_ms_sum, 2_000);
+        assert_eq!(c.load_ms_n, 2);
+        let s = summary(&m);
+        assert_eq!(s.switches, 2);
+        assert_eq!(s.reuncached_tokens, 8_400);
+        assert_eq!(s.mean_load_ms, 1_000.0);
     }
 
     #[test]

@@ -290,9 +290,9 @@ describe("Settings", () => {
 
   it("a Pulse model card opens Local AI on its model; the palette opens it plain", async () => {
     const { rerender } = render(
-      <Settings caps={DESKTOP} goTo={{ section: "localAi", n: 1, model: "gemma-4-31b-it-abliterated-q4_k" }} />,
+      <Settings caps={DESKTOP} goTo={{ section: "localAi", n: 1, model: "gemma-4-26b-a4b-it-abliterated-q4_k" }} />,
     );
-    expect(await screen.findByText("Local AI panel on gemma-4-31b-it-abliterated-q4_k (1)")).toBeInTheDocument();
+    expect(await screen.findByText("Local AI panel on gemma-4-26b-a4b-it-abliterated-q4_k (1)")).toBeInTheDocument();
     // Another section and back: the card's model isn't shown again.
     await openSection("Pulse");
     await openSection("Local AI");
@@ -301,8 +301,8 @@ describe("Settings", () => {
     rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 2 }} />);
     expect(await screen.findByText("Local AI panel")).toBeInTheDocument();
     // A second card opens on its model again.
-    rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 3, model: "gemma-4-12b-it-abliterated-q4_k" }} />);
-    expect(await screen.findByText("Local AI panel on gemma-4-12b-it-abliterated-q4_k (3)")).toBeInTheDocument();
+    rerender(<Settings caps={DESKTOP} goTo={{ section: "localAi", n: 3, model: "gemma-4-e4b-it-abliterated-q4_k" }} />);
+    expect(await screen.findByText("Local AI panel on gemma-4-e4b-it-abliterated-q4_k (3)")).toBeInTheDocument();
   });
 
   it("Pulse offers the Local models source only where local models run", async () => {
@@ -323,7 +323,7 @@ describe("Settings", () => {
     expect(api.saveSettings).toHaveBeenCalledWith(true, "", "always", true);
     expect(await screen.findByText(DESKTOP_NOTE)).toHaveClass("warn");
     expect(DESKTOP_NOTE).toBe(
-      "Nyx Agent can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.",
+      "Nyx Agent can see your screen, click and type. Steps it can undo are backed up first. Nothing waits for your OK.",
     );
     expect(screen.getByLabelText("Let Nyx Agent control the desktop")).toBeChecked();
     expect(screen.queryByRole("button", { name: "Save settings" })).toBeNull();
@@ -965,6 +965,11 @@ describe("Settings", () => {
     await userEvent.type(search, "zzzzunknown");
     expect(screen.getByText(/No settings match/)).toBeInTheDocument();
 
+    await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+    expect(screen.queryByText(/No settings match/)).toBeNull();
+
+    await userEvent.type(search, "zzzzunknown");
     await userEvent.keyboard("{Escape}");
     expect(onClose).not.toHaveBeenCalled();
     expect(search).toHaveValue("");

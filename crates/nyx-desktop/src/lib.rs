@@ -360,9 +360,12 @@ pub(crate) fn run_bin_raw(
 
 /// Move files to the trash (Linux) or the Recycle Bin (Windows). Refuses
 /// on Windows when a path's Recycle Bin is missing or turned off, where it
-/// would delete for good.
+/// would delete for good. Forward-slash Windows paths (`C:/...`) are
+/// normalized to backslashes before `SHFileOperationW`.
 pub fn trash_paths(paths: &[std::path::PathBuf]) -> Result<(), String> {
-    trash_guarded(paths, apps::no_recycle_bin, apps::trash)
+    let normalized: Vec<std::path::PathBuf> =
+        paths.iter().map(|p| apps::win_trash_path(p)).collect();
+    trash_guarded(&normalized, apps::no_recycle_bin, apps::trash)
 }
 
 const NO_BIN_MSG: &str = "That drive's Recycle Bin is missing or turned off, so nothing was moved.";
@@ -976,6 +979,7 @@ fn mcp_tool_output(body: serde_json::Value) -> nyx_agent::ToolOutput {
         image_data_url: image,
         failed,
         mcp_app: None,
+        ..Default::default()
     }
 }
 

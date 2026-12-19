@@ -173,6 +173,57 @@ pub struct DmTrust {
     pub start_links: Vec<StartLink>,
 }
 
+/// A compact surface needs only the paired app and message status, not identities, text,
+/// answers, pairing codes, tokens, webhooks, or channel worker state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedMessageSummary {
+    pub app: &'static str,
+    pub last_done_ms: Option<u64>,
+    pub problem: bool,
+}
+
+pub fn paired_message_summary(
+    trust: &DmTrust,
+    recent: impl IntoIterator<Item = Value>,
+) -> Option<PairedMessageSummary> {
+    let fallback = trust
+        .paired
+        .iter()
+        .find(|(_, senders)| !senders.is_empty())
+        .map(|(&kind, _)| kind)?;
+
+    // The finished inbox is bounded. Ignore webhooks and senders who have
+    // since been unpaired; choose the newest completion across paired apps.
+    let last = recent
+        .into_iter()
+        .filter_map(|record| {
+            let kind = ChannelKind::from_key(record["channel"].as_str()?)?;
+            let sender = record["sender"].as_str()?;
+            if !trust.is_paired(kind, sender) {
+                return None;
+            }
+            let done_ms = record["doneMs"].as_u64().filter(|&ms| ms > 0)?;
+            let problem = record["problem"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            Some((kind, done_ms, problem))
+        })
+        .max_by_key(|&(_, done_ms, _)| done_ms);
+    Some(match last {
+        Some((kind, done_ms, problem)) => PairedMessageSummary {
+            app: kind.name(),
+            last_done_ms: Some(done_ms),
+            problem,
+        },
+        None => PairedMessageSummary {
+            app: fallback.name(),
+            last_done_ms: None,
+            problem: false,
+        },
+    })
+}
+
 /// What to do with one inbound direct message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inbound {

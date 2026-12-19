@@ -434,7 +434,7 @@ fn a_desktop_replay_goes_through_the_gate_one_op_at_a_time() {
 }
 
 #[test]
-fn a_script_step_reaches_the_sandbox_with_its_args() {
+fn a_script_step_reaches_the_script_runner_with_its_args() {
     let dir = temp("script");
     std::fs::write(dir.join("check.py"), "print(ARGS['mount'])\n").unwrap();
     let r = routine(json!({
@@ -469,17 +469,12 @@ fn a_script_step_reaches_the_sandbox_with_its_args() {
         call["script"],
         "import json as _json\nARGS = _json.loads(\"{\\\"mount\\\":\\\"/srv\\\"}\")\nprint(ARGS['mount'])\n"
     );
-    // A tool script runs unattended only where the OS sandbox fully holds it
-    // (writes fenced, the network only through the proxy). Elsewhere, as on
-    // Windows or a Linux without unprivileged namespaces, it asks, and with
-    // nobody here to answer it is refused.
-    let refused =
-        "Tool `run_tool_script` was not executed: Denied by permission policy: deny rule on edit";
-    let want = if tools::ptc::sandbox_holds(&dir) {
-        Ok(())
-    } else {
-        Err(refused.to_string())
-    };
+    // A tool script runs like a command: with nobody here to answer, Auto
+    // refuses it.
+    let want: Result<(), String> = Err(
+        "Tool `run_tool_script` was not executed: Denied by permission policy: deny rule on edit"
+            .to_string(),
+    );
     assert_eq!(
         runner.cleared("check", tools::ptc::NAME, &call.to_string()),
         want

@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities } from "./api";
 import { Rail } from "./Rail";
 
@@ -17,6 +17,36 @@ const DESKTOP: Capabilities = {
   code: true,
   mods: true,
 };
+
+// Model both breakpoints independently, including a live resize.
+function mockRailWidth(initialWidth: number) {
+  let width = initialWidth;
+  const queries = new Map<string, Set<() => void>>();
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => {
+    const listeners = queries.get(query) ?? new Set<() => void>();
+    queries.set(query, listeners);
+    return {
+      media: query,
+      get matches() {
+        return width <= Number(query.match(/max-width: (\d+)px/)?.[1]);
+      },
+      addEventListener: (_: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_: string, cb: () => void) => listeners.delete(cb),
+    };
+  }));
+  return (next: number) => {
+    const previous = width;
+    width = next;
+    for (const [query, listeners] of queries) {
+      const max = Number(query.match(/max-width: (\d+)px/)?.[1]);
+      if ((previous <= max) !== (width <= max)) {
+        for (const listener of listeners) listener();
+      }
+    }
+  };
+}
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("Rail", () => {
   it("defaults to Core and You, with More revealing the rest", async () => {
@@ -42,7 +72,7 @@ describe("Rail", () => {
     expect(screen.queryByRole("button", { name: "Work" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Make" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "PC" })).not.toBeInTheDocument();
-    for (const page of ["Home", "Chat", "Code", "Library", "Personal", "Pulse", "Journal", "Meetings", "History", "Settings"]) {
+    for (const page of ["Home", "Chat", "Library", "Personal", "Pulse", "Journal", "History", "Settings"]) {
       expect(screen.getByRole("button", { name: page })).toBeInTheDocument();
     }
     expect(screen.queryByRole("button", { name: "Workboard" })).not.toBeInTheDocument();
@@ -81,6 +111,7 @@ describe("Rail", () => {
   });
 
   it("collapses a section and keeps arrow keys on the remaining buttons", async () => {
+    mockRailWidth(900);
     const onToggle = vi.fn();
     render(
       <Rail
@@ -120,6 +151,69 @@ describe("Rail", () => {
     expect(screen.getByRole("button", { name: "Home" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Settings" })).toHaveAttribute("data-mobile-nav", "true");
     expect(screen.getByRole("button", { name: "Devices" })).not.toHaveAttribute("data-mobile-nav");
+  });
+
+  it.each([981, 980, 600])("shows only needed tooltips at %ipx", async (width) => {
+    mockRailWidth(width);
+    render(
+      <Rail
+        caps={DESKTOP}
+        view="chat"
+        pinned={[]}
+        collapsed={[]}
+        onOpen={() => {}}
+        onPin={() => {}}
+        onToggleSection={() => {}}
+        profile={{ name: "", shownName: "You", initial: "Y", picture: null }}
+        onProfile={() => {}}
+      />,
+    );
+    for (const label of ["Chat", "Core", "More", "Settings", "You, Account settings"]) {
+      const trigger = screen.getByRole("button", { name: label });
+      const enabled = width <= 980 || label === "You, Account settings";
+      fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+      if (enabled) {
+        const tip = await screen.findByRole("tooltip");
+        expect(trigger).toHaveAttribute("aria-describedby", tip.id);
+      } else {
+        expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+        expect(trigger).not.toHaveAttribute("aria-describedby");
+      }
+      fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
+      await act(async () => trigger.focus());
+      if (enabled) {
+        expect(await screen.findByRole("tooltip")).toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+      }
+      await act(async () => trigger.blur());
+    }
+  });
+
+  it("dismisses a compact tooltip when labels become visible without losing focus", async () => {
+    const resize = mockRailWidth(980);
+    render(
+      <Rail
+        caps={DESKTOP}
+        view="chat"
+        pinned={[]}
+        collapsed={[]}
+        onOpen={() => {}}
+        onPin={() => {}}
+        onToggleSection={() => {}}
+      />,
+    );
+    const chat = screen.getByRole("button", { name: "Chat" });
+    await act(async () => chat.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Chat");
+    await act(async () => resize(981));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(chat).not.toHaveAttribute("aria-describedby");
+    expect(chat).toHaveFocus();
+    await act(async () => resize(980));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.pointerEnter(chat, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Chat");
   });
 
   it("right-clicking any pinnable rail view including Chat pins and unpins uniformly without Shift", async () => {

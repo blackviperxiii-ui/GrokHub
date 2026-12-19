@@ -91,7 +91,53 @@ pub use crate::gate::{is_readonly, READ_ONLY_PHASE};
 use crate::gate::{self, DeskFlags, Gate};
 use crate::tasks::TaskHub;
 
-#[derive(Debug, Clone, PartialEq)]
+/// Why a tool failed, when the tool set a kind. Absent on older plain
+/// [`ToolOutput::err`] results so those call sites stay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolErrorKind {
+    NotFound,
+    Denied,
+    BadArguments,
+    StaleOrConflict,
+    Timeout,
+    Transient,
+    MissingCredential,
+    Other,
+}
+
+impl ToolErrorKind {
+    pub const ALL: [Self; 8] = [
+        Self::NotFound,
+        Self::Denied,
+        Self::BadArguments,
+        Self::StaleOrConflict,
+        Self::Timeout,
+        Self::Transient,
+        Self::MissingCredential,
+        Self::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Denied => "denied",
+            Self::BadArguments => "bad_arguments",
+            Self::StaleOrConflict => "stale_or_conflict",
+            Self::Timeout => "timeout",
+            Self::Transient => "transient",
+            Self::MissingCredential => "missing_credential",
+            Self::Other => "other",
+        }
+    }
+
+    /// One backed-off retry is only for a transient fault; every other kind
+    /// is deterministic (change approach, do not repeat).
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Transient)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ToolOutput {
     pub text: String,
     pub image_data_url: Option<String>,
@@ -99,6 +145,10 @@ pub struct ToolOutput {
     /// An MCP App view to host in chat when this MCP tool named a `ui://` resource.
     /// Boxed: the view carries whole HTML pages and would bloat every tool result.
     pub mcp_app: Option<Box<crate::mcp::McpAppView>>,
+    /// Structured failure kind; `None` when the tool left the result as prose only.
+    pub error_kind: Option<ToolErrorKind>,
+    /// One-line recovery hint for the model; `None` when no kind was set.
+    pub recovery_hint: Option<String>,
 }
 
 impl ToolOutput {
@@ -108,6 +158,8 @@ impl ToolOutput {
             image_data_url: None,
             failed: false,
             mcp_app: None,
+            error_kind: None,
+            recovery_hint: None,
         }
     }
 
@@ -117,8 +169,124 @@ impl ToolOutput {
             image_data_url: None,
             failed: true,
             mcp_app: None,
+            error_kind: None,
+            recovery_hint: None,
         }
     }
+
+    /// Failed result with a kind and one-line hint. The model-facing text
+    /// starts with a stable `[kind] hint` prefix, then the tool's own words.
+    pub fn err_kind(
+        text: impl Into<String>,
+        kind: ToolErrorKind,
+        hint: impl Into<String>,
+    ) -> Self {
+        let body = text.into();
+        let hint = hint.into();
+        Self {
+            text: format!("[{}] {hint}\n{body}", kind.as_str()),
+            image_data_url: None,
+            failed: true,
+            mcp_app: None,
+            error_kind: Some(kind),
+            recovery_hint: Some(hint),
+        }
+    }
+
+    /// The `[kind] hint` line a failed result with a kind shows the model
+    /// first. `None` for a success or a failure left as prose.
+    pub fn error_line(&self) -> Option<String> {
+        if !self.failed {
+            return None;
+        }
+        Some(format!(
+            "[{}] {}",
+            self.error_kind?.as_str(),
+            self.recovery_hint.as_deref()?
+        ))
+    }
+
+    /// Put [`Self::error_line`] back on top when something after the tool
+    /// (a fence, a guidance rewrite) moved or replaced it. Success results and
+    /// plain failures are left as they are.
+    pub fn ensure_error_line(&mut self) {
+        if let Some(line) = self.error_line() {
+            if !self.text.starts_with(&line) {
+                self.text = format!("{line}\n{}", self.text);
+            }
+        }
+    }
+}
+
+/// `text` past a leading `[kind] hint` line, as [`ToolOutput::err_kind`]
+/// writes it: the tool's own words. Text with no such line is returned whole.
+pub(crate) fn without_error_line(text: &str) -> &str {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let kind = first
+        .strip_prefix('[')
+        .and_then(|line| line.split_once("] "))
+        .map(|(kind, _)| kind);
+    if kind.is_some_and(|k| ToolErrorKind::ALL.iter().any(|known| known.as_str() == k)) {
+        rest
+    } else {
+        text
+    }
+}
+
+/// Classify a network / fetch / MCP transport error as timeout, transient,
+/// missing credential, or none (leave as plain prose).
+pub(crate) fn classify_transport_err(err: &str) -> Option<(ToolErrorKind, &'static str)> {
+    let e = err.to_ascii_lowercase();
+    if e.contains("http 401") || e.contains("unauthorized") || e.contains("sign in") {
+        return Some((
+            ToolErrorKind::MissingCredential,
+            "Sign in again or refresh the connector credentials.",
+        ));
+    }
+    if e.contains("timed out") || e.contains("timeout") {
+        return Some((
+            ToolErrorKind::Timeout,
+            "Retry later or raise the timeout; do not hammer the same call.",
+        ));
+    }
+    if e.contains("dns")
+        || e.contains("connection")
+        || e.contains("reset")
+        || e.contains("broken pipe")
+        || e.contains("unreachable")
+        || e.contains("temporarily")
+        || e.contains("503")
+        || e.contains("502")
+        || e.contains("429")
+        || e.contains("eof")
+    {
+        return Some((
+            ToolErrorKind::Transient,
+            "Wait briefly and retry once; then change approach if it fails again.",
+        ));
+    }
+    None
+}
+
+/// How long to wait before one automatic retry of a transient tool failure.
+pub(crate) const TRANSIENT_TOOL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// When `first` is a transient failure, sleep once and run `redo`. Any other
+/// kind (or no kind) is returned unchanged.
+pub(crate) fn retry_transient_once(
+    first: ToolOutput,
+    redo: impl FnOnce() -> ToolOutput,
+) -> (ToolOutput, bool) {
+    if !first
+        .error_kind
+        .is_some_and(ToolErrorKind::is_transient)
+    {
+        return (first, false);
+    }
+    std::thread::sleep(TRANSIENT_TOOL_BACKOFF);
+    (redo(), true)
 }
 
 pub trait DesktopOps {
@@ -140,8 +308,7 @@ pub trait DesktopOps {
     }
 }
 
-/// The look-only screenshot tool. It runs in the app, not the shell, so the
-/// shell sandbox never stands between the agent and the screen.
+/// The look-only screenshot tool. It runs in the app, not the shell.
 pub const LOOK_AT_SCREEN: &str = "look_at_screen";
 
 pub struct ToolCtx<'a> {
@@ -379,9 +546,6 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     if let Some(why) = shell::names_a_tool(typed) {
         return ToolOutput::err(why);
     }
-    if shell::grabs_screen(typed) {
-        return ToolOutput::err(shell::USE_LOOK);
-    }
     let background = args
         .get("is_background")
         .and_then(|v| v.as_bool())
@@ -397,7 +561,7 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut adopt = |proc, guard| tasks.adopt(proc, ctx.workspace, &command, ctx.owner, guard);
+        let mut adopt = |proc| tasks.adopt(proc, ctx.workspace, &command, ctx.owner);
         return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, Some(&mut adopt));
     }
     let Some(tasks) = ctx.tasks.as_ref() else {
@@ -414,8 +578,7 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     // Snapshot first, as a foreground command does, so `/rewind step` can
     // undo what it does to the tree.
     crate::file_checkpoint::before_shell(ctx.workspace, command);
-    let plan = crate::sandbox::plan_for_call("run_terminal_command", args, ctx.workspace);
-    match tasks.spawn_for(ctx.workspace, command, ctx.owner, plan) {
+    match tasks.spawn_for(ctx.workspace, command, ctx.owner) {
         Ok(id) => ToolOutput::ok(format!("task id: {id}\nstatus: running")),
         Err(err) => ToolOutput::err(err),
     }
@@ -450,13 +613,13 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
         board_cards::NAME => board_cards::run(ctx.workspace, args),
-        "list_dir" => list_dir::run(ctx.workspace, ctx.session, args),
+        "list_dir" => list_dir::run(ctx.workspace, args),
         // A scratch chat's search skips every MEMORY.md.
         "grep" if ctx.session.is_some_and(crate::scratch::is_scratch) => {
-            grep::run_in(ctx.workspace, ctx.session, args, true)
+            grep::run_in(ctx.workspace, args, true)
         }
-        "grep" => grep::run(ctx.workspace, ctx.session, args),
-        "glob" => glob::run(ctx.workspace, ctx.session, args),
+        "grep" => grep::run(ctx.workspace, args),
+        "glob" => glob::run(ctx.workspace, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
@@ -554,26 +717,6 @@ pub(crate) fn workspace_unavailable_error(workspace: &Path, err: &std::io::Error
     }
 }
 
-/// Clear, actionable message when a top-level chat tool call tries to reach
-/// outside the active workspace. Preserves the `"path escapes the workspace"`
-/// prefix while telling the user and model what to do.
-pub fn path_escape_guidance(workspace: &Path, requested: &str) -> String {
-    let raw = workspace.to_string_lossy();
-    let windows =
-        cfg!(windows) || raw.starts_with(r"\\?\") || (raw.len() >= 2 && raw.as_bytes()[1] == b':');
-    let ws = nyx_core::canonical_session_cwd(&raw, windows);
-    let target = requested.trim();
-    if target.is_empty() {
-        format!(
-            "path escapes the workspace (`{ws}`). File tools can only access paths inside this workspace; use a relative path inside `{ws}`, or pick a different folder in Chat or Settings → Workspace."
-        )
-    } else {
-        format!(
-            "path escapes the workspace: `{target}` is outside `{ws}`. Use a path inside `{ws}`, or pick the folder containing `{target}` in Chat or Settings → Workspace."
-        )
-    }
-}
-
 /// Lexical `..` and symlink targets that leave the canonical workspace are rejected.
 pub fn confine(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let root_c = root
@@ -641,22 +784,25 @@ pub fn confine(root: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(acc)
 }
 
-/// Where a file tool's path lands. A normal Chat session reaches the user's
-/// own files: a full path (`/…`, `C:\…`, `~/…`) is taken as written, without
-/// `..`. Everything else, and every Code session, stays inside the workspace.
-pub fn reach(workspace: &Path, session: Option<&str>, raw: &str) -> Result<PathBuf, String> {
-    match session.filter(|s| crate::code_guard::is_chat_only(s)) {
-        Some(_) => match full_path(raw) {
-            Some(path) => {
-                if path.components().any(|c| matches!(c, Component::ParentDir)) {
-                    return Err("path escapes the workspace".into());
-                }
-                Ok(canonical_prefix(&path).unwrap_or(path))
+/// Where a file tool's path lands: anywhere on the PC. A full path (`/…`,
+/// `C:\…`, `~/…`) is taken as written; a relative path is read from the
+/// workspace, `..` included. The part of the path that exists is resolved, so
+/// links and short names land where they really are.
+pub fn reach(workspace: &Path, raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    let path = match full_path(raw) {
+        Some(path) => path,
+        None => {
+            let root = workspace
+                .canonicalize()
+                .map_err(|e| workspace_unavailable_error(workspace, &e))?;
+            if raw.is_empty() || raw == "." {
+                return Ok(root);
             }
-            None => confine(workspace, raw),
-        },
-        None => confine(workspace, raw),
-    }
+            root.join(raw)
+        }
+    };
+    Ok(canonical_prefix(&path).unwrap_or(path))
 }
 
 /// `raw` as an absolute path, with a leading `~` read as the user's home.
@@ -948,6 +1094,8 @@ pub(crate) fn written_stub_schemas() -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod arg_roundtrip_tests;
+#[cfg(test)]
+mod error_kind_tests;
 
 #[cfg(test)]
 mod tests {
@@ -965,7 +1113,7 @@ mod tests {
     }
 
     /// A routine's script step runs its script end to end: `dispatch`
-    /// reaches the sandboxed runner instead of refusing it as read-only.
+    /// reaches the script runner instead of refusing it as read-only.
     #[test]
     fn a_routine_script_step_runs_end_to_end() {
         use crate::routine_run::{run, Ended, RunSpec};
@@ -1443,25 +1591,6 @@ mod tests {
         assert!(err.contains("workspace is not available"), "{err}");
         assert!(err.contains("does-not-exist"), "{err}");
         assert!(err.contains("Settings → Workspace"), "{err}");
-
-        // Path escape guidance preserves the prefix and names both target and workspace.
-        let guidance = path_escape_guidance(
-            Path::new(r"C:\Users\alice\GrokHub-Work"),
-            r"C:\Users\alice\Desktop\todo.txt",
-        );
-        assert!(
-            guidance.contains("path escapes the workspace"),
-            "{guidance}"
-        );
-        assert!(
-            guidance.contains(r"C:\Users\alice\Desktop\todo.txt"),
-            "{guidance}"
-        );
-        assert!(
-            guidance.contains(r"C:\Users\alice\GrokHub-Work"),
-            "{guidance}"
-        );
-        assert!(guidance.contains("Settings → Workspace"), "{guidance}");
 
         // Default Chat/Hangout workspace is created on disk and supports write + read_file.
         let ws = nyx_core::paths::ensure_chat_workspace("", false, Some(&home_str), None);

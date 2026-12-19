@@ -43,6 +43,18 @@ describe("PulseAuto", () => {
     for (const fn of Object.values(api)) fn.mockReset();
   });
 
+  it("shows a load error instead of empty groups and retries the read", async () => {
+    api.getPulseAuto.mockRejectedValueOnce(new Error("Settings unavailable."));
+    api.getPulseAuto.mockResolvedValueOnce(shape(false, false));
+    render(<PulseAuto />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't read Pulse settings.");
+    expect(screen.queryByRole("heading")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: CRASH })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.getPulseAuto).toHaveBeenCalledTimes(2);
+  });
+
   it("shows every switch off by default with its note", async () => {
     api.getPulseAuto.mockResolvedValue(shape(false, false));
     render(<PulseAuto />);

@@ -21,7 +21,9 @@ import {
   answerElicit,
   codeSessionPlan,
   answerHeavySkillConfirm,
+  answerReasoningWhereConfirm,
   type HeavySkillConfirmChoice,
+  type ReasoningWhereConfirmChoice,
   cancelChat,
   chatMedia,
   chatPicture,
@@ -64,6 +66,7 @@ import {
   type Settings,
   type SlashEffect,
   type SlashHit,
+  type Staged,
   type QuickChip,
   type TodoWire,
   type Transcript,
@@ -74,6 +77,10 @@ import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chip
 import { ChatTabs } from "./ChatTabs";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
+import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
+import { chatTurnMark } from "./features/chat-actions/api";
+import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/actions";
 import {
   type Cut,
   cutFor,
@@ -127,7 +134,6 @@ import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
 import { useScreenshotOffer } from "./ScreenshotOffer";
 import { openImport } from "./onboardApi";
-import { SendHoldBar, type SendHoldItem } from "./features/send-hold/SendHoldBar";
 import { ACTIVITY_DENSITY_EVENT } from "./features/activity-density/ActivityDensityPicker";
 import {
   hiddenRows,
@@ -200,6 +206,8 @@ export type Item =
       msgId?: string;
       replyTo?: ReplyRef;
       reactions?: ReactionEntry[];
+      /** Small copies of the pictures that went with it. */
+      pictures?: string[];
     }
   | {
       kind: "assistant";
@@ -239,6 +247,8 @@ export type Item =
   | { kind: "halted" }
   /** What a slash command did. It stays in the log and never reaches the model. */
   | { kind: "slash"; command: string; text: string }
+  /** Changes, Review, Test or Ship in a chat with a project attached. */
+  | ({ kind: "chatAction" } & ChatActionItem)
   /** `/export` saved this chat; the card opens or shows the file. */
   | { kind: "saved"; saved: SavedFile }
   /** A destructive slash command asks first; Yes runs `yes`. */
@@ -256,16 +266,35 @@ export type Item =
   | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
-  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & { answered?: string })
-  /** An approved send waiting out its Undo window. `since` is when the bar
-   * appeared, for the countdown. */
-  | SendHoldItem
+  | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
+  | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
   | ElicitItem;
 
 type Ended = "ended" | "halted";
 
 /** The stop reason of a turn Halt ended (`agent::HALTED`). */
 export const HALTED_STOP = "halted";
+/** The turn stopped to ask how it runs; the answer sends it again. */
+const NEEDS_CONFIRM_STOP = "needs_confirm";
+
+/** A message as it went, so the answer to its ask sends the same one. */
+type AskResend = { text: string; files: Staged[]; as?: SessionMode; quote: ReplyRef | null };
+
+/** Where an ask stands: the answer, once saved; saving; or a failed save. */
+type AskState = { answered?: string; saving?: boolean; failed?: boolean; resend?: AskResend };
+
+const ASK_FAILED = "Couldn't save that choice. Try again.";
+
+/** The newest ask with no answer and no message yet keeps `resend`. */
+function keepResend(items: Item[], resend: AskResend): Item[] {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if ((it.kind === "heavySkillConfirm" || it.kind === "reasoningWhereConfirm") && !it.answered && !it.resend) {
+      return items.map((was, at) => (at === i ? { ...it, resend } : was));
+    }
+  }
+  return items;
+}
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
 /** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
 export const JUMP_TO_LATEST_LABEL = "Jump to latest";
@@ -334,9 +363,9 @@ export const PLAN_NEXT = "Your next message gets a plan first.";
 export const CHAT_NEXT = "Your next message gets a straight answer, with no plan.";
 /** `/undo` with no reply running: the session only grows, so there is nothing to take back. */
 export const UNDO_NA = "N/A on native threads: the session is append-only.";
-/** Bare `/btw`: side questions need no command. */
+/** Bare `/btw`: explain the explicit side-question command. */
 export const BTW_HINT =
-  "No command needed: ask your question while a reply runs and it's answered on the side.";
+  "Use /btw or /side followed by a question to ask beside a running reply.";
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** The Code tab's agent window, before its first message. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
@@ -624,12 +653,8 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     }
     case "heavySkillConfirm":
       return [...items, { ...event }];
-    case "sendHold":
-      return items.some((it) => it.kind === "sendHold" && it.id === event.id)
-        ? items.map((it) =>
-            it.kind === "sendHold" && it.id === event.id ? { ...it, state: event.state } : it,
-          )
-        : [...items, { ...event, since: Date.now() }];
+    case "reasoningWhereConfirm":
+      return [...items, { ...event, remember: false }];
     // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
@@ -750,6 +775,7 @@ function useLongPressReveal() {
 
 const UserBubble = memo(function UserBubble({
   text,
+  pictures,
   steered,
   msgId,
   replyTo,
@@ -761,6 +787,7 @@ const UserBubble = memo(function UserBubble({
   onToggleReaction,
 }: {
   text: string;
+  pictures?: string[];
   steered?: boolean;
   msgId?: string;
   replyTo?: ReplyRef;
@@ -797,6 +824,13 @@ const UserBubble = memo(function UserBubble({
       <div className="msg-row">
         <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
           {steered && <span className="steer-badge">Steered</span>}
+          {pictures && pictures.length > 0 && (
+            <span className="sent-pictures">
+              {pictures.map((src, i) => (
+                <img key={i} className="sent-picture" src={src} alt="" />
+              ))}
+            </span>
+          )}
           {text}
           {onMenu && <MoreButton onMenu={onMenu} />}
         </div>
@@ -1329,6 +1363,7 @@ function LogItem({
       return (
         <UserBubble
           text={item.text}
+          pictures={item.pictures}
           steered={item.steered}
           msgId={msgId}
           replyTo={item.replyTo}
@@ -1428,6 +1463,8 @@ function LogItem({
           <p className="card-detail-line plain">{item.text}</p>
         </div>
       );
+    case "chatAction":
+      return <ChatActionCard item={item} />;
     case "confirm":
       return (
         <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
@@ -1443,8 +1480,6 @@ function LogItem({
           </div>
         </div>
       );
-    case "sendHold":
-      return <SendHoldBar item={item} />;
     case "heavySkillConfirm":
       return (
         <div
@@ -1457,45 +1492,52 @@ function LogItem({
           {item.answered ? (
             <p className="note">{item.answered}</p>
           ) : (
-            <div className="card-buttons">
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "local_anyway")}
-              >
-                Run locally anyway
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "pick_model")}
-              >
-                Pick another model
-              </button>
-              {item.cloudModel && (
+            <>
+              {item.failed && <p className="note">{ASK_FAILED}</p>}
+              <div className="card-buttons">
                 <button
                   type="button"
-                  className="cta"
-                  disabled={busy}
-                  onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "local_anyway")}
                 >
-                  Use {item.cloudModel} for this run
+                  Run locally anyway
                 </button>
-              )}
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => onAnswerHeavySkill(item, "cancel")}
-              >
-                Cancel
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "pick_model")}
+                >
+                  Pick another model
+                </button>
+                {item.cloudModel && (
+                  <button
+                    type="button"
+                    className="cta"
+                    disabled={busy || item.saving}
+                    onClick={() => onAnswerHeavySkill(item, "cloud_once")}
+                  >
+                    Use {item.cloudModel} for this run
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy || item.saving}
+                  onClick={() => onAnswerHeavySkill(item, "cancel")}
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
           )}
         </div>
       );
+    case "reasoningWhereConfirm":
+      // Retired: the auto-router picks online vs offline. Keep the event kind
+      // so older transcripts still load; render nothing.
+      return null;
     case "saved":
       return <SavedCard saved={item.saved} />;
     case "halted":
@@ -1520,6 +1562,9 @@ function wasInView(row: Element, log: Element, shrunk: number): boolean {
   const l = log.getBoundingClientRect();
   return r.bottom >= l.top && r.top <= l.bottom + Math.max(shrunk, 0);
 }
+
+/** How long after a wheel or touch move its scroll events still count as the user's. */
+const USER_SCROLL_MS = 400;
 
 /** Whether the log is scrolled to (within a few pixels of) its end. */
 function atLogEnd(log: HTMLElement): boolean {
@@ -1678,6 +1723,11 @@ type VirtualRowHandlers = {
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
   ) => void;
+  answerReasoningWhere: (
+    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
+    choice: ReasoningWhereConfirmChoice,
+  ) => void;
+  toggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 };
 
 const MemoToolsGroupRow = memo(
@@ -1905,6 +1955,18 @@ function ChatInner({
   const touched = useRef(false);
 
   const [busy, setBusy] = useState(false);
+  const project = useChatProject(conversationId, busy, !remote && !embedded);
+  const bound = project.project;
+  const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;
+  const wasBusy = useRef(false);
+  const reviewTurn = useRef(false);
+  useEffect(() => {
+    if (busy && !wasBusy.current) {
+      if (actionsIn && !reviewTurn.current) void chatTurnMark(actionsIn).catch(() => {});
+      reviewTurn.current = false;
+    }
+    wasBusy.current = busy;
+  }, [busy, actionsIn]);
   /** The chat whose reply is running. Another chat opened meanwhile (Clear
    * chat, or deleting the open one) shows Send, and its messages wait. */
   const [runIn, setRunIn] = useState<string>();
@@ -1917,7 +1979,6 @@ function ChatInner({
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
-  const steeringRef = useRef(false);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
@@ -1948,6 +2009,8 @@ function ChatInner({
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
+  /** The last message an ask stopped, for an answer that comes before its card has it. */
+  const askBack = useRef<AskResend | null>(null);
   /** What of a line held for after the reply the person didn't give the
    * window (a resume block that came while a reply ran, a told side answer),
    * by line, for when Stop puts it back in the box. */
@@ -2045,7 +2108,7 @@ function ChatInner({
   const ghostGen = useRef(0);
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const attach = useAttachments(conversationId, { remote, active });
+  const attach = useAttachments(conversationId, { remote });
   const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
@@ -2674,7 +2737,20 @@ function ChatInner({
           if (dropped || !q) return;
           setSessionTodos({
             chat: conversationId,
-            todos: q.todos.map((t) => ({ id: t.id, content: t.content, status: t.status, how: t.how, source: t.source })),
+            todos: q.todos.map((t) => ({
+              id: t.id,
+              content: t.content,
+              status: t.status,
+              how: t.how,
+              source: t.source,
+              order: t.order,
+              worker: t.worker ?? t.owner,
+              model: t.model,
+              rung: t.rung,
+              findings: t.findings,
+              decisions: t.decisions,
+              verification: t.verification,
+            })),
           });
         },
         () => {},
@@ -2945,15 +3021,20 @@ function ChatInner({
   const [following, setFollowing] = useState(true);
   const lastLogHeight = useRef(0);
   const snapping = useRef(false);
-  /** Wheel / touch: only these un-pin. Layout snaps must not look like scroll-away. */
-  const userScrollIntent = useRef(false);
+  /**
+   * When the last wheel or touch move happened. Only a recent one un-pins:
+   * a tick at the end long ago must not let a later layout snap read as
+   * the user scrolling away.
+   */
+  const userScrollAt = useRef(0);
+  const userScrolledJustNow = () => performance.now() - userScrollAt.current < USER_SCROLL_MS;
   const skipNextResize = useRef(false);
   const followRaf = useRef(0);
   function setFollowingLatest(next: boolean) {
     followingRef.current = next;
     logAtEnd.current = next;
     if (next) {
-      userScrollIntent.current = false;
+      userScrollAt.current = 0;
     } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
       // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
       cancelAnimationFrame(followRaf.current);
@@ -3021,7 +3102,7 @@ function ChatInner({
         snapping.current = false;
         // A wheel/touch during the settle window un-pins once snapping ends.
         if (
-          userScrollIntent.current &&
+          userScrolledJustNow() &&
           again &&
           !atLogEnd(again) &&
           followingRef.current
@@ -3163,12 +3244,12 @@ function ChatInner({
     const display = shown ?? displayPromptText(text);
     const label = display !== text ? display : undefined;
     const said = [label ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
+    const pictures = files.flatMap((f) => (f.thumb ? [f.thumb] : []));
     if (!again) {
+      const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
       setItems((now) => [
         ...now,
-        label
-          ? { kind: "user", text: said, sent: text, ...(activeReply ? { replyTo: activeReply } : {}) }
-          : { kind: "user", text: said, ...(activeReply ? { replyTo: activeReply } : {}) },
+        label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
       ]);
     }
     if (fromDraft) {
@@ -3213,6 +3294,11 @@ function ChatInner({
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
     if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
+    if (!moved && stop === NEEDS_CONFIRM_STOP) {
+      const resend = { text, files, as: runs, quote: activeReply };
+      askBack.current = resend;
+      setItems((now) => keepResend(now, resend));
+    }
     // The reply ended well: a line it couldn't take goes next. Halt, Stop or
     // a failure sends nothing more; what was held goes back in the box.
     const waiting = afterReply.current;
@@ -3302,27 +3388,37 @@ function ChatInner({
     void cancelChat(conversationId);
   }
 
-  /** Steer immediately from the active-turn composer without cancelling the turn. */
-  async function steerDirect() {
-    const typed = draft.trim();
-    if (!typed || !busyHere || isSlashCommand(typed, remote) || steeringRef.current) return;
-    const targetConv = conversationId;
-    steeringRef.current = true;
-    let took: boolean;
-    try {
-      took = await steerChat(targetConv, typed);
-    } catch (err) {
-      steeringRef.current = false;
-      if (openNow.current === targetConv) setError(String(err));
+  /** Sets fields on the ask `id`. */
+  function markAsk(id: string, patch: AskState) {
+    setItems((now) =>
+      now.map((it) =>
+        (it.kind === "heavySkillConfirm" || it.kind === "reasoningWhereConfirm") && it.id === id
+          ? { ...it, ...patch }
+          : it,
+      ),
+    );
+  }
+
+  /** Saves an ask's answer, labels it once saved, then sends its message
+   * again as it first went: the same files, quote and run mode. A failed
+   * save leaves the buttons with a plain note. */
+  async function settleAsk(
+    item: Extract<Item, { kind: "heavySkillConfirm" | "reasoningWhereConfirm" }>,
+    label: string,
+    save: () => Promise<boolean>,
+  ) {
+    markAsk(item.id, { saving: true, failed: false });
+    const shouldSend = await save().catch(() => null);
+    if (shouldSend === null) {
+      markAsk(item.id, { saving: false, failed: true });
       return;
     }
-    steeringRef.current = false;
-    if (!took || openNow.current !== targetConv) return;
-    boxUntyped.current = [];
-    setDraft("");
-    setReplyTo(null);
-    setAck("Steered into running reply");
-    setItems((now) => [...now, { kind: "user", text: typed, steered: true }]);
+    markAsk(item.id, { saving: false, answered: label });
+    if (!shouldSend) return;
+    const back = item.resend ?? askBack.current;
+    askBack.current = null;
+    if (back) await deliver(back.text, back.files, false, back.as, true, undefined, back.quote);
+    else await deliver(item.prompt, [], false, undefined, true);
   }
 
   async function answerHeavySkill(
@@ -3337,22 +3433,44 @@ function ChatInner({
           : choice === "pick_model"
             ? "Opening model settings."
             : "Cancelled.";
-    setItems((now) =>
-      now.map((it) => (it.kind === "heavySkillConfirm" && it.id === item.id ? { ...it, answered: label } : it)),
-    );
-    if (choice === "cancel") return;
-    if (choice === "pick_model") {
-      onOpenSettings?.();
+    if (choice === "cancel" || choice === "pick_model") {
+      markAsk(item.id, { answered: label });
+      if (choice === "pick_model") onOpenSettings?.();
       return;
     }
-    try {
-      const shouldSend = await answerHeavySkillConfirm(conversationId, choice, item.cloudModel);
-      if (shouldSend) {
-        await deliver(item.prompt, [], false, undefined, true);
-      }
-    } catch (err) {
-      setError(String(err));
+    await settleAsk(item, label, () => answerHeavySkillConfirm(conversationId, choice, item.cloudModel));
+  }
+
+  function toggleReasoningRemember(item: Extract<Item, { kind: "reasoningWhereConfirm" }>) {
+    setItems((now) =>
+      now.map((it) =>
+        it.kind === "reasoningWhereConfirm" && it.id === item.id
+          ? { ...it, remember: !it.remember }
+          : it,
+      ),
+    );
+  }
+
+  async function answerReasoningWhere(
+    item: Extract<Item, { kind: "reasoningWhereConfirm" }>,
+    choice: ReasoningWhereConfirmChoice,
+  ) {
+    const remember = Boolean(item.remember);
+    const label =
+      choice === "online"
+        ? remember
+          ? "Using online, and remembering."
+          : "Using online for this ask."
+        : choice === "offline"
+          ? remember
+            ? "Using offline, and remembering."
+            : "Using offline for this ask."
+          : "Cancelled.";
+    if (choice === "cancel") {
+      markAsk(item.id, { answered: label });
+      return;
     }
+    await settleAsk(item, label, () => answerReasoningWhereConfirm(conversationId, choice, remember));
   }
 
   async function answerCard(item: ElicitItem, action: ElicitAction, value: string, field?: string) {
@@ -3456,9 +3574,23 @@ function ChatInner({
     setNextUp((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, as: "chat", shown: `$ ${line}` }));
   }
 
+  function runChatAction(action: ChatAction, chatId: string) {
+    const at = Date.now();
+    setItems((now) => [...now, { kind: "chatAction", action, run: `${action}-${at}`, conversationId: chatId, at }]);
+    if (action !== "review") return;
+    reviewTurn.current = true;
+    void deliver(REVIEW_ASK, [], false, "chat");
+  }
+
   /** Runs a slash line and applies what it did. `box` is what the box held
    * when the line was sent, and `files` what was attached to it. */
   async function slash(line: string, box = line, files: typeof attach.files = []) {
+    const action = actionsIn ? chatActionOf(line) : null;
+    if (action && actionsIn) {
+      setDraft((now) => (now.trim() === box.trim() ? "" : now));
+      runChatAction(action, actionsIn);
+      return;
+    }
     if (slashing.current.has(line)) {
       setAck(SLASH_RUNNING);
       return;
@@ -3702,8 +3834,8 @@ function ChatInner({
     const text = draft.trim();
     const files = attach.files;
     noteUntyped(text, boxUntyped.current);
-    // While a reply runs, the app reads what the message is for (files wait
-    // in the box). A typed /btw or /side asks on the side.
+    // Plain typed messages steer the current reply. Files wait in the box.
+    // Explicit side commands and generated draft text retain their routing.
     if (busy) {
       if (runsBesideReply(text, remote)) {
         await slash(text);
@@ -3714,12 +3846,14 @@ function ChatInner({
         setError(remote ? SLASH_WAITS_REMOTE : SLASH_WAITS);
         return;
       }
+      const generated = boxUntyped.current.length > 0;
+      const side = /^\/(btw|side)\s+\S/i.test(text);
       setDraft("");
       boxUntyped.current = [];
       setReplyTo(null);
-      // The web app can't read the turn, so its words steer the reply. In a
-      // chat opened while another chat's reply ends, they go once it ends.
-      if (remote || !busyHere) {
+      // A normal typed interjection is sent unchanged to the active turn.
+      // If it has just ended, steerIn preserves the existing next-turn fallback.
+      if (remote || !busyHere || (!side && !generated)) {
         await steerIn(text);
         return;
       }
@@ -3905,6 +4039,10 @@ function ChatInner({
     answerHeavySkill: (it, choice) => {
       void answerHeavySkill(it, choice);
     },
+    answerReasoningWhere: (it, choice) => {
+      void answerReasoningWhere(it, choice);
+    },
+    toggleReasoningRemember,
   });
   useLayoutEffect(() => {
     rawRowHandlersRef.current = {
@@ -3936,6 +4074,10 @@ function ChatInner({
       answerHeavySkill: (it, choice) => {
         void answerHeavySkill(it, choice);
       },
+      answerReasoningWhere: (it, choice) => {
+        void answerReasoningWhere(it, choice);
+      },
+      toggleReasoningRemember,
     };
   });
   const stableFoldTools = useCallback((key: string, fold: Fold) => {
@@ -3986,6 +4128,18 @@ function ChatInner({
     },
     [],
   );
+  const stableAnswerReasoningWhere = useCallback(
+    (it: Extract<Item, { kind: "reasoningWhereConfirm" }>, choice: ReasoningWhereConfirmChoice) => {
+      rawRowHandlersRef.current.answerReasoningWhere(it, choice);
+    },
+    [],
+  );
+  const stableToggleReasoningRemember = useCallback(
+    (it: Extract<Item, { kind: "reasoningWhereConfirm" }>) => {
+      rawRowHandlersRef.current.toggleReasoningRemember(it);
+    },
+    [],
+  );
   const rowHandlers = useMemo<VirtualRowHandlers>(
     () => ({
       foldThought: stableFoldThought,
@@ -4002,6 +4156,8 @@ function ChatInner({
       dismissPanel: stableDismissPanel,
       chipPick: stableChipPick,
       answerHeavySkill: stableAnswerHeavySkill,
+      answerReasoningWhere: stableAnswerReasoningWhere,
+      toggleReasoningRemember: stableToggleReasoningRemember,
     }),
     [
       stableFoldThought,
@@ -4018,6 +4174,8 @@ function ChatInner({
       stableDismissPanel,
       stableChipPick,
       stableAnswerHeavySkill,
+      stableAnswerReasoningWhere,
+      stableToggleReasoningRemember,
     ],
   );
 
@@ -4026,9 +4184,10 @@ function ChatInner({
   const lane = (
     <section
       key="lane"
-      className={embedded ? "chat embedded" : "chat"}
+      className={`${embedded ? "chat embedded" : "chat"}${attach.dragging ? " dropping" : ""}`}
       aria-label={embedded ? "Agent" : "Chat"}
       onDragOver={attach.onDragOver}
+      onDragLeave={attach.onDragLeave}
       onDrop={attach.onDrop}
     >
       <NeedsYouLiveRegion notices={needsYou} />
@@ -4050,6 +4209,8 @@ function ChatInner({
           onError={setError}
         />
       )}
+      {!remote && !embedded && <ProjectHeader state={project} />}
+      {actionsIn && <ChatActionBar busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
@@ -4090,6 +4251,8 @@ function ChatInner({
               void answerCard(item, approve ? "accept" : "cancel", "", item.fieldName ?? undefined);
             } else if (item.kind === "heavySkillConfirm" && !approve) {
               void answerHeavySkill(item, "cancel");
+            } else if (item.kind === "reasoningWhereConfirm" && !approve) {
+              void answerReasoningWhere(item, "cancel");
             }
           }}
         />
@@ -4117,14 +4280,17 @@ function ChatInner({
         aria-live="polite"
         tabIndex={0}
         onWheel={() => {
-          userScrollIntent.current = true;
+          userScrollAt.current = performance.now();
         }}
         onTouchMove={() => {
-          userScrollIntent.current = true;
+          userScrollAt.current = performance.now();
         }}
         onScroll={(e) => {
           const el = e.currentTarget;
-          if (snapping.current || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+          // A wheel or touch scroll counts even mid-snap: the settle frames
+          // must not swallow it and pull the log back to its end.
+          if (snapping.current && !userScrolledJustNow()) return;
+          if (el.clientHeight === 0 && el.scrollHeight === 0) return;
           const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
           lastLogHeight.current = el.clientHeight;
           if (shrank && followingRef.current) {
@@ -4138,7 +4304,7 @@ function ChatInner({
             return;
           }
           // Only a real user scroll un-pins; content growth re-snaps instead.
-          if (userScrollIntent.current) {
+          if (userScrolledJustNow()) {
             setFollowingLatest(false);
           } else if (followingRef.current) {
             runFollowSnap();
@@ -4363,6 +4529,7 @@ function ChatInner({
         {!remote && (
           <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
         )}
+        {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
         <div className="composer-ghost-wrap">
           {ghost ? (
             <div className="composer-ghost" aria-hidden="true">
@@ -4395,7 +4562,6 @@ function ChatInner({
           onError={setError}
           onHint={setMicLine}
           conversationId={conversationId}
-          busy={busy}
           active={active}
           maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
         />
@@ -4403,23 +4569,13 @@ function ChatInner({
         {busyHere ? (
           <>
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
-              <>
-                <button
-                  type="button"
-                  className="quiet"
-                  title="Inject this steering note into the active turn at its next step without stopping"
-                  onClick={() => void steerDirect()}
-                >
-                  Steer
-                </button>
-                <button
-                  type="submit"
-                  className="quiet"
-                  title="A side question is answered beside this reply, a correction steers it, and a new job waits its turn"
-                >
-                  Send
-                </button>
-              </>
+              <button
+                type="submit"
+                className="quiet"
+                title="Send this message into the active turn without stopping it"
+              >
+                Send
+              </button>
             )}
             <button type="button" onClick={stopReply}>
               Stop
@@ -4437,9 +4593,9 @@ function ChatInner({
         )}
       </form>
       {goalAsk && !busy ? (
-        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} />
+        <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />
       ) : null}
-      {!remote && <BudgetCard busy={busy} onOpenSettings={onOpenSettings} />}
+      {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}

@@ -173,7 +173,8 @@ pub fn interrupt_failed(card: &mut BoardCard, end: &RunEnd, now: u64) -> bool {
 
 /// Startup: every Doing card `host` ran that has no live run is Interrupted
 /// (the app restarted under it). Cards another host runs, cards no run ever
-/// started on, and cards in `live_ids` are left alone. Returns their ids.
+/// started on, cards in `live_ids` and workflow cards (their controller goes
+/// on) are left alone. Returns their ids.
 pub fn interrupt_orphans(
     cards: &mut [BoardCard],
     host: &str,
@@ -186,7 +187,14 @@ pub fn interrupt_orphans(
         let live = live_ids
             .iter()
             .any(|l| *l == c.id || c.thread_id.as_deref() == Some(l.as_str()));
-        if c.status != BoardStatus::InProgress || c.run_state.host != host || !started || live {
+        // A workflow card's controller goes on from the card after a restart.
+        let driven = c.workflow.is_some();
+        if c.status != BoardStatus::InProgress
+            || c.run_state.host != host
+            || !started
+            || live
+            || driven
+        {
             continue;
         }
         if interrupt_card(c, InterruptCause::Restart, now) {
@@ -257,6 +265,7 @@ struct BlockParts {
     goal: String,
     next: String,
     blocker: String,
+    defects: String,
     /// (step number from 1, status, text)
     steps: Vec<(usize, StepStatus, String)>,
     refs: Vec<String>,
@@ -272,6 +281,14 @@ impl BlockParts {
         ] {
             if !value.is_empty() {
                 out.push_str(&format!("\n{name}: {value}"));
+            }
+        }
+        // Checkpoint may already store "Defects: …"; avoid a double label.
+        if !self.defects.is_empty() {
+            if self.defects.starts_with("Defects:") {
+                out.push_str(&format!("\n{}", self.defects));
+            } else {
+                out.push_str(&format!("\nDefects: {}", self.defects));
             }
         }
         if !self.steps.is_empty() {
@@ -315,6 +332,7 @@ pub fn resume_block(card: &BoardCard) -> String {
         goal: clip_line(&cp.goal, CHECKPOINT_GOAL_MAX),
         next: next.clone(),
         blocker: clip_line(&cp.blocker, CHECKPOINT_BLOCKER_MAX),
+        defects: clip_line(&cp.defects, crate::work_item::CHECKPOINT_DEFECTS_MAX),
         steps: card
             .steps
             .iter()
@@ -337,6 +355,10 @@ pub fn resume_block(card: &BoardCard) -> String {
             continue;
         }
         if parts.refs.pop().is_some() {
+            continue;
+        }
+        if !parts.defects.is_empty() {
+            parts.defects.clear();
             continue;
         }
         let open = parts.steps.iter().rposition(|(_, _, t)| *t != next);
@@ -412,6 +434,16 @@ pub fn note_auto_resume(card: &mut BoardCard, ran: bool, now: u64) {
 /// The blocker an auto-resume give-up leaves.
 pub fn give_up_blocker() -> String {
     format!("Auto-resume stopped after {AUTO_RESUME_PER_DAY} tries today. Resume it yourself.")
+}
+
+/// The blocker left on a card when coding verification exhausts its retries.
+pub fn verify_exhausted_blocker(command: &str, attempts: u8) -> String {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        format!("Verification failed after {attempts} attempts. Resume it yourself.")
+    } else {
+        format!("Verification failed after {attempts} attempts (`{cmd}`). Resume it yourself.")
+    }
 }
 
 /// The card leaves Blocked for Doing on resume. The interruption is cleared;
@@ -494,6 +526,7 @@ mod tests {
             model: "m".repeat(CHECKPOINT_TAG_MAX),
             attempt: 9,
             at_ms: 1,
+            ..Default::default()
         });
         c.run_state.interrupted = Some(Interruption {
             cause: InterruptCause::ProviderError,
@@ -628,6 +661,20 @@ mod tests {
     }
 
     #[test]
+    fn resume_block_includes_one_line_defect_summary() {
+        let mut c = doing(HOST_CABIN);
+        c.id = "w-2".into();
+        c.checkpoint.as_mut().unwrap().defects =
+            "Defects: test:edit_verify::bar_breaks (2x)".into();
+        let block = resume_block(&c);
+        assert!(
+            block.contains("\nDefects: test:edit_verify::bar_breaks (2x)\n"),
+            "{block}"
+        );
+        assert!(block.len() <= RESUME_BLOCK_MAX);
+    }
+
+    #[test]
     fn maximal_block_fits_the_cap_and_keeps_goal_next_and_blocker() {
         let c = maximal();
         let full = BlockParts {
@@ -635,6 +682,7 @@ mod tests {
             goal: String::new(),
             next: String::new(),
             blocker: String::new(),
+            defects: String::new(),
             steps: c
                 .steps
                 .iter()
@@ -789,5 +837,14 @@ mod tests {
         assert!(!resume_touches_desktop(&c, false));
         c.kind = WorkKind::Episode;
         assert!(resume_touches_desktop(&c, false));
+    }
+
+    #[test]
+    fn verify_exhausted_blocker_names_command_and_attempts() {
+        let msg = verify_exhausted_blocker("cargo test -p app", 3);
+        assert_eq!(
+            msg,
+            "Verification failed after 3 attempts (`cargo test -p app`). Resume it yourself."
+        );
     }
 }

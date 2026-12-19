@@ -6,8 +6,8 @@
 //   npm run layout-sweep --prefix ui
 //   SWEEP_CHAT_LANE_ONLY=1 npm run layout-sweep --prefix ui   # just the chat-lane section
 //
-// Order 0.11774 adds the chat-lane section: the Chat/Hangout and Code
-// transcripts must fill their column (log content >= 80% of the chat column)
+// Order 0.11774 adds the chat-lane section: the Chat/Hangout
+// transcript must fill its column (log content >= 80% of the chat column)
 // and a message must stay between 60ch and 90ch, at 1100x720 through 7680x4320.
 
 import { spawn } from "node:child_process";
@@ -27,14 +27,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const NAV_VIEWS = [
   { id: "home", label: "Home" },
   { id: "chat", label: "Chat" },
-  { id: "code", label: "Code" },
   { id: "library", label: "Library" },
   { id: "workboard", label: "Workboard" },
   { id: "automations", label: "Automations" },
   { id: "agents", label: "Running now" },
   { id: "team", label: "Agents" },
   { id: "objectives", label: "Objectives" },
-  { id: "command", label: "Command line" },
   { id: "skills", label: "Skills" },
   { id: "connectors", label: "Connectors" },
   { id: "marketplace", label: "Marketplace" },
@@ -42,7 +40,6 @@ export const NAV_VIEWS = [
   { id: "memory", label: "Personal" },
   { id: "pulse", label: "Pulse" },
   { id: "journal", label: "Journal" },
-  { id: "meetings", label: "Meetings" },
   { id: "history", label: "History" },
   { id: "devices", label: "Devices" },
   { id: "fleet", label: "Fleet" },
@@ -81,7 +78,7 @@ export const LIVE_RESIZE_WIDTHS = (() => {
   return step;
 })();
 
-const LIVE_RESIZE_VIEWS = ["home", "chat", "code", "library", "workboard", "settings"];
+const LIVE_RESIZE_VIEWS = ["home", "chat", "library", "workboard", "settings"];
 
 async function viteAnswers(origin) {
   try {
@@ -318,8 +315,21 @@ function measureInPage() {
   return issues;
 }
 
+/** The rail button for a view. Work, Make and PC sit behind More on the lean
+ * rail (since 6909eb7), so open More first when the button is not on the rail. */
+export async function navButton(page, label) {
+  const nav = page.getByRole("navigation", { name: "Views" });
+  await nav.waitFor({ timeout: 15_000 });
+  const btn = nav.getByRole("button", { name: label, exact: true });
+  if ((await btn.count()) === 0) {
+    const more = nav.locator("button.rail-more[aria-expanded='false']");
+    if ((await more.count()) > 0) await more.click({ timeout: 15_000 });
+  }
+  return btn;
+}
+
 async function openView(page, label) {
-  const btn = page.getByRole("navigation", { name: "Views" }).getByRole("button", { name: label, exact: true });
+  const btn = await navButton(page, label);
   await btn.click({ timeout: 15_000 });
   await page
     .waitForFunction(
@@ -469,7 +479,7 @@ export async function runLayoutSweep({
       await liveCtx.close();
     }
 
-    // 4. Chat-lane fill: Chat/Hangout and Code at every size in CHAT_LANE_SIZES.
+    // 4. Chat-lane fill: Chat/Hangout at every size in CHAT_LANE_SIZES.
     const lane = await runChatLaneChecks({ origin: baseOrigin, browser });
     chatLaneRows = lane.rows;
     for (const row of lane.rows) {

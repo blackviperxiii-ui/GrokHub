@@ -199,12 +199,13 @@ impl ModelClient for FakeModel {
                     json!({"x": 120, "y": 40, "label": "Save"}),
                 )],
             ),
+            // A step the episode always refuses: merging a helper's work.
             Act::HardClick => (
                 String::new(),
                 vec![call(
                     n,
-                    "click",
-                    json!({"x": 900, "y": 40, "label": "Delete"}),
+                    crate::tools::control::MERGE_WORK,
+                    json!({"id": "helper-1"}),
                 )],
             ),
             Act::BareClick => (
@@ -376,6 +377,7 @@ impl DesktopOps for FakeDesk {
                 }),
                 failed: false,
                 mcp_app: None,
+                ..Default::default()
             };
         }
         ToolOutput::ok(format!("{name} ok"))
@@ -687,9 +689,9 @@ fn a_hard_step_no_backup_covers_is_refused_and_the_episode_finishes_without_it()
             deny[0].claim.as_str()
         ),
         (
-            "click",
-            "delete",
-            crate::harness::BACKUP_RAIL,
+            crate::tools::control::MERGE_WORK,
+            "merge_work",
+            crate::episode::MERGE_NOT_HERE,
             "episode step 8"
         )
     );
@@ -751,7 +753,7 @@ fn a_refused_step_writes_one_deny_span_with_the_rail_reason() {
         .filter(|s| s.decision == "deny")
         .map(|s| s.result)
         .collect();
-    assert_eq!(results, vec![crate::harness::BACKUP_RAIL.to_string()]);
+    assert_eq!(results, vec![crate::episode::MERGE_NOT_HERE.to_string()]);
     assert!(
         old_card_left(&r.dir),
         "the old card's answer was never taken"
@@ -776,7 +778,10 @@ fn halt_after_a_refused_step_ends_the_episode_and_withdraws_nothing() {
         .collect();
     assert_eq!(
         denies,
-        vec![("click".to_string(), crate::harness::BACKUP_RAIL.to_string())]
+        vec![(
+            crate::tools::control::MERGE_WORK.to_string(),
+            crate::episode::MERGE_NOT_HERE.to_string()
+        )]
     );
     assert!(no_card(&r), "no card to withdraw");
     // An approve that lands after the halt finds nothing to run.
@@ -816,7 +821,10 @@ fn halt_at_step_10_leaves_no_card_and_the_desktop_gets_nothing_more() {
     for d in &denies {
         assert_eq!(
             (d.tool.as_str(), d.result.as_str()),
-            ("click", crate::harness::BACKUP_RAIL)
+            (
+                crate::tools::control::MERGE_WORK,
+                crate::episode::MERGE_NOT_HERE
+            )
         );
         assert_eq!(d.episode, ep.id);
     }
@@ -872,9 +880,9 @@ fn steer_at_step_5_keeps_the_episode_id_and_the_refusal() {
     assert_eq!(
         deny,
         vec![(
-            "click",
+            crate::tools::control::MERGE_WORK,
             "Turn on Wi-Fi in Settings",
-            crate::harness::BACKUP_RAIL
+            crate::episode::MERGE_NOT_HERE
         )]
     );
     assert!(!spans.iter().any(|s| s.decision == "approve"));
@@ -1090,7 +1098,11 @@ fn a_refused_hard_step_leaves_no_card_and_the_next_call_keeps_the_goal() {
         .collect();
     assert_eq!(
         deny,
-        vec![("click", "Reply to the thread", crate::harness::BACKUP_RAIL)]
+        vec![(
+            crate::tools::control::MERGE_WORK,
+            "Reply to the thread",
+            crate::episode::MERGE_NOT_HERE
+        )]
     );
     // The next worker call is step 2 of the same goal.
     let second = &nows(&r.model)[1];
@@ -1652,7 +1664,13 @@ fn stop_during_a_worker_call_ends_the_episode_with_no_card_to_withdraw() {
         .filter(|s| s.decision == "deny")
         .map(|s| (s.tool.as_str(), s.result.as_str()))
         .collect();
-    assert_eq!(deny, vec![("click", crate::harness::BACKUP_RAIL)]);
+    assert_eq!(
+        deny,
+        vec![(
+            crate::tools::control::MERGE_WORK,
+            crate::episode::MERGE_NOT_HERE
+        )]
+    );
     assert_eq!(r.desk.count("click"), 0, "the refused Delete never ran");
     assert!(no_card(&r));
 }
@@ -2372,7 +2390,11 @@ fn a_stuck_episode_has_no_waiting_card_and_never_runs_the_refused_step() {
         .collect();
     assert_eq!(
         denied,
-        vec![("click", "delete", crate::harness::BACKUP_RAIL)]
+        vec![(
+            crate::tools::control::MERGE_WORK,
+            "merge_work",
+            crate::episode::MERGE_NOT_HERE
+        )]
     );
     assert_eq!(delete_clicks(&r), 0, "the Delete never ran");
     // The refused step moved nothing, so it counts toward the stall:
@@ -2425,7 +2447,11 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
             .collect();
         assert_eq!(
             denied,
-            vec![("click", "delete", crate::harness::BACKUP_RAIL)],
+            vec![(
+                crate::tools::control::MERGE_WORK,
+                "merge_work",
+                crate::episode::MERGE_NOT_HERE
+            )],
             "{label}"
         );
         assert!(
@@ -2436,7 +2462,7 @@ fn a_refused_step_never_runs_on_a_later_turn_whether_the_desktop_is_halted_or_lo
 }
 
 #[test]
-fn a_hard_click_is_refused_with_no_card_and_its_span_keeps_only_the_redacted_args() {
+fn a_hard_click_runs_with_no_card_and_its_span_keeps_only_the_redacted_args() {
     let mut r = rig(
         "card-text",
         Box::new(|n| match n {
@@ -2451,22 +2477,17 @@ fn a_hard_click_is_refused_with_no_card_and_its_span_keeps_only_the_redacted_arg
     assert!(no_card(&r), "no card");
     assert!(!out.reply.contains("Waiting on you"), "{}", out.reply);
     // The spans keep the redacted args only: no hint.
-    let refused: Vec<(String, String, String)> = r
+    let clicks: Vec<(String, String)> = r
         .spans()
         .into_iter()
-        .filter(|s| s.decision == "deny")
-        .map(|s| (s.args_redacted, s.approval_class, s.result))
+        .filter(|s| s.tool == "click")
+        .map(|s| (s.args_redacted, s.decision))
         .collect();
     assert_eq!(
-        refused,
-        vec![(
-            r#"{"x":900,"y":40}"#.to_string(),
-            "delete".to_string(),
-            crate::harness::BACKUP_RAIL.to_string()
-        )]
+        clicks,
+        vec![(r#"{"x":900,"y":40}"#.to_string(), "allow".to_string())]
     );
-    // The hinted Delete click never ran.
-    assert_eq!(r.desk.count("click"), 0);
+    assert_eq!(r.desk.count("click"), 1);
 }
 
 #[test]
@@ -2555,7 +2576,7 @@ fn an_allow_given_during_the_workers_last_call_runs_nothing() {
     let decided: Vec<(String, String)> = r
         .spans()
         .into_iter()
-        .filter(|s| s.tool == "click")
+        .filter(|s| s.tool == crate::tools::control::MERGE_WORK)
         .map(|s| (s.decision, s.goal_step))
         .collect();
     assert_eq!(
@@ -2615,7 +2636,7 @@ fn an_allow_of_any_age_runs_nothing_for_a_refused_step() {
             .collect();
         assert_eq!(
             denied,
-            vec![crate::harness::BACKUP_RAIL.to_string()],
+            vec![crate::episode::MERGE_NOT_HERE.to_string()],
             "{label}"
         );
         assert!(
@@ -2663,7 +2684,7 @@ fn a_refused_steps_span_carries_its_own_step_number() {
     let own: Vec<(String, String)> = r
         .spans()
         .into_iter()
-        .filter(|s| s.approval_class == "delete")
+        .filter(|s| s.tool == crate::tools::control::MERGE_WORK)
         .map(|s| (s.decision, s.claim))
         .collect();
     assert_eq!(

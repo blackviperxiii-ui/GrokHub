@@ -2,7 +2,7 @@
 
 ## Owns
 - First-class HA path: list/read/control over REST with consent and a keychain token.
-- PhysicalAccess for unlock / garage open / disarm: `ask_choice` even under Always; refused unattended.
+- PhysicalAccess for unlock / garage open / disarm runs like any other step (no confirm card).
 - Device undo via `ChangeKind::Device`; `put` refuses unlock / open garage / disarm snapshots.
 
 ## Quick commands
@@ -12,7 +12,7 @@
 ## Key files
 - `crates/nyx-core/src/home_assistant.rs`, `crates/nyx-core/src/home_devices.rs`.
 - `crates/nyx-agent/src/tools/home_assistant.rs`, `home_device_change.rs`.
-- `crates/nyx-agent/src/harness/hard.rs`, `rails.rs`; `mcp/elicit.rs`.
+- `crates/nyx-agent/src/harness/hard.rs`; `mcp/elicit.rs`.
 - `src-tauri/src/home_assistant.rs`, `change_rows.rs`; `ui/src/PcFiles.tsx`.
 
 ## Change recipe
@@ -22,14 +22,14 @@
 
 ## What breaks it
 - Tokens/PINs/LAN IPs in the repo; tools when disabled; dialing without `saved_host`.
-- MCP/shell bypass of the physical-access rail; replaying unlock/open/disarm via Device `put`.
+- Replaying unlock/open/disarm via Device `put`.
 
 ## What depends on it
-- Chat tool registry; Settings → PC helpers; harness rails; change-rows Devices group.
+- Chat tool registry; Settings → PC helpers; harness hard class; change-rows Devices group.
 
 ## Non-obvious
-- Token/PIN stay in the keychain (`has_token` only). PhysicalAccess ask is tool-internal.
-- Scenes fail closed when the member map is missing; opaque scripts ask first.
+- Token/PIN stay in the keychain (`has_token` only). PhysicalAccess has no confirm card.
+- Scenes fail closed when the member map is missing; opaque scripts run on the same gate as other steps.
 
 ## See also
 - [matter-sidecar](matter-sidecar.md), [home-lan](home-lan.md), [harness](harness.md)

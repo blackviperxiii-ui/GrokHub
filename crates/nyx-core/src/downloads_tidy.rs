@@ -298,15 +298,23 @@ fn evidence_lines(findings: &[Finding]) -> Vec<String> {
 
 fn move_offer(findings: &[Finding]) -> FixOffer {
     let n = findings.len();
-    let noun = if n == 1 { "file" } else { "files" };
-    let paths = findings
+    let (det, noun) = if n == 1 {
+        ("this", "file")
+    } else {
+        ("these", "files")
+    };
+    let label = format!("Move {det} {n} {noun} to the Recycle Bin");
+    let paths: Vec<String> = findings
         .iter()
         .map(|f| display_path(&f.file.path))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    // Pulse routes this chip as mode "tidy": approve the list, then
+    // pc_tidy_trash / trash_paths.
+    // `steps` carries the Downloads filenames for that native move.
     FixOffer {
-        label: format!("Move these {n} {noun} to the Recycle Bin"),
-        prompt: format!("Move these {n} {noun} to the Recycle Bin:\n{paths}"),
+        label: label.clone(),
+        prompt: format!("{label}:\n{}", paths.join("\n")),
+        steps: findings.iter().map(|f| f.file.name.clone()).collect(),
         ..Default::default()
     }
 }
@@ -596,6 +604,15 @@ mod tests {
             report.offers[0].label,
             "Move these 4 files to the Recycle Bin"
         );
+        assert_eq!(
+            report.offers[0].steps,
+            vec![
+                "report (1).pdf".to_string(),
+                "photos.zip".to_string(),
+                "DiscordSetup.exe".to_string(),
+                "ubuntu-24.04-desktop-amd64.iso".to_string(),
+            ]
+        );
         let ctx = crate::card_report::card_context(&posted).expect("context");
         assert!(
             ctx.contains("Flagged by the weekly Downloads check"),
@@ -675,6 +692,45 @@ mod tests {
         assert_eq!(human_bytes(1536 * MB), "1.5 GB");
         assert_eq!(human_bytes(340 * MB), "340 MB");
         assert_eq!(human_bytes(5000), "5 KB");
+    }
+
+    #[test]
+    fn move_offer_says_this_for_one_file_and_these_for_many() {
+        let one = vec![Finding {
+            file: file("OldAppSetup.exe", 120 * MB, 20),
+            kind: Kind::Installer,
+            why: "OldApp is already installed".into(),
+        }];
+        let offer = move_offer(&one);
+        assert_eq!(offer.label, "Move this 1 file to the Recycle Bin");
+        assert!(
+            offer.prompt.starts_with("Move this 1 file to the Recycle Bin:\n"),
+            "{}",
+            offer.prompt
+        );
+        assert!(
+            offer
+                .prompt
+                .contains("/home/user/Downloads/OldAppSetup.exe"),
+            "{}",
+            offer.prompt
+        );
+        assert_eq!(offer.steps, vec!["OldAppSetup.exe".to_string()]);
+
+        let two = vec![
+            one[0].clone(),
+            Finding {
+                file: file("ToolInstaller.msi", 47 * MB, 12),
+                kind: Kind::Installer,
+                why: "Tool is already installed".into(),
+            },
+        ];
+        let many = move_offer(&two);
+        assert_eq!(many.label, "Move these 2 files to the Recycle Bin");
+        assert_eq!(
+            many.steps,
+            vec!["OldAppSetup.exe".to_string(), "ToolInstaller.msi".to_string()]
+        );
     }
 
     #[test]

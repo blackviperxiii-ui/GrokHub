@@ -262,7 +262,34 @@ impl DevicePlan {
     }
 }
 
+/// Share of a dedicated GPU's VRAM one process keeps in dedicated memory on
+/// Windows; past it the driver moves the rest to shared system memory. An
+/// RX 9070 XT held 13,406 of 16,304 MiB (docs/audits/local-runtime-measured-2026-12.md).
+pub const WINDOWS_DEDICATED_PCT: u64 = 82;
+
 impl LocalProfile {
+    /// VRAM a model can count on in dedicated memory: the plan's GPUs, free
+    /// where read and their size where not, capped on Windows at
+    /// [`WINDOWS_DEDICATED_PCT`] of each card. Zero on unified memory or
+    /// with no dedicated GPU.
+    pub fn gpu_room_mb(&self) -> u64 {
+        let plan = self.device_plan();
+        if plan.unified() {
+            return 0;
+        }
+        plan.gpus
+            .iter()
+            .map(|g| {
+                let free = g.free_vram_mb.unwrap_or(g.vram_mb);
+                if self.os == "windows" {
+                    free.min(g.vram_mb * WINDOWS_DEDICATED_PCT / 100)
+                } else {
+                    free
+                }
+            })
+            .sum()
+    }
+
     /// The GPU to show: the discrete one with the most VRAM, else the first.
     /// Probe order isn't a ranking (an APU can be `card0`).
     pub fn main_gpu(&self) -> Option<&Gpu> {

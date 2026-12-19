@@ -217,7 +217,7 @@ pub struct Attach {
 pub const ATTACH_FILE: &str = "attach.json";
 
 /// Where Playwright writes files while attached: beside its profile in the
-/// config folder, which `read_file` and sandboxed commands can't reach.
+/// config folder.
 const ATTACHED_OUTPUT: &str = "attached-output";
 
 fn attach_path(config_dir: &Path) -> PathBuf {

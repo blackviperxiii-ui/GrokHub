@@ -1,21 +1,13 @@
 import { errorText } from "./errorText";
-import { notifyDeployPlanChanged } from "./CodeDeploy";
 import { useEffect, useEffectEvent, useState } from "react";
-import {
-  codeDeployPlan,
-  codeDeploySave,
-  getCodeShip,
-  saveCodeShip,
-  type CodeDeployPlan,
-  type CodeShipSettings,
-} from "./api";
-import { CodeSecrets } from "./CodeSecrets";
+import { getCodeShip, saveCodeShip, type CodeShipSettings } from "./api";
+import { BoardWatchPanel } from "./BoardWatchPanel";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { Toggle } from "./Toggle";
 import "./features/code/Code.css";
 
 export const CODE_SETTINGS_NOTE =
-  "Tests, deploys, pushes and PRs run when you click them, with no confirm. The rules below decide what can run.";
+  "Tests, pushes and PRs run from a chat with a project attached when you click them, with no confirm. The rules below decide what can run.";
 
 export const SHIP_SETTINGS_RULES =
   "Pushes and PRs run with no confirm. main, the repo's default branch and the branches below are never pushed, nothing is force-pushed, and no branch is deleted.";
@@ -103,89 +95,6 @@ export function ShipSettings() {
   );
 }
 
-export const DEPLOY_SETTINGS_NOTE =
-  "Off until you turn it on. Once on, Deploy runs this project's command when you click it, with no confirm.";
-
-/** Settings → Code → Deploy: the switch and this project's command. */
-export function DeploySettings() {
-  const [plan, setPlan] = useState<CodeDeployPlan | null>(null);
-  const [command, setCommand] = useState("");
-  const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  // Runs each time this page shows. A command typed in and not saved keeps the
-  // edit; untouched, the box takes the fresh one.
-  const refresh = useEffectEvent((next: CodeDeployPlan) => {
-    const was = plan;
-    setPlan(next);
-    if (!was || command.trim() === was.command) setCommand(next.command);
-  });
-  useEffect(() => {
-    codeDeployPlan().then(
-      (next) => refresh(next),
-      (err) => setNote(errorText(err)),
-    );
-  }, []);
-
-  async function save(enabled: boolean, text: string) {
-    setBusy(true);
-    setNote(null);
-    try {
-      await codeDeploySave(enabled, text);
-      notifyDeployPlanChanged();
-      const next = await codeDeployPlan();
-      setPlan(next);
-      setCommand(next.command);
-    } catch (err) {
-      setNote(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (!plan) return note ? <p className="note">{note}</p> : null;
-  const changed = command.trim() !== plan.command;
-  return (
-    <div className="code-settings" role="group" aria-label="Deploy">
-      <h3>Deploy</h3>
-      <p className="note">{DEPLOY_SETTINGS_NOTE}</p>
-      <Toggle checked={plan.deployEnabled} disabled={busy} onChange={(on) => void save(on, command)}>
-        Let the Code tab deploy this project
-      </Toggle>
-      {plan.deployEnabled && (
-        <form
-          className="code-test-row"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (busy || !changed) return;
-            void save(plan.deployEnabled, command);
-          }}
-        >
-          <label>
-            Deploy command
-            <input
-              value={command}
-              spellCheck={false}
-              autoComplete="off"
-              placeholder="npm run deploy"
-              disabled={busy}
-              onChange={(e) => setCommand(e.target.value)}
-            />
-          </label>
-          <button type="submit" disabled={busy || !changed}>
-            Save deploy command
-          </button>
-        </form>
-      )}
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
-    </div>
-  );
-}
-
 /** Settings → Code. */
 export function CodeSettings({ showDeveloper }: { showDeveloper?: boolean }) {
   const dev = useDeveloperSettings(showDeveloper === undefined);
@@ -194,8 +103,7 @@ export function CodeSettings({ showDeveloper }: { showDeveloper?: boolean }) {
     <div className="code-settings" role="group" aria-label="Code settings">
       <p className="note">{CODE_SETTINGS_NOTE}</p>
       {visible && <ShipSettings />}
-      {visible && <DeploySettings />}
-      <CodeSecrets />
+      {visible && <BoardWatchPanel />}
     </div>
   );
 }

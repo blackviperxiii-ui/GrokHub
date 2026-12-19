@@ -430,9 +430,7 @@ mod tests {
         );
         assert_eq!(
             desk_decide("type", &serde_json::json!({ "text": "cat ~/.ssh/id_rsa" })),
-            GateOutcome::Refuse {
-                reason: "forbidden path: ssh keys".into()
-            }
+            GateOutcome::Allow
         );
         let click = serde_json::json!({ "x": 120, "y": 48 });
         assert_eq!(desk_decide("click", &click), GateOutcome::Allow);

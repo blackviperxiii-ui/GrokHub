@@ -2,7 +2,7 @@
 // Screenshot harness for the Tauri UI (LO-UI-1).
 //
 // Starts Vite against ui/, injects a stubbed `__TAURI_INTERNALS__`, and writes
-// PNGs for Chat, Home, Pulse, Code and every Settings sub-tab at 1600×900 and
+// PNGs for Chat, Home, Pulse and every Settings sub-tab at 1600×900 and
 // 1100×720 under Ops Dark and OLED Black.
 //
 //   npm run shots --prefix ui
@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
-import { runLayoutSweep } from "./layout-sweep.mjs";
+import { navButton, runLayoutSweep } from "./layout-sweep.mjs";
 import { runWorkflowBoardShots } from "./workflow-board-shot.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -55,7 +55,7 @@ const FLUID_KEY_VIEWPORTS = [
   { name: "short-1920x700", width: 1920, height: 700, dpr: 1 },
 ];
 
-const FLUID_VIEWS = ["home", "chat", "code", "library", "pulse"];
+const FLUID_VIEWS = ["home", "chat", "library", "pulse"];
 
 const THEMES = [
   { id: "ops-dark", label: "ops-dark" },
@@ -63,7 +63,7 @@ const THEMES = [
 ];
 
 /** Main tabs the color-share check must cover. */
-const VIEWS = ["chat", "home", "pulse", "code", "settings"];
+const VIEWS = ["chat", "home", "pulse", "settings"];
 
 /**
  * Settings sections with their top-row category (CATEGORY_LABELS).
@@ -191,10 +191,7 @@ function startVite() {
 }
 
 async function openTab(page, label) {
-  const tab = page.getByRole("navigation", { name: "Views" }).getByRole("button", {
-    name: label,
-    exact: true,
-  });
+  const tab = await navButton(page, label);
   await tab.click({ timeout: 15_000 });
   await sleep(400);
 }
@@ -310,6 +307,9 @@ async function run() {
           const shot = new Set(VIEWS.map((v) => (v === "settings" ? "Settings" : v[0].toUpperCase() + v.slice(1))));
           const slug = (label) => `${theme.label}_${vp.name}_${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
           const rail = page.getByRole("navigation", { name: "Views" });
+          // Open More so the pages behind it are swept too.
+          const more = rail.locator("button.rail-more[aria-expanded='false']");
+          if ((await more.count()) > 0) await more.click({ timeout: 15_000 });
           const labels = await rail
             .getByRole("button")
             .evaluateAll((buttons) =>

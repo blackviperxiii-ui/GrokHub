@@ -179,4 +179,24 @@ describe("WorkflowRail", () => {
     await screen.findByRole("button", { name: "Retry" });
     expect(onPage).toHaveBeenCalledWith(PAGE);
   });
+
+  it("says why later steps re-opened only while the workflow carries a reset", () => {
+    const line = "Test will run again because Build changed the work after it passed.";
+    const { rerender } = render(
+      <WorkflowRail card={card()} blocked={false} checking={null} busy={false} onPage={vi.fn()} onError={vi.fn()} />,
+    );
+    expect(screen.queryByText(line)).toBeNull();
+    rerender(
+      <WorkflowRail
+        card={card({ workflow: { name: "Plan, build, test, verify", retryMax: 3, reset: line } })}
+        blocked={false}
+        checking={null}
+        busy={false}
+        onPage={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(line)).toHaveClass("wf-reset");
+  });
 });
+

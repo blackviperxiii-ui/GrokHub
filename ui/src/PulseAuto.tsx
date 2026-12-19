@@ -6,6 +6,7 @@ import {
   setPulseAutoPause,
   type PulseAuto as View,
 } from "./api";
+import { errorText } from "./errorText";
 import { Toggle } from "./Toggle";
 import { StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
@@ -27,9 +28,17 @@ export function PulseAuto() {
   const { note, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
-    getPulseAuto().then(setView, fail);
-  }, [fail]);
+    let current = true;
+    getPulseAuto().then(
+      (next) => { if (current) setView(next); },
+      (err) => { if (current) setLoadError(errorText(err)); },
+    );
+    return () => { current = false; };
+  }, [attempt]);
 
   async function save(change: () => Promise<View>) {
     setBusy(true);
@@ -43,6 +52,22 @@ export function PulseAuto() {
     }
   }
 
+  if (!view) {
+    return (
+      <div className="pulse-auto" role="group" aria-label="Fixes and reminders">
+        {loadError ? (
+          <>
+            <p className="note warn" role="alert">Couldn't read Pulse settings. {loadError}</p>
+            <button type="button" onClick={() => {
+              setLoadError(null);
+              setAttempt((n) => n + 1);
+            }}>Try again</button>
+          </>
+        ) : <p className="note" role="status">Loading Pulse settings…</p>}
+      </div>
+    );
+  }
+
   return (
     <div className="pulse-auto" role="group" aria-label="Fixes and reminders">
       <div className="pulse-auto-group">
@@ -50,7 +75,7 @@ export function PulseAuto() {
           <h2>Fixes that run on their own</h2>
         </div>
         <p className="note">{AUTO_FIXES_HELP}</p>
-        {view?.fixes.map((fix) => (
+        {view.fixes.map((fix) => (
           <div key={fix.id} className="pulse-auto-item">
             <Toggle
               checked={fix.on}
@@ -67,41 +92,36 @@ export function PulseAuto() {
         <div className="wb-section-head">
           <h2>{REMINDERS_TITLE}</h2>
         </div>
-        {view && (
-          <div className="pulse-auto-item">
-            <Toggle
-              checked={view.reminders}
-              disabled={busy}
-              onChange={(next) => void save(() => setProactiveReminders(next))}
-            >
-              {REMINDERS_TITLE}
-            </Toggle>
-            <p className="note">{REMINDERS_HELP}</p>
-          </div>
-        )}
-        {!view && <p className="note">{REMINDERS_HELP}</p>}
+        <div className="pulse-auto-item">
+          <Toggle
+            checked={view.reminders}
+            disabled={busy}
+            onChange={(next) => void save(() => setProactiveReminders(next))}
+          >
+            {REMINDERS_TITLE}
+          </Toggle>
+          <p className="note">{REMINDERS_HELP}</p>
+        </div>
       </div>
       <div className="pulse-auto-group">
         <div className="wb-section-head">
           <h2>{DONE_FOR_YOU_TITLE}</h2>
         </div>
-        {view && (
-          <div className="pulse-auto-item">
-            <Toggle
-              checked={view.pause.on}
-              disabled={busy}
-              onChange={(next) => void save(() => setPulseAutoPause(next))}
-            >
-              {view.pause.label}
-            </Toggle>
-            <p className="note">{view.pause.note}</p>
-            {view.pause.on && view.pause.held && (
-              <p className="note" role="status">
-                {view.pause.held}
-              </p>
-            )}
-          </div>
-        )}
+        <div className="pulse-auto-item">
+          <Toggle
+            checked={view.pause.on}
+            disabled={busy}
+            onChange={(next) => void save(() => setPulseAutoPause(next))}
+          >
+            {view.pause.label}
+          </Toggle>
+          <p className="note">{view.pause.note}</p>
+          {view.pause.on && view.pause.held && (
+            <p className="note" role="status">
+              {view.pause.held}
+            </p>
+          )}
+        </div>
       </div>
       <StatusLine note={note} />
     </div>

@@ -65,7 +65,7 @@ export function blockedSentence(card: BoardCard): string {
 }
 
 /** The card face: one segment a step, the current step's state and tries,
- * and on a blocked card why it stopped with Retry. */
+ * why later steps re-opened, and on a blocked card why it stopped with Retry. */
 export function WorkflowRail({
   card,
   blocked,
@@ -132,6 +132,7 @@ export function WorkflowRail({
           )}
         </p>
       )}
+      {card.workflow.reset && <p className="card-status wf-reset">{card.workflow.reset}</p>}
       {blocked && (
         <div className="wf-blocked">
           <span>{blockedSentence(card)}</span>

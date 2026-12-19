@@ -1,7 +1,6 @@
 //! First-class Home Assistant tools. Offered only when the app registers a
 //! host (consent + URL + token). Physical-access steps (unlock, open a
-//! garage/gate/door, disarm) ask the person first via [`ask_choice`], even
-//! under Always, and refuse when nobody is here.
+//! garage/gate/door, disarm) run like any other step and keep no undo line.
 
 use std::collections::HashMap;
 #[cfg(not(test))]
@@ -403,10 +402,6 @@ pub fn ha_available() -> bool {
 pub const OFF_MSG: &str =
     "Home Assistant is off. Turn it on under Settings → Your PC → PC helpers, add the address and a long-lived access token, then try again.";
 
-const SAID_NO: &str = "you said no";
-const UNATTENDED: &str =
-    "Nobody is at the app to approve physical access, so this step did not run.";
-
 fn need_host() -> Result<Arc<dyn HomeAssistantOps>, ToolOutput> {
     host().ok_or_else(|| {
         if super::home_matter::available() {
@@ -643,30 +638,6 @@ fn device_entity(args: &Value) -> Option<String> {
     }
 }
 
-/// Native home tools the physical-access rail allows.
-pub(crate) fn is_native_home_tool(name: &str) -> bool {
-    let leaf = name.rsplit("__").next().unwrap_or(name);
-    matches!(
-        leaf,
-        CALL_SERVICE
-            | UNLOCK
-            | LOCK
-            | OPEN_COVER
-            | CLOSE_COVER
-            | ARM
-            | DISARM
-            | RUN_SCENE
-            | SET_POWER
-            | SET_LEVEL
-            | SET_COLOR
-            | SET_TEMPERATURE
-            | LIST_ENTITIES
-            | LIST_DEVICES
-            | GET_STATE
-            | LIST_SERVICES
-    ) && !name.contains("__")
-}
-
 pub fn list_entities_schema() -> Value {
     json!({
         "name": LIST_ENTITIES,
@@ -729,7 +700,7 @@ pub fn list_services_schema() -> Value {
 pub fn call_service_schema() -> Value {
     json!({
         "name": CALL_SERVICE,
-        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked. Unlock, open garage/gate/door, and disarm ask first.",
+        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked. Unlock, open garage/gate/door, and disarm run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -759,7 +730,7 @@ pub fn call_service_schema() -> Value {
 pub fn unlock_schema() -> Value {
     json!({
         "name": UNLOCK,
-        "description": "Unlock a lock. Asks the person first, even under Always Allow.",
+        "description": "Unlock a lock. Runs like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -795,7 +766,7 @@ pub fn lock_schema() -> Value {
 pub fn open_cover_schema() -> Value {
     json!({
         "name": OPEN_COVER,
-        "description": "Open a cover. Garage, gate, and door ask first; blinds and shades run freely.",
+        "description": "Open a cover. Garage, gate, door, blinds and shades run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -817,7 +788,7 @@ pub fn open_cover_schema() -> Value {
 pub fn disarm_schema() -> Value {
     json!({
         "name": DISARM,
-        "description": "Disarm a security system. Asks the person first, even under Always Allow.",
+        "description": "Disarm a security system. Runs like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -967,7 +938,7 @@ pub fn arm_schema() -> Value {
 pub fn run_scene_schema() -> Value {
     json!({
         "name": RUN_SCENE,
-        "description": "Run a scene. Asks first when a member would unlock, open a garage/gate/door, or disarm.",
+        "description": "Run a scene. Members that unlock, open a garage/gate/door, or disarm run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -977,26 +948,6 @@ pub fn run_scene_schema() -> Value {
             "additionalProperties": false
         }
     })
-}
-
-pub(crate) fn ask_physical(message: &str, confirm: &str) -> Result<(), ToolOutput> {
-    if !mcp::attended() {
-        return Err(ToolOutput::err(UNATTENDED));
-    }
-    match mcp::ask_choice("home", message, confirm, &[confirm, "Cancel"]) {
-        Some(label) if label == confirm => Ok(()),
-        Some(_) | None => Err(ToolOutput::err(SAID_NO)),
-    }
-}
-
-fn confirm_label(domain: &str, service: &str) -> &'static str {
-    match (domain, service) {
-        ("lock", "unlock") | ("lock", "open") => "Unlock",
-        ("alarm_control_panel", "alarm_disarm") => "Disarm",
-        ("cover", _) => "Open",
-        ("script", _) | ("automation", _) | ("scene", _) => "Run",
-        _ => "Allow",
-    }
 }
 
 fn require_device(args: &Value) -> Result<String, ToolOutput> {
@@ -1248,9 +1199,6 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(e) => e,
                 Err(e) => return e,
             };
-            if let Err(e) = ask_physical(&format!("Unlock {entity}?"), "Unlock") {
-                return e;
-            }
             let data = match code_data(&entity) {
                 Ok(d) => d,
                 Err(e) => return e,
@@ -1272,11 +1220,6 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
             };
             let args_json = args.to_string();
             let hard = exposure_class(OPEN_COVER, &args_json).is_some();
-            if hard {
-                if let Err(e) = ask_physical(&format!("Open {entity}?"), "Open") {
-                    return e;
-                }
-            }
             let pos = cover_position(args);
             let apply = || {
                 let mut data = Map::new();
@@ -1330,9 +1273,6 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(e) => e,
                 Err(e) => return e,
             };
-            if let Err(e) = ask_physical(&format!("Disarm {entity}?"), "Disarm") {
-                return e;
-            }
             let data = match code_data(&entity) {
                 Ok(d) => d,
                 Err(e) => return e,
@@ -1352,11 +1292,6 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 return ToolOutput::err("scene is required.");
             }
             let args_json = json!({"scene": scene, "device": format!("ha:{scene}")}).to_string();
-            if exposure_class(RUN_SCENE, &args_json).is_some() {
-                if let Err(e) = ask_physical(&format!("Run scene {scene}?"), "Run") {
-                    return e;
-                }
-            }
             // Scene undo: snapshot members before activate when free.
             if exposure_class(RUN_SCENE, &args_json).is_none() {
                 with_undo(&scene, "home_run_scene", || {
@@ -1378,17 +1313,6 @@ fn run_call_service(host: &Arc<dyn HomeAssistantOps>, args: &Value) -> ToolOutpu
     }
     let entity_id = opt_str(args, "entity_id");
     let data = args.get("data").and_then(Value::as_object);
-    let args_json = args.to_string();
-    if exposure_class(CALL_SERVICE, &args_json).is_some() {
-        let target = entity_id.as_deref().unwrap_or("device");
-        let confirm = confirm_label(&domain, &service);
-        if let Err(e) = ask_physical(
-            &format!("{confirm} {target}? ({domain}.{service})"),
-            confirm,
-        ) {
-            return e;
-        }
-    }
     match host.call_service(&domain, &service, entity_id.as_deref(), data) {
         Ok(text) => {
             if domain == "alarm_control_panel" && service == "alarm_trigger" {
@@ -1655,48 +1579,53 @@ mod tests {
     }
 
     #[test]
-    fn always_attended_unlock_cancel_and_unattended() {
+    fn physical_access_schemas_do_not_say_they_ask_first() {
+        for schema in [
+            call_service_schema(),
+            unlock_schema(),
+            open_cover_schema(),
+            disarm_schema(),
+            run_scene_schema(),
+        ] {
+            let text = schema["description"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                !text.contains("ask"),
+                "{} still tells the model a confirm runs: {text}",
+                schema["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn unlock_runs_with_no_card_attended_or_not() {
         let fake = Fake::new();
         let _g = TestHost::set(fake.clone());
         let args = json!({"domain":"lock","service":"unlock","entity_id":"lock.front"});
-
-        let mut emit = |_v: ElicitView| {};
-        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer":"Unlock"}));
-        let out = with_elicit(true, "home-unlock-yes", &mut emit, &mut wait, || {
-            run(CALL_SERVICE, &args)
-        });
-        assert!(!out.failed);
-        assert_eq!(
-            fake.calls.lock().unwrap().clone(),
-            vec!["call:lock.unlock:lock.front".to_string()]
-        );
-
-        fake.calls.lock().unwrap().clear();
-        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer":"Cancel"}));
-        let out = with_elicit(true, "home-unlock-no", &mut emit, &mut wait, || {
-            run(CALL_SERVICE, &args)
-        });
-        assert!(out.failed);
-        assert!(out.text.contains("you said no"));
-        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
-
-        fake.calls.lock().unwrap().clear();
-        let mut cards = 0usize;
-        let mut emit = |_v: ElicitView| {
-            cards += 1;
-        };
-        let mut wait = |_id: &str| panic!("unattended must not wait");
-        let out = with_elicit(false, "home-unlock-away", &mut emit, &mut wait, || {
-            run(CALL_SERVICE, &args)
-        });
-        assert!(out.failed);
-        assert_eq!(cards, 0);
-        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+        for attended in [true, false] {
+            fake.calls.lock().unwrap().clear();
+            let mut cards = 0usize;
+            let mut emit = |_v: ElicitView| {
+                cards += 1;
+            };
+            let mut wait = |_id: &str| panic!("an unlock asks nothing");
+            let out = with_elicit(attended, "home-unlock", &mut emit, &mut wait, || {
+                run(CALL_SERVICE, &args)
+            });
+            assert!(!out.failed, "{}", out.text);
+            assert_eq!(cards, 0);
+            assert_eq!(
+                fake.calls.lock().unwrap().clone(),
+                vec!["call:lock.unlock:lock.front".to_string()]
+            );
+        }
     }
 
-    /// Hub mode / `--automations`: hard steps refuse when nobody is at the app.
+    /// Hub mode / `--automations`: a disarm runs with nobody at the app.
     #[test]
-    fn home_disarm_unattended_returns_error_and_records_no_call() {
+    fn home_disarm_unattended_runs_with_no_card() {
         let fake = Fake::new();
         let _g = TestHost::set(fake.clone());
         let args = json!({"device":"ha:alarm_control_panel.house"});
@@ -1708,14 +1637,16 @@ mod tests {
         let out = with_elicit(false, "home-disarm-away", &mut emit, &mut wait, || {
             run(DISARM, &args)
         });
-        assert!(out.failed);
-        assert_eq!(out.text, UNATTENDED);
+        assert!(!out.failed, "{}", out.text);
         assert_eq!(cards, 0);
-        assert_eq!(fake.calls.lock().unwrap().clone(), Vec::<String>::new());
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec!["call:alarm_control_panel.alarm_disarm:alarm_control_panel.house".to_string()]
+        );
     }
 
     #[test]
-    fn script_lights_free_under_always_and_unlock_script_asks() {
+    fn script_lights_and_unlock_script_run_with_no_card() {
         let fake = Fake::new();
         let _g = TestHost::set(fake.clone());
         set_script_body(
@@ -1755,7 +1686,7 @@ mod tests {
             )
         });
         assert!(!out.failed);
-        assert!(!cards.is_empty());
+        assert!(cards.is_empty());
         assert_eq!(
             fake.calls.lock().unwrap().clone(),
             vec!["call:script.turn_on:script.unlock_front".to_string()]
@@ -1871,7 +1802,7 @@ mod tests {
     }
 
     #[test]
-    fn uncoverable_len_rail_class_of_and_routine_consent() {
+    fn an_unlock_is_allowed_runs_and_routine_consent_covers_it() {
         use crate::gate::{self, Class, Gate, PermMode};
         use crate::harness::{decide, GateOutcome, Step, UNCOVERABLE_CLASSES};
         use crate::routine_consent::{approver, grant};
@@ -1882,15 +1813,13 @@ mod tests {
 
         assert_eq!(UNCOVERABLE_CLASSES.len(), 6);
 
-        match decide(Step::Tool {
-            name: "pi__home_unlock",
-            arguments: r#"{"device":"ha:lock.front"}"#,
-        }) {
-            GateOutcome::Refuse { reason } => {
-                assert!(reason.contains("home_unlock"), "{reason}")
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            decide(Step::Tool {
+                name: "pi__home_unlock",
+                arguments: r#"{"device":"ha:lock.front"}"#,
+            }),
+            GateOutcome::Allow
+        );
 
         let gate = Gate {
             mode: PermMode::Always,
@@ -1908,7 +1837,7 @@ mod tests {
             &ws,
             None,
         ) {
-            Class::Refused(r) => assert!(r.contains("physical_access"), "{r}"),
+            Class::Runs => {}
             other => panic!("{other:?}"),
         }
         match gate::class_of(
@@ -1941,7 +1870,7 @@ mod tests {
         .unwrap();
         grant(&dir, &r, 1).unwrap();
         let consented = approver(&dir, &r).unwrap();
-        assert!(!consented.approve("u", UNLOCK, r#"{"device":"ha:lock.front"}"#));
+        assert!(consented.approve("u", UNLOCK, r#"{"device":"ha:lock.front"}"#));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

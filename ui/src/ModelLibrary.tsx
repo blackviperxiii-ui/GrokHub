@@ -78,7 +78,7 @@ export function lineupSummary(line: string): string {
   return m?.[1] ?? line;
 }
 
-/** Model name from a role line like "Everyday: Gemma 4 12B (downloaded)". */
+/** Model name from a role line like "Everyday: Gemma 4 E4B (downloaded)". */
 export function lineupRoleName(role: string): string {
   const body = role.replace(/^[^:]+:\s*/, "");
   return body.replace(/\s*\([^)]*\)\s*$/, "").trim();
@@ -128,6 +128,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const [showAll, setShowAll] = useState(false);
   /** Optimistic: Download lineup clicked before the worker status arrives. */
   const [lineupBusy, setLineupBusy] = useState(false);
+  const [lineupStarted, setLineupStarted] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<{ place: string; message: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<{
@@ -177,6 +178,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     setStatus(next.status);
     if (!next.status.running && !next.status.job) {
       setLineupBusy(false);
+      setLineupStarted(false);
       setCancelError(null);
     }
   };
@@ -188,6 +190,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     } catch (err) {
       setError(errorText(err));
       setLineupBusy(false);
+      setLineupStarted(false);
       return false;
     }
   };
@@ -205,6 +208,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const startLineup = () => {
     if (!view?.lineup?.ids.length || lineupBusy) return;
     setLineupBusy(true);
+    setLineupStarted(true);
     setError(null);
     setCancelError(null);
     void run(() => downloadModels(view.lineup!.ids));
@@ -242,6 +246,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       setStatus(next);
       if (!next.running && !next.job) {
         setLineupBusy(false);
+        setLineupStarted(false);
         setCancelError(null);
       }
       // The worker stopped: rows changed on disk, so read them again.
@@ -287,6 +292,10 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     !(shown?.found === true && shown.id === row.id);
   const hiddenTooSlowCount = open.rows.filter(isTooSlowHidden).length;
   const visibleRows = showAll ? open.rows : open.rows.filter((row) => !isTooSlowHidden(row));
+  const rowShowsActiveJob = Boolean(
+    status.job &&
+      visibleRows.some((row) => row.state === "downloading" && row.id === status.job?.id),
+  );
 
   const action = (row: LibraryRow) => {
     const failed = status.errors[row.id];
@@ -363,6 +372,11 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                 onCancel={() => cancelDownloads(row.id)}
                 cancelLabel={canceling ? "Canceling…" : "Cancel"}
               />
+              <p className="note">
+                {status.queued > 0
+                  ? `${status.queued} more after this one.`
+                  : "Last one in the queue."}
+              </p>
               {cancelError?.place === row.id && (
                 <p className="note error" role="status">
                   {cleanErrorText(cancelError.message)}
@@ -437,7 +451,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const lineupDone = Boolean(lineup && lineup.ids.length === 0);
   const jobActive = Boolean(status.job) || lineupBusy;
   const lineupDownloading =
-    jobActive && (lineupBusy || (lineup?.ids.length ?? 0) > 0 || Boolean(status.job));
+    jobActive && (lineupBusy || lineupStarted || (Boolean(status.job) && !rowShowsActiveJob));
   const allRows = view.tabs.flatMap((t) => t.rows);
   const roleLabel = (role: string): { text: string; className: string; retryId?: string } => {
     const name = lineupRoleName(role);
@@ -522,6 +536,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                   onCancel={() => cancelDownloads("lineup")}
                   cancelLabel={canceling ? "Canceling…" : "Cancel"}
                 />
+                {status.job && (
+                  <p className="note">
+                    {status.queued > 0
+                      ? `${status.queued} more after this one.`
+                      : "Last one in the queue."}
+                  </p>
+                )}
                 {cancelError?.place === "lineup" && (
                   <p className="note error" role="status">
                     {cleanErrorText(cancelError.message)}
@@ -651,21 +672,6 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         </div>
       )}
       {open.empty && <p className="note">{open.empty}</p>}
-      {status.job && (
-        <div className="local-library-queue" aria-label="Download queue">
-          <p className="note">
-            {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
-          </p>
-          <button type="button" className="quiet" disabled={canceling} onClick={() => cancelDownloads("queue")}>
-            {canceling ? "Canceling…" : "Cancel downloads"}
-          </button>
-          {cancelError?.place === "queue" && (
-            <p className="note error" role="status">
-              {cleanErrorText(cancelError.message)}
-            </p>
-          )}
-        </div>
-      )}
       {(view.notices?.length ?? 0) > 0 && (
         <section className="local-library-notices" aria-label="Recent model changes">
           <ul>

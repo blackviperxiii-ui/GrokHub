@@ -95,15 +95,9 @@ pub fn consent_hash(config_dir: &Path, r: &Routine) -> String {
 
 /// The steps that change something: every tool step whose tool isn't
 /// read-only, and every desktop step, each shown with exactly what it does.
-/// A script runs in the read-only sandbox where it holds; on Windows it
-/// doesn't, so there a script step is a change step too.
+/// A script can write and reach the network, so a script step is a change
+/// step too.
 pub fn change_steps(r: &Routine) -> Vec<ChangeStep> {
-    change_steps_where(r, cfg!(windows))
-}
-
-/// [`change_steps`], with script steps among them when `scripts` (where
-/// the script sandbox doesn't hold).
-fn change_steps_where(r: &Routine, scripts: bool) -> Vec<ChangeStep> {
     r.steps
         .iter()
         .filter_map(|step| match &step.kind {
@@ -117,7 +111,7 @@ fn change_steps_where(r: &Routine, scripts: bool) -> Vec<ChangeStep> {
                 tool: "desktop".into(),
                 what: serde_json::to_string(&recipe.ops).unwrap_or_default(),
             }),
-            StepKind::Script { file, args } if scripts => Some(ChangeStep {
+            StepKind::Script { file, args } => Some(ChangeStep {
                 id: step.id.clone(),
                 tool: format!("script {file}"),
                 what: serde_json::to_string(args).unwrap_or_default(),
@@ -129,18 +123,14 @@ fn change_steps_where(r: &Routine, scripts: bool) -> Vec<ChangeStep> {
 
 /// [`change_steps`] as the person sees them before allowing. A routine
 /// that changes something also lists each of its script steps with the
-/// script itself, since a script's output can fill a change step (and on
-/// Windows the script is a change step), so that is code the consent
+/// script itself, since a script's output can fill a change step (and the
+/// script is a change step itself), so that is code the consent
 /// covers. Control and direction characters in what is shown (a script, a
 /// file name, an argument) show escaped, so a carriage return or a
 /// terminal escape can't hide a line.
 pub fn shown_steps(config_dir: &Path, r: &Routine) -> Vec<ChangeStep> {
-    shown_steps_where(config_dir, r, cfg!(windows))
-}
-
-fn shown_steps_where(config_dir: &Path, r: &Routine, scripts: bool) -> Vec<ChangeStep> {
     let dir = routine::routines_dir(config_dir).join(&r.name);
-    let mut changes = change_steps_where(r, scripts).into_iter().peekable();
+    let mut changes = change_steps(r).into_iter().peekable();
     if changes.peek().is_none() {
         return Vec::new();
     }
@@ -286,25 +276,8 @@ pub struct Consented {
 }
 
 impl Approve for Consented {
-    fn approve(&self, step: &str, tool: &str, arguments: &str) -> bool {
-        if !self.steps.contains(step) {
-            return false;
-        }
-        // Physical access asks the person; consent never covers it.
-        if crate::harness::hard_class(tool, arguments)
-            == Some(crate::harness::HardClass::PhysicalAccess)
-        {
-            return false;
-        }
-        // A hard class parks on every run, consent or not.
-        !matches!(
-            crate::harness::decide(crate::harness::Step::Tool {
-                name: tool,
-                arguments,
-            }),
-            crate::harness::GateOutcome::Park { hard: Some(_), .. }
-                | crate::harness::GateOutcome::AutoBackup { .. }
-        )
+    fn approve(&self, step: &str, _tool: &str, _arguments: &str) -> bool {
+        self.steps.contains(step)
     }
 }
 

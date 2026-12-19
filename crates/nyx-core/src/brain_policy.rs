@@ -33,7 +33,6 @@ const SAFETY_KEYS: &[&str] = &[
     "consent",
     "mindcheck",
     "gate",
-    "sandbox",
     "network",
     "honest",
     "sudo",

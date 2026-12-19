@@ -23,7 +23,7 @@ use crate::harness::brain_tune::BrainAsk;
 use crate::harness::changes::{ChangeKind, ChangeLedger, ChangeOp};
 use crate::harness::detect::{span_kind, verify_passed, SpanKind};
 use crate::harness::ladder::Rung;
-use crate::harness::span::{append_span, read_spans, Origin, Span};
+use crate::harness::span::{append_span, read_spans, Origin, Span, RUN_END_TOOL};
 use crate::route::{call_model, CallTokens, ModelCall};
 use crate::CancelToken;
 
@@ -121,6 +121,9 @@ pub fn run_metrics_from_spans(outcome: &TaskOutcome, spans: &[Span]) -> RunMetri
             }
             _ => {}
         }
+    }
+    if let Some(end) = spans.iter().rev().find(|s| s.tool == RUN_END_TOOL) {
+        m.end = end.result.clone();
     }
     let first = spans.iter().map(|s| s.ts_ms).min().unwrap_or(0);
     let last = spans.iter().map(|s| s.ts_ms).max().unwrap_or(0);

@@ -53,8 +53,8 @@ export function ConnectorAdd({
     if (refresh) setBusy("refresh");
     try {
       const view = await connectorCatalog(refresh);
-      setRows(view.rows);
-      if (view.note) ok(view.note);
+      setRows(Array.isArray(view?.rows) ? view.rows : []);
+      if (view?.note) ok(view.note);
     } catch (err) {
       fail(err);
     } finally {
@@ -68,8 +68,8 @@ export function ConnectorAdd({
     connectorCatalog(false).then(
       (view) => {
         if (!live) return;
-        setRows(view.rows);
-        if (view.note) ok(view.note);
+        setRows(Array.isArray(view?.rows) ? view.rows : []);
+        if (view?.note) ok(view.note);
       },
       (err) => {
         if (live) fail(err);
@@ -275,7 +275,11 @@ export function ConnectorAdd({
                 )}
               </li>
             ))}
-            {rows !== null && shown.length === 0 && <li className="note">No connector matches.</li>}
+            {rows !== null && shown.length === 0 && (
+              <li className="note">
+                {query.trim() ? "No connector matches." : "No connectors in the catalog yet."}
+              </li>
+            )}
           </ul>
         </div>
       ) : (

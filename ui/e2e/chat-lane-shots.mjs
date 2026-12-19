@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Order 0.11774 screenshots: Agent (Code tab), Hangout (Chat) and Home at the
+// Order 0.11774 screenshots: Hangout (Chat) and Home at the
 // proof sizes, on the stubbed desktop (mock-tauri + Vite), Ops Dark.
 //
 //   SHOTS_TAG=after SHOTS_OUT=/tmp/order-11774 node e2e/chat-lane-shots.mjs
@@ -10,16 +10,15 @@
 import { chromium } from "playwright";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CHAT_LANE_SIZES, openLanePage, openNavView, seedTurns, startVite } from "./chat-lane.mjs";
+import { CHAT_LANE_SIZES, openLanePage, openNavView, startVite } from "./chat-lane.mjs";
 
 const OUT = resolve(process.env.SHOTS_OUT || "e2e/shots/order-11774");
 const TAG = process.env.SHOTS_TAG || "after";
 const PROOF_SIZES = ["1100x720", "1920x1080", "2560x1440", "3440x1440", "3840x2160", ...(process.env.SHOTS_SIZES || "").split(",").filter(Boolean)];
 const sizes = CHAT_LANE_SIZES.filter((sz) => PROOF_SIZES.includes(sz.tag));
 const SCREENS = [
-  { name: "agent-code", label: "Code", seed: true },
-  { name: "hangout", label: "Chat", seed: false },
-  { name: "home", label: "Home", seed: false },
+  { name: "hangout", label: "Chat" },
+  { name: "home", label: "Home" },
 ];
 
 const vite = startVite(Number(process.env.SHOTS_PORT || 5185));
@@ -31,7 +30,6 @@ try {
     const { ctx, page, pageErrors } = await openLanePage(browser, vite.origin, { width: sizes[0].width, height: sizes[0].height });
     try {
       await openNavView(page, screen.label);
-      if (screen.seed) await seedTurns(page);
       for (const size of sizes) {
         await page.setViewportSize({ width: size.width, height: size.height });
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));

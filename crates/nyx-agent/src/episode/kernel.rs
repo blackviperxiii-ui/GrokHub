@@ -61,7 +61,7 @@ const LOOP_ONLY: &[&str] = &[
 ];
 /// What a desktop task gets for a merge request. Helpers belong to a chat's
 /// lead, and only its card says whose work goes where.
-const MERGE_NOT_HERE: &str =
+pub const MERGE_NOT_HERE: &str =
     "a desktop task can't ask for a merge: helper work is merged from the chat's Tasks panel";
 
 pub struct KernelIn<'a> {
@@ -1109,8 +1109,6 @@ impl Run<'_, '_> {
             return GateOutcome::Allow;
         }
         let desk = tools::desk_flags(&call.name, &self.k.gate, Some(self.k.desktop));
-        let _wide =
-            crate::perm::WideReach::enter(crate::code_guard::is_chat_only(&self.ep.chat_id));
         let base = gate::decide_with(
             &self.k.gate,
             &call.name,

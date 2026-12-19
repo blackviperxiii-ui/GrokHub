@@ -51,6 +51,11 @@ pub struct Automation {
         skip_serializing_if = "crate::automation_wait::AutoLifecycle::is_clear"
     )]
     pub lifecycle: crate::automation_wait::AutoLifecycle,
+    /// The newest run's reply, or its error when it failed, clipped to
+    /// [`AUTO_REPLY_CHARS`]. Kept off [`AutoHealth`], which each run replaces.
+    /// Older `automations.json` files load with none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_reply: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +115,26 @@ fn clip_error(why: &str) -> String {
     let mut out: String = line.chars().take(AUTO_ERROR_CHARS - 1).collect();
     out.push('…');
     out
+}
+
+/// Characters of a run's reply kept on the job for the Automations card.
+pub const AUTO_REPLY_CHARS: usize = 500;
+
+/// Keeps `reply` as the job's last reply, trimmed and clipped. A run that ended
+/// with no words leaves the previous reply in place.
+pub fn keep_automation_reply(mut a: Automation, reply: &str) -> Automation {
+    let reply = reply.trim();
+    if reply.is_empty() {
+        return a;
+    }
+    a.last_reply = if reply.chars().count() <= AUTO_REPLY_CHARS {
+        reply.to_string()
+    } else {
+        let mut out: String = reply.chars().take(AUTO_REPLY_CHARS - 1).collect();
+        out.push('…');
+        out
+    };
+    a
 }
 
 /// The scheduled turn finished with a reply. `delivery` is whether the place
@@ -506,6 +531,7 @@ pub fn parse_nl_automation(text: &str) -> Option<Automation> {
             .replace("heartbeat every ", "")
             .replace("Heartbeat every ", "");
         return Some(Automation {
+            last_reply: String::new(),
             id: String::new(),
             name: name.trim().to_string(),
             schedule: "heartbeat".into(),
@@ -550,6 +576,7 @@ pub fn parse_nl_automation(text: &str) -> Option<Automation> {
     .unwrap_or((9, 0));
     let clock = format!("{hh:02}:{mm:02}");
     Some(Automation {
+        last_reply: String::new(),
         id: String::new(),
         name: schedule_name(&t[..idx], clock_src),
         schedule: if weekday { "weekdays" } else { "daily" }.into(),
@@ -1320,6 +1347,7 @@ mod tests {
         assert_eq!(scheduled.next_run, Some(1_000 + 60 * 60_000));
         let due = due_automations(
             &[Automation {
+                last_reply: String::new(),
                 id: "n1".into(),
                 name: "now".into(),
                 schedule: "daily".into(),
@@ -1385,6 +1413,7 @@ mod tests {
         assert!(night_check_may_fire(false));
         assert_eq!(replay_automation_target("summarize the workboard"), None);
         let blocked = Automation {
+            last_reply: String::new(),
             id: "n0".into(),
             name: "rm".into(),
             schedule: "heartbeat".into(),
@@ -1408,6 +1437,7 @@ mod tests {
         assert!(skipped.next_run.unwrap() > 1_000);
         assert!(due_automations(&[skipped], 1_000).is_empty());
         let once = Automation {
+            last_reply: String::new(),
             id: "o1".into(),
             name: "once".into(),
             schedule: "once".into(),
@@ -1435,6 +1465,7 @@ mod tests {
         assert!(!ran.enabled);
         assert_eq!(ran.run_count, 1);
         let monthly = Automation {
+            last_reply: String::new(),
             id: "m1".into(),
             name: "month".into(),
             schedule: "monthly".into(),
@@ -1534,6 +1565,7 @@ mod tests {
 
     fn job(id: &str) -> Automation {
         Automation {
+            last_reply: String::new(),
             id: id.into(),
             name: "Board summary".into(),
             schedule: "daily".into(),
@@ -1551,6 +1583,47 @@ mod tests {
             health: AutoHealth::default(),
             lifecycle: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_automation_without_last_reply_loads_and_a_kept_reply_round_trips() {
+        let old: Automation = serde_json::from_str(
+            r#"{"id":"a","name":"Board summary","schedule":"daily","time":"09:00","instructions":"summarize the board"}"#,
+        )
+        .expect("an older automations.json row loads");
+        assert_eq!(old.last_reply, "");
+        let saved = serde_json::to_value(&old).expect("json");
+        assert!(saved.get("lastReply").is_none(), "{saved}");
+
+        let kept = keep_automation_reply(job("a"), "  3 new mails, none urgent.\n");
+        assert_eq!(kept.last_reply, "3 new mails, none urgent.");
+        let saved = serde_json::to_string(&kept).expect("json");
+        assert!(
+            saved.contains(r#""lastReply":"3 new mails, none urgent.""#),
+            "{saved}"
+        );
+        let back: Automation = serde_json::from_str(&saved).expect("reads back");
+        assert_eq!(back, kept);
+    }
+
+    #[test]
+    fn a_run_with_no_words_keeps_the_last_reply_and_a_long_one_is_clipped() {
+        let kept = keep_automation_reply(job("a"), "Disk is 91% full.");
+        assert_eq!(
+            keep_automation_reply(kept.clone(), "  \n ").last_reply,
+            "Disk is 91% full."
+        );
+        assert_eq!(
+            keep_automation_reply(kept, "Disk is fine now.").last_reply,
+            "Disk is fine now."
+        );
+        let long = keep_automation_reply(job("a"), &"x".repeat(AUTO_REPLY_CHARS + 20)).last_reply;
+        assert_eq!(long.chars().count(), AUTO_REPLY_CHARS);
+        assert!(long.ends_with('…'));
+        assert_eq!(
+            keep_automation_reply(job("a"), &"y".repeat(AUTO_REPLY_CHARS)).last_reply,
+            "y".repeat(AUTO_REPLY_CHARS)
+        );
     }
 
     /// Set as 09:00 at UTC-6, the clock now reads UTC-5: the job moves back

@@ -9,13 +9,13 @@ import {
 } from "./api";
 
 export const MATTER_NOTE =
-  `${PRODUCT_NAME} can join a device already in Apple Home or Google Home with a pairing code, or commission a factory-new device when no other controller is on the network. No account or fee.`;
+  `Add a smart-home device to ${PRODUCT_NAME} with its pairing code. It can be one you already use in Apple Home or Google Home, or a brand-new one. No account or fee.`;
 
 export const JOIN_HINT =
-  "In Apple Home or Google Home, open the device, turn on pairing / linked Matter apps, then enter the 11-digit code here.";
+  "In Apple Home or Google Home, open the device's settings and choose to share it with another app (it may say Linked Matter apps or Turn on pairing mode). Type the 11-digit code it shows here.";
 
 export const NEW_HINT =
-  "Scan or type the Matter QR or manual code on a factory-new device. Over IP only for now.";
+  "Type the code printed on the device or its box, under the QR code. The device needs to be on your home network already, because setup over Bluetooth isn't supported yet.";
 
 /** Settings → Your PC → PC helpers → Matter: scan findings + two add paths. */
 export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
@@ -78,35 +78,42 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
       <p className="note">{MATTER_NOTE}</p>
       {view && (
         <div className="note" aria-label="LAN scan">
-          {view.fabrics.length > 0 ? (
-            <p>
-              Fabrics on the LAN: {view.fabrics.join(", ")}
-            </p>
-          ) : (
-            <p>No Matter fabric seen on the LAN yet.</p>
-          )}
-          {view.borderRouters.length > 0 && (
-            <p>Thread: {view.borderRouters.join("; ")}</p>
-          )}
+          <p>
+            {view.fabrics.length > 0
+              ? "Found another smart-home hub on your network."
+              : "No other smart-home hub found on your network yet."}
+          </p>
           {view.commissionable > 0 && (
             <p>
-              {view.commissionable} commissionable device
-              {view.commissionable === 1 ? "" : "s"} advertising.
+              {view.commissionable === 1
+                ? "1 device on your network is ready to add."
+                : `${view.commissionable} devices on your network are ready to add.`}
             </p>
+          )}
+          {(view.fabrics.length > 0 || view.borderRouters.length > 0) && (
+            <details>
+              <summary>Network details</summary>
+              {view.fabrics.length > 0 && <p>Fabrics on the LAN: {view.fabrics.join(", ")}</p>}
+              {view.borderRouters.length > 0 && (
+                <p>Thread: {view.borderRouters.join("; ")}</p>
+              )}
+            </details>
           )}
         </div>
       )}
-      <div className="chip-group" role="group" aria-label="Add path">
+      <div className="chip-group" role="group" aria-label="Where is the device now?">
         <button
           type="button"
           className={path === "join" ? "active" : undefined}
+          aria-pressed={path === "join"}
           onClick={() => setPath("join")}
         >
-          Already in Apple or Google Home
+          Already in Apple Home or Google Home
         </button>
         <button
           type="button"
           className={path === "new" ? "active" : undefined}
+          aria-pressed={path === "new"}
           onClick={() => setPath("new")}
         >
           New device
@@ -124,7 +131,7 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
           Add device
         </button>
         <button type="button" className="quiet" disabled={busy} onClick={() => void refresh()}>
-          Refresh scan
+          Check the network again
         </button>
       </div>
     </div>

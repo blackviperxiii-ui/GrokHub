@@ -106,7 +106,18 @@
 }
 
 .settings-page.page-shell .settings-search-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  flex-wrap: wrap;
   padding: var(--space-8) var(--space-12);
+}
+
+.settings-page.page-shell .settings-search-empty button.quiet {
+  min-height: 28px;
+  padding: 2px var(--space-8);
+  font-size: var(--font-caption);
 }
 
 .settings-page.page-shell .setting-search-hit {
@@ -238,6 +249,24 @@
   box-shadow: none;
 }
 
+:root[data-theme="light"] .settings-page.page-shell .settings-tabs button[aria-pressed="true"],
+:root[data-theme="light"] .settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: transparent;
+  border-bottom-color: var(--amber);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings-tabs button[aria-pressed="true"],
+  :root:not([data-theme]) .settings-page.page-shell .settings-tabs button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: transparent;
+    border-bottom-color: var(--amber);
+  }
+}
+
 .settings-page.page-shell .settings-tabs button:focus-visible,
 .settings-page.page-shell .settings-nav button:focus-visible {
   outline: 2px solid var(--red);
@@ -343,6 +372,24 @@
   background: var(--tab-open-bg);
   color: var(--tab-open-text);
   box-shadow: inset 2px 0 0 var(--amber);
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+:root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red-wash);
+  color: var(--text);
+  border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+  :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--red-wash);
+    color: var(--text);
+    border-color: transparent;
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
 }
 
 .settings-page.page-shell .settings-side[data-single="true"] {
@@ -666,7 +713,7 @@ span.profile-avatar {
 
 .appearance .chip {
   min-height: 36px;
-  padding: var(--space-4) var(--space-12);
+  padding: var(--space-4) var(--space-8);
   border-color: color-mix(in srgb, var(--border) 85%, transparent);
   transition:
     background-color var(--t-fast) var(--ease-out),
@@ -1075,6 +1122,13 @@ span.profile-avatar {
   align-items: center;
   gap: var(--space-8);
   width: 100%;
+}
+
+.settings form.code-test-row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-8);
 }
 
 .ai-models .card-buttons input {
@@ -1778,11 +1832,9 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   }
 
   .settings-page.page-shell .settings-tabs {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    scroll-padding-inline: var(--space-8);
+    flex-wrap: wrap;
+    overflow-x: visible;
+    overflow-y: visible;
     max-width: 100%;
     flex: none;
   }
@@ -1827,6 +1879,29 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+  :root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+  :root[data-theme="light"] .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  @container page (max-width: 720px) {
+    :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"],
+    :root:not([data-theme]) .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+      box-shadow: inset 0 -2px 0 var(--amber);
+    }
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  @container page (max-width: 720px) {
+    .settings-page.page-shell .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
+      box-shadow: inset 0 -2px 0 var(--amber);
+    }
   }
 }
 
@@ -1923,7 +1998,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 }
 
 .skills-toolbar input[type="search"] {
-  flex: 1 1 220px;
+  flex: 1 1 320px;
   min-width: 0;
   min-height: 38px;
 }
@@ -1963,6 +2038,28 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   border-color: var(--border);
   color: var(--muted);
   box-shadow: none;
+}
+
+/* Keep New skill as the single solid primary CTA; per-card Use actions stay calmer until hovered. */
+.skills .card.skill .skills-primary-action:not(:disabled) {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--red) 60%, var(--border));
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .skills .card.skill .skills-primary-action:hover:not(:disabled) {
+    background: var(--red);
+    border-color: var(--red);
+    color: var(--on-red);
+    box-shadow: var(--red-glow);
+  }
+}
+
+.skills .card.skill .skills-primary-action:focus-visible:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: var(--on-red);
 }
 
 .skills .skill-group {
@@ -2031,7 +2128,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .skills .skill-edit,
 .skills .skill-preview {
-  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - 1px));
+  border-radius: var(--radius-md);
   border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
   background: var(--raised);
   padding: var(--space-12);
@@ -2171,4 +2268,150 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 .skills-empty-state .empty,
 .skills-empty-state .note {
   margin: 0;
+}
+
+/* -------------------------------------------------------------------------
+   Calm resting borders on Settings form controls and secondary buttons,
+   plus compact sizing for standalone action buttons in Privacy & data.
+   ------------------------------------------------------------------------- */
+
+.settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+) {
+  border: 1px solid color-mix(in srgb, var(--red-dim) 50%, var(--border));
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+) {
+  border-color: var(--field-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea,
+    select
+  ) {
+    border-color: var(--field-border);
+  }
+}
+
+.settings-page.page-shell .settings :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select
+):focus-visible {
+  border-color: var(--red);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 28%, transparent);
+}
+
+.settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+  border: 1px solid color-mix(in srgb, var(--red-dim) 55%, var(--border));
+}
+
+:root[data-theme="light"] .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):not(:disabled) {
+    border-color: var(--border);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .settings-page.page-shell .settings button:not(.cta):not(.primary):not(.danger):not(.theme-pill):not(.link):not([role="switch"]):not([role="tab"]):not([aria-pressed="true"]):hover:not(:disabled) {
+    border-color: var(--red);
+  }
+}
+
+.settings-page.page-shell .settings .privacy > button {
+  align-self: flex-start;
+}
+
+.settings-page.page-shell .settings .permissions form.labs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.settings-page.page-shell .settings .permissions form.labs-row > label {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.settings-page.page-shell .settings .permissions form.labs-row .chip {
+  min-height: 36px;
+}
+
+.settings-page.page-shell .settings .permissions .empty {
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  color: var(--muted);
+}
+
+.settings-page.page-shell .behavior .activity-density {
+  align-items: stretch;
+  gap: var(--space-4);
+}
+
+.settings-page.page-shell .behavior .activity-density-label {
+  font-size: var(--font-body);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.settings-page.page-shell .behavior .activity-density select {
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-8) var(--space-32) var(--space-8) var(--space-12);
+}
+
+.settings-page.page-shell .persona-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.settings-page.page-shell .persona-cards > .card {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-8);
+  padding: var(--space-16);
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  box-shadow: var(--elev-1);
+}
+
+.settings-page.page-shell .persona-cards > .card p {
+  margin: 0;
+}
+
+:root[data-theme="light"] .settings-page.page-shell .persona-cards > .card,
+:root[data-theme="light"] .settings-page.page-shell .ai-models .card {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .settings-page.page-shell .persona-cards > .card,
+  :root:not([data-theme]) .settings-page.page-shell .ai-models .card {
+    border-color: var(--border);
+  }
 }

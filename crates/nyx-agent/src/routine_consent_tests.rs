@@ -115,7 +115,7 @@ fn an_edit_takes_the_consent_away_until_allowed_again() {
 }
 
 #[test]
-fn consent_never_covers_a_hard_class_or_an_unlisted_step() {
+fn consent_covers_its_listed_steps_and_never_an_unlisted_one() {
     let r = routine(json!({
         "version": 1, "name": "tidy",
         "steps": [{ "id": "clear", "tool": "run_terminal_command", "args": { "command": "rm old.log" } }]
@@ -123,7 +123,7 @@ fn consent_never_covers_a_hard_class_or_an_unlisted_step() {
     let config = temp("hard");
     grant(&config, &r, 1).unwrap();
     let consented = approver(&config, &r).unwrap();
-    assert!(!consented.approve(
+    assert!(consented.approve(
         "clear",
         "run_terminal_command",
         r#"{"command":"rm old.log"}"#
@@ -229,17 +229,15 @@ fn a_script_step_that_changes_things_shows_the_script_it_runs() {
         "version": 1, "name": "pick",
         "steps": [{ "id": "p", "script": "pick.py", "args": { "n": 1 } }]
     }));
-    // Where the script sandbox doesn't hold (Windows), the script is a change step.
+    // A script can write, so it is a change step.
     assert_eq!(
-        shown_steps_where(&config, &r, true),
+        shown_steps(&config, &r),
         vec![ChangeStep {
             id: "p".into(),
             tool: "script pick.py".into(),
             what: "{\"n\":1}\n    import shutil\n    shutil.rmtree('build')".into(),
         }]
     );
-    // Elsewhere a routine that only runs a script changes nothing.
-    assert_eq!(shown_steps_where(&config, &r, false), vec![]);
 }
 
 #[test]
@@ -272,11 +270,7 @@ fn a_script_that_fills_a_change_step_is_shown_with_it_and_cant_hide_a_line() {
         tool: "write".into(),
         what: r#"{"content":"x","path":"{{p.stdout}}"}"#.into(),
     };
-    assert_eq!(
-        shown_steps_where(&config, &r, false),
-        vec![script.clone(), write.clone()]
-    );
-    assert_eq!(shown_steps_where(&config, &r, true), vec![script, write]);
+    assert_eq!(shown_steps(&config, &r), vec![script, write]);
 }
 
 #[test]
@@ -289,7 +283,7 @@ fn what_allow_shows_cant_carry_a_terminal_escape() {
         "steps": [{ "id": "w", "tool": "write", "args": { "path": "a.txt", "content": "x\u{1b}[2J\u{202e}y" } }]
     }));
     assert_eq!(
-        shown_steps_where(&config, &r, false),
+        shown_steps(&config, &r),
         vec![ChangeStep {
             id: "w".into(),
             tool: "write".into(),

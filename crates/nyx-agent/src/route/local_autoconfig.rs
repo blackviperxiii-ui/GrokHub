@@ -45,26 +45,74 @@ impl GovState {
     }
 }
 
+/// KV cache quantization for keys and values. Ladder quality order (best first):
+/// [`Self::Q8`] (q8/q8) → [`Self::Q8kQ4v`] (q8 K + q4 V) → [`Self::Q4`] (q4/q4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvType {
     Q8,
+    /// q8_0 keys with q4_0 values: middle rung between full q8 and full q4.
+    Q8kQ4v,
     Q4,
 }
 
 impl KvType {
-    /// Bytes per 1,024 cached values (`q8_0` is 34 bytes per 32, `q4_0` 18).
+    /// Bytes per 1,024 cached K+V values (`q8_0` is 34 bytes per 32, `q4_0` 18).
+    /// Mixed q8 K + q4 V averages the two sides (same element count each).
     fn bytes_per_1k(self) -> u64 {
         match self {
             KvType::Q8 => 1_088,
+            KvType::Q8kQ4v => 832,
             KvType::Q4 => 576,
         }
     }
 
-    fn flag(self) -> &'static str {
+    pub(super) fn flag_k(self) -> &'static str {
+        match self {
+            KvType::Q8 | KvType::Q8kQ4v => "q8_0",
+            KvType::Q4 => "q4_0",
+        }
+    }
+
+    pub(super) fn flag_v(self) -> &'static str {
         match self {
             KvType::Q8 => "q8_0",
-            KvType::Q4 => "q4_0",
+            KvType::Q8kQ4v | KvType::Q4 => "q4_0",
+        }
+    }
+
+    /// Plain label for Settings running-model rows.
+    pub fn label(self) -> &'static str {
+        match self {
+            KvType::Q8 => "q8 keys, q8 values",
+            KvType::Q8kQ4v => "q8 keys, q4 values",
+            KvType::Q4 => "q4 keys, q4 values",
+        }
+    }
+
+    /// Next lower rung on the OOM ladder (`Q4` stays).
+    fn next_rung(self) -> Self {
+        match self {
+            KvType::Q8 => KvType::Q8kQ4v,
+            KvType::Q8kQ4v | KvType::Q4 => KvType::Q4,
+        }
+    }
+
+    /// Quality rank for ties (higher is better).
+    fn quality_rank(self) -> u8 {
+        match self {
+            KvType::Q8 => 2,
+            KvType::Q8kQ4v => 1,
+            KvType::Q4 => 0,
+        }
+    }
+
+    /// The worse of two rungs (for caps from a prior OOM tune).
+    fn worse(self, other: Self) -> Self {
+        if self.quality_rank() <= other.quality_rank() {
+            self
+        } else {
+            other
         }
     }
 }
@@ -190,9 +238,9 @@ impl LaunchArgs {
             "--threads".into(),
             self.threads.to_string(),
             "--cache-type-k".into(),
-            self.kv.flag().into(),
+            self.kv.flag_k().into(),
             "--cache-type-v".into(),
-            self.kv.flag().into(),
+            self.kv.flag_v().into(),
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
         ]);
@@ -441,6 +489,9 @@ pub fn launch_threads(p_cores: u32, state: GovState, cpu_only: bool) -> u32 {
 const CTX_STEPS: [u32; 6] = [131_072, 65_536, 32_768, 16_384, 8_192, 4_096];
 /// Target context window for local coding models in [`GovState::Normal`].
 pub const CODING_CTX_TARGET: u32 = 65_536;
+/// Minimum context target to hold the system prompt, tool schemas, reply
+/// reserve, and initial conversation headroom when the model and memory allow.
+pub const PROMPT_FLOOR_CTX: u32 = 16_384;
 /// The smallest context worth keeping q8 KV for; below it q4 buys room.
 const Q8_FLOOR_CTX: u32 = 8_192;
 /// Share of MoE weights that are experts (and may stay in RAM).
@@ -519,7 +570,7 @@ fn ctx_steps(
     let model_max = if meta.context_length > 0 {
         meta.context_length
     } else {
-        4_096
+        PROMPT_FLOOR_CTX
     };
     let cap = state
         .ctx_cap_for(coding)
@@ -534,6 +585,7 @@ fn ctx_steps(
 #[derive(Clone, Default)]
 struct Beside<'a> {
     drafter: Option<&'a GgufMeta>,
+    mtp: bool,
     projector_mb: u64,
     coding: bool,
     catalog: Option<&'a LocalModel>,
@@ -551,8 +603,13 @@ fn reserve_mb(reserve: Option<&GgufMeta>, ctx: u32, kv: KvType, seqs: u32) -> u6
 }
 
 impl Beside<'_> {
-    fn mb(&self, ctx: u32, kv: KvType, seqs: u32) -> u64 {
-        reserve_mb(self.drafter, ctx, kv, seqs) + self.projector_mb
+    fn mb(&self, meta: &GgufMeta, ctx: u32, kv: KvType, seqs: u32) -> u64 {
+        let draft = if self.mtp {
+            local_spec::mtp_need_mb(meta, self.drafter, ctx, seqs)
+        } else {
+            reserve_mb(self.drafter, ctx, kv, seqs)
+        };
+        draft + self.projector_mb
     }
 }
 
@@ -567,7 +624,7 @@ fn fits(
     slots: &dyn Fn(u32) -> u32,
 ) -> bool {
     let seqs = slots(ctx);
-    need_mb(meta, ctx, kv, seqs) + beside.mb(ctx, kv, seqs) <= total_mb
+    need_mb(meta, ctx, kv, seqs) + beside.mb(meta, ctx, kv, seqs) <= total_mb
 }
 
 /// Context past this splits KV across GPU and RAM badly; partial offload stops here.
@@ -575,8 +632,9 @@ const PARTIAL_CTX_CAP: u32 = 16_384;
 /// CPU-only launches keep prompt processing short.
 const CPU_CTX_CAP: u32 = 8_192;
 
-/// The largest context (and KV type) whose plan fits `limit` MB: q8 KV unless
-/// only q4 reaches the floor context.
+/// The largest context (and KV type) whose plan fits `limit` MB. Ladder:
+/// q8/q8, then q8 K + q4 V, then q4/q4 last. Prefer a higher-quality rung that
+/// reaches the floor over a lower rung with more context.
 fn pick_ctx(
     meta: &GgufMeta,
     beside: &Beside<'_>,
@@ -595,12 +653,24 @@ fn pick_ctx(
     if let Some(kv) = kv {
         return largest(kv).map(|c| (c, kv));
     }
-    match (largest(KvType::Q8), largest(KvType::Q4)) {
-        (Some(c), _) if c >= floor => Some((c, KvType::Q8)),
-        (q8, Some(c4)) if Some(c4) > q8 => Some((c4, KvType::Q4)),
-        (Some(c), _) => Some((c, KvType::Q8)),
-        _ => None,
+    let q8 = largest(KvType::Q8);
+    let hybrid = largest(KvType::Q8kQ4v);
+    let q4 = largest(KvType::Q4);
+    if let Some(c) = q8.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q8));
     }
+    if let Some(c) = hybrid.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q8kQ4v));
+    }
+    if let Some(c) = q4.filter(|c| *c >= floor) {
+        return Some((c, KvType::Q4));
+    }
+    // Nothing reaches the floor: largest context wins; quality breaks ties.
+    [q8, hybrid, q4]
+        .into_iter()
+        .zip([KvType::Q8, KvType::Q8kQ4v, KvType::Q4])
+        .filter_map(|(c, kv)| c.map(|c| (c, kv)))
+        .max_by_key(|(c, kv)| (*c, kv.quality_rank()))
 }
 
 /// The launch for this machine, model and state. The whole model on the GPU
@@ -624,6 +694,7 @@ pub fn autoconfig(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: false,
             catalog: None,
@@ -650,6 +721,7 @@ pub fn autoconfig_coding(
         o,
         Beside {
             drafter: reserve,
+            mtp: false,
             projector_mb: 0,
             coding: true,
             catalog: None,
@@ -695,7 +767,7 @@ fn autoconfig_beside(
     }
     // A model split across GPU and RAM can't run its drafter, so a pair
     // takes a shorter context to stay whole on the GPU.
-    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some());
+    let full = full.filter(|(c, _)| *c >= base_floor || reserve.is_some() || beside.mtp);
     let cap = if gpu_mb > 0 {
         PARTIAL_CTX_CAP
     } else {
@@ -713,9 +785,13 @@ fn autoconfig_beside(
     };
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
-    let gpu_left = gpu_mb.saturating_sub(beside.mb(ctx, kv, seqs));
+    let gpu_left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
-    let fit = gpu_mb > 0
+    // Windows driver-reported free VRAM may include shared memory. Use the
+    // explicit offload calculated from the OS dedicated-memory budget instead.
+    let windows_dedicated = p.os == "windows" && p.gpus.iter().any(|g| g.discrete());
+    let fit = !windows_dedicated
+        && gpu_mb > 0
         && o.ngl.is_none()
         && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
@@ -783,7 +859,17 @@ fn autoconfig_beside(
         ple,
         rocm_table,
         device: None,
-        tensor_split: p.device_plan().tensor_split,
+        tensor_split: if windows_dedicated {
+            let plan = p.device_plan();
+            (plan.gpus.len() > 1).then(|| {
+                plan.gpus
+                    .iter()
+                    .map(|g| g.free_vram_mb.unwrap_or(0))
+                    .collect()
+            })
+        } else {
+            p.device_plan().tensor_split
+        },
         draft: None,
         cpu_only: false,
         run: run_with_slots(seqs),
@@ -875,7 +961,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     if prev.ctx > PARTIAL_CTX_CAP {
         return Retry::Again(Box::new(LaunchArgs {
             ctx: (prev.ctx / 2).max(4_096),
-            kv: KvType::Q4,
+            kv: prev.kv.next_rung(),
             ..prev.clone()
         }));
     }
@@ -883,7 +969,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
         if prev.ctx > 4_096 || prev.kv != KvType::Q4 {
             return Retry::Again(Box::new(LaunchArgs {
                 ctx: (prev.ctx / 2).max(4_096),
-                kv: KvType::Q4,
+                kv: prev.kv.next_rung(),
                 ..prev.clone()
             }));
         }
@@ -1043,11 +1129,8 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
     }
     let ngl = args.ngl.min(t.ngl);
     let ctx = args.ctx.min(t.ctx);
-    let kv = if t.kv == KvType::Q4 {
-        KvType::Q4
-    } else {
-        args.kv
-    };
+    // A prior OOM tune caps quality: never climb above what ran.
+    let kv = args.kv.worse(t.kv);
     let n_cpu_moe = match (args.n_cpu_moe, t.n_cpu_moe) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (None, Some(b)) if args.ngl >= t.ngl => Some(b),
@@ -1592,14 +1675,69 @@ fn backend_for(p: &LocalProfile, binary: &Path) -> Backend {
     })
 }
 
-/// The backend and placement of the start that is running now.
-static LAST_START: Mutex<Option<(Backend, Placement)>> = Mutex::new(None);
+/// The backend and placement of the start that is running now, and whether
+/// it is a dense split ([`dense_split`]).
+static LAST_START: Mutex<Option<(Backend, Placement, bool)>> = Mutex::new(None);
 
-/// Record the launch that just came up, for [`note_slow_gpu`].
+/// Record the launch that just came up, for [`note_slow_gpu`] and
+/// [`note_slow_split`].
 pub fn note_started(l: &LaunchArgs) {
     if let Ok(mut last) = LAST_START.lock() {
-        *last = Some((l.backend, l.placement));
+        *last = Some((l.backend, l.placement, dense_split(l)));
     }
+}
+
+/// Re-key the selected arm using the backend that actually allocated model
+/// weights. Preserve the settings it really ran, not a different future arm.
+pub(crate) fn observed_tune_tag(
+    l: &LaunchArgs,
+    model: &Path,
+    backend: Backend,
+) -> Option<super::local_tune::Tag> {
+    let mut tag = l.run.tune.as_deref()?.clone();
+    let (_, mode) = tag.key.rsplit_once('|')?;
+    let profile = profile()?;
+    let key = tune_key(model, gguf::model_bytes(model), &profile, backend);
+    tag.key = super::local_tune::performance_key(&key, mode);
+    Some(tag)
+}
+
+pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
+    let placement = if backend == Backend::Cpu {
+        Placement::Cpu
+    } else if l.backend == backend {
+        l.placement
+    } else {
+        Placement::Split // actual layer distribution is unknown
+    };
+    let dense = l.backend == backend && backend != Backend::Cpu && dense_split(l);
+    if let Ok(mut last) = LAST_START.lock() {
+        *last = Some((backend, placement, dense));
+    }
+}
+
+/// A dense model with some layers on the CPU: every token waits on the CPU
+/// part. A mixture of experts with its experts in RAM isn't one.
+pub fn dense_split(l: &LaunchArgs) -> bool {
+    l.placement == Placement::Split && l.experts_mb.is_none() && l.n_cpu_moe.is_none()
+}
+
+/// After the first-load bench: a dense split that decoded under
+/// [`super::local_live::SLOW_TOK_S`], for the health log. Nothing is swapped:
+/// a pinned model stays where it is.
+pub fn note_slow_split(model: &Path, decode_tok_s: f64) -> Option<String> {
+    let (_, _, dense) = (*LAST_START.lock().ok()?)?;
+    slow_split_reason(dense, model, decode_tok_s)
+}
+
+fn slow_split_reason(dense: bool, model: &Path, decode_tok_s: f64) -> Option<String> {
+    if !dense || decode_tok_s >= super::local_live::SLOW_TOK_S {
+        return None;
+    }
+    let name = model.file_name()?.to_string_lossy();
+    Some(format!(
+        "{name} is split between the GPU and the CPU and decoded {decode_tok_s:.1} tok/s"
+    ))
 }
 
 /// After the first-load bench: when the model ran wholly on a GPU backend and
@@ -1607,7 +1745,7 @@ pub fn note_started(l: &LaunchArgs) {
 /// backend as failed so the next start plans on the next one, then the CPU.
 /// Returns the reason it recorded.
 pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
-    let (backend, placement) = (*LAST_START.lock().ok()?)?;
+    let (backend, placement, _) = (*LAST_START.lock().ok()?)?;
     if placement != Placement::Gpu {
         return None;
     }
@@ -1661,6 +1799,8 @@ fn planned_as(
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
     let p = with_free_now(p, now);
+    #[cfg(windows)]
+    let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
     let backend = backend_for(&p, binary);
     let bytes = gguf::model_bytes(model);
@@ -1715,6 +1855,7 @@ fn planned_as(
         let pairing = pairing_on(&device);
         let beside = Beside {
             drafter: pairing.reserve(),
+            mtp: pairing.is_mtp(),
             projector_mb,
             coding,
             catalog,
@@ -1736,6 +1877,14 @@ fn planned_as(
             Some(t) => apply_tuned(args, t),
             None => args,
         };
+        if pairing.is_mtp() && args.ngl > 0 && !args.cpu_only {
+            if args.fit {
+                args = fallback_from_fit(&args);
+            }
+            // Auto-fit may spend the headroom that was reserved for the MTP
+            // cache and drafter. Lock the already-sized target placement.
+            args.run.fit_off = true;
+        }
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
             args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
@@ -1753,14 +1902,20 @@ fn planned_as(
             // with the drafter in it, so the context shrinks before the tier
             // does.
             if let Some(d) = pairing.reserve() {
-                let q4 = (args.kv == KvType::Q4).then_some(KvType::Q4);
+                // Keep a quantized rung when gaming re-sizes for RAM.
+                let pin_kv = match args.kv {
+                    KvType::Q4 => Some(KvType::Q4),
+                    KvType::Q8kQ4v => Some(KvType::Q8kQ4v),
+                    KvType::Q8 => None,
+                };
                 let capped = Overrides {
                     ctx: Some(args.ctx),
-                    kv: o.kv.or(q4),
+                    kv: o.kv.or(pin_kv),
                     ..o.clone()
                 };
                 let beside = Beside {
                     drafter: Some(d),
+                    mtp: pairing.is_mtp(),
                     projector_mb,
                     coding,
                     catalog,
@@ -1806,6 +1961,7 @@ fn planned_as(
     let shared = state == GovState::Throttle;
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
+    let mtp_fit_off = args.run.fit_off;
     args.run = if state == GovState::Throttle {
         let on_gpu = !args.cpu_only && (args.fit || args.ngl > 0);
         super::local_flags::shared(&options, args.backend, on_gpu)
@@ -1813,6 +1969,10 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    // The engine defaults to fit on, even for unset arguments in an explicit
+    // launch. Do not let it undo the Windows dedicated-budget plan.
+    args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
+        && options.contains("--fit");
     if !shared {
         tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
     }
@@ -1856,7 +2016,7 @@ fn tune(
         ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
     };
     let cands = t::candidates(base, options.contains("--ubatch-size"));
-    let key = format!("{key}|{state:?}");
+    let key = t::performance_key(key, &format!("{state:?}"));
     let arm = t::current(dir, &key, &cands, base);
     if arm.slots != base.slots {
         args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);

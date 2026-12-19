@@ -20,9 +20,13 @@ const B11602_HELP: &str = "\
 const B12017_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12017.txt");
 
-/// The whole `llama-server --help` of llama.cpp b12963; the pinned b12977 prints the same text.
+/// The whole `llama-server --help` of llama.cpp b12963 (pinned before b13368 /
+/// v1.2.0; b12977 printed the same text).
 const B12963_HELP: &str =
     include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b12963.txt");
+/// The pinned engine's `llama-server --help` (b13368 / llama.cpp v1.2.0).
+const B13368_HELP: &str =
+    include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
 
 fn nvidia(vram_mb: u64, free: u64) -> Gpu {
     Gpu {
@@ -73,6 +77,7 @@ fn gemma_12b(tokenizer: Option<String>) -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -97,6 +102,7 @@ fn gemma_e2b() -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -373,8 +379,8 @@ impl Drop for Rig {
     }
 }
 
-const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
-const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+const G12B_FILE: &str = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
+const G12B_MTP: &str = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf";
 
 #[test]
 fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_test() {
@@ -395,7 +401,7 @@ fn a_matching_catalog_drafter_loads_with_the_model_before_and_after_the_speed_te
     assert_eq!(first.decision, Decision::NeedsTest);
     assert_eq!(first.draft, Some(heads.clone()));
     assert_eq!(first.key.as_deref(), Some(key));
-    assert_eq!(first.name.as_deref(), Some("Gemma 4 12B draft model"));
+    assert_eq!(first.name.as_deref(), Some("Gemma 4 E4B draft model"));
     let keep = Verdict {
         keep: true,
         acceptance: 0.6,
@@ -592,7 +598,7 @@ fn not_live(help: &str, args: &[String]) -> Vec<String> {
 
 #[test]
 fn every_launch_flag_is_live_in_the_pinned_engine() {
-    for help in [B12963_HELP, B12017_HELP] {
+    for help in [B13368_HELP, B12963_HELP, B12017_HELP] {
         every_launch_flag_is_live_in(help);
     }
 }
@@ -688,10 +694,11 @@ fn the_flags_b12017_removed_never_go_out() {
     // ...and b12017 would refuse the draft length (`--model-draft` is still
     // an alias there).
     assert_eq!(not_live(B12017_HELP, &legacy.to_args()), ["--draft-max"]);
-    // So would the pinned b12963.
+    // So would b12963 and the pinned b13368.
     assert_eq!(not_live(B12963_HELP, &legacy.to_args()), ["--draft-max"]);
+    assert_eq!(not_live(B13368_HELP, &legacy.to_args()), ["--draft-max"]);
     // The names read from each build's own help are all live there.
-    for help in [B12017_HELP, B12963_HELP] {
+    for help in [B12017_HELP, B12963_HELP, B13368_HELP] {
         let pinned = DraftArgs {
             flags: ld::parse_help(help),
             ..legacy.clone()
@@ -719,7 +726,7 @@ fn a_drafter_in_another_download_folder_still_pairs() {
     );
     let p = rig.plan(GovState::Normal);
     assert_eq!(p.decision, Decision::NeedsTest);
-    assert_eq!(p.name.as_deref(), Some("Gemma 4 12B draft model"));
+    assert_eq!(p.name.as_deref(), Some("Gemma 4 E4B draft model"));
 }
 
 #[test]
@@ -742,7 +749,7 @@ fn live_replies_that_keep_few_guesses_turn_the_drafter_off_until_a_retest() {
     launched(&on, &rig.dir);
     assert_eq!(
         draft_status(),
-        Some(("Gemma 4 12B draft model".to_string(), Decision::On))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::On))
     );
     let poor = Timing {
         tok_s: 30.0,
@@ -973,4 +980,82 @@ fn a_verdict_from_another_engine_build_is_not_trusted() {
     ld::save_verdict(&rig.dir, &other, keep).unwrap();
     assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
     assert!(verdict_device("NVIDIA GeForce RTX", &rig.dir).starts_with("NVIDIA GeForce RTX|b"));
+}
+
+#[test]
+fn mtp_gpu_headroom_counts_f16_cache_even_when_target_uses_quantized_kv() {
+    // A dedicated GPU launch must reserve the drafter's actual default F16
+    // cache, not the smaller cache of the target model.
+    let mut rig = Rig::new("mtp-dedicated-budget", G12B_FILE, Some((G12B_MTP, VOCAB)));
+    let drafter = GgufMeta {
+        block_count: 1,
+        file_mb: 816,
+        ..gemma_12b(None)
+    };
+    rig.a.ctx = 4096;
+    rig.a.kv = KvType::Q4;
+    rig.a.run = autoconfig::run_with_slots(1);
+    let f16 = mtp_need_mb(&rig.meta, Some(&drafter), 4096, 1);
+    assert_eq!(f16, 816 + 32 + autoconfig::overhead_mb(4096));
+    let quantized = own_need_mb(&drafter, &rig.a);
+    assert!(quantized < f16);
+    let on_gpu = autoconfig::launch_need_mb(&rig.meta, &rig.a).0;
+    let make = |p: &LocalProfile, a: &LaunchArgs| {
+        mtp_fits(
+            &Launch {
+                flags: &rig.flags,
+                model: &rig.model,
+                meta: &rig.meta,
+                profile: p,
+                state: GovState::Normal,
+                args: a,
+                tune_dir: &rig.dir,
+                device: "gpu",
+            },
+            Some(&drafter),
+        )
+    };
+    // Actual OS headroom falls between the underestimated Q4 and F16 costs.
+    let mid = on_gpu + quantized + (f16 - quantized) / 2;
+    let mut p = rig.p.clone();
+    p.gpus[0].free_vram_mb = Some(mid * 100 / 80);
+    assert_eq!(
+        fits(&p, &rig.meta, &rig.a, GovState::Normal, &drafter),
+        Some(true)
+    );
+    assert_eq!(make(&p, &rig.a), None);
+    p.gpus[0].free_vram_mb = Some((on_gpu + f16).div_ceil(4) * 5);
+    assert_eq!(make(&p, &rig.a), Some(true));
+    // A missing dedicated reading is not a guarantee; CPU-only remains legal.
+    p.gpus[0].free_vram_mb = None;
+    assert_eq!(make(&p, &rig.a), None);
+    let cpu = autoconfig::on_cpu(&rig.a);
+    assert_eq!(make(&p, &cpu), Some(false));
+    p.free_ram_mb = Some(1_000);
+    assert_eq!(make(&p, &cpu), None);
+}
+
+#[test]
+fn mtp_embedded_heads_need_gpu_room_and_cannot_be_forced_on_a_split_target() {
+    let mut rig = Rig::new("mtp-embedded-room", G12B_FILE, None);
+    rig.meta.nextn_layers = 1;
+    rig.a.ctx = 4096;
+    rig.a.kv = KvType::Q8;
+    rig.a.run = autoconfig::run_with_slots(1);
+    let need = autoconfig::launch_need_mb(&rig.meta, &rig.a).0;
+    // Leave room for the target but not the extra MTP cache and buffer.
+    rig.p.gpus[0].free_vram_mb = Some(need.div_ceil(4) * 5);
+    set_force(Some(true));
+    let blocked = rig.plan(GovState::Normal);
+    set_force(None);
+    assert_eq!(blocked.decision, Decision::Off(DRAFT_NO_ROOM));
+    assert!(blocked.draft.is_none());
+    rig.p.gpus[0].free_vram_mb = Some(23_000);
+    assert_eq!(rig.plan(GovState::Normal).decision, Decision::NeedsTest);
+    rig.a.ngl -= 1;
+    rig.a.placement = Placement::Split;
+    assert_eq!(
+        rig.plan(GovState::Normal).decision,
+        Decision::Off(DRAFT_NO_ROOM)
+    );
 }

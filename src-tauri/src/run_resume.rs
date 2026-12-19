@@ -167,6 +167,10 @@ pub fn prepare(
             ResumeSession::Continue(s) => (s.clone(), true),
             ResumeSession::Fresh => (format!("shell-resume-{}-{now}", c.id), false),
         };
+        // A fresh session keeps the earlier one's sends: a replay is not sent twice.
+        if let Err(e) = nyx_agent::harness::side_effects::link(config_dir, &session_id, &session) {
+            eprintln!("grokhub resume: send ledger link failed: {e}");
+        }
         if auto {
             res::note_auto_resume(c, true, now);
         }
@@ -285,8 +289,10 @@ pub fn run(
 fn end_of(done: &RunResult) -> RunEnd {
     match done.stop.as_str() {
         "cancelled" | "halted" => RunEnd::Stopped,
-        _ if done.failed() => RunEnd::Failed(done.error.clone()),
-        _ => RunEnd::Done,
+        _ => match done.failure_reason() {
+            Some(reason) => RunEnd::Failed(reason.to_string()),
+            None => RunEnd::Done,
+        },
     }
 }
 

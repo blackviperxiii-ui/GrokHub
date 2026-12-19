@@ -95,6 +95,7 @@ pub(crate) async fn pulse_discuss(
 
 /// A card's fix chip: its words in the card's own chat. Nothing runs until sent.
 /// Live offers open the checklist dialog via `pulse_live_open` instead.
+/// Downloads tidy offers use `pulse_tidy_preview` / `pulse_tidy_move`.
 #[tauri::command]
 pub(crate) async fn pulse_offer(
     state: State<'_, ShellState>,
@@ -105,6 +106,30 @@ pub(crate) async fn pulse_offer(
     let dir = state.config_dir.clone();
     let seed = off_main(move || pulse::offer(&dir, &id, index, nyx_core::now_ms())).await??;
     Ok(card_seed(&state, seed))
+}
+
+/// Exact Downloads tidy file list for the approve dialog. Nothing is moved.
+#[tauri::command]
+pub(crate) async fn pulse_tidy_preview(
+    state: State<'_, ShellState>,
+    id: String,
+    index: usize,
+) -> Result<pulse::TidyPreview, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::tidy_preview(&dir, &id, index)).await?
+}
+
+/// After approval: move listed Downloads files via native `pc_tidy_trash`.
+#[tauri::command]
+pub(crate) async fn pulse_tidy_move(
+    state: State<'_, ShellState>,
+    id: String,
+    index: usize,
+) -> Result<crate::pc_files_run::TidyDone, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::tidy_move(&dir, &id, index, nyx_core::now_ms())).await?
 }
 
 /// Open a Live offer's checklist dialog.
@@ -125,37 +150,26 @@ pub(crate) async fn pulse_live_current() -> Result<Option<pulse_live::LiveView>,
     pulse_live::current()
 }
 
-/// Start the live checklist: every step runs with no OK asked per step.
+/// The person ticked (or unticked) one row of the live checklist.
 #[tauri::command]
-pub(crate) async fn pulse_live_allow(
+pub(crate) async fn pulse_live_tick(
     state: State<'_, ShellState>,
+    index: usize,
+    done: bool,
 ) -> Result<pulse_live::LiveView, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::start(&dir, nyx_core::now_ms())).await?
+    off_main(move || pulse_live::tick(&dir, index, done, nyx_core::now_ms())).await?
 }
 
-/// Kept for the page: no step of a live fix waits for an OK.
+/// Ask Nyx Agent to help: the live fix's words in the card's own chat,
+/// carrying the card. Nothing runs until the person sends it.
 #[tauri::command]
-pub(crate) async fn pulse_live_deny() -> Result<pulse_live::LiveView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    pulse_live::deny()
-}
-
-/// Kept for the page: Start finishes before it returns, so nothing runs.
-#[tauri::command]
-pub(crate) async fn pulse_live_stop() -> Result<pulse_live::LiveView, String> {
-    capabilities::needs(capabilities::current().pulse, "Pulse")?;
-    pulse_live::stop()
-}
-
-#[tauri::command]
-pub(crate) async fn pulse_live_undo(
-    state: State<'_, ShellState>,
-) -> Result<pulse_live::LiveView, String> {
+pub(crate) async fn pulse_live_ask(state: State<'_, ShellState>) -> Result<pulse::Seed, String> {
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
-    off_main(move || pulse_live::undo(&dir, nyx_core::now_ms())).await?
+    let seed = off_main(move || pulse_live::ask(&dir)).await??;
+    Ok(card_seed(&state, seed))
 }
 
 #[tauri::command]
@@ -191,7 +205,7 @@ pub(crate) async fn pulse_saved(state: State<'_, ShellState>) -> Result<Vec<puls
     off_main(move || pulse::saved(&dir)).await?
 }
 
-/// Remove from saved: the one action a saved find has. Returns what is left.
+/// Remove from saved; the recent removal can be undone.
 #[tauri::command]
 pub(crate) async fn pulse_unsave(
     state: State<'_, ShellState>,
@@ -200,6 +214,17 @@ pub(crate) async fn pulse_unsave(
     capabilities::needs(capabilities::current().pulse, "Pulse")?;
     let dir = state.config_dir.clone();
     off_main(move || pulse::unsave(&dir, &url)).await?
+}
+
+/// Restore the exact find from a recent removal.
+#[tauri::command]
+pub(crate) async fn pulse_restore_saved(
+    state: State<'_, ShellState>,
+    url: String,
+) -> Result<Vec<pulse::Saved>, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::restore_saved(&dir, &url)).await?
 }
 
 /// A PC health card's options window. Read only.

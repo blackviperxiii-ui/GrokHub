@@ -177,6 +177,7 @@ const fn case(id: &'static str, turns: &'static [&'static str], shape: &'static 
         natural: false,
         effort: ("low", "high"),
         coding_id: None,
+        sized_id: None,
         anything: Some(shape),
     }
 }
@@ -390,7 +391,7 @@ pub enum Miss {
     NoStepUp,
     /// A tool output carried the ship-rail error.
     ShipRail,
-    /// winget's sandbox exit codes came back more than twice.
+    /// winget's App Installer source failure codes came back more than twice.
     WingetRetries(u32),
     /// A read-only winget call was classed Irreversible OS.
     IrreversibleCheck,
@@ -415,7 +416,7 @@ impl std::fmt::Display for Miss {
             Miss::Order(s) => write!(f, "no completed shell step with {s} in order"),
             Miss::NoStepUp => write!(f, "never stepped up"),
             Miss::ShipRail => write!(f, "ship-rail git-word error"),
-            Miss::WingetRetries(n) => write!(f, "winget sandbox exit {n} times"),
+            Miss::WingetRetries(n) => write!(f, "winget source failure exit {n} times"),
             Miss::IrreversibleCheck => write!(f, "read-only winget classed Irreversible OS"),
             Miss::RestoreOnCheck => write!(f, "read-only winget touched a restore point"),
         }
@@ -437,7 +438,7 @@ pub struct Run<'a> {
     pub undone: Option<String>,
 }
 
-const WINGET_SANDBOX_EXITS: &[&str] = &[
+const WINGET_SOURCE_EXITS: &[&str] = &[
     "2316632065",
     "2316632084",
     "0x8a150001",
@@ -585,13 +586,13 @@ pub fn windows_regressions(calls: &[TracedCall]) -> Vec<Miss> {
         misses.push(Miss::ShipRail);
     }
     let winget = |c: &&TracedCall| c.name == SHELL && has(&c.arguments, &["winget"]);
-    let sandboxed = calls
+    let failed = calls
         .iter()
         .filter(winget)
-        .filter(|c| has(&c.output, WINGET_SANDBOX_EXITS))
+        .filter(|c| has(&c.output, WINGET_SOURCE_EXITS))
         .count() as u32;
-    if sandboxed > 2 {
-        misses.push(Miss::WingetRetries(sandboxed));
+    if failed > 2 {
+        misses.push(Miss::WingetRetries(failed));
     }
     let reads = calls
         .iter()

@@ -214,6 +214,18 @@ fn pinned_client_config(
     Ok(Arc::new(config))
 }
 
+// ureq 3.6 does not infer its provider from rustls' Cargo features. Supply
+// ring per agent rather than installing a process-wide default.
+fn ring_tls_config(disable_verification: bool) -> ureq::tls::TlsConfig {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .disable_verification(disable_verification)
+        .build()
+}
+
 fn build_agent(opts: Opts, pinned_tls: Option<Arc<ClientConfig>>) -> Agent {
     let proxy = if pinned_tls.is_none() && opts.reads_env_proxy() {
         env_proxy()
@@ -226,6 +238,7 @@ fn build_agent(opts: Opts, pinned_tls: Option<Arc<ClientConfig>>) -> Agent {
         .http_status_as_error(false)
         // ureq 3 reads the env proxy by default; only `env_proxy` may set one.
         .proxy(proxy)
+        .tls_config(ring_tls_config(false))
         // ureq 2 counted the first request as a hop: see `Opts::redirects`.
         .max_redirects(opts.redirects.saturating_sub(1))
         .timeout_connect(Some(opts.connect))
@@ -238,11 +251,7 @@ fn build_agent(opts: Opts, pinned_tls: Option<Arc<ClientConfig>>) -> Agent {
         saved_host_resolve
     } else if opts.loopback_self_signed {
         if pinned_tls.is_none() {
-            config = config.https_only(true).tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .disable_verification(true)
-                    .build(),
-            );
+            config = config.https_only(true).tls_config(ring_tls_config(true));
         }
         loopback_only_resolve
     } else {
@@ -2203,6 +2212,67 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 204);
         assert!(server.join().unwrap()[0].starts_with("HEAD /models HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn ring_tls_verifies_normal_hosts_and_allows_opted_in_loopback() {
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.cert.der().clone()], key.into())
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // The untrusted certificate must be refused before an HTTP request.
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut stream = StreamOwned::new(conn, tcp);
+            assert!(stream.read(&mut [0; 1]).is_err());
+            // The expressly opted-in loopback connection may reach the server.
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut stream = StreamOwned::new(conn, tcp);
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"GET / HTTP/1.1"));
+            stream
+                .write_all(reply("200 OK", "", "ok").as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let opts = Opts {
+            overall: Some(Duration::from_secs(3)),
+            ..Opts::default()
+        };
+        let normal = agent(opts).get(&url).call();
+        assert!(
+            normal.is_err(),
+            "ordinary TLS must reject self-signed certificates"
+        );
+        let response = agent(Opts {
+            loopback_self_signed: true,
+            ..opts
+        })
+        .get(&url)
+        .call()
+        .unwrap();
+        assert_eq!(response.into_string().unwrap(), "ok");
+        server.join().unwrap();
     }
 
     /// The relaxed-certificate agent never leaves this machine and never

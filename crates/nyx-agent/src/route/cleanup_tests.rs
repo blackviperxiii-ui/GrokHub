@@ -364,7 +364,7 @@ mod engine {
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    /// Answers "ok" and keeps every request's input.
+    /// Answers "ok" and keeps every chat request's input; the judge gets a pass.
     #[derive(Default)]
     struct Count {
         inputs: Mutex<Vec<Vec<InputItem>>>,
@@ -377,6 +377,12 @@ mod engine {
             _cancel: &CancelToken,
             sink: &mut dyn FnMut(crate::StreamEvent),
         ) -> Result<crate::TurnOutput, crate::ClientError> {
+            if crate::judge::is_judge_request(req) {
+                return Ok(crate::TurnOutput {
+                    text: crate::judge::passing_verdict(req),
+                    ..Default::default()
+                });
+            }
             self.inputs.lock().unwrap().push(req.input.clone());
             sink(crate::StreamEvent::TextDelta("ok".into()));
             Ok(crate::TurnOutput {

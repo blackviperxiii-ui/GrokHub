@@ -1,7 +1,7 @@
 # Compass: board watch
 
 ## Owns
-- Code-tab board watcher, Spec v1: `BoardProvider`, the poll, the lease, and the Code settings panel.
+- Board watcher, Spec v1: `BoardProvider`, the poll, the lease, and its panel in Settings → Code.
 - Notion uses the signed-in connector. GitHub polls with the saved token (`DELIVERY`). Obsidian reads a kanban file in a vault the user picks. The toggle in `board-watch.json` defaults off. A start is `StartOrder` with `StartPermission::Ask`.
 
 ## Quick commands
@@ -13,7 +13,7 @@
 - `crates/nyx-core/src/board_watch.rs`: `tick_board_watch`, `upsert_project`, `set_enabled`.
 - `crates/nyx-agent/src/board_notion.rs` (`NotionBoard`), `crates/nyx-agent/src/board_github.rs` (`GithubBoard`), and `crates/nyx-agent/src/board_obsidian.rs` (`ObsidianBoard`).
 - `crates/nyx-agent/src/mcp/mod.rs`: `notion_board_call`, `notion_picker_call`.
-- `src-tauri/src/board_watch_cmd.rs` saves the Code tab config. `ui/src/BoardWatchPanel.tsx` shows it. The Code agent reads that same `ProjectBoard` with `board_cards` (`crates/nyx-agent/src/tools/board_cards.rs`); it does not write the board.
+- `src-tauri/src/board_watch_cmd.rs` saves the config. `ui/src/BoardWatchPanel.tsx` shows it in Settings → Code. A claimed card starts a chat with its project attached (`src-tauri/src/board_watch.rs`, `start_code_session`). A project chat reads that same `ProjectBoard` with `board_cards` (`crates/nyx-agent/src/tools/board_cards.rs`); it does not write the board.
 
 ## Change recipe
 - New provider: implement `BoardProvider`, `registry.insert`, and run `exercise_contract`.
@@ -25,7 +25,7 @@
 - A poll that calls `notion-search`.
 
 ## What depends on it
-- The shell loop in `src-tauri/src/lib.rs` and the Code session file from `record_turn`.
+- The shell loop in `src-tauri/src/lib.rs` and the project binding from `projects::chat::attach`.
 
 ## Non-obvious
 - Two projects share one card lease. A fresh `scheduler_lease` held by the cabin skips the tick.

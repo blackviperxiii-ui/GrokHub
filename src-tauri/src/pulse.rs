@@ -82,15 +82,29 @@ pub fn saved(config_dir: &Path) -> Result<Vec<Saved>, String> {
     Ok(saved_view(ps::load_saved(&saved_path(config_dir))?))
 }
 
-/// Remove from saved, the Saved page's one action. Returns what is left.
+// Protected by STORE along with the saved file; never hold it across an await.
+static SAVED_UNDO: Mutex<ps::SavedUndo> = Mutex::new(ps::SavedUndo::new());
+
+/// Remove from saved, retaining a short-lived snapshot for Undo.
 pub fn unsave(config_dir: &Path, url: &str) -> Result<Vec<Saved>, String> {
     let _store = store();
-    let path = saved_path(config_dir);
-    let mut list = ps::load_saved(&path)?;
-    if ps::remove_find(&mut list, url) {
-        ps::save_saved(&path, &list)?;
-    }
-    Ok(saved_view(list))
+    let mut undo = SAVED_UNDO.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(saved_view(undo.remove(
+        &saved_path(config_dir),
+        url,
+        std::time::Instant::now(),
+    )?))
+}
+
+/// Undo a recent removal without requiring the original feed card.
+pub fn restore_saved(config_dir: &Path, url: &str) -> Result<Vec<Saved>, String> {
+    let _store = store();
+    let mut undo = SAVED_UNDO.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(saved_view(undo.restore(
+        &saved_path(config_dir),
+        url,
+        std::time::Instant::now(),
+    )?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,8 +179,9 @@ pub struct Item {
 
 /// One chip under a card. `act` is "offer", "discuss", "ignore", "remind"
 /// or "pause" (Pause it on a failing automation's card); `index` is the
-/// offer's place on the card. `mode` is how an offer runs: "chat", "live"
-/// or "background" (empty on non-offer chips).
+/// offer's place on the card. `mode` is how an offer runs: "chat", "live",
+/// "background", or "tidy" (Downloads Recycle Bin approve-then-move; empty
+/// on non-offer chips).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chip {
@@ -178,6 +193,16 @@ pub struct Chip {
 
 fn offer_mode(card: &UpdateCard, index: usize) -> &'static str {
     use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
+    if card.source_id == nyx_core::downloads_tidy::SOURCE_ID
+        && card
+            .pulse
+            .report
+            .as_ref()
+            .and_then(|r| r.offers.get(index))
+            .is_some()
+    {
+        return "tidy";
+    }
     match card
         .pulse
         .report
@@ -1294,7 +1319,8 @@ pub fn discuss(config_dir: &Path, id: &str, now_ms: u64) -> Result<Seed, String>
 
 /// A card's offered fix: its words in the card's own chat, with the report.
 /// Nothing runs until the person sends it. Live offers open the checklist
-/// dialog instead (`pulse_live::open`).
+/// dialog instead (`pulse_live::open`). Downloads tidy offers approve then
+/// move via [`tidy_move`], not chat.
 pub fn offer(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<Seed, String> {
     use nyx_core::action_mode::{action_mode, offer_shape, ActionMode};
     let card = find(config_dir, id)?;
@@ -1304,6 +1330,12 @@ pub fn offer(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<S
         .as_ref()
         .and_then(|r| r.offers.get(index))
         .ok_or("That fix is gone from the card. The page now shows what is left.")?;
+    if card.source_id == nyx_core::downloads_tidy::SOURCE_ID {
+        return Err(
+            "That fix moves files to the Recycle Bin after you approve the list, not in chat."
+                .into(),
+        );
+    }
     if action_mode(&offer_shape(offer)) == ActionMode::Live {
         return Err("That fix opens as a live checklist, not in chat.".into());
     }
@@ -1317,6 +1349,82 @@ pub fn offer(config_dir: &Path, id: &str, index: usize, now_ms: u64) -> Result<S
         text: prompt,
         carry: card_context(&card),
     })
+}
+
+/// What the page shows before a Downloads tidy move: exact names and paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TidyPreview {
+    pub label: String,
+    pub names: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+fn tidy_offer(
+    card: &UpdateCard,
+    index: usize,
+) -> Result<&nyx_core::card_report::FixOffer, String> {
+    if card.source_id != nyx_core::downloads_tidy::SOURCE_ID {
+        return Err("That fix is not a Downloads cleanup move.".into());
+    }
+    card.pulse
+        .report
+        .as_ref()
+        .and_then(|r| r.offers.get(index))
+        .ok_or_else(|| {
+            "That fix is gone from the card. The page now shows what is left.".to_string()
+        })
+}
+
+/// Exact file list for the approve dialog. Nothing is moved.
+pub fn tidy_preview(config_dir: &Path, id: &str, index: usize) -> Result<TidyPreview, String> {
+    let card = find(config_dir, id)?;
+    let offer = tidy_offer(&card, index)?;
+    let names: Vec<String> = offer
+        .steps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("That fix has no files left to move.".into());
+    }
+    let paths: Vec<String> = offer
+        .prompt
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(TidyPreview {
+        label: offer.label.trim().to_string(),
+        names,
+        paths,
+    })
+}
+
+/// After approval: move the card's listed Downloads files through
+/// `pc_tidy_trash` / `trash_paths` (native Recycle Bin), not chat/shell.
+pub fn tidy_move(
+    config_dir: &Path,
+    id: &str,
+    index: usize,
+    now_ms: u64,
+) -> Result<crate::pc_files_run::TidyDone, String> {
+    let card = find(config_dir, id)?;
+    let offer = tidy_offer(&card, index)?;
+    let names: Vec<String> = offer
+        .steps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("That fix has no files left to move.".into());
+    }
+    engaged(config_dir, &card, now_ms)?;
+    crate::pc_files_run::tidy_trash(&names)
 }
 
 /// Remind me later, tapped: what the page shows after, and when it is back.
@@ -1699,6 +1807,47 @@ mod tests {
             !carry.starts_with("Let's talk about this post"),
             "must not fall back to discuss_seed: {carry}"
         );
+
+        let page = load(&d.config, None, NOW).expect("load");
+        let chips = page
+            .feed
+            .iter()
+            .find(|p| p.id == "tidy-1")
+            .map(|p| &p.chips)
+            .or_else(|| {
+                page.ideas
+                    .iter()
+                    .flat_map(|g| &g.ideas)
+                    .find(|i| i.id == "tidy-1")
+                    .map(|i| &i.chips)
+            })
+            .expect("tidy card on page");
+        let move_chip = chips
+            .iter()
+            .find(|c| c.act == "offer")
+            .expect("move offer chip");
+        assert_eq!(move_chip.mode, "tidy");
+        assert_eq!(move_chip.label, "Move these 2 files to the Recycle Bin");
+        assert!(
+            offer(&d.config, "tidy-1", 0, NOW)
+                .unwrap_err()
+                .contains("approve the list"),
+            "tidy offers must not dump a chat/shell prompt"
+        );
+        let preview = tidy_preview(&d.config, "tidy-1", 0).expect("preview");
+        assert_eq!(preview.label, "Move these 2 files to the Recycle Bin");
+        assert_eq!(
+            preview.names,
+            vec!["OldAppSetup.exe".to_string(), "ToolInstaller.msi".to_string()]
+        );
+        assert!(
+            preview
+                .paths
+                .iter()
+                .any(|p| p.contains("/home/user/Downloads/OldAppSetup.exe")),
+            "{:?}",
+            preview.paths
+        );
     }
 
     #[test]
@@ -1994,6 +2143,9 @@ mod tests {
         let left = unsave(&d.config, "https://blog.rust-lang.org/1.99").expect("unsave");
         assert!(left.is_empty());
         assert!(saved(&d.config).expect("saved").is_empty());
+        let restored = restore_saved(&d.config, "https://blog.rust-lang.org/1.99").expect("undo");
+        assert_eq!(restored, list);
+        assert_eq!(saved(&d.config).expect("saved after undo"), list);
         // A post with no source link offers no Save.
         let d = dirs("saved-none", &sample());
         let page = load(&d.config, None, NOW).expect("load");
@@ -2564,15 +2716,15 @@ mod tests {
         };
         let up = lm::upgrade(
             &gpu24,
-            "gemma-4-12b-it-abliterated-q4_k",
+            "gemma-4-e4b-it-abliterated-q4_k",
             &BenchCache::new(),
         )
-        .expect("the 31B fits")
+        .expect("the 26B fits")
         .card(5);
         let p = post(&d.config, &up, &[], &[], NOW);
-        assert_eq!(p.model, "gemma-4-31b-it-abliterated-q4_k");
+        assert_eq!(p.model, "gemma-4-26b-a4b-it-abliterated-q4_k");
         assert_eq!(p.link, "");
-        assert_eq!(p.title, "Gemma 4 31B fits this PC");
+        assert_eq!(p.title, "Gemma 4 26B-A4B fits this PC");
         assert_eq!(p.source, "Local models");
 
         let release = Suggestion::Release {

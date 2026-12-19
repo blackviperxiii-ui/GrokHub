@@ -21,3 +21,7 @@ scripts/testdata/** -text
 # The Obsidian board fixture loads through include_str! and the tests expect
 # LF; a CRLF checkout on Windows would hand them a CRLF note. Keep it LF.
 crates/nyx-agent/fixtures/obsidian-vault/** text eol=lf
+
+# Windows installer tests parse the NSIS template and run this script in Git Bash.
+src-tauri/windows/installer.nsi text eol=lf
+scripts/uninstall-userdata.sh text eol=lf

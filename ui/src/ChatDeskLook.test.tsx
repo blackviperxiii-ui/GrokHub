@@ -241,10 +241,7 @@ describe("Chat and her desktop pedestal", () => {
       voices.caption = "remind me";
       rerender(<Chat onOpenSettings={() => {}} />);
       expect(scrolls).toHaveBeenCalledWith({ block: "end" });
-      // They scroll up to read: the caption no longer moves the log.
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 50));
-      });
+      // They scroll up to read, even before the snap settles: the caption no longer moves the log.
       const log = screen.getByRole("log");
       Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
       fireEvent.wheel(log);

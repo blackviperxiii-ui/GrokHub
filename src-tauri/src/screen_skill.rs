@@ -3,7 +3,7 @@
 //! the steps you showed, and the draft comes back in the chat as a question.
 //! Nothing is saved until Yes, which sends `/record --save-skill <n>`; the
 //! skill is then written through the change ledger, so `/skills undo`
-//! takes it back. Hard steps stay on their rail on every replay.
+//! takes it back. Hard steps are backed up first on every replay.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -174,7 +174,7 @@ pub fn kept_ask(prompt: &str, yes: &str) -> String {
 /// The draft's question: its name, the steps, and whether some are hard steps.
 fn draft_prompt(draft: &SkillMd) -> String {
     let asks = if draft.pitfalls.contains("is a hard step on replay") {
-        "\n\nHard steps in it run on their rail or are refused, every time it runs."
+        "\n\nHard steps in it are backed up first where they can be, every time it runs."
     } else {
         ""
     };
@@ -204,7 +204,7 @@ fn save(config_dir: &Path, n: u64) -> Result<String, String> {
         "saved from a screen recording",
     )?;
     let asks = if draft.pitfalls.contains("is a hard step on replay") {
-        " Hard steps in it run on their rail or are refused, every time it runs."
+        " Hard steps in it are backed up first where they can be, every time it runs."
     } else {
         ""
     };
@@ -243,7 +243,7 @@ mod tests {
         };
         assert_eq!(
             draft_prompt(&draft),
-            "Save these steps as the skill /clean-temp?\n\n1. Open the folder.\n2. Delete the temp files.\n\nHard steps in it run on their rail or are refused, every time it runs."
+            "Save these steps as the skill /clean-temp?\n\n1. Open the folder.\n2. Delete the temp files.\n\nHard steps in it are backed up first where they can be, every time it runs."
         );
         draft.pitfalls = "No hard steps; the rest still meets the gate on replay.".into();
         assert!(!draft_prompt(&draft).contains("Hard steps"));

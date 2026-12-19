@@ -52,7 +52,7 @@ impl SkillTurnTracker {
             return;
         }
         let stop_reason = crate::route::skill_metrics::stop_reason_label(&out.stop);
-        let passed = matches!(out.stop, StopReason::EndTurn);
+        let passed = out.cause.is_finish();
         let output_tokens = out
             .usage
             .output_tokens
@@ -209,7 +209,7 @@ pub(super) fn prepare_turn_context(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     user_text: &str,
-    image: Option<&str>,
+    images: &[&str],
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<
     (
@@ -290,8 +290,26 @@ pub(super) fn prepare_turn_context(
         (None, None) => None,
     };
     // A lead session's note for the turn: plan first, or work from the tasks.
-    let lead_block = (input.depth == 0)
-        .then(|| crate::lead::turn_note(input.conversation_id))
+    // With orchestration on, a long ask leads too. An on-device lead gets the
+    // note only when the chat can escalate Long work online.
+    let lead_local_only = nyx_core::offline::enabled()
+        || crate::code_panel::app_wide_local_only(&crate::perm::app_config_dir())
+        || crate::code_panel::call_code_local_only(input.conversation_id, input.model);
+    let lead_long = crate::lead::lead_on(input.conversation_id)
+        || crate::route::orchestration::ask_size(user_text) == crate::route::sizing::TaskSize::Long;
+    let lead_block = (input.depth == 0
+        && crate::subagent_policy::lead_delegates(input.model, lead_local_only, lead_long))
+        .then(|| {
+            crate::lead::turn_note(input.conversation_id).or_else(|| {
+                crate::route::orchestration::leads_turn(
+                    &crate::perm::app_config_dir(),
+                    input.model,
+                    user_text,
+                    lead_local_only,
+                )
+                .then(crate::lead::note)
+            })
+        })
         .flatten();
     let volatile_intentions = match (volatile_intentions, lead_block) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
@@ -304,6 +322,16 @@ pub(super) fn prepare_turn_context(
     let volatile_intentions = match (volatile_intentions, research) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b.map(str::to_string)),
+    };
+    // A run that stopped mid-turn resumes from its work ledger. This runs
+    // before the turn marks itself open, so an open turn on disk is the
+    // last run's.
+    let resume = (input.depth == 0)
+        .then(|| crate::ledger::resume_note(input.conversation_id))
+        .flatten();
+    let volatile_intentions = match (volatile_intentions, resume) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
     };
     let volatile = crate::prefix_cache::TurnVolatile::assemble(
         input.workspace,
@@ -322,7 +350,7 @@ pub(super) fn prepare_turn_context(
             .flatten(),
     )
     .superseding(history);
-    crate::prefix_cache::push_user_turn(history, &volatile, user_text, image);
+    crate::prefix_cache::push_user_turn(history, &volatile, user_text, images);
     // Item 31: the Auto judge weighs each call against the person's own asks.
     if input.depth == 0 {
         crate::auto_review::note_ask(input.conversation_id, user_text);

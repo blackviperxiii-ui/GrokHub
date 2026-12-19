@@ -113,4 +113,27 @@ describe("ThreadOtbr and MatterBridge", () => {
     expect(await screen.findByAltText("Matter bridge QR code")).toBeVisible();
     expect(screen.getByText(/34970112332/)).toBeVisible();
   });
+
+  it("ThreadOtbr shows Try again on a failed read, then the panel", async () => {
+    const ok = await api.getThreadOtbr();
+    vi.mocked(api.getThreadOtbr).mockReset();
+    vi.mocked(api.getThreadOtbr).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(api.getThreadOtbr).mockResolvedValueOnce(ok);
+    render(<ThreadOtbr onNote={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/WSL2 with usbipd-win/)).toBeVisible();
+    expect(api.getThreadOtbr).toHaveBeenCalledTimes(2);
+  });
+
+  it("MatterBridge shows Try again on a failed read, then the switch", async () => {
+    const ok = await api.getMatterBridge();
+    vi.mocked(api.getMatterBridge).mockReset();
+    vi.mocked(api.getMatterBridge).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(api.getMatterBridge).mockResolvedValueOnce(ok);
+    render(<MatterBridge onNote={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("switch", { name: BRIDGE_LABEL })).toBeVisible();
+  });
 });

@@ -59,7 +59,7 @@ impl Kind {
 pub enum Access {
     /// No writes and no shell.
     ReadOnly,
-    /// The app's judge decides, inside the hard floor and the sandbox. An
+    /// The app's judge decides, inside the hard floor. An
     /// older file's `ask` reads as this: nothing asks any more.
     #[serde(alias = "ask")]
     Auto,

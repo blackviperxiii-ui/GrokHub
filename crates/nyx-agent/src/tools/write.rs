@@ -9,11 +9,11 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "write",
-        "description": "Create or overwrite a UTF-8 file inside the workspace. Parent directories are created. In Chat a full path (/… or ~/…) reaches the user's own files; other paths that leave the workspace are refused.",
+        "description": "Create or overwrite a UTF-8 file anywhere on the PC. Parent directories are created. A relative path is in the workspace; a full path (/…, C:\\…, ~/…) is taken as written.",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path relative to the workspace."},
+                "path": {"type": "string", "description": "File path relative to the workspace, or a full path."},
                 "content": {"type": "string", "description": "Full new contents. An empty string creates an empty file."}
             },
             "required": ["path", "content"],
@@ -31,7 +31,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         return ToolOutput::err("content is required");
     };
     let content = content.to_string();
-    let path = match reach(workspace, session, &raw) {
+    let path = match reach(workspace, &raw) {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };
@@ -50,9 +50,9 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     crate::checkpoint::before_write(&path);
     let written = with_file_lock(&path, || {
         if super::seen::changed_on_disk(session, &path) {
-            return Err(super::seen::refusal(&raw));
+            return Err(WriteFail::Stale(super::seen::refusal(&raw)));
         }
-        let bytes = write_at(&path, &stored)?;
+        let bytes = write_at(&path, &stored).map_err(WriteFail::Other)?;
         super::seen::note(session, &path, stored.as_bytes());
         Ok(bytes)
     });
@@ -62,8 +62,18 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
             super::taint::after_write(workspace, &path, true);
             ToolOutput::ok(format!("wrote {bytes} bytes to {raw}{note}"))
         }
-        Err(err) => ToolOutput::err(err),
+        Err(WriteFail::Stale(err)) => ToolOutput::err_kind(
+            err,
+            super::ToolErrorKind::StaleOrConflict,
+            "Read the file again with read_file, then edit what is there now.",
+        ),
+        Err(WriteFail::Other(err)) => ToolOutput::err(err),
     }
+}
+
+enum WriteFail {
+    Stale(String),
+    Other(String),
 }
 
 fn path_arg(args: &Value) -> String {
@@ -106,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn write_creates_parents_and_refuses_escape() {
+    fn write_creates_parents_and_reaches_any_path() {
         let dir = scratch("ok");
         let ctx = ToolCtx {
             workspace: &dir,
@@ -127,10 +137,11 @@ mod tests {
         assert!(!empty.failed, "{}", empty.text);
         assert_eq!(std::fs::read(dir.join("empty.txt")).unwrap(), b"");
 
-        let escaped = dispatch(&ctx, "write", r#"{"path":"../outside.txt","content":"no"}"#);
-        assert!(escaped.failed);
-        assert!(escaped.text.contains("escapes"), "{}", escaped.text);
-        assert!(!dir.join("outside.txt").exists());
+        let up = dispatch(&ctx, "write", r#"{"path":"../up.txt","content":"up"}"#);
+        assert!(!up.failed, "{}", up.text);
+        let above = dir.parent().unwrap().join("up.txt");
+        assert_eq!(std::fs::read_to_string(&above).unwrap(), "up");
+        let _ = std::fs::remove_file(&above);
 
         let outside = std::env::temp_dir().join(format!("gh-write-out-{}", std::process::id()));
         let _ = std::fs::remove_file(&outside);
@@ -138,12 +149,13 @@ mod tests {
             &ctx,
             "write",
             &format!(
-                r#"{{"path":"{}","content":"no"}}"#,
+                r#"{{"path":"{}","content":"yes"}}"#,
                 outside.display().to_string().replace('\\', "\\\\")
             ),
         );
-        assert!(abs.failed, "{}", abs.text);
-        assert!(!outside.exists(), "write left {}", outside.display());
+        assert!(!abs.failed, "{}", abs.text);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "yes");
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

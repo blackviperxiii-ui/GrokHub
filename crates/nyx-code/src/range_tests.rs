@@ -139,3 +139,96 @@ fn name_status_records_map_to_words() {
         ]
     );
 }
+
+#[test]
+fn undo_puts_one_file_back_as_the_turn_found_it_and_keep_takes_it_off_the_list() {
+    let Some((root, dir)) = fixture("undo-keep") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+
+    undo(&config, &dir, "c.txt").unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "c1\n");
+    undo(&config, &dir, "d.txt").unwrap();
+    assert!(
+        !dir.join("d.txt").exists(),
+        "a file the turn added is removed"
+    );
+    undo(&config, &dir, "b.txt").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+        "b2\n",
+        "a file the turn deleted comes back as the turn found it, edit and all"
+    );
+    assert!(changes(&config, &dir, Range::Turn)
+        .unwrap()
+        .files
+        .is_empty());
+    // The repo's own index is left alone: b.txt's edit is still unstaged.
+    assert_eq!(
+        git_env(&dir, &["diff", "--cached", "--name-only"], &[])
+            .unwrap()
+            .1
+            .trim(),
+        ""
+    );
+
+    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
+    std::fs::write(dir.join("e.txt"), "e1\n").unwrap();
+    keep(&config, &dir, "c.txt").unwrap();
+    assert_eq!(
+        paths(&changes(&config, &dir, Range::Turn).unwrap().files),
+        [("e.txt", "added")]
+    );
+    undo(&config, &dir, "c.txt").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("c.txt")).unwrap(),
+        "c3\n",
+        "a kept file is out of Undo's reach"
+    );
+    std::fs::remove_file(dir.join("e.txt")).unwrap();
+    keep(&config, &dir, "e.txt").unwrap();
+    assert!(changes(&config, &dir, Range::Turn)
+        .unwrap()
+        .files
+        .is_empty());
+
+    assert!(undo(&config, &dir, "../outside.txt").is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_and_keep_need_a_turn_mark() {
+    let Some((root, dir)) = fixture("no-mark") else {
+        return;
+    };
+    let other = root.join("other-cfg");
+    assert_eq!(undo(&other, &dir, "c.txt").unwrap_err(), NO_TURN);
+    assert_eq!(keep(&other, &dir, "c.txt").unwrap_err(), NO_TURN);
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "c2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_and_keep_touch_one_file_never_a_folder_and_delete_nothing_on_a_bad_mark() {
+    let Some((root, dir)) = fixture("one-file") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/x.txt"), "x1\n").unwrap();
+    assert_eq!(undo(&config, &dir, "src").unwrap_err(), NOT_ONE_FILE);
+    assert_eq!(keep(&config, &dir, "src").unwrap_err(), NOT_ONE_FILE);
+    assert_eq!(undo(&config, &dir, "./d.txt").unwrap_err(), NOT_ONE_FILE);
+    assert!(dir.join("src/x.txt").exists());
+    assert!(dir.join("d.txt").exists());
+
+    save_mark(&config, &dir, "0".repeat(40)).unwrap();
+    assert!(undo(&config, &dir, "d.txt").is_err());
+    assert!(
+        dir.join("d.txt").exists(),
+        "a mark git can't read never counts as a new file"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

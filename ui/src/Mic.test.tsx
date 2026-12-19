@@ -52,7 +52,7 @@ vi.mock("./api", async () => {
 });
 
 import { Chat } from "./Chat";
-import { appendDraft, closeMic, Mic, MIC_DENIED } from "./Mic";
+import { appendDraft, capNote, closeMic, Mic, MIC_DENIED, NOTHING_HEARD, TAP_MS } from "./Mic";
 
 /** A fake mic at 48 kHz: `feed` plays samples into the open recording. */
 function fakeMic() {
@@ -97,17 +97,40 @@ function decode(base64: string): DataView {
   return new DataView(bytes.buffer);
 }
 
-const MIC = /Hold to talk/;
+const MIC = /hold to talk/i;
+
+/** Long enough that letting go ends a hold, not a tap. */
+function later() {
+  vi.setSystemTime(Date.now() + TAP_MS + 200);
+}
+
+/** Let go of a hold using the active mouse pointer (jsdom reserves id 1). */
+function letGo(button: HTMLElement) {
+  later();
+  fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
+}
+
+/** The page hides (minimized, sent to the tray, another tab). */
+function setHidden(hidden: boolean) {
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
 
 describe("push to talk", () => {
   beforeEach(() => {
     api.transcribe.mockReset();
     api.sendChat.mockReset();
     api.loadChat.mockReset();
+    // Only the clock is fake, and it still runs: `later` jumps it past a tap.
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
   });
   afterEach(async () => {
     await closeMic();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+    Reflect.deleteProperty(document, "hidden");
   });
 
   it("holding records, letting go transcribes into the draft and sends nothing", async () => {
@@ -117,7 +140,7 @@ describe("push to talk", () => {
     await userEvent.type(await screen.findByLabelText("Message"), "please");
 
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(screen.getByRole("button", { name: /Listening/ })).toHaveAttribute("aria-pressed", "true");
     // While held, a listening orb takes the mic glyph's place; the button still names it.
@@ -125,7 +148,7 @@ describe("push to talk", () => {
     expect(button.querySelector("svg")).toBeNull();
     // 4800 samples at 48 kHz is 0.1 s: 1600 at 16 kHz.
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
 
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
     const wav = decode(api.transcribe.mock.calls[0][0]);
@@ -146,13 +169,13 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "hi", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(mic.getUserMedia.mock.calls[0][0]).toEqual({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     mic.feed(new Float32Array(480).fill(0.1));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
   });
 
@@ -161,19 +184,19 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "one", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(button).not.toBeDisabled());
 
     // Talking just before the second press: the first word starts early.
     mic.feed(new Float32Array(4800).fill(0.5));
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(2));
     expect(mic.getUserMedia).toHaveBeenCalledTimes(1);
     const wav = decode(api.transcribe.mock.calls[1][0]);
@@ -186,10 +209,10 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "done", line: null });
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     // Still arriving just after the release.
     mic.feed(new Float32Array(4800).fill(0.25));
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
@@ -203,6 +226,7 @@ describe("push to talk", () => {
     fireEvent.keyDown(window, { key: "g", ctrlKey: true });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(480).fill(0.1));
+    later();
     fireEvent.keyUp(window, { key: "g", ctrlKey: true });
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("hello"));
   });
@@ -238,6 +262,7 @@ describe("push to talk", () => {
     await waitFor(() => expect(mic.processor).not.toBeNull());
     expect(screen.getByRole("button", { name: /Listening/ })).toHaveAttribute("aria-pressed", "true");
     mic.feed(new Float32Array(4800).fill(0.25));
+    later();
     fireEvent.keyUp(window, { key: "g" });
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("what I said after Allow"));
     expect(api.transcribe).toHaveBeenCalledTimes(1);
@@ -253,8 +278,8 @@ describe("push to talk", () => {
     vi.stubGlobal("AudioContext", class {});
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
-    fireEvent.pointerUp(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    letGo(button);
     expect(await screen.findByRole("alert")).toHaveTextContent(MIC_DENIED);
     expect(api.transcribe).not.toHaveBeenCalled();
   });
@@ -275,10 +300,10 @@ describe("push to talk", () => {
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("are the lights on")).toBeVisible();
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
     expect(api.transcribe.mock.calls[0][1]).toBe("shell-saved");
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("turn on the lights"));
@@ -287,11 +312,11 @@ describe("push to talk", () => {
     ).toHaveClass("voice-line");
     expect(screen.queryByRole("alert")).toBeNull();
     // The next hold starts without the old line.
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() =>
       expect(screen.queryByText("Heard on this computer with Parakeet v3 speech to text: this chat runs here.")).toBeNull(),
     );
-    fireEvent.pointerUp(button);
+    letGo(button);
   });
 
   it("a line heard for one chat never shows after another chat opens", async () => {
@@ -304,15 +329,14 @@ describe("push to talk", () => {
       onText: (w: string) => words.push(w),
       onError: () => {},
       onHint: (l: string) => hints.push(l),
-      busy: false,
       active: true,
     };
     const { rerender } = render(<Mic {...props} conversationId="chat-here" />);
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(api.transcribe).toHaveBeenCalledTimes(1));
     expect(api.transcribe.mock.calls[0][1]).toBe("chat-here");
     // A cloud chat opens while this computer is still hearing it.
@@ -329,10 +353,10 @@ describe("push to talk", () => {
     api.transcribe.mockResolvedValue({ words: "open the build log", line: null });
     const { container } = render(<Chat onOpenSettings={() => {}} />);
     const button = screen.getByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(4800).fill(0.25));
-    fireEvent.pointerUp(button);
+    letGo(button);
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("open the build log"));
     expect(container.querySelector(".voice-line")).toBeNull();
   });
@@ -342,13 +366,125 @@ describe("push to talk", () => {
     api.transcribe.mockRejectedValue("Voice needs an xAI API key. Add one in Settings → Account.");
     render(<Chat onOpenSettings={() => {}} />);
     const button = await screen.findByRole("button", { name: MIC });
-    fireEvent.pointerDown(button);
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
     await waitFor(() => expect(mic.processor).not.toBeNull());
     mic.feed(new Float32Array(480));
-    fireEvent.pointerUp(button);
+    letGo(button);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Voice needs an xAI API key. Add one in Settings → Account.",
     );
+  });
+
+  it("a quick tap starts talking and the next tap stops it", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "check the logs", line: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    const button = await screen.findByRole("button", { name: MIC });
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    // Still listening after a tap, with the way to stop it named.
+    expect(screen.getByRole("button", { name: /tap to stop/ })).toHaveAttribute("aria-pressed", "true");
+    mic.feed(new Float32Array(4800).fill(0.25));
+    later();
+    expect(api.transcribe).not.toHaveBeenCalled();
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("check the logs"));
+    expect(api.transcribe).toHaveBeenCalledTimes(1);
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("Enter and Space on the focused mic start and stop it", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "by keyboard", line: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    const button = await screen.findByRole("button", { name: MIC });
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    mic.feed(new Float32Array(4800).fill(0.25));
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("by keyboard"));
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("works while a reply is under way", async () => {
+    const mic = fakeMic();
+    api.sendChat.mockImplementationOnce(() => new Promise<string>(() => {}));
+    api.transcribe.mockResolvedValue({ words: "focus on tests", line: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(await screen.findByLabelText("Message"), "start the task{Enter}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+    const button = screen.getByRole("button", { name: MIC });
+    expect(button).toBeEnabled();
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    mic.feed(new Float32Array(4800).fill(0.25));
+    letGo(button);
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("focus on tests"));
+  });
+
+  it("the open mic shows a dot, and hiding the window closes it", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "hello", line: null });
+    const { container } = render(<Chat onOpenSettings={() => {}} />);
+    const button = await screen.findByRole("button", { name: MIC });
+    expect(container.querySelector(".mic-on-dot")).toBeNull();
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    mic.feed(new Float32Array(4800).fill(0.25));
+    letGo(button);
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("hello"));
+    expect(container.querySelector(".mic-on-dot")).not.toBeNull();
+    expect(screen.getByRole("button", { name: /mic is still on/ })).toBeEnabled();
+    expect(mic.stopped).toBe(0);
+    setHidden(true);
+    await waitFor(() => expect(mic.stopped).toBe(1));
+    expect(container.querySelector(".mic-on-dot")).toBeNull();
+  });
+
+  it("hiding the window ends a recording, keeps its words and closes the mic", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "said before hiding", line: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    const button = await screen.findByRole("button", { name: MIC });
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    mic.feed(new Float32Array(4800).fill(0.25));
+    setHidden(true);
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("said before hiding"));
+    await waitFor(() => expect(mic.stopped).toBe(1));
+  });
+
+  it("a recording with no words shows a plain note", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "  ", line: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    const button = await screen.findByRole("button", { name: MIC });
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    mic.feed(new Float32Array(4800).fill(0.01));
+    letGo(button);
+    expect(await screen.findByRole("alert")).toHaveTextContent(NOTHING_HEARD);
+  });
+
+  it("the length cap ends a recording with a note and keeps its words", async () => {
+    const mic = fakeMic();
+    api.transcribe.mockResolvedValue({ words: "a long thought", line: null });
+    const notes: string[] = [];
+    const words: string[] = [];
+    render(<Mic onText={(w) => words.push(w)} onError={(n) => notes.push(n)} active maxMs={400} />);
+    const button = screen.getByRole("button", { name: MIC });
+    fireEvent.pointerDown(button, { pointerId: 1, pointerType: "mouse" });
+    fireEvent.pointerUp(button, { pointerId: 1, pointerType: "mouse" });
+    await waitFor(() => expect(mic.processor).not.toBeNull());
+    mic.feed(new Float32Array(4800).fill(0.25));
+    await waitFor(() => expect(words).toEqual(["a long thought"]), { timeout: 3000 });
+    expect(notes).toEqual([capNote(400)]);
+    expect(screen.getByRole("button", { name: MIC })).toHaveAttribute("aria-pressed", "false");
   });
 
   it("the web app offers push-to-talk mic", async () => {

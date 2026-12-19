@@ -133,7 +133,9 @@ function pointer(e: MouseEvent) {
 /** The sheet: every file it adds, replaces, deletes or puts back. */
 export function InstallSheet({ install }: { install: Install }) {
   const box = useRef<HTMLDivElement | null>(null);
+  const [hintToken, setHintToken] = useState<number | null>(null);
   const sheet = install.step?.kind === "ready" ? install.step.sheet : null;
+  const keyHint = sheet !== null && hintToken === sheet.token;
   useModalFocus(box, sheet !== null);
   if (!sheet) return null;
   return (
@@ -145,7 +147,10 @@ export function InstallSheet({ install }: { install: Install }) {
         aria-modal="true"
         aria-labelledby="mods-sheet-title"
         onKeyDown={(e) => {
-          if (e.key === "Escape") install.cancel(sheet);
+          if (e.key === "Escape") {
+            setHintToken(null);
+            install.cancel(sheet);
+          }
         }}
       >
         <h2 id="mods-sheet-title">{sheet.title}</h2>
@@ -171,17 +176,32 @@ export function InstallSheet({ install }: { install: Install }) {
             {n}
           </p>
         ))}
+        {keyHint && (
+          <p className="note" role="status">
+            Click or tap this button to confirm. Keys can't approve changes to game files.
+          </p>
+        )}
         <div className="first-run-foot">
           <button
             type="button"
-            onClick={(e) => pointer(e) && install.confirm(sheet)}
+            onClick={(e) => {
+              if (pointer(e)) {
+                setHintToken(null);
+                void install.confirm(sheet);
+              } else {
+                setHintToken(sheet.token);
+              }
+            }}
           >
             {sheet.primary}
           </button>
           <button
             type="button"
             className="quiet"
-            onClick={() => install.cancel(sheet)}
+            onClick={() => {
+              setHintToken(null);
+              void install.cancel(sheet);
+            }}
           >
             Cancel
           </button>
@@ -507,10 +527,16 @@ export function ModDrawerPanel({
     };
   }, [game.id, source, mod.id, mod.summary, key]);
   const drawer = got?.key === key ? got.drawer : null;
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+  }, [mod.id]);
   return (
     <aside className="card mods-drawer" aria-label={`${mod.name} details`}>
       <div className="mods-head">
-        <h3>{mod.name}</h3>
+        <h3 ref={headingRef} tabIndex={-1}>
+          {mod.name}
+        </h3>
         <button type="button" className="quiet" onClick={onClose}>
           Close
         </button>
