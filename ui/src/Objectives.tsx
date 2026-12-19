@@ -110,7 +110,13 @@ export function Objectives({
           {mission && steps.length > 0 ? (
             <>
               <p className="home-muted">
-                {mission.title && <strong>{mission.title}</strong>} {STATUS[mission.status] ?? mission.status}
+                {mission.title && (
+                  <>
+                    <strong>{mission.title}</strong>
+                    {" · "}
+                  </>
+                )}
+                {STATUS[mission.status] ?? mission.status}
               </p>
               <ol className="objectives-steps" aria-label="Steps">
                 {steps.map((s, i) => (
