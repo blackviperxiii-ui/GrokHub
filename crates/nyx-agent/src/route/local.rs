@@ -952,6 +952,13 @@ pub fn warm_wanted() -> bool {
     if toggle_on() && installed() {
         return true;
     }
+    needed()
+}
+
+/// The on-device model is the only route that can answer: offline, or the
+/// cloud could not. A game then throttles it instead of unloading it.
+/// Keep-warm uses [`warm_wanted`] and does not set this.
+pub fn needed() -> bool {
     super::connectivity::sync_from_core();
     super::connectivity::state().prefer_local() || fallback_active()
 }

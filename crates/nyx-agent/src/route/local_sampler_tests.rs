@@ -31,6 +31,45 @@ fn the_shells_readers_fill_game_power_heat_and_memory() {
 }
 
 #[test]
+fn local_ai_on_keeps_the_model_warm_but_a_game_still_unloads_it() {
+    struct WarmDummy;
+    impl crate::route::local::LocalRuntime for WarmDummy {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"summary": "ok"}))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"d": 0.2}))
+        }
+    }
+    let _on = local::ForceOn::with(Some(std::sync::Arc::new(WarmDummy)));
+    assert!(
+        local::warm_wanted(),
+        "Local AI on with a runtime stays warm at startup"
+    );
+    assert!(
+        !local::needed(),
+        "keep-warm is not Signals::needed while the cloud can answer"
+    );
+    let game = signals(Some(true), &SlowRead::default(), None, local::needed());
+    assert_eq!(
+        g::target(&game, &Rules::default()).map(|w| w.level),
+        Some(Level::Unload),
+        "unload-for-games still unloads while Local AI is on"
+    );
+    let _off = crate::route::connectivity::ForceOffline::on();
+    assert!(local::needed(), "offline, the device is the only route");
+    let needed_game = signals(Some(true), &SlowRead::default(), None, local::needed());
+    assert_eq!(
+        g::target(&needed_game, &Rules::default()).map(|w| w.level),
+        Some(Level::Throttle),
+        "offline, a game throttles instead of unloading"
+    );
+}
+
+#[test]
 fn a_game_pauses_the_model_at_its_first_sample() {
     let _lock = local_gov::test_lock();
     local_gov::reset_for_test();

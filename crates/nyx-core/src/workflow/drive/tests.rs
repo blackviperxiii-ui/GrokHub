@@ -50,12 +50,11 @@ fn pass(kind: GateKind) -> Proof {
 }
 
 fn exit_1() -> Proof {
-    let mut p = Proof::new(
-        GateKind::Command,
-        Verdict::Fail,
-        "exit 1: 2 tests failed",
-        "shell",
-    );
+    exit_1_reason("exit 1: 2 tests failed")
+}
+
+fn exit_1_reason(reason: &str) -> Proof {
+    let mut p = Proof::new(GateKind::Command, Verdict::Fail, reason, "shell");
     p.evidence = vec!["tray::tests::opens FAILED".into()];
     p
 }
@@ -96,9 +95,10 @@ fn a_failing_check_sends_the_doer_back_with_its_reason_then_blocks() {
             next_move(&cards[0], HOST_SHELL, false, now),
             Move::Check { step: TEST }
         );
+        let reason = format!("exit 1: {} tests failed", 3 - attempt);
         let at_ms = now + BACKOFF_DEFAULT_S * 1000 * (1 << (attempt - 1));
         assert_eq!(
-            record(&mut cards, "w1", TEST, exit_1(), now),
+            record(&mut cards, "w1", TEST, exit_1_reason(&reason), now),
             Ok(Outcome::Retry { attempt, at_ms })
         );
         assert_eq!(
@@ -113,7 +113,7 @@ fn a_failing_check_sends_the_doer_back_with_its_reason_then_blocks() {
         let order = dispatch(&mut cards, now);
         assert!(
             order.contains(&format!(
-                "Its check failed (try {attempt} of 3): exit 1: 2 tests failed\n- tray::tests::opens FAILED\nFix what the check found."
+                "Its check failed (try {attempt} of 3): {reason}\n- tray::tests::opens FAILED\nFix what the check found."
             )),
             "{order}"
         );
@@ -200,7 +200,8 @@ fn only_a_steps_retry_cap_stops_it_with_no_daily_cap() {
             dispatch(cards, now);
             turn_done(cards, now);
             let id = cards[0].id.clone();
-            let mut p = Proof::new(GateKind::Reviewer, Verdict::Fail, "no test named", "m");
+            let reason = format!("no test named in round {round}");
+            let mut p = Proof::new(GateKind::Reviewer, Verdict::Fail, &reason, "m");
             p.at_ms = now;
             assert!(matches!(
                 record(cards, &id, PLAN, p, now),
@@ -216,12 +217,17 @@ fn only_a_steps_retry_cap_stops_it_with_no_daily_cap() {
     let cards = &mut boards[7];
     dispatch(cards, now);
     turn_done(cards, now);
-    let p = Proof::new(GateKind::Reviewer, Verdict::Fail, "no test named", "m");
+    let p = Proof::new(
+        GateKind::Reviewer,
+        Verdict::Fail,
+        "no test named in round 3",
+        "m",
+    );
     assert_eq!(record(cards, "c7", PLAN, p, now), Ok(Outcome::Blocked));
     assert_eq!(next_move(&cards[0], HOST_SHELL, false, now), Move::Stop);
     assert_eq!(
         cards[0].checkpoint.as_ref().unwrap().blocker,
-        "Plan failed its check: no test named"
+        "Plan failed its check: no test named in round 3"
     );
     assert_eq!(
         next_move(&boards[8][0], HOST_SHELL, false, now),

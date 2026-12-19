@@ -443,7 +443,7 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
                     .is_some_and(|p| p.gpus.iter().any(|g| g.unified)),
             })
         });
-        let s = signals(game(), &slow, total_mb, local::warm_wanted());
+        let s = signals(game(), &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }

@@ -1875,6 +1875,32 @@ fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
 }
 
 #[test]
+fn an_18_plus_turn_keeps_a_fitting_abliterated_model_over_a_dedicated_one_that_does_not_fit() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    // E2B is loaded (3_888 MB) and 1_500 MB of VRAM is free: starting E4B
+    // (5_868 MB) would not fit, while E2B still does.
+    let tight = local_scale::Room {
+        free_vram_mb: Some(1_500),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            scale: with_room(tight),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Keep,
+        "a fitting abliterated model beats a dedicated model that does not fit"
+    );
+}
+
+#[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
     const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";
