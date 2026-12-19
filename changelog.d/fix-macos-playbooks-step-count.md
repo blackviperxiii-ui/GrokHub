@@ -1,1 +1,0 @@
-- Tests: the playbooks list test expects the 17 macOS PC-fix steps that ship since the macOS repair plans, and now checks every OS's step count on every host so the next change to one OS's steps fails on the pull request.

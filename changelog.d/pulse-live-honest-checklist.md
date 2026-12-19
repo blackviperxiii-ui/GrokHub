@@ -1,1 +1,0 @@
-- Pulse: the Live fix dialog is now an honest checklist. You tick each step as you do it, and it says Finished (and leaves the card a receipt) only once every step is ticked. Start fix used to tick every step and say Finished without running anything. Ask Nyx Agent to help puts the fix in the card's chat, unsent. The dead Allow, Deny, Stop fix and Undo fix buttons are gone.

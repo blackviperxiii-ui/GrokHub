@@ -1,1 +1,0 @@
-- Bundled skills: stageshow catches up to React 19.3 / Vite 8.4 / TypeScript 7 / lucide-react 1.89 / portless 0.19; viper-mode watch-pr uses commander 15.1.

@@ -1,1 +1,0 @@
-- Hard-action gate: tests that every worker kind (foreground, background, worktree, continued, local-model) refuses hard Send and Delete, that an approval for worker A never unlocks worker B, and that `gh pr merge` / `git merge` into the default stay hard for helpers under a project-attached chat.

@@ -1,1 +1,0 @@
-- Automations: each card shows what it asks (long instructions fold with Show more), and the last run's reply or error stays on the card across tab switches and restarts.

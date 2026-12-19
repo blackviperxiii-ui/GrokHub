@@ -1,1 +1,0 @@
-- Nyx Agent sends a message once. A send that a crashed turn, a resumed card or a re-run routine step asks for again gets "Already sent" instead of a second message, and one whose answer was lost is never resent on its own: the chat is told it may already have gone. An undone send isn't replayed without you watching, and retries of a send carry the same idempotency key.

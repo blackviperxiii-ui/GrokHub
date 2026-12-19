@@ -1,1 +1,0 @@
-- Local AI: KV cache ladder adds a q8 keys + q4 values rung before full q4/q4.

@@ -1,1 +1,0 @@
-- Hub Mode Matter bridge: require an explicit inline confirmation before sharing locks, covers, or alarms that are unticked by default.

@@ -1,1 +1,0 @@
-- Skills: the Skill curator switch now shows its real setting even with no app skills, Save skill and Save changes send once on a double click, row switches wait while a change is saving, Edit opens one form for the app skill only with focus in it, and Add skills shows loading and a Try again button when the library fails.

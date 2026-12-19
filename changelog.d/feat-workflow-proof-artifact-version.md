@@ -1,1 +1,0 @@
-- Bound workflow gate proofs to the artifact version they judged (git `HEAD` SHA, PR head SHA, or file SHA-256) and reset stale downstream steps automatically when an earlier step updates the artifact.

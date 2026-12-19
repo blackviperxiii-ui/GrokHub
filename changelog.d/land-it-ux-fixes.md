@@ -1,1 +1,0 @@
-- Chat slash autocomplete and History search now ignore unexpected null responses instead of crashing the page, History hides missing epoch-0 dates instead of showing Dec 31, 1969, and empty search/filter views in History and Library offer one-click Clear search or Show all games recovery.

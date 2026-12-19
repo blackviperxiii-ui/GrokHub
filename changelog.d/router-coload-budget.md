@@ -1,1 +1,0 @@
-- Refuse simultaneous local router residency unless both models fit the live RAM budget; pin the secondary embedding model to CPU memory so a resident chat model never loses dedicated VRAM to it.

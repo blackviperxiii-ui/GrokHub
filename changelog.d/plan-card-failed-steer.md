@@ -1,1 +1,0 @@
-- Agent plan card: a plan with a failed or stopped helper now stays in the right rail, and a finished plan waits while you read an open row. Steer closes when its helper finishes, has Escape and Cancel, ignores double clicks, and no longer carries a draft or error into another chat. The model badge drops the internal "rung" label.

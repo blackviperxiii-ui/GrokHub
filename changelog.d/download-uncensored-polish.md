@@ -1,1 +1,0 @@
-- Model Library: a row download no longer repeats progress and Cancel on the lineup card, and an 18+ turn keeps a loaded abliterated model when no uncensored model fits.

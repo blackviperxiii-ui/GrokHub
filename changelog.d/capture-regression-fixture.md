@@ -1,1 +1,0 @@
-- Offline capture: turn a failed session's spans into a redacted permanent regression fixture (`capture_regression` example; `tests/fixtures/regressions/`).

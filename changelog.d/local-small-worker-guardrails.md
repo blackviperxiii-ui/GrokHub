@@ -1,1 +1,0 @@
-- Local pair: small-worker guardrails (small orders only, constrained tool calls when the engine lists them, one verify retry then escalate, stop on the same failing tool twice).
