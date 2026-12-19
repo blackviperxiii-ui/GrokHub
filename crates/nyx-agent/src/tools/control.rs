@@ -536,6 +536,7 @@ pub(crate) fn write_automation(
         return Err(why);
     }
     let mut row = Automation {
+        last_reply: String::new(),
         id: uid("auto"),
         name,
         schedule: "heartbeat".into(),
@@ -818,6 +819,7 @@ mod tests {
         let dir = crate::harness::test_dir("auto-reword");
         let _guard = crate::perm::ConfigGuard::set(&dir);
         let daily = Automation {
+            last_reply: String::new(),
             id: "auto-daily".into(),
             name: "summarize my inbox".into(),
             schedule: "daily".into(),

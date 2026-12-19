@@ -65,6 +65,40 @@ export const BLUEPRINTS_NOTE =
 export const AUTOMATIONS_EMPTY =
   "No automations yet. Describe one above in plain words and it runs on its own schedule.";
 
+/** Instructions longer than this, or over two lines, clamp with Show more. */
+export const INSTRUCTIONS_CLAMP_CHARS = 140;
+
+/** What a job asks, when it says more than its name. */
+export function instructionsLine(row: AutomationRow): string | null {
+  const text = (row.instructions ?? "").trim();
+  if (!text || text.toLowerCase() === row.name.trim().toLowerCase()) return null;
+  return text;
+}
+
+function AutomationInstructions({ id, text }: { id: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > INSTRUCTIONS_CLAMP_CHARS || text.split("\n").length > 2;
+  const blockId = `auto-instructions-${id}`;
+  return (
+    <div className="auto-instructions">
+      <p id={blockId} className={`auto-instructions-text${long && !open ? " auto-instructions-text--clamped" : ""}`}>
+        {text}
+      </p>
+      {long && (
+        <button
+          type="button"
+          className="quiet auto-instructions-toggle"
+          aria-expanded={open}
+          aria-controls={blockId}
+          onClick={() => setOpen((now) => !now)}
+        >
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** A finished run, for the notice in chat and the Activity Dock. */
 export type RunNotice = { id: string; name: string; ok: boolean; text: string };
 
@@ -112,7 +146,11 @@ export function Automations({
     let stale = false;
     listAutomations().then(
       (got) => {
-        if (!stale) setRows(got);
+        if (stale) return;
+        setRows(got);
+        // Runs while the tab was away only reached the saved lastReply: drop
+        // this page's older replies so the newest run shows.
+        setResults({});
       },
       (err) => {
         if (!stale) setNote(errorText(err));
@@ -382,6 +420,10 @@ export function Automations({
             const check = checkLine(row);
             const wait = waitLine(row);
             const life = lifecycleLine(row);
+            const asks = instructionsLine(row);
+            // This visit's run reply, else the newest run's reply the shell kept.
+            const reply = results[row.id] ?? row.lastReply ?? null;
+            const savedReply = results[row.id] === undefined && reply !== null;
             const isRunning = running === row.id;
             const pillClass = isRunning
               ? " auto-pill--running"
@@ -403,11 +445,17 @@ export function Automations({
                   </span>
                 </div>
                 <div className="card-status">{row.summary}</div>
+                {asks && <AutomationInstructions id={row.id || row.name} text={asks} />}
                 {check && <div className="card-check">{check}</div>}
                 {wait && <div className="card-check">{wait}</div>}
                 {life && <div className="card-status">{life}</div>}
                 {row.health && <div className="card-health">{row.health}</div>}
-                {results[row.id] && <pre className="card-detail">{results[row.id]}</pre>}
+                {reply && (
+                  <div className="auto-last" role="group" aria-label={savedReply ? "Last run" : "Run reply"}>
+                    {savedReply && <div className="auto-last-label">Last run</div>}
+                    <pre className="card-detail">{reply}</pre>
+                  </div>
+                )}
                 {editing?.id === row.id && (
                   <form
                     className="add"
