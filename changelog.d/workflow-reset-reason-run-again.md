@@ -1,1 +1,0 @@
-- A workflow card now says in one plain line which steps will run again and why, after a later step changed the work they had passed. The work log says the same, with no commit ids or internal terms. A finished step has a Run this step again button that re-opens it, clears its tries and moves a done or blocked card back to Doing, so the step must pass its check again.

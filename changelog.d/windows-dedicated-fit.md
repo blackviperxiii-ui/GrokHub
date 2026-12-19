@@ -1,1 +1,0 @@
-- Size Windows local-model GPU offload against the OS dedicated memory budget and adapter usage rather than a driver auto-fit estimate that can spill into shared RAM.

@@ -1,1 +1,0 @@
-- Sync `src-tauri/Cargo.lock` so Windows release sidecar builds succeed with `--locked`.

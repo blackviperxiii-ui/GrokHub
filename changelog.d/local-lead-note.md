@@ -1,1 +1,0 @@
-- An on-device lead model no longer gets the orchestration note on long asks. The note told it to hand every task to a helper, and helpers never run under an on-device lead, so it spent calls on refused spawns. The orchestrator eval's local arm now uses the `local:` model id, so it runs the same rules as the app.

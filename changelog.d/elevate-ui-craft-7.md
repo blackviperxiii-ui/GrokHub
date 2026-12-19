@@ -1,1 +1,0 @@
-- Wrap narrow Settings category tabs cleanly so `"Help & Updates"` never clips mid-word, stretch list cards (`Marketplace`, `Skills`, `Connectors`, `Journal`) to full width below `960px`, and calm `Library`'s `Search games` resting border (`ops-dark` and `light`).

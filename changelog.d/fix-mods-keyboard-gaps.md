@@ -1,1 +1,0 @@
-- Mods: show a click-to-confirm status hint when activating the install sheet confirm button by keyboard, move focus into the mod drawer heading on open, and restore focus to the opener on close or Escape.

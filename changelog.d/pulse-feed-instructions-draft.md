@@ -1,1 +1,0 @@
-- Pulse keeps unsaved feed instructions when you close the editor, so you can pick up where you left off.

@@ -1,1 +1,0 @@
-- Stretch narrow `History`, `Personal`, `Devices`, `Fleet`, `Updates`, and `Automations` list cards to full width with left/right `History` row alignment, switch `Pulse`'s active tab underline to `var(--amber)`, and balance `Personal`'s 4-card memory explainer grid (`2x2` / `4x1` / `1x4`) (`ops-dark` and `light`).

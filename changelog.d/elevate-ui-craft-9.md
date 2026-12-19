@@ -1,1 +1,0 @@
-- Fix null-IPC infinite loading in `Settings -> AI models` (`ClaudePlan`) and `Settings -> Labs` (`Diagnostics`), and style `Settings -> Permissions`' `"No saved rules."` empty state with the calm dashed card surface (`ops-dark` and `light`).

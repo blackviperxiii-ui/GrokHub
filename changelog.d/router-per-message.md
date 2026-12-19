@@ -1,1 +1,0 @@
-- Chat now answers light messages (a hello, a quick fact, a short story) on the model already loaded on your computer when one is ready, and goes online, free models first, when none is. Research questions go to the online model that searches best, and debugging, multi-file code, plans and designs always go online.

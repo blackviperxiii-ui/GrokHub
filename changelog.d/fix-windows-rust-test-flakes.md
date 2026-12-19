@@ -1,1 +1,0 @@
-- Tests: three Windows-flaky tests are deterministic. The identity read test compares like with like, the send-hold Undo test waits for the hold instead of a fixed sleep, and the triage mock server reads the whole request before replying.

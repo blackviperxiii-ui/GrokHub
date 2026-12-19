@@ -1,3 +1,0 @@
-Nyx catches more of its own mistakes. A failed tool call always reaches the model with its error kind and a one-line fix, even when the output came back fenced. A Code reply that cites a file or line the run can't back goes back once, naming it. When the same target fails the same way twice, the hint comes back with a push to take another route, instead of waiting for six idle steps.
-Chat now knows the real home and settings folders on this computer, and the prompt says plainly that Chat reaches your files by full path while Code stays in the workspace, so Nyx stops guessing paths like `/home/user/.config` on Windows.
-Helpers are no longer capped at four per chat, eight across the app, or 400k tokens a turn.

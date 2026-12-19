@@ -1,2 +1,0 @@
-- Chat now uses a unified two-tier composer dock with a full-width input above aligned action buttons, while quick chips render as seamless single pills without an internal divider.
-- Home tightens bento row heights and adds row hover highlights so Objectives stands out cleanly, and Pulse cards balance headlines, soften footer dividers, and keep Discuss buttons aligned across liked and unliked posts.

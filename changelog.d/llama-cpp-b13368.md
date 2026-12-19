@@ -1,1 +1,0 @@
-- Local AI engine updated to llama.cpp b13368 (v1.2.0). Intel Macs stay on b12977 (no macos-x64 asset). An installed engine older than the pin downloads the new build in the background without blocking chat.

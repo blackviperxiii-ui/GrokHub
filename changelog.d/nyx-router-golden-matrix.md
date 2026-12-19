@@ -1,1 +1,0 @@
-- Add a deterministic CI test matrix for model picks across plan, warm local, and local-only setups.

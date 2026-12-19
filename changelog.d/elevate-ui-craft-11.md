@@ -1,1 +1,0 @@
-- Align `Devices` cards edge-to-edge with calm resting input borders, calm `Objectives`' `"Open the chat"` button border, and stretch `Updates & Drivers`' status card to full width with left/right alignment (`ops-dark` and `light`).

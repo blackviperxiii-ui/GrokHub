@@ -1,1 +1,0 @@
-- Nyx Agent Chat shows one Plan card for an orchestrated turn: each work-order row moves queued → working → checking → done, expands for the order, report and checks, and can be steered or stopped. Composer Stop cancels the orchestrator and every live helper of the chat (foreground, background and worktree) and marks open rows stopped. A stalled helper shows failed: stalled.

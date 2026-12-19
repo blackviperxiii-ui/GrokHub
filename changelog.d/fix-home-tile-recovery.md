@@ -1,1 +1,0 @@
-- Home now explains when a tile action fails, and Edit Home lets you retry loading the tile list or cancel.

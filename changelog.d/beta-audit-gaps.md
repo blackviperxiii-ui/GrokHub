@@ -1,1 +1,0 @@
-- On-device leads get the delegation note only for a Long ask that is not local-only, and a heavy helper under a local lead escalates to a strong online model. Unused hybrid step-router and score routing-reason helpers are gone. Home Assistant unlock, cover, disarm and scene tools no longer tell the model they ask first.

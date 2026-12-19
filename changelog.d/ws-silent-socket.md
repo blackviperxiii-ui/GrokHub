@@ -1,1 +1,0 @@
-- Grok calls no longer stall for minutes after a pause between steps. A reused connection that has been quiet for a few seconds is checked with a ping first and replaced if nothing answers, and a request the server never acknowledges moves to a normal web request after 20 seconds instead of waiting out the full idle limit.

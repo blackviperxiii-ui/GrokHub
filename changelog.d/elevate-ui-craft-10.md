@@ -1,1 +1,0 @@
-- Fix null-IPC infinite loading in `Settings -> Error reports`, align `Behavior`'s `"Activity log"` select flush left and full width, and polish `Settings -> Personality` cards with proportional sans descriptions, calm borders, and vertical rhythm (`ops-dark` and `light`).

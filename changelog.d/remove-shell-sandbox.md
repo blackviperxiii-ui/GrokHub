@@ -1,2 +1,0 @@
-- Agent: shell commands, background tasks, tool scripts and edit-verify runs now run as the user with no OS sandbox, egress proxy or git guard, so they can write anywhere (Downloads, Desktop) and reach the network directly. `shell_sandbox.toml`, the `outside_sandbox` flag, the first-run Sandbox step and the doctor's sandbox line are gone.
-- Agent: the language server tool starts the full server in every folder, and the file tools (read, write, edit, list, grep, glob) take any path on the computer instead of refusing paths outside the workspace.

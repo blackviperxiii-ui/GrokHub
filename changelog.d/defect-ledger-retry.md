@@ -1,1 +1,0 @@
-- Shared defect ledger: retries get a fixed-versus-still-failing delta, and the same signature with no code change ends early (edit verify and workflow gates).

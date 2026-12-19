@@ -1,1 +1,0 @@
-- Download models: drop Qwen3.8-Flash-Next (`qwen3.8-flash-next-abliterated-iq4_xs`) from the local catalog; too heavy for targeted hardware. Custom on-disk GGUFs still load.
