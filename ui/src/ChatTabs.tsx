@@ -291,7 +291,7 @@ export function ChatTabs({
             <Plus size={16} strokeWidth={1.8} aria-hidden />
           </button>
         </Tooltip>
-        <Tooltip label="Chat tools">
+        <Tooltip label="Chat tools" disabled={menu?.kind === "tools"}>
           <button
             type="button"
             className="chat-tab-tools"
