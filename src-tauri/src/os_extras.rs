@@ -263,9 +263,19 @@ pub struct Ask {
 pub struct Pending {
     next: AtomicI32,
     asks: Mutex<HashMap<i32, Ask>>,
+    viewed_chat: Mutex<Option<String>>,
 }
 
 impl Pending {
+    pub fn set_viewed_chat(&self, conversation_id: Option<String>) {
+        *self.viewed_chat.lock().unwrap_or_else(|e| e.into_inner()) = conversation_id;
+    }
+
+    fn viewing_reply(&self, focused: bool, conversation_id: &str) -> bool {
+        let viewed = self.viewed_chat.lock().unwrap_or_else(|e| e.into_inner());
+        nyx_core::work_chat::viewing_reply(focused, viewed.as_deref(), conversation_id)
+    }
+
     fn asks(&self) -> MutexGuard<'_, HashMap<i32, Ask>> {
         self.asks.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -473,7 +483,18 @@ fn deliver(
         kind,
         enabled,
         notify_important: settings.notify_important,
-        focused: app_focused(app),
+        focused: if kind == NotificationKind::ReplyFinished {
+            conversation_id.is_some_and(|cid| {
+                let main_focused = app.get_webview_window("main").is_some_and(|window| {
+                    window.is_focused().unwrap_or(false)
+                        && window.is_visible().unwrap_or(true)
+                        && !window.is_minimized().unwrap_or(false)
+                });
+                state.notified.viewing_reply(main_focused, cid)
+            })
+        } else {
+            app_focused(app)
+        },
         quiet,
         gaming,
         remote_owned,
@@ -493,7 +514,7 @@ fn deliver(
 /// reply. Runs for every chat event before it reaches the page.
 /// A turn the person stopped (Stop or Halt) gets no "Reply finished" notice.
 pub fn says_finished(stop: &str) -> bool {
-    stop != "cancelled" && stop != crate::agent::HALTED
+    nyx_core::work_chat::reply_finished_eligible(stop, true)
 }
 
 pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
@@ -518,12 +539,12 @@ pub fn on_chat_event(app: &AppHandle, conversation_id: &str, event: &UiEvent) {
                 true,
             );
         }
-        UiEvent::Done { stop } => {
+        UiEvent::Done { stop, worked } => {
             let retired = state.notified.end(conversation_id);
             if !retired.is_empty() {
                 let _ = app.notification().remove_active(retired);
             }
-            if says_finished(stop) {
+            if *worked && says_finished(stop) {
                 deliver(
                     app,
                     NotificationKind::ReplyFinished,
@@ -1069,6 +1090,7 @@ mod tests {
         assert!(says_finished("error"));
         assert!(!says_finished("cancelled"));
         assert!(!says_finished("halted"));
+        assert!(!says_finished("verification_exhausted:cargo test failed"));
     }
 
     #[test]
@@ -1169,6 +1191,17 @@ mod tests {
         assert_eq!(ended, vec![a, c]);
         assert_eq!(pending.end("c1"), Vec::<i32>::new());
         assert_eq!(pending.answer_notification(b, |_| {}), Some(ask("c2", "y")));
+    }
+
+    #[test]
+    fn viewed_chat_state_only_suppresses_its_own_focused_reply() {
+        let pending = Pending::default();
+        pending.set_viewed_chat(Some("chat-a".into()));
+        assert!(pending.viewing_reply(true, "chat-a"));
+        assert!(!pending.viewing_reply(true, "chat-b"));
+        assert!(!pending.viewing_reply(false, "chat-a"));
+        pending.set_viewed_chat(None);
+        assert!(!pending.viewing_reply(true, "chat-a"));
     }
 
     #[test]

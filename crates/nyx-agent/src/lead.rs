@@ -27,13 +27,16 @@ task-1, task-2, and so on, status pending. Skip this if the list already holds t
 and a prompt with these lines: Goal:, Constraints:, Edge cases:, Done when:, Files:.
 3. Set the task to in_progress before its helper starts. To change one task's status, call \
 todo_write with merge true and that row only. Run one writing helper at a time, in the project \
-folder. Read-only helpers can run together: background true, at most three at once, then wait \
+folder. Read-only helpers can run together: background true, at most four at once, then wait \
 with get_command_or_subagent_output. A result that says partial or held is not done: tell the \
 person.
 4. Read each result. Check the change yourself before you set the task to completed. If a task \
 failed and can't be done, set it to cancelled and say why.
-5. Make only small edits yourself. If a helper is refused, do what the refusal says, and tell \
-the person about any task that is left.
+5. Make only small edits yourself, and answer a quick question yourself. Give each independent \
+task its own helper, and put steps that change the same files in one helper. To follow up on a \
+finished helper's work, give the new helper a work_order whose continue is that helper's \
+task_id. If a helper is refused, do what the refusal says, and tell the person about any task \
+that is left.
 6. When every task is closed, report what changed, what was checked, and what is left.
 7. When every task is closed, start one helper with type review. Fix each high finding through \
 a helper, then review again. Never commit, push or open a pull request: tell the person the \
@@ -95,7 +98,13 @@ pub(crate) fn lead_turn(session: &str) -> Option<u64> {
 /// The note a lead session's turn carries.
 pub(crate) fn turn_note(session: &str) -> Option<String> {
     entry(session)?;
-    Some(format!("{LEAD_HEAD}\n{LEAD_NEXT}\n{LEAD_STEPS}"))
+    Some(note())
+}
+
+/// The lead note itself, for a turn that leads without a host's mark
+/// (`crate::route::orchestration`).
+pub(crate) fn note() -> String {
+    format!("{LEAD_HEAD}\n{LEAD_NEXT}\n{LEAD_STEPS}")
 }
 
 #[cfg(test)]
@@ -193,9 +202,16 @@ mod tests {
             "3. Set the task to in_progress before its helper starts. To change one task's \
              status, call todo_write with merge true and that row only. Run one writing \
              helper at a time, in the project folder. Read-only helpers can run together: \
-             background true, at most three at once, then wait with \
+             background true, at most four at once, then wait with \
              get_command_or_subagent_output. A result that says partial or held is not done: \
              tell the person.\n4. Read each result."
+        ));
+        assert!(LEAD_STEPS.contains(
+            "\n5. Make only small edits yourself, and answer a quick question yourself. Give \
+             each independent task its own helper, and put steps that change the same files \
+             in one helper. To follow up on a finished helper's work, give the new helper a \
+             work_order whose continue is that helper's task_id. If a helper is refused, do \
+             what the refusal says, and tell the person about any task that is left.\n6."
         ));
         assert!(LEAD_STEPS.ends_with(
             "\n6. When every task is closed, report what changed, what was checked, and what \

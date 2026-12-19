@@ -81,7 +81,12 @@ export function ErrorReports() {
     let live = true;
     getErrorReports().then(
       (got) => {
-        if (live) setPage(got);
+        if (!live) return;
+        setPage(
+          got && Array.isArray(got.reports)
+            ? got
+            : { reports: [], note: typeof got?.note === "string" ? got.note : "" },
+        );
       },
       (err) => {
         if (live) fail(err);

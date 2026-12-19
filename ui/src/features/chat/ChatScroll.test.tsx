@@ -145,6 +145,36 @@ describe("Chat pinned bottom scroll", () => {
     expect(log.scrollTop).toBe(1500);
   });
 
+  it("an old wheel tick at the end does not let later growth un-pin the log", async () => {
+    let clientHeight = 500;
+    let scrollHeight = 1000;
+    render(<Chat onOpenSettings={() => {}} active />);
+    await screen.findByText("last message with image");
+
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => clientHeight });
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushFollowFrames();
+    expect(log.scrollTop).toBe(500);
+
+    // A wheel tick while already at the end moves nothing.
+    fireEvent.wheel(log, { deltaY: 40 });
+
+    // A second later a reply grows the log, and its scroll event lands before the re-snap.
+    const now = performance.now.bind(performance);
+    const later = vi.spyOn(performance, "now").mockImplementation(() => now() + 1000);
+    try {
+      scrollHeight = 1400;
+      fireEvent.scroll(log);
+      await flushFollowFrames();
+    } finally {
+      later.mockRestore();
+    }
+    expect(log.scrollTop).toBe(900);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
   it("Jump to latest re-pins after the user scrolls up", async () => {
     let clientHeight = 500;
     let scrollHeight = 1000;

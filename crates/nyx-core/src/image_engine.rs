@@ -307,10 +307,7 @@ mod tests {
 
     #[test]
     fn the_picture_model_ships_its_encoder_and_vae_in_its_own_folder() {
-        let m = crate::local_setup::local_models()
-            .iter()
-            .find(|m| m.kind == ModelKind::Image)
-            .expect("a picture row");
+        let m = crate::local_setup::model_by_id("z-image-turbo-q4_k").expect("z-image row");
         assert!(!m.is_chat() && !crate::local_setup::counts_toward_cap(m));
         let folder = Path::new(m.file).parent().unwrap();
         assert!(m
@@ -354,10 +351,7 @@ mod tests {
     #[test]
     fn one_picture_is_one_turbo_run_with_the_encoder_and_vae_beside_it() {
         let models = Path::new("/m");
-        let m = crate::local_setup::local_models()
-            .iter()
-            .find(|m| m.kind == ModelKind::Image)
-            .unwrap();
+        let m = crate::local_setup::model_by_id("z-image-turbo-q4_k").unwrap();
         let out = Path::new("/out/a.png");
         let a = generate_args(models, m, "a red fox in snow", size_for("16:9"), 7, out).unwrap();
         let after = |k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
@@ -489,7 +483,8 @@ mod tests {
             }
         }
         let pick = |explicit| image_model_for(&root, explicit).map(|m| m.id);
-        assert_eq!(pick(false), Some("z-image-turbo-q4_k"));
+        // Catalog order puts Chroma ahead of Z-Image among non-video picture rows.
+        assert_eq!(pick(false), Some("chroma1-hd-q4_k_m"));
         assert_eq!(pick(true), Some("chroma1-hd-q4_k_m"));
         let _ = std::fs::remove_dir_all(&root);
     }

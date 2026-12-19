@@ -125,7 +125,6 @@ describe("phone companion scoped voice & private alerts (0.1953)", () => {
       <Mic
         onText={() => {}}
         onError={() => {}}
-        busy={false}
         active
         maxMs={REMOTE_MAX_MS}
       />,

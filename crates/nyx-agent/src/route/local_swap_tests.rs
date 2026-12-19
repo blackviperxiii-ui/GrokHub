@@ -21,7 +21,7 @@ fn tmp(label: &str) -> PathBuf {
     dir
 }
 
-const BIG: &str = "gemma-4-12b-it-abliterated-q4_k";
+const BIG: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
 const MID: &str = "gemma-4-e4b-it-abliterated-q4_k";
 const SMALL: &str = "gemma-4-e2b-it-abliterated-q4_k";
 
@@ -54,6 +54,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         explicit_pick: false,
         start: None,
         secs_since_use: u64::MAX,
+        load_ms_per_gb: None,
     }
 }
 
@@ -423,7 +424,7 @@ fn a_game_runs_the_lightest_model_and_saving_power_lightens_light_tasks() {
     assert_eq!(
         plan(saving),
         Plan::Load {
-            model: file(SMALL),
+            model: file(MID),
             stand_in: Some(StandIn::Lighter)
         },
         "an everyday task gets the largest model at half the pick or less"
@@ -477,12 +478,12 @@ fn less_free_memory_than_the_pick_needs_runs_the_largest_model_that_fits() {
 fn a_pick_that_fits_only_without_its_drafter_still_loads_and_never_steps_down() {
     let disk = disk();
     let home = file(BIG);
-    // 11 GB free RAM: 8,800 MB usable. The 12B pair would need 9,477 MB,
+    // 22 GB free RAM: 17,600 MB usable. The 26B pair needs more than that,
     // but its drafter stays off at launch when it doesn't fit, so the
-    // planner sizes the 12B alone (8,399 MB): it fits, and the pick loads.
+    // planner sizes the 26B alone (17,400 MB): it fits, and the pick loads.
     let room = local_scale::Room {
         free_vram_mb: None,
-        free_ram_mb: 11_000,
+        free_ram_mb: 22_000,
         ..free_room()
     };
     let paired = Now {
@@ -515,12 +516,12 @@ fn a_pick_that_fits_only_without_its_drafter_still_loads_and_never_steps_down() 
 fn the_planner_tries_a_pair_the_launch_may_load_and_leaves_the_call_to_it() {
     let disk = disk();
     let home = file(BIG);
-    // A 12 GB card with 11,000 MB free and 1,000 MB of RAM free: 11,800 MB
-    // usable. The 12B pair (9,477 MB at its default context) is over the
-    // launch's 8,800 MB GPU budget, but the launch may still load it at a
-    // shorter context, or alone, so the planner tries the pick.
+    // An 18 GB card with 18,000 MB free and 1,000 MB of RAM free: 18,800 MB
+    // usable. The 26B pair is over a tight GPU-only launch budget, but the
+    // launch may still load it at a shorter context, or alone, so the
+    // planner tries the pick.
     let room = local_scale::Room {
-        free_vram_mb: Some(11_000),
+        free_vram_mb: Some(18_000),
         free_ram_mb: 1_000,
         ..free_room()
     };
@@ -676,7 +677,9 @@ fn the_mode_label_follows_the_game_and_the_stand_in() {
     assert_eq!(mode(None, &gaming, false), local_scale::Mode::Gaming);
 }
 
-const REASONER: &str = "deepseek-r1-0528-qwen3-8b-heretic-q4_k_m";
+// Heavier than BIG (Gemma 26B) so Dynamic-off reloads the pick immediately;
+// stronger at Reason so task routing still prefers it over BIG.
+const REASONER: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
 
 fn task_disk() -> Vec<(&'static LocalModel, PathBuf)> {
     [BIG, REASONER, SMALL]
@@ -707,6 +710,7 @@ fn an_added_catalog_file_joins_on_disk_and_can_win_a_task() {
     let home = nyx_core::model_download::final_path(&dir, home_model);
     let n = Now {
         task: Some(TaskKind::Reason),
+        scale: with_room(free_room()),
         ..now(&home, &disk)
     };
     assert_eq!(
@@ -725,6 +729,7 @@ fn with_dynamic_on_a_task_runs_on_the_model_best_at_it_and_chat_stays_on_the_pic
     let home = file(BIG);
     let n = Now {
         task: Some(TaskKind::Reason),
+        scale: with_room(free_room()),
         ..now(&home, &disk)
     };
     assert_eq!(
@@ -771,6 +776,7 @@ fn a_model_picked_for_a_task_stays_for_chat_and_a_game_still_wins() {
     let on_reasoner = Now {
         loaded: Some((&reasoner, Some(StandIn::BestFor(TaskKind::Reason)))),
         task: Some(TaskKind::Chat),
+        scale: with_room(free_room()),
         ..now(&home, &disk)
     };
     assert_eq!(plan(on_reasoner), Plan::Keep, "no reload back and forth");
@@ -780,11 +786,11 @@ fn a_model_picked_for_a_task_stays_for_chat_and_a_game_still_wins() {
     };
     assert_eq!(
         plan(off),
-        Plan::Later {
+        Plan::Load {
             model: home.clone(),
             stand_in: None
         },
-        "turning Dynamic off brings the (bigger) pick back once the chat is quiet"
+        "turning Dynamic off brings the pick back now when it is lighter than the specialist"
     );
     let game = Now {
         scale: Scale {
@@ -1030,7 +1036,7 @@ fn a_performance_ask_whose_drafter_does_not_fit_loads_the_bigger_model_alone() {
     // not with its drafter (11,525 MB). The drafter stays off at launch, so
     // the ask still gets the 12B.
     let room = local_scale::Room {
-        free_vram_mb: Some(10_500),
+        free_vram_mb: Some(19_500),
         free_ram_mb: 0,
         ..free_room()
     };
@@ -1642,7 +1648,7 @@ fn keep_loaded_a_forced_file_a_low_battery_and_a_game_keep_their_model_for_a_pic
 
 #[test]
 fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
-    const QWEN_CODER: &str = "qwen3.6-35b-a3b-heretic-q4_k_m";
+    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
     let qwen = file(QWEN_CODER);
     let hermes = file(HERMES_ADULT);
@@ -1815,9 +1821,7 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
     assert_eq!(
         plan(adult),
         Plan::Load {
-            model: PathBuf::from(
-                "/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf"
-            ),
+            model: file(BIG),
             stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
         },
         "the best abliterated model at 18+ chat takes the turn"
@@ -1828,10 +1832,7 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
         dynamic: false,
         ..adult
     };
-    assert_eq!(
-        target_model(&kept),
-        PathBuf::from("/models/Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf")
-    );
+    assert_eq!(target_model(&kept), file(BIG));
     // A clean turn stays on the pick.
     let chat = Now {
         task: Some(TaskKind::Chat),
@@ -1845,9 +1846,89 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
 }
 
 #[test]
+fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Load {
+            model: e4b.clone(),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        }
+    );
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e4b, None)),
+            task: Some(TaskKind::Chat),
+            ..now(&e4b, &on_disk)
+        }),
+        Plan::Keep,
+        "a normal ask stays on the everyday model"
+    );
+}
+
+#[test]
+fn an_18_plus_turn_keeps_a_fitting_abliterated_model_over_a_dedicated_one_that_does_not_fit() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    // E2B is loaded (3_888 MB) and 1_500 MB of VRAM is free: starting E4B
+    // (5_868 MB) would not fit, while E2B still does.
+    let tight = local_scale::Room {
+        free_vram_mb: Some(1_500),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            scale: with_room(tight),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Keep,
+        "a fitting abliterated model beats a dedicated model that does not fit"
+    );
+}
+
+#[test]
+fn an_18_plus_turn_keeps_a_loaded_abliterated_model_when_no_uncensored_model_fits() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(MID), e4b.clone())];
+    assert!(uncensored(&e2b));
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    let tight = local_scale::Room {
+        free_vram_mb: Some(500),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            scale: with_room(tight),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Keep,
+        "keep the loaded abliterated model rather than unload for a dedicated model that does not fit"
+    );
+}
+
+#[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
     const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
-    const CODING_SMALL: &str = "openai-gpt-oss-20b-heretic-mxfp4_moe";
+    const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";
     let coding_big = file(CODING_BIG);
     let coding_small = file(CODING_SMALL);
     let chat_big = file(BIG);
@@ -2178,6 +2259,79 @@ fn a_warm_big_model_stays_through_the_grace_window_then_steps_down() {
 }
 
 #[test]
+fn a_light_chat_sent_to_the_loaded_pick_stays_on_it() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    let idle = Now {
+        loaded: Some((&big, None)),
+        start: Some(light(0)),
+        secs_since_use: 10_000,
+        need: Need::Light,
+        ..now(&big, &disk)
+    };
+    let battery = Now {
+        low_battery: true,
+        ..idle
+    };
+    let saving = Now {
+        scale: Scale {
+            saving: true,
+            ..Scale::default()
+        },
+        ..idle
+    };
+    assert_ne!(
+        plan(idle),
+        Plan::Keep,
+        "without the guard the light start steps down"
+    );
+    {
+        let _keep = KeepPickGuard::arm(true);
+        assert_eq!(plan(idle), Plan::Keep, "light start");
+        assert_eq!(plan(battery), Plan::Keep, "low battery");
+        assert_eq!(plan(saving), Plan::Keep, "power saving");
+        assert_eq!(
+            ask_outcome(&Now {
+                chat: Some((local_scale::SpeedQuality::Speed, local_scale::Source::Words)),
+                ..idle
+            }),
+            None,
+            "a tier ask gets no line claiming a switch"
+        );
+        assert_ne!(
+            plan(Now {
+                home: &small,
+                ..idle
+            }),
+            Plan::Keep,
+            "a turn sent to another model still loads it"
+        );
+    }
+    assert_ne!(plan(idle), Plan::Keep, "the guard ends with the turn");
+}
+
+#[test]
+fn a_light_chat_on_a_loaded_heavy_home_steps_down_to_the_small_model() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    match plan(Now {
+        loaded: Some((&big, None)),
+        start: Some(light(0)),
+        secs_since_use: 10_000,
+        need: Need::Light,
+        ..now(&big, &disk)
+    }) {
+        Plan::Load {
+            model,
+            stand_in: Some(StandIn::StartLight),
+        } => assert_eq!(model, small),
+        other => panic!("light chat should leave the loaded 26B: {other:?}"),
+    }
+}
+
+#[test]
 fn a_lighter_warm_model_stays_for_a_light_turn() {
     let disk = disk();
     let big = file(BIG);
@@ -2399,41 +2553,29 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
 }
 
 #[test]
-fn sharded_catalog_for_with_own_and_on_disk_require_complete_shards() {
-    let dir = crate::harness::test_dir("swap-sharded-complete");
-    let m_qwen4 = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").unwrap();
-    let s1 = dir.join(m_qwen4.shards[0].file);
-
-    assert_eq!(catalog_for(&s1).map(|m| m.id), Some(m_qwen4.id));
-
-    // Only shard 1 present: neither on_disk nor with_own may treat it as ready.
-    std::fs::File::create(&s1)
-        .unwrap()
-        .set_len(m_qwen4.shards[0].bytes)
-        .unwrap();
-    assert!(
-        on_disk(std::slice::from_ref(&dir)).is_empty(),
-        "incomplete sharded download must not enter on_disk"
+fn removed_flash_next_shards_no_longer_match_catalog_for() {
+    let dir = crate::harness::test_dir("swap-flash-next-gone");
+    // Former catalog shard names must not map to a row after curation.
+    let orphan = dir.join(
+        "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf",
     );
+    std::fs::File::create(&orphan).unwrap().set_len(64).unwrap();
+    assert_eq!(catalog_for(&orphan).map(|m| m.id), None);
     assert!(
-        with_own(Vec::new(), std::slice::from_ref(&s1)).is_empty(),
-        "with_own must reject shard 1 when continuation shards are missing"
+        with_own(Vec::new(), std::slice::from_ref(&orphan)).is_empty(),
+        "orphaned Flash-Next shards stay out of the catalog Auto pool"
     );
 
-    // All shards present with exact catalog byte lengths: both on_disk and with_own accept it.
-    for s in &m_qwen4.shards[1..] {
-        std::fs::File::create(dir.join(s.file))
-            .unwrap()
-            .set_len(s.bytes)
-            .unwrap();
-    }
+    // A remaining single-file Big row still joins on_disk / with_own when complete.
+    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    let path = nyx_core::model_download::final_path(&dir, m);
+    std::fs::write(&path, b"gguf").unwrap();
     let found = on_disk(std::slice::from_ref(&dir));
     assert_eq!(found.len(), 1);
-    assert_eq!((found[0].0.id, &found[0].1), (m_qwen4.id, &s1));
-
-    let own = with_own(Vec::new(), std::slice::from_ref(&s1));
+    assert_eq!((found[0].0.id, &found[0].1), (m.id, &path));
+    let own = with_own(Vec::new(), std::slice::from_ref(&path));
     assert_eq!(own.len(), 1);
-    assert_eq!((own[0].0.id, &own[0].1), (m_qwen4.id, &s1));
+    assert_eq!((own[0].0.id, &own[0].1), (m.id, &path));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2471,5 +2613,130 @@ fn forced_model_switch_ignores_background_work_but_waits_for_replies() {
         }),
         Plan::Keep,
         "an active user reply keeps its model until it finishes"
+    );
+}
+
+#[test]
+fn a_task_swap_waits_out_its_measured_load_and_a_hard_reason_still_swaps_now() {
+    let disk = task_disk();
+    let home = file(BIG);
+    let reasoner = Plan::Later {
+        model: file(REASONER),
+        stand_in: Some(StandIn::BestFor(TaskKind::Reason)),
+    };
+    let on_home = Now {
+        task: Some(TaskKind::Reason),
+        scale: with_room(free_room()),
+        loaded: Some((&home, None)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(on_home),
+        reasoner,
+        "no load measured yet: no wait counted"
+    );
+    let fast_disk = Now {
+        load_ms_per_gb: Some(10),
+        ..on_home
+    };
+    assert_eq!(
+        plan(fast_disk),
+        reasoner,
+        "a load measured in milliseconds doesn't outweigh the task's gain"
+    );
+    let slow_disk = Now {
+        load_ms_per_gb: Some(600_000),
+        ..on_home
+    };
+    assert_eq!(
+        plan(slow_disk),
+        Plan::Keep,
+        "minutes of load outweigh the task's gain: the pick stays"
+    );
+    let low = Now {
+        low_battery: true,
+        ..slow_disk
+    };
+    assert_eq!(
+        plan(low),
+        Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::LowBattery)
+        },
+        "a low battery swaps now, however long the load"
+    );
+    for (n, why) in [
+        (
+            Now {
+                dynamic: false,
+                ..fast_disk
+            },
+            "Dynamic off",
+        ),
+        (
+            Now {
+                dynamic: false,
+                ..slow_disk
+            },
+            "Dynamic off, slow disk",
+        ),
+        (
+            Now {
+                forced: true,
+                ..fast_disk
+            },
+            "a forced file",
+        ),
+    ] {
+        assert_eq!(plan(n), Plan::Keep, "{why}: never swaps");
+    }
+}
+
+#[test]
+fn auto_steps_a_dense_pick_that_would_split_slowly_down_and_a_pinned_pick_stays() {
+    const DENSE: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
+    let disk: Vec<_> = [DENSE, BIG, MID, SMALL]
+        .iter()
+        .map(|id| (m(id), file(id)))
+        .collect();
+    let home = file(DENSE);
+    // What Windows lets one process use on a 16 GB RX 9070 XT.
+    let windows_cap = local_scale::Room {
+        free_vram_mb: Some(13_369),
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            scale: with_room(windows_cap),
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: file(BIG),
+            stand_in: Some(StandIn::Tight)
+        },
+        "the mixture of experts keeps its layers on the GPU"
+    );
+    assert_eq!(
+        plan(Now {
+            scale: with_room(windows_cap),
+            dynamic: false,
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: home.clone(),
+            stand_in: None
+        },
+        "Dynamic off keeps the user's pick"
+    );
+    // 16,000 MiB free splits it at 13 tok/s, over the floor: it stays.
+    assert_eq!(
+        plan(Now {
+            scale: with_room(free_room()),
+            ..now(&home, &disk)
+        }),
+        Plan::Load {
+            model: home,
+            stand_in: None
+        }
     );
 }

@@ -3,7 +3,7 @@
 //! and docker — including launching or testing an MCP server or a user tool.
 //! The one thing it does not do is change a git repository (commit, push,
 //! reset and the like): reading one is fine, writing one is a Code session's
-//! job. The gate, the sandbox and the backup rails still decide first for
+//! job. The gate still decides first, and backs up what it can, for
 //! everything that does run.
 
 use super::set::CHAT_CODE_TOOL_REFUSED;
@@ -126,7 +126,7 @@ const GIT_FRONT_ENDS: &[&str] = &["hub", "lazygit", "gitui"];
 const WRAPPERS: &[&str] = &["powershell", "pwsh", "cmd"];
 
 /// What the Chat shell tool says it is for.
-pub const PC_SHELL_DESCRIPTION: &str = "Run a command on the user's own PC: install or uninstall apps (winget or the Microsoft Store on Windows, brew on a Mac, apt, dnf, pacman, snap or flatpak on Linux), change settings, start, stop or inspect local apps and services, and run tools and runtimes (python, node, npx, uvx, pip, docker, editors). Bash on Linux and macOS, PowerShell on Windows. Reading a git repository is fine (git status, log, diff); changing one (commit, push, reset and other git writes) is a Code session's job and is refused here. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it. A command that changes the whole machine (installing or removing an app) sets outside_sandbox true; it is backed up first or refused with the reason.";
+pub const PC_SHELL_DESCRIPTION: &str = "Run a command on the user's own PC: install or uninstall apps (winget or the Microsoft Store on Windows, brew on a Mac, apt, dnf, pacman, snap or flatpak on Linux), change settings, start, stop or inspect local apps and services, and run tools and runtimes (python, node, npx, uvx, pip, docker, editors). Bash on Linux and macOS, PowerShell on Windows. Reading a git repository is fine (git status, log, diff); changing one (commit, push, reset and other git writes) is a Code session's job and is refused here. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it.";
 
 /// The refusal for a command that would change a git repository, or `None`
 /// when it is anything else.

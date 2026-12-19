@@ -11,7 +11,7 @@ npm run shots          # → e2e/shots/*.png + manifest.json
 npm run colorshare     # table; exit 1 when thresholds fail
 ```
 
-Sizes: 1600×900 and 1100×720. Themes: Ops Dark and OLED Black. Screens: Chat, Home, Pulse, Code, and every Settings sub-tab.
+Sizes: 1600×900 and 1100×720. Themes: Ops Dark and OLED Black. Screens: Chat, Home, Pulse, and every Settings sub-tab.
 
 ### Thresholds (locked palette, Nov 13 2026)
 
@@ -31,7 +31,7 @@ Linux CI runs this as the non-required `ui-shots` job (`continue-on-error: true`
 
 ## WebKit smoke + axe + screenshots (Order 0.171, local-only)
 
-Playwright WebKit project under `e2e/pw/`: boots the stubbed shell, walks Chat / Home / Pulse / Code / Settings with `@axe-core/playwright`, and keeps `toHaveScreenshot` baselines for first-run and the error card.
+Playwright WebKit project under `e2e/pw/`: boots the stubbed shell, walks Chat / Home / Pulse / Settings with `@axe-core/playwright`, and keeps `toHaveScreenshot` baselines for first-run and the error card.
 
 ```sh
 cd ui

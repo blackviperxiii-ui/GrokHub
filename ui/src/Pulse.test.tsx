@@ -21,10 +21,8 @@ const api = vi.hoisted(() => ({
   pulseDiscuss: vi.fn<(id: string) => Promise<PulseSeed>>(),
   pulseOffer: vi.fn<(id: string, index: number) => Promise<PulseSeed>>(),
   pulseLiveOpen: vi.fn<(id: string, index: number) => Promise<LiveView>>(),
-  pulseLiveAllow: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveDeny: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveStop: vi.fn<() => Promise<LiveView>>(),
-  pulseLiveUndo: vi.fn<() => Promise<LiveView>>(),
+  pulseLiveTick: vi.fn<(index: number, done: boolean) => Promise<LiveView>>(),
+  pulseLiveAsk: vi.fn<() => Promise<PulseSeed>>(),
   pulseLiveClose: vi.fn<() => Promise<void>>(),
   pulseRemind: vi.fn<(id: string) => Promise<PulseReminded>>(),
   pulseWhy: vi.fn<(id: string) => Promise<string>>(),
@@ -35,6 +33,7 @@ const api = vi.hoisted(() => ({
   saveFeedPrompt: vi.fn<(text: string) => Promise<FeedPrompt>>(),
   pulseSaved: vi.fn<() => Promise<SavedFind[]>>(),
   pulseUnsave: vi.fn<(url: string) => Promise<SavedFind[]>>(),
+  pulseRestoreSaved: vi.fn<(url: string) => Promise<SavedFind[]>>(),
   pulseReviewApply: vi.fn<(id: string) => Promise<PulseReviewDone>>(),
   pulseReviewIssue: vi.fn<(id: string) => Promise<{ text: string; copied: string }>>(),
   pulsePauseAutomation: vi.fn<(id: string) => Promise<PulseReviewDone>>(),
@@ -52,6 +51,7 @@ vi.mock("./external", async (importOriginal) => ({
 }));
 
 import { emojiImage, Snippet } from "./FeedCard";
+import { ASK_HELP } from "./PulseLive";
 import {
   ADD_INTERESTS,
   DAY_END,
@@ -551,24 +551,24 @@ describe("Pulse", () => {
   it("a model card's Open in Settings opens the model library on it, and nothing downloads", async () => {
     const model = post({
       source: "Local models",
-      title: "Gemma 4 31B fits this PC",
+      title: "Gemma 4 26B-A4B fits this PC",
       link: "",
-      model: "gemma-4-31b-it-abliterated-q4_k",
+      model: "gemma-4-26b-a4b-it-abliterated-q4_k",
     });
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [model] });
     api.pulseAct.mockResolvedValue(PAGE);
     const onOpenModel = vi.fn();
     const { unmount } = render(<Pulse onRun={() => {}} onOpenModel={onOpenModel} />);
-    const card = await screen.findByRole("listitem", { name: "Gemma 4 31B fits this PC" });
+    const card = await screen.findByRole("listitem", { name: "Gemma 4 26B-A4B fits this PC" });
     expect(within(card).queryByRole("button", { name: "Read it" })).not.toBeInTheDocument();
     await userEvent.click(within(card).getByRole("button", { name: "Open in Settings" }));
-    expect(onOpenModel).toHaveBeenCalledWith("gemma-4-31b-it-abliterated-q4_k");
+    expect(onOpenModel).toHaveBeenCalledWith("gemma-4-26b-a4b-it-abliterated-q4_k");
     expect(api.pulseAct).toHaveBeenCalledWith("post-1", "opened");
     unmount();
 
     // Where local models don't run, the card has no Open in Settings.
     render(<Pulse onRun={() => {}} />);
-    const bare = await screen.findByRole("listitem", { name: "Gemma 4 31B fits this PC" });
+    const bare = await screen.findByRole("listitem", { name: "Gemma 4 26B-A4B fits this PC" });
     expect(within(bare).queryByRole("button", { name: "Open in Settings" })).not.toBeInTheDocument();
   });
 
@@ -658,6 +658,47 @@ describe("Pulse", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["Escape", "Cancel", "toolbar"] as const)(
+    "keeps an unsaved feed instructions draft when closed via %s, and clears it after saving",
+    async (close) => {
+      api.getPulse.mockResolvedValue(PAGE);
+      const original = { text: "Default text", isDefault: true, note: "" };
+      const saved = { text: "Rust draft", isDefault: false, note: "" };
+      api.getFeedPrompt.mockResolvedValue(original);
+      api.saveFeedPrompt.mockImplementation(async () => {
+        api.getFeedPrompt.mockResolvedValue(saved);
+        return saved;
+      });
+      render(<Pulse onRun={() => {}} />);
+
+      const toolbar = await screen.findByRole("button", { name: "Edit feed instructions" });
+      await userEvent.click(toolbar);
+      const box = screen.getByRole("textbox", { name: "What should your feed cover?" });
+      await vi.waitFor(() => expect(box).toHaveValue(original.text));
+      await userEvent.clear(box);
+      await userEvent.type(box, saved.text);
+
+      if (close === "Escape") await userEvent.keyboard("{Escape}");
+      else if (close === "Cancel") await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      else await userEvent.click(toolbar);
+      expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+      expect(api.saveFeedPrompt).not.toHaveBeenCalled();
+
+      await userEvent.click(toolbar);
+      expect(screen.getByRole("textbox", { name: "What should your feed cover?" })).toHaveValue(saved.text);
+      await userEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.saveFeedPrompt).toHaveBeenCalledWith(saved.text);
+      expect(screen.queryByRole("dialog", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+
+      const refreshed = { ...saved, text: "New saved value" };
+      api.getFeedPrompt.mockResolvedValue(refreshed);
+      await userEvent.click(toolbar);
+      await vi.waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "What should your feed cover?" })).toHaveValue(refreshed.text),
+      );
+    },
+  );
 
   it("opens the feed instructions when the saved prompt comes back empty", async () => {
     api.getPulse.mockResolvedValue(PAGE);
@@ -961,7 +1002,7 @@ describe("Pulse", () => {
     expect(onRun).toHaveBeenLastCalledWith("Read bluetoothd's crash history.", "pulse-crash-1");
   });
 
-  it("a Live offer chip opens the checklist dialog, not chat", async () => {
+  it("a Live offer chip opens the checklist dialog, and Ask hands it to the card's chat", async () => {
     const liveCard = post({
       id: "fans-1",
       title: "GPU hit 87°C in the last session",
@@ -983,9 +1024,6 @@ describe("Pulse", () => {
       ],
       phase: "ready",
       result: null,
-      canUndo: false,
-      primary: "Start fix",
-      stop: null,
     };
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [liveCard] });
     api.pulseLiveOpen.mockResolvedValue(liveView);
@@ -998,7 +1036,16 @@ describe("Pulse", () => {
     expect(api.pulseOffer).not.toHaveBeenCalled();
     expect(onRun).not.toHaveBeenCalled();
     expect(await screen.findByRole("dialog", { name: "Run the fans at full speed" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Start fix" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Save each fan's setting." })).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "Start fix" })).toBeNull();
+
+    // Ask Nyx Agent to help puts the fix in the card's chat, unsent.
+    api.pulseLiveAsk.mockResolvedValue({ conversationId: "pulse-fans-1", text: "Save each fan, set full speed, then check." });
+    await userEvent.click(screen.getByRole("button", { name: ASK_HELP }));
+    expect(onRun).toHaveBeenCalledWith("Save each fan, set full speed, then check.", "pulse-fans-1");
+    await vi.waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Run the fans at full speed" })).toBeNull(),
+    );
   });
 
   it("Pause it on a failing automation's card pauses it here and never opens a chat", async () => {
@@ -1197,7 +1244,7 @@ describe("Pulse", () => {
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByRole("link", { name: "ok" })).toHaveAttribute("href", "https://a.example/x");
   });
-  it("Save puts a source post on the Saved page, which only offers Remove from saved", async () => {
+  it("Save puts a source post on the Saved page with Discuss and removal", async () => {
     api.getPulse.mockResolvedValue({ ...PAGE, feed: [post({ save: true })] });
     api.pulseAct.mockResolvedValue({ ...PAGE, feed: [post({ save: true, saved: true, loved: true })] });
     const find: SavedFind = {
@@ -1210,6 +1257,7 @@ describe("Pulse", () => {
     };
     api.pulseSaved.mockResolvedValue([find]);
     api.pulseUnsave.mockResolvedValue([]);
+    api.pulseRestoreSaved.mockResolvedValue([find]);
     render(<Pulse onRun={() => {}} />);
 
     const card = await screen.findByRole("listitem", { name: TITLE });
@@ -1228,15 +1276,75 @@ describe("Pulse", () => {
     const saved = await screen.findByRole("listitem", { name: TITLE });
     expect(saved).toHaveTextContent("Async closures are stable.");
     expect(saved).toHaveTextContent("Rust Blog · You follow Rust");
-    // No row of buttons: only the ⋯ menu.
-    expect(within(saved).queryByRole("group", { name: "Card actions" })).not.toBeInTheDocument();
-    expect(within(saved).getAllByRole("button").map((b) => b.textContent)).toEqual(["⋯"]);
+    expect(within(saved).getByRole("group", { name: "Card actions" })).toHaveTextContent("Discuss");
+    expect(within(saved).getAllByRole("button").map((b) => b.textContent)).toEqual(["⋯", "Discuss"]);
     await userEvent.click(within(saved).getByRole("button", { name: "More" }));
     const items = within(saved).getAllByRole("menuitem");
     expect(items.map((i) => i.textContent)).toEqual(["Remove from saved"]);
     await userEvent.click(items[0]);
     expect(api.pulseUnsave).toHaveBeenCalledWith("https://blog.rust-lang.org/1.99.html");
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+    expect(screen.getByText(/Removed from saved/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.pulseRestoreSaved).toHaveBeenCalledWith(find.url);
+    const restored = await screen.findByRole("listitem", { name: TITLE });
+    expect(restored).toHaveTextContent(find.summary);
+    expect(within(restored).getByRole("link", { name: TITLE })).toHaveAttribute("href", find.url);
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+  });
+
+  it("Saved Discuss uses the saved snapshot even when the feed is gone and shows its age", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 9, 29, 16, 0));
+    try {
+      api.getPulse.mockResolvedValue({ ...PAGE, feed: [], today: 0 });
+      const find: SavedFind = {
+        title: "Saved independent find", url: "https://example.com/saved",
+        sourceName: "Example", summary: "The original summary", because: null,
+        savedMs: Date.UTC(2026, 9, 26, 16, 0),
+      };
+      api.pulseSaved.mockResolvedValue([find]);
+      const onRun = vi.fn();
+      render(<Pulse onRun={onRun} />);
+      await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+      const card = await screen.findByRole("listitem", { name: find.title });
+      expect(within(card).getByText("Saved 3 days ago")).toBeVisible();
+      expect(within(card).getByText("Saved 3 days ago")).toHaveAttribute("title", expect.stringContaining("2026"));
+      await userEvent.click(within(card).getByRole("button", { name: "Discuss" }));
+      expect(onRun).toHaveBeenCalledExactlyOnceWith(
+        "Let's talk about this saved Pulse find.\n\n**Saved independent find**\n\nThe original summary\n\nSource: https://example.com/saved",
+      );
+      expect(api.pulseDiscuss).not.toHaveBeenCalled();
+      expect(api.pulseUnsave).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("Saved removal offers Undo only briefly, including on the empty page", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    const find: SavedFind = {
+      title: "Saved find", url: "https://example.com/saved", sourceName: "Example",
+      summary: "Summary", because: null, savedMs: 100,
+    };
+    api.pulseSaved.mockResolvedValue([find]);
+    api.pulseUnsave.mockResolvedValue([]);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    await userEvent.click(within(await screen.findByRole("listitem", { name: find.title })).getByRole("button", { name: "More" }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Remove from saved" })); });
+      expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(7999));
+      expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+      expect(screen.getByText(/Nothing saved yet/)).toBeInTheDocument();
+      expect(api.pulseRestoreSaved).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends dwell after 8000 ms at least 60% visible, not at 7999", async () => {
@@ -1485,11 +1593,21 @@ describe("Pulse", () => {
     await screen.findByRole("listitem", { name: TITLE });
     await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
     expect(await screen.findByText("Could not read the saved list.")).toBeInTheDocument();
+    expect(screen.getByText("Couldn’t load saved items.")).toBeInTheDocument();
     const retry = screen.getByRole("button", { name: "Try again" });
     expect(retry).toHaveClass("quiet");
     await userEvent.click(retry);
     expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("SavedPage shows the empty message instead of perpetual skeletons on a null response", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseSaved.mockResolvedValue(null as unknown as SavedFind[]);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
   });
 
   it("navigates the feed with j/k using roving tabindex and opens with Enter", async () => {

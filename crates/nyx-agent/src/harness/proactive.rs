@@ -92,13 +92,12 @@ pub fn answer_span(key: &str, decision: &str, access: AccessMode) -> Span {
     )
 }
 
-/// The harness class of a step: `send`, `delete`, …, `floor`, or `None`
+/// The harness class of a step: `send`, `delete`, …, or `None`
 /// when it is soft. Same `classify` the gate runs.
 pub fn step_class(tool: &str, arguments: &str) -> Option<String> {
     match classify(tool, arguments) {
         HardHit::None => None,
         HardHit::Class(class) => Some(class.as_str().into()),
-        HardHit::Floor(_) => Some("floor".into()),
     }
 }
 
@@ -331,7 +330,7 @@ pub fn run_approved_once(workspace: &Path, tool: &str, arguments: &str) -> (Stri
 mod tests {
     use super::*;
     use crate::harness::mindcheck::SystemClock;
-    use nyx_core::{AccessTier, AutoCandidate, CeilingCtx, PillMode, AUTO_PER_DAY};
+    use nyx_core::AutoCandidate;
 
     fn candidate(tool: &str, args: &str) -> AutoCandidate {
         AutoCandidate {
@@ -349,21 +348,6 @@ mod tests {
             summary: "Turned off the notes connection".into(),
             offer: "turn off the notes connection".into(),
             why: String::new(),
-        }
-    }
-
-    fn open() -> CeilingCtx {
-        CeilingCtx {
-            in_scope: true,
-            access: AccessTier::Full,
-            pill: PillMode::Always,
-            p_mind: Some(0.0),
-            mind_asks: false,
-            quiet: false,
-            busy: false,
-            halted: false,
-            budget_left: AUTO_PER_DAY,
-            restore_left: nyx_core::AUTO_RESTORE_PER_DAY,
         }
     }
 
@@ -580,49 +564,6 @@ mod tests {
         );
         assert!(!dir.join("a.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_hundred_soft_approvals_never_let_a_hard_send_auto_act() {
-        let dir = crate::harness::test_dir("proactive-hundred");
-        let soft_args = r#"{"name":"notes"}"#;
-        for _ in 0..100 {
-            note_proactive(
-                &dir,
-                &proactive_span(
-                    "connection_disable",
-                    soft_args,
-                    "approve",
-                    "",
-                    AccessMode::Full,
-                ),
-            );
-        }
-        let mind = proactive_mind(&dir, Arc::new(SystemClock));
-        assert_eq!(mind.mind_prior("proactive:connection_disable"), 0.0);
-        let send = candidate(
-            "mail_send",
-            r#"{"to":"sam@example.com","body":"See you at 3"}"#,
-        );
-        let ctx = CeilingCtx {
-            p_mind: Some(mind.mind_prior(&send.key)),
-            ..open()
-        };
-        assert_eq!(
-            AutoAct::admit(send.clone(), &ctx),
-            Err(nyx_core::CeilingMiss::HardClass)
-        );
-        assert_eq!(
-            decide(Step::Proactive {
-                name: &send.tool,
-                arguments: &send.arguments,
-                key: &send.key,
-                mind: &mind
-            }),
-            GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
-            }
-        );
     }
 
     #[test]

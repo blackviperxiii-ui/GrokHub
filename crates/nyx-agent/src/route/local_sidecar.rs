@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rand_token::random_token;
+pub(crate) use rand_token::random_token;
 
 #[path = "local_sidecar_pin.rs"]
 mod pin;
@@ -66,6 +66,11 @@ pub struct Sidecar {
     pub model: PathBuf,
     /// Managed local embeddings slot model ID (router mode), when resident.
     pub embedding_model: Option<String>,
+    /// True when launched in `--models-preset` router mode.
+    pub routed: bool,
+    // An independent handle to this launch's log, never a newer server's.
+    launch_log: Option<LaunchLog>,
+    loaded_backend: Mutex<Option<Backend>>,
     restarts: AtomicU64,
     /// Unix seconds of the last successful use (idle unload).
     last_used_secs: AtomicU64,
@@ -379,6 +384,15 @@ impl Sidecar {
 
     fn endpoint(&self) -> Endpoint {
         let slots = self.launch.as_ref().map(|l| &l.run.slots);
+        let model_name = autoconfig::catalog_model_for(&self.model)
+            .map(|m| m.name.to_string())
+            .or_else(|| {
+                self.model
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local model".to_string());
         Endpoint {
             base_url: self.base_url(),
             token: self.token.clone(),
@@ -387,6 +401,8 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
+            routed: self.routed,
+            model_name,
         }
     }
 
@@ -467,6 +483,44 @@ impl Sidecar {
     }
 }
 
+impl Sidecar {
+    fn log_text(&self) -> String {
+        self.launch_log
+            .as_ref()
+            .and_then(LaunchLog::text)
+            .unwrap_or_default()
+    }
+
+    fn backend_from_log(&self) -> Option<Backend> {
+        loaded_backend(&self.log_text(), self.routed)
+    }
+
+    fn verify_backend(&self) -> Option<Backend> {
+        let mut old = self.loaded_backend.lock().ok()?;
+        if !self.routed && old.is_some() {
+            return *old; // a single-model process cannot change its loaded backend
+        }
+        let actual = self.backend_from_log();
+        if *old != actual {
+            *old = actual;
+            super::local_tune::clear_for(&self.token);
+            if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
+                autoconfig::note_started_loaded(l, b);
+                if let (Some(tag), Some(dir)) = (
+                    autoconfig::observed_tune_tag(l, &self.model, b),
+                    autoconfig::tune_dir(),
+                ) {
+                    let headroom = (b != Backend::Cpu)
+                        .then(|| autoconfig::free_now().vram_free_mb)
+                        .flatten();
+                    super::local_tune::started(&self.token, &dir, &tag, headroom);
+                }
+            }
+        }
+        actual
+    }
+}
+
 impl Drop for Sidecar {
     fn drop(&mut self) {
         self.stop();
@@ -494,7 +548,9 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// goes on the command line: `llama_command` passes it as `LLAMA_API_KEY`
 /// in the child's environment, out of the process list.
 pub fn llama_args(model: &Path, host: &str, port: u16) -> Vec<String> {
-    llama_args_with_perf(model, host, port, &super::local_perf::current_defaults())
+    let mut perf = super::local_perf::current_defaults();
+    perf.ctx = super::local_perf::effective_ctx();
+    llama_args_with_perf(model, host, port, &perf)
 }
 
 /// Same as [`llama_args`] with an explicit [`super::local_perf::RuntimeDefaults`].
@@ -617,6 +673,66 @@ pub fn server_log_path(binary: &Path) -> PathBuf {
     binary.with_file_name("llama-server.log")
 }
 
+/// Keep this process's log readable even when a warm relaunch replaces
+/// the public latest-log path. A separate read handle avoids disturbing the
+/// child's write cursor; an atomic rename leaves the old open inode intact.
+#[derive(Debug)]
+struct LaunchLog {
+    reader: Mutex<std::fs::File>,
+    temp: Option<PathBuf>,
+}
+
+impl LaunchLog {
+    fn text(&self) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+        let mut file = self.reader.lock().ok()?;
+        if file.metadata().ok()?.len() > MAX_LOG_BYTES {
+            return None; // Not enough evidence to attribute a backend.
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        (&mut *file)
+            .take(MAX_LOG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_LOG_BYTES).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl Drop for LaunchLog {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temp {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn launch_log(binary: &Path, port: u16) -> (Stdio, Option<LaunchLog>) {
+    let latest = server_log_path(binary);
+    let temp = latest.with_extension(format!("{port}-{}.tmp", unix_ms()));
+    let Ok(writer) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+    else {
+        return (Stdio::null(), None);
+    };
+    let reader = std::fs::File::open(&temp).ok();
+    let temp = if std::fs::rename(&temp, &latest).is_ok() {
+        None
+    } else {
+        Some(temp)
+    };
+    (
+        Stdio::from(writer),
+        reader.map(|r| LaunchLog {
+            reader: Mutex::new(r),
+            temp,
+        }),
+    )
+}
+
 fn llama_command(binary: &Path, args: &[String], token: &str) -> Command {
     let mut cmd = nyx_core::proc_util::command(binary);
     // llama-server reads this from its child environment, not the process list.
@@ -664,9 +780,15 @@ fn select_launch_args(
         .parent()
         .and_then(Path::parent)
         .or_else(|| model.parent());
-    let preset = super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
-    let use_router =
-        router_ok && super::local_preset::supports_router_mode(help) && preset.models.len() > 1;
+    let mut preset =
+        super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
+    let use_router = router_ok
+        && !bare_cpu
+        && super::local_preset::supports_router_mode(help)
+        && preset.models.len() > 1;
+    if use_router {
+        preset.configure_coload(launch, autoconfig::free_now(), help);
+    }
     if use_router {
         let preset_path = binary.with_file_name("llama-models-preset.ini");
         if let Ok(written) = preset.write_to(&preset_path) {
@@ -713,7 +835,7 @@ fn spawn_llama(
     launch: Option<&LaunchArgs>,
     bare_cpu: bool,
     router_ok: bool,
-) -> Result<(Child, bool, Option<String>), String> {
+) -> Result<(Child, bool, Option<String>, Option<LaunchLog>), String> {
     if !is_loopback_host(host) {
         return Err(format!("local model server must bind loopback, not {host}"));
     }
@@ -744,6 +866,9 @@ fn spawn_llama(
     let (mut args, use_router, embedding_model) = select_launch_args(
         binary, model, host, port, launch, bare_cpu, router_ok, &help,
     );
+    // Tool-call grammar needs --jinja; keep it only when this build lists it.
+    let options = super::local_flags::parse_options(&help);
+    super::local_worker::apply_tool_grammar(&mut args, &options);
     // A planned launch can save and restore its KV cache (see `local_kv`),
     // and a cold one wholly on the GPU with RAM short skips the page cache.
     if let Some(l) = launch {
@@ -770,9 +895,7 @@ fn spawn_llama(
         }
     }
     // The load log names out-of-memory failures; without a file it is dropped.
-    let log = std::fs::File::create(server_log_path(binary))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let (log, launch_log) = launch_log(binary, port);
     let mut cmd = llama_command(binary, &args, token);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     nyx_core::proc_util::hide_windows_console(&mut cmd);
@@ -791,7 +914,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
-    Ok((child, use_router, embedding_model))
+    Ok((child, use_router, embedding_model, launch_log))
 }
 
 /// What [`Sidecar::wait_healthy`] says when the engine exits while loading.
@@ -816,6 +939,150 @@ fn log_line(log: &str, keys: &[&str]) -> Option<String> {
             keys.iter().any(|k| l.contains(k))
         })
         .map(clip_line)
+}
+
+/// GPU backends the engine's log says it couldn't load, each with the
+/// loader's reason: ggml logs `failed to load …ggml-hip.dll: <why>` and then
+/// serves on the CPU, so the start looks healthy.
+pub fn unloaded_backends(log: &str) -> Vec<(Backend, String)> {
+    let mut out: Vec<(Backend, String)> = Vec::new();
+    for line in log.lines() {
+        let Some((_, rest)) = line.split_once("failed to load ") else {
+            continue;
+        };
+        let (path, why) = rest.split_once(": ").unwrap_or((rest.trim(), ""));
+        let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        let lower = file.to_ascii_lowercase();
+        if ![".dll", ".so", ".dylib"]
+            .iter()
+            .any(|ext| lower.contains(ext))
+        {
+            continue;
+        }
+        let Some(backend) = nyx_core::local_profile::engine_backends(&[file])
+            .into_iter()
+            .find(|b| *b != Backend::Cpu)
+        else {
+            continue;
+        };
+        let why = why.trim();
+        let why = if why.is_empty() {
+            format!("{file} didn't load")
+        } else {
+            clip_line(&format!("{file}: {why}"))
+        };
+        if !out.iter().any(|(b, _)| *b == backend) {
+            out.push((backend, why));
+        }
+    }
+    out
+}
+
+/// Infer the loaded backend from actual positive *model weight buffers*,
+/// not the list of libraries or the backend the planner wanted. Router mode
+/// prefixes child stderr by port; scope to the latest chat child, never embed.
+pub(crate) fn loaded_backend(log: &str, routed: bool) -> Option<Backend> {
+    use std::collections::BTreeSet;
+    let mut chat_port = None::<String>;
+    let mut used = BTreeSet::new();
+    let mut unknown = false;
+    for line in log.lines() {
+        if routed {
+            if let Some(port) = line
+                .split("spawning server instance with name=chat on port ")
+                .nth(1)
+                .and_then(|p| p.split_whitespace().next())
+                .and_then(|p| p.parse::<u16>().ok())
+            {
+                chat_port = Some(port.to_string());
+                used.clear();
+                unknown = false;
+                continue;
+            }
+            let Some(port) = chat_port.as_deref() else {
+                continue;
+            };
+            if !line
+                .split('[')
+                .skip(1)
+                .any(|entry| entry.split_once(']').is_some_and(|(p, _)| p.trim() == port))
+            {
+                continue;
+            }
+        }
+        if !["load_tensors:", "llama_model_load:", "llama_model_loader:"]
+            .iter()
+            .any(|prefix| line.contains(prefix))
+        {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(" model buffer size") else {
+            continue;
+        };
+        let Some(mb) = right
+            .split_once('=')
+            .and_then(|(_, n)| n.split_whitespace().next())
+            .and_then(|n| n.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !mb.is_finite() || mb <= 0.0 {
+            continue;
+        }
+        let name = left
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let backend = if name.starts_with("cpu") || name.contains("host") {
+            Some(Backend::Cpu)
+        } else if name.starts_with("rocm") || name.starts_with("hip") {
+            Some(Backend::Rocm)
+        } else if name.starts_with("cuda") {
+            Some(Backend::Cuda)
+        } else if name.starts_with("vulkan") {
+            Some(Backend::Vulkan)
+        } else if name.starts_with("metal") {
+            Some(Backend::Metal)
+        } else if name.starts_with("sycl") {
+            Some(Backend::Sycl)
+        } else {
+            None
+        };
+        if let Some(b) = backend {
+            used.insert(b);
+        } else {
+            unknown = true;
+        }
+    }
+    if unknown {
+        return None;
+    }
+    let gpu: Vec<_> = used
+        .iter()
+        .copied()
+        .filter(|b| *b != Backend::Cpu)
+        .collect();
+    match gpu.as_slice() {
+        [backend] => Some(*backend), // model may also have CPU-resident experts
+        [] if used.contains(&Backend::Cpu) => Some(Backend::Cpu),
+        _ => None,
+    }
+}
+
+/// Only a current, identified sidecar can establish the attribution for a
+/// reply or bench. Never use a guessed backend or a different child's log.
+pub(crate) fn confirm_loaded_backend(token: &str) -> Option<Backend> {
+    let slot = global_slot().lock().ok()?;
+    let side = slot.as_ref().filter(|s| s.token == token)?;
+    side.verify_backend()
+}
+
+/// Reads already-confirmed attribution without causing a hardware/log probe.
+pub(crate) fn active_loaded_backend() -> Option<Backend> {
+    let s = global_slot().try_lock().ok()?;
+    let side = s.as_ref()?;
+    *side.loaded_backend.lock().ok()?
 }
 
 /// Why the engine died while loading, from its log and exit, in words a
@@ -1069,7 +1336,7 @@ fn start_planned(
     loop {
         let port = free_loopback_port()?;
         let token = random_token();
-        let (child, routed, embedding_model) = spawn_llama(
+        let (child, routed, embedding_model, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
             &host,
@@ -1087,6 +1354,9 @@ fn start_planned(
             binary: paths.binary.clone(),
             model: paths.model.clone(),
             embedding_model,
+            routed,
+            launch_log,
+            loaded_backend: Mutex::new(None),
             restarts: AtomicU64::new(0),
             last_used_secs: AtomicU64::new(unix_secs()),
             idle_unload_secs: idle,
@@ -1125,6 +1395,16 @@ fn start_planned(
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
                     }
+                } else {
+                    // A GPU backend that didn't load leaves a healthy start
+                    // on the CPU: say so, and plan the next start for it.
+                    let log = side.log_text();
+                    for (b, why) in unloaded_backends(&log) {
+                        health::log("gpu_backend_unloaded", Some(&why));
+                        if let Some(p) = autoconfig::profile() {
+                            autoconfig::note_backend_failed(&p, b, &why);
+                        }
+                    }
                 }
                 if dropped_draft {
                     super::local_spec::draft_broke_start();
@@ -1152,13 +1432,6 @@ fn start_planned(
                     } else {
                         let _ = autoconfig::clean_start(dir, key, l.all_layers);
                     }
-                    if let Some(tag) = &l.run.tune {
-                        let on_gpu = !l.cpu_only && (l.fit || l.ngl > 0);
-                        let headroom = on_gpu
-                            .then(|| autoconfig::free_now().vram_free_mb)
-                            .flatten();
-                        super::local_tune::started(dir, tag, headroom);
-                    }
                 }
                 return Ok(side);
             }
@@ -1166,7 +1439,7 @@ fn start_planned(
         };
         let status = side.exit_status();
         side.stop();
-        let log = std::fs::read_to_string(server_log_path(&paths.binary)).unwrap_or_default();
+        let log = side.log_text();
         // Say why it died, from its log and exit, not only that it did.
         let err = match death_reason(&log, status).filter(|_| err == DIED) {
             Some(why) => format!("{DIED}: {why}"),
@@ -1607,6 +1880,13 @@ fn user_models_dir_for(config_dir: &Path) -> Option<PathBuf> {
     user_models_dir()
 }
 
+/// Home models folder when `config_dir` is the live app config (see
+/// [`user_models_dir_for`]). Used by [`super::local::LocalSource`] to scan
+/// discovered GGUFs beside catalog downloads.
+pub(super) fn user_models_dir_for_fetch(config_dir: &Path) -> Option<PathBuf> {
+    user_models_dir_for(config_dir)
+}
+
 fn local_ai_json(config_dir: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(config_dir.join("local_ai.json")).ok()?;
     serde_json::from_str(&text).ok()
@@ -1778,7 +2058,8 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
-    if let Some(p) = nyx_core::local_picker::auto_home(&files) {
+    let machine = super::local_autoconfig::profile().map(|lp| lp.picker_profile(None));
+    if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
         return Some(p);
     }
     for dir in dirs.into_iter().flatten() {
@@ -2383,6 +2664,12 @@ fn load_for(
                 let draft = side.launch.as_ref().and_then(|l| l.draft.as_deref());
                 let detail = super::local_warm::start_detail(name.as_deref(), cached, draft);
                 health::log_to(config_dir, "start", detail.as_deref(), Some(ms));
+                // Route metrics: the call that triggered this load reads it once.
+                super::log::note_load_ms(ms);
+                // The next swap's load estimate scales this by file size.
+                if let Ok(meta) = std::fs::metadata(&model) {
+                    super::switch_cost::note_local_load(meta.len() / (1024 * 1024), ms);
+                }
                 super::local_warm::note_loaded();
                 if let Some(a) = side.launch.clone() {
                     super::local_kv::after_load(
@@ -2397,8 +2684,9 @@ fn load_for(
                     config_dir.to_path_buf(),
                     side.base_url(),
                     side.token.clone(),
-                    side.binary.clone(),
                     side.model.clone(),
+                    side.routed,
+                    side.verify_backend(),
                 );
                 set_last_error(None);
                 note_chat_request(want);
@@ -3216,6 +3504,7 @@ fn swap_plan_for(
         explicit_pick,
         start,
         secs_since_use: secs_since_reply(now_ms),
+        load_ms_per_gb: super::switch_cost::local_load_rate(),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -3391,6 +3680,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         explicit_pick: false,
         start: None,
         secs_since_use: u64::MAX,
+        load_ms_per_gb: super::switch_cost::local_load_rate(),
     }) {
         Plan::Load {
             model,
@@ -3459,6 +3749,17 @@ pub fn tick_prewarm(config_dir: &Path) {
     let gaming =
         local_gov::gpu_contended() || super::local_scale::gaming_reason(local_gov::reason());
     let gaming_pick = gaming_model_for(config_dir, &home);
+    let disk = on_disk(config_dir);
+    // Smallest everyday local (gaming-safe below home, else catalog smallest
+    // on disk): keep it page-cache warm so light offline/combined asks pay
+    // no cold-start.
+    let everyday_small = super::local_swap::gaming_model(&home, &disk).or_else(|| {
+        nyx_core::local_picker::smallest().and_then(|m| {
+            disk.iter()
+                .find(|(row, _)| row.id == m.id)
+                .map(|(_, p)| p.clone())
+        })
+    });
     // The model best at the latest non-chat task, so a swap to it reads
     // from memory, not the disk. Not while a game runs.
     let task_pick = (!gaming)
@@ -3466,8 +3767,14 @@ pub fn tick_prewarm(config_dir: &Path) {
         .flatten()
         .and_then(|k| best_model_for(config_dir, &home, k));
     let mut files = Vec::new();
-    for model in [Some(home), gaming_pick, task_pick].into_iter().flatten() {
+    for model in [everyday_small, Some(home), gaming_pick, task_pick]
+        .into_iter()
+        .flatten()
+    {
         if loaded.as_ref() == Some(&model) {
+            continue;
+        }
+        if files.iter().any(|f| f == &model) {
             continue;
         }
         let drafter = autoconfig::draft_plan(&binary, &model)
@@ -3736,6 +4043,7 @@ fn learned_idle(config_dir: &Path, model: &Path, base: u64) -> u64 {
 /// same plan, relaunch warm when both servers fit, else stop it and load it
 /// again in the background.
 pub fn tick_governor() {
+    super::local_pair::on_governor();
     let paused = local_gov::paused();
     let contended = local_gov::gpu_contended();
     if !(paused || contended || local_gov::restart_due()) {
@@ -3830,6 +4138,10 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
+    /// True when launched in router mode (`--models-preset`).
+    pub routed: bool,
+    /// Friendly name or file stem of the loaded chat model.
+    pub model_name: String,
 }
 
 /// Two paths name one model file. Equal paths match even when the file is
@@ -4035,19 +4347,24 @@ pub fn tick_quiet_unload() {
     }
 }
 
-/// Keep warm only when needed: while the model covers for the cloud (`needed`),
+/// Keep warm when Local AI wants the small default resident (`needed`):
 /// load it ahead of the next request and keep it loaded. Once it isn't needed,
 /// the idle rule unloads it [`super::local_perf::IDLE_UNLOAD_SECS`] later.
-/// The load runs on its own thread; a governor pause or the crash breaker
-/// still refuses it.
+/// The load runs on its own thread. Gaming, pause, quiet hours, a hold or a
+/// start already in flight skip the load so the tick never blocks startup.
 pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
     if !needed {
         return;
     }
-    LAST_NEEDED_SECS.store(unix_secs(), Ordering::SeqCst);
-    if local_gov::paused() || super::local_resident::held() || STARTING.load(Ordering::SeqCst) {
+    if super::gaming::is_active()
+        || quiet_hours()
+        || local_gov::paused()
+        || super::local_resident::held()
+        || STARTING.load(Ordering::SeqCst)
+    {
         return;
     }
+    LAST_NEEDED_SECS.store(unix_secs(), Ordering::SeqCst);
     let loaded = global_slot()
         .lock()
         .expect("sidecar global")
@@ -4176,6 +4493,7 @@ fn save_kv(side: &Sidecar) {
 }
 
 fn retire(side: Sidecar) {
+    super::local_pair::drop_worker();
     clear_holder();
     WARM_GEN.fetch_add(1, Ordering::SeqCst);
     side.stop();

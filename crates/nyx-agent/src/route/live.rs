@@ -258,19 +258,6 @@ pub fn take_no_route() -> Option<(String, String, String)> {
     NO_ROUTE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// R2b: a premium route a call wanted, not yet asked about (its route key).
-static PREMIUM_ASK: Mutex<Option<String>> = Mutex::new(None);
-
-/// Take the newest premium route a call wanted, for the cabin's hard money card.
-pub fn take_premium_ask() -> Option<String> {
-    PREMIUM_ASK.lock().unwrap_or_else(|e| e.into_inner()).take()
-}
-
-/// App-side weekly budgets never block chat turns.
-pub fn take_budget_ask() -> bool {
-    false
-}
-
 /// Count this call in its episode's turn; returns the steps so far.
 fn note_step(key: &str, turn: u64) -> u32 {
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -612,11 +599,6 @@ pub struct Decision {
     pub recover: bool,
     /// The class is in the table, so the router's effort is sent.
     pub live: bool,
-    /// R2b: the week's budget used, percent.
-    pub budget_pct: Option<u8>,
-    /// R2b: the budget paused this call (background over its share or at 100%,
-    /// or user-facing work at 100% before you said to go on). The message to return.
-    pub budget_pause: Option<&'static str>,
     /// R3a: the self-tuning mark for the route record (`canary:<id>`, `shadow:<id>`).
     pub tune: Option<String>,
     /// How long each step of this decision took (µs), for the route record.
@@ -635,9 +617,9 @@ impl Decision {
         }
     }
 
-    /// The router found no healthy, included model, or the budget stops it: pause instead of sending.
+    /// The router found no healthy, included model: pause instead of sending.
     pub fn paused(&self) -> bool {
-        self.live && MODEL_LIVE && (self.route.no_route || self.budget_pause.is_some())
+        self.live && MODEL_LIVE && self.route.no_route
     }
 
     /// The router sent this step to the on-device model (R3a; never while the flag is off).
@@ -652,25 +634,19 @@ impl Decision {
 
     /// What a paused call returns.
     pub fn pause_msg(&self) -> &'static str {
-        match self.budget_pause {
-            Some(m) => m,
-            None if self.route.rule_ids.iter().any(|r| r == "local:paused") => {
-                super::local::LOCAL_PAUSED_MSG
-            }
-            None if self.route.rule_ids.iter().any(|r| r == "offline:switch") => {
-                *nyx_core::offline::OFFLINE_MSG
-            }
-            None => *NO_ROUTE_MSG,
+        if self.route.rule_ids.iter().any(|r| r == "local:paused") {
+            super::local::LOCAL_PAUSED_MSG
+        } else if self.route.rule_ids.iter().any(|r| r == "offline:switch") {
+            *nyx_core::offline::OFFLINE_MSG
+        } else {
+            *NO_ROUTE_MSG
         }
     }
 
     /// What a paused call returns, with the reason the device can't take an offline turn.
     pub fn pause_text(&self) -> String {
         let rule = |id: &str| self.route.rule_ids.iter().any(|r| r == id);
-        if self.budget_pause.is_none()
-            && nyx_core::offline::enabled()
-            && rule("offline:local_unavailable")
-        {
+        if nyx_core::offline::enabled() && rule("offline:local_unavailable") {
             let why = super::local::unavailable_reason();
             return format!(
                 "{}: {why}. {}",
@@ -678,31 +654,25 @@ impl Decision {
                 *nyx_core::offline::OFFLINE_MSG
             );
         }
-        if self.budget_pause.is_none()
-            && self
-                .route
-                .rule_ids
-                .iter()
-                .any(|r| r == "offline:local_unavailable")
-        {
+        if rule("offline:local_unavailable") {
             return super::local::offline_pause_text(&super::local::unavailable_reason());
         }
-        if self.budget_pause.is_none() && rule("bench:all_benched") {
+        if rule("bench:all_benched") {
             return "All available models for this step are benched. Tell chat to use a model again or unbench one in Settings → AI models.".to_string();
         }
-        if self.budget_pause.is_none() && rule("voice:no_local") {
+        if rule("voice:no_local") {
             return "Voice routing is set to Local only, and no on-device model is ready. Download one in Settings → Local AI or switch Voice routing to Auto.".to_string();
         }
-        if self.budget_pause.is_none() && rule("code:no_local") {
+        if rule("code:no_local") {
             return "Local models only is on for this project, and no on-device model is ready. Enable Local AI in Settings → Local AI or turn off Local models only in Code → Settings.".to_string();
         }
-        if self.budget_pause.is_none() && rule("code:local_only:no_coding") {
+        if rule("code:local_only:no_coding") {
             return super::local::no_coding_local_fail_reason();
         }
-        if self.budget_pause.is_none() && rule("chat:code_holds_local") {
+        if rule("chat:code_holds_local") {
             return super::CHAT_CODE_HOLDS_LOCAL_MSG.to_string();
         }
-        if self.budget_pause.is_none() && rule("auto:offline_gaming_hold") {
+        if rule("auto:offline_gaming_hold") {
             return super::auto_route::OFFLINE_GAMING_MSG.to_string();
         }
         // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
@@ -710,13 +680,15 @@ impl Decision {
         self.pause_msg().to_string()
     }
 
-    /// The effort to send: the router's for a listed class, the call's own otherwise.
+    /// The effort to send: the router's for a listed class, the call's own
+    /// otherwise, never below this thread's [`EffortFloor`].
     pub fn send_effort(&self, call_effort: Option<&str>) -> Option<String> {
-        if self.live {
+        let effort = if self.live {
             self.route.effort.clone()
         } else {
             call_effort.map(str::to_string)
-        }
+        };
+        floored(effort)
     }
 
     fn d(&self) -> f64 {
@@ -769,6 +741,19 @@ pub(super) fn offline_estimator() -> Option<Arc<dyn super::local::LocalRuntime>>
         .flatten()
 }
 
+/// Light chat on the chat surface may take the warm device model only when
+/// Code doesn't hold it and the loaded model is the user's own pick: a
+/// stand-in (18+, battery, gaming, a best-for swap) goes back on its own
+/// schedule instead of staying on to answer chat. `loaded_stand_in` is
+/// `None` when no sidecar is loaded.
+fn chat_may_use_warm(
+    light_chat: bool,
+    code_holds_local: bool,
+    loaded_stand_in: Option<Option<super::local_swap::StandIn>>,
+) -> bool {
+    light_chat && !code_holds_local && loaded_stand_in.is_none_or(|s| s.is_none())
+}
+
 pub(crate) fn is_chat_surface(
     class: &str,
     session: &str,
@@ -813,9 +798,7 @@ fn decide_inspect_inner(
     let (reg, profiles) = snapshot(config_dir);
     let reg = paced(config_dir, reg, now_ms);
     laps.mark("route:snapshot");
-    let settings = spend::spend_settings();
     let user_bench = super::user_bench::load(config_dir);
-    laps.mark("route:week_budget");
     // Inside an agent's turn (pinned to its home), the agent's profile: its
     // tier narrows the pick.
     let agent = nyx_core::agent_team::agent_turn(&crate::perm::config_dir()).map(|(_, p)| p);
@@ -970,8 +953,6 @@ fn decide_inspect_inner(
                 verify_ok,
                 // "That's wrong" or "try again": the next answer starts one rung up.
                 correction: is_correction(call.text) || super::ask::asks_redo(call.text),
-                // App-side budget caps never throttle effort.
-                budget_pct: None,
                 routine,
                 stage,
                 keep_start: super::capabilities::BaselineLane::of(r.class)
@@ -1081,6 +1062,20 @@ fn decide_inspect_inner(
             None => true,
             Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
         });
+    // A switch away from the kept model re-sends the history uncached, unless
+    // it goes uncached anyway: the provider's cache outlived its idle gap, or
+    // a compaction rebuilt the prefix. A background call (the compaction's
+    // own summary) never uses up the compaction's free switch.
+    let switch_free = if key.is_empty() {
+        None
+    } else {
+        let idle_ms = super::switch_cost::touch(key, now_ms);
+        let compacted = !call.class.trim().starts_with("background:")
+            && super::switch_cost::take_compacted(key);
+        sticky
+            .as_deref()
+            .and_then(|m| super::switch_cost::switch_free(compacted, m, idle_ms))
+    };
     // PR E: a failed verify on an on-device turn asks the next online pick to escalate.
     if rejects.unwrap_or(0) > 0 && !verify_ok {
         let was_local = sticky.as_deref().is_some_and(super::local::is_local)
@@ -1110,8 +1105,6 @@ fn decide_inspect_inner(
     } else {
         note_step(&class_key, turn)
     };
-    let grants = spend::premium_grants(config_dir);
-    laps.mark("route:premium_grants");
     // R3b: a provider you added only with its key and a grant covering this call's data.
     let providers = if call.providers {
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive))
@@ -1124,10 +1117,8 @@ fn decide_inspect_inner(
         latency.waiting_live = true;
     }
     let spend = Spend {
-        settings,
         latency,
         background: !facing || spend::background_origin(origin),
-        grants,
         providers,
     };
     let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
@@ -1163,7 +1154,12 @@ fn decide_inspect_inner(
         super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
     };
     if !retry {
-        super::sizing::note_latest(call.session, turn, size_est.size);
+        super::sizing::note_latest(
+            call.session,
+            turn,
+            size_est.size,
+            size_est.expected_tool_steps,
+        );
     }
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
@@ -1202,12 +1198,14 @@ fn decide_inspect_inner(
             })
     });
     let code_holds_local = super::local_sidecar::code_holds_sidecar();
+    let light_chat = ask.as_ref().is_some_and(|a| a.light_chat());
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
     if gaming_guard {
         super::local_prewarm::cancel();
     }
+    // Saved Long reasoning prefs stay on disk for old files; they no longer steer.
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1222,6 +1220,7 @@ fn decide_inspect_inner(
         pick,
         episode_model: sticky.as_deref(),
         pin_turns,
+        switch_free,
         spend: spend.clone(),
         routine,
         start: st.start.as_deref(),
@@ -1242,8 +1241,16 @@ fn decide_inspect_inner(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: !chat_online_first && !gaming_guard && super::local::warm_runtime().is_some(),
-        light_chat: ask.as_ref().is_some_and(|a| a.light_chat()),
+        local_warm: (!chat_online_first
+            || chat_may_use_warm(
+                light_chat,
+                code_holds_local,
+                super::local_sidecar::loaded().map(|l| l.stand_in),
+            ))
+            && !gaming_guard
+            && super::local::warm_runtime().is_some(),
+        light_chat,
+        ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
             && !gaming_guard
@@ -1295,9 +1302,15 @@ fn decide_inspect_inner(
             && !call.adult
             && !gaming_guard
             && super::fleet_compute::client_should_use_fleet_gpu(),
+        reasoning_where: None,
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    if call.adult || super::adult::refusal_prone(call.text) {
+        if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
+            route.rule_ids.push("auto:uncensored".into());
+        }
+    }
     let is_offline = matches!(
         super::connectivity::state(),
         super::connectivity::NetState::Offline
@@ -1399,7 +1412,6 @@ fn decide_inspect_inner(
     }
     laps.mark("route:shadow");
     let live = POLICY_LIVE && row.is_some();
-    let budget_pause = None;
     // Item 34: between boundaries the segment's first effort is sent again.
     if live
         && !route.no_route
@@ -1425,9 +1437,6 @@ fn decide_inspect_inner(
             turn,
             route.base.as_deref().unwrap_or(&route.model),
         );
-    }
-    if let Some(ask) = &route.premium_ask {
-        *PREMIUM_ASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(ask.clone());
     }
     // No route answers at all, so nothing is falling back to the device either.
     super::local::note_fallback(
@@ -1467,10 +1476,9 @@ fn decide_inspect_inner(
             failed,
         ));
     }
-    if !route.no_route && budget_pause.is_none() {
+    if !route.no_route {
         note_send(config_dir, &route.model, now_ms);
     }
-    laps.mark("route:budget_check");
     let timing = laps.finish("route:decide");
     Decision {
         route,
@@ -1478,8 +1486,6 @@ fn decide_inspect_inner(
         holdout,
         recover,
         live,
-        budget_pct: None,
-        budget_pause,
         tune: tune_mark,
         timing,
         goal,
@@ -1506,6 +1512,41 @@ pub fn heavy_skill_preflight(
     _prompt: &str,
 ) -> Option<HeavySkillPreflight> {
     None
+}
+
+/// True when a cloud route can answer: network is not offline and there is a
+/// signed-in plan, API key, or an added provider with a key and grant.
+pub fn online_usable(config_dir: &Path) -> bool {
+    if matches!(
+        super::connectivity::state(),
+        super::connectivity::NetState::Offline
+    ) {
+        return false;
+    }
+    let (reg, _) = snapshot(config_dir);
+    if reg.entitlement.credential != nyx_core::model_registry::Credential::None {
+        return true;
+    }
+    !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
+}
+
+/// Long-reasoning online/offline confirm when both sides are usable and no
+/// preference is saved yet.
+pub fn reasoning_where_preflight(
+    config_dir: &Path,
+    conversation_id: &str,
+    text: &str,
+) -> Option<super::prefs::ReasoningWherePreflight> {
+    let code_local_only = crate::code_panel::session_local_only(conversation_id)
+        || crate::code_panel::app_wide_local_only(config_dir);
+    super::prefs::reasoning_where_preflight(
+        config_dir,
+        conversation_id,
+        text,
+        super::local::available(),
+        online_usable(config_dir),
+        code_local_only,
+    )
 }
 
 /// A shadow candidate computed next to the live pick, logged only:
@@ -1629,7 +1670,6 @@ pub fn route_record(
             verify: verify.clone(),
             origin: Some(current_origin().as_str().to_string()),
             latency: (!done.batched).then_some(done.latency_ms),
-            budget_pct: decision.budget_pct,
             privacy: route
                 .rule_ids
                 .iter()
@@ -1690,6 +1730,9 @@ pub fn route_record(
         request: crate::harness::replay::last_request(),
         // Set by `route_log`, from the switches stashed while the call ran.
         handoffs: Vec::new(),
+        // Set by `route_log` from load ms + reply timings + launch placement.
+        switch: None,
+        local: None,
     }
 }
 
@@ -1840,7 +1883,6 @@ pub(crate) fn outage_stand_in(
     let (reg, profiles) = snapshot(config_dir);
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
-        settings: spend::spend_settings(),
         providers,
         ..Spend::default()
     };
@@ -1901,6 +1943,58 @@ pub fn route_log(
     if rec.handoffs.is_empty() && !call.episode.is_empty() {
         rec.handoffs = super::handoff::take_stashed(call.episode);
     }
+    // Switch cost + local runtime: load ms and reply timings stashed by the
+    // sidecar / llama-server path; placement from the running launch.
+    let load_ms = super::log::take_load_ms();
+    let tokens = rec
+        .outcome
+        .as_ref()
+        .map(|o| o.tokens)
+        .unwrap_or_default();
+    let reason = super::log::switch_reason(
+        rec.prefix_break.as_ref(),
+        &rec.handoffs,
+        &rec.rule_ids,
+    );
+    rec.switch = super::log::switch_cost(
+        rec.prev.as_ref(),
+        &rec.used,
+        &tokens,
+        load_ms,
+        &reason,
+    );
+    if decision.on_device() || super::local::is_local(&rec.used.model) {
+        let (ctx, ngl, n_cpu_moe, kv, backend) =
+            super::local_sidecar::loaded()
+                .and_then(|l| l.launch)
+                .map(|a| {
+                    let kv = match a.kv {
+                        super::local_autoconfig::KvType::Q8 => "q8_0",
+                        super::local_autoconfig::KvType::Q8kQ4v => "q8k_q4v",
+                        super::local_autoconfig::KvType::Q4 => "q4_0",
+                    };
+                    (
+                        Some(a.ctx),
+                        Some(a.ngl),
+                        a.n_cpu_moe,
+                        kv.to_string(),
+                        a.backend.label().to_string(),
+                    )
+                })
+                .unwrap_or_default();
+        let timings = super::log::take_reply_timings().unwrap_or(serde_json::Value::Null);
+        rec.local = super::log::local_from_timings(
+            &timings,
+            ctx,
+            ngl,
+            n_cpu_moe,
+            &kv,
+            &backend,
+        );
+    } else {
+        // Drop any leftover timings from a prior local call on this thread.
+        let _ = super::log::take_reply_timings();
+    }
     let key = episode_key(call);
     if !key.is_empty() {
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
@@ -1927,6 +2021,12 @@ pub fn route_log(
                     prompt_tokens: done.usage.input_tokens,
                     cached_tokens: done.usage.cached_tokens,
                     ok: done.ok,
+                    reuncached_tokens: rec
+                        .switch
+                        .as_ref()
+                        .map(|s| s.reuncached_tokens)
+                        .unwrap_or(0),
+                    load_ms: rec.switch.as_ref().map(|s| s.load_ms).unwrap_or(0),
                 },
                 now,
             )
@@ -2087,19 +2187,66 @@ impl Drop for ForceSchemaCheck {
 }
 
 thread_local! {
+    static EFFORT_FLOOR: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds this thread's steps at or above one effort rung until dropped: a
+/// work order's helper on its second rung. A step sent with no effort (a
+/// model with no effort menu) stays without one.
+pub struct EffortFloor {
+    prev: Option<&'static str>,
+}
+
+impl EffortFloor {
+    pub fn enter(floor: &'static str) -> Self {
+        Self {
+            prev: EFFORT_FLOOR.with(|f| f.replace(Some(floor))),
+        }
+    }
+}
+
+impl Drop for EffortFloor {
+    fn drop(&mut self) {
+        EFFORT_FLOOR.with(|f| f.set(self.prev));
+    }
+}
+
+fn floored(effort: Option<String>) -> Option<String> {
+    let rung = |e: &str| {
+        nyx_core::model_registry::EFFORT_LADDER
+            .iter()
+            .position(|x| *x == e)
+    };
+    match (effort, EFFORT_FLOOR.with(std::cell::Cell::get)) {
+        (Some(e), Some(floor)) if rung(&e) < rung(floor) => Some(floor.to_string()),
+        (effort, _) => effort,
+    }
+}
+
+thread_local! {
     static HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, whether the helper's work order fits the local worker.
+    static WORKER_ADMITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Marks this thread's calls as a helper's (a subagent's) until dropped,
 /// so routing can keep helpers off a free route that is nearly spent.
 pub struct HelperScope {
     prev: bool,
+    prev_admits: Option<bool>,
 }
 
 impl HelperScope {
     pub fn enter() -> Self {
+        Self::enter_with(None)
+    }
+
+    /// `admits` is whether a work order may run on the local worker (`None`
+    /// when there is no order).
+    pub fn enter_with(admits: Option<bool>) -> Self {
         Self {
             prev: HELPER.with(|h| h.replace(true)),
+            prev_admits: WORKER_ADMITS.with(|a| a.replace(admits)),
         }
     }
 }
@@ -2107,12 +2254,18 @@ impl HelperScope {
 impl Drop for HelperScope {
     fn drop(&mut self) {
         HELPER.with(|h| h.set(self.prev));
+        WORKER_ADMITS.with(|a| a.set(self.prev_admits));
     }
 }
 
 /// This thread is running a helper's calls.
 pub fn in_helper() -> bool {
     HELPER.with(std::cell::Cell::get)
+}
+
+/// Whether the helper's order fits the local worker (`None` when unknown).
+pub fn worker_order_admits() -> Option<bool> {
+    WORKER_ADMITS.with(std::cell::Cell::get)
 }
 
 /// The model, effort and reason a step was sent with, for a helper's row.
@@ -2294,7 +2447,8 @@ pub fn stream_routed(
     // Classify each user turn fresh: only an explicit newest ask or an active
     // 18+ voice keeps a chat turn local. Background work still checks the full
     // history so summaries never send explicit history online.
-    let ask_adult = super::adult::ask_explicit(&sent.input);
+    let ask_adult =
+        super::adult::ask_explicit(&sent.input) || super::adult::ask_refusal_prone(&sent.input);
     let must_stay = super::adult::voice_on(&sent.input);
     let background = class.trim().starts_with("background:");
     let turn_adult = if background {
@@ -2392,6 +2546,18 @@ pub fn stream_routed(
         };
         if !active_decision.route.rule_ids.iter().any(|r| r == rule) {
             active_decision.route.rule_ids.push(rule.into());
+        }
+        if ask_adult
+            && !active_decision
+                .route
+                .rule_ids
+                .iter()
+                .any(|r| r == "auto:uncensored")
+        {
+            active_decision
+                .route
+                .rule_ids
+                .push("auto:uncensored".into());
         }
     }
     let mut active_on_device = on_device;
@@ -2548,6 +2714,8 @@ pub fn stream_routed(
                 )));
             }
             let mut fleet_streamed = false;
+            // Light chat on a loaded heavy home must still be free to step
+            // down to the small warm model (start-light-work-up).
             let step_out =
                 super::local::serve_request_streaming(class, &sent, cancel, &mut |ev| match ev {
                     None => {
@@ -3544,5 +3712,44 @@ mod card_964_tests {
         crate::providers::grok_cli_proxy::clear_pause();
         crate::providers::grok_cli_proxy::set_enabled(true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chat_warm_tests {
+    use super::chat_may_use_warm;
+    use crate::route::local_swap::StandIn;
+
+    #[test]
+    fn light_chat_takes_only_the_users_own_loaded_pick() {
+        assert!(chat_may_use_warm(true, false, Some(None)));
+        assert!(chat_may_use_warm(true, false, None));
+        assert!(!chat_may_use_warm(false, false, Some(None)));
+        assert!(!chat_may_use_warm(true, true, Some(None)));
+        assert!(!chat_may_use_warm(
+            true,
+            false,
+            Some(Some(StandIn::LowBattery))
+        ));
+        assert!(!chat_may_use_warm(true, false, Some(Some(StandIn::Gaming))));
+    }
+}
+
+#[cfg(test)]
+mod effort_floor_tests {
+    use super::*;
+
+    #[test]
+    fn a_floor_raises_a_lower_effort_and_leaves_the_rest() {
+        assert_eq!(floored(Some("low".into())), Some("low".into()));
+        let _floor = EffortFloor::enter("high");
+        assert_eq!(floored(Some("low".into())), Some("high".into()));
+        assert_eq!(floored(Some("xhigh".into())), Some("xhigh".into()));
+        assert_eq!(floored(None), None);
+        {
+            let _inner = EffortFloor::enter("max");
+            assert_eq!(floored(Some("high".into())), Some("max".into()));
+        }
+        assert_eq!(floored(Some("medium".into())), Some("high".into()));
     }
 }

@@ -1,35 +1,23 @@
-//! The Command page: one shell line on the bound project, the Tauri side of
-//! the cabin's Command page. A line never runs here. It is checked, then
-//! queued to the agent as a chat message, so it runs on the agent's own
-//! rails like any step it takes. Chat's `/sh` and `$ ` lines take the same
-//! checks.
+//! Chat's `/sh` and `$ ` lines: one shell line on the bound project. A line
+//! never runs here. It is checked, then queued to the agent as a chat
+//! message, so it runs on the agent's own rails like any step it takes.
 //!
-//! Before it goes, the line passes the cabin's host checks: the forbidden
-//! list, the bound-project fence and, for a typed `git push`, the Code tab's
-//! push guard. A line that passes goes at once and is remembered for this
-//! repo, for the up arrow and the page's list. A destructive line (`rm`,
-//! `--force`, `sudo`) is never remembered, and neither is a line with a key
-//! or token in it, so the secret is never written to the file.
+//! Before it goes, the line passes the cabin's host checks: the
+//! bound-project fence and, for a typed `git push`, the Code tab's push
+//! guard.
 
 use std::path::Path;
 
-use nyx_core::redact::holds_secret;
-use nyx_core::HostRisk;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::code_ship::{self, Blocked, CodeShip, Facts, Host, Pr};
-
-/// The remembered lines, in the app config folder.
-pub const FILE: &str = "command-box.json";
-/// The most remembered lines kept per repo; the oldest go first.
-pub const KEEP_PER_REPO: usize = 100;
 
 pub const EMPTY: &str = "Type a command first.";
 pub const ONE_LINE: &str = "One line at a time: the box runs a single command.";
 pub const OUTSIDE: &str = "That reaches outside the project folder, so it doesn't run from here.";
 pub const FORCE_PUSH: &str = "Force pushes never run from here.";
 
-/// What the page does with a line.
+/// What Chat does with a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "verdict",
@@ -76,9 +64,6 @@ fn refusal(command: &str, project_root: &str, home: Option<&str>, repo: &Repo) -
     }
     if command.contains(['\n', '\r']) {
         return Some(ONE_LINE.into());
-    }
-    if let Some(why) = nyx_core::forbidden_reason(command) {
-        return Some(format!("That doesn't run: {why}."));
     }
     if nyx_core::project::host_cmd_leaves_project_in(command, project_root, home) {
         return Some(OUTSIDE.into());
@@ -204,109 +189,6 @@ fn push_refusal(command: &str, repo: &Repo) -> Option<String> {
     None
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Store {
-    #[serde(default)]
-    repos: Vec<Entry>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Entry {
-    repo_key: String,
-    #[serde(default)]
-    commands: Vec<String>,
-}
-
-/// The store as it may be used: a line with a secret in it, kept by a
-/// version that stored lines as typed, is dropped on the way in, so it is
-/// never listed or matched. The file is written back without it there and
-/// then, so the secret does not sit on disk until some other line is
-/// remembered.
-fn load(config_dir: &Path) -> Store {
-    let mut store: Store = std::fs::read_to_string(config_dir.join(FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let mut dropped = false;
-    for entry in &mut store.repos {
-        let before = entry.commands.len();
-        entry.commands.retain(|c| !holds_secret(c));
-        dropped |= entry.commands.len() != before;
-    }
-    if dropped {
-        // Best effort: a file that can't be written is read the same way
-        // next time.
-        let _ = save(config_dir, &store);
-    }
-    store
-}
-
-fn save(config_dir: &Path, store: &Store) -> Result<(), String> {
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let raw = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, config_dir.join(FILE)).map_err(|e| e.to_string())
-}
-
-/// The lines remembered for `repo_key`, oldest first.
-pub fn remembered(config_dir: &Path, repo_key: &str) -> Vec<String> {
-    load(config_dir)
-        .repos
-        .into_iter()
-        .find(|e| e.repo_key == repo_key)
-        .map(|e| e.commands)
-        .unwrap_or_default()
-}
-
-/// Remembers `command` for `repo_key` once it went to the agent. A
-/// destructive line is never remembered, and neither is a line with a key or
-/// token in it, so the secret is not kept in the file.
-pub fn remember(config_dir: &Path, repo_key: &str, command: &str) -> Result<(), String> {
-    let command = command.trim();
-    if command.is_empty()
-        || nyx_core::host_risk(command) == HostRisk::Destructive
-        || holds_secret(command)
-    {
-        return Ok(());
-    }
-    let mut store = load(config_dir);
-    let at = match store.repos.iter().position(|e| e.repo_key == repo_key) {
-        Some(at) => at,
-        None => {
-            store.repos.push(Entry {
-                repo_key: repo_key.to_string(),
-                commands: Vec::new(),
-            });
-            store.repos.len() - 1
-        }
-    };
-    let commands = &mut store.repos[at].commands;
-    commands.retain(|c| c != command);
-    commands.push(command.to_string());
-    let over = commands.len().saturating_sub(KEEP_PER_REPO);
-    commands.drain(..over);
-    save(config_dir, &store)
-}
-
-/// Forgets every line remembered for `repo_key`.
-pub fn forget(config_dir: &Path, repo_key: &str) -> Result<(), String> {
-    let mut store = load(config_dir);
-    let before = store.repos.len();
-    store.repos.retain(|e| e.repo_key != repo_key);
-    if store.repos.len() == before {
-        return Ok(());
-    }
-    save(config_dir, &store)
-}
-
-/// This project's id in the store, as the Code tab's runs use.
-pub fn repo_key(workspace: &Path) -> String {
-    crate::code_runs::repo_key(workspace, crate::code::origin_url(workspace).as_deref())
-}
-
 /// The push guard's facts for the repo in `workspace`.
 pub fn repo_facts(workspace: &Path, ship: CodeShip) -> Repo {
     Repo {
@@ -317,37 +199,13 @@ pub fn repo_facts(workspace: &Path, ship: CodeShip) -> Repo {
     }
 }
 
-/// What the page shows: the project folder's name and the lines it remembers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct View {
-    pub project: String,
-    pub remembered: Vec<String>,
-}
-
-pub fn view(config_dir: &Path, workspace: &Path) -> View {
-    View {
-        project: workspace
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| workspace.to_string_lossy().into_owned()),
-        remembered: remembered(config_dir, &repo_key(workspace)),
-    }
-}
-
-/// Checks `line` for the page or a chat's `/sh`. A line that goes is
-/// remembered for this repo; a history file that can't be written still
-/// lets it go.
-pub fn check(config_dir: &Path, workspace: &Path, line: &str, ship: CodeShip) -> Verdict {
+/// Checks `line` for a chat's `/sh` or `$ ` line.
+pub fn check(workspace: &Path, line: &str, ship: CodeShip) -> Verdict {
     let home = std::env::var("HOME")
         .ok()
         .or_else(|| std::env::var("USERPROFILE").ok());
     let root = workspace.to_string_lossy().replace('\\', "/");
-    let verdict = judge(line, &root, home.as_deref(), &repo_facts(workspace, ship));
-    if let Verdict::Queue { command, .. } = &verdict {
-        let _ = remember(config_dir, &repo_key(workspace), command);
-    }
-    verdict
+    judge(line, &root, home.as_deref(), &repo_facts(workspace, ship))
 }
 
 #[cfg(test)]

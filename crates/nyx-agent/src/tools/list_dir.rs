@@ -10,20 +10,20 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "list_dir",
-        "description": "List one directory inside the workspace. Names are sorted. Directories end with a slash. Symlinks are not followed.",
+        "description": "List one directory. Names are sorted. Directories end with a slash. Symlinks are not followed.",
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Directory relative to the workspace. Empty means the workspace root."}
+                "path": {"type": "string", "description": "Relative to the workspace, or full. Empty means the workspace root."}
             },
             "additionalProperties": false
         }
     })
 }
 
-pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
+pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
     let raw = str_field(args, "path");
-    let path = match reach(workspace, session, if raw.is_empty() { "." } else { &raw }) {
+    let path = match reach(workspace, if raw.is_empty() { "." } else { &raw }) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
@@ -71,7 +71,7 @@ mod tests {
         for i in 0..(MAX_ENTRIES + 25) {
             std::fs::write(dir.join(format!("f-{i:04}.txt")), "").unwrap();
         }
-        let out = run(&dir, None, &json!({}));
+        let out = run(&dir, &json!({}));
         assert!(!out.failed, "{}", out.text);
         assert!(
             out.text

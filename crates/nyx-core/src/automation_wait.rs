@@ -666,6 +666,7 @@ mod tests {
     #[test]
     fn mark_waiting_polls_in_thirty_seconds() {
         let a = crate::Automation {
+            last_reply: String::new(),
             id: "a".into(),
             name: "n".into(),
             schedule: "heartbeat".into(),

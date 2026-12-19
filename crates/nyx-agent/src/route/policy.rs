@@ -227,6 +227,15 @@ impl PinSwitch {
     pub fn pays(&self) -> bool {
         self.saving_ticks > self.switch_ticks
     }
+
+    /// The same switch when the history goes uncached whatever model takes
+    /// it (a cold cache, a rebuilt prefix): the re-send costs nothing extra.
+    pub fn free(self) -> Self {
+        Self {
+            switch_ticks: 0,
+            ..self
+        }
+    }
 }
 
 /// One more turn of a chat with `history` tokens behind it: the history read

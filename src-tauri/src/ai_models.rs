@@ -1,29 +1,20 @@
 //! Settings → AI models (cross-platform recode): other AI providers with your
-//! own key, the router's routing table, and the spend settings with the paid
-//! upgrade grants. It reads and writes the same files the cabin does
-//! (`providers.json`, the keyring, `consent.jsonl`, `app.json`), so one
-//! profile reads the same in both apps. The keyring is installed once when
-//! the app starts (`run` in `lib.rs`), so a chat sent before this page is
-//! opened finds the saved keys.
+//! own key, web search, and the router's routing table. It reads and writes the
+//! same files the cabin does (`providers.json`, the keyring, `consent.jsonl`,
+//! `app.json`), so one profile reads the same in both apps. The keyring is
+//! installed once when the app starts (`run` in `lib.rs`), so a chat sent before
+//! this page is opened finds the saved keys.
 //!
 //! Adding a provider saves its key to the keyring at once; the key is never
 //! returned or logged. A new provider stays off until its Allow button grants
-//! its destination. Spend settings are limits only; nothing here can spend
-//! money.
+//! its destination.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use nyx_agent::harness::{self as hx, ConsentLedger, UserClick};
 use nyx_agent::route::providers::{self, Provider, ProviderState};
-use nyx_agent::route::spend::{self, PREMIUM_PREFIX};
 use serde::Serialize;
-use serde_json::{json, Value};
 
-const CAP_KEY: &str = "weeklySpendCapUsd";
-const CEILING_KEY: &str = "priceCeilingUsdPerM";
-const APP_JSON: &str = "app.json";
-/// A bigger `app.json` than this is not read or rewritten.
-const APP_JSON_CAP: u64 = 1024 * 1024;
 /// How many rows each class shows in the routing table.
 const TABLE_ROWS: usize = 5;
 
@@ -42,18 +33,6 @@ pub struct ProviderRow {
     pub state: String,
     /// The key is set and the destination is allowed: its models can be picked.
     pub ready: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Spend {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PremiumRow {
-    pub id: String,
-    /// The options, never the model.
-    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -87,8 +66,6 @@ pub struct BenchedRow {
 #[serde(rename_all = "camelCase")]
 pub struct AiModelsView {
     pub providers: Vec<ProviderRow>,
-    pub spend: Spend,
-    pub premium: Vec<PremiumRow>,
     pub benched: Vec<BenchedRow>,
     pub table: Vec<ClassView>,
     /// When the routing table was built (Unix ms), 0 when there is none yet.
@@ -201,74 +178,6 @@ fn provider_row(config_dir: &Path, ledger: &ConsentLedger, p: &Provider) -> Prov
     }
 }
 
-/// How a premium grant reads: the options, never the model.
-pub fn premium_label(key: &str) -> String {
-    let mut label = "Use a premium model".to_string();
-    for (tag, words) in [
-        ("+priority", " at priority speed"),
-        ("+us", " on the US endpoint"),
-        ("+agents16", " with 16 agents"),
-    ] {
-        if key.contains(tag) {
-            label.push_str(words);
-        }
-    }
-    label
-}
-
-fn app_json_path(config_dir: &Path) -> PathBuf {
-    config_dir.join(APP_JSON)
-}
-
-#[cfg(test)]
-fn read_app_json(config_dir: &Path) -> Value {
-    let path = app_json_path(config_dir);
-    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= APP_JSON_CAP) {
-        return json!({});
-    }
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
-}
-
-/// Spend caps and price ceilings were removed; legacy keys in `app.json` are ignored.
-pub fn load_spend(_config_dir: &Path) -> Spend {
-    Spend::default()
-}
-
-/// Clear any legacy weekly spend cap or price ceiling keys from `app.json`,
-/// keeping every other setting untouched.
-pub fn save_spend(config_dir: &Path, _cap: u32, _ceiling: u32) -> Result<Spend, String> {
-    let path = app_json_path(config_dir);
-    let mut app = match std::fs::read_to_string(&path) {
-        Ok(raw) if raw.len() as u64 > APP_JSON_CAP => {
-            return Err("The settings file is too big to change here.".into());
-        }
-        Ok(raw) if raw.trim().is_empty() => json!({}),
-        // A file that doesn't parse is left alone, never overwritten.
-        Ok(raw) => serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or("The settings file can't be read, so it was left as it is.")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
-    let map = app
-        .as_object_mut()
-        .ok_or("The settings file isn't an object.")?;
-    map.remove(CAP_KEY);
-    map.remove(CEILING_KEY);
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join("app.json.tmp");
-    let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    spend::set_spend(nyx_agent::route::host::read(config_dir).spend);
-    Ok(Spend::default())
-}
-
 fn table_view(config_dir: &Path) -> (Vec<ClassView>, u64) {
     let table = nyx_agent::route::live::table_snapshot(config_dir);
     let classes = table
@@ -302,14 +211,6 @@ pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
         .iter()
         .map(|p| provider_row(config_dir, &ledger, p))
         .collect();
-    let premium = ledger
-        .active()
-        .filter(|g| g.scope == "spend" && g.source.starts_with(PREMIUM_PREFIX))
-        .map(|g| PremiumRow {
-            id: g.id.clone(),
-            label: premium_label(&g.source),
-        })
-        .collect();
     let (table, table_built_at) = table_view(config_dir);
     let benched = nyx_agent::route::user_bench::load(config_dir)
         .entries
@@ -322,8 +223,6 @@ pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
         .collect();
     AiModelsView {
         providers: rows,
-        spend: load_spend(config_dir),
-        premium,
         benched,
         table,
         table_built_at,
@@ -366,23 +265,6 @@ pub fn unbench_model(config_dir: &Path, id: &str) -> Result<AiModelsView, String
         nyx_core::now_ms(),
     )?;
     Ok(view(config_dir, &outcome.message))
-}
-
-/// Revoke one premium grant. Auto stops using that route on the next turn.
-pub fn revoke_premium(config_dir: &Path, id: &str) -> Result<AiModelsView, String> {
-    let is_premium = ConsentLedger::load(config_dir)
-        .active()
-        .any(|g| g.id == id && g.scope == "spend" && g.source.starts_with(PREMIUM_PREFIX));
-    if !is_premium {
-        return Err("That grant is already gone.".into());
-    }
-    let revoked = hx::revoke_grant(config_dir, id)?;
-    let status = if revoked {
-        "Revoked. Auto stops using it on the next turn."
-    } else {
-        "That grant is already gone."
-    };
-    Ok(view(config_dir, status))
 }
 
 /// Remove a provider and its key. Its destination grant stays in Settings →
@@ -432,7 +314,28 @@ mod tests {
     use super::*;
     use nyx_agent::harness::{use_key_store_for, MemoryKeyStore};
     use nyx_agent::route::providers::{use_vault_for, MemoryVault};
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
     use std::sync::Arc;
+
+    const APP_JSON: &str = "app.json";
+    const APP_JSON_CAP: u64 = 1024 * 1024;
+
+    fn app_json_path(config_dir: &Path) -> PathBuf {
+        config_dir.join(APP_JSON)
+    }
+
+    fn read_app_json(config_dir: &Path) -> Value {
+        let path = app_json_path(config_dir);
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= APP_JSON_CAP) {
+            return json!({});
+        }
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
 
     /// A config folder for one test, removed when the test ends.
     struct Dir(PathBuf);
@@ -570,27 +473,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cap_and_price_limit_keys_are_ignored_and_cleared_on_save() {
+    fn legacy_cap_and_price_limit_keys_are_ignored_in_app_json() {
         let config = dir("spend");
         std::fs::write(
-            config.join("app.json"),
-            r#"{"quietStart":"22:00","weeklySpendCapUsd":25,"priceCeilingUsdPerM":12}"#,
+            app_json_path(&config),
+            r#"{"quietStart":"22:00","legacyCap":25,"legacyCeiling":12}"#,
         )
         .expect("write");
-        assert_eq!(load_spend(&config), Spend::default());
-        assert_eq!(
-            nyx_agent::route::host::read(&config).spend,
-            spend::SpendSettings::default()
-        );
-
-        let s = save_spend(&config, 25, 30).expect("saved");
-        assert_eq!(s, Spend::default());
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
-                .expect("json");
-        assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert!(raw.get("priceCeilingUsdPerM").is_none());
-        assert_eq!(raw["quietStart"], "22:00");
+        let synced = nyx_agent::route::host::read(&config);
+        assert!(synced.local_model);
+        assert!(view(&config, "").locked.is_empty());
     }
 
     #[test]
@@ -606,87 +498,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_app_json_is_left_alone() {
-        let config = dir("spend-corrupt");
-        std::fs::write(config.join("app.json"), "{not json").expect("write");
-        assert_eq!(
-            save_spend(&config, 5, 15).unwrap_err(),
-            "The settings file can't be read, so it was left as it is."
-        );
-        assert_eq!(
-            std::fs::read_to_string(config.join("app.json")).expect("read"),
-            "{not json"
-        );
-    }
-
-    #[test]
-    fn saving_spend_without_app_json_writes_no_cap_or_ceiling_keys() {
-        let config = dir("spend-fresh");
-        assert_eq!(save_spend(&config, 5, 7).expect("saved"), Spend::default());
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
-                .expect("json");
-        assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert!(raw.get("priceCeilingUsdPerM").is_none());
-    }
-
-    #[test]
-    fn a_revoked_grant_is_gone_from_the_list_and_the_router() {
-        let config = dir("premium");
-        let key = "premium:some-model+priority";
-        let g = hx::grant_premium(&config, key, UserClick::from_click()).expect("grant");
-        let v = view(&config, "");
-        assert_eq!(
-            v.premium,
-            vec![PremiumRow {
-                id: g.id.clone(),
-                label: "Use a premium model at priority speed".into()
-            }]
-        );
-        assert_eq!(spend::premium_grants(&config), vec![key.to_string()]);
-
-        let v = revoke_premium(&config, &g.id).expect("revoked");
-        assert_eq!(v.status, "Revoked. Auto stops using it on the next turn.");
-        assert!(v.premium.is_empty());
-        assert!(spend::premium_grants(&config).is_empty());
-        assert_eq!(
-            revoke_premium(&config, &g.id).unwrap_err(),
-            "That grant is already gone."
-        );
-    }
-
-    #[test]
-    fn revoking_a_grant_that_is_not_premium_is_refused() {
-        let config = dir("premium-other");
-        let g = hx::grant_destination(
-            &config,
-            "example.com",
-            providers::CALL_DATA,
-            UserClick::from_click(),
-        )
-        .expect("grant");
-        assert_eq!(
-            revoke_premium(&config, &g.id).unwrap_err(),
-            "That grant is already gone."
-        );
-    }
-
-    #[test]
-    fn premium_labels_name_options_never_the_model() {
-        assert_eq!(premium_label("premium:x"), "Use a premium model");
-        assert_eq!(
-            premium_label("premium:x+priority+us"),
-            "Use a premium model at priority speed on the US endpoint"
-        );
-    }
-
-    #[test]
     fn a_fresh_profile_has_an_empty_routing_table() {
         let config = dir("table");
         let v = view(&config, "");
         assert_eq!(v.table_built_at, 0);
         assert!(v.table.is_empty());
-        assert_eq!(v.spend, Spend::default());
     }
 
     #[test]
@@ -805,37 +621,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_stored_price_limit_and_weekly_cap_have_no_effect_and_are_cleared() {
-        let config = dir("spend-old");
-        std::fs::write(
-            config.join("app.json"),
-            r#"{"priceCeilingUsdPerM":20,"weeklySpendCapUsd":5}"#,
-        )
-        .expect("write");
-        assert_eq!(load_spend(&config), Spend::default());
-        assert_eq!(
-            save_spend(&config, 25, 20).expect("saved"),
-            Spend::default()
-        );
-        let raw = read_app_json(&config);
-        assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert!(raw.get("priceCeilingUsdPerM").is_none());
-    }
-
-    #[test]
-    fn legacy_weekly_cap_with_cents_does_not_block_and_clears_cleanly() {
-        let config = dir("spend-cents");
-        std::fs::write(config.join("app.json"), r#"{"weeklySpendCapUsd":12.5}"#).expect("write");
-        assert_eq!(load_spend(&config), Spend::default());
-        assert_eq!(save_spend(&config, 0, 30).expect("saved"), Spend::default());
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(config.join("app.json")).expect("read"))
-                .expect("json");
-        assert!(raw.get("weeklySpendCapUsd").is_none());
-        assert!(raw.get("priceCeilingUsdPerM").is_none());
-    }
-
-    #[test]
     fn a_fresh_profile_searches_with_duckduckgo() {
         let config = dir("web-fresh");
         let v = view(&config, "");
@@ -893,9 +678,8 @@ mod tests {
     }
 
     #[test]
-    fn saving_searxng_writes_app_json_without_spend_caps() {
+    fn saving_searxng_writes_app_json_without_legacy_spend_keys() {
         let config = dir("web-searx");
-        save_spend(&config, 0, 30).unwrap();
         let v = save_web_search(&config, "searxng", "  https://searx.example  ").unwrap();
         assert_eq!(v.status, "Saved.");
         assert_eq!(v.web_search.backend, "searxng");
@@ -905,8 +689,7 @@ mod tests {
             app["webSearch"],
             json!({ "backend": "searxng", "searxngUrl": "https://searx.example" })
         );
-        assert!(app.get("priceCeilingUsdPerM").is_none());
-        assert!(app.get("weeklySpendCapUsd").is_none());
+        assert!(app.get("legacyCeiling").is_none());
     }
 
     #[test]

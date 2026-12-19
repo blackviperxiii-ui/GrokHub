@@ -193,11 +193,11 @@ pub fn push_user_turn(
     history: &mut Vec<InputItem>,
     volatile: &TurnVolatile,
     user_text: &str,
-    image: Option<&str>,
+    images: &[&str],
 ) {
     let body = user_message_text(&volatile.format(), user_text);
     let mut content = vec![ContentPart::InputText(body)];
-    if let Some(url) = image.map(str::trim).filter(|s| !s.is_empty()) {
+    for url in images.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         content.push(ContentPart::InputImage(url.to_string()));
     }
     history.push(InputItem::Message {
@@ -304,6 +304,42 @@ mod tests {
     use super::*;
     use crate::client::input_wire_value;
     #[test]
+    fn every_attached_picture_rides_the_user_turn_as_its_own_image_part() {
+        let mut history = Vec::new();
+        let pics = [
+            "data:image/png;base64,AAAA",
+            " ",
+            "data:image/jpeg;base64,BBBB",
+            "data:image/png;base64,CCCC",
+        ];
+        push_user_turn(
+            &mut history,
+            &TurnVolatile::default(),
+            "which is best",
+            &pics,
+        );
+        let InputItem::Message { role, content } = &history[0] else {
+            panic!("expected a user message");
+        };
+        assert_eq!(role, "user");
+        let images: Vec<&str> = content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::InputImage(url) => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            images,
+            [
+                "data:image/png;base64,AAAA",
+                "data:image/jpeg;base64,BBBB",
+                "data:image/png;base64,CCCC"
+            ]
+        );
+    }
+
+    #[test]
     fn a_turn_that_steers_differently_says_older_notes_are_old() {
         let turn = |playbook: &str| TurnVolatile {
             playbook: Some(playbook.to_string()),
@@ -312,10 +348,10 @@ mod tests {
         let mut history = Vec::new();
         let first = turn("research playbook").superseding(&history);
         assert!(!first.supersedes, "nothing earlier to replace");
-        push_user_turn(&mut history, &first, "where do i turn these in", None);
+        push_user_turn(&mut history, &first, "where do i turn these in", &[]);
         let same = turn("research playbook").superseding(&history);
         assert!(!same.supersedes);
-        push_user_turn(&mut history, &same, "and the vendor?", None);
+        push_user_turn(&mut history, &same, "and the vendor?", &[]);
         let hangout = turn("hangout playbook").superseding(&history);
         assert!(hangout.supersedes);
         assert!(hangout.format().starts_with(SUPERSEDES_NOTE));
@@ -324,7 +360,7 @@ mod tests {
             .contains("Keep the same voice and everything said earlier."));
         assert!(!hangout.format().contains("Follow only these"));
         let before: Vec<_> = history.clone();
-        push_user_turn(&mut history, &hangout, "yeah", None);
+        push_user_turn(&mut history, &hangout, "yeah", &[]);
         // Append-only: earlier turns go out byte for byte.
         assert_eq!(history[..2], before[..]);
     }
@@ -357,7 +393,7 @@ mod tests {
             playbook: Some("Playbook for this turn: hanging out.".into()),
             ..Default::default()
         };
-        push_user_turn(&mut items, &hangout, "lol same", None);
+        push_user_turn(&mut items, &hangout, "lol same", &[]);
         items.push(InputItem::Message {
             role: "assistant".into(),
             content: vec![ContentPart::InputText("haha".into())],
@@ -366,7 +402,7 @@ mod tests {
             playbook: Some("Playbook for this turn: check up this PC.".into()),
             ..Default::default()
         };
-        push_user_turn(&mut items, &tuneup, "check my pc", None);
+        push_user_turn(&mut items, &tuneup, "check my pc", &[]);
         assert!(drop_older_notes(&mut items));
         let texts: Vec<String> = items
             .iter()
@@ -419,10 +455,10 @@ mod tests {
         };
         let mut history_a: Vec<InputItem> = Vec::new();
         push_stable_system(&mut history_a, "STABLE_RULES");
-        push_user_turn(&mut history_a, &v_a, "hello", None);
+        push_user_turn(&mut history_a, &v_a, "hello", &[]);
         let mut history_b: Vec<InputItem> = Vec::new();
         push_stable_system(&mut history_b, "STABLE_RULES");
-        push_user_turn(&mut history_b, &v_b, "hello", None);
+        push_user_turn(&mut history_b, &v_b, "hello", &[]);
         let sys_a = serde_json::to_string(&input_wire_value(&history_a[..1])).unwrap();
         let sys_b = serde_json::to_string(&input_wire_value(&history_b[..1])).unwrap();
         assert_eq!(sys_a, sys_b, "stable system must stay byte-identical");
@@ -443,7 +479,7 @@ mod tests {
     fn second_user_turn_appends_without_mutating_first() {
         let mut history: Vec<InputItem> = Vec::new();
         push_stable_system(&mut history, "STABLE");
-        push_user_turn(&mut history, &TurnVolatile::default(), "turn one", None);
+        push_user_turn(&mut history, &TurnVolatile::default(), "turn one", &[]);
         let frozen = serde_json::to_string(&input_wire_value(&history)).unwrap();
         push_user_turn(
             &mut history,
@@ -456,7 +492,7 @@ mod tests {
                 supersedes: false,
             },
             "turn two",
-            None,
+            &[],
         );
         let prefix = serde_json::to_string(&input_wire_value(&history[..2])).unwrap();
         assert_eq!(prefix, frozen, "first turn wire must not change");

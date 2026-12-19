@@ -4,7 +4,7 @@
 //! When a root coding turn modifies source files and tries to finish without a
 //! passing test or check run covering its latest edits, the runner first runs
 //! the detected workspace lint ([`detect_lint`]: clippy, eslint, or ruff) when
-//! one exists, then the test/check ([`detect_command`]) inside the OS sandbox.
+//! one exists, then the test/check ([`detect_command`]) through the shell tool.
 //! Failures feed back into the conversation so the model can fix them, bounded
 //! by [`MAX_ATTEMPTS`]. Missing lint is a logged skip, not a failure.
 
@@ -17,10 +17,10 @@ use crate::tools::ToolOutput;
 /// Maximum automatic verify-fix attempts per coding turn before stopping.
 pub const MAX_ATTEMPTS: u8 = 3;
 
-/// Default timeout per sandboxed verification run (milliseconds).
+/// Default timeout per verification run (milliseconds).
 pub const VERIFY_TIMEOUT_MS: u64 = 120_000;
 
-/// Maximum characters of failure output included in a retry cabin note.
+/// Maximum characters of failure output included in exhaustion / escalate notes.
 const NOTE_OUTPUT_MAX: usize = 3_000;
 
 /// Cabin / thought note when no lint tool is detected for the edited files.
@@ -75,6 +75,9 @@ pub struct EditVerifyState {
     attempts: u8,
     edited_paths: Vec<String>,
     last_outcome: Option<VerifyOutcome>,
+    /// Open defects for this turn; kept across local→frontier escalation.
+    ledger: nyx_core::defect_ledger::DefectLedger,
+    last_delta: Option<nyx_core::defect_ledger::DefectDelta>,
 }
 
 impl EditVerifyState {
@@ -88,6 +91,11 @@ impl EditVerifyState {
             self.edited_paths.push(trimmed.to_string());
         }
         self.edit_gen += 1;
+        // A later edit after exhaustion gets one fresh check so a post-exhaustion
+        // fix or steer is verified instead of reporting a stale command/output.
+        if self.attempts >= MAX_ATTEMPTS {
+            self.attempts = MAX_ATTEMPTS - 1;
+        }
     }
 
     /// Records a manual shell command executed by the model during the turn.
@@ -117,6 +125,7 @@ impl EditVerifyState {
     }
 
     /// Resets the retry counter when escalating a failed turn to a frontier model.
+    /// The defect ledger is kept so the frontier model sees prior defect history.
     pub fn reset_attempts_for_escalation(&mut self) {
         self.attempts = 0;
     }
@@ -126,20 +135,49 @@ impl EditVerifyState {
         self.last_outcome.as_ref()
     }
 
+    /// Defect ledger for this turn (survives escalation resets).
+    pub fn ledger(&self) -> &nyx_core::defect_ledger::DefectLedger {
+        &self.ledger
+    }
+
+    /// One-line defect summary for a resume / cabin note, when any are open.
+    pub fn defect_summary(&self) -> String {
+        self.ledger.summary_line()
+    }
+
+    /// Last observe delta, when a failure was just recorded.
+    pub fn defect_delta(&self) -> Option<&nyx_core::defect_ledger::DefectDelta> {
+        self.last_delta.as_ref()
+    }
+
     /// Records an automatic verification execution result and returns the classified outcome.
+    ///
+    /// A second failure with the same defect signature and no intervening edit
+    /// (`edit_gen` unchanged) ends as [`VerifyOutcome::Exhausted`] without
+    /// spending a third attempt.
     pub fn record_result(&mut self, command: &str, ok: bool, output: &str) -> VerifyOutcome {
         let cmd = command.trim().to_string();
         let outcome = if ok {
             self.verified_gen = self.edit_gen;
+            self.ledger.clear();
+            self.last_delta = None;
             VerifyOutcome::Passed { command: cmd }
         } else {
             self.attempts = self.attempts.saturating_add(1);
+            let delta = self.ledger.observe(output, self.edit_gen);
+            let early = delta.same_unchanged && self.attempts >= 2;
+            self.last_delta = Some(delta);
             let trimmed_out = clip_output(output, NOTE_OUTPUT_MAX);
-            if self.attempts >= MAX_ATTEMPTS {
+            if early || self.attempts >= MAX_ATTEMPTS {
+                let reported = self.attempts;
+                if early && self.attempts < MAX_ATTEMPTS {
+                    // Same defect, unchanged diff: stop before attempt 3.
+                    self.attempts = MAX_ATTEMPTS;
+                }
                 VerifyOutcome::Exhausted {
                     command: cmd,
                     output: trimmed_out,
-                    attempts: self.attempts,
+                    attempts: reported,
                 }
             } else {
                 VerifyOutcome::Failed {
@@ -153,22 +191,29 @@ impl EditVerifyState {
         outcome
     }
 
-    /// Builds a bounded retry instruction for the model when verification failed.
+    /// Builds a defect-delta retry instruction for the model when verification failed.
     pub fn failure_note(outcome: &VerifyOutcome) -> Option<String> {
         match outcome {
             VerifyOutcome::Failed {
-                command,
-                output,
-                attempt,
+                command, attempt, ..
             } => Some(format!(
                 "Verification failed before completing your coding turn \
                  (attempt {attempt} of {MAX_ATTEMPTS}).\n\
                  Command: `{command}`\n\
-                 Output:\n```\n{output}\n```\n\
-                 Fix the failing code or build error, then finish so verification can re-run."
+                 Fix the failing defects, then finish so verification can re-run."
             )),
             VerifyOutcome::Passed { .. } | VerifyOutcome::Exhausted { .. } => None,
         }
+    }
+
+    /// Like [`failure_note`], but includes the defect delta from the ledger.
+    pub fn failure_note_with_delta(&self, outcome: &VerifyOutcome) -> Option<String> {
+        let base = Self::failure_note(outcome)?;
+        let delta = self.last_delta.as_ref()?;
+        Some(format!(
+            "{base}\n{}",
+            nyx_core::defect_ledger::delta_note(delta)
+        ))
     }
 }
 
@@ -191,13 +236,65 @@ pub fn sync_local_verify_flag(outcome: &VerifyOutcome, on_local: bool) {
 /// Cabin instruction injected when local verification exhausts retries and
 /// execution escalates mid-turn to a frontier model (Claude or Grok).
 pub fn escalation_note(command: &str, output: &str, attempts: u8) -> String {
-    let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+    escalation_note_with_delta(command, output, attempts, None)
+}
+
+/// Escalation note that prefers a defect delta over a raw tool dump.
+pub fn escalation_note_with_delta(
+    command: &str,
+    output: &str,
+    attempts: u8,
+    delta: Option<&nyx_core::defect_ledger::DefectDelta>,
+) -> String {
+    let body = match delta {
+        Some(d) => nyx_core::defect_ledger::delta_note(d),
+        None => {
+            let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+            format!("Last failure output:\n```\n{clipped}\n```")
+        }
+    };
     format!(
         "Local model verification failed after {attempts} attempts; escalating to frontier model.\n\
          Command: `{command}`\n\
-         Last failure output:\n```\n{clipped}\n```\n\
+         {body}\n\
          Fix the failing issue cleanly and verify the fix passes."
     )
+}
+
+/// Banner prepended to the final reply when verification retries are exhausted.
+pub fn exhausted_banner(command: &str, attempts: u8) -> String {
+    format!("NOT VERIFIED: {command} still failing after {attempts} attempts")
+}
+
+/// One-time cabin instruction injected when verification exhausts all retries.
+pub fn exhausted_note(command: &str, output: &str, attempts: u8) -> String {
+    let banner = exhausted_banner(command, attempts);
+    let clipped = clip_output(output, NOTE_OUTPUT_MAX);
+    format!(
+        "Verification retries are exhausted. Lead your final reply with `{banner}` \
+         and summarize the unresolved failure cleanly without claiming verification passed.\n\
+         Command: `{command}`\n\
+         Last failure output:\n```\n{clipped}\n```"
+    )
+}
+
+/// Findings card body emitted when coding verification ends exhausted.
+pub fn exhausted_findings_card(command: &str, output: &str, attempts: u8) -> String {
+    let detail = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or("verification check failed");
+    let detail = clip_output(detail, 240);
+    let card = nyx_core::findings::Findings {
+        items: vec![nyx_core::findings::Finding {
+            severity: nyx_core::findings::Severity::High,
+            text: format!("Verification failed (`{command}` after {attempts} attempts): {detail}"),
+        }],
+        fixes: Vec::new(),
+    };
+    card.to_body()
 }
 
 /// Returns `true` when `path` is a source code file or build/test manifest.
@@ -254,7 +351,7 @@ pub fn is_verify_command(command: &str) -> bool {
         .any(|seg| PREFIXES.iter().any(|p| seg.starts_with(p)))
 }
 
-/// Detects a sandboxed lint command for `workspace` given the files modified
+/// Detects a lint command for `workspace` given the files modified
 /// in the current turn (clippy, eslint, or ruff). Returns `None` when no
 /// linter config or toolchain match is found, or ruff is configured but not
 /// on `PATH` — callers should skip with [`LINT_SKIP_NOTE`], not treat it as a
@@ -334,7 +431,7 @@ pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<Verify
     None
 }
 
-/// Detects the most targeted sandboxed test or build command for `workspace`
+/// Detects the most targeted test or build command for `workspace`
 /// given the files modified in the current turn.
 pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
     if !modified_paths.iter().any(|p| is_code_path(p)) {
@@ -587,8 +684,8 @@ fn clip_output(text: &str, max_chars: usize) -> String {
     format!("{head}\n…\n{tail}")
 }
 
-/// Runs `cmd` inside the OS sandbox via `run_terminal_command` (`outside_sandbox: false`).
-pub fn run_sandboxed(
+/// Runs `cmd` through the shell tool's plain path, as `run_terminal_command` does.
+pub fn run_verify(
     workspace: &Path,
     session: Option<&str>,
     cmd: &VerifyCommand,
@@ -601,7 +698,6 @@ pub fn run_sandboxed(
     let args = serde_json::json!({
         "command": cmd.command,
         "timeout": VERIFY_TIMEOUT_MS,
-        "outside_sandbox": false,
     });
     crate::tools::shell::run_adoptable(workspace, session, &args, stop, None)
 }
@@ -623,7 +719,7 @@ fn next_test_override(workspace: &Path, cmd: &VerifyCommand) -> Option<ToolOutpu
     })
 }
 
-/// Scoped thread-local override for [`run_sandboxed`] in deterministic unit tests.
+/// Scoped thread-local override for [`run_verify`] in deterministic unit tests.
 #[cfg(test)]
 pub(crate) struct TestRunnerGuard(Option<TestRunner>);
 
@@ -722,10 +818,10 @@ mod tests {
         let outcome = st.record_result(
             "cargo clippy -p alpha",
             false,
-            "error: this function has too many arguments",
+            "error: this function has too many arguments\n  --> crates/alpha/src/lib.rs:12:1\n   = note: `#[deny(clippy::too_many_arguments)]` on by default\n",
         );
         assert!(matches!(outcome, VerifyOutcome::Failed { attempt: 1, .. }));
-        let note = EditVerifyState::failure_note(&outcome).expect("retry message");
+        let note = st.failure_note_with_delta(&outcome).expect("retry message");
         assert!(
             note.contains("attempt 1 of 3"),
             "expected bounded retry note, got: {note}"
@@ -735,8 +831,12 @@ mod tests {
             "expected lint command in note, got: {note}"
         );
         assert!(
-            note.contains("too many arguments"),
-            "expected lint output in note, got: {note}"
+            note.contains("Still failing:") && note.contains("clippy::too_many_arguments"),
+            "expected defect delta in note, got: {note}"
+        );
+        assert!(
+            !note.contains("Output:\n```"),
+            "raw dump should not ride the retry note: {note}"
         );
         assert!(st.needs_verify());
         assert_eq!(st.attempts(), 1);
@@ -953,16 +1053,22 @@ mod tests {
     }
 
     #[test]
-    fn run_sandboxed_executes_inside_sandbox() {
-        let dir = temp_ws("sandbox-exec");
+    fn run_verify_runs_the_command_in_the_workspace() {
+        let dir = temp_ws("verify-exec");
         let cmd = VerifyCommand {
             kind: "shell-check",
-            command: "echo sandbox-verify-ok".to_string(),
+            command: "echo verify-ok > verify.txt && echo done".to_string(),
             label: "echo".to_string(),
         };
-        let out = run_sandboxed(&dir, None, &cmd, &|| false);
+        let out = run_verify(&dir, None, &cmd, &|| false);
         assert!(!out.failed, "{}", out.text);
-        assert!(out.text.contains("sandbox-verify-ok"), "{}", out.text);
+        assert!(out.text.contains("done"), "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("verify.txt"))
+                .unwrap()
+                .trim(),
+            "verify-ok"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -995,9 +1101,52 @@ mod tests {
         st.note_edit("src/lib.rs");
         let _ = st.record_result("cargo test", false, "err");
         assert_eq!(st.attempts(), 1);
+        assert!(!st.ledger().is_empty());
         st.reset_attempts_for_escalation();
         assert_eq!(st.attempts(), 0);
+        assert!(
+            !st.ledger().is_empty(),
+            "escalation must keep defect history"
+        );
         assert!(st.needs_verify());
+    }
+
+    #[test]
+    fn same_signature_unchanged_diff_exhausts_without_attempt_three() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("src/lib.rs");
+        let fail = "---- edit_verify::bar_breaks stdout ----\npanic\ntest edit_verify::bar_breaks ... FAILED\n";
+        let o1 = st.record_result("cargo test", false, fail);
+        assert!(matches!(o1, VerifyOutcome::Failed { attempt: 1, .. }));
+        // No new edit → same edit_gen → same defect stall on attempt 2.
+        let o2 = st.record_result("cargo test", false, fail);
+        assert!(
+            matches!(o2, VerifyOutcome::Exhausted { attempts: 2, .. }),
+            "expected early Exhausted on attempt 2, got {o2:?}"
+        );
+        assert!(st.exhausted());
+        assert!(!st.needs_verify());
+        assert_eq!(st.attempts(), MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn partly_fixed_failure_note_is_delta_only() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("src/lib.rs");
+        let both = "---- a::one stdout ----\npanic\ntest a::one ... FAILED\n\
+                    ---- a::two stdout ----\npanic\ntest a::two ... FAILED\n";
+        let o1 = st.record_result("cargo test", false, both);
+        let n1 = st.failure_note_with_delta(&o1).expect("note");
+        assert!(n1.contains("a::one") && n1.contains("a::two"), "{n1}");
+
+        st.note_edit("src/lib.rs"); // code changed
+        let only = "---- a::two stdout ----\npanic\ntest a::two ... FAILED\n";
+        let o2 = st.record_result("cargo test", false, only);
+        assert!(matches!(o2, VerifyOutcome::Failed { attempt: 2, .. }));
+        let n2 = st.failure_note_with_delta(&o2).expect("delta note");
+        assert!(n2.contains("Fixed: test:a::one"), "{n2}");
+        assert!(n2.contains("Still failing: test:a::two"), "{n2}");
+        assert!(!n2.contains("Output:\n```"), "{n2}");
     }
 
     #[test]

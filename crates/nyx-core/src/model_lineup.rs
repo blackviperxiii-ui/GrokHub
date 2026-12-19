@@ -7,8 +7,8 @@
 //! nothing and sends nothing anywhere. The shells own the downloading.
 //!
 //! How each goal maps to hot-swap (`nyx_agent::route::local_swap`):
-//! - Everyday is the auto setup's default: the most capable model that is
-//!   still quick here (speed first, `local_picker::default_among`).
+//! - Everyday is the auto setup's default: the small fast everyday model
+//!   that still runs well here (`local_picker::default_among`).
 //! - Speed is smaller than Everyday, so it is what runs on low battery, while
 //!   a game runs, or when the machine saves power.
 //! - Performance is bigger than Everyday and still fast enough, so it is what
@@ -103,12 +103,23 @@ pub fn est_tok_s(p: &Profile, m: &LocalModel) -> u32 {
             if m.badges.contains(&"moe") && vram * 3 >= m.run_mb {
                 return m.tok_s.gpu * 2 / 3;
             }
-            let on_gpu = vram * 100 / m.run_mb.max(1);
-            let cpu = u64::from(m.tok_s.cpu);
-            let gpu = u64::from(m.tok_s.gpu);
-            u32::try_from(cpu + gpu.saturating_sub(cpu) * on_gpu / 100 / 2).unwrap_or(u32::MAX)
+            split_tok_s(m.tok_s.gpu, m.tok_s.cpu, vram, m.run_mb)
         }
     }
+}
+
+/// Decode speed of a dense model with `on_gpu_mb` of its `need_mb` on the
+/// GPU and the rest on the CPU. Each token reads every weight once, so the
+/// time per token is the GPU part's time plus the CPU part's:
+/// `1 / (f / gpu + (1 - f) / cpu)`. On an RX 9070 XT this put Seed-OSS 36B
+/// (45 of 65 layers on the GPU) at 6.1 tok/s against 5.55 measured
+/// (docs/audits/local-runtime-measured-2026-12.md).
+pub fn split_tok_s(gpu: u32, cpu: u32, on_gpu_mb: u64, need_mb: u64) -> u32 {
+    let (gpu, cpu) = (u64::from(gpu), u64::from(cpu));
+    let on_gpu = on_gpu_mb.min(need_mb);
+    let per_token = on_gpu * cpu + (need_mb - on_gpu) * gpu;
+    let tok_s = (gpu * cpu * need_mb).checked_div(per_token).unwrap_or(gpu);
+    u32::try_from(tok_s).unwrap_or(u32::MAX)
 }
 
 /// A model the app may pick for the user: never an optional one.

@@ -96,26 +96,25 @@ import {
 } from "./LocalAi";
 import { PRODUCT_NAME } from "./brand";
 
-// Catalog ids as `local_setup` names them (every build is abliterated); Muse
-// stands in for an optional model the catalog no longer carries.
+// Catalog ids as `local_setup` names them (every build is abliterated).
 const IDS: Record<string, string> = {
-  "Gemma 4 31B": "gemma-4-31b-it-abliterated-q4_k",
-  "Muse Glimmer 30B": "muse-glimmer-30b-q4_k_m",
+  "Hermes 4.3 36B": "hermes-4.3-36b-heretic-i1-iq4_xs",
+  "Muse Glimmer 1.5 30B": "muse-glimmer-1.5-30b-q4_k",
   "Gemma 4 26B-A4B": "gemma-4-26b-a4b-it-abliterated-q4_k",
-  "Gemma 4 12B": "gemma-4-12b-it-abliterated-q4_k",
   "Gemma 4 E4B": "gemma-4-e4b-it-abliterated-q4_k",
   "Gemma 4 E2B": "gemma-4-e2b-it-abliterated-q4_k",
+  "IBM Granite 4.2 3B": "ibm-granite4.2-3b-heretic-q4_k_m",
 };
 
-/** A Gemma 4 E2B drafter offer for the 12B target, as the backend words it. */
+/** A Gemma 4 E2B drafter offer for the E4B target, as the backend words it. */
 const GEMMA_OFFER = {
   id: "gemma-4-e2b-it-abliterated-q4_k",
   name: "Gemma 4 E2B",
   sizeLabel: "3.2 GB",
-  line: "Optional: Gemma 4 E2B can draft replies for Gemma 4 12B, which can make them faster on some machines. Nyx Agent only downloads it if you ask, and keeps it only if the speed test finds it helps.",
+  line: "Optional: Gemma 4 E2B can draft replies for Gemma 4 E4B, which can make them faster on some machines. Nyx Agent only downloads it if you ask, and keeps it only if the speed test finds it helps.",
   button: "Install and run draft model (3.2 GB)",
-  targetId: "gemma-4-12b-it-abliterated-q4_k",
-  targetName: "Gemma 4 12B",
+  targetId: "gemma-4-e4b-it-abliterated-q4_k",
+  targetName: "Gemma 4 E4B",
 };
 
 const GEMMA_PROGRESS = {
@@ -145,7 +144,7 @@ function model(
     bucket,
     reason,
     preselected: false,
-    optional: name === "Muse Glimmer 30B",
+    optional: name === "Muse Glimmer 1.5 30B",
     ...over,
   };
 }
@@ -255,10 +254,10 @@ const PROFILES: Record<string, LocalAiView> = {
         "slow",
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
-      model("Muse Glimmer 30B", "wontFit", "Needs 18.3 GB of memory; this PC has 6 GB."),
+      model("Hermes 4.3 36B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
+      model("Muse Glimmer 1.5 30B", "wontFit", "Needs 16.6 GB of memory; this PC has 6 GB."),
       model("Gemma 4 26B-A4B", "wontFit", "Needs 17 GB of memory; this PC has 6 GB."),
-      model("Gemma 4 12B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
+      model("IBM Granite 4.2 3B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
     ],
     { tier: "T1", memory: "4 GB of spare RAM" },
   ),
@@ -269,7 +268,7 @@ const PROFILES: Record<string, LocalAiView> = {
       }),
       model("Gemma 4 E2B", "fast", "Fits in 8 GB of GPU memory, about 60 tok/s."),
       model(
-        "Gemma 4 12B",
+        "Gemma 4 26B-A4B",
         "slow",
         "Needs 10 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow.",
       ),
@@ -278,15 +277,12 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "16 GB GPU": view(
     [
+      model("Gemma 4 E4B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s.", {
+        preselected: true,
+      }),
+      model("Gemma 4 26B-A4B", "fast", "Fits in 15.9 GB of GPU memory, about 60 tok/s."),
       model(
-        "Gemma 4 26B-A4B",
-        "fast",
-        "Fits in 15.9 GB of GPU memory, about 60 tok/s.",
-        { preselected: true },
-      ),
-      model("Gemma 4 12B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
-      model(
-        "Muse Glimmer 30B",
+        "Muse Glimmer 1.5 30B",
         "slow",
         "Needs 22 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow.",
       ),
@@ -295,11 +291,12 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "24 GB GPU": view(
     [
-      model("Gemma 4 31B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
+      model("Gemma 4 E4B", "fast", "Fits in 24 GB of GPU memory, about 45 tok/s.", {
         preselected: true,
       }),
+      model("Gemma 4 26B-A4B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s."),
       model(
-        "Muse Glimmer 30B",
+        "Muse Glimmer 1.5 30B",
         "fast",
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: GrokHub never picks it for you.",
       ),
@@ -316,11 +313,11 @@ const PROFILES: Record<string, LocalAiView> = {
       ),
       model("Gemma 4 E2B", "fast", "Fits in 11.2 GB of unified memory, about 35 tok/s."),
       model(
-        "Gemma 4 12B",
+        "Gemma 4 26B-A4B",
         "slow",
         "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow.",
       ),
-      model("Gemma 4 31B", "wontFit", "Needs 20.6 GB of memory; this PC has 14 GB."),
+      model("Hermes 4.3 36B", "wontFit", "Needs 20.6 GB of memory; this PC has 14 GB."),
     ],
     { tier: "T2", memory: "11.2 GB of unified memory" },
   ),
@@ -354,8 +351,8 @@ describe("LocalAi", () => {
   it.each([
     ["T1 laptop", "Gemma 4 E2B"],
     ["8 GB GPU", "Gemma 4 E4B"],
-    ["16 GB GPU", "Gemma 4 26B-A4B"],
-    ["24 GB GPU", "Gemma 4 31B"],
+    ["16 GB GPU", "Gemma 4 E4B"],
+    ["24 GB GPU", "Gemma 4 E4B"],
     ["Apple 16 GB", "Gemma 4 E4B"],
   ] as const)("%s shows Auto's pick, %s, and defaults the selector to Auto", async (profile, pick) => {
     const v = PROFILES[profile];
@@ -382,7 +379,7 @@ describe("LocalAi", () => {
     const v = PROFILES["16 GB GPU"];
     const running = {
       lines: [
-        "Running now: Gemma 4 12B (Q4_K), loaded on the GPU, 6.9 GB.",
+        "Running now: Gemma 4 E4B (Q4_K), loaded on the GPU, 6.9 GB.",
         "Unloads after 4 minutes without replies.",
       ],
       loaded: true,
@@ -395,7 +392,7 @@ describe("LocalAi", () => {
     api.unloadLocalModel.mockResolvedValue(v);
     render(<LocalAi />);
     const rows = await screen.findByLabelText("Running now");
-    expect(rows).toHaveTextContent("Running now: Gemma 4 12B (Q4_K), loaded on the GPU, 6.9 GB.");
+    expect(rows).toHaveTextContent("Running now: Gemma 4 E4B (Q4_K), loaded on the GPU, 6.9 GB.");
     await userEvent.click(within(rows).getByRole("button", { name: "Keep loaded" }));
     expect(api.setLocalKeepLoaded).toHaveBeenCalledWith(true);
     expect(await within(rows).findByRole("button", { name: "Let it unload" })).toBeInTheDocument();
@@ -414,7 +411,7 @@ describe("LocalAi", () => {
     api.getLocalAi.mockResolvedValue({
       ...off,
       running: {
-        lines: ["Running now: Gemma 4 12B (Q4_K), loaded on the GPU, 6.9 GB."],
+        lines: ["Running now: Gemma 4 E4B (Q4_K), loaded on the GPU, 6.9 GB."],
         loaded: true,
         keptLoaded: false,
         dynamic: false,
@@ -451,6 +448,14 @@ describe("LocalAi", () => {
     expect(api.setLocalDynamic).toHaveBeenCalledWith(false);
     expect(await within(rows).findByRole("button", { name: "Turn on Dynamic" })).toBeInTheDocument();
     expect(rows).toHaveTextContent("Off: your pick answers every task.");
+  });
+
+  it("has no Long reasoning group on Local AI", async () => {
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
+    render(<LocalAi />);
+    await screen.findByLabelText("Running now");
+    expect(screen.queryByRole("group", { name: "Reasoning preference" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Long reasoning")).toBeNull();
   });
 
   it("turns Local AI off at once and pauses the tidy, without saving the page", async () => {
@@ -576,7 +581,7 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     expect(
       await screen.findByText(
-        "T3 · Gemma 4 26B-A4B · Normal (normal use) · about 40 tok/s · 15.9 GB of GPU memory",
+        "T3 · Gemma 4 E4B · Normal (normal use) · about 40 tok/s · 15.9 GB of GPU memory",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("Detection is limited on this PC:")).toBeInTheDocument();
@@ -1043,7 +1048,7 @@ describe("LocalAi", () => {
     expect(screen.getByRole("button", { name: "Resume…" })).toHaveClass("install-draft");
     api.startLocalDrafterDownload.mockResolvedValue(GEMMA_OFFER);
     await userEvent.click(screen.getByRole("button", { name: "Resume…" }));
-    expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-12b-it-abliterated-q4_k");
+    expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-e4b-it-abliterated-q4_k");
     expect(screen.queryByText(/Downloading Gemma 4 E2B/)).toBeNull();
     expect(api.getLocalAi).toHaveBeenCalledTimes(2);
   });
@@ -1060,12 +1065,12 @@ describe("LocalAi", () => {
     const offer = await screen.findByLabelText("Draft model offer");
     expect(offer.closest("details")).toHaveClass("local-advanced");
     expect(offer).toHaveTextContent(
-      "Optional: Gemma 4 E2B can draft replies for Gemma 4 12B, which can make them faster on some machines.",
+      "Optional: Gemma 4 E2B can draft replies for Gemma 4 E4B, which can make them faster on some machines.",
     );
     await userEvent.click(
       screen.getByRole("button", { name: "Install and run draft model (3.2 GB)" }),
     );
-    expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-12b-it-abliterated-q4_k");
+    expect(api.startLocalDrafterDownload).toHaveBeenCalledWith("gemma-4-e4b-it-abliterated-q4_k");
   });
 
   it("shows a blocked GGUF error without an Add button", async () => {
@@ -1221,7 +1226,7 @@ describe("LocalAi", () => {
 
   it("shows immediate unload and load progress before setLocalPreferred resolves", async () => {
     const base = PROFILES["16 GB GPU"];
-    const nextId = IDS["Gemma 4 12B"];
+    const nextId = IDS["Gemma 4 E4B"];
     api.getLocalAi.mockResolvedValue({
       ...base,
       status: { ...base.status, model: "Gemma 4 26B-A4B" },
@@ -1250,25 +1255,25 @@ describe("LocalAi", () => {
     // Streaming backend event advances step from unloading -> loading -> idle.
     modelLoadEvent({
       phase: "loading",
-      model: "Gemma 4 12B",
-      label: "Loading Gemma 4 12B",
+      model: "Gemma 4 E4B",
+      label: "Loading Gemma 4 E4B",
     });
     expect(
-      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+      screen.getByText("Loading Gemma 4 E4B…", { selector: ".local-preferred-loading" }),
     ).toBeInTheDocument();
 
     modelLoadEvent({ phase: "idle", model: "", label: "" });
     resolveSwitch({
       ...base,
       config: config({ preferredModel: nextId }),
-      status: { ...base.status, model: "Gemma 4 12B" },
-      forcedLabel: "Gemma 4 12B",
+      status: { ...base.status, model: "Gemma 4 E4B" },
+      forcedLabel: "Gemma 4 E4B",
       loadingModel: false,
       running: {
         ...base.running,
         loaded: true,
         keptLoaded: true,
-        lines: ["Running now: Gemma 4 12B (Q4_K_M) on GPU"],
+        lines: ["Running now: Gemma 4 E4B (Q4_K_M) on GPU"],
       },
     });
 
@@ -1276,7 +1281,7 @@ describe("LocalAi", () => {
       expect(screen.queryByRole("progressbar")).toBeNull(),
     );
     expect(
-      screen.getByText("Local: Gemma 4 12B is loaded and replaces online models."),
+      screen.getByText("Local: Gemma 4 E4B is loaded and replaces online models."),
     ).toBeInTheDocument();
   });
 
@@ -1305,7 +1310,7 @@ describe("LocalAi", () => {
 
   it("shows deferred note instead of is loaded while another reply is still running", async () => {
     const base = PROFILES["16 GB GPU"];
-    const nextId = IDS["Gemma 4 12B"];
+    const nextId = IDS["Gemma 4 E4B"];
     api.getLocalAi.mockResolvedValue({
       ...base,
       status: { ...base.status, model: "Gemma 4 26B-A4B" },
@@ -1319,7 +1324,7 @@ describe("LocalAi", () => {
       ...base,
       config: config({ preferredModel: nextId }),
       status: { ...base.status, model: "Gemma 4 26B-A4B" },
-      forcedLabel: "Gemma 4 12B",
+      forcedLabel: "Gemma 4 E4B",
       loadingModel: false,
       loadError: null,
       running: {
@@ -1335,10 +1340,10 @@ describe("LocalAi", () => {
     await userEvent.selectOptions(select, nextId);
 
     expect(
-      await screen.findByText("Saved Gemma 4 12B; it will switch on your next local reply."),
+      await screen.findByText("Saved Gemma 4 E4B; it will switch on your next local reply."),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Local: Gemma 4 12B")).toHaveTextContent(
-      "Local: Gemma 4 12B (pending)",
+    expect(screen.getByLabelText("Local: Gemma 4 E4B")).toHaveTextContent(
+      "Local: Gemma 4 E4B (pending)",
     );
     expect(screen.queryByText(/is loaded and replaces online models/)).toBeNull();
   });
@@ -1351,10 +1356,10 @@ describe("LocalAi", () => {
     await waitFor(() => expect(api.onLocalModelLoad).toHaveBeenCalledTimes(1));
     expect(modelLoadEvents).toHaveLength(1);
 
-    modelLoadEvent({ phase: "loading", model: "Gemma 4 12B", label: "Loading Gemma 4 12B" });
+    modelLoadEvent({ phase: "loading", model: "Gemma 4 E4B", label: "Loading Gemma 4 E4B" });
     expect(modelLoadDeliveries.count).toBe(1);
     expect(
-      screen.getByText("Loading Gemma 4 12B…", { selector: ".local-preferred-loading" }),
+      screen.getByText("Loading Gemma 4 E4B…", { selector: ".local-preferred-loading" }),
     ).toBeInTheDocument();
 
     unmount();

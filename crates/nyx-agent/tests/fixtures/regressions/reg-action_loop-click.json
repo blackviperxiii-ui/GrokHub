@@ -1,0 +1,58 @@
+{
+  "id": "reg-action_loop-click",
+  "source": {
+    "session_id": "fx",
+    "step": "fx:4",
+    "outcome_reasons": [
+      "finding:action_loop"
+    ]
+  },
+  "ask": "nyx-desktop click",
+  "spans": [
+    {
+      "tool": "click",
+      "args_redacted": "{\"x\":40,\"y\":12}",
+      "result": "clicked",
+      "claim": "nyx-desktop click",
+      "decision": "allow",
+      "ui_changed": false
+    },
+    {
+      "tool": "click",
+      "args_redacted": "{\"x\":40,\"y\":12}",
+      "result": "clicked",
+      "claim": "nyx-desktop click",
+      "decision": "allow",
+      "ui_changed": false
+    },
+    {
+      "tool": "scroll",
+      "args_redacted": "{\"dy\":3}",
+      "result": "scrolled",
+      "claim": "nyx-desktop scroll",
+      "decision": "allow",
+      "ui_changed": false
+    },
+    {
+      "tool": "click",
+      "args_redacted": "{\"x\":40,\"y\":12}",
+      "result": "clicked",
+      "claim": "nyx-desktop click",
+      "decision": "allow",
+      "ui_changed": false
+    },
+    {
+      "tool": "click",
+      "args_redacted": "{\"x\":40,\"y\":12}",
+      "result": "clicked",
+      "claim": "nyx-desktop click",
+      "decision": "allow",
+      "ui_changed": false
+    }
+  ],
+  "miss": {
+    "kind": "finding",
+    "detector": "action_loop"
+  },
+  "expect": "present"
+}

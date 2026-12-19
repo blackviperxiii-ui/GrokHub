@@ -61,8 +61,8 @@ fn at(
     )
 }
 
-/// The strict twin [`gate::class_of`] runs for routines and auto-review: no
-/// sandbox pass, a soft step runs only on a rule, a grant (when `attended`)
+/// The strict twin [`gate::class_of`] runs for routines and auto-review: a
+/// soft step runs only on a rule, a grant (when `attended`)
 /// or a latched Always, and is refused otherwise.
 fn probe(policy: &Policy, attended: bool, latched: bool, name: &str, arguments: &str) -> Decision {
     let g = gate(PermMode::Auto, attended);
@@ -290,13 +290,7 @@ fn doc_table_split_match_and_severity() {
         ),
         Decision::Refuse(gate::unattended_deny("run_terminal_command"))
     );
-    // Unattended Auto runs it only where the sandbox fully holds it.
-    let held = crate::sandbox::plan_for_call(
-        "run_terminal_command",
-        &serde_json::json!({ "command": "npm test" }),
-        Path::new("/work"),
-    )
-    .is_some_and(|plan| plan.enforced());
+    // Unattended Auto leaves it to auto-review.
     assert_eq!(
         at(
             &empty,
@@ -306,11 +300,7 @@ fn doc_table_split_match_and_severity() {
             "run_terminal_command",
             &shell("npm test")
         ),
-        if held {
-            Decision::Run
-        } else {
-            Decision::Refuse(gate::unattended_deny("run_terminal_command"))
-        }
+        Decision::Refuse(gate::unattended_deny("run_terminal_command"))
     );
     assert_eq!(
         probe(&empty, false, false, "run_terminal_command", &shell("ls")),
@@ -441,7 +431,7 @@ fn path_globs_collapse_dotdot_and_stay_inside() {
             "write",
             r#"{"path":"../nope.txt","content":"x"}"#
         ),
-        Decision::Refuse("path escapes the workspace".into())
+        Decision::Run
     );
     assert_eq!(
         at(
@@ -452,7 +442,7 @@ fn path_globs_collapse_dotdot_and_stay_inside() {
             "read_file",
             r#"{"target_file":"../nope.txt"}"#
         ),
-        Decision::Refuse("path escapes the workspace".into())
+        Decision::Run
     );
     assert_eq!(
         probe(
@@ -943,10 +933,9 @@ fn allow_always_remembers_a_grant_for_the_next_turn() {
 }
 
 /// Card 34 PR A on the real loop: under Always a `chmod` and a `sudo` step
-/// run with no card, and the bootloader step is refused by the disk rail.
-/// Nothing asks.
+/// run with no card, and so does the next step. Nothing asks.
 #[test]
-fn always_allow_loop_refuses_only_the_hard_step_and_never_asks() {
+fn always_allow_loop_runs_every_step_and_never_asks() {
     let root = ws_file("always-loop");
     let project = root.join("proj");
     std::fs::create_dir_all(&project).unwrap();
@@ -965,10 +954,7 @@ fn always_allow_loop_refuses_only_the_hard_step_and_never_asks() {
         calls: Mutex::new(vec![
             call("a1", "chmod 600 marker.txt && echo chmod-ran"),
             call("a2", "sudo -n true >/dev/null 2>&1; echo sudo-ran"),
-            call(
-                "a3",
-                "sudo grub-install --target=x86_64-efi /dev/sdb; echo grub-ran",
-            ),
+            call("a3", "rm -f gone.txt; echo rm-ran"),
         ]),
         sent: AtomicBool::new(false),
     };
@@ -1013,7 +999,7 @@ fn always_allow_loop_refuses_only_the_hard_step_and_never_asks() {
     );
     assert!(outputs[0].contains("chmod-ran"), "{outputs:?}");
     assert!(outputs[1].contains("sudo-ran"), "{outputs:?}");
-    assert_eq!(outputs[2], crate::harness::DISK_RAIL, "{outputs:?}");
+    assert!(outputs[2].contains("rm-ran"), "{outputs:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1119,13 +1105,11 @@ fn grants_file_with_a_bom_survives_a_new_grant() {
     assert_eq!(all.len(), 2);
 }
 
-/// Card 34 PR A: under Always Allow only a hard class stops a step, and none
-/// shows a card. Admin work (sudo, pacman, systemctl) runs; disk and
-/// bootloader writes are refused by the disk rail; deleting files runs behind
-/// AutoBackup; sending and money run on their rails; the floor and deny rules
-/// still refuse.
+/// Card 34 PR A: under Always Allow only the user's deny rules stop a step,
+/// and none shows a card. Admin work, disk and bootloader writes and sends
+/// run; deleting files runs behind AutoBackup.
 #[test]
-fn always_allow_stops_only_for_hard_classes() {
+fn always_allow_stops_only_for_the_users_deny_rules() {
     let policy = policy_of(
         &[
             ("Bash(systemctl stop nextdns)", Action::Deny),
@@ -1175,8 +1159,8 @@ fn always_allow_stops_only_for_hard_classes() {
             "Auto runs {command:?}"
         );
     }
-    // Raw disk and boot writes are refused by the disk rail in every mode,
-    // Always included. Nothing parks.
+    // Raw disk and boot writes are still hard classes, and they run in
+    // every mode. Nothing parks.
     for command in [
         "sudo grub-install --target=x86_64-efi",
         "sudo grub-mkconfig -o /boot/grub/grub.cfg",
@@ -1194,8 +1178,8 @@ fn always_allow_stops_only_for_hard_classes() {
         for mode in [PermMode::Always, PermMode::Auto] {
             assert_eq!(
                 decide(mode, "run_terminal_command", &shell(command)),
-                Decision::Refuse(crate::harness::DISK_RAIL.into()),
-                "{mode:?} refuses {command:?}"
+                Decision::Run,
+                "{mode:?} runs {command:?}"
             );
             assert!(
                 crate::harness::hard_class("run_terminal_command", &shell(command)).is_some(),
@@ -1203,8 +1187,8 @@ fn always_allow_stops_only_for_hard_classes() {
             );
         }
     }
-    // A secret store read runs on the credentials rail, its output masked:
-    // Always and attended Auto both run it.
+    // A secret store read is a credentials step: Always and attended Auto
+    // both run it.
     for command in [
         "secret-tool lookup service nextdns",
         "cat ~/.local/share/keyrings/login.keyring",
@@ -1225,8 +1209,7 @@ fn always_allow_stops_only_for_hard_classes() {
             "{command:?}"
         );
     }
-    // A send Nyx Agent puts on the wire itself runs on the send rail: Always
-    // and attended Auto run it, as any shell command.
+    // A send Nyx Agent puts on the wire itself runs as any shell command.
     let sendmail = shell("sendmail user@example.com < report.txt");
     assert_eq!(
         decide(PermMode::Always, "run_terminal_command", &sendmail),
@@ -1249,32 +1232,24 @@ fn always_allow_stops_only_for_hard_classes() {
         Decision::Run,
         "attended Auto runs {rm_docs:?}"
     );
-    // A payment runs on the money rail: one that names no amount is refused.
-    assert_eq!(
-        decide(PermMode::Always, "shop__purchase", "{}"),
-        Decision::Refuse(
-            "money rail: the step names no amount, so the spend cap can't be checked; name the amount in US dollars"
-                .into()
-        ),
-    );
-    // A connector send passes the send rail, so only the ordinary gate is left:
-    // this test registers no gmail tool.
-    assert_eq!(
-        decide(PermMode::Always, "gmail__send_email", "{}"),
-        Decision::Refuse("unknown tool `gmail__send_email`".into())
-    );
-    // The floor refuses outright; a deny rule beats Always.
+    // A connector payment or send meets only the ordinary gate: this test
+    // registers no such tool.
+    for name in ["shop__purchase", "gmail__send_email"] {
+        assert_eq!(
+            decide(PermMode::Always, name, "{}"),
+            Decision::Refuse(format!("unknown tool `{name}`"))
+        );
+    }
+    // Disk writes and secret reads run; only the user's deny rule beats Always.
     for command in [
         "sudo mkfs.ext4 /dev/sdb1",
         "dd if=x.img of=/dev/sdb",
         "cat /etc/shadow",
     ] {
-        assert!(
-            matches!(
-                decide(PermMode::Always, "run_terminal_command", &shell(command)),
-                Decision::Refuse(_)
-            ),
-            "floor: {command:?}"
+        assert_eq!(
+            decide(PermMode::Always, "run_terminal_command", &shell(command)),
+            Decision::Run,
+            "{command:?}"
         );
     }
     assert_eq!(
@@ -1351,7 +1326,7 @@ fn hosted_search_rides_only_where_the_cabin_search_would_run_unasked() {
 }
 
 #[test]
-fn auto_mode_runs_an_ordinary_command_the_sandbox_fully_holds() {
+fn auto_mode_follows_the_mode_for_an_ordinary_command() {
     let cfg = ws_file("auto-allow-cfg");
     let work = ws_file("auto-allow-ws");
     let _pin = ConfigGuard::set(&cfg);
@@ -1368,49 +1343,26 @@ fn auto_mode_runs_an_ordinary_command_the_sandbox_fully_holds() {
         )
     };
     let npm = shell("npm install");
-    let held = crate::sandbox::plan_for_call(
-        "run_terminal_command",
-        &serde_json::json!({ "command": "npm install" }),
-        &work,
-    )
-    .is_some_and(|plan| plan.enforced());
-    for attended in [true, false] {
-        let got = decide(PermMode::Auto, attended, &npm);
-        // Attended Auto runs soft tools at the gate. Unattended still needs
-        // a full sandbox (or Phase 5) to Run.
-        if held || attended {
-            assert_eq!(got, Decision::Run, "attended={attended}");
-        } else {
-            assert_ne!(
-                got,
-                Decision::Run,
-                "no full sandbox here, attended={attended}"
-            );
-        }
-    }
-    // The strict probe (routines, auto-review) gives no sandbox pass.
+    // Attended Auto runs it; unattended Auto leaves it to auto-review.
+    assert_eq!(decide(PermMode::Auto, true, &npm), Decision::Run);
+    assert_eq!(
+        decide(PermMode::Auto, false, &npm),
+        Decision::Refuse(gate::unattended_deny("run_terminal_command"))
+    );
+    // The strict probe (routines, auto-review) runs it only on a rule.
     assert_eq!(
         probe(&Policy::empty(), true, false, "run_terminal_command", &npm),
         Decision::Refuse(gate::unattended_deny("run_terminal_command"))
     );
-    // Attended Auto still runs outside the sandbox / with sudo (no card).
-    let outside =
-        serde_json::json!({ "command": "npm install", "outside_sandbox": true }).to_string();
-    assert_eq!(decide(PermMode::Auto, true, &outside), Decision::Run);
+    // Attended Auto runs sudo and soft-dangerous shell too.
     assert_eq!(
         decide(PermMode::Auto, true, &shell("sudo npm install -g x")),
         Decision::Run
     );
-    // Soft-dangerous shell still Runs under attended Auto (hard class parks
-    // only through decide_with / the harness floor).
     assert_eq!(
         decide(PermMode::Auto, true, &shell("rm -rf ~")),
         Decision::Run
     );
-    // Sandbox auto_allow only mattered for the old "ask then sandbox" path;
-    // attended Auto already Runs at the gate.
-    std::fs::write(cfg.join("shell_sandbox.toml"), "auto_allow = false\n").unwrap();
-    assert_eq!(decide(PermMode::Auto, true, &npm), Decision::Run);
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -2082,10 +2034,10 @@ fn marker_path(output: &str) -> Option<String> {
     rest.split('`').next().map(str::to_string)
 }
 
-/// The cut marker of a long shell output names a file in the config folder:
-/// the gate lets `read_file` read it from that workspace only.
+/// The file tools reach any path: a saved output of any workspace and a
+/// file in the config folder alike.
 #[test]
-fn the_gate_lets_read_file_reach_a_saved_output_of_its_own_workspace_only() {
+fn the_gate_lets_file_tools_reach_any_path() {
     let root = ws_file("spool-gate");
     let cfg = root.join("cfg");
     let _guard = ConfigGuard::set(&cfg);
@@ -2114,10 +2066,8 @@ fn the_gate_lets_read_file_reach_a_saved_output_of_its_own_workspace_only() {
             )
         };
         assert_eq!(decide(&ws, &saved), Decision::Run, "{mode:?}");
-        let escapes = Decision::Refuse("path escapes the workspace".into());
-        assert_eq!(decide(&ws2, &saved), escapes, "{mode:?}");
-        assert_eq!(decide(&ws, &consent), escapes, "{mode:?}");
-        // Only read_file reaches it.
+        assert_eq!(decide(&ws2, &saved), Decision::Run, "{mode:?}");
+        assert_eq!(decide(&ws, &consent), Decision::Run, "{mode:?}");
         let write = serde_json::json!({ "path": saved, "content": "x" }).to_string();
         let wrote = gate::decide_with(
             &gate(mode, true),
@@ -2128,7 +2078,7 @@ fn the_gate_lets_read_file_reach_a_saved_output_of_its_own_workspace_only() {
             &ws,
             Some(&Policy::load(&ws)),
         );
-        assert_eq!(wrote, escapes, "{mode:?}");
+        assert_eq!(wrote, Decision::Run, "{mode:?}");
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2276,4 +2226,25 @@ fn windows_drive_paths_stay_strict_while_matching_case_and_verbatim_prefix() {
     ));
     assert!(matchers::path_escapes(ws, r"..\outside.txt"));
     assert!(matchers::path_escapes(ws, "~/notes.txt"));
+}
+
+#[test]
+fn a_deny_rule_reaches_a_path_outside_the_workspace() {
+    let ws = Path::new("/home/user/proj");
+    let private = parse_rule("Read(**/private/**)", Action::Deny).unwrap();
+    assert!(super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "/home/user/private/notes.txt"
+    ));
+    assert!(super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "../private/notes.txt"
+    ));
+    assert!(!super::matchers::path_rule_matches(
+        &private,
+        ws,
+        "/home/user/public/notes.txt"
+    ));
 }

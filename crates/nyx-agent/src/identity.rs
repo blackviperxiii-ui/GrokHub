@@ -347,53 +347,58 @@ mod tests {
     }
 
     #[test]
-    fn identity_read_p50_stays_within_ten_percent_or_the_noise_floor() {
+    fn identity_read_stays_within_ten_percent_or_the_noise_floor() {
         let (full, _guard) = temp_cfg("lat-full");
-        let empty = full
+        // The baseline is a small identity, not an empty one, so both sides
+        // open the same files and only the amount read differs. An empty dir
+        // skipped every file open, which alone costs milliseconds on Windows.
+        let small = full
             .parent()
             .unwrap()
-            .join(format!("gh-id-lat-empty-{}", std::process::id()));
-        fs::create_dir_all(&empty).unwrap();
-        fs::write(full.join("app.json"), "{}\n").unwrap();
+            .join(format!("gh-id-lat-small-{}", std::process::id()));
+        fs::create_dir_all(small.join("memory")).unwrap();
+        for dir in [&full, &small] {
+            fs::write(dir.join("app.json"), "{}\n").unwrap();
+        }
         fs::write(full.join("memory").join("SOUL.md"), "S".repeat(8_000)).unwrap();
         fs::write(
             full.join("memory").join("USER.md"),
             format!("keeps a chart\n{}", "U".repeat(8_000)),
         )
         .unwrap();
+        fs::write(small.join("memory").join("SOUL.md"), "S".repeat(40)).unwrap();
+        fs::write(small.join("memory").join("USER.md"), "keeps a chart\n").unwrap();
         let grown_check = identity_blocks(&full);
-        let base_check = identity_blocks(&empty);
+        let base_check = identity_blocks(&small);
         assert!(grown_check.contains("<soul>"), "{grown_check}");
-        assert!(base_check.is_empty(), "{base_check}");
+        assert!(base_check.contains("<soul>"), "{base_check}");
+        assert!(grown_check.len() > base_check.len());
         const SAMPLES: usize = 31;
-        let mut base = Vec::with_capacity(SAMPLES);
-        let mut grown = Vec::with_capacity(SAMPLES);
+        let mut base_ms = f64::INFINITY;
+        let mut grown_ms = f64::INFINITY;
+        // The fastest of many runs is the read itself; slower runs are the
+        // machine doing something else.
         for _ in 0..SAMPLES {
             let start = std::time::Instant::now();
-            std::hint::black_box(identity_blocks(&empty));
-            base.push(start.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(identity_blocks(&small));
+            base_ms = base_ms.min(start.elapsed().as_secs_f64() * 1000.0);
             let start = std::time::Instant::now();
             std::hint::black_box(identity_blocks(&full));
-            grown.push(start.elapsed().as_secs_f64() * 1000.0);
+            grown_ms = grown_ms.min(start.elapsed().as_secs_f64() * 1000.0);
         }
-        base.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        grown.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let base_ms = base[SAMPLES / 2];
-        let grown_ms = grown[SAMPLES / 2];
+        let _ = fs::remove_dir_all(&small);
         let ratio = if base_ms == 0.0 {
             1.0
         } else {
             grown_ms / base_ms
         };
         let gap = grown_ms - base_ms;
-        // Empty-dir baseline does almost no IO, so the +10% ratio is meaningless
-        // there. Accept a small absolute gap (Windows CI saw ~2.3 ms).
         assert!(
             ratio <= 1.10 || gap <= 5.0,
-            "p50 {grown_ms:.3} ms vs {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms"
+            "fastest {grown_ms:.3} ms vs {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms"
         );
         println!(
-            "identity_latency p50 {grown_ms:.3} ms vs baseline {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms samples {SAMPLES}"
+            "identity_latency fastest {grown_ms:.3} ms vs baseline {base_ms:.3} ms ratio {ratio:.3} gap {gap:.3} ms samples {SAMPLES}"
         );
     }
     #[test]

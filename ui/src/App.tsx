@@ -1,6 +1,8 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { viewingReply, shouldNotifyReplyFinished } from "./features/chat/replyNotifications";
+import { Activity, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
+import { openProjectPicker } from "./features/projects/ProjectChip";
 import { keyLabel } from "./features/rail/keyLabel";
 import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
@@ -15,6 +17,7 @@ import {
   listChats,
   onAutomationRan,
   onChatEvent,
+  setViewedChat,
   onCompanionEvent,
   onHalt,
   onLocalEngineEvent,
@@ -128,9 +131,6 @@ const Fleet = retryableLazy(VIEW_LOADERS.fleet);
 const History = retryableLazy(VIEW_LOADERS.history);
 const Home = retryableLazy(VIEW_LOADERS.home);
 const Journal = retryableLazy(VIEW_LOADERS.journal);
-const Meetings = retryableLazy(VIEW_LOADERS.meetings);
-const Code = retryableLazy(VIEW_LOADERS.code);
-const CommandBox = retryableLazy(VIEW_LOADERS.command);
 const Library = retryableLazy(VIEW_LOADERS.library);
 const Memory = retryableLazy(VIEW_LOADERS.memory);
 const Mods = retryableLazy(VIEW_LOADERS.mods);
@@ -191,7 +191,6 @@ export function App() {
   const view = nav.view;
   const before = nav.before;
   const setView = useCallback((next: View) => {
-    if (next === "code") markCodeTabOpened();
     setNav((now) => {
       const opened = now.opened.has(next) ? now.opened : new Set(now.opened).add(next);
       const nextBefore = next !== "settings" ? next : now.before;
@@ -257,8 +256,6 @@ export function App() {
     typeof Notification !== "undefined" ? Notification.permission : "denied",
   );
   const [open, setOpen] = useState<{ id: string; n: number }>();
-  /** Open a Code project session in the agent window (not Hangout Chat). */
-  const [codeOpen, setCodeOpen] = useState<{ id: string; n: number }>();
   /** The chat History deleted last, and every chat it has deleted: Delete all
    * reports its chats in one tick, so one id would lose all but the last. */
   const [deleted, setDeleted] = useState<{ id: string; ids: string[]; n: number }>();
@@ -283,16 +280,7 @@ export function App() {
   const busy = Object.values(activity).some((item) => item.status === "running" || item.status === "waiting");
   // The open chat for the Agents page: the conversation the window last heard from.
   const [openChat, setOpenChat] = useState<string>();
-  // The conversation each pane has open: the Chat tab's, and the Code tab's
-  // agent window's. They are independent — New Chat must not reset Code,
-  // and New Session must not reset Chat (Order 0.116).
   const [chatSession, setChatSession] = useState<string>();
-  const [agentSession, setAgentSession] = useState<string>();
-  const agentNow = useRef<string>(undefined);
-  const onAgentSession = useCallback((id: string) => {
-    agentNow.current = id;
-    setAgentSession(id);
-  }, []);
   // Settings → Behavior → Dockable panels: off, the pages render as they
   // always have; on (desktop shell only), they sit in the dock's panes.
   const [dockPanels, setDockPanels] = useState(false);
@@ -303,15 +291,25 @@ export function App() {
   const syncedDockLayout = dockOn
     ? focusPage(cleanLayout(dockLayout, dockableViews(caps)), nav.dockView)
     : dockLayout;
+  // A dock pane can show Chat without holding the focused tab; a full-page
+  // non-dockable view hides the whole dock. The last event is not the viewed chat.
+  const chatShown = dockOn
+    ? isDockable(view) && syncedDockLayout.panes.some((pane) => pane.tabs[pane.active] === "chat")
+    : view === "chat";
+  const viewedChat = chatShown ? chatSession : undefined;
+  const viewedChatRef = useRef<string | undefined>(undefined);
+  const remoteRef = useRef(Boolean(caps.remote));
+  useLayoutEffect(() => {
+    viewedChatRef.current = viewedChat;
+    remoteRef.current = Boolean(caps.remote);
+    if (inShell() && !caps.remote) void setViewedChat(viewedChat ?? null).catch(() => {});
+  }, [viewedChat, caps.remote]);
   const opened = (() => {
     if (!dockOn) return nav.opened;
     const tabs = syncedDockLayout.panes.flatMap((pane) => pane.tabs) as View[];
     if (tabs.every((tab) => nav.opened.has(tab))) return nav.opened;
     return new Set([...nav.opened, ...tabs]);
   })();
-  useEffect(() => {
-    if (opened.has("code") && !caps.remote) markCodeTabOpened();
-  }, [opened, caps.remote]);
   // A screen recording or an audio check is running: the bar holding its
   // clock and Stop stays on screen in a narrow window too.
   const [recLive, setRecLive] = useState(false);
@@ -450,18 +448,15 @@ export function App() {
     let stop: (() => void) | undefined;
     let dropped = false;
     void onChatEvent((envelope) => {
-      // The agent window's session has its own Tasks panel on the Code tab.
-      if (envelope.conversationId.split("~side-")[0] !== agentNow.current) setOpenChat(envelope.conversationId);
-      // While the window is in the background, what a reply did lands in the
-      // bell too, so it is there on return (the OS notification is the echo).
-      if (!document.hasFocus()) {
-        const { event } = envelope;
-        const id = envelope.conversationId;
-        if (event.kind === "done" && event.stop !== "halted" && event.stop !== "cancelled")
-          notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
-        else if (event.kind === "error")
-          notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
-      }
+      setOpenChat(envelope.conversationId);
+      const { event, conversationId: id } = envelope;
+      const focused = document.hasFocus() && !document.hidden;
+      // Remote clients receive completion alerts over their dedicated stream.
+      // A local bell is for real work that finished while the chat was not visible.
+      if (!remoteRef.current && shouldNotifyReplyFinished(event, focused, viewedChatRef.current, id))
+        notifyChat("success", id, (name) => `Reply finished in ${name}`, "Open chat");
+      else if (!focused && event.kind === "error")
+        notifyChat("error", id, (name) => `Reply failed in ${name}: ${event.message}`, "Open chat");
       setActivity((now) => {
         const key = `chat:${envelope.conversationId}`;
         const next = chatActivity(now[key], envelope, Date.now());
@@ -629,6 +624,9 @@ export function App() {
     let stop: (() => void) | undefined;
     void onRemoteAlert((alert: RemoteAlert) => {
       if (dropped) return;
+      if (alert.kind === "run_done" && alert.conversationId &&
+          viewingReply(document.hasFocus() && !document.hidden, viewedChatRef.current, alert.conversationId))
+        return;
       const action = alert.conversationId
         ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
         : undefined;
@@ -763,38 +761,22 @@ export function App() {
   // The palette's commands this shell can run; the others have no row yet.
   const runners: CommandRunners = {
     "new-chat": newChat,
+    code: () => {
+      markCodeTabOpened();
+      setView("chat");
+      openProjectPicker();
+    },
     halt,
     "sign-in": () => run({ kind: "settings", section: "account" }),
     shortcuts: () => setSheet(true),
   };
 
-  /** A saved chat, opened in Chat as History opens one. Code project
-   * sessions open in the Editor agent window instead. The web app has no
+  /** A saved chat, opened in Chat as History opens one. The web app has no
    * History, so there it switches to the browser's own chat. */
   function openSaved(id: string) {
-    // The agent window has it open: it shows there, cards and all.
-    if (id === agentSession && opened.has("code")) {
-      setView("code");
-      return;
-    }
-    const openInChat = () => {
-      if (caps.remote) setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: id }));
-      else setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
-      setView("chat");
-    };
-    // Project-bound sessions stay out of Hangout Chat (and its pop-out panes).
-    listChats().then(
-      (rows) => {
-        const row = rows.find((r) => r.id === id);
-        if (row?.project && !row.main && !caps.remote) {
-          setCodeOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
-          setView("code");
-          return;
-        }
-        openInChat();
-      },
-      () => openInChat(),
-    );
+    if (caps.remote) setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: id }));
+    else setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
+    setView("chat");
   }
 
   function run(action: PaletteAction) {
@@ -927,7 +909,11 @@ export function App() {
               onOpen={openView}
               onOpenChat={openSaved}
               onAsk={ask}
-              onSettings={(section) => run({ kind: "settings", section })}
+              onAskNow={askNow}
+              onSettings={(section, failure) => {
+                if (failure) notify("error", failure, undefined, "Home");
+                run({ kind: "settings", section });
+              }}
               onOpenChannels={() => {
                 setChannelsFocus((n) => n + 1);
                 openView("connectors");
@@ -979,29 +965,6 @@ export function App() {
             />
           </Page>
         ) : null;
-      case "code":
-        // Code hides its own pages: its agent window stays mounted like Chat.
-        return opened.has("code") && !caps.remote ? (
-          <PageBoundary key="code" shown={shown}>
-            <Code
-              shown={shown}
-              onOpenSettings={() => setView("settings")}
-              onSignIn={() => run({ kind: "settings", section: "account" })}
-              onOpenView={openView}
-              onOpenPalette={() => setPalette("all")}
-              grokSignIn={Boolean(caps.grokSignIn)}
-              onSession={onAgentSession}
-              deleted={deleted}
-              open={codeOpen}
-            />
-          </PageBoundary>
-        ) : null;
-      case "command":
-        return opened.has("command") && !caps.remote ? (
-          <Page key="command" shown={shown}>
-            <CommandBox onRun={askNow} />
-          </Page>
-        ) : null;
       case "journal":
         return opened.has("journal") && !caps.remote ? (
           <Page key="journal" shown={shown}>
@@ -1010,6 +973,7 @@ export function App() {
                 setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, conversationId }));
                 setView("chat");
               }}
+              onOpenChat={openSaved}
             />
           </Page>
         ) : null;
@@ -1019,18 +983,11 @@ export function App() {
             <Team shown={shown} />
           </Page>
         ) : null;
-      case "meetings":
-        return opened.has("meetings") && !caps.remote ? (
-          <Page key="meetings" shown={shown}>
-            <Meetings />
-          </Page>
-        ) : null;
       case "history":
         return opened.has("history") && !caps.remote ? (
           <Page key="history" shown={shown}>
             <History
               onOpen={openSaved}
-              onOpenCode={() => setView("code")}
               onDeleted={(id) =>
                 setDeleted((now) => ({ id, ids: [...(now?.ids ?? []), id], n: (now?.n ?? 0) + 1 }))
               }

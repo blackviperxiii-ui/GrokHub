@@ -6,6 +6,7 @@ import {
   setBotDesktop,
   type BotDesktop as Shape,
 } from "./botDesktopApi";
+import { errorText } from "./errorText";
 import { PRODUCT_NAME } from "./brand";
 import { startPoll } from "./features/poll/startPoll";
 import { Toggle } from "./Toggle";
@@ -19,12 +20,33 @@ export function BotDesktop() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [loadError, setLoadError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
-    getBotDesktop().then(setShown, () => setShown(null));
-  }, []);
+    let current = true;
+    getBotDesktop().then(
+      (next) => { if (current) setShown(next); },
+      () => { if (current) setLoadError(true); },
+    );
+    return () => { current = false; };
+  }, [attempt]);
 
   const running = Boolean(shown?.on && shown.display);
   const frame = usePreview(running);
+
+  if (loadError) {
+    return (
+      <div className="settings-group" role="group" aria-label="Bot Desktop">
+        <h2>Bot Desktop</h2>
+        <p className="note warn" role="alert">Couldn't read Bot Desktop settings.</p>
+        <button type="button" onClick={() => {
+          setLoadError(false);
+          setAttempt((n) => n + 1);
+        }}>Try again</button>
+      </div>
+    );
+  }
 
   if (!shown?.supported) return null;
 
@@ -34,7 +56,7 @@ export function BotDesktop() {
     try {
       setShown(await setBotDesktop(on));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

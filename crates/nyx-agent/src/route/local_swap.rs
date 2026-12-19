@@ -10,7 +10,8 @@
 //! model never makes a reply wait: the reply starts on the model that runs,
 //! and the bigger one loads once the chat goes quiet. Only one model runs at
 //! a time, because two models on one memory bus lose more than a third of
-//! their speed.
+//! their speed. The one exception is [`super::local_pair`]'s worker, a small
+//! model for helper steps that loads beside this one and takes turns with it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +64,7 @@ impl RefLatch {
 thread_local! {
     static CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NON_CODING_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEEP_PICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn latch_set(slot: &'static std::thread::LocalKey<std::cell::Cell<usize>>, on: bool) {
@@ -179,6 +181,33 @@ impl Drop for NonCodingOnlyGuard {
     fn drop(&mut self) {
         if self.0 {
             latch_release(&NON_CODING_ONLY);
+        }
+    }
+}
+
+/// When armed, a light chat stays on the loaded home pick. Live routing no
+/// longer arms this: start-light may step a heavy home down to the small
+/// warm model. Tests still cover the latch.
+pub fn keep_pick() -> bool {
+    latch_get(&KEEP_PICK)
+}
+
+/// Holds [`keep_pick`] for the turn; cleared when dropped.
+pub struct KeepPickGuard(bool);
+
+impl KeepPickGuard {
+    pub fn arm(on: bool) -> Self {
+        if on {
+            latch_arm(&KEEP_PICK);
+        }
+        Self(on)
+    }
+}
+
+impl Drop for KeepPickGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            latch_release(&KEEP_PICK);
         }
     }
 }
@@ -334,6 +363,11 @@ pub const BEST_MARGIN: u8 = 8;
 /// that flips back and forth doesn't reload the model each time.
 pub const SWAP_COOLDOWN_SECS: u64 = 120;
 
+/// A swap's lead on the task's score grows by one point for each second the
+/// new model is expected to take to load ([`Now::load_ms_per_gb`]): a big
+/// file has to be clearly better to be worth the wait.
+pub const LOAD_MS_PER_POINT: u64 = 1_000;
+
 /// What the idle timer needs to know to step a warm model back down.
 pub struct SwapBack<'a> {
     pub running: &'a Path,
@@ -442,6 +476,10 @@ pub struct Now<'a> {
     pub start: Option<Start>,
     /// Seconds since the local model last answered anything.
     pub secs_since_use: u64,
+    /// The last load this computer measured, ms per GB of model file
+    /// ([`super::switch_cost::local_load_rate`]). `None` before any load:
+    /// a swap then only has to beat [`BEST_MARGIN`].
+    pub load_ms_per_gb: Option<u64>,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -519,6 +557,11 @@ fn speed(m: &LocalModel, room: &Room, resident: u64) -> u32 {
     local_scale::est_tok_s(m, need(m), room, resident)
 }
 
+/// `m` would split slowly between the GPU and the CPU once `resident` MB are freed.
+fn slow_split(m: &LocalModel, room: &Room, resident: u64) -> bool {
+    local_scale::slow_split(m, need(m), room, resident)
+}
+
 /// What runs still fits, sized by what it really loaded.
 fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
     let mb = nyx_core::local_draft::pair_mb(running, n.loaded_paired);
@@ -529,6 +572,9 @@ fn still_fits(n: &Now<'_>, running: &LocalModel, room: &Room) -> bool {
 pub fn plan(n: Now<'_>) -> Plan {
     // Background work rides on what is loaded; it never swaps a model.
     if n.need == Need::Background && n.loaded.is_some() {
+        return Plan::Keep;
+    }
+    if keep_pick() && n.loaded == Some((n.home, None)) {
         return Plan::Keep;
     }
     let (target, stand_in) = target(&n);
@@ -804,12 +850,13 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     if n.forced {
         return (home_path, None);
     }
-    // An 18+ turn goes by what the job needs, not by the pick: a pick that
-    // still refuses (a third-party build with no abliterated or Heretic
-    // mark) hands it to the best uncensored model on disk, even with Keep
-    // loaded or Dynamic off. With none on disk the route says so first
+    // An 18+ or refusal-prone turn goes by what the job needs, not by the
+    // pick: a home that is not in the dedicated uncensored catalog subset
+    // hands it to the best dedicated model on disk, even with Keep loaded
+    // or Dynamic off. With none dedicated, any abliterated build is the
+    // fallback. With none on disk the route says so first
     // (`super::adult::no_local_notice`).
-    if n.task == Some(TaskKind::Adult) && (!uncensored(n.home) || !path_allowed(n.home)) {
+    if n.task == Some(TaskKind::Adult) && (!dedicated_uncensored(n.home) || !path_allowed(n.home)) {
         if let Some(p) = best_uncensored(n) {
             return (p, Some(StandIn::BestFor(TaskKind::Adult)));
         }
@@ -886,9 +933,14 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
         }
         // A pick that doesn't fit with its drafter gives way to the largest
         // smaller model that fits with its own (or alone, without one).
+        // Under Dynamic, so does a pick that would split slowly between the
+        // GPU and the CPU: the step-down stays on the GPU too. A pinned pick
+        // (Dynamic off) keeps its split and gets a warning instead.
         // A heavy skill without LocalAnyway never takes that silent step-down.
         // Code local-only only steps to another coding-tagged model.
-        if !fits(home, &room, resident, 0) {
+        let fits_home = fits(home, &room, resident, 0);
+        let slow = auto && n.dynamic && slow_split(home, &room, resident);
+        if !fits_home || (slow && !heavy_no_downgrade()) {
             if heavy_no_downgrade() {
                 return (home_path, Some(StandIn::Tight));
             }
@@ -897,11 +949,12 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .iter()
                 .filter(|(m, p)| m.run_mb < home.run_mb && coding_ok(m) && !n.refused.contains(p))
                 .filter(|(m, _)| fits(m, &room, resident, 0))
+                .filter(|(m, _)| !slow || !slow_split(m, &room, resident))
                 .max_by_key(|(m, _)| m.run_mb);
             if let Some((_, p)) = fitting {
                 return (p.clone(), Some(StandIn::Tight));
             }
-            if coding_only() {
+            if coding_only() && !fits_home {
                 return (home_path, Some(StandIn::Tight));
             }
         }
@@ -1119,6 +1172,10 @@ pub enum AskOutcome {
 /// the model: their own line says why.
 pub fn ask_outcome(n: &Now<'_>) -> Option<AskOutcome> {
     let (tier, source) = n.chat?;
+    // The turn stays on the loaded pick (see `plan`): no tier line claims a switch.
+    if keep_pick() && n.loaded == Some((n.home, None)) {
+        return None;
+    }
     if n.forced {
         return Some(AskOutcome::Refused(tier, Refused::Forced));
     }
@@ -1168,7 +1225,7 @@ fn may_run(
                 && fits(m, room, resident, local_scale::HEADROOM_MB)
                 && speed(m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
         }
-        Some(room) => fits(m, room, resident, 0),
+        Some(room) => fits(m, room, resident, 0) && !slow_split(m, room, resident),
         None => m.run_mb <= home.run_mb,
     }
 }
@@ -1200,7 +1257,11 @@ fn best_for(
                 .then(b.run_mb.cmp(&a.run_mb))
         })?;
     let best_score = task_score(n, best, kind);
-    if best_score < home_score.saturating_add(BEST_MARGIN) {
+    let swap = n
+        .loaded
+        .is_some_and(|(running, _)| running != best_path.as_path());
+    let wait = if swap { load_points(n, best) } else { 0 };
+    if best_score < home_score.saturating_add(BEST_MARGIN).saturating_add(wait) {
         return None;
     }
     if let Some((running, why)) = n.loaded {
@@ -1214,6 +1275,15 @@ fn best_for(
         }
     }
     Some((best_path.clone(), Some(StandIn::BestFor(kind))))
+}
+
+/// The points a swap to `m` has to add to its lead: one per second of its
+/// estimated load ([`LOAD_MS_PER_POINT`]).
+fn load_points(n: &Now<'_>, m: &LocalModel) -> u8 {
+    n.load_ms_per_gb.map_or(0, |rate| {
+        let secs = super::switch_cost::est_load_ms(m.download_mb, rate) / LOAD_MS_PER_POINT;
+        u8::try_from(secs).unwrap_or(u8::MAX)
+    })
 }
 
 /// The model to start when `failed` ran out of memory: the largest chat model
@@ -1262,6 +1332,15 @@ pub fn uncensored(file: &Path) -> bool {
         .is_some_and(local_setup::file_is_uncensored)
 }
 
+/// Catalog row tagged for the dedicated uncensored route, or a third-party
+/// file whose name carries an uncensored mark.
+pub fn dedicated_uncensored(file: &Path) -> bool {
+    match catalog_for(file) {
+        Some(m) => m.uncensored,
+        None => uncensored(file),
+    }
+}
+
 /// The uncensored chat model on disk best at 18+ chat: one that fits the
 /// room now when the room is known, else any; on a tie the lighter one.
 fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
@@ -1276,19 +1355,39 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
             .as_ref()
             .is_none_or(|room| fits(m, room, resident, 0))
     };
-    let pick = |only_fitting: bool| {
+    let pick = |dedicated_only: bool, only_fitting: bool| {
         n.on_disk
             .iter()
-            .filter(|(m, p)| m.uncensored() && coding_ok(m) && !n.refused.contains(p))
+            .filter(|(m, p)| {
+                let ok = if dedicated_only {
+                    m.uncensored
+                } else {
+                    m.uncensored()
+                };
+                ok && coding_ok(m) && !n.refused.contains(p)
+            })
             .filter(|(m, _)| !only_fitting || fits_now(m))
             .max_by(|(a, _), (b, _)| {
-                local_skills::skill(a, TaskKind::Adult)
-                    .cmp(&local_skills::skill(b, TaskKind::Adult))
+                a.uncensored
+                    .cmp(&b.uncensored)
+                    .then(
+                        local_skills::skill(a, TaskKind::Adult)
+                            .cmp(&local_skills::skill(b, TaskKind::Adult)),
+                    )
                     .then(b.run_mb.cmp(&a.run_mb))
             })
             .map(|(_, p)| p.clone())
     };
-    pick(true).or_else(|| pick(false))
+    pick(true, true)
+        .or_else(|| pick(false, true))
+        .or_else(|| {
+            n.loaded
+                .map(|(path, _)| path)
+                .filter(|path| uncensored(path))
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| pick(true, false))
+        .or_else(|| pick(false, false))
 }
 
 /// An 18+ turn has an uncensored chat model to run on: the pick is one, or

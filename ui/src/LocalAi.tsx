@@ -56,7 +56,13 @@ export const ABLITERATED_NOTICE =
   "This build's safety training was removed, so it answers what a stock model would refuse. Check its license before you use it. You are responsible for what you do with it.";
 
 /** A line under the panel: what just happened, or what went wrong. */
-type NoteScope = "running" | "localUse" | "tidy" | "engine" | "draft" | "general";
+type NoteScope =
+  | "running"
+  | "localUse"
+  | "tidy"
+  | "engine"
+  | "draft"
+  | "general";
 
 interface Note {
   text: string;

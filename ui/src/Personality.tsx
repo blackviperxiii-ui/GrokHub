@@ -461,7 +461,7 @@ export function Personality() {
                     </span>
                   )}
                 </div>
-                <p className="card-detail-line">{p.description}</p>
+                <p className="card-detail-line plain">{p.description}</p>
                 {p.sample && (
                   <p className="card-detail-line sample">“{p.sample}”</p>
                 )}

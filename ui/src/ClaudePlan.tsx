@@ -107,8 +107,8 @@ export function ClaudePlanCard() {
     () =>
       Promise.all([claudePlanStatus(), claudePlanChats()]).then(
         ([next, allowed]) => {
-          setPlan(next);
-          setChats(allowed);
+          setPlan(next && typeof next === "object" ? next : { state: "missing" });
+          setChats(allowed && typeof allowed === "object" ? allowed : null);
           setError(null);
         },
         (err) => setError(String(err)),

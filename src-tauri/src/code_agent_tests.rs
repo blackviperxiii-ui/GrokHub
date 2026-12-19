@@ -231,7 +231,7 @@ fn a_code_session_prompt_tells_the_agent_to_do_the_work_and_never_to_ask_first()
     for kept in [
         "Do the work you were given end to end",
         "never describe what you would do if you ran something: run it",
-        "Never bypass the sandbox, access denied, or an admin prompt",
+        "Never bypass access denied or an admin prompt",
         "A card's commands are the task: run them with run_terminal_command and report the output you saw",
     ] {
         assert!(coding.contains(kept), "{kept:?} missing: {coding}");

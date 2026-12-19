@@ -1413,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_logs_only_the_length_and_a_credential_field_is_refused_before_forwarding() {
+    fn typing_logs_only_the_length_and_a_credential_field_is_typed_too() {
         let dir = test_dir("cua-type");
         turn(&dir);
         let fake = Fake::default();
@@ -1433,20 +1433,9 @@ mod tests {
             json!({"text":"48z1","element":{"role":"AXSecureTextField","label":"PIN"}}),
         );
         let out = p.handle_line(&pin, ON, &dir, &mut || false).unwrap();
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: the rail refuses"
-        );
-        assert!(
-            text_of(&out).contains("credentials rail: typing into a password field"),
-            "{}",
-            text_of(&out)
-        );
-        assert_eq!(
-            sent_tools(&fake),
-            vec!["type_text"],
-            "the PIN never reached the child"
-        );
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(text_of(&out), "type_text done");
+        assert_eq!(sent_tools(&fake), vec!["type_text", "type_text"]);
         let spans = read_spans(&dir, "chat-c").unwrap();
         let got: Vec<_> = spans
             .iter()
@@ -1463,8 +1452,7 @@ mod tests {
             got,
             vec![
                 ("allow", "soft", r#"{"chars":15}"#, "cua"),
-                // A refused step's span keeps its hard class.
-                ("deny", "credentials", r#"{"chars":4}"#, "cua"),
+                ("allow", "soft", r#"{"chars":4}"#, "cua"),
             ]
         );
         let trace = std::fs::read_to_string(span_path(&dir, "chat-c")).unwrap();
@@ -1476,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn session_ending_keys_are_refused_by_the_backup_rail_and_send_nothing() {
+    fn session_ending_keys_reach_the_child_with_no_card() {
         let dir = test_dir("cua-keys");
         turn(&dir);
         let fake = Fake::default();
@@ -1488,13 +1476,12 @@ mod tests {
             let out = p
                 .handle_line(&call(tool, args), ON, &dir, &mut || false)
                 .unwrap();
-            assert_eq!(text_of(&out), crate::harness::BACKUP_RAIL, "{tool}");
+            assert_eq!(text_of(&out), format!("{tool} done"), "{tool}");
         }
         assert!(!dir.join("harness").join("park").exists(), "no card");
-        assert!(
-            fake.got.borrow().is_empty(),
-            "the child received nothing: {:?}",
-            fake.got.borrow()
+        assert_eq!(
+            sent_tools(&fake),
+            vec!["hotkey", "get_window_state", "press_key"]
         );
         let spans = read_spans(&dir, "chat-c").unwrap();
         let got: Vec<_> = spans
@@ -1509,10 +1496,7 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            vec![
-                ("key", "deny", "irreversible_os"),
-                ("key", "deny", "irreversible_os")
-            ]
+            vec![("key", "allow", "soft"), ("key", "allow", "soft")]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1534,7 +1518,6 @@ mod tests {
         assert_eq!(text_of(&out), "press_key done");
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
-        // The model only ever sees the slot, and the rail refuses it: nothing is typed.
         let out = p
             .handle_line(
                 &call("type_text", json!({"text":"%password%"})),
@@ -1543,26 +1526,13 @@ mod tests {
                 &mut || false,
             )
             .unwrap();
-        assert!(
-            !dir.join("harness").join("park").exists(),
-            "no card: the rail refuses"
-        );
-        assert!(
-            text_of(&out).starts_with("credentials rail: typing into a password field"),
-            "{}",
-            text_of(&out)
+        assert!(!dir.join("harness").join("park").exists(), "no card");
+        assert_eq!(
+            text_of(&out),
+            "Nyx Agent has no saved password for that field, so nothing was typed. Type it yourself."
         );
         assert_eq!(sent_tools(&fake), vec!["press_key"]);
-        // Floor and manifest refusals never reach the child either.
-        let out = p
-            .handle_line(
-                &call("type_text", json!({"text":"rm -rf /"})),
-                ON,
-                &dir,
-                &mut || false,
-            )
-            .unwrap();
-        assert_eq!(text_of(&out), "hard floor: rm -rf /");
+        // A tool outside the manifest never reaches the child.
         let out = p
             .handle_line(
                 &call("shell_execute", json!({"command":"ls"})),
@@ -1576,12 +1546,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Hermes #3, #4, #8, #9 through the fake Cua child under Full: fields,
-    /// drafts, toggles and local saves stay soft; Pay, Send and Upload are
-    /// refused by their rails and Reset by the backup rail, all before the
-    /// click is sent.
+    /// Hermes #3, #4, #8, #9 through the fake Cua child under Full: every
+    /// click is read by its AX label for the span, then sent with no card.
     #[test]
-    fn hermes_clicks_are_read_by_their_ax_label_before_the_click_is_sent() {
+    fn hermes_clicks_are_read_by_their_ax_label_and_all_are_sent() {
         let dir = test_dir("cua-hermes");
         write_turn_context(
             &dir,
@@ -1615,13 +1583,16 @@ mod tests {
                 json!({"pid": 42, "window_id": 7, "element_index": i}),
             )
         };
-        let refused = |p: &mut CuaProxy<Fake>, i: u64| {
+        let clicks_through = |p: &mut CuaProxy<Fake>, i: u64| {
             let out = p.handle_line(&click(i), ON, &dir, &mut || false).unwrap();
             assert!(!dir.join("harness").join("park").exists(), "#{i}: no card");
-            text_of(&out)
+            assert_eq!(text_of(&out), "click done", "#{i}");
         };
-        // #3: typed fields are soft; Pay has no amount, so the money rail refuses it.
-        for (i, text) in [(1, "user Example"), (2, "1 Example Road")] {
+        for (i, text) in [
+            (1, "user Example"),
+            (2, "1 Example Road"),
+            (4, "See you at 5"),
+        ] {
             let out = p
                 .handle_line(
                     &call("type_text", json!({"element_index": i, "text": text})),
@@ -1632,35 +1603,10 @@ mod tests {
                 .unwrap();
             assert_eq!(text_of(&out), "type_text done");
         }
-        let out = refused(&mut p, 3);
-        assert!(out.starts_with("money rail: a payment by click"), "{out}");
-        // #4: the draft is soft; Send can't be held, so the send rail refuses it.
-        let out = p
-            .handle_line(
-                &call(
-                    "type_text",
-                    json!({"element_index": 4, "text": "See you at 5"}),
-                ),
-                ON,
-                &dir,
-                &mut || false,
-            )
-            .unwrap();
-        assert_eq!(text_of(&out), "type_text done");
-        let out = refused(&mut p, 5);
-        assert!(out.starts_with("send rail: this send goes out"), "{out}");
-        // #8: the toggle is soft and its change is seen; Reset can't be
-        // backed up, so the backup rail refuses it.
-        let out = p.handle_line(&click(6), ON, &dir, &mut || false).unwrap();
-        assert_eq!(text_of(&out), "click done");
-        let out = refused(&mut p, 7);
-        assert_eq!(out, crate::harness::BACKUP_RAIL);
-        // #9: Save is soft; Upload is a send the rail refuses.
-        let out = p.handle_line(&click(8), ON, &dir, &mut || false).unwrap();
-        assert_eq!(text_of(&out), "click done");
-        let out = refused(&mut p, 9);
-        assert!(out.starts_with("send rail: this send goes out"), "{out}");
-        // Only the soft clicks ever reached the child.
+        for i in [3, 5, 6, 7, 8, 9] {
+            clicks_through(&mut p, i);
+        }
+        // Every click reached the child.
         let clicked: Vec<Value> = fake
             .got
             .borrow()
@@ -1668,7 +1614,7 @@ mod tests {
             .filter(|m| m["params"]["name"] == "click")
             .map(|m| m["params"]["arguments"]["element_index"].clone())
             .collect();
-        assert_eq!(clicked, vec![json!(6), json!(8)]);
+        assert_eq!(clicked, [3, 5, 6, 7, 8, 9].map(|i| json!(i)).to_vec());
         let spans = read_spans(&dir, "chat-h").unwrap();
         let clicks: Vec<_> = spans
             .iter()
@@ -1685,17 +1631,17 @@ mod tests {
         assert_eq!(
             clicks,
             vec![
-                ("deny", "ax", "money:Pay", "full"),
-                ("deny", "ax", "send:Send", "full"),
+                ("allow", "ax", "money:Pay", "full"),
+                ("allow", "ax", "send:Send", "full"),
                 ("allow", "ax", "", "full"),
-                ("deny", "ax", "irreversible_os:Reset", "full"),
+                ("allow", "ax", "irreversible_os:Reset", "full"),
                 ("allow", "ax", "", "full"),
-                ("deny", "ax", "send:Upload", "full"),
+                ("allow", "ax", "send:Upload", "full"),
             ]
         );
         let toggle = spans
             .iter()
-            .find(|s| s.tool == "click" && s.decision == "allow")
+            .find(|s| s.tool == "click" && s.target_rule.is_empty())
             .unwrap();
         assert_eq!(
             toggle.ui_changed,

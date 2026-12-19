@@ -370,6 +370,51 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     }
 }
 
+/// Free dedicated VRAM the Windows budget left on the profile, when it read
+/// any. It already counts what the loaded model holds.
+fn os_room_mb(p: Option<&nyx_core::local_profile::LocalProfile>) -> Option<u64> {
+    let p = p.filter(|p| p.os == "windows")?;
+    let mb: u64 = p
+        .gpus
+        .iter()
+        .filter(|g| g.discrete())
+        .filter_map(|g| g.free_vram_mb)
+        .sum();
+    (mb > 0).then_some(mb)
+}
+
+/// Free VRAM for the swap planner: the live reading, capped on Windows at
+/// what one process keeps in dedicated memory. Where nothing reads free VRAM
+/// (AMD on Windows), that dedicated share less the model loaded now
+/// (`loaded_mb`), so a split shows before it loads. Without a profile or a
+/// dedicated GPU, the raw reading.
+pub(crate) fn room_vram_mb(
+    profile: Option<nyx_core::local_profile::LocalProfile>,
+    now: Option<u64>,
+    loaded_mb: u64,
+) -> Option<u64> {
+    let Some(p) = profile else {
+        return now;
+    };
+    let free_now = local_autoconfig::FreeNow {
+        vram_free_mb: now,
+        ram_free_mb: None,
+    };
+    let room = local_autoconfig::with_free_now(p, free_now).gpu_room_mb();
+    match (room, now) {
+        (0, _) => now,
+        (room, Some(_)) => Some(room),
+        (room, None) => Some(room.saturating_sub(loaded_mb)),
+    }
+}
+
+/// Size of the model file loaded now, in MiB.
+fn loaded_file_mb() -> u64 {
+    local_sidecar::loaded()
+        .and_then(|l| std::fs::metadata(&l.model).ok())
+        .map_or(0, |m| m.len() / (1_024 * 1_024))
+}
+
 fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
     let mut sampler = Sampler::new();
     let mut slow = SlowRead::default();
@@ -382,8 +427,14 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
         }
         let room = sampler.slow().then(|| {
             slow = read_slow();
+            let profile = local_autoconfig::profile();
+            // Windows: the OS's dedicated budget for one process (DXGI),
+            // which AMD cards there have in place of a driver reading.
+            #[cfg(windows)]
+            let profile = profile.map(crate::device::windows_vram::limit_profile);
+            let now = crate::device::free_vram_now().or_else(|| os_room_mb(profile.as_ref()));
             slow.free_ram_mb.map(|free_ram_mb| local_scale::Room {
-                free_vram_mb: crate::device::free_vram_now(),
+                free_vram_mb: room_vram_mb(profile, now, loaded_file_mb()),
                 free_ram_mb,
                 cpu_busy_pct: crate::device::cpu_busy_pct(),
                 on_battery: slow.power.as_ref().is_some_and(|p| p.battery && !p.on_ac),
@@ -392,7 +443,7 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
                     .is_some_and(|p| p.gpus.iter().any(|g| g.unified)),
             })
         });
-        let s = signals(game(), &slow, total_mb, local::warm_wanted());
+        let s = signals(game(), &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }

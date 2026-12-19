@@ -1,48 +1,18 @@
-//! Router R2b: what Auto may spend on one call (§14.4.5, §14.5).
+//! Router R2b: route availability, latency escalation, and third-party providers (§14.4.5).
 //!
-//! Every candidate route has a cost class (`nyx_core::model_registry::cost_class`).
-//! `included` routes are free to use. A Fast variant (`autonomous_premium`) is
-//! taken on Auto's own only while you wait and speed clearly matters
-//! ([`Latency`]), never for background, automation or proactive work, and it
-//! falls back to the plain model when the week's budget is tight. A `premium` route needs your one-time click: a
-//! grant in the ConsentLedger (`premium:<model>`), which `harness::decide`
-//! asks for as hard class money. `extra_spend` has no path at all.
-//!
-//! The settings are the cabin's (`app.json`, written only from Settings). The
-//! router reads them here and can't change them.
-
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+//! Every connected candidate route (`included`, `premium`, `extra_spend`) is allowed
+//! with no in-app usage limit or spend cap. A Fast variant (`autonomous_premium`) is
+//! taken only while the user waits and speed matters ([`Latency`]), never for background,
+//! automation, or proactive work.
 
 use nyx_core::model_registry::cost_class::CostClass;
 
-use crate::harness::{consent_path, ConsentLedger, Origin};
+use crate::harness::Origin;
 
 /// Steps in one user turn after which a chain counts as latency-bound.
 pub const CHAIN_LATENCY_STEPS: u32 = 8;
 /// A time-boxed task with less than this left is at risk.
 pub const TIME_BOX_RISK_MS: u64 = 5 * 60 * 1000;
-/// The prefix of a premium grant's ledger key.
-pub const PREMIUM_PREFIX: &str = "premium:";
-
-/// Placeholder spend settings (legacy app-side caps and ceilings were removed).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SpendSettings {}
-
-static SETTINGS: Mutex<Option<SpendSettings>> = Mutex::new(None);
-
-/// The cabin sets these on start and whenever Settings changes them.
-pub fn set_spend(s: SpendSettings) {
-    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-}
-
-pub fn spend_settings() -> SpendSettings {
-    SETTINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or_default()
-}
 
 /// The three times speed is worth paying for, as explicit signals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,15 +58,12 @@ impl Latency {
     }
 }
 
-/// What one call may route to (latency/background signals and non-money provider grants).
+/// What one call may route to (latency/background signals and third-party provider grants).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spend {
-    pub settings: SpendSettings,
     pub latency: Latency,
     /// A `background:*` class, or work that automation or a proactive card started.
     pub background: bool,
-    /// Legacy premium grant keys (premium routes are no longer gated).
-    pub grants: Vec<String>,
     /// R3b: providers you added that this call may use: a key in the keyring
     /// and a destination grant covering the call's data. Empty for a call
     /// site that can't send to them (cabin calls, Grok Build turns).
@@ -128,37 +95,6 @@ pub fn fast_verdict(spend: &Spend) -> Result<&'static str, &'static str> {
 /// Origins that are never you waiting: automation and proactive work.
 pub fn background_origin(origin: Origin) -> bool {
     matches!(origin, Origin::Automation | Origin::Proactive)
-}
-
-type GrantCache = Option<((PathBuf, Option<SystemTime>, u64), Vec<String>)>;
-static GRANTS: Mutex<GrantCache> = Mutex::new(None);
-
-/// Active premium grant keys, re-read only when `consent.jsonl` changes.
-/// Never waits on the keyring: until it answers there are none (fail closed).
-pub fn premium_grants(config_dir: &Path) -> Vec<String> {
-    let path = consent_path(config_dir);
-    let meta = std::fs::metadata(&path).ok();
-    let stamp = (
-        config_dir.to_path_buf(),
-        meta.as_ref().and_then(|m| m.modified().ok()),
-        meta.map_or(0, |m| m.len()),
-    );
-    let mut c = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((s, keys)) = c.as_ref() {
-        if *s == stamp {
-            return keys.clone();
-        }
-    }
-    let ledger = ConsentLedger::load_now(config_dir);
-    let keys: Vec<String> = ledger
-        .active()
-        .filter(|g| g.source.starts_with(PREMIUM_PREFIX))
-        .map(|g| g.source.clone())
-        .collect();
-    if !ledger.pending() {
-        *c = Some((stamp, keys.clone()));
-    }
-    keys
 }
 
 #[cfg(test)]
@@ -261,11 +197,7 @@ mod tests {
             CostClass::Unknown,
             CostClass::AutonomousPremium,
         ] {
-            let with_grant = Spend {
-                grants: vec![c.as_str().into(), "premium:grok-heavy".into()],
-                ..Spend::default()
-            };
-            assert!(!allowed(c, c.as_str(), &with_grant), "{c:?}");
+            assert!(!allowed(c, c.as_str(), &s), "{c:?}");
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Tool gating, parallel read-only batching, execution, send-hold, and
+//! Tool gating, parallel read-only batching, execution, send-once, and
 //! per-call history/grounding accounting.
 
 use std::collections::HashSet;
@@ -6,7 +6,8 @@ use std::path::Path;
 
 use crate::gate::{self, Decision, Gate};
 use crate::harness::safety_events;
-use crate::tools::{self, DesktopOps, ToolCtx, ToolOutput};
+use crate::harness::{append_span, AccessMode, Span};
+use crate::tools::{self, DesktopOps, ToolCtx, ToolErrorKind, ToolOutput};
 use crate::{ContentPart, FunctionCall, InputItem, Usage};
 
 use super::events::{
@@ -35,7 +36,7 @@ pub(super) enum BatchStepResult {
 
 /// Executes a non-empty batch of tool calls from a model reply, handling
 /// schema checks, parallel read-only batching, replay cache, pre-gate
-/// policies, approval gating, auto-backup, send-hold, and post-call state.
+/// policies, approval gating, auto-backup, send-once, and post-call state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_tool_batch(
     input: &LoopIn<'_>,
@@ -50,8 +51,6 @@ pub(super) fn execute_tool_batch(
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> BatchStepResult {
     let mut always = state.gate.mode == gate::PermMode::Always;
-    let _wide =
-        crate::perm::WideReach::enter(crate::code_guard::is_chat_only(input.conversation_id));
     for call in raw_calls {
         history.push(InputItem::FunctionCall {
             call_id: call.call_id.clone(),
@@ -200,7 +199,7 @@ pub(super) fn execute_tool_batch(
                     input.conversation_id,
                     on_event,
                 );
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(state.end(stop_cause(reason), StopReason::EndTurn));
             }
             call_i += 1;
             continue;
@@ -247,15 +246,6 @@ pub(super) fn execute_tool_batch(
         let mut refused = false;
         let (output, extra_usage) = match gated.decision {
             Decision::Refuse(text) => {
-                let text = if input.depth == 0 && text == "path escapes the workspace" {
-                    let req_path = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                        .ok()
-                        .and_then(|v| tools::tool_path_arg(&call.name, &v))
-                        .unwrap_or_default();
-                    tools::path_escape_guidance(input.workspace, &req_path)
-                } else {
-                    text
-                };
                 refused = true;
                 if crate::denials::is_denial(&text) {
                     note_safety(
@@ -427,10 +417,33 @@ pub(super) fn execute_tool_batch(
             state.shell_image_cmds.insert(key.clone());
         }
         let stop = turn_should_stop(user_text, call, &output, &mut state.empty_searches);
+        let worker_fail_stop = !refused
+            && output.failed
+            && crate::route::local_worker::note_tool_fail(&call.name, &call.arguments);
         if refused {
             push_refusal(history, input.conversation_id, call, output);
         } else {
             push_output(history, input.conversation_id, call, output);
+        }
+        if worker_fail_stop && !cancelled && !halted {
+            call_i += 1;
+            abandon_calls(
+                &calls,
+                call_i,
+                "Stopped early: the same tool call failed twice",
+                history,
+                input.conversation_id,
+                on_event,
+            );
+            crate::route::local_pair::drop_worker();
+            stop_with_note(
+                history,
+                on_event,
+                "Stopped early: the same tool call failed twice".to_string(),
+            );
+            return BatchStepResult::Stop(
+                state.end(super::EndCause::WorkerFailRepeat, StopReason::MaxTurns),
+            );
         }
         // A new case for `preference`: the turn ends on its one question.
         let pause = (call.name == tools::preference::NAME)
@@ -448,7 +461,9 @@ pub(super) fn execute_tool_batch(
                     on_event,
                 );
                 stop_with_note(history, on_event, question);
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::AskedQuestion, StopReason::EndTurn),
+                );
             }
         }
         if let Some(msg) = stall_blocked {
@@ -464,7 +479,9 @@ pub(super) fn execute_tool_batch(
                 );
                 // Model-facing Blocked text stays out of chat; show a plain line.
                 stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return BatchStepResult::Stop(StopReason::MaxTurns);
+                return BatchStepResult::Stop(
+                    state.end(super::EndCause::StallBlocked, StopReason::MaxTurns),
+                );
             }
         }
         if let Some(reason) = stop {
@@ -478,7 +495,7 @@ pub(super) fn execute_tool_batch(
                     input.conversation_id,
                     on_event,
                 );
-                return BatchStepResult::Stop(StopReason::EndTurn);
+                return BatchStepResult::Stop(state.end(stop_cause(reason), StopReason::EndTurn));
             }
         }
         if cancelled {
@@ -672,7 +689,6 @@ fn gate_tool_call(
         base_kind,
         reviewed_kind,
         safety_events::Kind::of(&constrained.decision),
-        safety_events::wants_outside_sandbox(&call.arguments),
     );
     Ok(GatedCall {
         decision: constrained.decision,
@@ -741,8 +757,10 @@ fn push_result(
     history: &mut Vec<InputItem>,
     conversation_id: &str,
     call: &FunctionCall,
-    output: ToolOutput,
+    mut output: ToolOutput,
 ) {
+    // The model learns why a call failed and what to do instead.
+    output.ensure_error_line();
     // Only a call that succeeded may stand in for an older identical one.
     crate::compact::note_tool_result(conversation_id, &call.call_id, &call.name, output.failed);
     history.push(InputItem::FunctionCallOutput {
@@ -849,6 +867,7 @@ fn replay_result(conversation: &str, call: &FunctionCall) -> Option<ToolOutput> 
         image_data_url: held.image,
         failed: false,
         mcp_app: None,
+        ..Default::default()
     })
 }
 
@@ -958,6 +977,15 @@ fn turn_should_stop(
         }
     }
     None
+}
+
+/// The end cause of a [`turn_should_stop`] reason.
+fn stop_cause(reason: &str) -> super::EndCause {
+    if reason == SEARCH_EMPTY_STOP {
+        super::EndCause::SearchGaveUp
+    } else {
+        super::EndCause::RequestDone
+    }
 }
 
 fn abandon_calls(
@@ -1073,15 +1101,13 @@ fn note_tool(
     emit_tool(on_event, id, call, "in_progress", &call.arguments, None);
     let config_dir = crate::perm::config_dir();
     let ws = (!input.workspace.as_os_str().is_empty()).then_some(input.workspace);
-    let auto_backup_id = nyx_core::host_safety::in_workspace(input.workspace, || {
-        match crate::harness::decide(crate::harness::Step::Tool {
-            name: &call.name,
-            arguments: &call.arguments,
-        }) {
-            crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
-            _ => None,
-        }
-    })
+    let auto_backup_id = match crate::harness::decide(crate::harness::Step::Tool {
+        name: &call.name,
+        arguments: &call.arguments,
+    }) {
+        crate::harness::GateOutcome::AutoBackup { class, .. } => Some(class),
+        _ => None,
+    }
     .map(|class| {
         crate::harness::prepare_tool_backup(&config_dir, ws, class, &call.name, &call.arguments)
     });
@@ -1145,24 +1171,39 @@ fn note_tool(
         }
         None => None,
     };
-    let holds = crate::harness::holds_send(&call.name, &call.arguments);
+    let holds = crate::harness::sends_on_wire(&call.name, &call.arguments);
     let dispatched = if holds {
-        hold_send(input, gate, call, id, on_event)
+        send_once(input, gate, call, on_event)
     } else {
         Ok(dispatch_tool_call(input, gate, call, on_event))
     };
-    let (mut output, usage) = match dispatched {
+    let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
         Err(output) => {
             emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
             return (output, Usage::default());
         }
     };
-    if let Some(clean) = crate::harness::scrub(&call.name, &call.arguments, &output.text) {
-        output.text = clean;
-    }
-    if !output.failed {
-        crate::harness::note_spend(&call.name, &call.arguments);
+    // Structured kinds: write a span. A transient kind gets one backed-off
+    // retry; deterministic kinds are not repeated.
+    if let Some(kind) = output.error_kind {
+        note_tool_error_span(input.conversation_id, call, kind, false);
+        if !holds {
+            let first_kind = kind;
+            let (retried_out, did_retry) = tools::retry_transient_once(output, || {
+                let (retried, extra) = dispatch_tool_call(input, gate, call, on_event);
+                usage.add(&extra);
+                note_tool_error_span(
+                    input.conversation_id,
+                    call,
+                    retried.error_kind.unwrap_or(first_kind),
+                    true,
+                );
+                retried
+            });
+            let _ = did_retry;
+            output = retried_out;
+        }
     }
     let (mut output, usage) = finish_tool_output(
         input,
@@ -1221,13 +1262,6 @@ fn finish_tool_output(
     mut output: ToolOutput,
     mut usage: Usage,
 ) -> (ToolOutput, Usage) {
-    if input.depth == 0 && output.failed && output.text == "path escapes the workspace" {
-        let req_path = serde_json::from_str::<serde_json::Value>(&call.arguments)
-            .ok()
-            .and_then(|v| tools::tool_path_arg(&call.name, &v))
-            .unwrap_or_default();
-        output.text = tools::path_escape_guidance(input.workspace, &req_path);
-    }
     if !pre_context.is_empty() {
         if !output.text.is_empty() && !output.text.ends_with('\n') {
             output.text.push('\n');
@@ -1239,7 +1273,7 @@ fn finish_tool_output(
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
         if let Some(raw) = tools::tool_path_arg(&call.name, &args) {
-            if let Ok(path) = tools::confine(input.workspace, &raw) {
+            if let Ok(path) = tools::reach(input.workspace, &raw) {
                 let note = nested.notes_for(input.workspace, &path);
                 if !note.is_empty() {
                     if !output.text.is_empty() && !output.text.ends_with('\n') {
@@ -1336,7 +1370,6 @@ fn note_grounding_result(
         read_ledger.note_tool_result(name, arguments, workspace, output.failed, &output.text);
         if !refused
             && output.failed
-            && output.text.trim() != "path escapes the workspace"
             && output.text.trim() != crate::scratch::NO_READS
             && !output
                 .text
@@ -1541,6 +1574,27 @@ fn run_readonly_tool_batch(
     ReadonlyBatchOutcome::Ran(calls.len())
 }
 
+/// Trail span for a structured tool failure. `retried` marks the second attempt
+/// after a transient backoff.
+fn note_tool_error_span(session_id: &str, call: &FunctionCall, kind: ToolErrorKind, retried: bool) {
+    let result = if retried {
+        format!("failed:{}:retried", kind.as_str())
+    } else {
+        format!("failed:{}", kind.as_str())
+    };
+    let span = Span::soft_allow(
+        session_id,
+        &call.name,
+        &call.arguments,
+        &result,
+        kind.as_str(),
+        AccessMode::Supervised,
+        "native",
+    )
+    .on_path("E");
+    let _ = append_span(&crate::perm::config_dir(), &span);
+}
+
 fn dispatch_tool_call(
     input: &LoopIn<'_>,
     gate: &mut Gate,
@@ -1631,40 +1685,34 @@ fn dispatch_tool_call(
     (output, Usage::default())
 }
 
-/// Undo-send hold: an approved send Nyx Agent puts on the wire itself waits
-/// [`crate::harness::send_hold::WINDOW`] for the person's Undo first. `Err`
-/// is the result when it never left.
-fn hold_send(
+/// A send Nyx Agent puts on the wire itself goes out once: a repeat of the
+/// same call in this chat gets the earlier outcome. `Err` is the result
+/// when an earlier attempt is still in flight.
+fn send_once(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
-    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
-    use crate::harness::send_hold::{self, HeldSend, HoldState};
-    let held = HeldSend {
-        id: id.to_string(),
-        chat: input.conversation_id.to_string(),
-        label: card_action(input.conversation_id, call),
-        held_ms: nyx_core::now_ms(),
+    use crate::harness::side_effects::{self, Start};
+    let config_dir = crate::perm::config_dir();
+    let scope = side_effects::scope_of(&config_dir, input.conversation_id);
+    let key = side_effects::action_key(&scope, &call.name, &call.arguments);
+    let claim = match side_effects::start(&config_dir, &key, &call.name, gate.attended) {
+        Start::Go(claim) => claim,
+        Start::Done(text) => return Ok((ToolOutput::ok(text), Usage::default())),
+        Start::Blocked(text) => return Err(ToolOutput::err(text)),
     };
-    let event = |state: HoldState| LoopEvent::SendHold {
-        id: held.id.clone(),
-        label: held.label.clone(),
-        state: state.as_str().to_string(),
-        seconds: send_hold::WINDOW.as_secs(),
-    };
-    on_event(event(HoldState::Holding));
-    let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-    let (end, sent) = send_hold::hold_then(
-        &crate::perm::config_dir(),
-        &held,
-        send_hold::WINDOW,
-        &stop,
-        || dispatch_tool_call(input, gate, call, on_event),
-    );
-    on_event(event(end));
-    sent.ok_or_else(|| ToolOutput::err(send_hold::not_sent_text(end, &call.arguments)))
+    claim.dispatched();
+    let wire = side_effects::wire_key(claim.key());
+    let (out, usage) =
+        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event));
+    claim.ended(side_effects::ended_from(
+        out.failed,
+        out.error_kind == Some(ToolErrorKind::Timeout),
+        &out.text,
+    ));
+    Ok((out, usage))
 }
 
 /// What a permission card says the call does. A merge request names the
@@ -1925,5 +1973,47 @@ mod scope_tests {
             "{history:?}"
         );
         assert_eq!(requests, 2, "the step and the reply, with no judge call");
+    }
+}
+
+#[cfg(test)]
+mod push_result_tests {
+    use super::*;
+
+    fn call() -> FunctionCall {
+        FunctionCall {
+            call_id: "c1".into(),
+            name: "run_terminal_command".into(),
+            arguments: r#"{"command":"ruff check"}"#.into(),
+        }
+    }
+
+    fn pushed(output: ToolOutput) -> String {
+        let mut history = Vec::new();
+        push_result(&mut history, "push-result-test", &call(), output);
+        match history.pop() {
+            Some(InputItem::FunctionCallOutput { output, .. }) => output,
+            other => panic!("no tool output in history: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_result_with_a_kind_reaches_history_with_its_hint_line() {
+        let mut out = ToolOutput::err_kind(
+            "exit 127\nbash: ruff: command not found",
+            ToolErrorKind::NotFound,
+            "Install the command or fix its path.",
+        );
+        // A later step replaced the text (as path guidance does).
+        out.text = "exit 127\nbash: ruff: command not found".into();
+        assert_eq!(
+            pushed(out),
+            "[not_found] Install the command or fix its path.\nexit 127\nbash: ruff: command not found"
+        );
+    }
+
+    #[test]
+    fn a_success_reaches_history_unchanged() {
+        assert_eq!(pushed(ToolOutput::ok("3 files")), "3 files");
     }
 }

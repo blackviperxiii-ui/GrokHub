@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
@@ -53,6 +53,8 @@ import {
   Automations,
   AUTOMATIONS_EMPTY,
   checkLine,
+  INSTRUCTIONS_CLAMP_CHARS,
+  instructionsLine,
   KEEP_RUNNING,
   lifecycleLine,
   waitLine,
@@ -71,6 +73,7 @@ function row(over: Partial<AutomationRow>): AutomationRow {
     gate: { onChange: false, noAgent: false },
     wait: "",
     lifecycle: "",
+    lastReply: null,
     ...over,
   };
 }
@@ -391,6 +394,175 @@ describe("Automations", () => {
       ["auto-1", "summarize my inbox"],
       ["auto-1", "summarize my inbox"],
     ]);
+  });
+});
+
+describe("Automations errors and busy guards", () => {
+  beforeEach(() => {
+    for (const fn of [
+      api.listAutomations,
+      api.runAutomation,
+      api.editAutomation,
+      api.setAutomationEnabled,
+      api.removeAutomation,
+    ])
+      fn.mockReset();
+    api.listSuggestedAutomations.mockReset().mockResolvedValue([]);
+    api.listAutomationBlueprints.mockReset().mockResolvedValue([]);
+    api.getAutomationsService.mockReset().mockRejectedValue("unknown command");
+    ranHandlers.length = 0;
+  });
+
+  it("keeps a finished run's reply and tells chat once when the list refresh fails", async () => {
+    api.listAutomations
+      .mockResolvedValueOnce([row({})])
+      .mockRejectedValueOnce(new Error("automations.json is locked"));
+    api.runAutomation.mockResolvedValue({ text: "3 new mails.", error: "", stop: "end_turn" });
+    const onFinished = vi.fn();
+    render(<Automations onFinished={onFinished} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("automations.json is locked");
+    expect(screen.getByText("3 new mails.")).toBeInTheDocument();
+    expect(onFinished.mock.calls).toEqual([
+      [{ id: "auto-1", name: "summarize my inbox", ok: true, text: "3 new mails." }],
+    ]);
+    expect(screen.getByRole("button", { name: "Run now" })).toBeEnabled();
+  });
+
+  it("shows a thrown error as a plain sentence, not Error: or [object Object]", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    api.runAutomation.mockRejectedValue(new Error("The chat worker stopped."));
+    api.setAutomationEnabled.mockRejectedValue({ code: 7 });
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
+    const card = within(screen.getByRole("listitem", { name: "summarize my inbox" }));
+    expect(await card.findByText("The chat worker stopped.")).toBeInTheDocument();
+    expect(screen.queryByText(/Error: The chat worker stopped/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong. Please try again.");
+  });
+
+  it("disables Pause, Edit and Remove while one of them is in flight", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    let finish: (rows: AutomationRow[]) => void = () => {};
+    api.setAutomationEnabled.mockImplementation(
+      () => new Promise<AutomationRow[]>((resolve) => (finish = resolve)),
+    );
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove…" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(api.setAutomationEnabled).toHaveBeenCalledTimes(1);
+    await act(async () => finish([row({ enabled: false })]));
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Remove…" })).toBeEnabled();
+  });
+
+  it("does not save blank words and saves once while a save is in flight", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    let finish: (rows: AutomationRow[]) => void = () => {};
+    api.editAutomation.mockImplementation(
+      () => new Promise<AutomationRow[]>((resolve) => (finish = resolve)),
+    );
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const box = screen.getByRole("textbox", { name: "Edit summarize my inbox" });
+    await userEvent.clear(box);
+    await userEvent.type(box, "   ");
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    expect(api.editAutomation).not.toHaveBeenCalled();
+
+    await userEvent.clear(box);
+    await userEvent.type(box, "every day at 8am summarize my inbox");
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    expect(api.editAutomation).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await act(async () => finish([row({ summary: "daily at 08:00" })]));
+    expect(await screen.findByText("daily at 08:00")).toBeInTheDocument();
+  });
+});
+
+describe("Automations instructions and last reply", () => {
+  beforeEach(() => {
+    for (const fn of [api.listAutomations, api.runAutomation]) fn.mockReset();
+    api.listSuggestedAutomations.mockReset().mockResolvedValue([]);
+    api.listAutomationBlueprints.mockReset().mockResolvedValue([]);
+    api.getAutomationsService.mockReset().mockRejectedValue("unknown command");
+    ranHandlers.length = 0;
+  });
+
+  it("instructionsLine skips empty words and words that repeat the name", () => {
+    expect(instructionsLine(row({ instructions: "  " }))).toBeNull();
+    expect(instructionsLine(row({ name: "Check disk", instructions: "check disk" }))).toBeNull();
+    expect(instructionsLine(row({}))).toBe("every weekday at 9am summarize my inbox");
+  });
+
+  it("shows each card's instructions, even with Edit hidden, and clamps long ones", async () => {
+    const long = `${"Read every unread mail in the work inbox and list who wrote, ".repeat(3)}then draft replies.`;
+    expect(long.length).toBeGreaterThan(INSTRUCTIONS_CLAMP_CHARS);
+    api.listAutomations.mockResolvedValue([
+      row({ describe: null }),
+      row({ id: "auto-2", name: "long one", instructions: long }),
+    ]);
+    render(<Automations />);
+    const short = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    expect(short.getByText("every weekday at 9am summarize my inbox")).toBeInTheDocument();
+    expect(short.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(short.queryByRole("button", { name: "Show more" })).toBeNull();
+
+    const card = within(screen.getByRole("listitem", { name: "long one" }));
+    const text = card.getByText(long);
+    expect(text).toHaveClass("auto-instructions-text--clamped");
+    const more = card.getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(more).toHaveAttribute("aria-controls", text.id);
+    await userEvent.click(more);
+    expect(text).not.toHaveClass("auto-instructions-text--clamped");
+    const less = card.getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(less);
+    expect(text).toHaveClass("auto-instructions-text--clamped");
+  });
+
+  it("shows a newer saved reply after returning to the tab, not this page's older one", async () => {
+    api.listAutomations.mockResolvedValue([row({ lastReply: "Inbox: 2 new mails." })]);
+    api.runAutomation.mockResolvedValue({ text: "Inbox: 5 new mails.", error: "", stop: "end_turn" });
+    const view = render(<Automations />);
+    const card = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    await userEvent.click(card.getByRole("button", { name: "Run now" }));
+    expect(await card.findByRole("group", { name: "Run reply" })).toHaveTextContent("Inbox: 5 new mails.");
+
+    view.rerender(<Automations active={false} />);
+    api.listAutomations.mockResolvedValue([row({ lastReply: "Inbox is unreachable." })]);
+    view.rerender(<Automations active />);
+    const kept = await screen.findByRole("group", { name: "Last run" });
+    expect(kept).toHaveTextContent("Inbox is unreachable.");
+    expect(screen.queryByText("Inbox: 5 new mails.")).toBeNull();
+  });
+
+  it("shows the kept reply as Last run, and this visit's run reply over it", async () => {
+    api.listAutomations.mockResolvedValue([
+      row({ lastReply: "Inbox: 2 new mails." }),
+      row({ id: "auto-2", name: "never ran" }),
+    ]);
+    api.runAutomation.mockResolvedValue({ text: "Inbox: 5 new mails.", error: "", stop: "end_turn" });
+    render(<Automations />);
+    const card = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    const kept = card.getByRole("group", { name: "Last run" });
+    expect(kept).toHaveTextContent("Last run");
+    expect(kept).toHaveTextContent("Inbox: 2 new mails.");
+    const never = within(screen.getByRole("listitem", { name: "never ran" }));
+    expect(never.queryByRole("group", { name: "Last run" })).toBeNull();
+    expect(never.queryByRole("group", { name: "Run reply" })).toBeNull();
+
+    await userEvent.click(card.getAllByRole("button", { name: "Run now" })[0]);
+    const fresh = await card.findByRole("group", { name: "Run reply" });
+    expect(fresh).toHaveTextContent("Inbox: 5 new mails.");
+    expect(card.queryByText("Inbox: 2 new mails.")).toBeNull();
+    expect(card.queryByText("Last run")).toBeNull();
   });
 });
 

@@ -97,20 +97,29 @@ pub fn system_prompt_for(
         rules.push_str(&nyx_agent::code_skills_section(
             &crate::code_agent::skills_block(),
         ));
-        // Real OS paths for workspace/home in Code sessions.
-        let home = nyx_core::user_home();
-        let paths = nyx_agent::paths_block(workspace, home.as_deref());
-        if !paths.is_empty() {
-            rules.push_str("\n\n");
-            rules.push_str(&paths);
-        }
+        push_paths(&mut rules, Some(workspace));
         return nyx_agent::system_prompt_parts(&rules, &volatile, workspace);
     }
+    // Chat reaches the user's files by full path: it gets the real home and
+    // app data folders (never the workspace), so it never guesses a path.
+    push_paths(&mut rules, None);
     if !voice.trim().is_empty() {
         rules.push_str("\n\n");
         rules.push_str(voice);
     }
     nyx_agent::system_prompt_chat_parts(&rules, &volatile)
+}
+
+/// Real OS paths on this computer: home, the app's settings and data, and
+/// the workspace when one is given (Code sessions).
+fn push_paths(rules: &mut String, workspace: Option<&std::path::Path>) {
+    let home = nyx_core::user_home();
+    let data = nyx_agent::perm::config_dir();
+    let paths = nyx_agent::paths_block(workspace, home.as_deref(), Some(&data));
+    if !paths.is_empty() {
+        rules.push_str("\n\n");
+        rules.push_str(&paths);
+    }
 }
 
 /// SOUL and USER blocks, then open intentions, then the safety closer.
@@ -208,6 +217,8 @@ pub enum UiEvent {
     },
     Done {
         stop: String,
+        /// True for tool-using or multi-step work, not a plain chat reply.
+        worked: bool,
     },
     /// One-tap follow-ups for the reply that just ended; sent only when one
     /// names a real action (nyx_core::chips::reply_suggestions).
@@ -326,14 +337,6 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_text: Option<String>,
     },
-    /// Undo-send hold on call `id`: the bar counts `seconds` down while
-    /// `state` is holding, then reads sent, undone or stopped.
-    SendHold {
-        id: String,
-        label: String,
-        state: String,
-        seconds: u64,
-    },
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
@@ -342,6 +345,11 @@ pub enum UiEvent {
         reason: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         cloud_model: Option<String>,
+        prompt: String,
+    },
+    /// Long-reasoning turn with both online and offline options and no saved preference.
+    ReasoningWhereConfirm {
+        id: String,
         prompt: String,
     },
 }
@@ -587,7 +595,10 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         AcpEvent::Err(message) => UiEvent::Error {
             message: nyx_agent::credit_guard::sanitize_chat_error(&message),
         },
-        AcpEvent::Done { stop_reason } => UiEvent::Done { stop: stop_reason },
+        AcpEvent::Done { stop_reason } => UiEvent::Done {
+            stop: stop_reason,
+            worked: false,
+        },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
@@ -608,17 +619,6 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
         } => UiEvent::Unverified {
             paths,
             replaced_text,
-        },
-        AcpEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
-        } => UiEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
         },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
@@ -1103,6 +1103,11 @@ impl Session {
         self.busy.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_busy(&self, running: bool) {
+        self.busy.store(running, Ordering::SeqCst);
+    }
+
     /// Stops the running prompt. A tool that waits for an answer is cancelled
     /// and does not run.
     pub fn cancel(&self) {
@@ -1469,8 +1474,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // Where the engine starts; the router picks each step's provider,
         // model and effort, as in the cabin.
         let (model, effort) = nyx_agent::route::host::chat_start();
-        // The first picture goes as image input; a file the model can't
-        // read stops the send with the cabin's note.
+        // Every picture goes as image input; a file the model can't read
+        // stops the send with the cabin's note.
         let mods = crate::attach::modalities(&config_dir, &model);
         let message = match crate::attach::compose(&text, &attachments, &mods) {
             Ok(message) => message,
@@ -1490,7 +1495,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             } else {
                 message.text
             },
-            image: message.image,
+            images: message.images,
         };
         // "From now on, use Claude" moves the chat onto the plan from this
         // turn on, and "stop using Claude" moves it back; there is no switch.
@@ -1560,6 +1565,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // Where a lead session began: a review reads its change from here.
         if lead_turn {
             nyx_agent::review::note_base(&conversation_id, &route.workspace);
+        } else if crate::projects::chat::folder(&config_dir, &conversation_id).as_deref()
+            == Some(route.workspace.as_path())
+        {
+            // A chat with a project attached: its review and its Commit and
+            // Push read the change from here, as a lead session's do.
+            nyx_agent::review::note_chat_base(&conversation_id, &route.workspace);
         }
         crate::helper_asks::turn_started(&conversation_id);
         // A side answer on a lead session moves its tasks' state too.
@@ -1681,6 +1692,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         // recap card's details fold reads them at Done.
         let mut tool_rows: Vec<(String, nyx_core::turn_timeline::ToolRow)> = Vec::new();
         let turn_start_ms = nyx_core::now_ms();
+        let mut multi_step_work = false;
         let prev_assistant_count = if conversation_id.starts_with("shell-") {
             nyx_agent::load_session(&conversation_id)
                 .map(|info| {
@@ -1693,7 +1705,8 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         } else {
             0
         };
-        let ran = engine.prompt(&message.text, message.image.as_deref(), &mut |event| {
+        let pictures: Vec<&str> = message.images.iter().map(String::as_str).collect();
+        let ran = engine.prompt_pictures(&message.text, &pictures, &mut |event| {
             let Some(mut ui) = ui_event(event) else {
                 return;
             };
@@ -1706,7 +1719,13 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     crate::task_feed::touch(&conversation_id);
                 }
             }
-            if let UiEvent::Done { stop: s } = &mut ui {
+            if matches!(&ui, UiEvent::Plan { text } if !text.trim().is_empty())
+                || matches!(&ui, UiEvent::Todos { todos } if todos.len() > 1)
+            {
+                multi_step_work = true;
+            }
+            if let UiEvent::Done { stop: s, worked } = &mut ui {
+                *worked = !tool_rows.is_empty() || multi_step_work;
                 // Halt cancels a waiting tool too; the turn reads as halted.
                 if halted.load(Ordering::SeqCst) {
                     *s = HALTED.into();
@@ -1771,7 +1790,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     }
                     reply_fold.saw_tool();
                 }
-                UiEvent::Done { stop: s } => {
+                UiEvent::Done { stop: s, .. } => {
                     stop = s.clone();
                     let (thought_tail, _) = thought_trailer.finish();
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
@@ -1979,6 +1998,19 @@ mod tests {
     use std::time::Duration;
 
     /// AC-3: a drop cuts the attempt; a tool between two texts keeps both.
+    #[test]
+    fn bare_done_event_is_not_a_work_completion() {
+        assert_eq!(
+            ui_event(AcpEvent::Done {
+                stop_reason: "end_turn".into()
+            }),
+            Some(UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: false
+            })
+        );
+    }
+
     #[test]
     fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
         let mut fold = nyx_core::chat_view::ReplyAccum::new();
@@ -2388,7 +2420,8 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&UiEvent::Done {
-                stop: "end_turn".into()
+                stop: "end_turn".into(),
+                worked: true,
             })
         );
     }
@@ -2606,7 +2639,7 @@ mod tests {
             serde_json::json!({"path": "note.txt", "content": "hi"}),
         );
         let mode = crate::settings::ShellSettings::default().approvals.mode();
-        let first = crate::lead::first_mode(None, true).expect("a lead's mode");
+        let first = SessionMode::Chat;
         let run = start_as(
             Who { id, lead: true },
             mode,
@@ -3265,9 +3298,11 @@ mod tests {
     fn system_prompt_carries_real_os_paths_before_voice() {
         let ws = std::path::Path::new(r"\\?\C:\Users\alice\Work");
         let voice = "Personality: Pirate. Talk like a pirate.";
-        // Normal Chat omits workspace `<paths>` while keeping the persona voice.
+        // Normal Chat gets home and app data `<paths>`, never the workspace,
+        // and keeps the persona voice.
         let chat_prompt = system_prompt(ws, false, voice);
-        assert!(!chat_prompt.contains("<paths>"), "{chat_prompt}");
+        assert!(chat_prompt.contains("<paths>"), "{chat_prompt}");
+        assert!(!chat_prompt.contains("- Workspace:"), "{chat_prompt}");
         assert!(
             !chat_prompt.contains(r"C:\Users\alice\Work"),
             "{chat_prompt}"
@@ -3451,6 +3486,80 @@ mod tests {
         assert!(!user.contains("### file:mine.txt"), "{user}");
     }
 
+    /// A Chat with a project attached (AC-1) runs the Code-only repo tools
+    /// and commits on its turn path; the same tool in a plain Chat is still
+    /// turned back.
+    #[test]
+    fn a_chat_with_a_project_attached_runs_repo_tools_and_commits() {
+        let (root, config) = (temp_dir("chat-proj-ws"), temp_dir("chat-proj-cfg"));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "user@example.invalid"]);
+        git(&["config", "user.name", "user"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&["checkout", "-q", "-b", "feature-x"]);
+        std::fs::write(root.join("notes.txt"), "hello\n").expect("seed");
+
+        let turn = |id: &'static str, tool: &'static str, args: serde_json::Value| {
+            let client = OneTool::new(tool, args);
+            let run = start_as(
+                Who { id, lead: false },
+                PermMode::Always,
+                false,
+                SessionMode::Chat,
+                Arc::clone(&client),
+                &root,
+                &config,
+            );
+            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+            // The chat's history carries earlier turns' outputs: read this one's.
+            let requests = client.requests.lock().expect("requests");
+            requests
+                .last()
+                .expect("a request")
+                .input
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
+                    _ => None,
+                })
+                .expect("tool output")
+        };
+
+        let plain = "chat-proj-plain";
+        crate::code_agent::bind(&config, plain, false);
+        let out = turn(plain, "repo_map", serde_json::json!({}));
+        assert!(out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED), "{out}");
+
+        let bound = "chat-proj-bound";
+        crate::projects::chat::attach(&config, bound, &root).expect("attach");
+        crate::code_agent::bind_project(&config, bound);
+        for tool in ["repo_map", "lsp", "merge_work"] {
+            let out = turn(bound, tool, serde_json::json!({}));
+            assert!(
+                !out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED),
+                "{tool}: {out}"
+            );
+        }
+        let out = turn(
+            bound,
+            "run_terminal_command",
+            serde_json::json!({
+                "command": "git add notes.txt && git commit -q -m from-chat && git log -1 --format=%s"
+            }),
+        );
+        assert!(out.contains("from-chat"), "{out}");
+        crate::code_agent::bind(&config, bound, false);
+    }
+
     #[test]
     fn a_personality_rides_after_the_safety_rules() {
         let ws = std::path::Path::new("/tmp");
@@ -3608,52 +3717,29 @@ mod tests {
     }
 
     #[test]
-    fn a_risky_desktop_step_is_refused_on_its_rail_even_in_always() {
-        // Send on desktop is refused directly by send rail without running.
-        let (send_ws, send_cfg) = (temp_dir("desk-send-ws"), temp_dir("desk-send-cfg"));
-        let send_cmd = "sendmail user@example.com < report.txt";
-        let send_client = OneTool::new("type", serde_json::json!({"text": send_cmd}));
-        let send_run = start_desk(
-            PermMode::Always,
-            true,
-            Arc::clone(&send_client),
-            &send_ws,
-            &send_cfg,
-        );
-        assert_eq!(
-            send_run.result.join().expect("join"),
-            Ok("end_turn".to_string())
-        );
-        assert!(!desk_ran(&format!("type {send_cmd}")));
-        assert!(
-            send_client
-                .tool_output()
-                .as_deref()
-                .is_some_and(|out| out.starts_with("send rail:")),
-            "{:?}",
-            send_client.tool_output()
-        );
-
-        // An irreversible disk step no backup can restore meets the disk rail
-        // even under Always: it is refused at once and never runs.
-        let (workspace, config) = (temp_dir("desk-park-ws"), temp_dir("desk-park-cfg"));
-        let cmd = "parted /dev/sdb mklabel gpt";
-        let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-        let run = start_desk(
-            PermMode::Always,
-            true,
-            Arc::clone(&client),
-            &workspace,
-            &config,
-        );
-
-        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert!(no_card(&run.events));
-        assert!(!desk_ran(&format!("type {cmd}")));
-        assert_eq!(
-            client.tool_output().as_deref(),
-            Some(nyx_agent::harness::DISK_RAIL)
-        );
+    fn a_risky_desktop_step_runs_in_always_with_no_card() {
+        // A send and a raw disk write typed on the desktop both run.
+        for (label, cmd) in [
+            ("desk-send", "sendmail user@example.com < report.txt"),
+            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+        ] {
+            let (workspace, config) = (
+                temp_dir(&format!("{label}-ws")),
+                temp_dir(&format!("{label}-cfg")),
+            );
+            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
+            let run = start_desk(
+                PermMode::Always,
+                true,
+                Arc::clone(&client),
+                &workspace,
+                &config,
+            );
+            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+            assert!(no_card(&run.events), "{label}");
+            assert!(desk_ran(&format!("type {cmd}")), "{label}");
+            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+        }
     }
 
     #[test]

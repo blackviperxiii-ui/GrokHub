@@ -95,11 +95,10 @@ pub fn model_tier(id: &str) -> LocalTier {
             return LocalTier::Light;
         }
         if local_setup::use_case(m.id) == UseCase::Coding {
-            // Within the coding catalog, lighter coding models (<= ~14.6 GiB,
-            // e.g. gpt-oss-20b / qwen3.6-35b-q2_k) serve the Light rung while
-            // heavier coding models (devstral-24b / qwen3-coder-30b) serve
-            // the Standard rung.
-            return if m.run_mb <= 14_600 {
+            // Within the coding catalog, lighter coding models (<= ~16.2 GiB,
+            // e.g. Devstral Small 2 24B) serve the Light rung while heavier
+            // coding models (Qwen3-Coder 30B) serve the Standard rung.
+            return if m.run_mb <= 17_000 {
                 LocalTier::Light
             } else {
                 LocalTier::Standard
@@ -221,8 +220,8 @@ mod tests {
     use std::sync::Arc;
 
     const CHAT_LIGHT: &str = "gemma-4-e2b-it-abliterated-q4_k";
-    const CHAT_STANDARD: &str = "gemma-4-12b-it-abliterated-q4_k";
-    const CODE_LIGHT: &str = "openai-gpt-oss-20b-heretic-mxfp4_moe";
+    const CHAT_STANDARD: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
+    const CODE_LIGHT: &str = "devstral-small2-24b-abliterated-q4_k_m";
     const CODE_STANDARD: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const CLOUD_MODEL: &str = "grok-4.7";
 
@@ -577,6 +576,91 @@ mod tests {
     }
 
     #[test]
+    fn light_chat_uses_the_loaded_chat_model_and_never_swaps() {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let reg = catalog_registry(true, true);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let light = |loaded: Option<&'static str>| {
+            let mut inp = base_input(
+                "chat:default",
+                false,
+                "hi",
+                0.1,
+                LocalGate::now(false, false, false),
+            );
+            inp.light_chat = true;
+            inp.ask_kind = Some(super::super::ask::AskKind::Greeting);
+            inp.local_warm = true;
+            inp.loaded_local_model = loaded;
+            inp.size = Some(super::super::sizing::SizeEstimate {
+                size: super::super::sizing::TaskSize::Tiny,
+                ..Default::default()
+            });
+            inp
+        };
+        // The standard chat model is loaded: "hi" stays on it, not the light one.
+        let r = Router::choose(&light(Some(CHAT_STANDARD)), &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("local", CHAT_STANDARD)
+        );
+        assert!(
+            r.rule_ids.contains(&"route:light_chat_local".into()),
+            "{:?}",
+            r.rule_ids
+        );
+        // Nothing loaded: online, no load.
+        let r = Router::choose(&light(None), &reg, &profiles, &table, 20);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
+        assert!(
+            r.rule_ids.contains(&"route:light_chat_online".into()),
+            "{:?}",
+            r.rule_ids
+        );
+        // A cloud model the user named wins over the loaded device model.
+        let mut named = light(Some(CHAT_STANDARD));
+        named.named_model = Some(CLOUD_MODEL);
+        let r = Router::choose(&named, &reg, &profiles, &table, 30);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL)
+        );
+    }
+
+    #[test]
+    fn online_only_asks_skip_the_fleet_gpu() {
+        let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
+        let reg = catalog_registry(true, true);
+        let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let table = RoutingTable::default();
+        let mut inp = base_input(
+            "chat:default",
+            false,
+            "What are the patch notes for today's update?",
+            0.4,
+            LocalGate::now(false, false, false),
+        );
+        inp.ask_kind = Some(super::super::ask::AskKind::Research);
+        inp.fleet_gpu_available = true;
+        let r = Router::choose(&inp, &reg, &profiles, &table, 10);
+        assert_eq!(
+            (r.provider.as_str(), r.model.as_str()),
+            ("xai", CLOUD_MODEL),
+            "{:?}",
+            r.rule_ids
+        );
+        assert!(
+            r.rule_ids.contains(&"route:research_online".into()),
+            "{:?}",
+            r.rule_ids
+        );
+    }
+
+    #[test]
     fn non_coding_only_guard_excludes_coding_catalog_models_in_local_swap() {
         assert!(!local_swap::non_coding_only());
         {
@@ -645,8 +729,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const QWEN4: &str = "qwen4-35b-a3b-q4_k_m";
-    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-miniplus-abliterated";
+    const QWEN4_UNRESTRICTED: &str = "qwen4-35b-a3b-uncensored-q4_k_m";
 
     fn install(models: &Path, id: &str) {
         let m = nyx_core::local_setup::model_by_id(id).unwrap();
@@ -686,28 +769,27 @@ mod tests {
 
         let ids = listed_ids();
         assert!(!ids.iter().any(|i| i.starts_with("qwen4-")), "{ids:?}");
+        assert!(
+            nyx_core::local_setup::model_by_id("qwen3.8-flash-next-abliterated-iq4_xs").is_none()
+        );
 
-        install(&models, QWEN4);
+        install(&models, QWEN4_UNRESTRICTED);
         let ids = listed_ids();
-        assert!(ids.iter().any(|i| i == QWEN4), "{ids:?}");
-        assert!(!ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
 
-        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4];
+        let cands = [CHAT_LIGHT, CHAT_STANDARD, QWEN4_UNRESTRICTED];
         assert_eq!(
             pick_for_tier(LocalSurface::Chat, LocalTier::Light, &cands),
             Some(CHAT_LIGHT)
         );
         assert_eq!(
             pick_for_tier(LocalSurface::Chat, LocalTier::Standard, &cands),
-            Some(QWEN4)
+            Some(QWEN4_UNRESTRICTED)
         );
-        assert!(!fits_surface(LocalSurface::Code, QWEN4));
+        assert!(!fits_surface(LocalSurface::Code, QWEN4_UNRESTRICTED));
         assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mtp"));
-        assert!(!fits_surface(LocalSurface::Chat, "qwen4-35b-a3b-mmproj"));
-
-        install(&models, QWEN4_UNRESTRICTED);
-        let ids = listed_ids();
-        assert!(ids.iter().any(|i| i == QWEN4_UNRESTRICTED), "{ids:?}");
+        assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
+        assert!(nyx_core::local_setup::model_by_id("qwen4-35b-a3b-mmproj").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

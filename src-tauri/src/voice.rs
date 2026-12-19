@@ -556,10 +556,37 @@ fn hear_with_whisper(
 }
 
 /// The voice settings with Redact PII in dictation settled. Before that
-/// setting existed the Meetings switch turned it on, so its value carries
-/// over once.
+/// setting existed the old Meetings page's switch turned it on, so its value
+/// carries over once.
 pub(crate) fn voice_route_config(config_dir: &Path) -> voice_route::VoiceRouteConfig {
-    voice_route::read_seeded(config_dir, || crate::meetings::redact_on(config_dir))
+    voice_route::read_seeded(config_dir, || legacy_meetings_redact(config_dir))
+}
+
+/// The Redact PII switch the removed Meetings page kept in `meetings.json`.
+/// Off when there is no store; a store that cannot be read counts as on.
+fn legacy_meetings_redact(config_dir: &Path) -> bool {
+    const CAP: u64 = 32 * 1024 * 1024;
+    let path = config_dir.join("meetings.json");
+    if !path.is_file() {
+        return false;
+    }
+    if std::fs::metadata(&path).map_or(true, |m| m.len() > CAP) {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(store) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    match store.get("consent").map(|c| c.get("redactPii")) {
+        None | Some(None) => false,
+        Some(Some(serde_json::Value::Bool(on))) => *on,
+        Some(Some(_)) => true,
+    }
 }
 
 /// The xAI redact groups for push to talk and voice mode, from Redact PII in
@@ -725,13 +752,21 @@ mod tests {
         );
     }
 
+    /// A `meetings.json` as the removed Meetings page saved it.
+    fn write_meetings_redact(config: &Path, on: bool) {
+        std::fs::write(
+            config.join("meetings.json"),
+            format!("{{\n  \"consent\": {{ \"join\": false, \"record\": false, \"redactPii\": {on} }}\n}}"),
+        )
+        .expect("meetings store");
+    }
+
     #[test]
     fn the_meetings_redact_switch_leaves_chat_dictation_unredacted() {
         let (url, server) = mock_stt(r#"{"text":"send it to jane@example.com"}"#);
         let config = temp_dir("meetings-redact-scope");
         voice_route::write(&config, voice_route::VoiceRouteConfig::default()).expect("route");
-        crate::meetings::act(&config, crate::meetings::Act::SetRedactPii { on: true }, "")
-            .expect("meetings switch");
+        write_meetings_redact(&config, true);
         assert_eq!(
             transcribe_at(&config, &wav(16_000), &at(&url)),
             Ok("send it to jane@example.com".to_string())
@@ -753,7 +788,6 @@ mod tests {
             },
         )
         .expect("route");
-        assert!(!crate::meetings::redact_on(&config));
         assert_eq!(
             transcribe_at(&config, &wav(16_000), &at(&url)),
             Ok("send it to [EMAIL_ADDRESS_1]".to_string())
@@ -771,11 +805,9 @@ mod tests {
     #[test]
     fn the_meetings_switch_carries_over_to_dictation_once() {
         let on = temp_dir("redact-seed-on");
-        crate::meetings::act(&on, crate::meetings::Act::SetRedactPii { on: true }, "")
-            .expect("meetings switch");
+        write_meetings_redact(&on, true);
         assert!(voice_route_config(&on).redact_pii);
-        crate::meetings::act(&on, crate::meetings::Act::SetRedactPii { on: false }, "")
-            .expect("meetings switch");
+        write_meetings_redact(&on, false);
         assert!(voice_route_config(&on).redact_pii);
         assert_eq!(stt_redact(&on), Some(SttRedact::pii()));
         assert_eq!(

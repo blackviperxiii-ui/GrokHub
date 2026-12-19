@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Before/after Hallmark shots: Order 0.110 Used N tools row + Code ThoughtCard.
+// Before/after Hallmark shots: Order 0.110 Used N tools row + ThoughtCard in Chat.
 // Before = wall of ToolCards / Tools ran (beta). After = collapsed Used N tools + Thought.
 //
 //   SHOTS_OUT=/cursor/stores/bc-2fda8179-105b-4d42-8cd4-02d15ad229ee/media/order-0.110 \
@@ -22,7 +22,6 @@ const PORT = Number(process.env.SHOTS_PORT || 5191);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const VITE = join(ROOT, "node_modules", "vite", "bin", "vite.js");
 const MODE = process.env.SHOTS_MODE || "after";
-const SURFACE = process.env.SHOTS_SURFACE || "both"; // chat | code | both
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -107,28 +106,16 @@ async function openSurface(surface) {
   await page.addInitScript(initScript("ops-dark"));
   await page.addInitScript(EVENT_BUS);
   await page.goto(ORIGIN, { waitUntil: "networkidle", timeout: 60_000 });
-  if (surface === "code") {
-    await page
-      .getByRole("navigation", { name: "Views" })
-      .getByRole("button", { name: "Code", exact: true })
-      .click();
-    await sleep(400);
-    const fresh = page.getByRole("button", { name: "New session" });
-    if (await fresh.count()) await fresh.click();
-    await sleep(200);
-    await runTurn(page, "Message the agent");
-  } else {
-    await page
-      .getByRole("navigation", { name: "Views" })
-      .getByRole("button", { name: "Chat", exact: true })
-      .click()
-      .catch(() => {});
-    await sleep(400);
-    const fresh = page.getByRole("button", { name: "New chat", exact: true });
-    if (await fresh.count()) await fresh.click();
-    await sleep(200);
-    await runTurn(page, "Message");
-  }
+  await page
+    .getByRole("navigation", { name: "Views" })
+    .getByRole("button", { name: "Chat", exact: true })
+    .click()
+    .catch(() => {});
+  await sleep(400);
+  const fresh = page.getByRole("button", { name: "New chat", exact: true });
+  if (await fresh.count()) await fresh.click();
+  await sleep(200);
+  await runTurn(page, "Message");
   return { browser, page, errors };
 }
 
@@ -194,7 +181,7 @@ try {
   }
   mkdirSync(OUT, { recursive: true });
   const prefix = MODE;
-  const surfaces = SURFACE === "both" ? ["chat", "code"] : [SURFACE];
+  const surfaces = ["chat"];
   const bodies = [];
   for (const surface of surfaces) {
     bodies.push(await shotSurface(surface, prefix));

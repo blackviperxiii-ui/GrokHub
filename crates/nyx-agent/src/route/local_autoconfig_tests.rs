@@ -65,6 +65,7 @@ fn dense_12b() -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -110,6 +111,8 @@ fn amd_16gb_desktop() -> LocalProfile {
 fn kv_cache_size_follows_layers_heads_and_type() {
     assert_eq!(kv_mb(&dense_12b(), 16_384, KvType::Q8), 3_264);
     assert_eq!(kv_mb(&dense_12b(), 8_192, KvType::Q4), 864);
+    // q8 K + q4 V averages the two sides: (1088 + 576) / 2 = 832 B/1k.
+    assert_eq!(kv_mb(&dense_12b(), 8_192, KvType::Q8kQ4v), 1_248);
     assert_eq!(kv_mb(&dense_31b(), 32_768, KvType::Q8), 16_320);
 }
 
@@ -168,7 +171,7 @@ fn a_sliding_window_12b_on_a_12_gb_gpu_gets_twice_the_context_at_q8_and_two_slot
 }
 
 #[test]
-fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
+fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
     let a = autoconfig(
         &rtx_4070_laptop(),
         &dense_12b(),
@@ -189,7 +192,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
             experts_mb: None,
             fallback_offload: None,
             ctx: 8_192,
-            kv: KvType::Q4,
+            kv: KvType::Q8kQ4v,
             threads: 4,
             cpu_threads: 6,
             threads_batch: None,
@@ -207,7 +210,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q4_kv() {
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 49 -c 8192 --threads 4 --cache-type-k q4_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
     );
 }
 
@@ -452,7 +455,10 @@ fn a_drafter_is_reserved_before_the_context_is_sized() {
     let paired = plan(Some(&heads));
     // The context shrinks so the pair stays whole on the GPU.
     assert_eq!((alone.ngl, alone.ctx, alone.kv), (49, 8_192, KvType::Q8));
-    assert_eq!((paired.ngl, paired.ctx, paired.kv), (49, 4_096, KvType::Q4));
+    assert_eq!(
+        (paired.ngl, paired.ctx, paired.kv),
+        (49, 4_096, KvType::Q8kQ4v)
+    );
     assert_eq!(
         local_spec::fits(&p, &meta, &alone, GovState::Normal, &heads),
         None
@@ -522,7 +528,8 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
         panic!("expected context shrink before SmallerModel");
     };
-    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q4));
+    // OOM ladder steps Q8 → q8K+q4V before full q4/q4.
+    assert_eq!((shrunk_cpu.ctx, shrunk_cpu.kv), (16_384, KvType::Q8kQ4v));
 
     // A launch with a drafter sheds the drafter on attempt 1 so the main model
     // can fit without dropping down to a smaller model prematurely.
@@ -579,12 +586,9 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
 
     assert_eq!(
         next_smaller("gemma-4-26b-a4b-it-abliterated-q4_k").map(|m| m.name),
-        Some("Gemma 4 12B")
+        Some("Gemma 4 E4B")
     );
-    assert_eq!(
-        next_smaller("gemma-4-31b-it-abliterated-q4_k").map(|m| m.name),
-        Some("Gemma 4 26B-A4B")
-    );
+    assert_eq!(next_smaller("gemma-4-31b-it-abliterated-q4_k"), None);
     assert_eq!(next_smaller("gemma-4-e2b-it-abliterated-q4_k"), None);
     assert_eq!(
         catalog_model_for(Path::new(
@@ -1102,12 +1106,12 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
     assert_eq!(load_tuned(&dir).get("c"), Some(&crashed));
 }
 
-/// The 12B's file and its catalog MTP heads, as they sit on disk (for the
+/// The E4B's file and its catalog MTP heads, as they sit on disk (for the
 /// unix-only pair rig).
 #[cfg(unix)]
-const G12B_FILE: &str = "Huihui-gemma-4-12B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
+const G12B_FILE: &str = "Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf";
 #[cfg(unix)]
-const G12B_MTP: &str = "Huihui-gemma-4-12B-it-abliterated-MTP-BF16.gguf";
+const G12B_MTP: &str = "Huihui-gemma-4-E4B-it-abliterated-MTP-BF16.gguf";
 
 /// An NVIDIA card with `free_vram_mb` free and `free_ram_mb` of RAM free.
 #[cfg(unix)]
@@ -1198,7 +1202,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         (17, 17, 8_192, KvType::Q8, None)
     );
     let no_room = (
-        "Gemma 4 12B draft model".to_string(),
+        "Gemma 4 E4B draft model".to_string(),
         Decision::Off("the draft model doesn't fit beside the model on this computer"),
     );
     assert_eq!(local_spec::draft_status(), Some(no_room.clone()));
@@ -1236,10 +1240,14 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     // A governor restart replans the model alone too, never refused.
     let (replanned, _, _) = replan_for(&binary, &model).expect("replanned");
     assert_eq!(replanned.draft, None);
-    // 1,563 MB free plans for 1,250: alone the model takes 8,192 tokens at
-    // q8 (712 MB), but the pair (1,424) fits only at 4,096 (1,224), so the
-    // context shrinks and the heads load beside it on the GPU.
+    // The old 1,250 MiB budget counted the draft KV as quantized. Actual
+    // F16 draft KV makes the pair exceed even the shortest q4 plan.
     set_profile(card(1_563, 24_000), root.join("local"));
+    let (short, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(short.draft.is_none());
+    // 1,700 MiB free gives 1,360: the genuine F16-reserved pair fits at
+    // 4,096 tokens but not 8,192, so the target shrinks before drafting.
+    set_profile(card(1_700, 24_000), root.join("local"));
     let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!(
         (args.ngl, args.all_layers, args.ctx, args.kv),
@@ -1256,7 +1264,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     );
     assert_eq!(
         local_spec::draft_status(),
-        Some(("Gemma 4 12B draft model".to_string(), Decision::NeedsTest))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
     );
     // An older out-of-memory record capped the layers: a pair ignores the
     // cap (it would refuse it on every launch) but keeps the context cap.
@@ -1282,15 +1290,15 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     assert_eq!(
         local_spec::draft_status(),
         Some((
-            "Gemma 4 12B draft model".to_string(),
+            "Gemma 4 E4B draft model".to_string(),
             Decision::Off("the GPU layers override keeps part of the model off the GPU")
         ))
     );
     set_overrides(Overrides::default());
-    // In the gaming setup the pair moves to RAM: 1,563 MB free plans for
-    // 1,250 there too, so the context shrinks before the tier does.
+    // In the gaming setup the pair moves to RAM: a 1,360 MiB budget
+    // leaves room at 4,096 tokens after reserving the F16 draft KV.
     std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
-    set_profile(card(6_000, 1_563), root.join("local"));
+    set_profile(card(6_000, 1_700), root.join("local"));
     let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((gpu.ctx, gpu.kv), (8_192, KvType::Q8));
     set_gaming_test(true);
@@ -1354,6 +1362,13 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
 fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let (root, binary, model) = pair_rig("pair-argv");
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&binary)
+        .unwrap()
+        .write_all(b"printf '%s\\n' --fit\n")
+        .unwrap();
     let argv = |vram: u64| {
         set_profile(card(vram, 24_000), root.join("local"));
         set_free_probe(Arc::new(move || FreeNow {
@@ -1366,7 +1381,8 @@ fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     let heads = root.join("drafters").join(G12B_MTP);
     let heads = heads.to_string_lossy();
     // Room for both: the heads go out with their draft flags.
-    let paired = argv(1_563);
+    let paired = argv(1_700);
+    assert!(paired.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(
         paired
             .windows(2)
@@ -1561,7 +1577,7 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let file = root.join("mmproj-Huihui-gemma-4-12B-it-abliterated-BF16.gguf");
+    let file = root.join("mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf");
     std::fs::File::create(&file)
         .unwrap()
         .set_len(mb * 1024 * 1024)
@@ -1581,11 +1597,11 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
         }));
     };
     let probe = |vram: u64| free(vram, 24_000);
-    // 1,600 MB free plans for 1,280: the pair (1,160 at the shortest
-    // context) fits, and the pair with a 230 MB projector doesn't, so the
+    // 1,700 MB free plans for 1,360: the F16-reserved pair fits at the
+    // shortest context, and the pair with a 230 MB projector doesn't, so the
     // vision launch keeps its projector and starts without the drafter.
-    set_profile(card(1_600, 24_000), root.join("local"));
-    probe(1_600);
+    set_profile(card(1_700, 24_000), root.join("local"));
+    probe(1_700);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");
@@ -1687,6 +1703,7 @@ fn coding_36l(file_mb: u64) -> GgufMeta {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     }
 }
 
@@ -1788,12 +1805,13 @@ fn coding_model_respects_throttle_and_manual_overrides() {
 #[test]
 fn is_coding_model_matches_catalog_coding_models() {
     assert!(is_coding_model(Path::new(
-        "Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q2_K.gguf"
-    )));
-    assert!(is_coding_model(Path::new(
         "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
     )));
     assert!(is_coding_model(Path::new(
+        "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
+    )));
+    // Cut coding / non-coding filenames stay unrecognized.
+    assert!(!is_coding_model(Path::new(
         "gpt-oss-20b-heretic-ara-v3.MXFP4_MOE.gguf"
     )));
     assert!(!is_coding_model(Path::new(
@@ -1926,6 +1944,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
         kv_heads: vec![],
         key_length_swa: 0,
         value_length_swa: 0,
+        full_attention_interval: 0,
     };
     let a = autoconfig(
         &p,
@@ -2373,4 +2392,403 @@ fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
         "changing shard 2 size must invalidate tune_key"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hybrid_attention_picks_longer_ctx_or_fewer_cpu_experts_on_16gb_gpu() {
+    let p = amd_16gb_desktop();
+    let full = GgufMeta {
+        arch: "qwen35moe".into(),
+        block_count: 40,
+        context_length: 262_144,
+        embedding_length: 2_048,
+        head_count: 16,
+        head_count_kv: 2,
+        key_length: 256,
+        value_length: 256,
+        expert_count: 128,
+        expert_bytes: 10_000 * 1_024 * 1_024,
+        file_mb: 12_633,
+        full_attention_interval: 0,
+        ..dense_12b()
+    };
+    let hybrid = GgufMeta {
+        full_attention_interval: 4,
+        ..full.clone()
+    };
+    assert_eq!(kv_mb(&hybrid, 32_768, KvType::Q8), 340);
+    assert_eq!(kv_mb(&hybrid, 32_768, KvType::Q4), 180);
+    assert_eq!(kv_mb(&full, 32_768, KvType::Q8), 1_360);
+
+    let hybrid_plan = autoconfig(
+        &p,
+        &hybrid,
+        Backend::Vulkan,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let full_plan = autoconfig(
+        &p,
+        &full,
+        Backend::Vulkan,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let hybrid_cpu = hybrid_plan.n_cpu_moe.unwrap_or(0);
+    let full_cpu = full_plan.n_cpu_moe.unwrap_or(0);
+    assert!(
+        hybrid_plan.ctx > full_plan.ctx || hybrid_cpu < full_cpu,
+        "expected hybrid plan ({:?}, ctx={}, cpu_moe={}) to improve over full-attn ({:?}, ctx={}, cpu_moe={})",
+        hybrid_plan.kv,
+        hybrid_plan.ctx,
+        hybrid_cpu,
+        full_plan.kv,
+        full_plan.ctx,
+        full_cpu
+    );
+}
+
+#[test]
+fn autoconfig_floors_context_to_prompt_floor_when_gguf_metadata_omits_or_exceeds_it() {
+    let ample = machine(
+        vec![gpu(
+            GpuVendor::Nvidia,
+            "NVIDIA GeForce RTX 4090",
+            24_576,
+            Some(23_500),
+        )],
+        65_536,
+        Some(48_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let missing_ctx = GgufMeta {
+        context_length: 0,
+        ..dense_12b()
+    };
+    let plan_missing = autoconfig(
+        &ample,
+        &missing_ctx,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        plan_missing.ctx >= PROMPT_FLOOR_CTX,
+        "missing GGUF context_length should floor to at least {PROMPT_FLOOR_CTX}, got {}",
+        plan_missing.ctx
+    );
+
+    let big_ctx = GgufMeta {
+        context_length: 32_768,
+        ..dense_12b()
+    };
+    let plan_big = autoconfig(
+        &ample,
+        &big_ctx,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert!(
+        plan_big.ctx >= PROMPT_FLOOR_CTX && plan_big.ctx <= 32_768,
+        "32K GGUF on ample VRAM should pick at least {PROMPT_FLOOR_CTX}, got {}",
+        plan_big.ctx
+    );
+}
+
+#[test]
+fn to_args_emits_independent_k_and_v_cache_types_for_q8k_q4v() {
+    let a = LaunchArgs {
+        kv: KvType::Q8kQ4v,
+        flash_attn: true,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let flags = a.to_args();
+    for pair in [
+        ["--cache-type-k", "q8_0"],
+        ["--cache-type-v", "q4_0"],
+        ["--flash-attn", "on"],
+    ] {
+        assert!(
+            flags.windows(2).any(|w| w == pair),
+            "missing {:?} in {flags:?}",
+            pair
+        );
+    }
+    assert_eq!(KvType::Q8kQ4v.label(), "q8 keys, q4 values");
+}
+
+#[test]
+fn pick_ctx_prefers_q8k_q4v_over_q4_when_hybrid_reaches_the_floor() {
+    // On the 12 GB laptop card, full q8 cannot hold the 8K floor for the
+    // dense 12B while q8K+q4V and q4/q4 both can; the planner must keep
+    // hybrid instead of falling to full q4 for a longer context.
+    let p = rtx_4070_laptop();
+    let m = dense_12b();
+    let a = autoconfig(
+        &p,
+        &m,
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let (gpu_budget, _) = budgets(&p, Backend::Cuda, GovState::Normal);
+    let floor = Q8_FLOOR_CTX.min(m.context_length.max(4_096));
+    let slots = |ctx: u32| crate::route::local_flags::slot_count(GovState::Normal, ctx, false);
+    let q8_at_floor = need_mb(&m, floor, KvType::Q8, slots(floor)) <= gpu_budget;
+    let hybrid_at_floor = need_mb(&m, floor, KvType::Q8kQ4v, slots(floor)) <= gpu_budget;
+    let q4_at_floor = need_mb(&m, floor, KvType::Q4, slots(floor)) <= gpu_budget;
+    assert!(
+        !q8_at_floor && hybrid_at_floor && q4_at_floor,
+        "fixture: q8={q8_at_floor} hybrid={hybrid_at_floor} q4={q4_at_floor} budget={gpu_budget}"
+    );
+    assert_eq!((a.ctx, a.kv), (floor, KvType::Q8kQ4v));
+    assert!(a.flash_attn);
+}
+
+#[test]
+fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
+    let base = LaunchArgs {
+        ngl: 0,
+        ctx: 32_768,
+        kv: KvType::Q8,
+        ..autoconfig(
+            &rtx_4070_laptop(),
+            &dense_12b(),
+            Backend::Cuda,
+            GovState::Normal,
+            &Overrides::default(),
+            None,
+        )
+    };
+    let Retry::Again(step1) = after_oom(&base, 1) else {
+        panic!("expected rung step from q8");
+    };
+    assert_eq!((step1.ctx, step1.kv), (16_384, KvType::Q8kQ4v));
+
+    let Retry::Again(step2) = after_oom(&step1, 2) else {
+        panic!("expected rung step from q8k_q4v");
+    };
+    assert_eq!((step2.ctx, step2.kv), (8_192, KvType::Q4));
+
+    let big = LaunchArgs {
+        ctx: 65_536,
+        kv: KvType::Q8,
+        ngl: 49,
+        ..base.clone()
+    };
+    let Retry::Again(cut) = after_oom(&big, 1) else {
+        panic!("expected large-ctx OOM shrink");
+    };
+    assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
+}
+
+#[test]
+fn windows_dedicated_budget_limits_explicit_fit_for_dense_and_moe() {
+    use crate::device::windows_vram::{constrain, room_mb, AdapterRoom};
+    let mib = 1024 * 1024;
+    // The driver reports essentially the full 16 GiB despite other apps
+    // consuming ~2 GiB. The OS process budget is only 13.4 GiB.
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(16_140);
+    let row = |used: u64| AdapterRoom {
+        vendor: GpuVendor::Amd,
+        total_mb: 16_384,
+        room_mb: room_mb(16_384 * mib, 13_400 * mib, 0, Some(used * mib)),
+    };
+    let idle = constrain(p.clone(), &[row(2100)]);
+    assert_eq!(idle.gpus[0].free_vram_mb, Some(13_400));
+    let busy = constrain(p.clone(), &[row(7000)]);
+    let mut low = p.clone();
+    low.gpus[0].free_vram_mb = Some(4000);
+    assert_eq!(
+        constrain(low, &[row(2100)]).gpus[0].free_vram_mb,
+        Some(4000)
+    );
+    let mut unknown = p.clone();
+    unknown.gpus[0].free_vram_mb = None;
+    assert_eq!(constrain(unknown, &[]).gpus[0].free_vram_mb, Some(0));
+    assert_eq!(busy.gpus[0].free_vram_mb, Some(9384));
+    assert_eq!(room_mb(16_384 * mib, 13_400 * mib, 200 * mib, None), 13_200);
+    assert_eq!(
+        room_mb(16_384 * mib, 100 * mib, 200 * mib, Some(20_000 * mib)),
+        0
+    );
+    let mut big = *nyx_core::local_setup::local_models()
+        .iter()
+        .find(|r| r.is_chat())
+        .unwrap();
+    big.fit = true;
+    let plan = |p: &LocalProfile, meta: &GgufMeta| {
+        autoconfig_beside(
+            p,
+            meta,
+            Backend::Rocm,
+            GovState::Normal,
+            &Overrides {
+                ctx: Some(4096),
+                ..Default::default()
+            },
+            Beside {
+                catalog: Some(&big),
+                ..Default::default()
+            },
+        )
+    };
+    let dense = GgufMeta {
+        file_mb: 13_350,
+        ..dense_12b()
+    };
+    let moe = coding_36l(24_000);
+    let a = plan(&idle, &dense);
+    let b = plan(&busy, &dense);
+    assert!(!a.fit && !b.fit);
+    assert!(a.ngl < a.all_layers && b.ngl < a.ngl);
+    assert!(launch_need_mb(&dense, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&dense, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    assert!(a
+        .to_args()
+        .windows(2)
+        .any(|w| w == ["-ngl", &a.ngl.to_string()]));
+    let a = plan(&idle, &moe);
+    let b = plan(&busy, &moe);
+    assert!(!a.fit && !b.fit);
+    assert!(b.ngl < a.ngl || b.n_cpu_moe.unwrap_or(0) > a.n_cpu_moe.unwrap_or(0));
+    assert!(launch_need_mb(&moe, &a).0 <= budgets(&idle, Backend::Rocm, GovState::Normal).0);
+    assert!(launch_need_mb(&moe, &b).0 <= budgets(&busy, Backend::Rocm, GovState::Normal).0);
+    let mut linux = idle;
+    linux.os = "linux";
+    assert!(plan(&linux, &moe).fit, "non-Windows fit path is unchanged");
+}
+
+#[test]
+fn windows_dedicated_budget_does_not_borrow_from_another_adapter() {
+    use crate::device::windows_vram::{constrain, AdapterRoom};
+    let mut p = amd_16gb_desktop();
+    p.os = "windows";
+    p.gpus[0].vram_mb = 16_384;
+    p.gpus[0].free_vram_mb = Some(14_000);
+    p.gpus
+        .push(gpu(GpuVendor::Amd, "Second AMD GPU", 16_384, None));
+    let rows = [
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 12_000,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Amd,
+            total_mb: 16_384,
+            room_mb: 0,
+        },
+        AdapterRoom {
+            vendor: GpuVendor::Intel,
+            total_mb: 16_384,
+            room_mb: 16_384,
+        },
+    ];
+    let constrained = constrain(p, &rows);
+    assert!(constrained.gpus.iter().all(|g| g.free_vram_mb == Some(0)));
+    let a = autoconfig(
+        &constrained,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.ngl, 0);
+    assert!(!a.fit);
+}
+
+#[test]
+#[cfg(unix)]
+fn windows_dedicated_budget_disables_engine_fit_at_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_free_probe();
+    let root = crate::harness::test_dir("nyx-dedicated-fit");
+    let binary = root.join("llama-server");
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --fit --parallel\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let mut p = rtx_4070_laptop();
+    p.os = "windows";
+    p.gpus[0].free_vram_mb = Some(9000);
+    set_profile(p, root.join("local"));
+    set_state(GovState::Normal);
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    let argv = args.to_args();
+    assert!(argv.windows(2).any(|w| w == ["--fit", "off"]));
+    assert!(argv.iter().any(|w| w == "-ngl"));
+    assert!(!argv.windows(2).any(|w| w == ["--fit", "on"]));
+    // Older engines that do not advertise fit must not receive it.
+    std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' --parallel\n").unwrap();
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert!(!args.to_args().iter().any(|w| w == "--fit"));
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn actual_loaded_backend_rekeys_the_performance_arm() {
+    use crate::route::local_tune::{self as tune, Arm, Tag};
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = crate::harness::test_dir("actual-backend-tune");
+    let model = dir.join("model.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let p = amd_16gb_desktop();
+    set_profile(p.clone(), dir.clone());
+    let mut launch = autoconfig(
+        &p,
+        &dense_12b(),
+        Backend::Rocm,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    let arm = Arm {
+        slots: 1,
+        draft: false,
+        ubatch: 512,
+    };
+    let predicted = tune_key(&model, gguf::model_bytes(&model), &p, Backend::Rocm);
+    launch.run.tune = Some(Box::new(Tag {
+        key: tune::performance_key(&predicted, "Normal"),
+        arm,
+        base: arm,
+        cands: vec![arm],
+    }));
+    let actual = observed_tune_tag(&launch, &model, Backend::Cpu).unwrap();
+    assert!(actual.key.contains("|cpu|CPU|"));
+    assert!(!actual.key.contains("|ROCm|"));
+    assert_eq!(actual.arm, arm);
+    forget_profile();
+}
+
+#[test]
+fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() {
+    let model = std::path::Path::new("/home/user/models/gemma-4-31b-q4_k.gguf");
+    assert_eq!(
+        slow_split_reason(true, model, 2.04).as_deref(),
+        Some("gemma-4-31b-q4_k.gguf is split between the GPU and the CPU and decoded 2.0 tok/s")
+    );
+    assert_eq!(slow_split_reason(true, model, 6.1), None);
+    assert_eq!(slow_split_reason(false, model, 2.0), None);
 }

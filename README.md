@@ -28,7 +28,7 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 ## Features
 
 - **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
-- **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`), OS-level command sandboxing, and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
+- **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`) and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
 - **Local memory and optional on-device AI** — Persistent notes (`MEMORY.md` and the `amr/` SQLite FTS5 graph store) plus optional local model fallback when offline or handling sensitive data.
@@ -108,7 +108,7 @@ Launch `nyx-agent` (or open **Nyx Agent** from your system launcher). The first 
 nyx-agent                                         # launch the Tauri desktop app
 nyx-agent --autostart                             # start in the tray when Close to tray is on (also --agent, --tray)
 nyx-hub --oauth                                   # SuperGrok device-code sign-in
-nyx-hub --doctor                                  # check sandbox, tools, and config health
+nyx-hub --doctor                                  # check tools and config health
 ui/node_modules/.bin/tauri dev                    # run the desktop app from source (after npm ci --prefix ui)
 GROKHUB_HUB_PORT=18766 cargo run -p nyx-hub   # run the standalone LAN sync hub
 ```
@@ -140,7 +140,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 
 - **Config directory:** `~/.config/NyxAgent` on Linux (override with `GROKHUB_CONFIG`; migrates from `~/.config/GrokHub`), holding `shell.json`, `app.json`, `automations.json`, `loops.json`, `objectives.json`, `memory/MEMORY.md`, and `amr/`.
 - **Credentials:** stored in the OS keychain (`NyxAgent` / legacy `GrokHub` service) and `secrets.json` (`0600` permissions on Unix, user-only DACL on Windows). Nyx Agent never reads, copies, or modifies `~/.grok/auth.json`.
-- **Feature switches:** optional `<name>.toml` files in the config directory (such as `shell_sandbox.toml`, `compaction.toml`, and `history_trim.toml`); malformed keys fall back to defaults and surface in `--doctor`.
+- **Feature switches:** optional `<name>.toml` files in the config directory (such as `compaction.toml` and `history_trim.toml`); malformed keys fall back to defaults and surface in `--doctor`.
 
 ## Architecture
 
@@ -149,7 +149,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 | [`src-tauri/`](src-tauri) | Tauri 2 desktop and mobile shell workspace (`nyx-shell`, bin `nyx-agent`) |
 | [`ui/`](ui) | React 19, TypeScript, and Vite frontend (`grokhub-shell-ui`) |
 | [`crates/nyx-core/`](crates/nyx-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
-| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, OS sandboxes, approval gate, and model clients |
+| [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, approval gate, and model clients |
 | [`crates/nyx-code/`](crates/nyx-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
 | [`crates/nyx-desktop/`](crates/nyx-desktop) | Desktop computer-use and MCP server tools |
 | [`crates/nyx-hub/`](crates/nyx-hub) | Standalone LAN `/v1` sync and pairing hub (`nyx-hub`) |
@@ -159,7 +159,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 
 ## Documentation
 
-- [docs/REFERENCE.md](docs/REFERENCE.md) — Complete user, CLI, slash-command, sandbox, and settings reference
+- [docs/REFERENCE.md](docs/REFERENCE.md) — Complete user, CLI, slash-command, and settings reference
 - [docs/cross-platform/README.md](docs/cross-platform/README.md) — Tauri 2 + React + TypeScript shell architecture and smoke tests
 - [docs/compass/README.md](docs/compass/README.md) — Short module maps for each crate and subsystem
 - [PRIVACY.md](PRIVACY.md) — Privacy policy and on-device model routing rules

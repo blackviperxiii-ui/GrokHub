@@ -1,9 +1,9 @@
 //! The router's settings for a host that shares the GrokHub config folder but
 //! not the cabin's Settings screens (the Tauri shell). The cabin's `app.json`
-//! holds Local AI's switch, the typo tidy, OpenRouter's data policy and the
-//! spend limits; [`sync`] reads them there and hands them to the router, as
-//! the cabin does from its own Settings. Providers you added live in
-//! `providers.json`, which the router reads itself.
+//! holds Local AI's switch, the typo tidy, and OpenRouter's data policy; [`sync`]
+//! reads them there and hands them to the router, as the cabin does from its
+//! own Settings. Providers you added live in `providers.json`, which the router
+//! reads itself.
 //!
 //! Nothing here picks a model or an effort. A chat engine starts at
 //! [`chat_start`], and the router picks every step's provider, model and
@@ -14,7 +14,6 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::providers::{self, Routing};
-use super::spend::{self, SpendSettings};
 
 /// The cabin's settings file in the config folder.
 pub const APP_JSON: &str = "app.json";
@@ -33,8 +32,6 @@ pub struct HostRouting {
     pub prompt_cleanup: bool,
     /// OpenRouter's data policy (`providerRouting`).
     pub routing: Routing,
-    /// Spend settings (legacy app-side cap/ceiling keys are ignored).
-    pub spend: SpendSettings,
 }
 
 impl Default for HostRouting {
@@ -43,14 +40,13 @@ impl Default for HostRouting {
             local_model: true,
             prompt_cleanup: false,
             routing: Routing::default(),
-            spend: SpendSettings::default(),
         }
     }
 }
 
 /// The router's settings in `config_dir`'s `app.json`. A missing, oversized or
 /// unreadable file, or a value this build can't read, gives that default.
-/// Legacy cap/ceiling keys (`weeklySpendCapUsd`, `priceCeilingUsdPerM`) are ignored.
+/// Legacy cap/ceiling keys are ignored.
 pub fn read(config_dir: &Path) -> HostRouting {
     let path = config_dir.join(APP_JSON);
     let raw = std::fs::metadata(&path)
@@ -71,19 +67,14 @@ pub fn read(config_dir: &Path) -> HostRouting {
             .get("providerRouting")
             .and_then(|v| serde_json::from_value::<Routing>(v.clone()).ok())
             .unwrap_or_default(),
-        spend: SpendSettings::default(),
     }
 }
 
-/// Hands `s` to the router. A changed spend limit forgets the cached week.
+/// Hands `s` to the router.
 pub fn apply(s: &HostRouting) {
     super::local::set_enabled(s.local_model);
     super::local::set_prompt_cleanup(s.local_model && s.prompt_cleanup);
     providers::set_routing(s.routing.clone());
-    if spend::spend_settings() != s.spend {
-        spend::set_spend(s.spend);
-        super::budget::forget_week();
-    }
 }
 
 /// [`read`] then [`apply`]: call it before each chat turn, so a change in the
@@ -137,7 +128,6 @@ mod tests {
                 routing: Routing {
                     data: String::new()
                 },
-                spend: SpendSettings::default(),
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -146,12 +136,12 @@ mod tests {
     }
 
     #[test]
-    fn the_cabin_settings_reach_the_router_and_legacy_caps_are_ignored() {
+    fn the_cabin_settings_reach_the_router_and_legacy_keys_are_ignored() {
         let read = with_app_json(
             "set",
             "\u{feff}{\"localModel\":true,\"promptCleanup\":true,\
              \"providerRouting\":{\"data\":\"zdr\",\"sort\":\"price\"},\
-             \"weeklySpendCapUsd\":25,\"priceCeilingUsdPerM\":12,\"pauseOverBudget\":true}",
+             \"legacyUnusedKey\":25,\"pauseOverBudget\":true}",
         );
         assert_eq!(
             read,
@@ -159,7 +149,6 @@ mod tests {
                 local_model: true,
                 prompt_cleanup: true,
                 routing: Routing { data: "zdr".into() },
-                spend: SpendSettings::default(),
             }
         );
     }
@@ -174,7 +163,7 @@ mod tests {
     fn values_this_build_cannot_read_load_as_their_defaults() {
         let read = with_app_json(
             "bad",
-            r#"{"localModel":"yes","providerRouting":"zdr","weeklySpendCapUsd":-5,"priceCeilingUsdPerM":"cheap"}"#,
+            r#"{"localModel":"yes","providerRouting":"zdr","legacyCap":-5}"#,
         );
         assert_eq!(
             read,
@@ -184,7 +173,6 @@ mod tests {
                 routing: Routing {
                     data: String::new()
                 },
-                spend: SpendSettings::default(),
             }
         );
     }

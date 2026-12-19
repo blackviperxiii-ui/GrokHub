@@ -14,6 +14,7 @@ pub mod attention;
 pub mod auto_route;
 pub mod bandit;
 pub mod boundary;
+pub mod orchestration;
 pub mod budget;
 pub mod cabin;
 pub mod capabilities;
@@ -59,6 +60,9 @@ pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;
 pub mod local_live;
+pub mod local_pair;
+pub mod local_pair_fit;
+pub mod local_worker;
 pub mod local_perf;
 pub mod local_pin;
 pub mod local_preset;
@@ -79,6 +83,7 @@ pub mod local_warm;
 pub mod log;
 pub mod match_ask;
 pub mod policy;
+pub mod prefs;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
@@ -91,6 +96,7 @@ pub mod sizing;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
+pub mod switch_cost;
 pub mod table;
 pub mod task_steer;
 pub mod trial;
@@ -317,7 +323,7 @@ pub fn call_model(
         ..RouteCall::default()
     };
     rc.providers = true;
-    let ask_adult = adult::ask_explicit(&sent.input);
+    let ask_adult = adult::ask_explicit(&sent.input) || adult::ask_refusal_prone(&sent.input);
     let must_stay = adult::voice_on(&sent.input);
     let background = call.class.trim().starts_with("background:");
     rc.adult = if background {
@@ -628,6 +634,9 @@ pub struct RouteInput<'a> {
     /// saving over the rest of the chat beats re-sending its history
     /// ([`policy::pin_switch`]).
     pub pin_turns: Option<u32>,
+    /// Why a switch away from `episode_model` costs no cache this call (its
+    /// cache went cold, a compaction rebuilt its prefix), if it does.
+    pub switch_free: Option<switch_cost::SwitchFree>,
     /// R2b: what this call may spend (cost classes, the Fast policy, grants, budget).
     pub spend: spend::Spend,
     /// R3a DE2: the rung this task's signature is known to succeed at, for a fresh pick.
@@ -677,6 +686,9 @@ pub struct RouteInput<'a> {
     /// at stake. Not research (it needs the web), code or reasoning. Only
     /// such a turn may take the warm-local default online.
     pub light_chat: bool,
+    /// What the typed chat asks for, when the ask reader read the turn.
+    /// Research, debugging, multi-file code, plans and designs stay online.
+    pub ask_kind: Option<ask::AskKind>,
     /// Failover PR 3's quota ledger, as last detected: the scorer's hard
     /// filters read it, so a closed, spent or benched route is never
     /// picked in the first place (failover PR 6).
@@ -712,6 +724,9 @@ pub struct RouteInput<'a> {
     pub loaded_local_model: Option<&'a str>,
     /// True when this weak client (`T0`/`T1`) can borrow an online paired `T2+` Fleet host's GPU.
     pub fleet_gpu_available: bool,
+    /// Legacy Long reasoning preference. Saved values still deserialize, but
+    /// [`Router::choose`] ignores this field so a hidden pref cannot steer.
+    pub reasoning_where: Option<prefs::ReasoningWhere>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -742,8 +757,6 @@ pub struct Route {
     pub cost_class: CostClass,
     /// The plain model when the Fast variant was swapped in (the episode keeps this one).
     pub base: Option<String>,
-    /// A premium route this call wanted but you haven't approved: the cabin asks once.
-    pub premium_ask: Option<String>,
     /// Legacy field: Order 0.099 never parks a confirm card. Failures use
     /// `no_route` plus a clear pause reason instead.
     pub needs_confirm: Option<String>,
@@ -771,7 +784,6 @@ fn why_clause(plain: &str, rules: &[String]) -> String {
         "E5",
         "DE1",
         "DE2",
-        "DE3",
         "steer:harder",
         "steer:quicker",
         "d<0.3",
@@ -806,7 +818,6 @@ fn why_clause(plain: &str, rules: &[String]) -> String {
         Some("E5") => format!("{plain}, which never runs below High"),
         Some("DE1") => "the last steps went cleanly".into(),
         Some("DE2") => "this task has gone well at this level before".into(),
-        Some("DE3") => "most of the budget is used".into(),
         Some("steer:harder") => "you asked it to think hard".into(),
         Some("steer:quicker") => "you asked to keep it quick".into(),
         Some("d<0.3") => format!("{plain}, and this looks routine"),
@@ -1168,6 +1179,31 @@ impl Router {
             .copied()
             .filter(|id| !id.starts_with("openrouter/"))
             .collect();
+        if input.ask_kind == Some(ask::AskKind::Research) {
+            // Research needs the web: the cloud model with the best known
+            // search score takes it. Unknown scores never exclude a model,
+            // they only leave the pick to the usual order below.
+            let searchers: Vec<&str> = cloud_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    reg.get(id).is_none_or(|r| {
+                        r.meta.tool_calling != Some(false) && r.meta.card.caps.tools != Some(0)
+                    })
+                })
+                .collect();
+            let search = |id: &str| reg.scores(id).and_then(|s| s.search);
+            if let Some(best) = searchers.iter().filter_map(|id| search(id)).max() {
+                let top: Vec<&str> = searchers
+                    .iter()
+                    .copied()
+                    .filter(|id| search(id) == Some(best))
+                    .collect();
+                if let Some(pick) = try_subset(&top, ask::RULE_RESEARCH_BY_SEARCH, rules) {
+                    return pick;
+                }
+            }
+        }
         if is_light {
             let picked = if input.quota.openrouter.is_free_tier != Some(false) {
                 try_subset(&openrouter_free, "chat:openrouter_light", rules)
@@ -1425,33 +1461,45 @@ impl Router {
                 );
                 let stronger = attn.kind.breaks_episode_sticky()
                     && ranked.first().is_some_and(|m| m.as_str() != ep);
-                if !stronger {
-                    if let Some(turns) = input.pin_turns {
-                        // D12: a long chat moves to a cheaper model only when
-                        // the saving over its rest beats the uncached re-send.
-                        let price = |m: &str| reg.get(m).map(|r| &r.meta.prices);
-                        let down = ranked.first().filter(|m| {
-                            m.as_str() != ep
-                                && sound(m)
-                                && price(ep)
-                                    .zip(price(m))
-                                    .and_then(|(old, new)| {
-                                        policy::pin_switch(
-                                            old,
-                                            new,
-                                            input.lane(),
-                                            input.ctx_tokens,
-                                            turns,
-                                        )
-                                    })
-                                    .is_some_and(|s| s.pays())
-                        });
-                        if let Some(m) = down {
-                            rules.push("pin:downgrade".into());
-                            return keep(m);
+                if !stronger && (input.pin_turns.is_some() || input.switch_free.is_some()) {
+                    // D12: a long chat moves to a cheaper model only when
+                    // the saving over its rest beats the uncached re-send.
+                    // A cold cache or a rebuilt prefix re-sends it uncached
+                    // anyway, so then any saving pays, mid-turn too.
+                    let free = input.switch_free;
+                    let turns = input.pin_turns.unwrap_or(1);
+                    let price = |m: &str| reg.get(m).map(|r| &r.meta.prices);
+                    let down = ranked.first().filter(|m| {
+                        m.as_str() != ep
+                            && sound(m)
+                            && price(ep)
+                                .zip(price(m))
+                                .and_then(|(old, new)| {
+                                    policy::pin_switch(
+                                        old,
+                                        new,
+                                        input.lane(),
+                                        input.ctx_tokens,
+                                        turns,
+                                    )
+                                })
+                                .map(|s| if free.is_some() { s.free() } else { s })
+                                .is_some_and(|s| s.pays())
+                    });
+                    if let Some(m) = down {
+                        if let Some(f) = free {
+                            rules.push(f.rule().into());
                         }
+                        if input.pin_turns.is_some() {
+                            rules.push("pin:downgrade".into());
+                        }
+                        return keep(m);
+                    }
+                    if input.pin_turns.is_some() {
                         rules.push("pin:keep".into());
                     }
+                }
+                if !stronger {
                     rules.push("episode:keep".into());
                     return keep(ep);
                 }
@@ -1659,8 +1707,8 @@ impl Router {
                 .pick
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
-        let warm_chat = !input.chat_online_first
-            && input.local_warm
+        let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
+        let warm_chat = input.local_warm
             && input.light_chat
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
@@ -1668,6 +1716,7 @@ impl Router {
             && local::fits_by_trimming(input.class)
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled);
         let coding_first = !input.chat_online_first
+            && !online_ask
             && input.local_coding_first
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
@@ -2047,14 +2096,23 @@ impl Router {
         // A cloud candidate must exist for the default to be a choice at
         // all: with no cloud route the device is a fallback, and the
         // fallback paths below own the pick (and its cabin note).
-        let warm_local = if !input.chat_online_first
+        let warm_local = if (!input.chat_online_first || input.light_chat)
+            && !online_ask
             && input.local_warm
             && input.episode_model.is_none()
             && calm
             && ids.iter().any(|id| !local::is_local_model(reg, id))
             && sizing::warm_local_default(input.size.map(|s| s.size), throttled)
         {
-            if is_background || !has_named_local_models {
+            if input.chat_online_first && has_named_local_models {
+                // Light chat on the chat surface uses the model already
+                // loaded, never a swap: a load would cost the turn its speed
+                // and step past Dynamic OFF or a model the user named.
+                loaded_local.filter(|m| {
+                    ids.contains(m)
+                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, m)
+                })
+            } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()
             } else {
                 let pool = match surface {
@@ -2431,6 +2489,7 @@ impl Router {
             // guard still forces the turn local or answers with the
             // notice, so no cloud model ever sees it either way.
             rules.push("adult:local_only".into());
+            rules.push("auto:uncensored".into());
             ModelPick {
                 model: id.to_string(),
                 no_route: false,
@@ -2457,7 +2516,7 @@ impl Router {
                     }
                 },
             }
-        } else if input.fleet_gpu_available && !input.adult {
+        } else if input.fleet_gpu_available && !input.adult && !online_ask {
             rules.push("local:fleet_gpu".into());
             ModelPick {
                 model: local::FLEET_GPU_ROUTE_ID.to_string(),
@@ -2604,6 +2663,13 @@ impl Router {
         } else {
             chosen
         };
+        if !chosen.no_route {
+            let on_device =
+                local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model);
+            if let Some(rule) = ask::route_rule(input.light_chat, input.ask_kind, on_device) {
+                rules.push(rule.into());
+            }
+        }
         let provider = match split_provider_model(&chosen.model) {
             _ if (local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model))
                 && !chosen.no_route =>
@@ -2615,7 +2681,6 @@ impl Router {
             _ => provider,
         };
         let gb = provider == live::PROVIDER_GROK_BUILD;
-        let premium_ask: Option<String> = None;
         // The Fast variant goes only under the latency policy, and only on a
         // Grok Build sign-in (or Grok Build's own path): Grok 4.7 Fast isn't on
         // the public API, so a plain API key never gets it.
@@ -2813,7 +2878,6 @@ impl Router {
             replaced: chosen.replaced,
             cost_class,
             base,
-            premium_ask,
             needs_confirm: None,
         }
     }
@@ -2836,6 +2900,8 @@ mod r2b_tests;
 mod matrix_tests;
 #[cfg(test)]
 mod r3b_tests;
+#[cfg(test)]
+mod route_golden_tests;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -2851,6 +2917,8 @@ mod speed_bench_tests;
 
 #[cfg(test)]
 mod local_router_tests;
+#[cfg(test)]
+mod local_detect_tests;
 
 #[cfg(test)]
 mod facts_tests;
@@ -2983,6 +3051,94 @@ mod tests {
             d,
             ..RouteInput::default()
         }
+    }
+
+    fn research_input<'a>() -> RouteInput<'a> {
+        RouteInput {
+            chat_online_first: true,
+            ask_kind: Some(ask::AskKind::Research),
+            ..input("chat:default", "grok-4.5", 0.5)
+        }
+    }
+
+    #[test]
+    fn research_takes_the_best_known_searcher_that_can_use_tools() {
+        let mut reg = listed(&["grok-4.5", "grok-4.7", "grok-4.3"]);
+        let set = |reg: &mut Registry, id: &str, search: u8, tools: Option<u8>| {
+            let card = &mut reg.models.get_mut(id).unwrap().meta.card;
+            card.caps.search = Some(search);
+            card.caps.tools = tools;
+        };
+        // Bundled search scores fill on list; pin every candidate so the
+        // test's ranking (not the table) decides.
+        set(&mut reg, "grok-4.5", 70, None);
+        set(&mut reg, "grok-4.7", 80, None);
+        // The best search score, but it can't call tools: never picked for research.
+        set(&mut reg, "grok-4.3", 95, Some(0));
+        let none = BTreeMap::new();
+        let r = Router::choose(&research_input(), &reg, &none, &no_table(), 10);
+        assert_eq!(r.model, "grok-4.7", "{:?}", r.rule_ids);
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_BY_SEARCH));
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_ONLINE));
+    }
+
+    #[test]
+    fn research_with_unknown_search_scores_excludes_nobody() {
+        // Ids with no bundled search row: research must not prefer by search.
+        let reg = listed(&["acme/research-a", "acme/research-b"]);
+        let none = BTreeMap::new();
+        let plain = Router::choose(
+            &RouteInput {
+                ask_kind: None,
+                current_model: "acme/research-a",
+                ..research_input()
+            },
+            &reg,
+            &none,
+            &no_table(),
+            10,
+        );
+        let r = Router::choose(
+            &RouteInput {
+                current_model: "acme/research-a",
+                ..research_input()
+            },
+            &reg,
+            &none,
+            &no_table(),
+            10,
+        );
+        assert!(!r.no_route, "{:?}", r.rule_ids);
+        assert_eq!(r.model, plain.model, "{:?}", r.rule_ids);
+        assert_eq!(r.candidates_n, plain.candidates_n);
+        assert!(r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_ONLINE));
+        assert!(!r.rule_ids.iter().any(|x| x == ask::RULE_RESEARCH_BY_SEARCH));
+    }
+
+    #[test]
+    fn route_rule_names_each_ask_and_where_it_went() {
+        use ask::{route_rule, AskKind as K};
+        assert_eq!(
+            route_rule(true, Some(K::Greeting), true),
+            Some(ask::RULE_LIGHT_CHAT_LOCAL)
+        );
+        assert_eq!(
+            route_rule(true, Some(K::Chat), false),
+            Some(ask::RULE_LIGHT_CHAT_ONLINE)
+        );
+        assert_eq!(
+            route_rule(false, Some(K::Research), false),
+            Some(ask::RULE_RESEARCH_ONLINE)
+        );
+        for k in [K::Debug, K::CodeMulti, K::Plan, K::Design] {
+            assert_eq!(
+                route_rule(false, Some(k), false),
+                Some(ask::RULE_CODE_ONLINE)
+            );
+        }
+        assert_eq!(route_rule(false, Some(K::CodeSmall), false), None);
+        assert_eq!(route_rule(false, Some(K::Math), false), None);
+        assert_eq!(route_rule(false, None, false), None);
     }
 
     #[test]
@@ -4036,6 +4192,28 @@ mod tests {
         assert!(!a.no_route, "{a:?}");
         assert_eq!(a.provider, "local");
         assert!(a.rule_ids.iter().any(|id| id == "adult:local_only"));
+        assert!(a.rule_ids.iter().any(|id| id == "auto:uncensored"));
+    }
+
+    #[test]
+    fn saved_reasoning_where_no_longer_changes_the_route() {
+        let reg = listed(&["grok-4.7"]);
+        let none = BTreeMap::new();
+        let mut plain = input("chat:default", "grok-4.7", 0.8);
+        let mut online = plain.clone();
+        online.reasoning_where = Some(prefs::ReasoningWhere::Online);
+        let mut offline = plain.clone();
+        offline.reasoning_where = Some(prefs::ReasoningWhere::Offline);
+        plain.reasoning_where = None;
+        let a = Router::choose(&plain, &reg, &none, &no_table(), 10);
+        let b = Router::choose(&online, &reg, &none, &no_table(), 10);
+        let c = Router::choose(&offline, &reg, &none, &no_table(), 10);
+        assert_eq!(a.model, b.model);
+        assert_eq!(a.model, c.model);
+        assert_eq!(a.provider, b.provider);
+        assert_eq!(a.provider, c.provider);
+        assert!(!b.rule_ids.iter().any(|id| id == "route:pref_online"));
+        assert!(!c.rule_ids.iter().any(|id| id == "route:pref_offline"));
     }
 
     #[test]

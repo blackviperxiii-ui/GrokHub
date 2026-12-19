@@ -282,9 +282,15 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   const [bad, setBad] = useState(false);
   const editBtn = useRef<HTMLButtonElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
+  /** Set when the form closes, so focus goes back to the button once it is on screen again. */
+  const focusEditBtn = useRef(false);
 
   useEffect(() => {
     if (editing) firstField.current?.focus();
+    else if (focusEditBtn.current) {
+      focusEditBtn.current = false;
+      editBtn.current?.focus();
+    }
   }, [editing]);
 
   function edit() {
@@ -296,9 +302,9 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   }
 
   function cancel() {
+    focusEditBtn.current = true;
     setEditing(false);
     setBad(false);
-    window.requestAnimationFrame(() => editBtn.current?.focus());
   }
 
   async function save() {
@@ -311,8 +317,8 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
     setBad(false);
     // Stay open on a failed save, so what was typed is still there to try again.
     if (await onSave({ ...row, windowPct: shortPct, periodPct: longPct, periodResetsAtMs: dayMs(periodDay) })) {
+      focusEditBtn.current = true;
       setEditing(false);
-      window.requestAnimationFrame(() => editBtn.current?.focus());
     }
   }
 
@@ -440,7 +446,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return fleetMachines().then(
       (next) => {
         if (seq !== machinesSeq.current) return;
-        setMachines(next);
+        setMachines(Array.isArray(next) ? next : []);
         setMachinesFailed(false);
         setNow(Date.now());
       },
@@ -456,7 +462,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return fleetUsage().then(
       (next) => {
         if (seq !== usageSeq.current) return;
-        setUsage(next);
+        setUsage(next && typeof next === "object" ? next : { claude: null, grok: null });
         setUsageFailed(false);
         setNow(Date.now());
       },
@@ -472,7 +478,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     return getFleetRows().then(
       (next) => {
         if (seq !== rowsSeq.current) return;
-        setRows(next);
+        setRows(Array.isArray(next) ? next : []);
         setNow(Date.now());
       },
       (err) => {
@@ -515,7 +521,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     try {
       const next = await setFleetRow(row);
       rowsSeq.current += 1;
-      setRows(next);
+      setRows(Array.isArray(next) ? next : []);
       setNow(Date.now());
       clear();
       return true;

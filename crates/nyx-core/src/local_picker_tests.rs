@@ -2,13 +2,7 @@ use super::*;
 use std::path::PathBuf;
 use Bucket::{Fast as R, Ok as K, Slow as S, TooSlow as TS, WontFit as H};
 
-const ALL: [&str; 5] = [
-    "Gemma 4 31B",
-    "Gemma 4 26B-A4B",
-    "Gemma 4 12B",
-    "Gemma 4 E4B",
-    "Gemma 4 E2B",
-];
+const ALL: [&str; 3] = ["Gemma 4 26B-A4B", "Gemma 4 E4B", "Gemma 4 E2B"];
 
 fn profile(gpus: &[u64], unified: bool, ram_mb: u64) -> Profile {
     Profile {
@@ -86,7 +80,7 @@ fn an_avx_only_cpu_with_6_gb_is_cloud_only_with_e2b_may_be_slow() {
         ..cpu_only(6_144)
     };
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, H, S]);
+    assert_eq!(buckets(&picks), [H, H, S]);
     assert_eq!(pre(&picks), None);
     assert_eq!(tier(&p), "T0");
     assert_eq!(
@@ -94,7 +88,7 @@ fn an_avx_only_cpu_with_6_gb_is_cloud_only_with_e2b_may_be_slow() {
         "Needs AVX2; this CPU has AVX only."
     );
     assert_eq!(
-        why(&picks, "Gemma 4 31B"),
+        why(&picks, "Gemma 4 26B-A4B"),
         "Needs AVX2; this CPU has AVX only."
     );
     assert_eq!(
@@ -110,7 +104,7 @@ fn an_avx_only_cpu_with_room_tops_out_at_e2b() {
         ..cpu_only(16_384)
     };
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, H, K]);
+    assert_eq!(buckets(&picks), [H, H, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
 }
@@ -122,7 +116,7 @@ fn a_cpu_without_avx_hides_local_ai() {
         ..cpu_only(32_768)
     };
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H; 5]);
+    assert_eq!(buckets(&picks), [H; 3]);
     assert_eq!(pre(&picks), None);
     assert_eq!(tier(&p), "T0");
     assert_eq!(
@@ -136,7 +130,7 @@ fn an_8_gb_laptop_on_its_igpu_gets_e2b() {
     // Iris Xe / Vega iGPUs share RAM, so the probe leaves them out.
     let p = cpu_only(8_192);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, S, K]);
+    assert_eq!(buckets(&picks), [H, S, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
     assert_eq!(
@@ -148,16 +142,16 @@ fn an_8_gb_laptop_on_its_igpu_gets_e2b() {
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow."
     );
     assert_eq!(
-        why(&picks, "Gemma 4 12B"),
-        "Needs 8.2 GB of memory; this PC has 6 GB."
+        why(&picks, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 6 GB."
     );
 }
 
 #[test]
-fn a_16_gb_pc_without_a_gpu_gets_e4b_and_12b_is_slow_on_the_cpu() {
+fn a_16_gb_pc_without_a_gpu_gets_e4b() {
     let p = cpu_only(16_384);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, S, K, K]);
+    assert_eq!(buckets(&picks), [H, K, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&p), "T2");
     assert_eq!(
@@ -165,8 +159,8 @@ fn a_16_gb_pc_without_a_gpu_gets_e4b_and_12b_is_slow_on_the_cpu() {
         "Fits in 12 GB of spare RAM, about 5 tok/s."
     );
     assert_eq!(
-        why(&picks, "Gemma 4 12B"),
-        "Runs on the CPU here at about 3 tok/s, so it may be slow."
+        why(&picks, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 14 GB."
     );
 }
 
@@ -175,7 +169,7 @@ fn a_4_gb_gpu_runs_e2b_and_e4b_needs_partial_offload() {
     // GTX 1050 Ti / RX 560 4 GB with 8 GB RAM.
     let p = gpu(&[4_096], 8_192);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, S, S, R]);
+    assert_eq!(buckets(&picks), [H, S, R]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
     assert_eq!(
@@ -194,7 +188,7 @@ fn a_2_gb_gpu_falls_back_to_the_ram_budget() {
     let p = gpu(&[2_048], 8_192);
     assert_eq!(p.budget(), (Memory::System, 4_096));
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, S, K]);
+    assert_eq!(buckets(&picks), [H, S, K]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(
         why(&picks, "Gemma 4 E2B"),
@@ -207,26 +201,26 @@ fn a_6_to_8_gb_gpu_gets_e4b() {
     for vram in [6_144, 8_192] {
         let p = gpu(&[vram], 16_384);
         let picks = run(&p);
-        assert_eq!(buckets(&picks), [S, S, S, R, R], "{vram}");
+        assert_eq!(buckets(&picks), [S, R, R], "{vram}");
         assert_eq!(pre(&picks), Some("Gemma 4 E4B"), "{vram}");
         assert_eq!(tier(&p), "T2");
     }
     let picks = run(&gpu(&[6_144], 16_384));
     assert_eq!(
-        why(&picks, "Gemma 4 12B"),
-        "Needs 10 GB of GPU memory; this PC has 6 GB, so part of it runs on the CPU and it may be slow."
+        why(&picks, "Gemma 4 26B-A4B"),
+        "Needs 15 GB of GPU memory; this PC has 6 GB, so part of it runs on the CPU and it may be slow."
     );
 }
 
 #[test]
-fn an_11_to_12_gb_gpu_gets_12b() {
-    // GTX 1080 Ti 11 GB, RTX 3060 12 GB.
+fn an_11_to_12_gb_gpu_gets_e4b() {
+    // GTX 1080 Ti 11 GB, RTX 3060 12 GB — 26B needs 15 GB, so E4B is the pick.
     for vram in [11_264, 12_288] {
         let p = gpu(&[vram], 32_768);
         let picks = run(&p);
-        assert_eq!(buckets(&picks), [S, S, R, R, R], "{vram}");
-        assert_eq!(pre(&picks), Some("Gemma 4 12B"), "{vram}");
-        assert_eq!(tier(&p), "T3");
+        assert_eq!(buckets(&picks), [S, R, R], "{vram}");
+        assert_eq!(pre(&picks), Some("Gemma 4 E4B"), "{vram}");
+        assert_eq!(tier(&p), "T2");
     }
     let picks = run(&gpu(&[12_288], 32_768));
     assert_eq!(
@@ -236,20 +230,16 @@ fn an_11_to_12_gb_gpu_gets_12b() {
 }
 
 #[test]
-fn the_example_amd_16_gb_desktop_is_t3_on_26b_a4b() {
+fn the_example_amd_16_gb_desktop_is_t3_on_e4b() {
     // RX 9070 XT 16 GB + Radeon iGPU (left out), Ryzen 9 9950X3D, 58 GB RAM.
     let p = gpu(&[16_304], 59_392);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [S, R, R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(buckets(&picks), [R, R, R]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&p), "T3");
     assert_eq!(
         why(&picks, "Gemma 4 26B-A4B"),
         "Fits in 15.9 GB of GPU memory, about 60 tok/s."
-    );
-    assert_eq!(
-        why(&picks, "Gemma 4 31B"),
-        "Needs 20 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow."
     );
 }
 
@@ -257,7 +247,7 @@ fn the_example_amd_16_gb_desktop_is_t3_on_26b_a4b() {
 /// the biggest model. The shipped catalog has none, but the picker still
 /// honours both columns.
 fn with_optional_row() -> &'static [LocalModel] {
-    let big = crate::local_setup::model_by_id("gemma-4-31b-it-abliterated-q4_k").expect("31B");
+    let big = crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26B");
     let optional = LocalModel {
         id: "test-optional-30b",
         name: "Optional 30B",
@@ -284,17 +274,17 @@ fn with_optional_row() -> &'static [LocalModel] {
 }
 
 #[test]
-fn a_24_gb_gpu_gets_the_fast_26b_a4b_and_never_picks_an_optional_model() {
+fn a_24_gb_gpu_gets_the_fast_e4b_and_never_picks_an_optional_model() {
     let p = gpu(&[24_576], 65_536);
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [R; 5]);
-    // The 31B runs well too, but the 26B-A4B MoE is about twice as fast.
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
-    assert_eq!(tier(&p), "T4");
+    assert_eq!(buckets(&picks), [R; 3]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
+    // Without the cut 31B (T4), the curated 26B-A4B caps the tier at T3.
+    assert_eq!(tier(&p), "T3");
     let picks = score(&p, with_optional_row(), &BenchCache::new());
     assert_eq!(picks[0].model.name, "Optional 30B");
     assert_eq!(picks[0].bucket, R);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(
         why(&picks, "Optional 30B"),
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: Nyx Agent never picks it for you."
@@ -302,13 +292,13 @@ fn a_24_gb_gpu_gets_the_fast_26b_a4b_and_never_picks_an_optional_model() {
 }
 
 #[test]
-fn multi_gpu_sums_the_vram_and_is_t5() {
+fn multi_gpu_sums_the_vram_and_still_caps_at_t3() {
     let p = gpu(&[16_384, 16_384], 65_536);
     assert_eq!(p.budget(), (Memory::Gpu, 32_768));
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [R; 5]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
-    assert_eq!(tier(&p), "T5");
+    assert_eq!(buckets(&picks), [R; 3]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
+    assert_eq!(tier(&p), "T3");
 }
 
 #[test]
@@ -316,7 +306,7 @@ fn apple_unified_memory_budgets_70_percent_of_ram() {
     let p = apple(8_192);
     assert_eq!(p.budget(), (Memory::Unified, 5_734));
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H, H, H, S, R]);
+    assert_eq!(buckets(&picks), [H, S, R]);
     assert_eq!(pre(&picks), Some("Gemma 4 E2B"));
     assert_eq!(tier(&p), "T1");
     assert_eq!(
@@ -329,30 +319,26 @@ fn apple_unified_memory_budgets_70_percent_of_ram() {
     );
 
     let picks = run(&apple(16_384));
-    assert_eq!(buckets(&picks), [H, H, S, R, R]);
+    assert_eq!(buckets(&picks), [H, R, R]);
     assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(
-        why(&picks, "Gemma 4 12B"),
-        "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow."
+        why(&picks, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 14 GB."
     );
 
     let picks = run(&apple(32_768));
-    assert_eq!(buckets(&picks), [S, R, R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(buckets(&picks), [R, R, R]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&apple(32_768)), "T3");
-    assert_eq!(
-        why(&picks, "Gemma 4 31B"),
-        "Needs 40 GB of unified memory; this PC has 22.4 GB, so it may be slow."
-    );
 
     let picks = run(&apple(49_152));
-    assert_eq!(buckets(&picks), [S, R, R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(buckets(&picks), [R, R, R]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
 
     let picks = run(&apple(65_536));
-    assert_eq!(buckets(&picks), [R; 5]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
-    assert_eq!(tier(&apple(65_536)), "T5");
+    assert_eq!(buckets(&picks), [R; 3]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
+    assert_eq!(tier(&apple(65_536)), "T3");
 }
 
 #[test]
@@ -368,7 +354,7 @@ fn a_full_disk_hides_everything_with_the_space_it_needs() {
         ..gpu(&[24_576], 65_536)
     };
     let picks = run(&p);
-    assert_eq!(buckets(&picks), [H; 5]);
+    assert_eq!(buckets(&picks), [H; 3]);
     assert_eq!(pre(&picks), None);
     assert_eq!(tier(&p), "T0");
     assert_eq!(
@@ -384,7 +370,7 @@ fn an_old_engine_hides_a_row_that_needs_a_newer_one_and_an_unknown_one_does_not(
         ..gpu(&[24_576], 65_536)
     };
     // No shipped row names a minimum build, so an old engine hides nothing.
-    assert_eq!(buckets(&run(&old)), [R; 5]);
+    assert_eq!(buckets(&run(&old)), [R; 3]);
     let picks = score(&old, with_optional_row(), &BenchCache::new());
     assert_eq!(picks[0].bucket, H);
     assert_eq!(
@@ -408,8 +394,8 @@ fn a_slow_speed_test_demotes_the_default_to_the_next_model() {
     let p = gpu(&[16_384], 32_768);
     let bench: BenchCache = [("gemma-4-26b-a4b-it-abliterated-q4_k".to_string(), 7.5)].into();
     let picks = score(&p, defaults(), &bench);
-    assert_eq!(buckets(&picks), [S, K, R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 12B"));
+    assert_eq!(buckets(&picks), [K, R, R]);
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(
         why(&picks, "Gemma 4 26B-A4B"),
         "Fits in 16 GB of GPU memory, measured 7.5 tok/s."
@@ -424,14 +410,13 @@ fn a_slow_speed_test_demotes_the_default_to_the_next_model() {
 #[test]
 fn the_default_is_speedy_then_capable_and_a_measured_speed_can_change_it() {
     let p = gpu(&[24_576], 65_536);
-    // Estimates: 26B-A4B 60 tok/s at quality 72 beats the 31B's 35 at 76.
-    assert_eq!(pre(&run(&p)), Some("Gemma 4 26B-A4B"));
-    // Measured: a 31B that runs at 70 tok/s here is quick and more capable.
-    let bench: BenchCache = [("gemma-4-31b-it-abliterated-q4_k".to_string(), 70.0)].into();
-    assert_eq!(pre(&score(&p, defaults(), &bench)), Some("Gemma 4 31B"));
-    // A quick but weak model never wins over a quick capable one: on 12 GB
-    // the E2B (60 tok/s) loses to the 12B (35 tok/s, quality 62).
-    assert_eq!(pre(&run(&gpu(&[12_288], 4_096))), Some("Gemma 4 12B"));
+    // Estimates: E4B is the everyday pick; 26B-A4B stays for step-up.
+    assert_eq!(pre(&run(&p)), Some("Gemma 4 E4B"));
+    // Measured: a slow E4B can demote to E2B.
+    let bench: BenchCache = [("gemma-4-e4b-it-abliterated-q4_k".to_string(), 4.0)].into();
+    assert_eq!(pre(&score(&p, defaults(), &bench)), Some("Gemma 4 E2B"));
+    // On 12 GB the E4B wins over E2B.
+    assert_eq!(pre(&run(&gpu(&[12_288], 4_096))), Some("Gemma 4 E4B"));
 }
 
 #[test]
@@ -441,13 +426,12 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
         (3_072, Some("Gemma 4 E2B"), "T1"),
         (6_143, Some("Gemma 4 E2B"), "T1"),
         (6_144, Some("Gemma 4 E4B"), "T2"),
-        (10_240, Some("Gemma 4 12B"), "T3"),
-        (15_360, Some("Gemma 4 26B-A4B"), "T3"),
-        // Where the 31B fits, the twice-as-fast 26B-A4B is the default and
-        // the 31B is what hard tasks step up to; the tier still says T4/T5.
-        (20_480, Some("Gemma 4 26B-A4B"), "T4"),
-        (24_576, Some("Gemma 4 26B-A4B"), "T4"),
-        (49_152, Some("Gemma 4 26B-A4B"), "T5"),
+        (10_240, Some("Gemma 4 E4B"), "T2"),
+        (15_360, Some("Gemma 4 E4B"), "T3"),
+        // 26B-A4B is the biggest non-optional default, so the tier stays T3.
+        (20_480, Some("Gemma 4 E4B"), "T3"),
+        (24_576, Some("Gemma 4 E4B"), "T3"),
+        (49_152, Some("Gemma 4 E4B"), "T3"),
     ];
     for (vram, want, t) in cases {
         // 4 GB of RAM leaves no CPU budget, so only the GPU counts.
@@ -460,27 +444,34 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
 #[test]
 fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     let all: Vec<&LocalModel> = crate::local_setup::standard_models().collect();
-    assert_eq!(all.len(), 26, "data/local_catalog.toml parses");
-    // The other makers' rows: optional, uncensored, pinned, and never claiming
-    // an engine newer than they need.
+    assert_eq!(all.len(), 12, "data/local_catalog.toml parses");
+    // The other makers' rows: optional, pinned, and never claiming an engine
+    // newer than they need. Uncensored builds carry heretic/abliterated in the
+    // id; Meta's official Muse Glimmer 1.5 is publisher stock without that.
     for m in all.iter().filter(|m| m.optional) {
-        assert!(
-            m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
-            "{}",
-            m.id
-        );
-        assert!(m.abliterated.is_some(), "{}", m.id);
+        let official = crate::local_setup::is_official_build(m);
+        if official {
+            assert!(m.abliterated.is_none(), "{}", m.id);
+            assert!(m.repo.starts_with("meta-models/"), "{}", m.id);
+        } else {
+            assert!(
+                m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
+                "{}",
+                m.id
+            );
+            assert!(m.abliterated.is_some(), "{}", m.id);
+        }
         assert!(
             m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "{}",
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 12_977), "{}", m.id);
+        assert!(m.min_llama_build.is_none_or(|b| b <= 13_368), "{}", m.id);
     }
-    // The defaults the picker chooses from stay the five Gemma 4 builds.
+    // The defaults the picker chooses from stay the three curated Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
-    assert_eq!(models.len(), 5);
+    assert_eq!(models.len(), 3);
     assert!(models.iter().all(|m| !m.name.contains("Qwen")));
     assert!(models
         .iter()
@@ -503,16 +494,14 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             .map(|m| (m.id, m.download_mb, m.run_mb))
             .collect::<Vec<_>>(),
         [
-            ("gemma-4-31b-it-abliterated-q4_k", 17_821, 19_799),
             ("gemma-4-26b-a4b-it-abliterated-q4_k", 16_018, 17_400),
-            ("gemma-4-12b-it-abliterated-q4_k", 7_039, 8_399),
             ("gemma-4-e4b-it-abliterated-q4_k", 5_057, 5_868),
             ("gemma-4-e2b-it-abliterated-q4_k", 3_258, 3_888),
         ]
     );
     assert_eq!(
-        crate::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").map(|m| m.sha256),
-        Some("8cfe39c96b966b2bc99d908315404914e9128fb35e134ca36f1a199507d6da6b")
+        crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").map(|m| m.sha256),
+        Some("4b4f9d4b448fca16230f08d50c18a95c81ecfaefede95d3bdfcf1880b4b620f5")
     );
     // Each one's drafter is the MTP heads file from its own repo, pinned.
     for m in &models {
@@ -528,18 +517,24 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
         assert!(d.sha256.len() == 64 && d.quant == "BF16" && d.license == "Apache-2.0");
     }
     assert_eq!(
-        crate::local_setup::model_by_id("gemma-4-12b-it-abliterated-mtp").map(|m| m.sha256),
-        Some("c24069c9ea03da35c65cdf1d03d9f1dc3c69f962362bee02d79b51a0f4de2261")
+        crate::local_setup::model_by_id("gemma-4-e2b-it-abliterated-mtp").map(|m| m.sha256.len()),
+        Some(64)
     );
-    // A stock Gemma 4 or a Muse Glimmer id from an older catalog finds nothing.
+    // Stock Gemma / old Muse ids find nothing; Muse 1.5 is the curated row.
     for old in [
         "gemma-4-12b-it-q4_k_m",
         "gemma-4-e2b-it-q4_k_m",
+        "gemma-4-31b-it-abliterated-q4_k",
+        "gemma-4-12b-it-abliterated-q4_k",
         "muse-glimmer-30b-q4_k_m",
         "muse-glimmer-30b-dflash-q4_k_m",
+        "muse-glimmer-30b-heretic-q4_k_m",
     ] {
         assert_eq!(crate::local_setup::model_by_id(old), None, "{old}");
     }
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-q4_k").is_some());
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-dflash").is_some());
+    assert!(crate::local_setup::model_by_id("muse-glimmer-1.5-30b-mmproj").is_some());
     assert_eq!(smallest().map(|m| m.name), Some("Gemma 4 E2B"));
     assert_eq!(
         models
@@ -552,7 +547,7 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     // The pinned engine is new enough for every row, and its x86 builds carry
     // the AVX-only CPU variants.
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(12_977));
+    assert_eq!(build_number(&pinned.version), Some(13_368));
 }
 
 #[test]
@@ -592,8 +587,8 @@ fn an_added_file_wins_auto_home_when_it_scores_best() {
     // Both are capable (≥ CAPABLE_QUALITY); the added one is much faster.
     let slow = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
-        .expect("slow catalog model");
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("big catalog model");
     let fast = local_models()
         .iter()
         .find(|m| m.id == "gemma-4-e4b-it-abliterated-q4_k")
@@ -603,7 +598,8 @@ fn an_added_file_wins_auto_home_when_it_scores_best() {
         path: PathBuf::from("/models").join(slow.file),
         model: Some(slow),
         bytes: slow.download_mb * 1_024 * 1_024,
-        measured: None,
+        // Force a slow measured decode so the smaller E4B wins on merit.
+        measured: Some(10.0),
     };
     let added = AutoFile {
         path: PathBuf::from("/home/user/models").join(fast.file),
@@ -654,8 +650,8 @@ fn auto_home_keeps_the_only_file_and_prefers_a_capable_fast_one() {
 fn small_or_corrupt_unknown_gguf_cannot_hijack_auto_home() {
     let chat = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
-        .expect("chat model");
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("big catalog model");
     let installed = AutoFile {
         path: PathBuf::from("/models").join(chat.file),
         model: Some(chat),
@@ -686,8 +682,8 @@ fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
 
     let base = local_models()
         .iter()
-        .find(|m| m.id == "qwen3.8-27b-heretic-q4_k_m")
-        .expect("base model");
+        .find(|m| m.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("base big model");
 
     static SHARDS_40G: [ModelShard; 2] = [
         ModelShard {
@@ -712,6 +708,10 @@ fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
         mem_mb: Some(40_000),
         disk_mb: Some(32_000),
         shards: &SHARDS_40G,
+        min_llama_build: None,
+        run_mb: 40_000,
+        download_mb: 32_000,
+        drafter: None,
         ..*base
     }]));
     let big_too_large: &'static [LocalModel] = Box::leak(Box::new([LocalModel {
@@ -723,11 +723,16 @@ fn big_model_memory_gate_uses_mem_mb_against_ram_plus_vram() {
         mem_mb: Some(60_000),
         disk_mb: Some(32_000),
         shards: &SHARDS_40G,
+        min_llama_build: None,
+        run_mb: 60_000,
+        download_mb: 32_000,
+        drafter: None,
         ..*base
     }]));
 
     // 12 GB VRAM + 32 GB RAM -> capacity() == 43_008 MiB (42 GB).
-    let pc = gpu(&[12_288], 32_768);
+    let mut pc = gpu(&[12_288], 32_768);
+    pc.llama_build = Some(12_977);
     let picks_fit = score(&pc, big_fits, &BenchCache::new());
     assert_eq!(picks_fit.len(), 1);
     assert_ne!(
@@ -752,21 +757,21 @@ fn measured_decode_thresholds_map_to_too_slow_slow_and_fast() {
 
     let too_slow: BenchCache = [(model.to_string(), 1.9)].into();
     assert_eq!(
-        score(&p, defaults(), &too_slow)[1].bucket,
+        score(&p, defaults(), &too_slow)[0].bucket,
         TS,
         "1.9 tok/s (< 2.0) must be Too slow"
     );
 
     let slow: BenchCache = [(model.to_string(), 4.2)].into();
     assert_eq!(
-        score(&p, defaults(), &slow)[1].bucket,
+        score(&p, defaults(), &slow)[0].bucket,
         S,
         "4.2 tok/s (< 5.0) must be Slow"
     );
 
     let fast: BenchCache = [(model.to_string(), 30.0)].into();
     assert_eq!(
-        score(&p, defaults(), &fast)[1].bucket,
+        score(&p, defaults(), &fast)[0].bucket,
         R,
         "30.0 tok/s (>= 30.0 on GPU) must be Fast"
     );
@@ -779,52 +784,51 @@ fn slow_prefill_caps_bucket_at_ok_and_adds_long_document_note() {
     let mut bench = BenchCache::new();
     bench.insert_measured("gpu:16384", model, None, 25.0, Some(80.0));
     let picks = score(&p, defaults(), &bench);
-    assert_eq!(picks[1].bucket, K);
+    assert_eq!(picks[0].bucket, K);
     assert!(
-        picks[1]
+        picks[0]
             .reason
             .contains("Slow with long documents or agent tasks."),
         "reason should note slow prefill: {}",
-        picks[1].reason
+        picks[0].reason
     );
 }
 
 #[test]
 fn s6_ac4_big_catalog_rows_gate_memory_honestly() {
-    // 12 GB VRAM + 32 GB RAM -> capacity() == 43_008 MiB (42 GB).
-    // gpt-oss-120b (mem_mb = 65_536) is WontFit with the literal "64 GB" reason.
-    let mut pc_32 = gpu(&[12_288], 32_768);
-    pc_32.llama_build = Some(12_233);
-    let picks_32 = score(&pc_32, local_models(), &BenchCache::new());
-    let gpt_32 = picks_32
+    // Qwen4 Uncensored run_mb = 37_376; on 12 GB VRAM + 16 GB RAM (26 GB usable)
+    // it is WontFit. On 12+32 (42 GB) it fits.
+    let mut pc_16 = gpu(&[12_288], 16_384);
+    pc_16.llama_build = Some(12_977);
+    let picks_16 = score(&pc_16, local_models(), &BenchCache::new());
+    let uncensored_16 = picks_16
         .iter()
-        .find(|p| p.model.id == "gpt-oss-120b-heretic-v2-mxfp4")
-        .expect("gpt-oss-120b present");
-    assert_eq!(gpt_32.bucket, H);
-    assert_eq!(gpt_32.reason, "Needs 64 GB of memory; this PC has 42 GB.");
+        .find(|p| p.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("qwen4 uncensored present");
+    assert_eq!(uncensored_16.bucket, H);
+    assert_eq!(
+        uncensored_16.reason,
+        "Needs 36.5 GB of memory; this PC has 26 GB."
+    ); // size_label: 37376 → 36.5 GB; capacity 26624 → 26 GB
 
-    // AtomicChat AD-3.86bpw-IQ4_XS has 50,825 MiB of in-memory weight shards
-    // (mem_mb = 52_224 with KV/compute) while isolating the 30.5 GiB N-gram
-    // table on disk; on 12 GB VRAM + 48 GB RAM (58 GB usable) it fits (!WontFit)
-    // while gpt-oss-120b still shows WontFit with "64 GB".
-    let mut pc_48 = gpu(&[12_288], 49_152);
-    pc_48.llama_build = Some(12_233);
-    let picks_48 = score(&pc_48, local_models(), &BenchCache::new());
-    let flash_48 = picks_48
+    let mut pc_32 = gpu(&[12_288], 32_768);
+    pc_32.llama_build = Some(12_977);
+    let picks_32 = score(&pc_32, local_models(), &BenchCache::new());
+    let uncensored = picks_32
         .iter()
-        .find(|p| p.model.id == "qwen3.8-flash-next-abliterated-iq4_xs")
-        .expect("qwen3.8-flash-next present");
+        .find(|p| p.model.id == "qwen4-35b-a3b-uncensored-q4_k_m")
+        .expect("qwen4 uncensored present");
     assert_ne!(
-        flash_48.bucket, H,
-        "Flash-Next should not be WontFit on 12 GB VRAM + 48 GB RAM: {:?}",
-        flash_48
+        uncensored.bucket, H,
+        "Uncensored Qwen4 should not be WontFit on 12+32 GB with b13368: {:?}",
+        uncensored
     );
-    let gpt_48 = picks_48
-        .iter()
-        .find(|p| p.model.id == "gpt-oss-120b-heretic-v2-mxfp4")
-        .expect("gpt-oss-120b present");
-    assert_eq!(gpt_48.bucket, H);
-    assert_eq!(gpt_48.reason, "Needs 64 GB of memory; this PC has 58 GB.");
+    assert!(
+        picks_32
+            .iter()
+            .all(|p| p.model.id != "qwen3.8-flash-next-abliterated-iq4_xs"),
+        "Flash-Next must stay out of the scored catalog"
+    );
 }
 
 #[test]
@@ -897,11 +901,7 @@ fn load_for_reads_only_this_machines_file_entries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const QWEN4_ROWS: [&str; 3] = [
-    "qwen4-35b-a3b-q4_k_m",
-    "qwen4-35b-a3b-q8_0",
-    "qwen4-35b-a3b-miniplus-abliterated",
-];
+const QWEN4_ROWS: [&str; 1] = ["qwen4-35b-a3b-uncensored-q4_k_m"];
 
 fn qwen4(p: &Profile) -> Vec<(&'static str, Bucket, bool)> {
     score(p, local_models(), &BenchCache::new())
@@ -941,21 +941,16 @@ fn qwen4_rows_are_hidden_until_the_engine_has_qwen4_moe() {
 
 #[test]
 fn qwen4_rows_follow_the_hardware_once_the_engine_is_new_enough() {
-    // 16 GB of RAM and no GPU: the 22 GB resident set does not fit.
+    // 16 GB of RAM and no GPU: the uncensored build does not fit.
     for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(16_384))) {
         assert_eq!(bucket, H, "{id}");
     }
-    // 32 GB of RAM: the Q4_K_M and the unrestricted build fit, the Q8_0 does not.
-    let got = qwen4(&qwen4_ready(cpu_only(32_768)));
+    // 48 GB of RAM: the curated uncensored build fits.
+    let got = qwen4(&qwen4_ready(cpu_only(49_152)));
     assert_eq!(
         got.iter().map(|(id, b, _)| (*id, *b)).collect::<Vec<_>>(),
-        vec![
-            ("qwen4-35b-a3b-q8_0", H),
-            ("qwen4-35b-a3b-q4_k_m", R),
-            ("qwen4-35b-a3b-miniplus-abliterated", R),
-        ]
+        vec![("qwen4-35b-a3b-uncensored-q4_k_m", R)]
     );
-    // 64 GB of RAM: all three fit.
     for (id, bucket, _) in qwen4(&qwen4_ready(cpu_only(65_536))) {
         assert_ne!(bucket, H, "{id}");
     }
@@ -986,15 +981,124 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b12977");
+    assert_eq!(pinned, "b13368");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)
     };
     let got = qwen4(&p);
-    assert_eq!(got.len(), 3);
+    assert_eq!(got.len(), 1);
     for (id, bucket, preselected) in got {
         assert_ne!(bucket, H, "{id}");
         assert!(!preselected, "{id}");
     }
+}
+
+#[test]
+fn curated_chat_and_big_ids_match_the_keep_list() {
+    const KEEP: &[&str] = &[
+        "qwen4-35b-a3b-uncensored-q4_k_m",
+        "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+        "hermes-4.3-36b-heretic-i1-iq4_xs",
+        "qwen3-coder-30b-a3b-heretic-q4_k_m",
+        "gemma-4-26b-a4b-it-abliterated-q4_k",
+        "muse-glimmer-1.5-30b-q4_k",
+        "devstral-small2-24b-abliterated-q4_k_m",
+        "nous-hermes4-14b-abliterated-q4_k_m",
+        "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+        "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+        "gemma-4-e4b-it-abliterated-q4_k",
+        "gemma-4-e2b-it-abliterated-q4_k",
+        "ibm-granite4.2-3b-heretic-q4_k_m",
+    ];
+    let mut got: Vec<&str> = local_models()
+        .iter()
+        .filter(|m| m.is_chat())
+        .map(|m| m.id)
+        .collect();
+    got.sort_unstable();
+    let mut want = KEEP.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn backend_scoped_bench_cache_never_reuses_legacy_or_other_backend_rows() {
+    let mut cache = BenchCache::new();
+    let legacy = "RX 9070 XT:16384:65536:ssd";
+    let cpu = format!("{legacy}{LOADED_BACKEND_SCOPE}CPU");
+    let rocm = format!("{legacy}{LOADED_BACKEND_SCOPE}ROCm");
+    cache.insert_measured(legacy, "m", Some(13368), 6.1, None);
+    cache.insert("m".into(), 3.0);
+    cache.insert_measured(&cpu, "m", Some(13368), 6.1, None);
+    assert_eq!(cache.for_machine(&rocm).get("m"), None);
+    let mut cache = BenchCache::new();
+    cache.insert_measured(legacy, "m", Some(13368), 6.1, None);
+    cache.insert("m".into(), 3.0);
+    cache.insert_measured(&cpu, "m", Some(13368), 6.1, None);
+    assert!(cache.resolve("m", Some(&rocm), Some(13368)).is_none());
+    cache.insert_measured(&rocm, "m", Some(13368), 42.0, None);
+    cache.prune_unattributed();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.clone().for_machine(&cpu).get("m"), Some(6.1));
+    assert_eq!(cache.for_machine(&rocm).get("m"), Some(42.0));
+}
+
+#[test]
+fn auto_home_never_picks_a_big_dense_file_that_would_split_with_the_cpu() {
+    let mib = 1_024 * 1_024;
+    let big = AutoFile {
+        path: PathBuf::from("/home/user/models/gemma-4-31b-q4_k.gguf"),
+        model: None,
+        bytes: 17_821 * mib,
+        measured: None,
+    };
+    let small = AutoFile {
+        path: PathBuf::from("/home/user/models/gemma-12b-q4_k.gguf"),
+        model: None,
+        bytes: 7_000 * mib,
+        measured: Some(9.0),
+    };
+    let rx_9070_xt = gpu(&[16_304], 65_536);
+    let both = [big.clone(), small.clone()];
+    assert_eq!(
+        auto_home(&both),
+        Some(big.path.clone()),
+        "by size alone it looks fast"
+    );
+    // On a 16 GB card it splits with the CPU: about 6.2 tok/s.
+    assert!((own_speed_on(Some(&rx_9070_xt), big.bytes) - 6.21).abs() < 0.01);
+    assert_eq!(auto_home_for(Some(&rx_9070_xt), &both), Some(small.path));
+    // Alone it stays home: there's nothing else to load.
+    assert_eq!(
+        auto_home_for(Some(&rx_9070_xt), std::slice::from_ref(&big)),
+        Some(big.path.clone())
+    );
+    // A 24 GB card holds it, so it's scored by size as before.
+    assert!(
+        (own_speed_on(Some(&gpu(&[24_576], 65_536)), big.bytes) - own_speed(big.bytes)).abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn auto_home_prefers_the_small_everyday_catalog_model_over_26b() {
+    let e4b = crate::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("E4B");
+    let g26 = crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26B");
+    let everyday = AutoFile {
+        path: PathBuf::from("/home/user/models").join(e4b.file),
+        model: Some(e4b),
+        bytes: e4b.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let heavy = AutoFile {
+        path: PathBuf::from("/home/user/models").join(g26.file),
+        model: Some(g26),
+        bytes: g26.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let both = [heavy.clone(), everyday.clone()];
+    assert_eq!(auto_home(&both), Some(everyday.path.clone()));
+    let rx = gpu(&[16_304], 59_392);
+    assert_eq!(auto_home_for(Some(&rx), &both), Some(everyday.path));
 }

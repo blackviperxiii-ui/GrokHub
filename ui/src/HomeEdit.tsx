@@ -44,6 +44,7 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   const [cat, setCat] = useState<HomeCatalog | null>(null);
   const [pick, setPick] = useState<HomePick | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const ids = useId();
   const panelRef = useRef<HTMLElement>(null);
@@ -54,10 +55,10 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   }, []);
 
   useEffect(() => {
-    if (!cat) return;
+    if (!cat && !note) return;
     if (document.activeElement !== panelRef.current) return;
     panelRef.current?.querySelector<HTMLElement>("button, select, input")?.focus({ preventScroll: true });
-  }, [cat]);
+  }, [cat, note]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -74,15 +75,25 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   // Runs each time the editor shows. A pick changed here and not saved stays;
   // untouched, it takes the saved layout.
   const refresh = useEffectEvent((c: HomeCatalog) => {
+    if (!cat) setNote(null);
     setCat(c);
     if (!pick || pick === cat?.current) setPick(c.current);
   });
   useEffect(() => {
+    let active = true;
     homeCatalog().then(
-      (c) => refresh(c),
-      (err) => setNote(errorText(err)),
+      (c) => {
+        if (!active) return;
+        if (!c || !c.current || !Array.isArray(c.modules) || !Array.isArray(c.presets)) {
+          setNote("Couldn't load the Home tiles.");
+          return;
+        }
+        refresh(c);
+      },
+      (err) => { if (active) setNote(errorText(err, "Couldn't load the Home tiles.")); },
     );
-  }, []);
+    return () => { active = false; };
+  }, [attempt]);
 
   async function save() {
     if (!pick) return;
@@ -100,9 +111,21 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
     <section ref={panelRef} className="home-edit" aria-label="Edit Home" tabIndex={-1}>
       <h3>Edit Home</h3>
       {note && (
-        <p className="note status--error" role="status">
+        <p className="note status--error" role={cat ? "status" : "alert"}>
           {note}
         </p>
+      )}
+      {!cat && note && (
+        <div className="home-edit-actions">
+          <button type="button" className="primary" onClick={() => {
+            panelRef.current?.focus({ preventScroll: true });
+            setNote(null);
+            setAttempt((n) => n + 1);
+          }}>
+            Try again
+          </button>
+          <button type="button" className="quiet" onClick={() => onDone(false)}>Cancel</button>
+        </div>
       )}
       {!cat && !note && <p className="empty">Loading…</p>}
       {cat && pick && (

@@ -471,6 +471,8 @@ pub struct Page {
     pub slots: Vec<Slot>,
     pub xp: Xp,
     pub glance: Glance,
+    /// Desktop-only pairing summary; never send paired channel details to web viewers.
+    pub phone: Option<nyx_core::msg_channels::PairedMessageSummary>,
 }
 
 fn slot_key(slot: SlotId) -> &'static str {
@@ -825,6 +827,11 @@ pub fn layout_page(src: &Sources<'_>) -> Page {
         slots,
         xp: objectives.xp,
         glance: glance(src),
+        phone: if src.viewer.web() {
+            None
+        } else {
+            crate::channels::home_phone_summary(src.config_dir)
+        },
     }
 }
 

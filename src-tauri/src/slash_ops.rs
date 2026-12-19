@@ -146,18 +146,23 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
         Op::Usage => {
             let info = saved(cx, chat(cx)?)?;
             let u = &info.usage;
-            let line = nyx_agent::usage_label(
+            let chat_line = nyx_agent::usage_label(
                 u.input_tokens,
                 u.output_tokens,
                 u.reasoning_tokens,
                 u.cost_in_usd_ticks,
                 &info.meter,
             );
-            notice(if line.is_empty() {
-                "No usage recorded for this chat yet.".to_string()
+            let runs = nyx_core::run_metrics::read_runs(cx.config_dir);
+            let report = nyx_core::run_metrics::accepted_cost_report(&runs, nyx_core::now_ms());
+            let mut lines = Vec::new();
+            if chat_line.is_empty() {
+                lines.push("No usage recorded for this chat yet.".to_string());
             } else {
-                line
-            })
+                lines.push(chat_line);
+            }
+            lines.extend(report.usage_lines());
+            notice(lines.join("\n"))
         }
         Op::RewindNone => notice(REWIND_NA),
         Op::RewindList => {

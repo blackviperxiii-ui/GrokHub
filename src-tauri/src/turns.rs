@@ -349,7 +349,7 @@ pub async fn side_chat(
     let config_dir = state.config_dir.clone();
     let id = side_id.clone();
     // A side answer reads the folder its chat works in.
-    let own_folder = state.code_sessions.of(&conversation_id);
+    let own_folder = crate::own_folder(&state, &conversation_id);
     let stop = tauri::async_runtime::spawn_blocking(move || {
         let mut route = crate::route(&settings, agent::SessionMode::Btw, &config_dir)?;
         if let Some(dir) = own_folder {

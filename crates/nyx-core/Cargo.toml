@@ -50,7 +50,7 @@ regex = { version = "1.13", default-features = false, features = ["std", "perf",
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 # Read-only Matter / Thread LAN browse (Order 0.143). Never used to publish.
 # Fleet share advertise/discover also uses it (Order 0.0896).
-mdns-sd = "0.22.1"
+mdns-sd = "0.23.0"
 # Local adapter names and IPs for Fleet share address pick.
 if-addrs = "0.16"
 
@@ -71,3 +71,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
 ] }
+
+[dev-dependencies]
+# Ephemeral certificates for the HTTP facade's loopback TLS regression tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

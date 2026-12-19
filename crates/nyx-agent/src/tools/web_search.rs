@@ -381,7 +381,10 @@ pub(crate) fn run(args: &Value, fetch: &dyn PageFetch, stop: &dyn Fn() -> bool) 
                 &format!("{err}\n{KNOWLEDGE_FALLBACK}"),
             ))
         }
-        Err(err) => ToolOutput::err(err),
+        Err(err) => match super::classify_transport_err(&err) {
+            Some((kind, hint)) => ToolOutput::err_kind(err, kind, hint),
+            None => ToolOutput::err(err),
+        },
     }
 }
 

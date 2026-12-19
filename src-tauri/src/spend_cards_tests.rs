@@ -25,14 +25,6 @@ fn fresh(name: &str) -> (std::sync::MutexGuard<'static, ()>, Scratch) {
     (guard, Scratch(dir))
 }
 
-fn at(pct: u8) -> Budget {
-    Budget {
-        week: budget::week_of(NOW),
-        pct: Some(pct),
-        ..Budget::default()
-    }
-}
-
 const OPEN: NudgeGate = NudgeGate {
     in_task: false,
     quiet_hours: false,
@@ -49,45 +41,14 @@ fn nudge_facts() -> NudgeFacts {
 }
 
 #[test]
-fn no_app_side_budget_card_or_pause_ask_even_at_100_percent() {
-    let (_g, dir) = fresh("eighty");
-    let full = Budget {
-        week: budget::week_of(NOW),
-        pct: Some(100),
-        cap_usd: 10.0,
-        background_usd: 10.0,
-        ..Budget::default()
-    };
-    assert!(!full.tight());
-    assert!(!full.used_up());
-    assert!(full.admits_background(5.0));
-    assert!(!BudgetNotes::default().eighty_due(&full));
-    assert!(!BudgetNotes::default().must_ask(&full));
-    landed(&dir.0, &at(82), NudgeFacts::default(), OPEN, None, NOW);
-    assert_eq!(cards().card, None);
-    landed(
-        &dir.0,
-        &at(100),
-        NudgeFacts::default(),
-        OPEN,
-        None,
-        NOW + 1_000,
-    );
-    assert_eq!(cards().card, None);
-    assert!(!nyx_agent::route::live::take_budget_ask());
-    assert_eq!(current(), None);
-}
-
-#[test]
-fn current_never_promotes_take_budget_ask() {
-    let (_g, dir) = fresh("ask");
+fn tally_with_legacy_config_and_no_failing_tasks_emits_no_card() {
+    let (_g, dir) = fresh("legacy-empty");
     std::fs::write(
         dir.0.join("app.json"),
-        r#"{"weeklySpendCapUsd":25,"pauseOverBudget":true}"#,
+        r#"{"legacyCap":25,"pauseOverBudget":true}"#,
     )
     .unwrap();
     tally(&dir.0, OPEN, NOW);
-    assert!(!nyx_agent::route::live::take_budget_ask());
     assert_eq!(current(), None);
 }
 
@@ -98,10 +59,10 @@ fn the_nudge_waits_for_a_quiet_moment_and_not_now_mutes_it_for_thirty_days() {
         in_task: true,
         ..OPEN
     };
-    landed(&dir.0, &at(10), nudge_facts(), busy, Some("SuperGrok"), NOW);
+    landed(&dir.0, nudge_facts(), busy, Some("SuperGrok"), NOW);
     assert_eq!(cards().card, None);
 
-    landed(&dir.0, &at(10), nudge_facts(), OPEN, Some("SuperGrok"), NOW);
+    landed(&dir.0, nudge_facts(), OPEN, Some("SuperGrok"), NOW);
     let shown = current().unwrap();
     assert_eq!(shown.key, "nudge");
     assert_eq!(
@@ -115,17 +76,10 @@ fn the_nudge_waits_for_a_quiet_moment_and_not_now_mutes_it_for_thirty_days() {
     );
 
     // Shown within 30 days: not again.
-    landed(
-        &dir.0,
-        &at(10),
-        nudge_facts(),
-        OPEN,
-        None,
-        NOW + budget::DAY_MS,
-    );
+    landed(&dir.0, nudge_facts(), OPEN, None, NOW + budget::DAY_MS);
     assert_eq!(cards().card, None);
     let later = NOW + budget::NUDGE_EVERY_MS + 1;
-    landed(&dir.0, &at(10), nudge_facts(), OPEN, None, later);
+    landed(&dir.0, nudge_facts(), OPEN, None, later);
     let muted = answer(&dir.0, "nudge", false, later).unwrap();
     assert!(
         muted.status.ends_with("won't bring this up for 30 days."),

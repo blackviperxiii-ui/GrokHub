@@ -19,7 +19,7 @@ use crate::harness::{grant_destination, test_dir, UserClick};
 const NOW: u64 = 1_000_000;
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
 
-struct Rt;
+pub(super) struct Rt;
 impl LocalRuntime for Rt {
     fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
         Ok(json!({ "label": l[0], "score": 0.9 }))
@@ -95,7 +95,7 @@ const GROK: &[&str] = &[
     "grok-code-fast-1",
 ];
 
-fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::PathBuf {
+pub(super) fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::PathBuf {
     let dir = test_dir(label);
     providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
     let mut reg = Registry::default();
@@ -142,20 +142,20 @@ fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::
 }
 
 /// One routed ask: the model, the effort and the rules that fired.
-struct Picked {
-    model: String,
+pub(super) struct Picked {
+    pub(super) model: String,
     effort: Option<String>,
-    rules: Vec<String>,
+    pub(super) rules: Vec<String>,
 }
 
 impl Picked {
-    fn has(&self, rule: &str) -> bool {
+    pub(super) fn has(&self, rule: &str) -> bool {
         self.rules.iter().any(|r| r == rule)
     }
 }
 
 /// Route `text` once in a fresh episode the accuracy guard leaves alone.
-fn pick(
+pub(super) fn pick(
     dir: &std::path::Path,
     grok: bool,
     label: &str,
@@ -256,26 +256,73 @@ fn with_only_a_claude_key_hard_asks_get_the_strong_model_and_easy_ones_the_cheap
 }
 
 #[test]
-fn a_loaded_device_model_never_takes_online_chat_from_the_plan() {
+fn a_loaded_device_model_takes_light_chat_and_nothing_harder() {
     let dir = setup("m-warm", true, false, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let _on = ForceOn::with(Some(Arc::new(Rt)));
+    // Changed by router 5/9: light chat with nothing at stake now takes the
+    // warm device model instead of the plan (it used to stay online-first).
     for (label, text) in [
         ("m-warm-hi", "hi"),
         ("m-warm-fact", "what's the capital of France?"),
-        (
-            "m-warm-story",
-            "write me a short story about a dragon who learns to cook",
-        ),
     ] {
         let p = pick(&dir, true, label, text, 900, false);
+        assert!(
+            local::is_local(&p.model),
+            "{text}: {} {:?}",
+            p.model,
+            p.rules
+        );
+        assert!(p.has("route:light_chat_local"), "{text}: {:?}", p.rules);
+        assert!(p.has("size:warm_local"), "{text}: {:?}", p.rules);
+    }
+    let story = pick(
+        &dir,
+        true,
+        "m-warm-story",
+        "write me a short story about a dragon who learns to cook",
+        900,
+        false,
+    );
+    assert!(
+        story.has("route:light_chat_local") || story.has("route:light_chat_online"),
+        "{} {:?}",
+        story.model,
+        story.rules
+    );
+    // Research and code investigation never take the device model, even
+    // while it is loaded, and each records why it went online.
+    for (label, text, rule) in [
+        (
+            "m-warm-research",
+            "What are the patch notes for today's update?",
+            "route:research_online",
+        ),
+        (
+            "m-warm-debug",
+            "cargo build fails with error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable",
+            "route:code_online",
+        ),
+        (
+            "m-warm-multi",
+            "Rename the Config struct across every file in the crate and update all the call sites",
+            "route:code_online",
+        ),
+        (
+            "m-warm-plan",
+            "Make me a plan to get to Diamond in ranked this season, step by step",
+            "route:code_online",
+        ),
+        ("m-warm-design-rule", DESIGN, "route:code_online"),
+    ] {
+        let p = pick(&dir, true, label, text, 2_000, false);
         assert!(
             p.model.starts_with("grok-"),
             "{text}: {} {:?}",
             p.model,
             p.rules
         );
-        assert!(p.has("chat:online_first"), "{text}: {:?}", p.rules);
+        assert!(p.has(rule), "{text}: {:?}", p.rules);
         assert!(!p.has("size:warm_local"), "{text}: {:?}", p.rules);
     }
     for (label, text) in [
@@ -327,6 +374,9 @@ fn without_a_loaded_device_model_light_chat_stays_on_the_plan() {
     let p = pick(&dir, true, "m-cold-hi", "hi", 800, false);
     assert!(p.model.starts_with("grok-"), "{:?}", p.rules);
     assert!(!p.has("size:warm_local"), "{:?}", p.rules);
+    // Router 5/9: with no device model loaded, light chat records that it
+    // went online.
+    assert!(p.has("route:light_chat_online"), "{:?}", p.rules);
     let _ = std::fs::remove_dir_all(dir);
 }
 

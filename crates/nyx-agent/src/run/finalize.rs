@@ -128,6 +128,34 @@ pub(super) fn handle_empty_reply(
         }
     }
 
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+        && state.edit_verify.exhausted()
+    {
+        let (command, output, attempts) = match state.edit_verify.last_outcome() {
+            Some(crate::edit_verify::VerifyOutcome::Exhausted {
+                command,
+                output,
+                attempts,
+            }) => (command.clone(), output.clone(), *attempts),
+            _ => (
+                "verification".to_string(),
+                String::new(),
+                state.edit_verify.attempts(),
+            ),
+        };
+        let banner = crate::edit_verify::exhausted_banner(&command, attempts);
+        prepend_banner(history, on_event, last_assistant, banner);
+        on_event(LoopEvent::Findings(
+            crate::edit_verify::exhausted_findings_card(&command, &output, attempts),
+        ));
+        return EmptyReplyOutcome::Finish(
+            StopReason::VerificationExhausted { command, attempts },
+            state.stop_hook_active,
+        );
+    }
+
     // A steer sent while the lint and tests ran goes to the next
     // model call, before the end checks below read a reply it may
     // change.
@@ -180,6 +208,26 @@ pub(super) fn handle_empty_reply(
                 history.push(cabin_note(&finding.detail));
                 return EmptyReplyOutcome::ContinueStep;
             }
+        }
+    }
+    // A Code reply's file or line citation the run can't back (no such
+    // file, a line past its end, a file never read) goes back once, naming
+    // it. A repeat keeps the reply; the grounding check below flags it.
+    if input.depth == 0
+        && !state.citation_noted
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        if let Some(note) = citation_note(
+            last_assistant,
+            input.workspace,
+            &state.read_ledger,
+            &kept.modified_paths,
+        ) {
+            state.citation_noted = true;
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&note));
+            return EmptyReplyOutcome::ContinueStep;
         }
     }
     // Same once-then-keep shape as unread: a capability refusal ("I can't",
@@ -438,6 +486,23 @@ pub(super) fn handle_empty_reply(
     if take_steers(input, history, &mut state.repeats) {
         return EmptyReplyOutcome::ContinueStep;
     }
+    // Last of the checks that can send the run back, so it grades the
+    // answer that would go out.
+    if !state.judge_done {
+        if let Some(outcome) = run_judge(input, history, last_assistant, kept, state, drive_blocked, on_event)
+        {
+            return outcome;
+        }
+    }
+    // The reply may state only results whose row is verified: every ordered
+    // helper's row that is not goes on top of it.
+    let unverified: Vec<String> = crate::order_check::take_unverified(input.conversation_id)
+        .into_iter()
+        .filter(|line| !last_assistant.contains(line.as_str()))
+        .collect();
+    if !unverified.is_empty() {
+        prepend_banner(history, on_event, last_assistant, unverified.join("\n"));
+    }
     if unread_line {
         stop_with_note(
             history,
@@ -456,6 +521,112 @@ pub(super) fn handle_empty_reply(
         );
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
+}
+
+/// The line a run shows when its done list went out unchecked.
+pub(super) const JUDGE_SKIPPED_LINE: &str =
+    "The independent check of the done list could not run, so this answer went out unchecked.";
+
+/// Grades a run that wrote no code and drove no desktop against its done
+/// list ([`crate::judge`]). `None` lets the turn go on to end; unmet criteria
+/// send the run back until the rounds run out, then head the reply.
+#[allow(clippy::too_many_arguments)]
+fn run_judge(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    last_assistant: &str,
+    kept: &super::Kept,
+    state: &mut super::TurnState,
+    blocked: bool,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> Option<EmptyReplyOutcome> {
+    let criteria = crate::judge::criteria(state.brief.as_ref());
+    if blocked
+        || criteria.is_empty()
+        || crate::code_guard::is_chat_only(input.conversation_id)
+        || !crate::judge::applies(&kept.ran, &kept.modified_paths)
+    {
+        state.judge_done = true;
+        return None;
+    }
+    let verdict = crate::judge::grade(&mut crate::judge::JudgeIn {
+        criteria: &criteria,
+        model: input.model,
+        client: input.client,
+        cancel: input.cancel,
+        conversation_id: input.conversation_id,
+        last_assistant,
+        ran: &kept.ran,
+        written: &kept.modified_paths,
+        usage: &mut state.usage,
+    });
+    state.judge_rounds += 1;
+    match verdict {
+        crate::judge::Verdict::Satisfied => {
+            state.judge_done = true;
+            None
+        }
+        crate::judge::Verdict::Cancelled => {
+            Some(EmptyReplyOutcome::Finish(StopReason::Cancelled, true))
+        }
+        crate::judge::Verdict::Failed(why) => {
+            state.judge_done = true;
+            eprintln!("grokhub judge: {why}; the turn ends unchecked");
+            on_event(LoopEvent::Thought(JUDGE_SKIPPED_LINE.into()));
+            None
+        }
+        crate::judge::Verdict::Unmet(unmet)
+            if state.judge_rounds >= crate::judge::max_rounds(&crate::perm::config_dir()) =>
+        {
+            state.judge_done = true;
+            let banner = crate::judge::unmet_banner(&unmet, state.judge_rounds);
+            prepend_banner(history, on_event, last_assistant, banner);
+            None
+        }
+        crate::judge::Verdict::Unmet(unmet) => {
+            crate::route::ladder::note_low_check();
+            drop_failed_draft(history, on_event, last_assistant);
+            history.push(cabin_note(&crate::judge::send_back_note(&unmet)));
+            Some(EmptyReplyOutcome::ContinueStep)
+        }
+    }
+}
+
+/// Puts `banner` at the head of the run's last reply, once.
+fn prepend_banner(
+    history: &mut Vec<InputItem>,
+    on_event: &mut dyn FnMut(LoopEvent),
+    last_assistant: &str,
+    banner: String,
+) {
+    if last_assistant.trim_start().starts_with(&banner) {
+        return;
+    }
+    let trimmed = last_assistant.trim();
+    let replacement = if trimmed.is_empty() {
+        banner
+    } else {
+        format!("{banner}\n\n{trimmed}")
+    };
+    let updated_existing = if trimmed.is_empty() {
+        false
+    } else {
+        drop_failed_draft(history, on_event, last_assistant);
+        match history.last_mut() {
+            Some(InputItem::Message { role, content }) if role == "assistant" => {
+                *content = vec![ContentPart::InputText(replacement.clone())];
+                true
+            }
+            _ => false,
+        }
+    };
+    on_event(LoopEvent::Text(replacement.clone()));
+    if !updated_existing {
+        history.push(InputItem::Message {
+            role: "assistant".into(),
+            content: vec![ContentPart::InputText(replacement)],
+        });
+    }
 }
 
 /// Names on the tool list this turn actually sent.
@@ -478,7 +649,7 @@ enum VerifyStep {
     Stop(StopReason),
 }
 
-/// Runs sandboxed lint and build/test verification after edits, escalating to
+/// Runs lint and build/test verification after edits, escalating to
 /// a frontier model once when a local run exhausts its verification budget.
 #[allow(clippy::too_many_arguments)]
 fn run_edit_verification(
@@ -503,7 +674,7 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let lint_out = crate::edit_verify::run_sandboxed(
+        let lint_out = crate::edit_verify::run_verify(
             input.workspace,
             Some(input.conversation_id),
             lint,
@@ -532,6 +703,7 @@ fn run_edit_verification(
             &ran_args,
             !lint_out.failed,
             &lint_out.text,
+            lint_out.error_kind,
         ));
         if lint_out.failed {
             // Lint failures share MAX_ATTEMPTS with the test step.
@@ -544,8 +716,7 @@ fn run_edit_verification(
             match outcome {
                 crate::edit_verify::VerifyOutcome::Passed { .. } => {}
                 crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                    if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome)
-                    {
+                    if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
                         crate::route::ladder::note_low_check();
                         drop_failed_draft(history, on_event, last_assistant);
                         history.push(cabin_note(&note));
@@ -562,6 +733,12 @@ fn run_edit_verification(
                         && !crate::code_panel::session_local_only(input.conversation_id)
                         && !nyx_core::offline::enabled()
                     {
+                        let note = crate::edit_verify::escalation_note_with_delta(
+                            &command,
+                            &output,
+                            attempts,
+                            state.edit_verify.defect_delta(),
+                        );
                         state.verify_escalated = true;
                         state.edit_verify.reset_attempts_for_escalation();
                         on_event(LoopEvent::Thought(format!(
@@ -570,9 +747,7 @@ fn run_edit_verification(
                             lint.label
                         )));
                         drop_failed_draft(history, on_event, last_assistant);
-                        history.push(cabin_note(&crate::edit_verify::escalation_note(
-                            &command, &output, attempts,
-                        )));
+                        history.push(cabin_note(&note));
                         return VerifyStep::ContinueStep;
                     }
                     on_event(LoopEvent::Thought(format!(
@@ -580,6 +755,14 @@ fn run_edit_verification(
                          attempts.",
                         lint.label
                     )));
+                    if !state.verify_exhausted_noted {
+                        state.verify_exhausted_noted = true;
+                        drop_failed_draft(history, on_event, last_assistant);
+                        history.push(cabin_note(&crate::edit_verify::exhausted_note(
+                            &command, &output, attempts,
+                        )));
+                        return VerifyStep::ContinueStep;
+                    }
                     // Exhausted without escalate: end the turn; do not run tests.
                     skip_test_after_lint = true;
                 }
@@ -604,7 +787,7 @@ fn run_edit_verification(
             image: None,
         });
         let stop = || input.cancel.is_cancelled() || stop_for_halt(input);
-        let verify_out = crate::edit_verify::run_sandboxed(
+        let verify_out = crate::edit_verify::run_verify(
             input.workspace,
             Some(input.conversation_id),
             &cmd,
@@ -633,6 +816,7 @@ fn run_edit_verification(
             &ran_args,
             !verify_out.failed,
             &verify_out.text,
+            verify_out.error_kind,
         ));
         let outcome =
             state
@@ -644,7 +828,7 @@ fn run_edit_verification(
         match outcome {
             crate::edit_verify::VerifyOutcome::Passed { .. } => {}
             crate::edit_verify::VerifyOutcome::Failed { .. } => {
-                if let Some(note) = crate::edit_verify::EditVerifyState::failure_note(&outcome) {
+                if let Some(note) = state.edit_verify.failure_note_with_delta(&outcome) {
                     crate::route::ladder::note_low_check();
                     drop_failed_draft(history, on_event, last_assistant);
                     history.push(cabin_note(&note));
@@ -661,6 +845,12 @@ fn run_edit_verification(
                     && !crate::code_panel::session_local_only(input.conversation_id)
                     && !nyx_core::offline::enabled()
                 {
+                    let note = crate::edit_verify::escalation_note_with_delta(
+                        &command,
+                        &output,
+                        attempts,
+                        state.edit_verify.defect_delta(),
+                    );
                     state.verify_escalated = true;
                     state.edit_verify.reset_attempts_for_escalation();
                     on_event(LoopEvent::Thought(format!(
@@ -669,15 +859,21 @@ fn run_edit_verification(
                         cmd.label
                     )));
                     drop_failed_draft(history, on_event, last_assistant);
-                    history.push(cabin_note(&crate::edit_verify::escalation_note(
-                        &command, &output, attempts,
-                    )));
+                    history.push(cabin_note(&note));
                     return VerifyStep::ContinueStep;
                 }
                 on_event(LoopEvent::Thought(format!(
                     "Verification (`{}`) still failing after {attempts} attempts.",
                     cmd.label
                 )));
+                if !state.verify_exhausted_noted {
+                    state.verify_exhausted_noted = true;
+                    drop_failed_draft(history, on_event, last_assistant);
+                    history.push(cabin_note(&crate::edit_verify::exhausted_note(
+                        &command, &output, attempts,
+                    )));
+                    return VerifyStep::ContinueStep;
+                }
             }
         }
     }
@@ -722,6 +918,57 @@ fn handle_written_calls(
                 .join(", ")
         )
     })
+}
+
+/// Cited paths a note names before it says how many more there are.
+const CITATIONS_NAMED: usize = 5;
+
+/// The note that sends a reply back over `path:line` citations it can't
+/// back, or `None` when every one checks out. A file this run wrote counts as
+/// known even if no tool read it.
+pub(crate) fn citation_note(
+    reply: &str,
+    workspace: &Path,
+    read_ledger: &crate::grounding::ReadLedger,
+    modified: &[String],
+) -> Option<String> {
+    let report = crate::grounding::verify_citations(reply, workspace, Some(read_ledger));
+    let wrote = |label: &str| {
+        let path = label.rsplit_once(':').map_or(label, |(p, _)| p);
+        modified
+            .iter()
+            .any(|m| m.trim_start_matches("./").replace('\\', "/") == path)
+    };
+    // Only a `path:line` citation claims the run looked at that line; a
+    // bare file name may be a question, a plan or a file still to make.
+    let at_line = |label: &str| {
+        label
+            .rsplit_once(':')
+            .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let bad: Vec<&String> = report
+        .unverified
+        .iter()
+        .filter(|label| at_line(label) && !(report.unread.contains(*label) && wrote(label)))
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    let mut named = bad
+        .iter()
+        .take(CITATIONS_NAMED)
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = bad.len().saturating_sub(CITATIONS_NAMED);
+    if more > 0 {
+        named.push_str(&format!(" and {more} more"));
+    }
+    Some(format!(
+        "Your reply cites {named}, which this run can't back: the file is missing, the line is \
+         past its end, or no tool read it this run. Read the file and cite what is there, or \
+         leave the citation out. Do not guess a path or a line."
+    ))
 }
 
 fn finalize_grounding(

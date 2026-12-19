@@ -1,4 +1,4 @@
-//! Code tab slice 5b: per-project secrets for deploy runs.
+//! Per-project secrets that test runs put in their environment.
 //!
 //! Only the secret NAMES are written to disk, in `code-secrets.json` in the
 //! app config folder, keyed by the project's repo key (never inside the repo,
@@ -8,7 +8,6 @@
 //! that child's output passes through [`redact`] before it reaches the UI, the
 //! activity log or the agent. Nothing here ever returns a value to the window.
 
-use crate::runs::repo_key;
 use nyx_core::redact::{redact_held_secrets, redact_secrets};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -477,116 +476,6 @@ fn hide(text: &str, hidden: &[String]) -> String {
 /// contains another is hidden whole), then redact the usual token patterns.
 pub fn redact(text: &str, held: &[String]) -> String {
     hide(text, &hidden(held))
-}
-
-// ---- what the Code tab calls ----
-
-fn key_of(dir: &Path) -> String {
-    repo_key(dir, crate::repo::origin_url(dir).as_deref())
-}
-
-pub fn list_for(config_dir: &Path, workspace: &Path) -> SecretList {
-    list(config_dir, &key_of(workspace))
-}
-
-/// Put a secret change in the activity log: the name only, never the value.
-pub fn log_change(config_dir: &Path, repo_key: &str, summary: &str, keep: usize) {
-    let _ = crate::activity::append(
-        config_dir,
-        &crate::activity::Entry {
-            ts_ms: nyx_core::now_ms(),
-            kind: crate::activity::Kind::Secret,
-            repo_key: repo_key.to_string(),
-            host: String::new(),
-            branch: String::new(),
-            command: String::new(),
-            mode: String::new(),
-            approved_by: "user".into(),
-            exit: None,
-            summary: summary.to_string(),
-        },
-        keep,
-    );
-}
-
-/// [`set`] against the keychain, then log whether the name was added or its
-/// value replaced.
-pub fn set_logged(
-    config_dir: &Path,
-    vault: &dyn Vault,
-    repo_key: &str,
-    name: &str,
-    value: &str,
-    keep: usize,
-) -> Result<SecretList, String> {
-    let name = name.trim();
-    let existed = names_in(&load(config_dir), repo_key)
-        .iter()
-        .any(|n| n == name);
-    let list = set(config_dir, vault, repo_key, name, value)?;
-    let verb = if existed {
-        "Replaced the value of"
-    } else {
-        "Added"
-    };
-    log_change(
-        config_dir,
-        repo_key,
-        &format!("{verb} secret {name}."),
-        keep,
-    );
-    Ok(list)
-}
-
-/// [`delete`] against the keychain, then log it.
-pub fn delete_logged(
-    config_dir: &Path,
-    vault: &dyn Vault,
-    repo_key: &str,
-    name: &str,
-    confirmed: bool,
-    keep: usize,
-) -> Result<SecretList, String> {
-    let list = delete(config_dir, vault, repo_key, name, confirmed)?;
-    log_change(
-        config_dir,
-        repo_key,
-        &format!("Deleted secret {}.", name.trim()),
-        keep,
-    );
-    Ok(list)
-}
-
-/// [`held_values`] for the workspace's project, from the keychain.
-pub fn held_for(config_dir: &Path, workspace: &Path) -> Vec<String> {
-    held_values(config_dir, &Keychain, &key_of(workspace))
-}
-
-pub fn set_for(
-    config_dir: &Path,
-    workspace: &Path,
-    name: &str,
-    value: &str,
-    keep: usize,
-) -> Result<SecretList, String> {
-    set_logged(config_dir, &Keychain, &key_of(workspace), name, value, keep)
-}
-
-pub fn delete_for(
-    config_dir: &Path,
-    workspace: &Path,
-    name: &str,
-    confirmed: bool,
-    keep: usize,
-) -> Result<SecretList, String> {
-    delete_logged(
-        config_dir,
-        &Keychain,
-        &key_of(workspace),
-        name,
-        confirmed,
-        keep,
-    )
 }
 
 #[cfg(test)]

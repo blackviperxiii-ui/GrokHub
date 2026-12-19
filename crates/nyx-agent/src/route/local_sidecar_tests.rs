@@ -127,6 +127,9 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         binary: PathBuf::from("llama-server"),
         model: PathBuf::from("m.gguf"),
         embedding_model: None,
+        routed: false,
+        launch_log: None,
+        loaded_backend: Mutex::new(None),
         restarts: AtomicU64::new(0),
         last_used_secs: AtomicU64::new(last_used_secs),
         idle_unload_secs,
@@ -281,6 +284,20 @@ fn keep_warm_holds_the_model_while_needed_and_unloads_after_the_timeout() {
         "idle past the timeout once it isn't needed"
     );
     LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn keep_warm_skips_the_load_during_quiet_hours() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = std::env::temp_dir().join(format!("gh-sidecar-warm-quiet-{}", std::process::id()));
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    set_quiet_hours(true);
+    tick_keep_warm(&dir, true);
+    assert_eq!(LAST_NEEDED_SECS.load(Ordering::SeqCst), 0);
+    assert!(!WARMING.load(Ordering::SeqCst));
+    assert!(global_pid().is_none());
+    set_quiet_hours(false);
 }
 
 #[test]
@@ -791,7 +808,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        7
+        4
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -833,25 +850,25 @@ fn only_a_start_the_projector_alone_stopped_blames_the_projector() {
 fn a_picture_start_steps_down_only_to_a_smaller_model_that_can_see_it() {
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (g26, g12b, mistral, e2b) = (
+    let (g26, e4b, blind, e2b) = (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
-        "gemma-4-12b-it-abliterated-q4_k",
-        "mistral-small3.2-24b-heretic-q4_k_m",
+        "gemma-4-e4b-it-abliterated-q4_k",
+        "nous-hermes4-14b-abliterated-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
     );
-    let disk: Vec<_> = [g26, mistral, g12b, e2b]
+    let disk: Vec<_> = [g26, blind, e4b, e2b]
         .iter()
         .map(|id| (m(id), file(id)))
         .collect();
-    let seeing = [g26, g12b, e2b];
+    let seeing = [g26, e4b, e2b];
     assert_eq!(
         next_seeing(&file(g26), &disk, &seeing, false),
-        Some(file(g12b)),
+        Some(file(e4b)),
         "past the model that can't see"
     );
     assert_eq!(
-        next_seeing(&file(mistral), &disk, &seeing, false),
-        Some(file(g12b))
+        next_seeing(&file(blind), &disk, &seeing, false),
+        Some(file(e4b))
     );
     assert_eq!(next_seeing(&file(e2b), &disk, &seeing, false), None);
     // Keep loaded or a forced file: the pick only.
@@ -1186,15 +1203,12 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (g12b, e4b, e2b) = (
-        "gemma-4-12b-it-abliterated-q4_k",
+    let (g26, e4b, e2b) = (
+        "gemma-4-26b-a4b-it-abliterated-q4_k",
         "gemma-4-e4b-it-abliterated-q4_k",
         "gemma-4-e2b-it-abliterated-q4_k",
     );
-    let disk: Vec<_> = [g12b, e4b, e2b]
-        .iter()
-        .map(|id| (m(id), file(id)))
-        .collect();
+    let disk: Vec<_> = [g26, e4b, e2b].iter().map(|id| (m(id), file(id))).collect();
     // Out of memory steps once; a second one ends the walk.
     let drafted = LaunchArgs {
         draft: Some(Box::new(super::super::local_spec::DraftArgs {
@@ -1207,7 +1221,7 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
     };
     let oom = oom_error(&drafted, "");
     assert_eq!(
-        next_step(&oom, &file(g12b), &disk, false),
+        next_step(&oom, &file(g26), &disk, false),
         Some((file(e4b), StandIn::OutOfMemory))
     );
     assert_eq!(next_step(&oom, &file(e4b), &disk, true), None);
@@ -1222,7 +1236,7 @@ fn only_running_out_of_memory_steps_down_and_only_once() {
         "local model server stopped before it was ready",
         "there isn't room for the model and its draft model together",
     ] {
-        assert_eq!(next_step(err, &file(g12b), &disk, false), None, "{err}");
+        assert_eq!(next_step(err, &file(g26), &disk, false), None, "{err}");
     }
 }
 
@@ -1231,23 +1245,23 @@ fn a_stand_in_is_labelled_smaller_only_when_it_is_smaller_than_the_pick() {
     use super::super::local_swap::StandIn;
     let m = |id: &str| nyx_core::local_setup::model_by_id(id).unwrap();
     let file = |id: &str| PathBuf::from("/home/user/models").join(m(id).file);
-    let (moe, g12b, e4b) = (
+    let (moe, mid, small) = (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
-        "gemma-4-12b-it-abliterated-q4_k",
         "gemma-4-e4b-it-abliterated-q4_k",
+        "gemma-4-e2b-it-abliterated-q4_k",
     );
     let perf = Some(StandIn::Performance);
     let tight = Some(StandIn::Tight);
-    assert_eq!(stand_in_label(&file(e4b), &file(g12b), None, tight), tight);
+    assert_eq!(stand_in_label(&file(small), &file(mid), None, tight), tight);
     // A refused step up that lands on the pick runs the pick.
-    assert_eq!(stand_in_label(&file(g12b), &file(g12b), perf, tight), None);
+    assert_eq!(stand_in_label(&file(mid), &file(mid), perf, tight), None);
     assert_eq!(
-        stand_in_label(&file(g12b), &file(g12b), perf, Some(StandIn::OutOfMemory)),
+        stand_in_label(&file(mid), &file(mid), perf, Some(StandIn::OutOfMemory)),
         None
     );
     // One still bigger than the pick is still the step up.
-    assert_eq!(stand_in_label(&file(moe), &file(e4b), perf, tight), perf);
-    assert_eq!(stand_in_label(&file(e4b), &file(g12b), perf, None), perf);
+    assert_eq!(stand_in_label(&file(moe), &file(small), perf, tight), perf);
+    assert_eq!(stand_in_label(&file(small), &file(mid), perf, None), perf);
 }
 
 #[test]
@@ -1740,10 +1754,11 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     )
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
-    // A tiny added file can beat a slow catalog download on merit.
-    let slow = nyx_core::local_setup::model_by_id("qwen3.8-27b-heretic-q4_k_m")
-        .expect("slow catalog model");
-    let fast = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k")
+    // A tiny added file can beat a slower catalog download on merit.
+    // Hermes is capable but slower than Bolt on catalog tok/s estimates.
+    let slow = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs")
+        .expect("slower catalog model");
+    let fast = nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
         .expect("fast capable catalog model");
     let slow_path = models.join(slow.file);
     std::fs::write(&slow_path, vec![0u8; 64]).unwrap();
@@ -2209,6 +2224,16 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
         Some(super::super::local_preset::SLOT_EMBED)
     );
     assert!(args_on.iter().any(|a| a == "--models-preset"));
+    assert!(
+        args_on.windows(2).any(|w| w == ["--models-max", "1"]),
+        "without a proven first plan the real launch refuses co-load"
+    );
+    let ini = std::fs::read_to_string(bin.with_file_name("llama-models-preset.ini")).unwrap();
+    assert!(ini
+        .split_once("[embed]\n")
+        .unwrap()
+        .1
+        .contains("n-gpu-layers = 0"));
 
     let (_, routed_no_flag, emb_no_flag) =
         select_launch_args(&bin, &chat, "127.0.0.1", 8080, None, false, true, "-m FILE");
@@ -2343,7 +2368,8 @@ fn auto_switch_too_slow_activates_smaller_downloaded_model_only_when_enabled() {
     let models = dir.join("models");
     std::fs::create_dir_all(&models).unwrap();
 
-    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").expect("12b");
+    let big =
+        nyx_core::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26b");
     let small = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("e4b");
     let big_path = nyx_core::model_download::final_path(&models, big);
     let small_path = nyx_core::model_download::final_path(&models, small);
@@ -2467,7 +2493,7 @@ fn unified_ladder_selection_and_loading_note_share_one_path() {
     std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
 
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-    let standard = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let standard = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
     let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let standard_path = nyx_core::model_download::final_path(&models, standard);
@@ -2528,7 +2554,7 @@ fn the_idle_timer_steps_a_warm_big_model_back_to_the_light_one_after_its_grace_w
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(dir.join("bin").join(llama_server_name()), b"x").unwrap();
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-    let big = nyx_core::local_setup::model_by_id("gemma-4-12b-it-abliterated-q4_k").unwrap();
+    let big = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let big_path = nyx_core::model_download::final_path(&models, big);
     std::fs::write(&light_path, b"light").unwrap();
@@ -2693,6 +2719,39 @@ fn preferred_model_pins_home_and_resolves_a_path_on_disk() {
     )
     .unwrap();
     assert!(!preferred_set(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_persisted_cut_catalog_selection_still_loads_by_file() {
+    // AC-5: installed.json still names a curated-out id; the GGUF on disk
+    // remains the Auto home path even though model_by_id returns None.
+    let dir = crate::harness::test_dir("cut-catalog-installed-file");
+    let models = dir.join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    let id = "gemma-4-12b-it-abliterated-q4_k";
+    let file = "gemma-4-12B-it-abliterated-Q4_K.gguf";
+    let bytes = 64u64;
+    let path = models.join(file);
+    std::fs::write(&path, vec![9u8; bytes as usize]).unwrap();
+    assert!(nyx_core::local_setup::model_by_id(id).is_none());
+    std::fs::write(
+        models.join(nyx_core::model_download::INSTALLED_FILE),
+        serde_json::json!({
+            "id": id,
+            "file": file,
+            "sha256": "cut-row-sha",
+            "bytes": bytes,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    let loaded = nyx_core::model_download::installed(&models).expect("cut-row install");
+    assert_eq!(loaded.id, id);
+    assert_eq!(loaded.file, file);
+    assert_eq!(loaded.bytes, bytes);
+    assert_eq!(find_model(&dir).as_deref(), Some(path.as_path()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2934,4 +2993,151 @@ fn ensure_preferred_drains_background_work_and_defers_cleanly_while_reply_runs()
     clear_paths_cache();
     local_gov::reset_for_test();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn llama_args_honors_manual_ctx_override_and_clears() {
+    let _perf_guard = crate::route::local_perf::test_lock();
+    crate::route::local_perf::set_ctx_override(Some(24_576));
+    let args = llama_args(Path::new("/m.gguf"), "127.0.0.1", 4711);
+    assert!(
+        args.windows(2).any(|w| w == ["-c", "24576"]),
+        "expected -c 24576 in {args:?}"
+    );
+    crate::route::local_perf::set_ctx_override(None);
+}
+
+#[test]
+fn a_gpu_backend_that_did_not_load_is_named_with_the_loader_reason() {
+    let log = "load_backend: failed to load C:\\Users\\user\\AppData\\Roaming\\app\\bin\\ggml-hip.dll: The specified module could not be found.\r\n\
+load_backend: loaded CPU backend from C:\\Users\\user\\AppData\\Roaming\\app\\bin\\ggml-cpu-zen4.dll\r\n\
+main: server is listening on http://127.0.0.1:8080\n";
+    assert_eq!(
+        unloaded_backends(log),
+        vec![(
+            Backend::Rocm,
+            "ggml-hip.dll: The specified module could not be found.".to_string()
+        )]
+    );
+    let linux = "ggml_backend_load_best: failed to load /home/user/.config/app/bin/libggml-vulkan.so: libvulkan.so.1: cannot open shared object file\n\
+load_backend: failed to load /home/user/.config/app/bin/libggml-vulkan.so\n";
+    assert_eq!(
+        unloaded_backends(linux),
+        vec![(
+            Backend::Vulkan,
+            "libggml-vulkan.so: libvulkan.so.1: cannot open shared object file".to_string()
+        )]
+    );
+    // A model that failed to load, or a healthy GPU start, names no backend.
+    assert!(unloaded_backends(
+        "llama_model_load: failed to load model from /home/user/models/m.gguf\n\
+load_backend: loaded Vulkan backend from /home/user/bin/libggml-vulkan.so\n"
+    )
+    .is_empty());
+    assert_eq!(
+        unloaded_backends("load_backend: failed to load C:\\bin\\ggml-cuda.dll\n"),
+        vec![(Backend::Cuda, "ggml-cuda.dll didn't load".to_string())]
+    );
+}
+
+#[test]
+fn actual_backend_comes_from_model_buffers_not_loaded_libraries() {
+    let silent_cpu = "load_backend: loaded ROCm backend from ggml-hip.dll
+load_backend: loaded CPU backend from ggml-cpu.dll
+load_tensors: CPU_Mapped model buffer size = 13350.00 MiB
+";
+    assert_eq!(loaded_backend(silent_cpu, false), Some(Backend::Cpu));
+    let gpu = format!(
+        "{silent_cpu}load_tensors: ROCm0 model buffer size = 11000.00 MiB
+"
+    );
+    assert_eq!(loaded_backend(&gpu, false), Some(Backend::Rocm));
+    let host_only = "load_tensors: CUDA_Host model buffer size = 256.00 MiB
+load_tensors: CPU_Mapped model buffer size = 2560.00 MiB";
+    assert_eq!(loaded_backend(host_only, false), Some(Backend::Cpu));
+    assert_eq!(
+        loaded_backend(
+            "load_backend: loaded Vulkan backend from ggml-vulkan.dll",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        loaded_backend(
+            "load_tensors: Unknown0 model buffer size = 100.00 MiB",
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        loaded_backend(
+            "load_tensors: Vulkan0 model buffer size = 100.00 MiB
+load_tensors: CUDA0 model buffer size = 100.00 MiB",
+            false
+        ),
+        None
+    );
+    // Even a healthy router parent is not proof that a particular child loaded.
+    assert_eq!(loaded_backend(&gpu, true), None);
+}
+
+#[test]
+fn router_backend_uses_only_latest_chat_child_buffers() {
+    let log = "spawning server instance with name=chat on port 41001
+[41001] load_tensors: ROCm0 model buffer size = 10000.00 MiB
+spawning server instance with name=embed on port 41002
+[41002] load_tensors: CPU model buffer size = 90.00 MiB
+";
+    assert_eq!(loaded_backend(log, true), Some(Backend::Rocm));
+    let switched = format!(
+        "{log}spawning server instance with name=chat on port 41003
+"
+    );
+    assert_eq!(
+        loaded_backend(&switched, true),
+        None,
+        "new child has not loaded"
+    );
+    let switched = format!(
+        "{switched}[41003] load_tensors: CPU_Mapped model buffer size = 16018.00 MiB
+[41002] load_tensors: CUDA0 model buffer size = 99.00 MiB
+"
+    );
+    assert_eq!(loaded_backend(&switched, true), Some(Backend::Cpu));
+}
+
+#[cfg(unix)]
+#[test]
+fn independent_launch_logs_survive_a_new_server() {
+    let dir = crate::harness::test_dir("isolated-backend-logs");
+    let binary = dir.join("llama-server");
+    let (old, old_reader) = launch_log(&binary, 41001);
+    let (new, new_reader) = launch_log(&binary, 41002);
+    let write = |stderr: Stdio, msg: &str| {
+        let status = std::process::Command::new("sh")
+            .args(["-c", msg])
+            .stderr(stderr)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    write(
+        old,
+        "echo 'load_tensors: ROCm0 model buffer size = 42 MiB' >&2",
+    );
+    write(
+        new,
+        "echo 'load_tensors: CPU model buffer size = 42 MiB' >&2",
+    );
+    assert_eq!(
+        loaded_backend(&old_reader.unwrap().text().unwrap(), false),
+        Some(Backend::Rocm)
+    );
+    assert_eq!(
+        loaded_backend(&new_reader.unwrap().text().unwrap(), false),
+        Some(Backend::Cpu)
+    );
+    assert!(std::fs::read_to_string(server_log_path(&binary))
+        .unwrap()
+        .contains("CPU model buffer"));
 }

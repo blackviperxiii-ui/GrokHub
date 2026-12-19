@@ -17,6 +17,8 @@
 
 mod live;
 mod look;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_vram;
 
 pub use live::{apply_to_router, current, generation, read_now, set_display, start};
 pub use look::read_device;

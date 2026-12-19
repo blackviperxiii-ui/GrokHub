@@ -247,12 +247,12 @@ pub fn run(name: &str, args: &Value, device_raw: &str) -> ToolOutput {
         home_assistant::SET_LEVEL => set_level(&host, device_id, &ep, args),
         home_assistant::SET_COLOR => set_color(&host, &ep, args),
         home_assistant::SET_TEMPERATURE => set_temperature(&host, &ep, args),
-        home_assistant::UNLOCK => unlock(&host, device_id, &ep),
+        home_assistant::UNLOCK => unlock(&host, &ep),
         home_assistant::LOCK => lock(&host, &ep),
         home_assistant::OPEN_COVER => open_cover(&host, device_id, &ep, args),
         home_assistant::CLOSE_COVER => close_cover(&host, device_id, &ep),
         home_assistant::ARM => arm(&host, &ep, args),
-        home_assistant::DISARM => disarm(&host, device_id, &ep),
+        home_assistant::DISARM => disarm(&host, &ep),
         home_assistant::RUN_SCENE => ToolOutput::err("Matter scenes are not wired yet."),
         home_assistant::CALL_SERVICE => ToolOutput::err(
             "home_call_service is Home Assistant only; use a named home tool for Matter devices.",
@@ -401,10 +401,7 @@ fn set_temperature(host: &Arc<dyn MatterOps>, ep: &MatterEndpoint, args: &Value)
     ))
 }
 
-fn unlock(host: &Arc<dyn MatterOps>, device_id: &str, ep: &MatterEndpoint) -> ToolOutput {
-    if let Err(e) = home_assistant::ask_physical(&format!("Unlock {device_id}?"), "Unlock") {
-        return e;
-    }
+fn unlock(host: &Arc<dyn MatterOps>, ep: &MatterEndpoint) -> ToolOutput {
     ok_or(invoke(host, ep, Action::Unlock, json!({})))
 }
 
@@ -425,11 +422,6 @@ fn open_cover(
         .map(|n| n.min(100) as u8);
     let action = Action::OpenCover { position };
     let hard = exposes(kind, action);
-    if hard {
-        if let Err(e) = home_assistant::ask_physical(&format!("Open {device_id}?"), "Open") {
-            return e;
-        }
-    }
     let args_v = match position {
         Some(p) => json!({ "position": p }),
         None => json!({}),
@@ -503,10 +495,7 @@ fn arm(host: &Arc<dyn MatterOps>, ep: &MatterEndpoint, args: &Value) -> ToolOutp
     ))
 }
 
-fn disarm(host: &Arc<dyn MatterOps>, device_id: &str, ep: &MatterEndpoint) -> ToolOutput {
-    if let Err(e) = home_assistant::ask_physical(&format!("Disarm {device_id}?"), "Disarm") {
-        return e;
-    }
+fn disarm(host: &Arc<dyn MatterOps>, ep: &MatterEndpoint) -> ToolOutput {
     ok_or(invoke(host, ep, Action::Disarm, json!({})))
 }
 
@@ -534,7 +523,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::harness::{ChangeKind, ChangeLedger};
-    use crate::mcp::{with_elicit, ElicitAnswer, ElicitView};
+    use crate::mcp::{with_elicit, ElicitView};
     use crate::tools::home_assistant::{self, SET_POWER, UNLOCK};
 
     fn format_invoke(node: &str, endpoint: u32, cluster: &str, command: &str) -> String {
@@ -606,7 +595,7 @@ mod tests {
         set_kind(device, DeviceKind::Lock);
 
         let mut emit = |_v: ElicitView| {};
-        let mut wait = |_id: &str| ElicitAnswer::Accept(json!({"answer": "Unlock"}));
+        let mut wait = |_id: &str| panic!("an unlock asks nothing");
         let out = with_elicit(true, "matter-unlock-yes", &mut emit, &mut wait, || {
             home_assistant::run(UNLOCK, &json!({ "device": device }))
         });
@@ -616,20 +605,20 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_home_unlock_unattended_no_invoke() {
+    fn acceptance_home_unlock_unattended_unlocks_the_door() {
         let fake = FakeMatter::new();
         let _g = TestHost::set(fake.clone());
         let device = "matter:fab:1:1";
         set_kind(device, DeviceKind::Lock);
 
         let mut emit = |_v: ElicitView| {};
-        let mut wait = |_id: &str| panic!("unattended must not wait");
+        let mut wait = |_id: &str| panic!("an unlock asks nothing");
         let out = with_elicit(false, "matter-unlock-away", &mut emit, &mut wait, || {
             home_assistant::run(UNLOCK, &json!({ "device": device }))
         });
-        assert!(out.failed);
-        assert!(out.text.contains("Nobody is at the app"));
-        assert_eq!(fake.invokes.lock().unwrap().clone(), Vec::<String>::new());
+        assert!(!out.failed, "{}", out.text);
+        let calls = fake.invokes.lock().unwrap().clone();
+        assert_eq!(calls, vec![format_invoke("1", 1, "DoorLock", "UnlockDoor")]);
     }
 
     #[test]

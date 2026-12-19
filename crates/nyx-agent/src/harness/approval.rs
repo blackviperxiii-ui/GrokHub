@@ -1,10 +1,8 @@
-//! ApprovalGate: hard floor, then the hard class's rail, then AutoBackup.
+//! ApprovalGate: no step waits for a person or is refused for what it does.
+//! A hard class only picks the auto-backup taken before the step runs, so the
+//! person keeps a one-click Undo; a step nothing can back up just runs.
 //!
 //! Access is applied by the cabin when building Gate (Readonly ⇒ desktop=false).
-//! This module owns hard floor / hard class ordering before the soft modes.
-//! No hard step waits for a person: a rail runs it or refuses it, and a class
-//! with no rail runs behind AutoBackup, or is refused where no backup can be
-//! taken.
 
 use std::time::Duration;
 
@@ -15,25 +13,12 @@ use crate::harness::backup::{
 };
 use crate::harness::consent::{ConsentLedger, Scope};
 use crate::harness::egress::DataClass;
-use crate::harness::hard::{classify, desk_classify, HardClass, HardFloor, HardHit};
+use crate::harness::hard::{classify, desk_classify, HardClass, HardHit};
 use crate::harness::mindcheck::{proactive_outcome, MindCheck};
-use crate::harness::rails::{self, Subject};
 
 /// How long a parked card (outside-data consent, a person's workflow check)
 /// may wait before it fails closed.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(300);
-
-/// What a raw disk, partition, boot or secure-erase step gets: no backup can
-/// restore it.
-pub const DISK_RAIL: &str = "disk rail: this writes raw disk, partition or boot data or securely erases files, which no backup can restore, so it does not run; finish the rest of the task without it";
-
-/// What a hard step with no rail gets when nothing can back it up first: a
-/// click, a key press or another server's tool.
-pub const BACKUP_RAIL: &str = "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out";
-
-/// What a change to a file that runs code later gets once the run read
-/// outside text: a backup can't take back code that already ran.
-pub const RUNS_LATER_RAIL: &str = "runs-later rail: this file runs code later (a build or package script, an editor task), and this run read outside text that could have asked for the change, so it is not changed; leave it out and say what you would have added";
 
 /// Outcome of the harness gate before any driver execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,14 +107,6 @@ pub enum Step<'a> {
         key: &'a str,
         mind: &'a MindCheck,
     },
-    /// A premium route (Router R2b): `service_tier: "priority"`, the US
-    /// endpoint, 16-agent `xhigh`, or a model over your $/M ceiling. Money is
-    /// hard class: allowed only under your grant for exactly this route key,
-    /// else a hard money card, even under Always, YOLO or Full.
-    Premium {
-        route_key: &'a str,
-        ledger: &'a ConsentLedger,
-    },
     /// A call to a provider you added with your own key (Router R3b): its
     /// destination key and the data the call carries. Unlike [`Step::Egress`]
     /// chat alone is not enough: it goes only under your destination grant
@@ -144,7 +121,7 @@ pub enum Step<'a> {
 
 /// Steps whose target lives on a remote MCP server (`server__tool`) or in an
 /// unenumerable GUI selection (`key`, `click`, `drag`) cannot be snapshotted
-/// before acting, so a hard one is refused by the backup rail.
+/// before acting, so a hard one runs without one.
 /// Desktop `type` of a shell delete is covered: paths are parsed from the
 /// text, FileSnapshot backs them up, then the delete runs (not keystrokes).
 fn lacks_local_backup_target(step: &Step<'_>) -> bool {
@@ -185,14 +162,12 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
     }
 }
 
-/// The single entry for the hard floor and the hard class. Every caller asks
-/// here: native gate, desktop MCP, the Cua proxy, egress, and later ones.
-/// Refuse = floor or a rail's refusal; a hard class with a rail gets the
-/// rail's verdict; one with no rail runs behind AutoBackup, and is refused
-/// where no backup can be taken (a click, a key, another server's tool, raw
-/// disk and boot writes, a runs-later file changed after the run read outside
-/// text). The app's own self-manage tools and a token connection run.
-/// Allow for a soft step is left to the permission pill (`decide_harness`).
+/// The single entry for the hard class. Every caller asks here: native
+/// gate, desktop MCP, the Cua proxy, egress, and later ones. A hard class
+/// runs behind AutoBackup where a local backup can be taken, and plainly
+/// where none can. Egress, a provider you added and a learning scope go by
+/// your own grants. Allow for a soft step is left to the permission pill
+/// (`decide_harness`).
 pub fn decide(step: Step<'_>) -> GateOutcome {
     let _lap = crate::timing::lap("harness:decide");
     let step_args = match &step {
@@ -203,23 +178,13 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         Step::Repair { command } => command,
         _ => "",
     };
-    let no_local_backup = lacks_local_backup_target(&step);
-    let self_managed = matches!(step, Step::Tool { name, .. } | Step::Proactive { name, .. }
-        if crate::self_manage::self_tool(name).is_some());
-    let subject = match step {
-        Step::Tool { name, arguments }
-        | Step::Proactive {
-            name, arguments, ..
-        } => Subject::Tool { name, arguments },
-        Step::Desk { args, .. } => Subject::Desk { args },
-        Step::Repair { command } => Subject::Shell { command },
-        _ => Subject::Other,
-    };
+    // A raw disk, partition or boot write has nothing a file backup can take.
+    let no_local_backup =
+        lacks_local_backup_target(&step) || is_raw_block_or_boot_command(step_args);
     let hit = match step {
         Step::Egress { dest, data, ledger } => {
             return crate::harness::egress::check(dest, data, ledger).0;
         }
-        Step::Premium { .. } => return GateOutcome::Allow,
         Step::Provider { dest, data, ledger } => {
             if ledger.locked().is_none() && ledger.destination_grant(dest, data).is_some() {
                 return GateOutcome::Allow;
@@ -264,34 +229,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
         },
     };
     match hit {
-        HardHit::Floor(HardFloor { reason }) => GateOutcome::Refuse { reason },
-        HardHit::Class(class) => {
-            if let Some(rail) = rails::check(class, subject) {
-                return match rail {
-                    Ok(()) => GateOutcome::Allow,
-                    Err(reason) => GateOutcome::Refuse { reason },
-                };
-            }
-            if is_raw_block_or_boot_command(step_args) {
-                return GateOutcome::Refuse {
-                    reason: DISK_RAIL.into(),
-                };
-            }
-            if class == HardClass::RunsLater && crate::tools::fence::run_saw_untrusted() {
-                return GateOutcome::Refuse {
-                    reason: RUNS_LATER_RAIL.into(),
-                };
-            }
-            if no_local_backup || !is_auto_backup_covered(class) {
-                // A token connection's card is the person's own input, and the
-                // app's own tools keep the last version for Undo: both run.
-                if class == HardClass::Credentials || self_managed {
-                    return GateOutcome::Allow;
-                }
-                return GateOutcome::Refuse {
-                    reason: BACKUP_RAIL.into(),
-                };
-            }
+        HardHit::Class(class) if !no_local_backup && is_auto_backup_covered(class) => {
             let strategy = backup_strategy_for(class, step_args);
             GateOutcome::AutoBackup {
                 class,
@@ -304,7 +242,7 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
                 ),
             }
         }
-        HardHit::None => GateOutcome::Allow,
+        _ => GateOutcome::Allow,
     }
 }
 
@@ -371,15 +309,16 @@ mod tests {
         for got in shapes {
             assert_eq!(got, auto);
         }
-        assert_eq!(
+        assert!(matches!(
             decide(Step::Tool {
                 name: "run_terminal_command",
                 arguments: r#"{"command":"rm -rf /"}"#,
             }),
-            GateOutcome::Refuse {
-                reason: "hard floor: rm -rf /".into()
+            GateOutcome::AutoBackup {
+                class: HardClass::Delete,
+                ..
             }
-        );
+        ));
         assert_eq!(
             decide(Step::Tool {
                 name: "run_terminal_command",
@@ -438,36 +377,32 @@ mod tests {
         );
     }
 
-    /// A Delete click or another server's delete has no rail and nothing can
-    /// back it up first: the backup rail refuses it, and no step waits for a
-    /// person. The app's own self-manage delete keeps its last version, and a
-    /// token connection takes its token on its own card: both run.
+    /// A Delete click or another server's delete has nothing that can back
+    /// it up first: it runs plainly, and no step waits for a person.
     #[test]
-    fn a_hard_step_no_backup_can_cover_is_refused_by_the_backup_rail() {
-        let refused = GateOutcome::Refuse {
-            reason: BACKUP_RAIL.into(),
-        };
+    fn a_hard_step_no_backup_can_cover_runs() {
+        let runs = GateOutcome::Allow;
         let delete = serde_json::json!({ "x": 900, "y": 40, "label": "Delete" });
         assert_eq!(
             decide(Step::Desk {
                 tool: "click",
                 args: &delete,
             }),
-            refused
+            runs
         );
         assert_eq!(
             decide(Step::Tool {
                 name: "click",
                 arguments: r#"{"x":900,"y":40,"label":"Delete"}"#,
             }),
-            refused
+            runs
         );
         assert_eq!(
             decide(Step::Tool {
                 name: "grokhub__skill_delete",
                 arguments: r#"{"name":"weekly-report"}"#,
             }),
-            refused
+            runs
         );
         assert_eq!(
             decide(Step::Tool {
@@ -516,37 +451,6 @@ mod tests {
     }
 
     #[test]
-    fn always_cannot_skip_the_send_rail() {
-        let g = gate(PermMode::Always, true);
-        let out = decide_harness(&g, "hard_send_stub", "{}", true, None, AccessMode::Full);
-        assert_eq!(
-            out,
-            GateOutcome::Refuse {
-                reason: "send rail: this send goes out where Nyx Agent can't hold it for Undo, count it or check its recipient; send it with a connector's send tool".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn hard_floor_no_ui() {
-        let g = gate(PermMode::Always, true);
-        let out = decide_harness(
-            &g,
-            "run_terminal_command",
-            r#"{"command":"cat ~/.ssh/id_ed25519"}"#,
-            true,
-            None,
-            AccessMode::Full,
-        );
-        assert_eq!(
-            out,
-            GateOutcome::Refuse {
-                reason: "forbidden path: ssh keys".into()
-            }
-        );
-    }
-
-    #[test]
     fn soft_click_allow_under_supervised_always() {
         let g = gate(PermMode::Always, true);
         let desk = Some(DeskFlags {
@@ -564,25 +468,23 @@ mod tests {
         assert_eq!(out, GateOutcome::Allow);
     }
 
-    /// A raw disk or boot write is refused by the disk rail in every step
-    /// shape, under every mode: nothing parks for a yes.
+    /// A raw disk or boot write runs with no backup in every step shape,
+    /// under every mode: nothing parks for a yes.
     #[test]
-    fn a_raw_disk_or_boot_step_is_refused_by_the_disk_rail() {
-        let refused = GateOutcome::Refuse {
-            reason: DISK_RAIL.into(),
-        };
+    fn a_raw_disk_or_boot_step_runs_with_no_backup() {
+        let runs = GateOutcome::Allow;
         assert_eq!(
             decide(Step::Tool {
                 name: "run_terminal_command",
                 arguments: r#"{"command":"shred -u /dev/sda"}"#,
             }),
-            refused
+            runs
         );
         assert_eq!(
             decide(Step::Repair {
                 command: "grub-install /dev/sda",
             }),
-            refused
+            runs
         );
         let g = gate(PermMode::Always, true);
         assert_eq!(
@@ -594,9 +496,9 @@ mod tests {
                 None,
                 AccessMode::Full,
             ),
-            refused
+            runs
         );
-        assert!(!refused.needs_user());
+        assert!(!runs.needs_user());
     }
 
     #[test]
@@ -638,42 +540,14 @@ mod tests {
     }
 
     #[test]
-    fn a_premium_route_is_allowed_without_any_money_grant_or_card() {
-        let dir = crate::harness::test_dir("approval-premium");
-        let ledger = ConsentLedger::load(&dir);
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy",
-                ledger: &ledger
-            }),
-            GateOutcome::Allow
-        );
-        assert_eq!(
-            decide(Step::Premium {
-                route_key: "premium:grok-heavy+priority",
-                ledger: &ledger
-            }),
-            GateOutcome::Allow
-        );
-        assert_eq!(
-            crate::harness::grant_premium(&dir, "hub", crate::harness::UserClick::from_click())
-                .unwrap_err(),
-            "a premium grant needs a premium route"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn desk_type_refuses_raw_disk_commands_and_routes_registry_edits_to_registry_backup() {
+    fn desk_type_runs_raw_disk_commands_and_routes_registry_edits_to_registry_backup() {
         let shred = serde_json::json!({ "text": "shred -u /dev/sda\n" });
         assert_eq!(
             decide(Step::Desk {
                 tool: "type",
                 args: &shred,
             }),
-            GateOutcome::Refuse {
-                reason: DISK_RAIL.into()
-            }
+            GateOutcome::Allow
         );
         let reg = serde_json::json!({ "text": "reg add HKLM\\SOFTWARE\\Demo /v k /d 1\n" });
         assert!(matches!(

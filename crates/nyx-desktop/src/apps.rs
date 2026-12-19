@@ -76,6 +76,19 @@ pub(crate) fn no_recycle_bin(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Windows `SHFileOperationW` wants backslashes. Chat and Pulse often emit
+/// forward-slash paths (`C:/Users/...`); normalize before the Recycle Bin call.
+pub(crate) fn win_trash_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if drive && raw.contains('/') {
+        std::path::PathBuf::from(raw.replace('/', "\\"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn open_app(_app: &str) -> Result<(), String> {
     Err(APPS_MSG.into())
@@ -526,48 +539,60 @@ mod linux {
         what: &str,
         build: impl FnOnce(&str) -> String,
     ) -> Result<Option<zbus::Message>, String> {
-        let conn = zbus::blocking::Connection::session().map_err(|e| format!("KWin: {e}"))?;
-        let me = conn
-            .unique_name()
-            .map(|n| n.to_string())
-            .ok_or("KWin: no D-Bus name")?;
-        let name = format!("grokhub-{what}-{}", std::process::id());
-        let file = std::env::temp_dir().join(format!("{name}.js"));
-        std::fs::write(&file, build(&me)).map_err(|e| format!("KWin script: {e}"))?;
-        let reply = kwin_listen(&conn);
-        let out = kwin_run(&conn, &file, &name);
-        let _ = std::fs::remove_file(&file);
-        let got = out
-            .is_ok()
-            .then(|| reply.recv_timeout(KWIN_REPLY_WAIT).ok())
-            .flatten();
-        // Closing the connection ends the listener when no answer came.
-        let _ = conn.close();
-        out.map(|()| got)
+        zbus::block_on(async {
+            let conn = zbus::Connection::session()
+                .await
+                .map_err(|e| format!("KWin: {e}"))?;
+            let me = conn
+                .unique_name()
+                .map(|n| n.to_string())
+                .ok_or("KWin: no D-Bus name")?;
+            let name = format!("grokhub-{what}-{}", std::process::id());
+            let file = std::env::temp_dir().join(format!("{name}.js"));
+            std::fs::write(&file, build(&me)).map_err(|e| format!("KWin script: {e}"))?;
+            let reply = kwin_listen(&conn);
+            let out = kwin_run(&conn, &file, &name).await;
+            let _ = std::fs::remove_file(&file);
+            let got = out
+                .is_ok()
+                .then(|| reply.recv_timeout(KWIN_REPLY_WAIT).ok())
+                .flatten();
+            // Closing the connection ends the listener when no answer came.
+            let _ = conn.close().await;
+            out.map(|()| got)
+        })
     }
 
     const KWIN_REPLY_WAIT: Duration = Duration::from_secs(2);
 
     /// The first call a script makes back to this connection.
-    fn kwin_listen(conn: &zbus::blocking::Connection) -> std::sync::mpsc::Receiver<zbus::Message> {
+    fn kwin_listen(conn: &zbus::Connection) -> std::sync::mpsc::Receiver<zbus::Message> {
+        use futures_util::StreamExt;
+
         let (tx, rx) = std::sync::mpsc::channel();
-        let it = zbus::blocking::MessageIterator::from(conn.clone());
+        let conn = conn.clone();
         std::thread::spawn(move || {
-            for msg in it.flatten() {
-                if msg
-                    .header()
-                    .interface()
-                    .is_some_and(|i| i.as_str() == super::KWIN_REPLY_IFACE)
-                {
-                    let _ = tx.send(msg);
-                    return;
+            zbus::block_on(async {
+                let mut stream = zbus::MessageStream::from(&conn);
+                while let Some(msg) = stream.next().await {
+                    let Ok(msg) = msg else {
+                        continue;
+                    };
+                    if msg
+                        .header()
+                        .interface()
+                        .is_some_and(|i| i.as_str() == super::KWIN_REPLY_IFACE)
+                    {
+                        let _ = tx.send(msg);
+                        return;
+                    }
                 }
-            }
+            });
         });
         rx
     }
 
-    fn kwin_run(conn: &zbus::blocking::Connection, file: &Path, name: &str) -> Result<(), String> {
+    async fn kwin_run(conn: &zbus::Connection, file: &Path, name: &str) -> Result<(), String> {
         let path = file.to_string_lossy().into_owned();
         let reply = conn
             .call_method(
@@ -577,31 +602,39 @@ mod linux {
                 "loadScript",
                 &(path.as_str(), name),
             )
+            .await
             .map_err(|e| format!("KWin: {e}"))?;
         let id: i32 = reply
             .body()
             .deserialize()
             .map_err(|e| format!("KWin: {e}"))?;
         // KWin 6 names the object /Scripting/Script{id}; KWin 5 used /{id}.
-        let ran = [format!("/Scripting/Script{id}"), format!("/{id}")]
-            .iter()
-            .any(|obj| {
-                conn.call_method(
+        let mut ran = false;
+        for obj in [format!("/Scripting/Script{id}"), format!("/{id}")] {
+            if conn
+                .call_method(
                     Some("org.kde.KWin"),
                     obj.as_str(),
                     Some("org.kde.kwin.Script"),
                     "run",
                     &(),
                 )
+                .await
                 .is_ok()
-            });
-        let _ = conn.call_method(
-            Some("org.kde.KWin"),
-            "/Scripting",
-            Some("org.kde.kwin.Scripting"),
-            "unloadScript",
-            &(name,),
-        );
+            {
+                ran = true;
+                break;
+            }
+        }
+        let _ = conn
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "unloadScript",
+                &(name,),
+            )
+            .await;
         if ran {
             Ok(())
         } else {
@@ -914,6 +947,23 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_trash_path_turns_forward_slashes_into_backslashes() {
+        assert_eq!(
+            win_trash_path(std::path::Path::new(r"C:/Users/user/Downloads/a.zip")),
+            std::path::PathBuf::from(r"C:\Users\user\Downloads\a.zip")
+        );
+        assert_eq!(
+            win_trash_path(std::path::Path::new(r"C:\Users\user\Downloads\a.zip")),
+            std::path::PathBuf::from(r"C:\Users\user\Downloads\a.zip")
+        );
+        assert_eq!(
+            win_trash_path(std::path::Path::new("/home/user/Downloads/a.zip")),
+            std::path::PathBuf::from("/home/user/Downloads/a.zip"),
+            "Unix paths stay as they are"
+        );
+    }
 
     #[test]
     fn a_turned_off_recycle_bin_reads_as_none() {

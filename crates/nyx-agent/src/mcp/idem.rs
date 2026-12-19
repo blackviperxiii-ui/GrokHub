@@ -75,9 +75,25 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The key for a call about to go out: the one its unanswered try used, or a
-/// new one.
+thread_local! {
+    static PINNED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with every keyed call on this thread carrying `key`: a send the
+/// side-effect ledger tracks keeps one key across replays and restarts.
+pub(crate) fn pinned<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    let before = PINNED.with(|p| p.replace(Some(key.to_string())));
+    let out = f();
+    PINNED.with(|p| *p.borrow_mut() = before);
+    out
+}
+
+/// The key for a call about to go out: the pinned one, the one its
+/// unanswered try used, or a new one.
 pub(crate) fn begin(print: &str) -> String {
+    if let Some(key) = PINNED.with(|p| p.borrow().clone()) {
+        return key;
+    }
     let mut open = open().lock().unwrap_or_else(|e| e.into_inner());
     open.retain(|_, o| o.at.elapsed() < WINDOW);
     if let Some(o) = open.get_mut(print) {
@@ -136,6 +152,19 @@ pub(crate) fn maybe_ran(err: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_pinned_key_is_the_one_every_try_carries() {
+        let print = fingerprint("mail", "send", &json!({"to": "a@example.com"}));
+        let first = pinned("feedfacefeedface", || begin(&print));
+        end(&print, false);
+        let retry = pinned("feedfacefeedface", || begin(&print));
+        assert_eq!(first, "feedfacefeedface");
+        assert_eq!(retry, "feedfacefeedface");
+        // Outside the pin the usual random key comes back.
+        assert_ne!(begin(&print), "feedfacefeedface");
+        end(&print, true);
+    }
 
     #[test]
     fn a_resend_after_no_answer_keeps_its_key_and_an_answer_frees_it() {

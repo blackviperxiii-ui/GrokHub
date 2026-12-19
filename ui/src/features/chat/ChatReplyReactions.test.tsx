@@ -205,15 +205,13 @@ describe("Chat quoted replies and emoji reactions", () => {
     render(<Chat onOpenSettings={() => {}} />);
 
     const targetBubble = await screen.findByText("First answer from Grok");
-    await act(async () => {
-      await Promise.resolve();
-    });
     const targetBlock = targetBubble.closest("[data-msg-id='m-1']") as HTMLElement;
     expect(targetBlock).not.toBeNull();
     const scrollSpy = vi.fn();
     targetBlock.scrollIntoView = scrollSpy;
 
-    fireEvent.click(within(targetBlock).getByRole("button", { name: "Reply to message" }));
+    // The action bar loads lazily: wait for it, not for a fixed number of ticks.
+    fireEvent.click(await within(targetBlock).findByRole("button", { name: "Reply to message" }));
     const banner = screen.getByRole("region", { name: "Replying to message" });
     expect(banner).toHaveTextContent("Replying to Assistant");
     expect(banner).toHaveTextContent("First answer from Grok");
@@ -254,7 +252,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     const agentBlock = document.querySelector("[data-msg-id='m-1']") as HTMLElement;
 
     // Quick-react 🔥 on user message
-    fireEvent.click(within(userBlock).getByRole("button", { name: "React 🔥" }));
+    fireEvent.click(await within(userBlock).findByRole("button", { name: "React 🔥" }));
     await waitFor(() =>
       expect(api.toggleMessageReaction).toHaveBeenCalledWith("shell-chat-1", "m-0", "🔥"),
     );
@@ -290,12 +288,9 @@ describe("Chat quoted replies and emoji reactions", () => {
     render(<Chat embedded open={{ id: "shell-code-1", n: 1 }} onOpenSettings={() => {}} />);
 
     const agentMsg = await screen.findByText("First answer from Grok");
-    await act(async () => {
-      await Promise.resolve();
-    });
     const agentBlock = agentMsg.closest("[data-msg-id='m-1']") as HTMLElement;
 
-    fireEvent.click(within(agentBlock).getByRole("button", { name: "React ❤️" }));
+    fireEvent.click(await within(agentBlock).findByRole("button", { name: "React ❤️" }));
     await waitFor(() =>
       expect(api.toggleMessageReaction).toHaveBeenCalledWith("shell-code-1", "m-1", "❤️"),
     );
@@ -387,7 +382,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     const realBlock = askEl.closest("[data-msg-id]") as HTMLElement;
     expect(realBlock.getAttribute("data-msg-id")).toBe("m-0");
 
-    fireEvent.click(within(realBlock).getByRole("button", { name: "React 🔥" }));
+    fireEvent.click(await within(realBlock).findByRole("button", { name: "React 🔥" }));
     fireEvent.click(within(realBlock).getByRole("button", { name: "React ❤️" }));
     expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
 
@@ -404,7 +399,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
   });
 
-  it("clears replyTo on steerDirect, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
+  it("clears replyTo on mid-turn Send, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
     // 1. applyEvent recap turn boundary
     const items: Item[] = [
       { kind: "user", text: "turn 1 ask" },
@@ -422,7 +417,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     const firstAsst = afterRecap.find((it) => it.kind === "assistant");
     expect(firstAsst && firstAsst.kind === "assistant" ? firstAsst.text : "").toBe("turn 1 answer");
 
-    // 2. steerDirect clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
+    // 2. mid-turn Send clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
     let finishTurn!: (stop: string) => void;
     api.sendChat.mockImplementationOnce(
       () =>
@@ -449,11 +444,8 @@ describe("Chat quoted replies and emoji reactions", () => {
 
     render(<Chat onOpenSettings={() => {}} />);
     const agentMsg = await screen.findByText("First answer from Grok");
-    await act(async () => {
-      await Promise.resolve();
-    });
     const agentBlock = agentMsg.closest("[data-msg-id='m-1']") as HTMLElement;
-    fireEvent.click(within(agentBlock).getByRole("button", { name: "Reply to message" }));
+    fireEvent.click(await within(agentBlock).findByRole("button", { name: "Reply to message" }));
     expect(screen.getByRole("region", { name: "Replying to message" })).toBeInTheDocument();
 
     const input = screen.getByLabelText("Message");
@@ -470,8 +462,9 @@ describe("Chat quoted replies and emoji reactions", () => {
 
     // Steer mid-turn sends straight through steerChat
     fireEvent.change(input, { target: { value: "change direction" } });
-    const steerBtn = screen.getByRole("button", { name: "Steer" });
-    fireEvent.click(steerBtn);
+    expect(screen.queryByRole("button", { name: "Steer" })).not.toBeInTheDocument();
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    fireEvent.click(sendBtn);
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith("shell-chat-1", "change direction"));
 
     await act(async () => {

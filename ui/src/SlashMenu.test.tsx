@@ -457,11 +457,11 @@ describe("composer slash commands", () => {
     const onOpenSection = vi.fn();
     api.downloadModels.mockResolvedValueOnce({});
     render(<Chat onOpenSettings={() => {}} onOpenSection={onOpenSection} />);
-    api.runSlash.mockResolvedValueOnce({ kind: "downloadModel", id: "qwen3.6-35b-a3b-heretic-q4_k_m", name: "Qwen3.6 35B-A3B" });
-    await userEvent.type(screen.getByLabelText("Message"), "/download qwen3.6-35b-a3b-heretic-q4_k_m{Enter}");
-    await waitFor(() => expect(api.downloadModels).toHaveBeenCalledWith(["qwen3.6-35b-a3b-heretic-q4_k_m"]));
+    api.runSlash.mockResolvedValueOnce({ kind: "downloadModel", id: "muse-glimmer-1.5-30b-q4_k", name: "Muse Glimmer 1.5 30B" });
+    await userEvent.type(screen.getByLabelText("Message"), "/download muse-glimmer-1.5-30b-q4_k{Enter}");
+    await waitFor(() => expect(api.downloadModels).toHaveBeenCalledWith(["muse-glimmer-1.5-30b-q4_k"]));
     expect(await screen.findByRole("status", { name: "/download result" })).toHaveTextContent(
-      "Downloading Qwen3.6 35B-A3B. Settings → Local AI shows how it's going.",
+      "Downloading Muse Glimmer 1.5 30B. Settings → Local AI shows how it's going.",
     );
     api.runSlash.mockResolvedValueOnce({ kind: "openSection", section: "localAi" });
     await userEvent.type(screen.getByLabelText("Message"), "/download{Enter}");
@@ -589,5 +589,15 @@ describe("composer slash commands", () => {
       expect(api.slashHits).toHaveBeenCalledWith("/vs", { codeSession: true }),
     );
     expect(await screen.findByRole("option", { name: /\/vstack/ })).toBeInTheDocument();
+  });
+
+  it("ignores null slashHits responses without crashing the composer", async () => {
+    api.slashHits.mockResolvedValue(null as unknown as SlashHit[]);
+    render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByLabelText("Message");
+    await userEvent.type(box, "/");
+    await waitFor(() => expect(api.slashHits).toHaveBeenCalledWith("/"));
+    expect(box).toHaveValue("/");
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 });

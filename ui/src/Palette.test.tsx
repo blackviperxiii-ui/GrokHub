@@ -60,7 +60,6 @@ describe("paletteRows", () => {
       "History",
       "Pulse",
       "Journal",
-      "Meetings",
       "Automations",
       "Running now",
       "Agents",
@@ -100,7 +99,6 @@ describe("paletteRows", () => {
       "Chat",
       "History",
       "Journal",
-      "Meetings",
       "Automations",
       "Running now",
       "Agents",
@@ -133,9 +131,9 @@ describe("paletteRows", () => {
     expect(labels({ ...WEB, mods: true }, "")).not.toContain("Mods");
   });
 
-  it("lists the Code tab and its Settings page when the Code tab is on", () => {
+  it("keeps the Code tab off the palette while gating Settings: Code on developer mode", () => {
     const rows = labels({ ...DESKTOP, code: true }, "");
-    expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "Code"]);
+    expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "History"]);
     expect(rows).not.toContain("Settings: Code");
     expect(withExtras({ ...DESKTOP, code: true }, "", { ...EXTRAS, showDeveloper: true })).toContain(
       "Settings: Code",
@@ -143,12 +141,11 @@ describe("paletteRows", () => {
     expect(labels(DESKTOP, "")).not.toContain("Settings: Code");
   });
 
-  it("opens the Command line right after Code, on the desktop only", () => {
-    const rows = labels({ ...DESKTOP, code: true }, "");
-    expect(rows.slice(rows.indexOf("Code"), rows.indexOf("Code") + 3)).toEqual(["Code", "Command line", "History"]);
-    expect(labels(DESKTOP, "")).not.toContain("Command line");
-    expect(labels({ ...WEB, code: true }, "")).not.toContain("Command line");
-    expect(labels({ ...DESKTOP, code: true }, "command")).toContain("Command line");
+  it("has no Command line or Meetings page on any shell", () => {
+    for (const shell of [DESKTOP, { ...DESKTOP, code: true }, WEB, PHONE]) {
+      expect(labels(shell, "")).not.toContain("Command line");
+      expect(labels(shell, "")).not.toContain("Meetings");
+    }
   });
 
   it("puts the commands this shell can run after the pages", () => {
@@ -167,7 +164,7 @@ describe("paletteRows", () => {
   });
 
   it("hides Halt without desktop control, and Halt and Sign in on the web", () => {
-    expect(withExtras(PHONE, "").slice(15, 18)).toEqual(["New chat", "Sign in", "Shortcuts"]);
+    expect(withExtras(PHONE, "").slice(14, 17)).toEqual(["New chat", "Sign in", "Shortcuts"]);
     expect(withExtras(WEB, "")).toEqual([
       "Home",
       "Objectives",
@@ -253,7 +250,7 @@ describe("paletteRows", () => {
   it("lists recent chats, five at most, before the Settings sections", () => {
     const chats = Array.from({ length: 7 }, (_, i) => ({ id: `c${i}`, title: `Trip ${i}` }));
     const rows = paletteRows(PHONE, "", { ...EXTRAS, chats }).map((r) => r.label);
-    expect(rows.slice(18, 24)).toEqual([
+    expect(rows.slice(17, 23)).toEqual([
       "Chat: Trip 0",
       "Chat: Trip 1",
       "Chat: Trip 2",
@@ -283,8 +280,6 @@ describe("paletteRows", () => {
         "agents": "Running now",
         "automations": "Automations",
         "chat": "Chat",
-        "code": "Code",
-        "command": "Command line",
         "connectors": "Connectors",
         "devices": "Devices",
         "fleet": "Fleet",
@@ -293,7 +288,6 @@ describe("paletteRows", () => {
         "journal": "Journal",
         "library": "Library",
         "marketplace": "Marketplace",
-        "meetings": "Meetings",
         "memory": "Personal",
         "mods": "Mods",
         "objectives": "Objectives",
@@ -363,7 +357,6 @@ describe("the grouped rail", () => {
       "history",
       "pulse",
       "journal",
-      "meetings",
       "automations",
       "agents",
       "team",
@@ -401,12 +394,9 @@ describe("the grouped rail", () => {
       "home",
       "objectives",
       "chat",
-      "code",
-      "command",
       "history",
       "pulse",
       "journal",
-      "meetings",
       "agents",
       "team",
       "memory",
@@ -432,7 +422,6 @@ describe("the grouped rail", () => {
       "agents",
       "team",
       "objectives",
-      "command",
     ]);
   });
 
@@ -669,8 +658,8 @@ describe("Palette", () => {
     it("wrapping up to the last row lands at the bottom, instantly with reduced motion", async () => {
       const { scrollTo } = layout(true);
       await userEvent.keyboard("{ArrowUp}");
-      // Row 26, the last, ends at 1076.
-      expect(scrollTo).toHaveBeenLastCalledWith({ top: 976, behavior: "auto" });
+      // Row 25, the last, ends at 1036.
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 936, behavior: "auto" });
     });
 
     it("a hover picks without scrolling", async () => {

@@ -406,7 +406,10 @@ fn a_later_read_that_errored_never_drops_the_good_result() {
     let InputItem::FunctionCallOutput { output: err, .. } = &o2 else {
         panic!("not an output: {o2:?}");
     };
-    assert!(err.starts_with("read "), "{err}");
+    assert!(
+        err.starts_with("[not_found] Check the path or create the file.\nread "),
+        "{err}"
+    );
     history.extend([c2, o2.clone()]);
     let ctx = half_full(&history);
     let before = history.clone();

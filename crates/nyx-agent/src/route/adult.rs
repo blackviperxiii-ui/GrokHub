@@ -174,6 +174,25 @@ pub fn ask_explicit(input: &[InputItem]) -> bool {
     adult_guard::check(adult_guard::typed_part(&text)) != adult_guard::Risk::Clean
 }
 
+/// True when the typed ask is likely to be refused by a standard (censored)
+/// online or stock local model: explicit 18+ content that must go to a
+/// dedicated uncensored/abliterated route target. Banned asks stay held
+/// ([`held_reply`]); this only flags the Explicit class for proactive
+/// routing. [`super::refusal_retry`] remains the safety-net after an online
+/// refusal slips through.
+pub fn refusal_prone(ask: &str) -> bool {
+    matches!(
+        adult_guard::check(adult_guard::typed_part(ask)),
+        adult_guard::Risk::Explicit
+    )
+}
+
+/// [`refusal_prone`] on the newest user ask in `input`.
+pub fn ask_refusal_prone(input: &[InputItem]) -> bool {
+    let (text, _) = super::live::last_user_text(input);
+    refusal_prone(&text)
+}
+
 /// A clean ask from an 18+ chat that this computer's model can't take right
 /// now goes online with the chat's 18+ parts left out: each 18+ ask with
 /// everything that answered it, any other 18+ reply, and the 18+ voice
@@ -349,6 +368,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn refusal_prone_flags_explicit_asks_only() {
+        assert!(refusal_prone("talk dirty to me, I'm horny"));
+        assert!(!refusal_prone("summarize this README"));
+        assert!(!refusal_prone("fix the flaky test"));
+        // Banned asks are held, not routed to an uncensored model.
+        assert!(matches!(
+            adult_guard::check("nsfw schoolgirl roleplay"),
+            adult_guard::Risk::Banned(_)
+        ));
+        assert!(!refusal_prone("nsfw schoolgirl roleplay"));
     }
 
     #[test]

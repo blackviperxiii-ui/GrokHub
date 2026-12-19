@@ -111,6 +111,9 @@ impl ModelClient for Recorder {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .push(responses_body(req));
+        if crate::judge::is_judge_request(req) {
+            return Ok(text_turn(&crate::judge::passing_verdict(req)));
+        }
         let pos = self.pos.load(Ordering::SeqCst);
         let next = self
             .script
@@ -208,12 +211,18 @@ fn row_from(scenario: &'static str, bodies: &[Value], facts: &[&str], wall_ms: u
     let first_tools_bytes = first.get("tools").map(json_len).unwrap_or(0);
     let total_bytes: usize = bodies.iter().map(json_len).sum();
     let heads: Vec<String> = bodies.iter().map(cache_head).collect();
+    // A cache keeps more than the last prefix, so a side call (a judge, a
+    // brief) between two chat requests does not make the second one fresh.
     let fresh_bytes = heads
         .iter()
         .enumerate()
-        .map(|(i, h)| match i.checked_sub(1).map(|p| &heads[p]) {
-            Some(prev) => h.len() - common_prefix(prev, h),
-            None => h.len(),
+        .map(|(i, h)| {
+            h.len()
+                - heads[..i]
+                    .iter()
+                    .map(|prev| common_prefix(prev, h))
+                    .max()
+                    .unwrap_or(0)
         })
         .collect();
     let pcts: Vec<f64> = heads
@@ -226,9 +235,11 @@ fn row_from(scenario: &'static str, bodies: &[Value], facts: &[&str], wall_ms: u
     } else {
         (pcts.iter().sum::<f64>() / pcts.len() as f64).round() as u32
     };
+    // Planted facts live in the chat's own requests, not the judge's.
     let last = bodies
-        .last()
+        .iter()
         .map(|b| serde_json::to_string(b).unwrap_or_default())
+        .rfind(|b| !b.contains(crate::judge::JUDGE_FORMAT.name))
         .unwrap_or_default();
     BenchRow {
         scenario,
@@ -851,7 +862,7 @@ mod tests {
             "{table}"
         );
         for name in ["kanban_off", "kanban_idle_on", "kanban_resume"] {
-            assert!(table.contains(&format!("| {name} | 2 |")), "{table}");
+            assert!(table.contains(&format!("| {name} | 3 |")), "{table}");
         }
     }
 
@@ -878,7 +889,8 @@ mod tests {
         let off = row("kanban_off");
         let idle = row("kanban_idle_on");
         let resume = row("kanban_resume");
-        assert_eq!(off.requests, 2, "{off:?}");
+        // Two turns, plus the judge that grades the careful first ask.
+        assert_eq!(off.requests, 3, "{off:?}");
 
         // Cards on the board, none active: byte for byte the board-off row.
         assert_eq!(idle.first_system_bytes, off.first_system_bytes);
@@ -908,11 +920,11 @@ mod tests {
             "{added} B"
         );
         assert_eq!(resume.first_history_bytes - off.first_history_bytes, added);
-        // The next request re-reads that turn from the cached head and adds
-        // nothing a cache has not seen.
-        assert_eq!(resume.fresh_bytes[1], off.fresh_bytes[1]);
+        // The next chat request (after the first turn's judge) re-reads that
+        // turn from the cached head and adds nothing a cache has not seen.
+        assert_eq!(resume.fresh_bytes[2], off.fresh_bytes[2]);
         assert_eq!(
-            resume.request_bytes[1] - off.request_bytes[1],
+            resume.request_bytes[2] - off.request_bytes[2],
             added,
             "the follow-up sends no second note"
         );

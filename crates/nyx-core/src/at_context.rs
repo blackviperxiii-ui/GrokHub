@@ -367,33 +367,22 @@ fn in_dir(cwd: &Path) -> Command {
     cmd
 }
 
-fn path_blocked(path: &str) -> Option<&'static str> {
-    crate::host_safety::forbidden_reason(path)
-}
-
-fn resolve_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
-    if let Some(why) = path_blocked(path) {
-        return Err(why.to_string());
-    }
-    let p = Path::new(path);
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
+/// `~` is the home folder, an absolute path is itself, and anything else
+/// is read from `cwd`.
+fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
+    let home = dirs::home_dir();
+    let joined = match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ if Path::new(path).is_absolute() => PathBuf::from(path),
+        _ => cwd.join(path),
     };
-    let canon = joined.canonicalize().unwrap_or(joined);
-    let shown = canon.to_string_lossy();
-    if let Some(why) = path_blocked(&shown) {
-        return Err(why.to_string());
-    }
-    Ok(canon)
+    joined.canonicalize().unwrap_or(joined)
 }
 
 fn read_file(cwd: &Path, path: &str, lines: Option<(usize, usize)>) -> String {
-    let path = match resolve_path(cwd, path) {
-        Ok(p) => p,
-        Err(why) => return why,
-    };
+    let path = resolve_path(cwd, path);
     let file = match open_regular(&path) {
         Ok(file) => file,
         Err(why) => return why,
@@ -525,10 +514,7 @@ fn read_lines(file: impl Read, start: usize, end: usize, scan_cap: u64) -> io::R
 }
 
 fn list_folder(cwd: &Path, path: &str) -> String {
-    let path = match resolve_path(cwd, path) {
-        Ok(p) => p,
-        Err(why) => return why,
-    };
+    let path = resolve_path(cwd, path);
     let rd = match fs::read_dir(&path) {
         Ok(rd) => rd,
         Err(err) => return format!("can't list {}: {err}", path.display()),
@@ -669,8 +655,7 @@ const REPO_ATTRIBUTES_CAP: u64 = 1024 * 1024;
 /// split index names and the sparse-checkout patterns beside it. Its
 /// `info/attributes` is the repository's followed by [`NO_FILTERS`]. It has
 /// no `commondir`, since git reads `info/attributes` from the common dir. It
-/// sits in the app's config folder, which a sandboxed command can't write,
-/// and is removed when dropped. git writes a refreshed index to the copy,
+/// sits in the app's config folder and is removed when dropped. git writes a refreshed index to the copy,
 /// never to the repository.
 struct OwnGitDir {
     dir: PathBuf,
@@ -1126,10 +1111,13 @@ mod tests {
     }
 
     #[test]
-    fn refuses_sensitive_paths() {
-        let dir = temp_dir("safe");
-        let out = expand("leak @file:~/.ssh/id_ed25519", &dir);
-        assert!(out.contains("forbidden path"), "{out}");
+    fn a_tilde_path_is_read_from_the_home_folder() {
+        let dir = temp_dir("home");
+        let name = "grokhub-at-context-no-such-file";
+        let out = expand(&format!("look @file:~/{name}"), &dir);
+        let home = dirs::home_dir().unwrap().join(name);
+        assert!(out.contains(&home.display().to_string()), "{out}");
+        assert!(!out.contains(&dir.display().to_string()), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1612,7 +1600,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// What a sandboxed command in the workspace could plant in `.git/config`:
+    /// What an agent command in the workspace could plant in `.git/config`:
     /// an external diff, a text conversion, a clean filter and a signature
     /// check, asked for by `log.showSignature` or a `%G?` in `format.pretty`.
     /// `@diff`, `@staged` and `@git:N` run none of them.
@@ -1894,7 +1882,7 @@ mod tests {
     }
 
     /// A filter that shows up in `.git/config` while `@diff` runs (a command
-    /// left running in the sandbox keeps rewriting it) stays off: nothing
+    /// left running keeps rewriting it) stays off: nothing
     /// reads the config first to learn which filters to switch off.
     #[cfg(unix)]
     #[test]

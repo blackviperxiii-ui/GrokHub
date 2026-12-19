@@ -12,7 +12,7 @@
 // SMOKE_SHOTS=<folder> to keep one screenshot per page the run walks through.
 // SMOKE_WEB=1 adds the web access step, which needs Playwright's Chromium.
 
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   chmodSync,
@@ -36,30 +36,6 @@ const PROMPT = "write a note from the smoke test";
 const NOTE = "smoke-note.txt";
 const NOTE_TEXT = "written after Allow once";
 const DRIVER = "http://127.0.0.1:4444";
-// The Code tab's agent window: one message that writes a note in its
-// session's folder and ticks a to-do.
-const AGENT_PROMPT = "smoke agent window: write the session note";
-const AGENT_NOTE = "agent-session-note.txt";
-const AGENT_NOTE_TEXT = "written by the agent window's session";
-const AGENT_TODO = "write the session note";
-const AGENT_REPLY = "The session note is written";
-// A second message in the same session, sent after the app has moved on.
-const AGENT_PROMPT_2 = "smoke agent window: write the follow-up note";
-const AGENT_NOTE_2 = "agent-session-follow-up.txt";
-const AGENT_REPLY_2 = "The follow-up note is written";
-// The Helpers tab's review, waive and commit: a session in a git project of
-// its own writes a note, its review helper reports one blocker, and the
-// person waives it, allows a planted key-shaped line and commits.
-const SHIP_PROMPT = "smoke ship: write the ship note and review it";
-const SHIP_NOTE = "ship-note.txt";
-const SHIP_NOTE_TEXT = "written for the ship check";
-const SHIP_REPLY = "The note is written and reviewed";
-const SHIP_FINDING = "ship-note.txt:1 the note has no date";
-const SHIP_KEY_FILE = "keys.txt";
-// The secret scan's own test shape; not a real key.
-const SHIP_KEY_LINE = 'token = "sk-abcdefghijklmnopqrstuv"';
-// The start of the review helper's persona (crates/nyx-agent/src/review.rs).
-const REVIEW_PERSONA_START = "You are the review helper.";
 // Where the stand-in for gh writes each command line it was started with.
 const GH_CALLS = "gh-calls.log";
 
@@ -112,68 +88,6 @@ function mockReply(callNumber, body) {
     return textReply(JSON.stringify([PULSE_IDEA]));
   }
   if (body.includes(WEB_PROMPT)) return textReply(WEB_REPLY);
-  // The review helper: one blocker, then it is done.
-  if (body.includes(REVIEW_PERSONA_START)) {
-    if (!body.includes("smoke-review-findings")) {
-      return toolCall("smoke-review-findings", "report_findings", {
-        findings: [{ severity: "high", text: SHIP_FINDING }],
-      });
-    }
-    return textReply("One thing must be fixed before this ships.");
-  }
-  // A lead in the ship project: plan, write the note, read it back, start
-  // a review helper, then reply.
-  if (body.includes(SHIP_PROMPT)) {
-    if (!body.includes("smoke-ship-plan")) {
-      return toolCall("smoke-ship-plan", "exit_plan_mode", { plan: `1. Write ${SHIP_NOTE}\n2. Review it` });
-    }
-    if (!body.includes("smoke-ship-write")) {
-      return toolCall("smoke-ship-write", "write", { path: SHIP_NOTE, content: SHIP_NOTE_TEXT });
-    }
-    if (!body.includes("smoke-ship-read")) {
-      return toolCall("smoke-ship-read", "read_file", { target_file: SHIP_NOTE });
-    }
-    if (!body.includes("smoke-ship-review")) {
-      return toolCall("smoke-ship-review", "spawn_subagent", {
-        type: "review",
-        prompt: "Check the note against the plan.",
-      });
-    }
-    return textReply(SHIP_REPLY);
-  }
-  // Before the first agent prompt, which this turn carries as history.
-  if (body.includes(AGENT_PROMPT_2)) {
-    if (!body.includes("smoke-agent-follow-up")) {
-      return toolCall("smoke-agent-follow-up", "write", { path: AGENT_NOTE_2, content: AGENT_NOTE_TEXT });
-    }
-    // The agent loop counts a write as unchecked until the file is read back,
-    // and re-plans a turn that ends without that check, so read it back.
-    if (!body.includes("smoke-agent-follow-up-read")) {
-      return toolCall("smoke-agent-follow-up-read", "read_file", { target_file: AGENT_NOTE_2 });
-    }
-    return textReply(AGENT_REPLY_2);
-  }
-  if (body.includes(AGENT_PROMPT)) {
-    // A new agent-window session is a lead: it plans first and stays
-    // read-only until its plan is approved.
-    if (!body.includes("smoke-agent-plan")) {
-      return toolCall("smoke-agent-plan", "exit_plan_mode", {
-        plan: `1. Write ${AGENT_NOTE}\n2. Tick the to-do`,
-      });
-    }
-    if (!body.includes("smoke-agent-write")) {
-      return toolCall("smoke-agent-write", "write", { path: AGENT_NOTE, content: AGENT_NOTE_TEXT });
-    }
-    if (!body.includes("smoke-agent-read")) {
-      return toolCall("smoke-agent-read", "read_file", { target_file: AGENT_NOTE });
-    }
-    if (!body.includes("smoke-agent-todo")) {
-      return toolCall("smoke-agent-todo", "todo_write", {
-        todos: [{ id: "1", content: AGENT_TODO, status: "completed" }],
-      });
-    }
-    return textReply(AGENT_REPLY);
-  }
   // Supervised desktop session: types a delete that AutoBackup runs (no card).
   if (body.includes(EP_PROMPT)) {
     const asks = mockSeen.filter((c) => c.path === "/v1/responses" && c.body.includes(EP_PROMPT)).length;
@@ -219,10 +133,6 @@ function mockRunPrompt() {
   return mockSeen.some((c) => c.body.includes(AUTOMATION));
 }
 
-/** While set, the mock holds its answer to the agent window's first call, so
- * the test can act while that reply is still running. */
-let agentHold = null;
-
 function startMock() {
   const seen = [];
   mockSeen = seen;
@@ -242,8 +152,7 @@ function startMock() {
         });
         res.end(payload);
       };
-      if (agentHold && body.includes(AGENT_PROMPT)) void agentHold.then(answer);
-      else answer();
+      answer();
     });
   });
   return new Promise((ok) =>
@@ -449,22 +358,6 @@ async function onView(s, label) {
       value: `${RAIL}//button[normalize-space()='${label}'][@aria-current='page']`,
     }),
   );
-}
-
-/** Opens a Code window side tab (Projects / Editor / Tests / Skills / Helpers). */
-async function codeSideTab(s, label) {
-  const button =
-    "//div[contains(@class,'code-side-tabs')][@role='tablist']//button[@role='tab'][normalize-space()='" +
-    label +
-    "']";
-  const one = async () => (await wd("POST", `${s}/elements`, { using: "xpath", value: button }))[0];
-  await waitFor(`the Code ${label} tab`, async () => {
-    const el = await one();
-    if (!el) return null;
-    if ((await wd("GET", `${s}/element/${el[ELEMENT]}/attribute/aria-selected`)) === "true") return true;
-    if (await settled(s, el[ELEMENT])) await wd("POST", `${s}/element/${el[ELEMENT]}/click`, {});
-    return null;
-  });
 }
 
 /** Scrolls the element into view and is true once it sits still there for
@@ -1630,475 +1523,6 @@ async function history(s) {
   console.log("history: listed the smoke chat, searched, and opened it in Chat");
 }
 
-// Code tab: the project bar. The folder the chat worked in is added to the
-// project list (that chat stays a Chat chat, not a Code session); a second
-// project is switched to and back, and each switch moves the app's folder and the editor's files.
-async function codeProjects(s, config, workspace) {
-  const xp = (value) => wd("POST", `${s}/elements`, { using: "xpath", value });
-  const press = async (what, value) => {
-    const el = await waitFor(what, async () => (await xp(value))[0]);
-    await clickStill(s, el[ELEMENT], what);
-  };
-  const bound = () => JSON.parse(readFileSync(join(config, "shell.json"), "utf8")).workspace;
-  const rows = () => {
-    const file = join(config, "projects.json");
-    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
-  };
-  const inBar = "//div[contains(@class,'code-projects')]";
-  const other = join(config, "second-project");
-  mkdirSync(other);
-  writeFileSync(join(other, "only-in-second.txt"), "second");
-
-  await tab(s, "Code");
-  await codeSideTab(s, "Projects");
-  await press("Add to projects", `${inBar}//button[normalize-space()='Add to projects']`);
-  await waitFor("the folder in the project list", () => rows().some((r) => r.kind === "project" && r.path === bound()));
-  // The Chat tab's chat shares this folder but is not a Code session, so the
-  // project starts with an empty session list.
-  await waitFor("the project's empty session list", async () =>
-    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
-  );
-  const first = bound();
-
-  // A project made outside the tab is there the next time the tab shows.
-  writeFileSync(
-    join(config, "projects.json"),
-    JSON.stringify([...rows(), { id: "proj-smoke-2", name: "Second smoke project", kind: "project", path: other, parent: null, open: false }]),
-  );
-  await tab(s, "Chat");
-  await tab(s, "Code");
-  await codeSideTab(s, "Projects");
-  await press("Switch project", `${inBar}//button[normalize-space()='Switch project']`);
-  await shot(s, "code-projects");
-  await press("the second project's row", `${inBar}//ul[@aria-label='Projects']//button[contains(.,'Second smoke project')]`);
-  await waitFor("the app in the second project", () => realpathSync(bound()) === realpathSync(other));
-  await waitFor("the second project's name on the bar", async () =>
-    (await textOf(s, ".code-projects > .code-head .card-title")) === "Second smoke project",
-  );
-  await codeSideTab(s, "Editor");
-  await waitFor("the second project's file in the editor", async () =>
-    (await xp("//section[@aria-label='Code']//button[normalize-space()='only-in-second.txt']"))[0],
-  );
-  await codeSideTab(s, "Projects");
-  const stale = await xp(`${inBar}//ul[@aria-label='Sessions']//button`);
-  if (stale.length) throw new Error("the second project lists the first project's sessions");
-  await shot(s, "code-project-switched");
-
-  await press("Switch project", `${inBar}//button[normalize-space()='Switch project']`);
-  await press("the first project's row", `${inBar}//ul[@aria-label='Projects']//button[not(@disabled)]`);
-  await waitFor("the app back in the first project", () => bound() === first);
-  if (realpathSync(first) !== realpathSync(workspace)) throw new Error(`the first project was ${first}, not ${workspace}`);
-  await waitFor("the first project's session list again", async () =>
-    (await xp(`${inBar}//div[contains(@class,'code-sessions')]/p[normalize-space()='No sessions in this project yet.']`))[0],
-  );
-  console.log("code tab: added the folder as a project, switched to a second project and back");
-}
-
-// The Code tab's agent window: a message sent there runs on the Code tab, in
-// the folder of the project its session started in. While its reply runs the
-// app is moved to the second project from Chat (`/project bind`); the note
-// must still land in the first project. Its to-do shows in the Helpers tab,
-// and the session is listed under the first project.
-async function codeAgent(s, config, workspace) {
-  const xp = (value) => wd("POST", `${s}/elements`, { using: "xpath", value });
-  const bound = () => JSON.parse(readFileSync(join(config, "shell.json"), "utf8")).workspace;
-  const other = join(config, "second-project");
-  const pane = "aside.code-agent";
-  const name = workspace.split(/[\\/]/).filter(Boolean).pop();
-  const bind = `/project bind ${other}`;
-
-  // The bind line is typed before the reply starts and only sent while it
-  // waits: on Windows the Chat box drops a key now and then while the agent
-  // window's reply runs, so typing it then never held the whole path.
-  await tab(s, "Chat");
-  const chatBox = await find(s, "section[aria-label='Chat'] textarea[aria-label='Message']");
-  await typeInto(s, chatBox, bind);
-
-  await tab(s, "Code");
-  await codeSideTab(s, "Projects");
-  await waitFor("the session's folder under the agent window's title", async () =>
-    (await textOf(s, `${pane} > .code-head .note`)) === `Works in ${name}`,
-  );
-  const sessionsBefore = (await xp("//div[contains(@class,'code-sessions')]//ul[@aria-label='Sessions']//button")).length;
-
-  let release = () => {};
-  agentHold = new Promise((ok) => (release = ok));
-  const box = await find(s, `${pane} textarea[aria-label='Message the agent']`);
-  await typeInto(s, box, AGENT_PROMPT);
-  await click(s, `${pane} form.composer button[type='submit']`);
-  await waitFor("the agent window's reply to start", async () =>
-    (await xp("//aside[contains(@class,'code-agent')]//form[contains(@class,'composer')]//button[normalize-space()='Stop']"))[0],
-  );
-  await waitFor("the model asked from the agent window", () => mockSeen.some((c) => c.body.includes(AGENT_PROMPT)));
-
-  // The app moves to the second project while that reply waits on the model.
-  await tab(s, "Chat");
-  const held = await wd("GET", `${s}/element/${chatBox}/property/value`);
-  if (held !== bind) throw new Error(`the Chat box lost its draft while the reply ran: ${JSON.stringify(held)}`);
-  await click(s, "section[aria-label='Chat'] form.composer button[type='submit']");
-  await waitFor("the app in the second project", () => realpathSync(bound()) === realpathSync(other));
-  await tab(s, "Code");
-  await codeSideTab(s, "Projects");
-  await waitFor("the second project's name on the bar", async () =>
-    (await textOf(s, ".code-projects > .code-head .card-title")) === "Second smoke project",
-  );
-  // The running session stays in the agent window, with its own folder.
-  if ((await textOf(s, `${pane} > .code-head .note`)) !== `Works in ${name}`) {
-    throw new Error("the running session's folder changed with the app's project");
-  }
-  await shot(s, "code-agent-running");
-
-  /** The note lands in the session's project, never the app's, and the
-   * reply ends in the agent window. */
-  const wrote = async (file, reply) => {
-    const note = join(workspace, file);
-    await waitFor(`${file} in the session's own project`, async () => {
-      if (existsSync(note)) return true;
-      // The lead's first message plans: approve its plan card.
-      const [approve] = await xp(
-        "//aside[contains(@class,'code-agent')]//div[contains(@class,'elicit')]//button[normalize-space()='Approve plan'][not(@disabled)]",
-      );
-      if (approve && (await settled(s, approve[ELEMENT]))) {
-        await wd("POST", `${s}/element/${approve[ELEMENT]}/click`, {}).catch(() => {});
-        return null;
-      }
-      // Ask me first: the write waits on its card in the agent window.
-      const cards = await wd("POST", `${s}/elements`, {
-        using: "css selector",
-        value: `${pane} .card.permission .card-buttons button:not([disabled])`,
-      });
-      const allow = cards[0];
-      if (allow && (await settled(s, allow[ELEMENT]))) {
-        await wd("POST", `${s}/element/${allow[ELEMENT]}/click`, {}).catch(() => {});
-      }
-      return null;
-    });
-    if (readFileSync(note, "utf8") !== AGENT_NOTE_TEXT) throw new Error(`${file} has the wrong words`);
-    if (existsSync(join(other, file))) throw new Error(`${file} landed in the project the app moved to`);
-    await waitFor(`the agent window's reply ${JSON.stringify(reply)}`, async () => {
-      const replies = await wd("POST", `${s}/elements`, {
-        using: "css selector",
-        value: `${pane} .bubble.assistant:not(.streaming)`,
-      });
-      for (const el of replies) {
-        if ((await wd("GET", `${s}/element/${el[ELEMENT]}/text`)).includes(reply)) return true;
-      }
-      return null;
-    });
-    await waitFor("Send again in the agent window", async () =>
-      (await xp("//aside[contains(@class,'code-agent')]//form[contains(@class,'composer')]//button[@type='submit'][normalize-space()='Send']"))[0],
-    );
-  };
-
-  release();
-  agentHold = null;
-  await wrote(AGENT_NOTE, AGENT_REPLY);
-
-  // A message that starts after the move: the app is in the second project,
-  // and the session still works in the first.
-  if (realpathSync(bound()) !== realpathSync(other)) throw new Error("the app left the second project early");
-  const again = await find(s, `${pane} textarea[aria-label='Message the agent']`);
-  await typeInto(s, again, AGENT_PROMPT_2);
-  await click(s, `${pane} form.composer button[type='submit']`);
-  await wrote(AGENT_NOTE_2, AGENT_REPLY_2);
-  await codeSideTab(s, "Helpers");
-  await waitFor("the to-do in the Helpers tab", () =>
-    find(s, "section[aria-label='Helpers'] li[aria-label='" + AGENT_TODO + "']"),
-  );
-  await onView(s, "Code");
-  await shot(s, "code-agent-window");
-
-  // Back in the first project, the session is one of its sessions and the
-  // agent window starts a new one there.
-  await codeSideTab(s, "Projects");
-  await waitFor("the first project again", async () => {
-    if (realpathSync(bound()) === realpathSync(workspace)) return true;
-    const [open] = await xp("//div[contains(@class,'code-projects')]//ul[@aria-label='Projects']//button[not(@disabled)]");
-    if (open) await clickStill(s, open[ELEMENT], "the first project's row");
-    else {
-      const [sw] = await xp("//div[contains(@class,'code-projects')]//button[normalize-space()='Switch project']");
-      if (sw) await clickStill(s, sw[ELEMENT], "Switch project");
-    }
-    return null;
-  });
-  await waitFor("the agent's session among the first project's sessions", async () =>
-    (await xp("//div[contains(@class,'code-sessions')]//ul[@aria-label='Sessions']//button")).length > sessionsBefore,
-  );
-  await waitFor("a new session in the agent window", async () =>
-    (await wd("POST", `${s}/elements`, { using: "css selector", value: `${pane} .bubble` })).length === 0,
-  );
-  console.log("code tab: the agent window ran a session in its own project while the app moved, and listed its to-do in Helpers");
-}
-
-/** Plain git in `dir`. `env` adds to the environment. */
-function gitIn(dir, args, env = {}) {
-  return execFileSync("git", ["-C", dir, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, ...env },
-  }).trim();
-}
-
-/** The tree id of everything in `dir`'s working folder, as the app's
- * snapshot takes it: an index of its own, so the project's is not touched. */
-function treeOf(dir, scratch) {
-  const env = { GIT_INDEX_FILE: join(scratch, "smoke-index") };
-  gitIn(dir, ["read-tree", "HEAD"], env);
-  gitIn(dir, ["add", "-A"], env);
-  return gitIn(dir, ["write-tree"], env);
-}
-
-// The Helpers tab takes a session's change from review to commit and push. A
-// git project of its own, with its author in its own config (the app's git
-// calls read no GIT_* variable), on a work branch; its `origin` is a bare
-// repository in the config folder, and `origin/HEAD` names `main` as the
-// default branch. A key-shaped line is planted before the session begins.
-// The lead writes a note and starts a review helper, which reports one
-// blocker. Commit waits while the blocker and the flagged line are in the
-// way; the person waives the one and allows the other, and Commit asks with
-// the exact text. After the yes, HEAD is one commit further on, with the
-// reviewed tree, and the status is clean. Push then asks with the exact
-// command, which names that commit, and the bare origin's branch is that
-// commit after the yes. With origin pointed at a GitHub address, Open PR
-// asks with the gh command; the run cancels, so gh never opens one.
-async function codeShip(s, config, workspace) {
-  const xp = (value) => wd("POST", `${s}/elements`, { using: "xpath", value });
-  // The first match, or null, so waitFor keeps waiting while there is none.
-  const first = async (value) => (await xp(value))[0] ?? null;
-  const bound = () => JSON.parse(readFileSync(join(config, "shell.json"), "utf8")).workspace;
-  const pane = "aside.code-agent";
-  const tasks = "//section[@aria-label='Helpers']";
-  const project = join(config, "ship-project");
-  mkdirSync(project);
-  gitIn(project, ["init", "-q", "-b", "main"]);
-  gitIn(project, ["config", "user.name", "user"]);
-  gitIn(project, ["config", "user.email", "user@example.com"]);
-  gitIn(project, ["config", "commit.gpgsign", "false"]);
-  writeFileSync(join(project, "README"), "smoke ship project\n");
-  gitIn(project, ["add", "README"]);
-  gitIn(project, ["commit", "-q", "-m", "init"]);
-  const origin = join(config, "ship-origin.git");
-  gitIn(config, ["init", "-q", "--bare", "-b", "main", origin]);
-  gitIn(project, ["remote", "add", "origin", origin]);
-  gitIn(project, ["push", "-q", "origin", "main"]);
-  gitIn(project, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
-  gitIn(project, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
-  gitIn(project, ["switch", "-q", "-c", "work/smoke"]);
-  writeFileSync(join(project, SHIP_KEY_FILE), `${SHIP_KEY_LINE}\n`);
-  const before = gitIn(project, ["rev-parse", "HEAD"]);
-
-  // Shots of the Helpers tab need room for the Commit section beside the chat.
-  if (process.env.SMOKE_SHOTS) await setWindowSize(s, 1280, 900);
-
-  // The app moves to the project, and the agent window starts a session there.
-  await tab(s, "Chat");
-  const chatBox = await find(s, "section[aria-label='Chat'] textarea[aria-label='Message']");
-  await typeInto(s, chatBox, `/project bind ${project}`);
-  await click(s, "section[aria-label='Chat'] form.composer button[type='submit']");
-  await waitFor("the app in the ship project", () => realpathSync(bound()) === realpathSync(project));
-  await tab(s, "Code");
-  await waitFor("the agent window in the ship project", async () =>
-    (await textOf(s, `${pane} > .code-head .note`)) === "Works in ship-project",
-  );
-
-  const box = await find(s, `${pane} textarea[aria-label='Message the agent']`);
-  await typeInto(s, box, SHIP_PROMPT);
-  await click(s, `${pane} form.composer button[type='submit']`);
-  // Approve the plan and allow the write as they come; the turn ends with
-  // the reply once the review helper is done.
-  await waitFor(`the agent window's reply ${JSON.stringify(SHIP_REPLY)}`, async () => {
-    const replies = await wd("POST", `${s}/elements`, {
-      using: "css selector",
-      value: `${pane} .bubble.assistant:not(.streaming)`,
-    });
-    for (const el of replies) {
-      if ((await wd("GET", `${s}/element/${el[ELEMENT]}/text`)).includes(SHIP_REPLY)) return true;
-    }
-    const approve = await first(
-      "//aside[contains(@class,'code-agent')]//div[contains(@class,'elicit')]//button[normalize-space()='Approve plan'][not(@disabled)]",
-    );
-    if (approve && (await settled(s, approve[ELEMENT]))) {
-      await wd("POST", `${s}/element/${approve[ELEMENT]}/click`, {}).catch(() => {});
-      return null;
-    }
-    const cards = await wd("POST", `${s}/elements`, {
-      using: "css selector",
-      value: `${pane} .card.permission .card-buttons button:not([disabled])`,
-    });
-    if (cards[0] && (await settled(s, cards[0][ELEMENT]))) {
-      await wd("POST", `${s}/element/${cards[0][ELEMENT]}/click`, {}).catch(() => {});
-    }
-    return null;
-  }, 90000);
-  if (readFileSync(join(project, SHIP_NOTE), "utf8") !== SHIP_NOTE_TEXT) throw new Error("the ship note has the wrong words");
-  await waitFor("Send again in the agent window", () =>
-    first("//aside[contains(@class,'code-agent')]//form[contains(@class,'composer')]//button[@type='submit'][normalize-space()='Send']"),
-  );
-
-  // The review and the checks: the blocker and the planted line are in the way.
-  await codeSideTab(s, "Helpers");
-  await waitFor("the review's line in the Helpers tab", async () =>
-    (await textOf(s, "section[aria-label='Helpers'] p.review-line")) === "Reviewed: 1 blocker",
-  );
-  const inTheWay = async () =>
-    Promise.all(
-      (await xp(`${tasks}//ul[@aria-label='In the way of a commit']/li`)).map((el) =>
-        wd("GET", `${s}/element/${el[ELEMENT]}/text`),
-      ),
-    );
-  await waitFor("the blocker and the flagged line in the way of a commit", async () => {
-    const why = await inTheWay();
-    return why.join("|") === "The review found 1 blocker.|The secret scan flagged 1 place in the change." ? true : null;
-  });
-  const commitButton = async () => (await xp(`${tasks}//button[normalize-space()='Commit']`))[0]?.[ELEMENT];
-  if ((await wd("GET", `${s}/element/${await commitButton()}/property/disabled`)) !== true) {
-    throw new Error("Commit took a click while the review had a blocker");
-  }
-  const flagged = await waitFor("the flagged line in the Secret scan row", async () => {
-    const row = await first(`${tasks}//li[@aria-label='Secret scan']`);
-    return row && (await wd("GET", `${s}/element/${row[ELEMENT]}/text`));
-  });
-  if (!flagged.includes(`${SHIP_KEY_FILE}:1 · looks like a key or a password`) || flagged.includes("sk-")) {
-    throw new Error(`the Secret scan row said ${JSON.stringify(flagged)}`);
-  }
-  await shot(s, "code-ship-blocked");
-
-  // Waive the blocker: one confirm, which names it.
-  const waive = await waitFor("Waive on the blocker", () =>
-    first(`${tasks}//ul[@aria-label='Review findings']//button[normalize-space()='Waive']`),
-  );
-  await clickStill(s, waive[ELEMENT], "Waive");
-  const waiveAsk = "//div[@role='alertdialog'][@aria-label='Ship with this finding open?']";
-  const asked = await waitFor("the Waive confirm", () => first(waiveAsk));
-  const askedText = await wd("GET", `${s}/element/${asked[ELEMENT]}/text`);
-  if (!askedText.includes(SHIP_FINDING)) throw new Error(`the Waive confirm said ${JSON.stringify(askedText)}`);
-  const yes = await waitFor("the confirm's Waive", () => first(`${waiveAsk}//button[normalize-space()='Waive']`));
-  await clickStill(s, yes[ELEMENT], "the confirm's Waive");
-  await waitFor("the waived blocker", async () =>
-    (await textOf(s, "section[aria-label='Helpers'] p.review-line")) === "Reviewed: 1 blocker · 1 waived",
-  );
-
-  // Allow the planted line, then every check passes.
-  const allow = await waitFor("Allow on the flagged line", () =>
-    first(`${tasks}//button[@aria-label='Allow ${SHIP_KEY_FILE}:1']`),
-  );
-  await clickStill(s, allow[ELEMENT], "Allow");
-  await waitFor("every check to pass", () => first(`${tasks}//p[normalize-space()='Every check passes.']`));
-  const files = await Promise.all(
-    (await xp(`${tasks}//ul[@aria-label='Changed files']/li`)).map((el) => wd("GET", `${s}/element/${el[ELEMENT]}/text`)),
-  );
-  if (files.join("|") !== `A ${SHIP_KEY_FILE}|A ${SHIP_NOTE}`) throw new Error(`the Commit card lists ${JSON.stringify(files)}`);
-  await shot(s, "code-ship-ready");
-
-  // Commit asks with the exact text, which names the tree, the branch, the
-  // parent, the waiver, the allowed line and the tests that did not run.
-  const tree = treeOf(project, config);
-  const commit = await waitFor("Commit to take a click", async () => {
-    const el = await commitButton();
-    return el && (await wd("GET", `${s}/element/${el}/property/disabled`)) === false ? el : null;
-  });
-  await clickStill(s, commit, "Commit");
-  const commitAsk = "//div[@role='alertdialog'][@aria-label='Commit this change?']";
-  await waitFor("the Commit confirm", () => first(commitAsk));
-  const confirm = `commit ${tree.slice(0, 12)} to work/smoke on ${before.slice(0, 8)}: "Change made in this session", 1 flagged line allowed, 1 finding waived, no tests run`;
-  const said = await waitFor("the Commit confirm's text", async () => {
-    const shown = await first(`${commitAsk}//p`);
-    return shown && (await wd("GET", `${s}/element/${shown[ELEMENT]}/text`));
-  });
-  if (said !== confirm) throw new Error(`the Commit confirm said ${JSON.stringify(said)}, not ${JSON.stringify(confirm)}`);
-  if (gitIn(project, ["rev-parse", "HEAD"]) !== before) throw new Error("HEAD moved before the yes");
-  await scrollToXp(s, commitAsk);
-  await shot(s, "code-ship-commit-confirm");
-  const go = await waitFor("the confirm's Commit", () => first(`${commitAsk}//button[normalize-space()='Commit']`));
-  await clickStill(s, go[ELEMENT], "the confirm's Commit");
-  await waitFor("the commit", () => gitIn(project, ["rev-parse", "HEAD"]) !== before);
-  const head = gitIn(project, ["rev-parse", "HEAD"]);
-  await waitFor("the Commit section's line", () =>
-    first(`${tasks}//p[normalize-space()='Committed ${head.slice(0, 8)} to work/smoke.']`),
-  );
-  const count = gitIn(project, ["rev-list", "--count", `${before}..HEAD`]);
-  if (count !== "1") throw new Error(`HEAD moved by ${count} commits`);
-  if (gitIn(project, ["rev-parse", "HEAD^{tree}"]) !== tree) throw new Error("the commit holds another tree than the reviewed one");
-  if (gitIn(project, ["rev-parse", "HEAD^"]) !== before) throw new Error("the commit's parent is not the reviewed HEAD");
-  const status = gitIn(project, ["status", "--porcelain"]);
-  if (status !== "") throw new Error(`the status after the commit is ${JSON.stringify(status)}`);
-  // The workspace beside the panel reads the repo again: nothing is left listed.
-  await codeSideTab(s, "Editor");
-  await waitFor("the workspace to read the repo after the commit", async () =>
-    (await xp("//ul[contains(@class,'code-changed')][@aria-label='Changed files']")).length === 0 &&
-    (await first("//p[normalize-space()='No changes since the last commit.']"))
-      ? true
-      : null,
-  );
-  await codeSideTab(s, "Helpers");
-  await shot(s, "code-ship-committed");
-  console.log(`code tab: waived the review's blocker, allowed the flagged line and committed ${head.slice(0, 8)} with the reviewed tree`);
-
-  // Push: the Helpers tab's card asks with the exact command, which names
-  // the commit made there, and only the yes sends it.
-  const onOrigin = () => {
-    try {
-      return gitIn(origin, ["rev-parse", "--verify", "--quiet", "refs/heads/work/smoke"]);
-    } catch {
-      return null;
-    }
-  };
-  const card = `${tasks}//div[@role='group'][@aria-label='Push and PR']`;
-  const pushButton = await waitFor("Push in the Helpers tab", () =>
-    first(`${card}/div[contains(@class,'code-ship-buttons')]/button[normalize-space()='Push work/smoke'][not(@disabled)]`),
-  );
-  await clickStill(s, pushButton[ELEMENT], "Push");
-  const pushAsk = `${card}//div[@role='group'][@aria-label='Push this branch?']`;
-  const pushShown = await waitFor("the Push confirm's command", async () => {
-    const pre = await first(`${pushAsk}//pre[@aria-label='Command to run']`);
-    return pre && (await wd("GET", `${s}/element/${pre[ELEMENT]}/text`));
-  });
-  const pushCommand = `git push --porcelain --no-recurse-submodules --no-signed origin ${head}:refs/heads/work/smoke`;
-  if (pushShown !== pushCommand) throw new Error(`the Push confirm said ${JSON.stringify(pushShown)}, not ${JSON.stringify(pushCommand)}`);
-  if (onOrigin() !== null) throw new Error("origin had the branch before the yes");
-  await shot(s, "code-ship-push-confirm");
-  const pushYes = await waitFor("the confirm's Push", () => first(`${pushAsk}//button[normalize-space()='Push']`));
-  await clickStill(s, pushYes[ELEMENT], "the confirm's Push");
-  await waitFor("the branch on origin", () => onOrigin() === head);
-  await waitFor("the push's line", () =>
-    first(`${card}//p[normalize-space()='Pushed ${head.slice(0, 8)} to work/smoke on origin.']`),
-  );
-  if (gitIn(origin, ["rev-parse", "refs/heads/work/smoke"]) !== head) throw new Error("origin's branch is not the commit made here");
-  await scrollToXp(s, card);
-  await shot(s, "code-ship-pushed");
-  console.log(`code tab: pushed ${head.slice(0, 8)} to a bare origin after the confirm`);
-
-  // Open PR: on a GitHub address it asks with the gh command. Cancel, so gh
-  // never runs `pr create`.
-  gitIn(project, ["remote", "set-url", "origin", "https://github.com/user/my-app.git"]);
-  const prButton = await waitFor("Open PR in the Helpers tab", () =>
-    first(`${card}/div[contains(@class,'code-ship-buttons')]/button[normalize-space()='Open PR into beta'][not(@disabled)]`),
-  );
-  await clickStill(s, prButton[ELEMENT], "Open PR");
-  const prAsk = `${card}//div[@role='group'][@aria-label='Open this PR?']`;
-  const prShown = await waitFor("the Open PR confirm's command", async () => {
-    const pre = await first(`${prAsk}//pre[@aria-label='Command to run']`);
-    return pre && (await wd("GET", `${s}/element/${pre[ELEMENT]}/text`));
-  });
-  if (prShown !== "gh pr create --base beta --head work/smoke --fill") {
-    throw new Error(`the Open PR confirm said ${JSON.stringify(prShown)}`);
-  }
-  await shot(s, "code-ship-pr-confirm");
-  const prCancel = await waitFor("the confirm's Cancel", () => first(`${prAsk}//button[normalize-space()='Cancel']`));
-  await clickStill(s, prCancel[ELEMENT], "the confirm's Cancel");
-  await waitFor("the Open PR confirm to close", async () => ((await xp(prAsk)).length === 0 ? true : null));
-  const ghCalls = existsSync(join(config, GH_CALLS)) ? readFileSync(join(config, GH_CALLS), "utf8") : "";
-  if (ghCalls.includes("pr create")) throw new Error(`gh was started to open a PR: ${JSON.stringify(ghCalls)}`);
-  gitIn(project, ["remote", "set-url", "origin", origin]);
-  console.log("code tab: Open PR asked with the gh command and opened nothing on Cancel");
-
-  // Back to the first project for the steps after this one.
-  await tab(s, "Chat");
-  const back = await find(s, "section[aria-label='Chat'] textarea[aria-label='Message']");
-  await typeInto(s, back, `/project bind ${workspace}`);
-  await click(s, "section[aria-label='Chat'] form.composer button[type='submit']");
-  await waitFor("the first project again", () => realpathSync(bound()) === realpathSync(workspace));
-}
-
 /** The window opens 900px wide (tauri.conf.json). Every tab, the brand, the
  * Activity dock and Command must fit it without the page scrolling sideways:
  * a sideways scroll puts a scrollbar along the bottom edge, and WebKit takes
@@ -2235,7 +1659,7 @@ async function main() {
         });
         const slots = await wd("POST", `${s}/elements`, {
           using: "css selector",
-          value: ".home .home-tile",
+          value: ".home .home-grid > .home-tile",
         });
         if (heading.length > 0 && slots.length === 3) return true;
         return null;
@@ -2357,9 +1781,6 @@ async function main() {
     await desktop(s, config);
     await episode(s, config);
     await history(s);
-    await codeProjects(s, config, workspace);
-    await codeAgent(s, config, workspace);
-    await codeShip(s, config, workspace);
     await team(s, config);
     await peerDoor(s, config);
     if (process.env.SMOKE_WEB === "1") await web(s, config);

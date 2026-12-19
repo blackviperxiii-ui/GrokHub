@@ -6,12 +6,9 @@ export type View =
   | "home"
   | "objectives"
   | "chat"
-  | "code"
-  | "command"
   | "history"
   | "pulse"
   | "journal"
-  | "meetings"
   | "automations"
   | "agents"
   | "team"
@@ -37,17 +34,14 @@ const always = () => true;
 const desktopOnly = (caps: Capabilities) => !caps.remote;
 
 // Ordered in `pageViews(caps)` order: primary tabs plus `objectives` after
-// `home`, `command` after `code`, and `updates` right before `settings`.
+// `home`, and `updates` right before `settings`.
 const VIEW_SPECS = {
   home: { label: "Home", inTabOrder: true, visible: always },
   objectives: { label: "Objectives", inTabOrder: false, visible: always },
   chat: { label: "Chat", inTabOrder: true, visible: always },
-  code: { label: "Code", inTabOrder: true, visible: (caps) => Boolean(caps.code && !caps.remote) },
-  command: { label: "Command line", inTabOrder: false, visible: (caps) => Boolean(caps.code && !caps.remote) },
   history: { label: "History", inTabOrder: true, visible: desktopOnly },
   pulse: { label: "Pulse", inTabOrder: true, visible: (caps) => caps.pulse },
   journal: { label: "Journal", inTabOrder: true, visible: desktopOnly },
-  meetings: { label: "Meetings", inTabOrder: true, visible: desktopOnly },
   automations: { label: "Automations", inTabOrder: true, visible: always },
   agents: { label: "Running now", inTabOrder: true, visible: always },
   team: { label: "Agents", inTabOrder: true, visible: desktopOnly },
@@ -81,7 +75,7 @@ export function isDockable(page: View): boolean {
 
 export const NON_DOCKABLE_VIEWS: readonly View[] = VIEW_ORDER.filter((view) => !DOCKABLE_SET.has(view));
 
-/** The pages this platform shows, in tab order. Code, History and the journal
+/** The pages this platform shows, in tab order. History and the journal
  * are this computer's files, so the web app leaves them on the desktop (a
  * browser sees only the chats it started); Devices is about this computer's
  * Web access, so only a desktop that has it shows it, and Fleet (the computers
@@ -90,8 +84,8 @@ export function views(caps: Capabilities): View[] {
   return VIEW_ORDER.filter((view) => VIEW_SPECS[view].inTabOrder && VIEW_SPECS[view].visible(caps));
 }
 
-/** Every page the palette opens: the tabs, Objectives right after Home, the
- * Command line right after Code, and Updates & Drivers (this computer's
+/** Every page the palette opens: the tabs, Objectives right after Home, and
+ * Updates & Drivers (this computer's
  * drivers, so not in the web app) right before Settings. Home's tiles open
  * Objectives and Updates & Drivers too. */
 export function pageViews(caps: Capabilities): View[] {
@@ -113,14 +107,11 @@ export function dockableViews(caps: Capabilities): View[] {
 // idle so that first click does not wait on the network or disk.
 export const VIEW_LOADERS = {
   agents: () => import("../../Agents").then((m) => ({ default: m.Agents })),
-  code: () => import("../../Code").then((m) => ({ default: m.Code })),
-  command: () => import("../../CommandBox").then((m) => ({ default: m.CommandBox })),
   connectors: () => import("../../Connectors").then((m) => ({ default: m.Connectors })),
   marketplace: () => import("../../Marketplace").then((m) => ({ default: m.Marketplace })),
   devices: () => import("../../Devices").then((m) => ({ default: m.Devices })),
   fleet: () => import("../../Fleet").then((m) => ({ default: m.Fleet })),
   journal: () => import("../../Journal").then((m) => ({ default: m.Journal })),
-  meetings: () => import("../../Meetings").then((m) => ({ default: m.Meetings })),
   workboard: () => import("../../Workboard").then((m) => ({ default: m.Workboard })),
   history: () => import("../../History").then((m) => ({ default: m.History })),
   home: () => import("../../Home").then((m) => ({ default: m.Home })),

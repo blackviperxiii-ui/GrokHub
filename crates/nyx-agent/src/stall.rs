@@ -15,7 +15,7 @@
 //! stops and says why. The repeat guard in `run.rs` reads the same [`Did`].
 
 use crate::tools::ToolOutput;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Steps in a row with no new work before the model is told to change approach.
@@ -236,9 +236,26 @@ impl Stall {
     }
 }
 
+/// What a call acted on, for the failure ledger: a path tool's path, a shell
+/// command, otherwise the whole argument string.
+fn failure_target(tool: &str, args: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+    crate::tools::tool_path_arg(tool, &value)
+        .or_else(|| {
+            value
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| args.trim().to_string())
+        .trim()
+        .to_string()
+}
+
 /// Identical calls in a row before triggering recovery.
 pub const SAME_CALL_STALL: u32 = 3;
-/// Identical failing calls in a row before triggering recovery.
+/// Failures of one call target the same way (no success on it between)
+/// before triggering recovery.
 pub const SAME_ERROR_STALL: u32 = 2;
 /// Rounds with open todos and zero completed progress before triggering recovery.
 pub const NO_TODO_PROGRESS_ROUNDS: u32 = 6;
@@ -272,8 +289,10 @@ impl RecoveryStep {
 pub struct StallTracker {
     last_call_key: Option<String>,
     same_call_count: u32,
-    last_error_key: Option<String>,
-    same_error_count: u32,
+    /// Failure ledger: (tool, target) to how the last failure went and how
+    /// many times it failed that way with no success on it between. A prose
+    /// failure (no kind) uses an empty target.
+    failures: HashMap<(String, String), (String, u32)>,
     last_todo_completed: usize,
     rounds_without_todo_progress: u32,
     ladder_rung: u8,
@@ -385,26 +404,53 @@ impl StallTracker {
             ));
         }
 
+        let target = failure_target(tool, args);
         if output.failed {
-            let first_err = output.text.lines().next().unwrap_or("error").trim();
-            let err_key = format!("{}::{first_err}", tool.trim());
-            if self.last_error_key.as_deref() == Some(&err_key) {
-                self.same_error_count = self.same_error_count.saturating_add(1);
-            } else {
-                self.last_error_key = Some(err_key);
-                self.same_error_count = 1;
+            // A transient fault already had its one backed-off retry; it says
+            // nothing about the route.
+            if output
+                .error_kind
+                .is_some_and(crate::tools::ToolErrorKind::is_transient) {
+                return None;
             }
-            if self.same_error_count >= SAME_ERROR_STALL {
-                return Some(
-                    self.advance(&format!("tool `{tool}` failed twice with `{first_err}`"), 1),
-                );
+            // A kind's first line is the same generic hint for every target,
+            // so a kinded failure is keyed by its target; a prose failure's
+            // first line usually names what failed, so it is keyed by that.
+            let (how, key_target) = match output.error_kind {
+                Some(kind) => (kind.as_str().to_string(), target.clone()),
+                None => (
+                    output.text.lines().next().unwrap_or("error").trim().to_string(),
+                    String::new(),
+                ),
+            };
+            let entry = self
+                .failures
+                .entry((tool.trim().to_string(), key_target))
+                .or_insert_with(|| (how.clone(), 0));
+            if entry.0 != how {
+                *entry = (how.clone(), 0);
             }
-            return None;
+            entry.1 = entry.1.saturating_add(1);
+            if entry.1 < SAME_ERROR_STALL {
+                return None;
+            }
+            return Some(match output.recovery_hint.as_deref() {
+                // A known kind is deterministic: the same route fails the
+                // same way, so the model is sent to another one at once.
+                Some(hint) => self.advance(
+                    &format!(
+                        "tool `{tool}` failed twice on `{target}` with [{how}]. {hint} Take a \
+                         different route instead of retrying it"
+                    ),
+                    2,
+                ),
+                None => self.advance(&format!("tool `{tool}` failed twice with `{how}`"), 1),
+            });
         }
 
+        self.failures.remove(&(tool.trim().to_string(), target));
+        self.failures.remove(&(tool.trim().to_string(), String::new()));
         if matches!(did, Did::Changed | Did::Worked) {
-            self.same_error_count = 0;
-            self.last_error_key = None;
             self.ladder_rung = 0;
             self.pending_hint = None;
         }
@@ -585,6 +631,7 @@ deleting or credentials ends with saying exactly what you need and stopping."
             image_data_url: Some(image.into()),
             failed: false,
             mcp_app: None,
+            ..Default::default()
         };
         stall.note(Did::Looked, &shot("data:image/png;base64,QQ=="));
         assert_eq!(stall.after_step(1), Verdict::Go);
@@ -859,6 +906,86 @@ deleting or credentials ends with saying exactly what you need and stopping."
             timeout_tracker.note_call("run_terminal_command", r#"{"cmd":"x"}"#, Did::Nothing, &to),
             Some(RecoveryStep::SwitchTool(_))
         ));
+    }
+
+    fn not_found(path: &str) -> ToolOutput {
+        crate::tools::ToolOutput::err_kind(
+            format!("no such file: {path}"),
+            crate::tools::ToolErrorKind::NotFound,
+            "Check the path with list_dir.",
+        )
+    }
+
+    #[test]
+    fn a_target_failing_the_same_way_twice_gets_its_hint_and_a_new_route() {
+        let mut tracker = StallTracker::default();
+        let miss = r#"{"target_file":"src/gone.rs"}"#;
+        assert!(tracker
+            .note_call("read_file", miss, Did::Nothing, &not_found("src/gone.rs"))
+            .is_none());
+        // Other work in between does not hide the repeat.
+        let _ = tracker.note_call(
+            "read_file",
+            r#"{"target_file":"src/lib.rs"}"#,
+            Did::Looked,
+            &ToolOutput::ok("fn main() {}"),
+        );
+        let step = tracker
+            .note_call("read_file", miss, Did::Nothing, &not_found("src/gone.rs"))
+            .expect("second identical failure triggers recovery");
+        assert!(matches!(step, RecoveryStep::SwitchTool(_)), "{step:?}");
+        assert_eq!(
+            step.message(),
+            "Stall recovery (2/5 switch tool): tool `read_file` failed twice on `src/gone.rs` \
+             with [not_found]. Check the path with list_dir. Take a different route instead of \
+             retrying it. Switch to an equivalent built-in or connector tool rather than \
+             retrying the same path."
+        );
+        assert_eq!(tracker.take_pending_hint().as_deref(), Some(step.message()));
+    }
+
+    #[test]
+    fn different_targets_failing_the_same_kind_do_not_trigger() {
+        let mut tracker = StallTracker::default();
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            let args = format!(r#"{{"target_file":"{path}"}}"#);
+            assert!(tracker
+                .note_call("read_file", &args, Did::Nothing, &not_found(path))
+                .is_none());
+        }
+        assert_eq!(tracker.rung(), 0);
+    }
+
+    #[test]
+    fn a_transient_failure_never_counts_toward_the_ledger() {
+        let mut tracker = StallTracker::default();
+        let flaky = crate::tools::ToolOutput::err_kind(
+            "connection reset",
+            crate::tools::ToolErrorKind::Transient,
+            "Wait briefly and retry once.",
+        );
+        for _ in 0..2 {
+            assert!(tracker
+                .note_call("web_fetch", r#"{"url":"https://a"}"#, Did::Nothing, &flaky)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn a_success_on_the_target_clears_its_failures() {
+        let mut tracker = StallTracker::default();
+        let miss = r#"{"target_file":"src/new.rs"}"#;
+        let _ = tracker.note_call("read_file", miss, Did::Nothing, &not_found("src/new.rs"));
+        // The same file read another way succeeds: its target is clear.
+        let _ = tracker.note_call(
+            "read_file",
+            r#"{"target_file":"src/new.rs","offset":1}"#,
+            Did::Looked,
+            &ToolOutput::ok("made it"),
+        );
+        assert!(tracker
+            .note_call("read_file", miss, Did::Nothing, &not_found("src/new.rs"))
+            .is_none());
     }
 
     #[test]

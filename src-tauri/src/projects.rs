@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use nyx_core::{ProjectKind, ProjectNode};
 
+pub mod chat;
+
 /// What each `/project` form asks for. Delete is two steps: `yes` makes it
 /// real.
 #[derive(Debug, Clone, PartialEq, Eq)]

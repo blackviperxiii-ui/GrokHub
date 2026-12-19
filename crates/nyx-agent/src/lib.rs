@@ -45,8 +45,10 @@ pub mod identity;
 mod image_budget;
 pub mod imagine_keychain;
 pub mod indexers;
+mod judge;
 pub mod keyring_blob;
 mod lead;
+mod ledger;
 mod loopback;
 mod lru_map;
 pub mod matter;
@@ -56,6 +58,7 @@ mod memory_embed;
 mod models;
 pub mod mods_net;
 pub mod onboard;
+mod order_check;
 pub mod outbound_hooks;
 mod pace;
 pub mod package_age;
@@ -84,7 +87,6 @@ pub mod routine_run;
 pub mod routine_triggers;
 pub mod routine_wake;
 mod run;
-pub mod sandbox;
 mod scan;
 pub mod scratch;
 pub mod self_manage;
@@ -113,6 +115,7 @@ pub mod voice_session;
 pub mod vstack_sync;
 pub mod web_origin;
 mod work;
+pub mod work_order;
 pub mod workflow_gate;
 pub mod workflow_store;
 mod ws_mode;
@@ -135,6 +138,13 @@ pub use eval::effort_sweep::{
     EffortArmMetrics, EffortSweepReport,
 };
 pub use eval::harness_behavior::{run_harness_behavior_eval, CaseResult, HarnessBehaviorReport};
+pub use eval::regression_fixture::{
+    capture_from_builtin, capture_from_session, case_from_spans, load_cases, regressions_dir,
+    run_regression_case, run_regression_dir, run_regression_fixtures, scrub_case, scrub_check,
+    seed_action_loop_session, write_case, CaseMiss, CaseResult as RegressionCaseResult,
+    CaseSource, CaseSpan, RegressionCase, RegressionReport, EXPECT_ABSENT, EXPECT_PRESENT,
+    FIXTURE_ACTION_LOOP, REGRESSIONS_DIR,
+};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed,
     check_tool_calls as check_live_tool_calls, compare_rt05_arms, dream_lessons_passed,
@@ -145,6 +155,7 @@ pub use eval::live::{
     Provider as LiveProvider, RetryPolicy as LiveRetryPolicy, RoutingArm, Rt05ArmComparison,
     AB_FLAGS as LIVE_AB_FLAGS, DEFAULT_K as LIVE_DEFAULT_K,
 };
+pub use eval::orchestrator::{local_only as orchestrator_local_only, passed as orchestrator_passed};
 pub use eval::memory_index::{render_memory_index_bench, run_memory_index_bench, MemoryIndexBench};
 pub use eval::skills::{
     fixtures as skill_ablation_fixtures, render_report as render_skill_ablation,
@@ -175,6 +186,7 @@ pub use hooks::{
 };
 pub use identity::{identity_blocks, write_user_md, SOUL_BYTE_CAP, USER_BYTE_CAP};
 pub use lead::{lead_on, set_lead_session};
+pub use ledger::{State as LedgerState, Verification as LedgerVerification};
 pub use mcp::{
     alias_elicit, app_call_tool, app_host_initialize, attach_elicit, configured, detach_elicit,
     doctor, import_documents, import_paths, restart, set_workspace, shutdown_all, unalias_elicit,
@@ -217,8 +229,9 @@ pub use retry::{
     TRANSPORT_REBUILD_BACKOFF,
 };
 pub use run::{
-    bind_job_tool_set, clear_job_tool_set, run_loop, HaltCheck, JobToolSetGuard, LoopEvent, LoopIn,
-    LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
+    bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
+    JobToolSetGuard, LoopEvent, LoopIn, LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP,
+    REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
@@ -226,9 +239,9 @@ pub use session::{
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
     list_sessions, load_session, local_title, merge_history, message_pairs, reaction_rows,
     record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
-    session_intact, shown_pairs, transcript_pairs, turn_routes, usage_label, user_lines, Forget,
-    Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo, TurnOrigin, TurnThought, UserKind,
-    UserLine, FORGET_BUSY,
+    session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
+    usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
+    TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
@@ -278,7 +291,8 @@ pub use tools::{
     generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
     tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
-    ImagineApi, ImagineSource, ToolOutput, ToolSet, WebSearchBackend, WebSearchSettings,
+    ImagineApi, ImagineSource, ToolErrorKind, ToolOutput, ToolSet, WebSearchBackend,
+    WebSearchSettings,
     CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE,
     TOOL_SET_OUTSIDE, WEB_SEARCH_BACKENDS,
 };

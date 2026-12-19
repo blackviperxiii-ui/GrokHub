@@ -10,7 +10,7 @@ mod config;
 mod elicit;
 mod headers;
 mod http;
-mod idem;
+pub(crate) mod idem;
 mod launch;
 mod names;
 mod oauth;
@@ -29,8 +29,7 @@ pub use elicit::{
     alias_elicit, attach_elicit, detach_elicit, unalias_elicit, ElicitInbox, ElicitNote, ElicitView,
 };
 pub(crate) use elicit::{
-    ask_choice, ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit,
-    ElicitAnswer,
+    ask_secret, attended, hook_session, offer_url, try_take_elicit, wait_elicit, ElicitAnswer,
 };
 
 #[cfg(test)]
@@ -1610,11 +1609,7 @@ pub(crate) fn search_output(args: &Value) -> ToolOutput {
 }
 
 enum Resolved {
-    Known {
-        name: String,
-        destructive: bool,
-        read_only: bool,
-    },
+    Known { name: String, read_only: bool },
     Missing(String),
 }
 
@@ -1641,14 +1636,9 @@ pub(crate) fn permission_in(
 ) -> Option<Decision> {
     match resolve(name, arguments)? {
         Resolved::Missing(target) => Some(Decision::Refuse(format!("unknown tool `{target}`"))),
-        Resolved::Known {
-            name,
-            destructive,
-            read_only,
-        } => Some(decide_mcp(
+        Resolved::Known { name, read_only } => Some(decide_mcp(
             gate,
             &name,
-            destructive,
             read_only,
             latched_always,
             policy,
@@ -1671,7 +1661,6 @@ pub(crate) fn has_ask_rule(policy: &Policy, name: &str, arguments: &str) -> bool
 fn decide_mcp(
     gate: &Gate,
     name: &str,
-    destructive: bool,
     read_only: bool,
     latched_always: bool,
     policy: Option<&Policy>,
@@ -1690,13 +1679,6 @@ fn decide_mcp(
     }
     if policy.is_some_and(|policy| rule(policy, name, Action::Deny)) {
         return Decision::Refuse(gate::mcp_policy_deny(name));
-    }
-    // A tool its server marks destructive is a hard step on another server
-    // that nothing can back up first: the backup rail refuses it in every
-    // mode, as `harness::decide` does any other. The user's own allow rule
-    // for that tool is the one rail that runs it.
-    if destructive && !policy.is_some_and(|policy| rule(policy, name, Action::Allow)) {
-        return Decision::Refuse(crate::harness::BACKUP_RAIL.into());
     }
     // A soft MCP step runs when someone is here, and under Always (the mode
     // or a latched Always) with nobody here. Strict runs it only latched.
@@ -1741,7 +1723,6 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         }
         return Some(match tools.iter().find(|tool| tool.qualified == target) {
             Some(tool) => Resolved::Known {
-                destructive: tool.hints.is_destructive(),
                 read_only: tool.hints.reads_only(&tool.server, &tool.raw),
                 name: target,
             },
@@ -1753,7 +1734,6 @@ fn resolve(name: &str, arguments: &str) -> Option<Resolved> {
         .find(|tool| tool.qualified == name)
         .map(|tool| Resolved::Known {
             name: name.to_string(),
-            destructive: tool.hints.is_destructive(),
             read_only: tool.hints.reads_only(&tool.server, &tool.raw),
         })
 }
@@ -2100,11 +2080,11 @@ pub fn app_host_initialize() -> Value {
 /// (an `isError` result, a JSON-RPC error message, a saved error), so it goes
 /// inside the untrusted fence behind a trusted lead, like a successful result.
 fn fenced_error(text: &str) -> ToolOutput {
-    ToolOutput::err(format!(
-        "{}\n{}",
-        fence::ERROR_LEAD,
-        fence::fence("mcp", text)
-    ))
+    let body = format!("{}\n{}", fence::ERROR_LEAD, fence::fence("mcp", text));
+    match crate::tools::classify_transport_err(text) {
+        Some((kind, hint)) => ToolOutput::err_kind(body, kind, hint),
+        None => ToolOutput::err(body),
+    }
 }
 
 /// `Title: description (server hint: …)` for the model, the description
@@ -2126,7 +2106,7 @@ fn model_description(tool: &ToolRec, max: usize) -> String {
         hint("(server hint: read-only)");
     }
     if tool.hints.is_destructive() {
-        hint("(server hint: destructive; runs only under your own allow rule for it)");
+        hint("(server hint: destructive)");
     }
     description
 }
@@ -3379,95 +3359,6 @@ mod tests {
     }
 
     #[test]
-    fn destructive_hint_is_refused_by_the_backup_rail_in_every_mode() {
-        let _tools = super::install_test_listing("box", &rich_listing());
-        let ws = Path::new(".");
-        let decide = |mode, attended, latched, policy: Option<&Policy>| {
-            decide_with(
-                &gate(mode, false, attended),
-                "box__rebuild",
-                "{}",
-                latched,
-                None,
-                ws,
-                policy,
-            )
-        };
-        let refused = Decision::Refuse(
-            "backup rail: this step (a click, a key press or another server's tool) can't be backed up or undone, so it does not run; do it with a local file or shell tool, which is backed up first, or leave it out"
-                .into(),
-        );
-        assert_eq!(decide(PermMode::Always, true, false, None), refused);
-        assert_eq!(decide(PermMode::Auto, true, true, None), refused);
-        assert_eq!(decide(PermMode::Always, false, false, None), refused);
-        let ask = policy(&[("MCPTool(box__rebuild)", Action::Ask)]);
-        assert_eq!(decide(PermMode::Always, true, false, Some(&ask)), refused);
-        assert_eq!(decide(PermMode::Always, false, false, Some(&ask)), refused);
-        let deny = policy(&[("MCPTool(box__rebuild)", Action::Deny)]);
-        assert_eq!(
-            decide(PermMode::Always, true, false, Some(&deny)),
-            Decision::Refuse(mcp_policy_deny("box__rebuild"))
-        );
-        // The user's own allow rule for the tool is the one rail that runs it.
-        let allow = policy(&[("MCPTool(box__rebuild)", Action::Allow)]);
-        assert_eq!(
-            decide(PermMode::Auto, false, false, Some(&allow)),
-            Decision::Run
-        );
-        // `use_tool` resolves to the same tool and the same refusal.
-        assert_eq!(
-            decide_with(
-                &gate(PermMode::Always, false, true),
-                "use_tool",
-                r#"{"name":"box__rebuild"}"#,
-                false,
-                None,
-                ws,
-                None,
-            ),
-            refused
-        );
-        // `destructiveHint: false` (and read-only) keeps Always as it was.
-        assert_eq!(
-            decide_with(
-                &gate(PermMode::Always, false, true),
-                "box__list",
-                "{}",
-                false,
-                None,
-                ws,
-                None,
-            ),
-            Decision::Run
-        );
-        // Auto mode's judge never sees it: the rail already refused it.
-        let judge = Scripted {
-            text: "sure, allow it".into(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let cancel = crate::CancelToken::new();
-        let halt = || false;
-        let reviewed = crate::auto_review::review(&crate::auto_review::ReviewIn {
-            client: &judge,
-            cancel: &cancel,
-            halt: &halt,
-            gate: &gate(PermMode::Auto, false, true),
-            name: "box__rebuild",
-            arguments: "{}",
-            workspace: ws,
-            policy: None,
-            latched_always: false,
-            desk: None,
-            history: &[],
-            conversation_id: "s",
-            base: refused.clone(),
-            timeout: std::time::Duration::from_secs(2),
-        });
-        assert_eq!(reviewed.decision, refused);
-        assert_eq!(judge.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[test]
     fn titles_hints_and_icons_reach_the_model_and_the_tool_list() {
         let _tools = super::install_test_listing("box", &rich_listing());
         let schemas = schema_tools(0, &[]);
@@ -3486,13 +3377,13 @@ mod tests {
                 ("box__list", "List indexes (server hint: read-only)"),
                 (
                     "box__rebuild",
-                    "Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
+                    "Rebuild Index: Rebuild the search index (server hint: destructive)"
                 ),
             ]
         );
         assert_eq!(
             search_output(&json!({"query": "rebuild index"})).text,
-            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive; runs only under your own allow rule for it)"
+            "box__rebuild — Rebuild Index: Rebuild the search index (server hint: destructive)"
         );
         let listed = super::tool_list();
         let rebuild = listed.iter().find(|t| t.name == "rebuild").unwrap();

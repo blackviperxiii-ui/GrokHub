@@ -1,13 +1,13 @@
-//! Code tab, project, terminal, deploy, and ship IPC commands.
+//! Code tab, project and ship IPC commands.
 
 use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
-    code, code_activity, code_deploy, code_files, code_keep, code_range, code_runs, code_secrets,
-    code_ship, code_term, command_box, current, fleet, lead, off_main, projects, settings,
-    ship_gate, turns, vstack_sync, workspace, workspace_of, ShellSettings, ShellState,
+    code, code_activity, code_keep, code_range, code_runs, code_ship, current, fleet, lead,
+    off_main, projects, settings, ship_gate, turns, vstack_sync, workspace, workspace_of,
+    ShellSettings, ShellState,
 };
 
 /// Code tab: the project list and which project is open.
@@ -20,7 +20,7 @@ pub(crate) async fn code_projects(
 }
 
 const CODE_SWITCH_BUSY: &str =
-    "A test run or deploy is still going. Stop it or wait for it to end, then switch projects.";
+    "A test run is still going. Stop it or wait for it to end, then switch projects.";
 
 /// Opens `folder` as the project the app works in, as `/project bind` does,
 /// and answers with the list again.
@@ -32,7 +32,6 @@ fn open_code_project(state: &ShellState, folder: &str) -> Result<projects::CodeP
     if code_runs::running() && !projects::is_open(folder, &bound) {
         return Err(CODE_SWITCH_BUSY.into());
     }
-    let old_dir = workspace(state);
     let done = projects::run(
         &state.config_dir,
         &bound,
@@ -44,16 +43,7 @@ fn open_code_project(state: &ShellState, folder: &str) -> Result<projects::CodeP
         ..current(state)
     };
     settings::save(&state.config_dir, &next)?;
-    let keep = next.code_ship.activity_keep;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
-    // The terminal's shell was started in the old folder: it ends with the
-    // switch, as it does in the cabin.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if !projects::is_open(&path, &bound) && code_term::close(code_term::global()) {
-        code_term::log(&state.config_dir, &old_dir, "Closed the terminal.", keep);
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let _ = (old_dir, keep);
     // Local open: pick up origin URL and preferred branch; never check out.
     // Do not overwrite a user branch override (`force: false`).
     let linked = nyx_code::link::inspect_local(Path::new(&path), None);
@@ -104,7 +94,7 @@ pub(crate) async fn code_project_pick(
     #[cfg(mobile)]
     {
         let _ = app;
-        Err(attach::NO_PICKER.into())
+        Err(crate::attach::NO_PICKER.into())
     }
 }
 
@@ -290,26 +280,6 @@ pub(crate) async fn claude_session_pick(
     }
 }
 
-/// Code tab: the agent window shows this session. It takes the open
-/// project's folder unless it has one already; the answer is its folder.
-/// A session with no saved turns yet started here, so it has a lead.
-#[tauri::command]
-pub(crate) fn code_session_bind(state: State<'_, ShellState>, conversation_id: String) -> String {
-    lead::shown(&state.config_dir, &conversation_id);
-    state
-        .code_sessions
-        .bind(&conversation_id, &workspace(&state))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Code tab: whether the session started in the agent window, so it has a
-/// lead and its plan can be edited there.
-#[tauri::command]
-pub(crate) fn code_session_lead(state: State<'_, ShellState>, conversation_id: String) -> bool {
-    lead::is_lead(&state.config_dir, &conversation_id)
-}
-
 /// Code tab: the session's saved plan, as last shown or as the person
 /// edited it. `None` for a session with no plan.
 #[tauri::command]
@@ -375,34 +345,86 @@ pub(crate) async fn code_diff(
 }
 
 /// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
+/// With `conversation_id`, in the folder that chat works in.
 #[tauri::command]
-pub(crate) async fn code_turn_mark(state: State<'_, ShellState>) -> Result<(), String> {
-    let dir = workspace(&state);
+pub(crate) async fn code_turn_mark(
+    state: State<'_, ShellState>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::mark_turn(&config, &dir)).await?
 }
 
-/// Code tab: the files a diff range changed, read only.
+/// Code tab: the files a diff range changed, read only. With
+/// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_changes(
     state: State<'_, ShellState>,
     range: code_range::Range,
+    conversation_id: Option<String>,
 ) -> Result<code_range::Changes, String> {
-    let dir = workspace(&state);
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::changes(&config, &dir, range)).await?
 }
 
-/// Code tab: one file's diff in a diff range, read only.
+/// Code tab: one file's diff in a diff range, read only. With
+/// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_diff(
     state: State<'_, ShellState>,
     path: String,
     range: code_range::Range,
+    conversation_id: Option<String>,
 ) -> Result<code::Diff, String> {
-    let dir = workspace(&state);
+    let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_range::diff(&config, &dir, &path, range)).await?
+}
+
+const TURN_RUNS: &str = "Wait for the reply to finish, then try again.";
+const NO_CHAT_PROJECT: &str = "Attach a project to this chat first.";
+
+/// The Code tab's folder, or the chat's own: a chat that lost its project
+/// never falls back to the Code tab's.
+fn range_dir(state: &ShellState, conversation_id: Option<&str>) -> Result<PathBuf, String> {
+    match conversation_id {
+        Some(id) => crate::own_folder(state, id).ok_or_else(|| NO_CHAT_PROJECT.to_string()),
+        None => Ok(workspace(state)),
+    }
+}
+
+/// Chat's Changes sheet: put one file back as the last turn found it. Only
+/// in a chat with a project attached, and never while its turn runs.
+#[tauri::command]
+pub(crate) async fn code_range_undo(
+    state: State<'_, ShellState>,
+    path: String,
+    conversation_id: String,
+) -> Result<(), String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::undo(&config, &dir, &path)).await?
+}
+
+/// Chat's Changes sheet: keep one file as it is, so it leaves the list.
+#[tauri::command]
+pub(crate) async fn code_range_keep(
+    state: State<'_, ShellState>,
+    path: String,
+    conversation_id: String,
+) -> Result<(), String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::keep(&config, &dir, &path)).await?
+}
+
+/// The config folder and the folder of the project attached to the chat.
+fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    if crate::helper_asks::in_turn(conversation_id) {
+        return Err(TURN_RUNS.into());
+    }
+    let dir = projects::chat::folder(&state.config_dir, conversation_id).ok_or(NO_CHAT_PROJECT)?;
+    Ok((state.config_dir.clone(), dir))
 }
 
 /// Code tab: the app's built-in skills, read only.
@@ -469,48 +491,11 @@ pub(crate) async fn code_test_run(
     .await?
 }
 
-/// Code tab: stop the test run or deploy in progress, and everything it
+/// Code tab: stop the test run in progress, and everything it
 /// started. False when nothing was running. Desktop only.
 #[tauri::command]
 pub(crate) async fn code_run_stop() -> Result<bool, String> {
     off_main(code_runs::stop).await
-}
-
-/// Command page: the project folder's name and the lines it remembers.
-#[tauri::command]
-pub(crate) async fn command_box_view(
-    state: State<'_, ShellState>,
-) -> Result<command_box::View, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || command_box::view(&config, &dir)).await
-}
-
-/// Command page: whether a line goes to the agent now or is refused (forbidden, outside the project, or stopped by the push guard).
-#[tauri::command]
-pub(crate) async fn command_box_check(
-    state: State<'_, ShellState>,
-    line: String,
-    conversation_id: Option<String>,
-) -> Result<command_box::Verdict, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
-    let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || command_box::check(&config, &dir, &line, ship)).await
-}
-
-/// Command page: forget this repo's remembered lines.
-#[tauri::command]
-pub(crate) async fn command_box_forget(
-    state: State<'_, ShellState>,
-) -> Result<command_box::View, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || {
-        command_box::forget(&config, &command_box::repo_key(&dir))?;
-        Ok(command_box::view(&config, &dir))
-    })
-    .await?
 }
 
 /// Code tab: what a push or "Open PR into" would run, or why it won't.
@@ -578,258 +563,6 @@ pub(crate) async fn code_activity_list(
     let dir = workspace_of(&state, conversation_id.as_deref());
     let config = state.config_dir.clone();
     off_main(move || code_activity::list_for(&config, &dir, code_activity::SHOW)).await
-}
-
-/// Settings → Code → Secrets: this project's secret names (never the values).
-#[tauri::command]
-pub(crate) async fn code_secret_list(
-    state: State<'_, ShellState>,
-) -> Result<code_secrets::SecretList, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || code_secrets::list_for(&config, &dir)).await
-}
-
-/// Settings → Code → Secrets: add a secret or replace its value. The value goes
-/// to the OS keychain; only the name is written to disk.
-#[tauri::command]
-pub(crate) async fn code_secret_set(
-    state: State<'_, ShellState>,
-    name: String,
-    value: String,
-) -> Result<code_secrets::SecretList, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let keep = current(&state).code_ship.activity_keep;
-    off_main(move || code_secrets::set_for(&config, &dir, &name, &value, keep)).await?
-}
-
-/// Settings → Code → Secrets: delete one secret. Refused unless `confirmed`.
-#[tauri::command]
-pub(crate) async fn code_secret_delete(
-    state: State<'_, ShellState>,
-    name: String,
-    confirmed: bool,
-) -> Result<code_secrets::SecretList, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let keep = current(&state).code_ship.activity_keep;
-    off_main(move || code_secrets::delete_for(&config, &dir, &name, confirmed, keep)).await?
-}
-
-/// Code tab and Settings → Code: this project's deploy command, or why it won't run.
-#[tauri::command]
-pub(crate) async fn code_deploy_plan(
-    state: State<'_, ShellState>,
-) -> Result<code_deploy::Plan, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || code_deploy::plan(&config, &dir)).await
-}
-
-/// Settings → Code: this project's deploy switch and command.
-#[tauri::command]
-pub(crate) async fn code_deploy_save(
-    state: State<'_, ShellState>,
-    deploy_enabled: bool,
-    command: String,
-) -> Result<code_deploy::Settings, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    off_main(move || {
-        code_deploy::save_settings_of(
-            &config,
-            &dir,
-            code_deploy::Settings {
-                deploy_enabled,
-                command,
-            },
-        )
-    })
-    .await?
-}
-
-/// Code tab: run the deploy, with no confirm. `command` is the text the
-/// person was shown; a deploy command changed since then does not run.
-#[tauri::command]
-pub(crate) async fn code_deploy_run(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    command: String,
-) -> Result<code_runs::RunResult, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let ship = current(&state).code_ship;
-    off_main(move || {
-        let result = code_deploy::run(&config, &dir, &ship, &command, |chunk| {
-            let _ = app.emit(
-                code_deploy::RUN_EVENT,
-                code_runs::RunChunk {
-                    text: chunk.to_string(),
-                    done: false,
-                    exit: None,
-                    cut: false,
-                },
-            );
-        });
-        if let Ok(done) = &result {
-            let _ = app.emit(
-                code_deploy::RUN_EVENT,
-                code_runs::RunChunk {
-                    text: String::new(),
-                    done: true,
-                    exit: Some(done.exit),
-                    cut: done.cut,
-                },
-            );
-        }
-        result
-    })
-    .await?
-}
-/// Code tab editor: one folder of the project, paged by `offset` and `limit`.
-#[tauri::command]
-pub(crate) async fn code_files_list(
-    state: State<'_, ShellState>,
-    path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-) -> Result<code_files::Listing, String> {
-    let dir = workspace(&state);
-    off_main(move || {
-        let page_size = limit
-            .unwrap_or(code_files::PAGE_DEFAULT)
-            .clamp(1, code_files::LIST_MAX);
-        code_files::list_page(&dir, &path, offset.unwrap_or(0), page_size)
-    })
-    .await?
-}
-
-/// Code tab quick open: the project's files, without installed packages,
-/// build output or gitignored paths, cut at `code_files::WALK_MAX`.
-#[tauri::command]
-pub(crate) async fn code_files_walk(
-    state: State<'_, ShellState>,
-) -> Result<code_files::FileWalk, String> {
-    let dir = workspace(&state);
-    off_main(move || code_files::walk(&dir, code_files::WALK_MAX)).await?
-}
-
-/// Code tab editor: open a text file of the project.
-#[tauri::command]
-pub(crate) async fn code_file_read(
-    state: State<'_, ShellState>,
-    path: String,
-) -> Result<code_files::FileText, String> {
-    let dir = workspace(&state);
-    off_main(move || code_files::read(&dir, &path)).await?
-}
-
-/// Code tab editor: save a text file of the project. The save is logged.
-/// `root` is the project folder `code_file_read` returned with the file; the
-/// save is refused when the project folder is a different one now. `base`
-/// is the file's text the edits were made to; when given, the save is
-/// refused if the file no longer holds it.
-#[tauri::command]
-pub(crate) async fn code_file_write(
-    state: State<'_, ShellState>,
-    path: String,
-    text: String,
-    root: String,
-    base: Option<String>,
-) -> Result<code_files::FileText, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let keep = current(&state).code_ship.activity_keep;
-    off_main(move || {
-        code_files::write_logged(&config, &dir, &path, &text, &root, base.as_deref(), keep)
-    })
-    .await?
-}
-
-/// Code tab terminal: open the user's shell in the project folder.
-#[tauri::command]
-pub(crate) async fn code_term_open(
-    app: AppHandle,
-    state: State<'_, ShellState>,
-    rows: u16,
-    cols: u16,
-) -> Result<u32, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (&app, &state, rows, cols);
-        Err(code_term::NONE.to_string())
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let dir = workspace(&state);
-        let config = state.config_dir.clone();
-        let keep = current(&state).code_ship.activity_keep;
-        off_main(move || {
-            let held = code_secrets::held_for(&config, &dir);
-            let id = code_term::open(code_term::global(), &dir, held, rows, cols, move |chunk| {
-                let _ = app.emit(code_term::EVENT, chunk);
-            })?;
-            // The shell is already printing and the window needs the id to
-            // show it, so the id goes back first and the log is written after.
-            std::thread::spawn(move || {
-                code_term::log(
-                    &config,
-                    &dir,
-                    "Opened a terminal in the project folder.",
-                    keep,
-                );
-            });
-            Ok(id)
-        })
-        .await?
-    }
-}
-
-/// Code tab terminal: send typed text to the shell.
-#[tauri::command]
-pub(crate) fn code_term_write(id: u32, data: String) -> Result<(), String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (id, data);
-        Err(code_term::NONE.to_string())
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    code_term::write(code_term::global(), id, &data)
-}
-
-/// Code tab terminal: the window changed size.
-#[tauri::command]
-pub(crate) fn code_term_resize(id: u32, rows: u16, cols: u16) -> Result<(), String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (id, rows, cols);
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    code_term::resize(code_term::global(), id, rows, cols)
-}
-
-/// Code tab terminal: end the shell (the tab closing or the Close button).
-#[tauri::command]
-pub(crate) async fn code_term_close(state: State<'_, ShellState>) -> Result<(), String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = &state;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let dir = workspace(&state);
-        let config = state.config_dir.clone();
-        let keep = current(&state).code_ship.activity_keep;
-        off_main(move || {
-            if code_term::close(code_term::global()) {
-                code_term::log(&config, &dir, "Closed the terminal.", keep);
-            }
-        })
-        .await
-    }
 }
 
 /// Settings → Code → Pushes and PRs.

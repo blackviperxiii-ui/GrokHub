@@ -1,6 +1,6 @@
 // First run v2: after Auto Setup and Get to know you. Connect
 // suggested apps (MCP Connectors), skills, local-model offer, IDE import,
-// sandbox confirmation (never turns it off), first task, and a short tour.
+// first task, and a short tour.
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./features/settings/Settings.css";
 import {
@@ -37,11 +37,6 @@ import { StepTracker } from "./Progress";
 import { useModalFocus } from "./ui";
 
 export const TITLE = `Finish setting up ${PRODUCT_NAME}`;
-export const SANDBOX_NOTE =
-  "Shell commands stay sandboxed by default. This step never turns the sandbox off.";
-export const SANDBOX_KEEP =
-  "Keep the sandbox on. You can change it later in shell_sandbox.toml if you need to.";
-
 const TRACK_STEPS = FIRST_RUN_V2_ORDER.filter((id) => id !== "done").map((id) => ({
   id,
   label: FIRST_RUN_V2_LABELS[id],
@@ -292,15 +287,6 @@ export function FirstRunV2({
               ))}
             </ul>
           )}
-        </>
-      );
-      break;
-    case "sandbox":
-      title = "Sandbox stays on";
-      body = (
-        <>
-          <p>{SANDBOX_NOTE}</p>
-          <p className="note">{SANDBOX_KEEP}</p>
         </>
       );
       break;

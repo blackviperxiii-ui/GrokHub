@@ -106,7 +106,7 @@ fn assessment_is_ordered_and_deduplicated() {
 
 #[test]
 fn grant_floor_subset_is_exactly_the_broad_grant_findings() {
-    // Findings that must block a broad grant / sandbox auto-allow.
+    // Findings that must block a broad grant.
     let floor = [
         FileWrite,
         UnvettedEnv,

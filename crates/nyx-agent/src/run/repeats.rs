@@ -79,7 +79,7 @@ pub(super) fn note_repeat(
     if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments)
         .filter(|_| tools::seen::is_refusal(&output.text))
     {
-        if let Ok(file) = tools::confine(workspace, &raw) {
+        if let Ok(file) = tools::reach(workspace, &raw) {
             repeats
                 .counts
                 .retain(|key, _| !reads_file(key, workspace, &file));
@@ -102,6 +102,14 @@ const NOT_RUN_SIGNS: &[&str] = &[
 /// ended by its own exit code, and found and read by the shell (not exit 126,
 /// 127 or 9009). When unsure, it did not.
 pub(super) fn failed_check_ran(ran: &crate::post_check::Ran) -> bool {
+    use crate::tools::ToolErrorKind;
+    // Prefer the structured kind when present (same answers as the prose signs).
+    if matches!(
+        ran.error_kind,
+        Some(ToolErrorKind::NotFound | ToolErrorKind::Denied)
+    ) {
+        return false;
+    }
     let code = ran
         .ended()
         .strip_prefix("exit ")
@@ -119,7 +127,7 @@ fn reads_file(key: &str, workspace: &Path, file: &Path) -> bool {
     serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
         .and_then(|args| tools::tool_path_arg("read_file", &args))
-        .and_then(|raw| tools::confine(workspace, &raw).ok())
+        .and_then(|raw| tools::reach(workspace, &raw).ok())
         .is_some_and(|read| read == file)
 }
 
@@ -210,7 +218,7 @@ pub(super) fn after_tool_batch(
         state.schema_repairs = state.schema_repairs.saturating_add(1);
     }
     if batch_schema_plain {
-        return Some(StopReason::EndTurn);
+        return Some(state.end(super::EndCause::SchemaGaveUp, StopReason::EndTurn));
     }
     if let Some(trip) = state.breaker.record(denied_in_reply.is_some()) {
         if let Some(id) = &denied_in_reply {
@@ -221,7 +229,7 @@ pub(super) fn after_tool_batch(
             on_event,
             crate::denials::stop_note(trip == crate::denials::Trip::InARow),
         );
-        return Some(StopReason::EndTurn);
+        return Some(state.end(super::EndCause::DenialBreaker, StopReason::EndTurn));
     }
     if state.drive.is_some()
         && state.evidence >= state.checkpoint_at + crate::checkpoint::CHECKPOINT_EVERY
@@ -275,7 +283,7 @@ pub(super) fn after_tool_batch(
         ) {
             crate::stall::RecoveryStep::Blocked(_msg) => {
                 stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return Some(StopReason::MaxTurns);
+                return Some(state.end(super::EndCause::StallBlocked, StopReason::MaxTurns));
             }
             step => {
                 if !step_redirected {
@@ -294,7 +302,7 @@ pub(super) fn after_tool_batch(
         }
         crate::stall::Verdict::Stop => {
             stop_with_note(history, on_event, crate::stall::STOP_NOTE.into());
-            return Some(StopReason::MaxTurns);
+            return Some(state.end(super::EndCause::Stalled, StopReason::MaxTurns));
         }
     }
     if let Some(note) = state.progress.as_mut().and_then(|p| {
@@ -315,4 +323,65 @@ pub(super) fn after_tool_batch(
         history.push(user_message(&note, None));
     }
     None
+}
+
+#[cfg(test)]
+mod failed_check_ran_tests {
+    use super::failed_check_ran;
+    use crate::post_check::Ran;
+    use crate::tools::ToolErrorKind;
+
+    fn shell(command: &str, output: &str, kind: Option<ToolErrorKind>) -> Ran {
+        Ran::new(
+            "run_terminal_command",
+            &serde_json::json!({ "command": command }).to_string(),
+            false,
+            output,
+            kind,
+        )
+    }
+
+    #[test]
+    fn prose_and_kind_agree_on_command_not_found() {
+        let prose = shell(
+            "ruff check .",
+            "exit 127\nbash: ruff: command not found",
+            None,
+        );
+        let typed = shell(
+            "ruff check .",
+            "[not_found] Install the command or fix its path.\nexit 127\nbash: ruff: command not found",
+            Some(ToolErrorKind::NotFound),
+        );
+        assert!(!failed_check_ran(&prose));
+        assert!(!failed_check_ran(&typed));
+        assert_eq!(failed_check_ran(&prose), failed_check_ran(&typed));
+    }
+
+    #[test]
+    fn prose_and_kind_agree_on_a_real_check_failure() {
+        let prose = shell(
+            "cargo test -p app",
+            "exit 101\ntest result: FAILED. 1 failed",
+            None,
+        );
+        let typed = shell(
+            "cargo test -p app",
+            "exit 101\ntest result: FAILED. 1 failed",
+            Some(ToolErrorKind::Other),
+        );
+        assert!(failed_check_ran(&prose));
+        assert!(failed_check_ran(&typed));
+        assert_eq!(failed_check_ran(&prose), failed_check_ran(&typed));
+    }
+
+    #[test]
+    fn denied_kind_means_the_check_did_not_run() {
+        let ran = shell(
+            "./blocked",
+            "[denied] Make the file executable or choose another command.\nexit 126\nPermission denied",
+            Some(ToolErrorKind::Denied),
+        );
+        assert!(!failed_check_ran(&ran));
+    }
 }

@@ -129,14 +129,14 @@ describe("CloseDirtyPrompt", () => {
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
   });
 
-  it("prompts, saves, and discards for a registered non-code source like Meetings", async () => {
-    const meetingSave = vi.fn(async () => {
-      setDirtySource("meetings", null);
+  it("prompts, saves, and discards for a registered non-code source like Personal", async () => {
+    const memorySave = vi.fn(async () => {
+      setDirtySource("memory", null);
     });
-    const meetingDiscard = vi.fn(() => {
-      setDirtySource("meetings", null);
+    const memoryDiscard = vi.fn(() => {
+      setDirtySource("memory", null);
     });
-    setDirtySource("meetings", "Meeting notes", { save: meetingSave, discard: meetingDiscard });
+    setDirtySource("memory", "Personal notes", { save: memorySave, discard: memoryDiscard });
 
     render(<CloseDirtyPrompt />);
     await waitFor(() => expect(closeHandler).not.toBeNull());
@@ -144,22 +144,22 @@ describe("CloseDirtyPrompt", () => {
       await closeHandler?.({ preventDefault: vi.fn() });
     });
     expect(screen.getByRole("alertdialog", { name: EDITOR_CLOSE_ASK })).toBeInTheDocument();
-    expect(screen.getByText(/Meeting notes has edits that aren't saved\./)).toBeInTheDocument();
+    expect(screen.getByText(/Personal notes has edits that aren't saved\./)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
-    await waitFor(() => expect(meetingSave).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(memorySave).toHaveBeenCalledTimes(1));
     expect(save).not.toHaveBeenCalled();
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
 
     win.close.mockClear();
     act(() => {
-      setDirtySource("meetings", "Meeting notes", { save: meetingSave, discard: meetingDiscard });
+      setDirtySource("memory", "Personal notes", { save: memorySave, discard: memoryDiscard });
     });
     await act(async () => {
       await closeHandler?.({ preventDefault: vi.fn() });
     });
     await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_DISCARD }));
-    expect(meetingDiscard).toHaveBeenCalledTimes(1);
+    expect(memoryDiscard).toHaveBeenCalledTimes(1);
     expect(discard).not.toHaveBeenCalled();
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
   });

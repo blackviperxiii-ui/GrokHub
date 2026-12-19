@@ -144,17 +144,18 @@ pub const WEB_COMMANDS: &[&str] = &[
     "pulse_act",
     "pulse_discuss",
     "pulse_offer",
+    "pulse_tidy_preview",
+    "pulse_tidy_move",
     "pulse_live_open",
     "pulse_live_current",
-    "pulse_live_allow",
-    "pulse_live_deny",
-    "pulse_live_stop",
-    "pulse_live_undo",
+    "pulse_live_tick",
+    "pulse_live_ask",
     "pulse_live_close",
     "pulse_remind",
     "pulse_why",
     "pulse_saved",
     "pulse_unsave",
+    "pulse_restore_saved",
     "pulse_fix",
     "get_feed_prompt",
     "save_feed_prompt",
@@ -560,6 +561,19 @@ pub struct WebAccess {
     sent_alerts: Mutex<HashSet<String>>,
 }
 
+/// This device's Tailscale MagicDNS name, when Tailscale runs. Phones have
+/// no Tailscale detection, so Web access there serves its own cert only.
+#[cfg(desktop)]
+fn tailscale_dns_name() -> Option<String> {
+    let ts = crate::fleet_remote::detect_tailscale();
+    ts.running.then_some(ts.self_dns_name).flatten()
+}
+
+#[cfg(mobile)]
+fn tailscale_dns_name() -> Option<String> {
+    None
+}
+
 impl WebAccess {
     pub fn set_companion_port(&self, port: Option<u16>) {
         *self
@@ -740,10 +754,7 @@ impl WebAccess {
                         let ts_cert = if bind.is_loopback() {
                             None
                         } else {
-                            let ts = crate::fleet_remote::detect_tailscale();
-                            ts.running
-                                .then_some(ts.self_dns_name)
-                                .flatten()
+                            tailscale_dns_name()
                                 .map(|s| s.trim().trim_end_matches('.').to_string())
                                 .filter(|s| crate::remote_tls::valid_magic_dns(s))
                                 .and_then(|dns| {
@@ -1501,7 +1512,10 @@ fn chat_alert_from_event(chat: &str, event: &Value, seq: u64) -> Option<RemoteAl
         }
         "done" => {
             let stop = event["stop"].as_str().unwrap_or("");
-            if stop == "cancelled" || stop == crate::agent::HALTED {
+            if !nyx_core::work_chat::reply_finished_eligible(
+                stop,
+                event["worked"].as_bool().unwrap_or(false),
+            ) {
                 return None;
             }
             Some(RemoteAlert {
@@ -1791,17 +1805,18 @@ mod tests {
             "pulse_act",
             "pulse_discuss",
             "pulse_offer",
+            "pulse_tidy_preview",
+            "pulse_tidy_move",
             "pulse_live_open",
             "pulse_live_current",
-            "pulse_live_allow",
-            "pulse_live_deny",
-            "pulse_live_stop",
-            "pulse_live_undo",
+            "pulse_live_tick",
+            "pulse_live_ask",
             "pulse_live_close",
             "pulse_remind",
             "pulse_why",
             "pulse_saved",
             "pulse_unsave",
+            "pulse_restore_saved",
             "pulse_fix",
             "get_feed_prompt",
             "save_feed_prompt",
@@ -1851,17 +1866,6 @@ mod tests {
             "auto_setup",
             "set_api_key",
             "clear_api_key",
-            "code_secret_list",
-            "code_secret_set",
-            "code_secret_delete",
-            "code_files_list",
-            "code_files_walk",
-            "code_file_read",
-            "code_file_write",
-            "code_term_open",
-            "code_term_write",
-            "code_term_resize",
-            "code_term_close",
             "get_learned",
             "learned_act",
             "learned_say",
@@ -1877,9 +1881,8 @@ mod tests {
             "get_journal",
             "journal_add",
             "journal_act",
+            "journal_to_board",
             "journal_to_mission",
-            "get_meetings",
-            "meetings_act",
             // Wake word mic opt-in and on-device feed stay on this computer.
             "get_wake_word",
             "wake_word_act",
@@ -2051,7 +2054,7 @@ mod tests {
             "pulse_done_undo",
             "pulse_done_stop",
             "set_pulse_auto_pause",
-            // Provider keys, grants and spend limits stay on the computer.
+            // Provider keys and grants stay on the computer.
             "get_ai_models",
             "add_ai_provider",
             "start_openrouter_sign_in",
@@ -2060,12 +2063,10 @@ mod tests {
             "openrouter_sign_in_status",
             "allow_ai_provider",
             "remove_ai_provider",
-            "save_ai_spend",
             "bench_ai_model",
             "unbench_ai_model",
             "save_web_search",
             "save_brave_key",
-            "revoke_ai_premium",
             "toggle_message_reaction",
         ] {
             assert!(!web_command(name), "{name}");
@@ -2092,13 +2093,8 @@ mod tests {
         for name in [
             "code_test_run",
             "code_run_stop",
-            "code_deploy_run",
-            "code_deploy_save",
             "code_ship_run",
             "code_new_branch",
-            "code_secret_set",
-            "code_file_write",
-            "code_term_open",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
@@ -2117,7 +2113,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 112] = [
+        const REVIEWED: [&str; 113] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2177,16 +2173,17 @@ mod tests {
             "pulse_discuss",
             "pulse_fix",
             "pulse_image",
-            "pulse_live_allow",
+            "pulse_live_ask",
             "pulse_live_close",
             "pulse_live_current",
-            "pulse_live_deny",
             "pulse_live_open",
-            "pulse_live_stop",
-            "pulse_live_undo",
+            "pulse_live_tick",
             "pulse_offer",
             "pulse_remind",
+            "pulse_restore_saved",
             "pulse_saved",
+            "pulse_tidy_move",
+            "pulse_tidy_preview",
             "pulse_unsave",
             "pulse_why",
             "quick_chips",
@@ -2252,7 +2249,6 @@ mod tests {
         for name in [
             "episode_answer",
             "pc_tidy_trash",
-            "command_box_check",
             "diagnostics_save",
             "start_share",
             "delete_all_chats",
@@ -3433,6 +3429,22 @@ mod tests {
     }
 
     #[test]
+    fn remote_reply_finished_requires_work_and_a_finished_turn() {
+        for (worked, stop, expected) in [
+            (false, "end_turn", false),
+            (true, "end_turn", true),
+            (true, "halted", false),
+            (true, "cancelled", false),
+        ] {
+            let event = json!({"kind": "done", "stop": stop, "worked": worked});
+            assert_eq!(
+                chat_alert_from_event("chat-a", &event, 1).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn needs_you_and_run_done_emit_scoped_remote_alerts_over_sse() {
         let access = WebAccess::default();
         let view = access
@@ -3499,7 +3511,7 @@ mod tests {
             "chat://event",
             &json!({
                 "conversationId": "web-chat-1",
-                "event": { "kind": "done", "stop": "end_turn" }
+                "event": { "kind": "done", "stop": "end_turn", "worked": true }
             })
             .to_string(),
         );

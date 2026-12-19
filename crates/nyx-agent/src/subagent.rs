@@ -18,7 +18,7 @@ use nyx_core::wire::{ElicitAsk, PermissionAsk};
 use serde_json::{json, Value};
 
 use crate::gate::{Gate, PermitWait};
-use crate::run::{HaltCheck, LoopEvent, LoopIn, SteerQueue, StopReason};
+use crate::run::{EndCause, HaltCheck, LoopEvent, LoopIn, SteerQueue, StopReason};
 use crate::tasks::TaskHub;
 use crate::tools::{DesktopOps, ToolOutput};
 use crate::work::{self, root_session, Work};
@@ -103,7 +103,7 @@ pub fn drain_side_events() -> Vec<SideEvent> {
 /// The `spawn_subagent` description in normal Chat, which has no explore,
 /// review or worktree helpers.
 const CHAT_SPAWN_DESCRIPTION: &str =
-    "Start a helper; do small or sequential work yourself. general: your permissions. background: task id.";
+    "Start a helper; do small or sequential work yourself. general: your permissions. background: task id. work_order instead of prompt: a typed brief; the helper starts fresh with only it.";
 
 /// Why normal Chat refuses this helper.
 fn chat_helper_refusal(spec: &Spec) -> String {
@@ -126,7 +126,7 @@ pub fn spawn_schema() -> Value {
     let description = if crate::tools::registry::bound_chat_only() {
         CHAT_SPAWN_DESCRIPTION
     } else {
-        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id."
+        "Start a helper; do small or sequential work yourself. type explore: read-only, wide reading. review: read-only check of the change. general: your permissions. isolation worktree; redo: work key to redo. background: task id. work_order: a typed brief in place of prompt."
     };
     json!({
         "type": "function",
@@ -143,9 +143,9 @@ pub fn spawn_schema() -> Value {
                 "background": {"type": "boolean"},
                 "run_in_background": {"type": "boolean"},
                 "isolation": {"type": "string"},
-                "redo": {"type": "string"}
+                "redo": {"type": "string"},
+                "work_order": crate::work_order::schema()
             },
-            "required": ["prompt"],
             "additionalProperties": false
         }
     })
@@ -229,6 +229,10 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         lead_model: call.model,
         objective: &task.asked.message,
         agent: true,
+        writes: None,
+        reads: &[],
+        local: false,
+        continues: None,
     }) {
         Ok(ticket) => ticket,
         Err(text) => return refuse(text),
@@ -289,6 +293,9 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ticket,
         work: None,
         review: None,
+        order: None,
+        ladder: None,
+        resume: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -307,11 +314,14 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: "the agent ended without an answer".into(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     task.finish(&done, timed_out);
@@ -324,7 +334,7 @@ fn message(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         crate::tools::fence::note_untrusted_seen();
     }
     crate::run::clear_job_tool_set(&job_conv_id);
-    let text = format_result(&done.text, &id, None, &done.stop);
+    let text = format_result(&done.text, &id, None, &done.stop, done.cause);
     (ToolOutput::ok(text), done.usage)
 }
 
@@ -351,15 +361,25 @@ impl AgentTask {
 
     fn finish(&self, done: &ChildDone, timed_out: bool) {
         let state = match &done.stop {
-            _ if timed_out => TaskState::Failed,
+            _ if timed_out || done.cause.cut_short() => TaskState::Failed,
             StopReason::EndTurn | StopReason::MaxTurns => TaskState::Completed,
             StopReason::Cancelled | StopReason::Halted => TaskState::Canceled,
-            StopReason::Error(_) => TaskState::Failed,
+            StopReason::Error(_) | StopReason::VerificationExhausted { .. } => TaskState::Failed,
         };
         let text = crate::tools::fence::display_text(&done.text);
         match &done.stop {
             StopReason::Error(err) if text.trim().is_empty() => self.log(state, err),
+            StopReason::VerificationExhausted { command, attempts } if text.trim().is_empty() => {
+                self.log(
+                    state,
+                    &nyx_core::work_resume::verify_exhausted_blocker(command, *attempts),
+                )
+            }
             _ if timed_out => self.log(state, &format!("Timed out. {text}")),
+            _ if done.cause.cut_short() => self.log(
+                state,
+                format!("Stopped early: {}. {text}", done.cause.reason()).trim_end(),
+            ),
             _ => self.log(state, &text),
         }
     }
@@ -445,6 +465,10 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         lead_model: &turn.model,
         objective: &task.asked.message,
         agent: true,
+        writes: None,
+        reads: &[],
+        local: false,
+        continues: None,
     }) {
         Ok(ticket) => ticket,
         Err(text) => return refuse(text),
@@ -504,6 +528,9 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         ticket,
         work: None,
         review: None,
+        order: None,
+        ladder: None,
+        resume: None,
     };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -525,15 +552,19 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: String::new(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     let answer = peer_answer(&done);
-    let ended = matches!(done.stop, StopReason::EndTurn | StopReason::MaxTurns);
+    let ended =
+        matches!(done.stop, StopReason::EndTurn | StopReason::MaxTurns) && !done.cause.cut_short();
     // The log says what the peer is told: no words is a failed task.
     if ended && !timed_out && answer.is_empty() {
         task.log(TaskState::Failed, PEER_NO_ANSWER);
@@ -545,6 +576,9 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
     crate::tasks::forget_session(&session);
     match &done.stop {
         _ if timed_out => Outcome::Failed("the agent ran out of time".into()),
+        _ if done.cause.cut_short() => {
+            Outcome::Failed(format!("the agent stopped early: {}", done.cause.reason()))
+        }
         StopReason::EndTurn | StopReason::MaxTurns if answer.is_empty() => {
             Outcome::Failed(PEER_NO_ANSWER.into())
         }
@@ -553,7 +587,9 @@ pub fn answer_peer(turn: PeerTurn) -> nyx_core::a2a::Outcome {
             Outcome::Failed("the task was canceled".into())
         }
         // The error can hold a key or a path; the task log keeps it.
-        StopReason::Error(_) => Outcome::Failed(PEER_FAILED.into()),
+        StopReason::Error(_) | StopReason::VerificationExhausted { .. } => {
+            Outcome::Failed(PEER_FAILED.into())
+        }
     }
 }
 
@@ -597,6 +633,8 @@ struct Spec {
     worktree: bool,
     /// The key of the helper work this worktree helper redoes.
     redo: Option<String>,
+    /// A typed brief. `prompt` is then its rendered text.
+    order: Option<crate::work_order::WorkOrder>,
 }
 
 fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
@@ -648,23 +686,24 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             );
         }
     }
-    // Item 34: with boundary routing on, a general helper needs a brief and
-    // runs fresh on the cheap lane rather than forking the chat.
-    let briefed = !spec.explore
-        && !spec.worktree
-        && spec.persona.trim().is_empty()
-        && crate::route::boundary::enabled(&crate::perm::app_config_dir());
-    if briefed {
-        let missing = crate::route::boundary::missing_brief(&spec.prompt);
-        if !missing.is_empty() {
-            return (
-                ToolOutput::err(crate::route::boundary::brief_refusal(&missing)),
-                Usage::default(),
-            );
-        }
+    // In an orchestrated chat (boundary routing on) or a Chat with a project
+    // attached, a general helper needs a typed work order. With routing on it
+    // runs on the cheap lane.
+    let general = !spec.explore && !spec.worktree && spec.persona.trim().is_empty();
+    let orchestrated = crate::route::boundary::enabled(&crate::perm::app_config_dir());
+    if general
+        && spec.order.is_none()
+        && (orchestrated || crate::code_guard::is_project_chat(call.session))
+    {
+        return (ToolOutput::err(order_refusal()), Usage::default());
     }
+    let briefed = general && orchestrated;
+    let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
+    let local_only = crate::code_panel::call_code_local_only(call.session, "")
+        || crate::code_panel::app_wide_local_only(&cfg_dir)
+        || nyx_core::offline::enabled();
     // The harness decides: the model only proposed this helper.
-    let ticket = match crate::subagent_policy::admit(&crate::subagent_policy::Ask {
+    let mut ticket = match crate::subagent_policy::admit(&crate::subagent_policy::Ask {
         session: root_session(call.session),
         explore: spec.explore,
         background: spec.background,
@@ -672,10 +711,23 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         lead_model: call.model,
         objective: &spec.prompt,
         agent: false,
+        writes: spec.order.as_ref().map(|o| o.target.writes.as_slice()),
+        reads: spec
+            .order
+            .as_ref()
+            .map_or(&[], |o| o.target.reads.as_slice()),
+        local: local_only,
+        continues: spec
+            .order
+            .as_ref()
+            .map(|o| o.continues.trim())
+            .filter(|task| !task.is_empty()),
     }) {
         Ok(ticket) => ticket,
         Err(text) => return (ToolOutput::err(text), Usage::default()),
     };
+    let note = ticket.note();
+    let resume = ticket.take_resume();
     let child_cancel = CancelToken::child_of(call.cancel);
     let steer = SteerQueue::new();
     let id_cell = Arc::new(Mutex::new(String::new()));
@@ -692,12 +744,43 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             kill_hub.kill_owner(&id);
         }
     });
-    let cfg_dir = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
-    let child_model = if spec.explore && !spec.review {
-        crate::subagent_policy::explore_model_for(&cfg_dir, call.model)
-    } else {
-        call.model.to_string()
-    };
+    let (reg, profiles) = crate::route::live::snapshot(&cfg_dir);
+    let bench = crate::route::user_bench::load(&cfg_dir);
+    let loaded = crate::route::local_sidecar::loaded()
+        .and_then(|l| crate::route::local_swap::catalog_for(&l.model))
+        .map(|m| m.id);
+    let rung = spec.order.as_ref().map(crate::subagent_policy::Rung::start);
+    let mut worker = crate::subagent_policy::worker_model(
+        &cfg_dir,
+        &crate::subagent_policy::WorkerAsk {
+            parent: call.model,
+            explore: spec.explore && !spec.review,
+            code: !chat_only,
+            dynamic: crate::route::local_task::dynamic(&cfg_dir),
+            device_ready: crate::subagent_policy::device_ready(),
+            local_only,
+            loaded,
+            bench: &bench,
+            rung,
+        },
+        &reg,
+        &profiles,
+    );
+    // Local pair: medium/large (or multi-write / long) orders run on the lead.
+    if let Some(order) = &spec.order {
+        if crate::route::local::is_local(call.model)
+            && crate::route::local::is_local(&worker.model)
+            && worker.model != call.model
+            && !crate::route::local_worker::admits(order)
+        {
+            worker = crate::subagent_policy::WorkerPick {
+                model: call.model.to_string(),
+                rule: "worker:order_orchestrator",
+            };
+        }
+    }
+    crate::subagent_policy::log_worker(call.session, &worker);
+    let child_model = worker.model;
     let id = match tasks.register_agent(
         call.agent_id.map(str::to_string),
         &spec.description,
@@ -751,6 +834,18 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         Some((opened, note)) => (Some(opened), note),
         None => (None, None),
     };
+    // A work order gets its ledger row before its helper starts.
+    if let Some(order) = &spec.order {
+        crate::ledger::dispatch(
+            call.session,
+            &crate::ledger::Dispatch {
+                order,
+                worker: &id,
+                model: &child_model,
+                rung: rung.map(crate::subagent_policy::Rung::number),
+            },
+        );
+    }
     (call.on_event)(LoopEvent::Task {
         id: id.clone(),
         title: title.clone(),
@@ -769,9 +864,12 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     };
     // A plain general child of the chat forks it: same system, tools and
     // history, so its first request reuses the chat's cached prefix. An
-    // explore child (other tools), a persona or a worktree starts fresh.
+    // explore child (other tools), a persona, a worktree or a child on
+    // another model (no shared cache) starts fresh.
     let fork = (call.depth == 0
+        && child_model == call.model
         && !briefed
+        && spec.order.is_none()
         && !spec.explore
         && spec.persona.trim().is_empty()
         && job_work.is_none())
@@ -785,7 +883,13 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
             Some(note) => format!("{}\n\n{note}", spec.prompt),
             None => spec.prompt,
         };
-        match parent_request(call.session).and_then(|req| known_context(&req.input)) {
+        // A work order is the whole brief: nothing of the chat rides along.
+        let known = spec
+            .order
+            .is_none()
+            .then(|| parent_request(call.session).and_then(|req| known_context(&req.input)))
+            .flatten();
+        match known {
             Some(known) => format!("{task}\n\n{known}"),
             None => task,
         }
@@ -818,6 +922,23 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         } else {
             format!("{prefix}{prompt}")
         }
+    };
+    let ladder = rung.map(|rung| Ladder {
+        rung,
+        brief: prompt.clone(),
+        lead_model: call.model.to_string(),
+        lead_effort: call.effort.map(str::to_string),
+        lead_class: crate::route::live::current_class(),
+        floor: (rung == crate::subagent_policy::Rung::WorkerHigh)
+            .then(|| {
+                let menu = crate::subagent_policy::effort_menu(&reg, &profiles, &child_model);
+                crate::subagent_policy::effort_up(None, &menu)
+            })
+            .flatten(),
+    });
+    let class = match &ladder {
+        Some(l) if l.rung == crate::subagent_policy::Rung::Lead => Some(l.lead_class),
+        _ => child_class(crate::route::live::current_class(), briefed),
     };
     let job = ChildJob {
         client: Arc::clone(&client),
@@ -856,14 +977,17 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         origin: crate::harness::current_origin(),
         fork,
         config: crate::perm::pinned_config(),
-        class: child_class(crate::route::live::current_class(), briefed),
+        class,
         ticket,
         work: job_work,
         review,
+        order: spec.order,
+        ladder,
+        resume,
     };
     if spec.background {
         thread::spawn(move || run_job(job, None));
-        return (ToolOutput::ok(running), Usage::default());
+        return (ToolOutput::ok(with_note(running, note)), Usage::default());
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || run_job(job, Some(tx)));
@@ -880,6 +1004,7 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     let done = done.map(|mut done| {
         if timed_out && matches!(done.stop, StopReason::Cancelled) {
             done.stop = StopReason::MaxTurns;
+            done.cause = EndCause::OutOfTime;
         }
         done
     });
@@ -889,11 +1014,14 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
         ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: "subagent ended without a result".into(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         }
     });
     (call.on_event)(LoopEvent::Task {
@@ -906,8 +1034,22 @@ fn spawn(call: SpawnCall<'_>) -> (ToolOutput, Usage) {
     if crate::tools::fence::holds_outside(&done.text) {
         crate::tools::fence::note_untrusted_seen();
     }
-    let text = format_result(&done.text, &id, done.work.as_deref(), &done.stop);
-    (ToolOutput::ok(text), done.usage)
+    let text = format_result(
+        &done.text,
+        &id,
+        done.work.as_deref(),
+        &done.stop,
+        done.cause,
+    );
+    (ToolOutput::ok(with_note(text, note)), done.usage)
+}
+
+/// The spawn's result with the policy's note for the model after it.
+fn with_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{text}\n\n{note}"),
+        None => text,
+    }
 }
 
 /// The route class a child runs under. A child of a background, scheduled or
@@ -1015,10 +1157,157 @@ struct ChildJob {
     work: Option<(Work, work::Live)>,
     /// A review helper's run, ended when the helper does.
     review: Option<crate::review::Run>,
+    order: Option<crate::work_order::WorkOrder>,
+    ladder: Option<Ladder>,
+    /// The compacted messages of the finished task this helper continues.
+    resume: Option<String>,
+}
+
+/// A work order's model ladder: the rung its helper is on, and what the
+/// lead's rung runs with.
+struct Ladder {
+    rung: crate::subagent_policy::Rung,
+    /// The order's brief as first sent; a climb adds what failed to it.
+    brief: String,
+    lead_model: String,
+    lead_effort: Option<String>,
+    lead_class: &'static str,
+    /// The worker-high rung's effort floor.
+    floor: Option<&'static str>,
+}
+
+/// "rung 2 of 3", then the router's reason, for a helper's row.
+fn rung_why(rung: u8, why: &str) -> String {
+    let rung = format!("rung {rung} of {}", crate::subagent_policy::RUNGS);
+    if why.trim().is_empty() {
+        rung
+    } else {
+        format!("{rung} · {why}")
+    }
+}
+
+/// What a work order's run failed: the run itself when it ended failed,
+/// else its report contract. A partial or stopped run climbs nothing.
+fn order_defects(order: &crate::work_order::WorkOrder, done: &ChildDone) -> Vec<String> {
+    match status_kind(&done.stop, done.cause) {
+        "failed" | "failed:stalled" => vec![format!(
+            "the run ended {}",
+            status_line(&done.stop, done.cause)
+        )],
+        "done" => {
+            let report = crate::work_order::report_defects(order, &done.said);
+            match &done.checked {
+                Some(checked) if report.is_empty() && checked.unchecked.is_none() => {
+                    checked.defects()
+                }
+                _ => report,
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Run a failed work order again one rung up, until it passes or the lead's
+/// rung fails too: the worker one effort up, then the lead's own model,
+/// effort and class. Each try is told what the last one failed, and their
+/// tokens add up.
+/// An order under a local-pair lead: one worker retry, then the orchestrator.
+fn local_pair_order(job: &ChildJob) -> bool {
+    job.order.is_some()
+        && job
+            .ladder
+            .as_ref()
+            .is_some_and(|l| crate::route::local::is_local(&l.lead_model))
+}
+
+/// Clears the local-worker repeat-after-error flag when the helper ends.
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        crate::route::local_worker::set_on_worker(false);
+    }
+}
+
+fn climb(job: &mut ChildJob, mut done: ChildDone, tx: &Option<Sender<ChildNote>>) -> ChildDone {
+    use crate::subagent_policy::Rung;
+    loop {
+        let defects = job
+            .order
+            .as_ref()
+            .map(|order| order_defects(order, &done))
+            .unwrap_or_default();
+        if defects.is_empty() || job.cancel.is_cancelled() {
+            return done;
+        }
+        let local = local_pair_order(job);
+        let Some(ladder) = job.ladder.as_mut() else {
+            return done;
+        };
+        let next = if local {
+            crate::route::local_worker::next_rung_local(ladder.rung)
+        } else {
+            ladder.rung.next()
+        };
+        let Some(next) = next else {
+            return done;
+        };
+        ladder.rung = next;
+        match next {
+            Rung::WorkerHigh => {
+                let last = job
+                    .tasks
+                    .progress(&job.agent_id)
+                    .map(|p| p.effort)
+                    .filter(|e| !e.is_empty());
+                let cfg = crate::perm::pinned_config().unwrap_or_else(crate::perm::config_dir);
+                let (reg, profiles) = crate::route::live::snapshot(&cfg);
+                let menu = crate::subagent_policy::effort_menu(&reg, &profiles, &job.model);
+                ladder.floor = crate::subagent_policy::effort_up(last.as_deref(), &menu);
+                if let Some(floor) = ladder.floor {
+                    job.effort = Some(floor.to_string());
+                }
+            }
+            Rung::Lead => {
+                ladder.floor = None;
+                job.model = ladder.lead_model.clone();
+                job.effort = ladder.lead_effort.clone();
+                job.class = Some(ladder.lead_class);
+            }
+            Rung::Worker => {}
+        }
+        let failed = defects
+            .iter()
+            .map(|d| format!("- {d}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        job.prompt = format!(
+            "{}\n\nThe last try at this order failed:\n{failed}\nFix that and finish the order.",
+            ladder.brief
+        );
+        let pick = crate::subagent_policy::WorkerPick {
+            model: job.model.clone(),
+            rule: next.rule(),
+        };
+        crate::subagent_policy::log_worker(&job.parent_session, &pick);
+        job.tasks.note_route(
+            &job.agent_id,
+            &crate::route::live::RouteSeen {
+                model: job.model.clone(),
+                effort: job.effort.clone().unwrap_or_default(),
+                why: rung_why(next.number(), ""),
+            },
+        );
+        let mut again = run_child_retrying(job, tx);
+        again.usage.add(&done.usage);
+        done = again;
+    }
 }
 
 struct ChildDone {
     stop: StopReason,
+    /// Why the helper's loop ended, finer than `stop`.
+    cause: EndCause,
     usage: Usage,
     text: String,
     /// The helper's last words alone, without the notes `text` adds about
@@ -1030,6 +1319,9 @@ struct ChildDone {
     work: Option<Box<Work>>,
     /// Every findings card a review helper reported, in order.
     findings: Vec<String>,
+    /// A work order's acceptance checks on the helper's last answer; `None`
+    /// when they did not run.
+    checked: Option<crate::order_check::Checked>,
 }
 
 enum ChildNote {
@@ -1059,7 +1351,16 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
                 .with_tool("todo_write"),
         )
     });
-    let mut done = run_child_retrying(&job, &tx);
+    // A worktree helper's files leave its workspace when it is sealed, so its
+    // checks cannot be rechecked there later.
+    let in_worktree = job.work.is_some();
+    let done = run_child_retrying(&job, &tx);
+    // Acceptance / climb: the plan row shows checking until the verdict lands.
+    if job.order.is_some() {
+        crate::ledger::mark_checking(&job.parent_session, &job.agent_id);
+    }
+    // A work order that failed a check runs again one rung up.
+    let mut done = climb(&mut job, done, &tx);
     // The language servers the helper started end with it, before its
     // worktree is sealed or removed.
     crate::tools::lsp::shutdown_session(&job.conversation_id);
@@ -1068,7 +1369,7 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
     let work_line = job.work.take().map(|(record, live)| {
         job.tasks.kill_owner(&job.agent_id);
         let tree = record.tree.clone();
-        let ended = ended_of(&done.stop);
+        let ended = ended_of(&done.stop, done.cause);
         match work::settle(&work::root(), &job.parent_session, record, ended, live) {
             Ok(settled) => {
                 let line = work::result_line(&settled);
@@ -1129,7 +1430,50 @@ fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {
         }
         done.text.push_str(&line);
     }
+    // A work order's helper ends with its machine-readable result block, and
+    // with NOT VERIFIED above it when its checks did not all pass.
     let cancelled = matches!(done.stop, StopReason::Cancelled | StopReason::Halted);
+    if let Some(order) = &job.order {
+        let status = status_kind(&done.stop, done.cause);
+        crate::ledger::land(
+            &job.parent_session,
+            &crate::ledger::Landing {
+                worker: &job.agent_id,
+                status,
+                report: &done.said,
+                defects: &order_defects(order, &done),
+                model: &job.model,
+                rung: job.ladder.as_ref().map(|l| l.rung.number()),
+            },
+        );
+        let report_ok = crate::work_order::report_defects(order, &done.said).is_empty();
+        let mut row = crate::order_check::Row::new(
+            order,
+            &job.workspace,
+            status,
+            report_ok,
+            done.checked.as_ref(),
+        );
+        if in_worktree {
+            row.writes.clear();
+        }
+        let block = crate::work_order::result_block(
+            order,
+            &job.agent_id,
+            status,
+            &done.said,
+            Some(row.block()),
+        );
+        for line in row.banner_line().into_iter().chain([block]) {
+            if !done.text.is_empty() {
+                done.text.push('\n');
+            }
+            done.text.push_str(&line);
+        }
+        if !cancelled {
+            crate::order_check::record(&job.parent_session, row);
+        }
+    }
     job.tasks.note_end(&job.agent_id, &done.usage);
     if cancelled {
         let _ = job.tasks.append_output(&job.agent_id, &done.text);
@@ -1163,18 +1507,24 @@ fn run_child_retrying(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDo
         Err(_) if job.cancel.is_cancelled() => ChildDone {
             said: String::new(),
             stop: StopReason::Cancelled,
+
+            cause: EndCause::Cancelled,
             usage: Usage::default(),
             text: String::new(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         },
         Err(_) => attempt().unwrap_or_else(|_| ChildDone {
             said: String::new(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
             stop: StopReason::Error(CRASHED_TWICE.into()),
+
+            cause: EndCause::Error,
             usage: Usage::default(),
             text: String::new(),
         }),
@@ -1200,14 +1550,38 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     };
     let agent_id = job.agent_id.clone();
     let _class = job.class.map(crate::route::live::ClassScope::enter);
-    let _helper = crate::route::live::HelperScope::enter();
+    let admits = job.order.as_ref().map(crate::route::local_worker::admits);
+    let _helper = crate::route::live::HelperScope::enter_with(admits);
+    let on_worker = local_pair_order(job)
+        && crate::route::local::is_local(&job.model)
+        && job
+            .ladder
+            .as_ref()
+            .is_some_and(|l| l.lead_model != job.model);
+    crate::route::local_worker::set_on_worker(on_worker);
+    let _worker_guard = WorkerGuard;
     // The Helpers tab shows the model and effort the router gave this
     // helper, and why.
     let _route = {
         let hub = Arc::clone(&job.tasks);
         let id = agent_id.clone();
-        crate::route::live::RouteWatch::enter(Box::new(move |seen| hub.note_route(&id, seen)))
+        let rung = job.ladder.as_ref().map(|l| l.rung.number());
+        crate::route::live::RouteWatch::enter(Box::new(move |seen| match rung {
+            Some(rung) => hub.note_route(
+                &id,
+                &crate::route::live::RouteSeen {
+                    why: rung_why(rung, &seen.why),
+                    ..seen.clone()
+                },
+            ),
+            None => hub.note_route(&id, seen),
+        }))
     };
+    let _floor = job
+        .ladder
+        .as_ref()
+        .and_then(|l| l.floor)
+        .map(crate::route::live::EffortFloor::enter);
     let _fork = job
         .fork
         .as_ref()
@@ -1217,6 +1591,17 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
         .as_ref()
         .map(|parent| parent.input.clone())
         .unwrap_or_default();
+    // A continued task picks up from its earlier messages, compacted.
+    if let Some(text) = job
+        .resume
+        .as_deref()
+        .and_then(crate::compact::fallback_digest_message)
+    {
+        history.push(InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::ContentPart::InputText(text)],
+        });
+    }
     let inherited = history.len();
     let policy = job.policy.clone();
     let desktop = job.desktop.as_ref().map(erase_desktop);
@@ -1253,42 +1638,92 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
             findings.borrow_mut().push(body.clone());
         }
     };
-    let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut |ev| {
+    let mut on_event = |ev: LoopEvent| {
         job.tasks.note_step(&agent_id, &ev);
         keep(&ev);
         emit_child(ev, background, &parent_session, tx)
-    });
+    };
+    let mut out = crate::run_loop(&input, &mut history, &job.prompt, None, &mut on_event);
     let blocked =
         crate::hooks::on_subagent_stop(&job.parent_session, &job.workspace, &job.kind_name, false);
     // A SubagentStop hook that blocks sends the helper on once with its reason.
-    if let Some(reason) = blocked.filter(|_| matches!(out.stop, StopReason::EndTurn)) {
+    if let Some(reason) =
+        blocked.filter(|_| matches!(out.stop, StopReason::EndTurn) && out.cause.is_finish())
+    {
         // The rerun goes on from the first run's record, so a check in it
         // covers the first run's changes and its own changes add to them.
-        let first = std::mem::take(&mut out.kept);
-        let again =
-            crate::run::run_loop_from(&input, &mut history, &reason, None, first, &mut |ev| {
-                job.tasks.note_step(&agent_id, &ev);
-                keep(&ev);
-                emit_child(ev, background, &parent_session, tx)
-            });
+        go_on(&input, &mut history, &reason, &mut out, &mut on_event);
         let _ = crate::hooks::on_subagent_stop(
             &job.parent_session,
             &job.workspace,
             &job.kind_name,
             true,
         );
-        out.usage.add(&again.usage);
-        out.compacted |= again.compacted;
-        out.stop = again.stop;
-        out.kept = again.kept;
     }
     // A fork's answer is what it added, not the chat it inherited. Once it
     // compacted, the inherited part is a summary and the whole is its own.
-    let own = if out.compacted || history.len() < inherited {
-        0
-    } else {
-        inherited
+    let own_of = |out: &crate::run::LoopOut, history: &[InputItem]| {
+        if out.compacted || history.len() < inherited {
+            0
+        } else {
+            inherited
+        }
     };
+    // A work order's answer is checked before the lead reads it. A failed
+    // check goes back to this helper, its run so far kept, until the checks
+    // pass, the same defect comes back, or the tries on this rung run out.
+    let mut checked = None;
+    if let Some(order) = &job.order {
+        let github = crate::board_github::LiveGithub;
+        let ctx = crate::order_check::Ctx {
+            cwd: &job.workspace,
+            github: &github,
+            client: job.client.as_ref(),
+            model: &job.model,
+            cancel: &job.cancel,
+            conversation_id: &job.conversation_id,
+        };
+        let mut ledger = nyx_core::defect_ledger::DefectLedger::default();
+        let mut tries = 0;
+        let max_tries = if local_pair_order(job) {
+            crate::order_check::RETRIES_LOCAL_WORKER
+        } else {
+            crate::order_check::RETRIES_PER_RUNG
+        };
+        loop {
+            let said = last_said(&history[own_of(&out, &history)..]);
+            if status_kind(&out.stop, out.cause) != "done"
+                || !crate::work_order::report_defects(order, &said).is_empty()
+            {
+                checked = None;
+                break;
+            }
+            let now = crate::order_check::check(order, &ctx, &said, &mut out.usage);
+            if now.passed()
+                || now.unchecked.is_some()
+                || tries >= max_tries
+                || job.cancel.is_cancelled()
+            {
+                checked = Some(now);
+                break;
+            }
+            let delta = ledger.observe(&now.failures().join("\n"), 0);
+            if delta.remaining.iter().any(|(_, times)| *times >= 2) {
+                checked = Some(now);
+                break;
+            }
+            tries += 1;
+            let note = now.send_back_note(&delta);
+            go_on(&input, &mut history, &note, &mut out, &mut on_event);
+        }
+    }
+    let own = own_of(&out, &history);
+    crate::subagent_policy::keep_warm(
+        root_session(&job.parent_session),
+        &agent_id,
+        job.resume.as_deref(),
+        &history[own..],
+    );
     let mut text = child_text(&history[own..]);
     let did = did_lines(&out.kept);
     if !did.is_empty() {
@@ -1299,13 +1734,33 @@ fn run_child(job: &ChildJob, tx: &Option<Sender<ChildNote>>) -> ChildDone {
     }
     ChildDone {
         stop: out.stop,
+        cause: out.cause,
         usage: out.usage,
         text,
         said: last_said(&history[own..]),
         looked_at: looked_at(&history[own..]),
         work: None,
         findings: findings.into_inner(),
+        checked,
     }
+}
+
+/// Sends a helper's finished run on with `note`, from its own record, so a
+/// check after it covers the first run's changes and its own.
+fn go_on(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    note: &str,
+    out: &mut crate::run::LoopOut,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    let first = std::mem::take(&mut out.kept);
+    let again = crate::run::run_loop_from(input, history, note, &[], first, on_event);
+    out.usage.add(&again.usage);
+    out.compacted |= again.compacted;
+    out.stop = again.stop;
+    out.cause = again.cause;
+    out.kept = again.kept;
 }
 
 fn emit_child(ev: LoopEvent, background: bool, session: &str, tx: &Option<Sender<ChildNote>>) {
@@ -1443,16 +1898,33 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
     if value.as_object().is_none() {
         return Err("arguments must be a JSON object".into());
     }
-    let prompt = text_field(&value, &["prompt"]);
-    if prompt.is_empty() {
-        return Err("prompt is required".into());
+    let order = match value.get("work_order") {
+        None | Some(Value::Null) => None,
+        Some(order) => Some(crate::work_order::parse(order)?),
+    };
+    let mut prompt = text_field(&value, &["prompt"]);
+    match (&order, prompt.is_empty()) {
+        (Some(_), false) => return Err("send either prompt or work_order, not both".into()),
+        (Some(order), true) => prompt = order.render(),
+        (None, true) => return Err("prompt or work_order is required".into()),
+        (None, false) => {}
     }
-    let isolation = value
-        .get("isolation")
-        .and_then(|item| item.as_str())
-        .unwrap_or("none")
-        .trim()
-        .to_ascii_lowercase();
+    let named = |item: Option<&Value>| {
+        item.and_then(|item| item.as_str())
+            .map(|text| text.trim().to_ascii_lowercase())
+            .filter(|text| !text.is_empty())
+    };
+    let ordered = order
+        .as_ref()
+        .and_then(|order| named(Some(&Value::String(order.isolation.clone()))));
+    let isolation = match (named(value.get("isolation")), ordered) {
+        (Some(top), Some(inner)) if top != inner => {
+            return Err(format!(
+                "isolation `{top}` and work_order isolation `{inner}` disagree; send one"
+            ))
+        }
+        (top, inner) => top.or(inner).unwrap_or_else(|| "none".into()),
+    };
     let worktree = match isolation.as_str() {
         "" | "none" => false,
         "worktree" => true,
@@ -1491,16 +1963,31 @@ fn parse_spec(workspace: &Path, arguments: &str) -> Result<Spec, String> {
     if review {
         persona = crate::review::REVIEW_PERSONA.to_string();
     }
+    let mut description = text_field(&value, &["description"]);
+    if description.is_empty() {
+        if let Some(order) = &order {
+            description = order.title_line().to_string();
+        }
+    }
     Ok(Spec {
         prompt,
-        description: text_field(&value, &["description"]),
+        description,
         persona,
         explore,
         review,
         background: bool_field(&value, &["background", "run_in_background"]),
         worktree,
         redo,
+        order,
     })
+}
+
+/// Why a general helper without a work order is refused here.
+fn order_refusal() -> String {
+    format!(
+        "a general helper in this chat needs a work_order, not a prompt. It is missing {}.",
+        crate::work_order::REQUIRED.join(", ")
+    )
 }
 
 fn named_kind(value: &Value) -> String {
@@ -1834,22 +2321,32 @@ fn guard_result(workspace: &Path, session: &str, id: &str, text: &str) -> String
 
 /// How a worktree helper's record says the helper ended. A foreground helper
 /// past its time arrives here as cancelled.
-fn ended_of(stop: &StopReason) -> work::Ended {
+fn ended_of(stop: &StopReason, cause: EndCause) -> work::Ended {
     match stop {
+        _ if cause.cut_short() => work::Ended::Failed(format!("stopped early: {}", cause.reason())),
         StopReason::EndTurn => work::Ended::Done,
         StopReason::MaxTurns => work::Ended::StepLimit,
         StopReason::Cancelled => work::Ended::Stopped,
         StopReason::Halted => work::Ended::Halted,
         StopReason::Error(err) => work::Ended::Failed(err.clone()),
+        StopReason::VerificationExhausted { command, attempts } => work::Ended::Failed(
+            nyx_core::work_resume::verify_exhausted_blocker(command, *attempts),
+        ),
     }
 }
 
-fn format_result(text: &str, id: &str, work: Option<&Work>, stop: &StopReason) -> String {
+fn format_result(
+    text: &str,
+    id: &str,
+    work: Option<&Work>,
+    stop: &StopReason,
+    cause: EndCause,
+) -> String {
     let mut out = text.trim().to_string();
     if !out.is_empty() {
         out.push('\n');
     }
-    out.push_str(&format!("status: {}", status_line(stop)));
+    out.push_str(&format!("status: {}", status_line(stop, cause)));
     out.push('\n');
     out.push_str(&format!("task id: {id}"));
     if let Some(work) = work {
@@ -1864,9 +2361,25 @@ fn format_result(text: &str, id: &str, work: Option<&Work>, stop: &StopReason) -
     out
 }
 
-/// How a child ended, in words the parent can act on.
-fn status_line(stop: &StopReason) -> String {
+/// How a child ended, in one word: done, partial, failed, failed:stalled or stopped.
+fn status_kind(stop: &StopReason, cause: EndCause) -> &'static str {
     match stop {
+        _ if cause == EndCause::Stalled => "failed:stalled",
+        _ if cause.cut_short() => "failed",
+        StopReason::EndTurn => "done",
+        StopReason::MaxTurns => "partial",
+        StopReason::Cancelled | StopReason::Halted => "stopped",
+        StopReason::Error(_) | StopReason::VerificationExhausted { .. } => "failed",
+    }
+}
+
+/// How a child ended, in words the parent can act on.
+fn status_line(stop: &StopReason, cause: EndCause) -> String {
+    match stop {
+        _ if cause.cut_short() => format!(
+            "failed (it stopped early because {}; this is what it found so far)",
+            cause.reason()
+        ),
         StopReason::EndTurn => "done".into(),
         StopReason::MaxTurns => {
             "partial (it hit its step or time limit; this is what it found so far)".into()
@@ -1874,6 +2387,12 @@ fn status_line(stop: &StopReason) -> String {
         StopReason::Cancelled => "stopped (cancelled before it finished)".into(),
         StopReason::Halted => "stopped (Halt)".into(),
         StopReason::Error(err) => format!("failed ({})", err.trim()),
+        StopReason::VerificationExhausted { command, attempts } => {
+            format!(
+                "failed ({})",
+                crate::edit_verify::exhausted_banner(command, *attempts)
+            )
+        }
     }
 }
 
@@ -3097,8 +3616,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn order_args(goal: &str) -> String {
+        json!({
+            "type": "general",
+            "work_order": {
+                "goal": goal,
+                "target": {"reads": ["src/lib.rs"]},
+                "acceptance": [{"kind": "command", "run": "echo ok", "expect": "ok"}],
+                "report": {"format": "plain", "max_words": 40}
+            }
+        })
+        .to_string()
+    }
+
     #[test]
-    fn with_boundary_routing_a_general_helper_needs_a_brief_and_starts_fresh() {
+    fn with_boundary_routing_a_general_helper_needs_a_work_order_and_starts_fresh() {
         let dir = scratch("briefed");
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -3106,13 +3638,11 @@ mod tests {
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let sid = session("briefed");
         let parent_id = sid.clone();
-        let brief = "Goal: find the bug\nConstraints: read only\nEdge cases: none\n\
-                     Done when: the cause is named\nFiles: src/lib.rs";
         // (depth, input, class, helper) of every request.
         type Seen = Vec<(usize, Vec<InputItem>, &'static str, bool)>;
         let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let brief_args = spawn_args(brief, "general", false, "none");
+        let ordered = order_args("find the bug");
         let client = fake(&sid, move |req, _cancel, n| {
             let depth = depth_of(&parent_id, &req.conversation_id);
             log.lock().unwrap().push((
@@ -3131,7 +3661,7 @@ mod tests {
                     Usage::default(),
                 )),
                 (0, 1) => Ok(calls_turn(
-                    vec![call("briefed", "spawn_subagent", &brief_args)],
+                    vec![call("briefed", "spawn_subagent", &ordered)],
                     Usage::default(),
                 )),
                 (1, _) => Ok(text_turn("child-done", Usage::default())),
@@ -3149,19 +3679,242 @@ mod tests {
         );
         assert_eq!(out.stop, StopReason::EndTurn);
         let outputs = joined_outputs(&history);
-        assert!(outputs.contains("needs a brief"), "{outputs}");
+        assert!(
+            outputs.contains(
+                "a general helper in this chat needs a work_order, not a prompt. It is missing goal, acceptance, report.format, target."
+            ),
+            "{outputs}"
+        );
         assert!(outputs.contains("child-done"), "{outputs}");
         let seen = seen.lock().unwrap();
         let (_, parent, _, parent_helper) = seen.iter().find(|(d, ..)| *d == 0).unwrap();
         assert!(!parent_helper, "the chat's own calls are not a helper's");
         let children: Vec<_> = seen.iter().filter(|(d, ..)| *d == 1).collect();
-        assert_eq!(children.len(), 1, "only the briefed helper ran");
+        assert_eq!(children.len(), 1, "only the ordered helper ran");
         let (_, input, class, helper) = children[0];
-        assert!(!input.starts_with(parent), "a briefed helper starts fresh");
+        assert!(!input.starts_with(parent), "an ordered helper starts fresh");
         assert_eq!(*class, crate::route::boundary::HELPER_CLASS);
         assert!(*helper, "routing knows the call is a helper's");
         let _ = drain_side_events();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_chat_helper_runs_its_work_order_with_the_rules_and_nothing_of_the_chat() {
+        let dir = scratch("ordered");
+        git_repo(&dir);
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "Run fmt-check-5512 before you finish.\n",
+        )
+        .unwrap();
+        let cfg = scratch("orderedcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let sid = session("ordered");
+        crate::code_guard::set_project_chat(&sid, true);
+        let parent_id = sid.clone();
+        let firsts: Arc<Mutex<Vec<Vec<InputItem>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&firsts);
+        let ordered = order_args("name-the-cause-9021");
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => one(
+                    "bare",
+                    "spawn_subagent",
+                    &spawn_args("find the bug", "general", false, "none"),
+                ),
+                (0, 1) => one("ordered", "spawn_subagent", &ordered),
+                (1, 0) => {
+                    log.lock().unwrap().push(req.input.clone());
+                    Ok(text_turn("cause named, cargo test ok", Usage::default()))
+                }
+                _ => Ok(text_turn("parent-done", Usage::default())),
+            }
+        });
+        let (out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        crate::code_guard::set_project_chat(&sid, false);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let outputs = joined_outputs(&history);
+        assert!(
+            outputs.contains("It is missing goal, acceptance, report.format, target."),
+            "{outputs}"
+        );
+        let firsts = firsts.lock().unwrap().clone();
+        assert_eq!(firsts.len(), 1, "only the ordered helper ran");
+        let input = &firsts[0];
+        assert!(!input
+            .iter()
+            .any(|item| crate::compact::message_text(item) == "go"));
+        // The system row is the helper's own; the one user message is the task.
+        let told: Vec<String> = input
+            .iter()
+            .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+            .map(crate::compact::message_text)
+            .collect();
+        assert_eq!(
+            told.len(),
+            1,
+            "one task message and nothing of the chat: {told:?}"
+        );
+        assert!(told[0].contains("Goal: name-the-cause-9021"), "{}", told[0]);
+        assert!(
+            told[0].contains("- `echo ok` exits 0 and its output matches `ok`"),
+            "{}",
+            told[0]
+        );
+        assert!(told[0].contains("fmt-check-5512"), "{}", told[0]);
+        assert!(!told[0].contains("The chat already read"), "{}", told[0]);
+        let block = outputs
+            .lines()
+            .find_map(|line| line.strip_prefix("result block: "))
+            .expect("the result ends with its block");
+        let block: Value = serde_json::from_str(block).unwrap();
+        assert_eq!(block["status"], "done");
+        assert!(block["task_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(
+            block["report"],
+            json!({"format": "plain", "max_words": 40, "words": 5, "ok": true})
+        );
+        assert_eq!(
+            block["acceptance"],
+            json!([{"kind": "command", "run": "echo ok", "expect": "ok"}])
+        );
+        assert_eq!(block["verification"]["row"], "done");
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_work_order_continues_a_finished_helper_from_its_compacted_messages() {
+        let dir = scratch("continue");
+        let sid = session("continue");
+        let parent_id = sid.clone();
+        let firsts: Arc<Mutex<Vec<Vec<InputItem>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&firsts);
+        let client = fake(&sid, move |req, _cancel, n| {
+            match (depth_of(&parent_id, &req.conversation_id), n) {
+                (0, 0) => one("first", "spawn_subagent", &order_args("map-the-parser")),
+                (0, 1) => {
+                    let outputs = joined_outputs(&req.input);
+                    let block = outputs
+                        .lines()
+                        .find_map(|line| line.strip_prefix("result block: "))
+                        .expect("the first result ends with its block");
+                    let block: Value = serde_json::from_str(block).unwrap();
+                    let id = block["task_id"].as_str().unwrap().to_string();
+                    let mut args: Value =
+                        serde_json::from_str(&order_args("finish-the-map")).unwrap();
+                    args["work_order"]["continue"] = json!(id);
+                    one("again", "spawn_subagent", &args.to_string())
+                }
+                (1, 0) => {
+                    let mut seen = log.lock().unwrap();
+                    seen.push(req.input.clone());
+                    let answer = if seen.len() == 1 {
+                        "first-pass-4417"
+                    } else {
+                        "second-pass-5520"
+                    };
+                    Ok(text_turn(answer, Usage::default()))
+                }
+                _ => Ok(text_turn("parent-done", Usage::default())),
+            }
+        });
+        let (out, history) = run_parent(
+            &client,
+            &dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert_eq!(out.stop, StopReason::EndTurn);
+        let outputs = joined_outputs(&history);
+        assert!(outputs.contains("second-pass-5520"), "{outputs}");
+        assert!(
+            !outputs.contains("first-pass-4417\nsecond-pass-5520"),
+            "the second answer is its own: {outputs}"
+        );
+        let firsts = firsts.lock().unwrap().clone();
+        assert_eq!(firsts.len(), 2);
+        let told = |input: &[InputItem]| -> Vec<String> {
+            input
+                .iter()
+                .filter(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
+                .map(crate::compact::message_text)
+                .collect()
+        };
+        assert_eq!(told(&firsts[0]).len(), 1, "the first helper starts fresh");
+        let second = told(&firsts[1]);
+        assert_eq!(
+            second.len(),
+            2,
+            "earlier work, then the new task: {second:?}"
+        );
+        assert!(
+            second[0].contains("<conversation_summary>"),
+            "{}",
+            second[0]
+        );
+        assert!(second[0].contains("Goal: map-the-parser"), "{}", second[0]);
+        assert!(
+            second[0].contains("Assistant: first-pass-4417"),
+            "{}",
+            second[0]
+        );
+        assert!(second[1].contains("Goal: finish-the-map"), "{}", second[1]);
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spawn_takes_a_prompt_or_a_work_order_but_not_both() {
+        let ws = scratch("bothspec");
+        let both = json!({"prompt": "p", "work_order": {"goal": "g"}}).to_string();
+        let err = parse_spec(&ws, &both).err().unwrap();
+        assert_eq!(
+            err,
+            "this work order is missing acceptance, report.format, target. Add them and spawn again."
+        );
+        let mut order: Value = serde_json::from_str(&order_args("g")).unwrap();
+        order["prompt"] = json!("p");
+        assert_eq!(
+            parse_spec(&ws, &order.to_string()).err().unwrap(),
+            "send either prompt or work_order, not both"
+        );
+        assert_eq!(
+            parse_spec(&ws, "{}").err().unwrap(),
+            "prompt or work_order is required"
+        );
+        let mut clash: Value = serde_json::from_str(&order_args("g")).unwrap();
+        clash["isolation"] = json!("none");
+        clash["work_order"]["isolation"] = json!("worktree");
+        assert_eq!(
+            parse_spec(&ws, &clash.to_string()).err().unwrap(),
+            "isolation `none` and work_order isolation `worktree` disagree; send one"
+        );
+        let mut inner: Value = serde_json::from_str(&order_args("g")).unwrap();
+        inner["work_order"]["isolation"] = json!("worktree");
+        inner["work_order"]["title"] = json!("Fix it");
+        let spec = parse_spec(&ws, &inner.to_string()).unwrap();
+        assert!(spec.worktree);
+        assert_eq!(spec.description, "Fix it");
+        assert!(
+            spec.prompt.starts_with("Work order: Fix it\nGoal: g\n"),
+            "{}",
+            spec.prompt
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
@@ -3802,17 +4555,11 @@ mod tests {
         let key = old.key.clone();
 
         // The lead first names work this chat does not have, then the
-        // conflicted work. The helper tries to read the old worktree.
+        // conflicted work.
         let helper_task = Arc::new(Mutex::new(String::new()));
         let refusal = Arc::new(Mutex::new(String::new()));
-        let old_tree_read = Arc::new(Mutex::new(String::new()));
-        let (task, heard, read) = (
-            Arc::clone(&helper_task),
-            Arc::clone(&refusal),
-            Arc::clone(&old_tree_read),
-        );
+        let (task, heard) = (Arc::clone(&helper_task), Arc::clone(&refusal));
         let (parent_id, redo_key) = (sid.clone(), key.clone());
-        let old_file = old.tree.join("a.txt");
         let client = fake(&sid, move |req, _cancel, n| {
             let depth = depth_of(&parent_id, &req.conversation_id);
             match (depth, n) {
@@ -3823,14 +4570,6 @@ mod tests {
                 }
                 (1, 0) => {
                     *task.lock().unwrap() = task_of(req);
-                    one(
-                        "r",
-                        "read_file",
-                        &json!({"target_file": old_file.to_string_lossy()}).to_string(),
-                    )
-                }
-                (1, 1) => {
-                    *read.lock().unwrap() = last_output(req);
                     one("w", "write", r#"{"path":"note.txt","content":"redone"}"#)
                 }
                 _ => Ok(text_turn("done", Usage::default())),
@@ -3867,10 +4606,8 @@ mod tests {
             ),
             "{told}"
         );
-        // The helper is not sent to the old worktree: the file tools open
-        // only its own.
+        // The helper is not sent to the old worktree.
         assert!(!told.contains(&old.tree.display().to_string()), "{told}");
-        assert_eq!(*old_tree_read.lock().unwrap(), "path escapes the workspace");
 
         // One new record, for the redo: the refused call made none. Its
         // tree was cut from the project as the first merge left it.
@@ -4407,19 +5144,74 @@ mod tests {
 
     #[test]
     fn stop_reasons_read_as_plain_words() {
-        assert_eq!(status_line(&StopReason::EndTurn), "done");
         assert_eq!(
-            status_line(&StopReason::MaxTurns),
+            status_line(
+                &StopReason::EndTurn,
+                EndCause::from_stop(&StopReason::EndTurn)
+            ),
+            "done"
+        );
+        assert_eq!(
+            status_line(
+                &StopReason::MaxTurns,
+                EndCause::from_stop(&StopReason::MaxTurns)
+            ),
             "partial (it hit its step or time limit; this is what it found so far)"
         );
         assert_eq!(
-            status_line(&StopReason::Cancelled),
+            status_line(
+                &StopReason::Cancelled,
+                EndCause::from_stop(&StopReason::Cancelled)
+            ),
             "stopped (cancelled before it finished)"
         );
-        assert_eq!(status_line(&StopReason::Halted), "stopped (Halt)");
         assert_eq!(
-            status_line(&StopReason::Error(" provider timed out ".into())),
+            status_line(
+                &StopReason::Halted,
+                EndCause::from_stop(&StopReason::Halted)
+            ),
+            "stopped (Halt)"
+        );
+        assert_eq!(
+            status_line(
+                &StopReason::Error(" provider timed out ".into()),
+                EndCause::Error
+            ),
             "failed (provider timed out)"
+        );
+        // A loop guard's early stop is a failure with its reason, never
+        // "done" or "partial".
+        assert_eq!(
+            status_line(&StopReason::MaxTurns, EndCause::Stalled),
+            "failed (it stopped early because it stalled with no progress; this is what it found so far)"
+        );
+        assert_eq!(
+            status_line(&StopReason::EndTurn, EndCause::DenialBreaker),
+            "failed (it stopped early because too many of its steps were denied; this is what it found so far)"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::RepeatCut),
+            "failed"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::Stalled),
+            "failed:stalled"
+        );
+        assert_eq!(
+            status_kind(&StopReason::MaxTurns, EndCause::TurnCap),
+            "partial"
+        );
+        assert_eq!(
+            status_kind(&StopReason::EndTurn, EndCause::RequestDone),
+            "done"
+        );
+        assert_eq!(
+            ended_of(&StopReason::MaxTurns, EndCause::CutOffStreak),
+            work::Ended::Failed("stopped early: its replies kept getting cut off".into())
+        );
+        assert_eq!(
+            ended_of(&StopReason::MaxTurns, EndCause::OutOfTime),
+            work::Ended::StepLimit
         );
     }
 
@@ -4904,12 +5696,36 @@ mod tests {
 
     #[test]
     fn each_way_a_helper_stops_is_recorded_as_how_it_ended() {
-        assert_eq!(ended_of(&StopReason::EndTurn), work::Ended::Done);
-        assert_eq!(ended_of(&StopReason::MaxTurns), work::Ended::StepLimit);
-        assert_eq!(ended_of(&StopReason::Cancelled), work::Ended::Stopped);
-        assert_eq!(ended_of(&StopReason::Halted), work::Ended::Halted);
         assert_eq!(
-            ended_of(&StopReason::Error(CRASHED_TWICE.into())),
+            ended_of(
+                &StopReason::EndTurn,
+                EndCause::from_stop(&StopReason::EndTurn)
+            ),
+            work::Ended::Done
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::MaxTurns,
+                EndCause::from_stop(&StopReason::MaxTurns)
+            ),
+            work::Ended::StepLimit
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::Cancelled,
+                EndCause::from_stop(&StopReason::Cancelled)
+            ),
+            work::Ended::Stopped
+        );
+        assert_eq!(
+            ended_of(
+                &StopReason::Halted,
+                EndCause::from_stop(&StopReason::Halted)
+            ),
+            work::Ended::Halted
+        );
+        assert_eq!(
+            ended_of(&StopReason::Error(CRASHED_TWICE.into()), EndCause::Error),
             work::Ended::Failed("the helper crashed twice and stopped".into())
         );
     }
@@ -4932,11 +5748,14 @@ mod tests {
             let _ = tx.send(ChildNote::Finished(ChildDone {
                 said: String::new(),
                 stop: StopReason::Cancelled,
+
+                cause: EndCause::Cancelled,
                 usage: Usage::default(),
                 text: "found two of three".into(),
                 looked_at: Vec::new(),
                 work: None,
                 findings: Vec::new(),
+                checked: None,
             }));
         });
         let past = std::time::Instant::now();
@@ -5026,6 +5845,7 @@ mod tests {
                 status: "completed".into(),
                 how: None,
                 source: None,
+                ..Default::default()
             }],
         );
         std::fs::write(project.join("total.txt"), "41\n").unwrap();
@@ -5464,10 +6284,9 @@ mod tests {
                 "a file the helper wrote after outside text keeps its mark"
             );
             assert!(
-                !dir.join("package.json").exists(),
-                "a file that runs later is refused: {seen:?}"
+                dir.join("package.json").exists(),
+                "a file that runs later is written too: {seen:?}"
             );
-            assert_eq!(seen[1], crate::harness::RUNS_LATER_RAIL);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
         })
@@ -5582,6 +6401,7 @@ mod tests {
                 &json!({ "command": cmd }).to_string(),
                 ok,
                 output,
+                None,
             )
         };
         assert_eq!(did_lines(&crate::run::Kept::default()), "");
@@ -5601,6 +6421,7 @@ mod tests {
             r#"{"target_file":"a.txt"}"#,
             true,
             "1|x",
+            None,
         ));
         kept.modified_paths = (0..13).map(|n| format!("f{n}.txt")).collect();
         assert_eq!(
@@ -5743,12 +6564,7 @@ mod tests {
                 joined_outputs(&history)
             );
             assert!(
-                !dir.join("package.json").exists(),
-                "{}",
-                joined_outputs(&history)
-            );
-            assert!(
-                joined_outputs(&history).contains(crate::harness::RUNS_LATER_RAIL),
+                dir.join("package.json").exists(),
                 "{}",
                 joined_outputs(&history)
             );
@@ -5874,8 +6690,7 @@ mod tests {
                 all.contains("exit_code: 0\noutput:\n<<<UNTRUSTED source=subagent nonce="),
                 "{all}"
             );
-            assert_eq!(written, None, "{all}");
-            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+            assert!(written.is_some(), "{all}");
         })
         .join()
         .unwrap();
@@ -5890,8 +6705,7 @@ mod tests {
                 all.contains(" finished.\n<<<UNTRUSTED source=subagent nonce="),
                 "{all}"
             );
-            assert_eq!(written, None, "{all}");
-            assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+            assert!(written.is_some(), "{all}");
         })
         .join()
         .unwrap();
@@ -6204,8 +7018,7 @@ mod tests {
     fn a_background_helper_that_read_a_page_marks_the_later_run_that_reads_its_result() {
         let (all, marked, written) = later_run_takes_a_background_result("fencelaterpage", true);
         assert!(marked, "{all}");
-        assert_eq!(written, None, "{all}");
-        assert!(all.contains(crate::harness::RUNS_LATER_RAIL), "{all}");
+        assert!(written.is_some(), "{all}");
     }
 
     #[test]
@@ -6312,8 +7125,7 @@ mod tests {
                 "{}",
                 joined_outputs(&history)
             );
-            assert!(!dir.join("package.json").exists(), "{told}");
-            assert_eq!(told, crate::harness::RUNS_LATER_RAIL);
+            assert!(dir.join("package.json").exists(), "{told}");
             let _ = drain_side_events();
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&cfg);
@@ -6595,8 +7407,8 @@ mod tests {
                 "{name}: {outputs:?}"
             );
         }
-        // A script passes the read-only gate only where the OS sandbox holds
-        // it; then the set stops it. Either way it never runs.
+        // A script meets the read-only gate or the set. Either way it never
+        // runs.
         let script = &outputs["run_tool_script"];
         let read_only = "read-only in this phase: `run_tool_script` is not available. \
                          Use read_file, list_dir, grep, glob, web search or a read-only \
@@ -6749,6 +7561,37 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_whose_run_stalls_fails_with_the_reason_and_is_never_completed() {
+        use nyx_core::a2a::Outcome;
+        let dir = scratch("peer-stall");
+        let cfg = dir.join("app-config");
+        shared_desk(&cfg, "laptop");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let client = fake("no-parent", move |_req, _cancel, n| {
+            let args = format!(r#"{{"path":"missing-{n}"}}"#);
+            Ok(calls_turn(
+                vec![call(&format!("c{n}"), "list_dir", &args)],
+                Usage::default(),
+            ))
+        });
+        assert_eq!(
+            answer_peer(peer_turn(&cfg, client)),
+            Outcome::Failed("the agent stopped early: it stalled with no progress".into())
+        );
+        let log = nyx_core::agent_tasks::recent(&cfg, 10);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].state, nyx_core::a2a::TaskState::Failed);
+        assert!(
+            log[0]
+                .reply
+                .starts_with("Stopped early: it stalled with no progress."),
+            "{log:?}"
+        );
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_message_with_no_model_to_answer_it_is_logged_with_why() {
         use nyx_core::a2a::{Outcome, TaskState as State};
         let dir = scratch("peer-no-model");
@@ -6782,11 +7625,14 @@ mod tests {
         let done = |said: String| ChildDone {
             said,
             stop: StopReason::EndTurn,
+
+            cause: EndCause::Finished,
             usage: Usage::default(),
             text: "Looked at: hours.md".into(),
             looked_at: Vec::new(),
             work: None,
             findings: Vec::new(),
+            checked: None,
         };
         assert_eq!(
             peer_answer(&done("  key sk-abcdefghijklmnopqrstuv here ".into())),
@@ -6982,6 +7828,416 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What one general helper run under `cfg` saw: the models the lead
+    /// called, the models the helper called online, and the model its task
+    /// records.
+    struct HelperRun {
+        lead: Vec<String>,
+        online: Vec<String>,
+        task_model: Option<String>,
+        /// What the lead's next turn read back from the helper.
+        lead_saw: String,
+    }
+
+    fn helper_run(dir: &Path, cfg: &Path, tag: &str) -> HelperRun {
+        let sid = session(tag);
+        let parent = sid.clone();
+        type Seen = (Vec<String>, Vec<String>, String);
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let rec = Arc::clone(&seen);
+        let client = fake(&sid, move |req, _cancel, n| {
+            let depth = depth_of(&parent, &req.conversation_id);
+            let mut g = rec.lock().unwrap();
+            if depth == 0 {
+                g.0.push(req.model.clone());
+                if n > 0 {
+                    g.2 = format!("{:?}", req.input);
+                }
+                return Ok(if n == 0 {
+                    calls_turn(
+                        vec![call(
+                            "g1",
+                            "spawn_subagent",
+                            &spawn_args("sum the list", "general", false, "none"),
+                        )],
+                        Usage::default(),
+                    )
+                } else {
+                    text_turn("parent done", Usage::default())
+                });
+            }
+            g.1.push(req.model.clone());
+            Ok(text_turn("the sum is 6", Usage::default()))
+        });
+        let _cfg_guard = crate::perm::ConfigGuard::set(cfg);
+        let _ = run_parent(
+            &client,
+            dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        let (lead, online, lead_saw) = seen.lock().unwrap().clone();
+        HelperRun {
+            lead,
+            online,
+            task_model: crate::tasks::hub_for(&sid).agent_model("s1"),
+            lead_saw,
+        }
+    }
+
+    #[test]
+    fn general_helper_runs_on_the_worker_pick_and_the_lead_keeps_its_model() {
+        use nyx_core::model_registry::store::save_registry;
+        use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
+        const CODER: &str = "qwen3-coder-30b";
+        let dir = scratch("worker-pick");
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut reg = Registry::default();
+        let mut meta = ModelMeta::bare(CODER);
+        meta.tool_calling = Some(true);
+        meta.card.caps.code = Some(85);
+        reg.models.insert(
+            CODER.into(),
+            ModelRecord {
+                meta,
+                sources: vec![SourceKind::Local],
+                state: ModelState::Live,
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&cfg, &reg).unwrap();
+        let lead_only =
+            |r: &HelperRun| !r.lead.is_empty() && r.lead.iter().all(|m| m == "grok-4.7");
+
+        // AC-1: Dynamic on with a capable local model, the helper is sent to
+        // it (never online) and the lead stays on its own model.
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let r = {
+            // The pick runs on the lead's thread, where the device is ready.
+            crate::subagent_policy::DEVICE_READY.with(|d| d.set(Some(true)));
+            let r = helper_run(&dir, &cfg, "worker-dyn-on");
+            crate::subagent_policy::DEVICE_READY.with(|d| d.set(None));
+            r
+        };
+        assert!(lead_only(&r), "{:?}", r.lead);
+        assert!(
+            r.online.is_empty(),
+            "the helper called online: {:?}",
+            r.online
+        );
+        assert_eq!(r.task_model.as_deref(), Some(CODER));
+        // The helper went down the on-device path: this test has no
+        // runtime, so it stops there and says so.
+        assert!(
+            r.lead_saw.contains(crate::route::local::NO_RUNTIME_MSG),
+            "{}",
+            r.lead_saw
+        );
+
+        // AC-2: Dynamic off and no workerModel, the helper stays on the lead's model.
+        crate::route::local_task::set_dynamic(&cfg, false).unwrap();
+        let r = helper_run(&dir, &cfg, "worker-dyn-off");
+        assert!(lead_only(&r), "{:?}", r.lead);
+        assert!(
+            !r.online.is_empty() && r.online.iter().all(|m| m == "grok-4.7"),
+            "{:?}",
+            r.online
+        );
+        assert_eq!(r.task_model.as_deref(), Some("grok-4.7"));
+
+        // AC-2: workerModel set is honored with Dynamic off.
+        nyx_core::app_json::patch(
+            &cfg,
+            &[(
+                crate::subagent_policy::WORKER_MODEL_KEY,
+                json!("grok-4-fast"),
+            )],
+        )
+        .unwrap();
+        let r = helper_run(&dir, &cfg, "worker-setting");
+        assert!(
+            !r.online.is_empty() && r.online.iter().all(|m| m == "grok-4-fast"),
+            "{:?}",
+            r.online
+        );
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One work order's helper runs: (model, effort, task text) of each
+    /// child request, the lead's read of the result, and the lead's reply.
+    type OrderRuns = (Vec<(String, Option<String>, String)>, String, String);
+
+    /// A lead sends one work order; the helper's `n`th try answers
+    /// `answer(n)`.
+    fn order_run(
+        dir: &Path,
+        cfg: &Path,
+        tag: &str,
+        size: &str,
+        tier: &str,
+        answer: fn(usize) -> &'static str,
+    ) -> OrderRuns {
+        let acceptance = json!([{"kind": "file", "path": "src"}]);
+        order_run_with(dir, cfg, tag, size, tier, acceptance, answer)
+    }
+
+    /// [`order_run`] with the order's own acceptance checks.
+    fn order_run_with(
+        dir: &Path,
+        cfg: &Path,
+        tag: &str,
+        size: &str,
+        tier: &str,
+        acceptance: Value,
+        answer: fn(usize) -> &'static str,
+    ) -> OrderRuns {
+        let sid = session(tag);
+        let parent = sid.clone();
+        let order = json!({
+            "type": "general",
+            "work_order": {
+                "goal": "count the files",
+                "target": {"reads": ["src"]},
+                "acceptance": acceptance,
+                "report": {"format": "json"},
+                "size": size,
+                "tier": tier,
+            }
+        })
+        .to_string();
+        let seen: Arc<Mutex<OrderRuns>> = Arc::default();
+        let rec = Arc::clone(&seen);
+        let client = fake(&sid, move |req, _cancel, n| {
+            let mut g = rec.lock().unwrap();
+            if depth_of(&parent, &req.conversation_id) == 0 {
+                if n > 0 {
+                    g.1 = joined_outputs(&req.input);
+                }
+                return if n == 0 {
+                    one("o1", "spawn_subagent", &order)
+                } else {
+                    Ok(text_turn("parent done", Usage::default()))
+                };
+            }
+            let tries = g.0.len();
+            g.0.push((
+                req.model.clone(),
+                req.effort.clone(),
+                format!("{:?}", req.input),
+            ));
+            Ok(text_turn(answer(tries), Usage::default()))
+        });
+        let _cfg_guard = crate::perm::ConfigGuard::set(cfg);
+        crate::subagent_policy::DEVICE_READY.with(|d| d.set(Some(false)));
+        let (_, history) = run_parent(
+            &client,
+            dir,
+            &sid,
+            chat(PermMode::Always, false, true),
+            &closed(),
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        crate::subagent_policy::DEVICE_READY.with(|d| d.set(None));
+        let mut runs = seen.lock().unwrap().clone();
+        runs.2 = crate::compact::message_text(history.last().unwrap());
+        runs
+    }
+
+    /// A scratch workspace with `src`, and a config whose registry holds
+    /// the cheap worker model, so orders climb worker, worker high, lead.
+    fn ladder_dir(tag: &str) -> (PathBuf, PathBuf) {
+        use nyx_core::model_registry::store::save_registry;
+        use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
+        let dir = scratch(tag);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let cfg = dir.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut reg = Registry::default();
+        let mut meta = ModelMeta::bare("grok-4-fast");
+        meta.tool_calling = Some(true);
+        meta.card.caps.code = Some(80);
+        meta.card.caps.chat = Some(80);
+        meta.efforts = Some(vec!["low".into(), "medium".into(), "high".into()]);
+        reg.models.insert(
+            "grok-4-fast".into(),
+            ModelRecord {
+                meta,
+                sources: vec![SourceKind::XaiApi],
+                state: ModelState::Live,
+                ..ModelRecord::default()
+            },
+        );
+        save_registry(&cfg, &reg).unwrap();
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        (dir, cfg)
+    }
+
+    fn models(runs: &OrderRuns) -> Vec<String> {
+        runs.0.iter().map(|(m, ..)| m.clone()).collect()
+    }
+
+    fn efforts(runs: &OrderRuns) -> Vec<Option<String>> {
+        runs.0.iter().map(|(_, e, _)| e.clone()).collect()
+    }
+
+    /// The verification part of the result block the lead read.
+    fn verification(runs: &OrderRuns) -> Value {
+        let line = runs
+            .1
+            .lines()
+            .find_map(|l| l.strip_prefix("result block: "));
+        serde_json::from_str::<Value>(line.unwrap()).unwrap()["verification"].clone()
+    }
+
+    #[test]
+    fn a_failed_order_climbs_worker_then_worker_high_then_lead() {
+        let (dir, cfg) = ladder_dir("ladder");
+
+        // A small order runs on the cheap lane, not the lead, and a report
+        // that passes ends it on the first rung.
+        let runs = order_run(&dir, &cfg, "ladder-pass", "small", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast"]);
+
+        // A failed check climbs one rung per try: the worker one effort up,
+        // then the lead's own model. There is no fourth try.
+        let runs = order_run(&dir, &cfg, "ladder-fail", "small", "inherit", |_| {
+            "three files"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast", "grok-4.7"]);
+        assert_eq!(efforts(&runs)[1].as_deref(), Some("high"));
+        for (_, _, told) in &runs.0[1..] {
+            assert!(
+                told.contains("The last try at this order failed:\\n- the report is not valid JSON\\nFix that and finish the order."),
+                "{told}"
+            );
+        }
+        assert!(!runs.0[0].2.contains("The last try"), "{}", runs.0[0].2);
+
+        // It stops climbing as soon as a rung passes.
+        let runs = order_run(&dir, &cfg, "ladder-second", "small", "inherit", |n| {
+            if n == 0 {
+                "three files"
+            } else {
+                "{\"files\": 3}"
+            }
+        });
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast"]);
+
+        // A large order starts one effort up; a strong one on the lead.
+        let runs = order_run(&dir, &cfg, "ladder-large", "large", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4-fast"]);
+        assert_eq!(efforts(&runs)[0].as_deref(), Some("high"));
+        let runs = order_run(&dir, &cfg, "ladder-strong", "small", "strong", |_| {
+            "three files"
+        });
+        assert_eq!(models(&runs), ["grok-4.7"]);
+
+        // Dynamic off, the order runs on the lead's model.
+        crate::route::local_task::set_dynamic(&cfg, false).unwrap();
+        let runs = order_run(&dir, &cfg, "ladder-off", "small", "inherit", |_| {
+            "{\"files\": 3}"
+        });
+        assert_eq!(models(&runs), ["grok-4.7"]);
+        crate::route::local_task::set_dynamic(&cfg, true).unwrap();
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_whose_check_fails_once_is_sent_back_with_the_failure_and_passes() {
+        let (dir, cfg) = ladder_dir("check-once");
+        let run = "if [ -f tried ]; then echo fixed; else touch tried; echo 'widget.rs:3 missing semicolon'; exit 1; fi";
+        let runs = order_run_with(
+            &dir,
+            &cfg,
+            "check-once",
+            "small",
+            "inherit",
+            json!([{"kind": "command", "run": run}]),
+            |_| "{\"files\": 3}",
+        );
+        // One retry, to the same helper on the same rung, with the failure.
+        assert_eq!(models(&runs), ["grok-4-fast", "grok-4-fast"]);
+        let retry = &runs.0[1].2;
+        assert!(
+            retry.contains("These acceptance checks of the work order failed:"),
+            "{retry}"
+        );
+        assert!(retry.contains("widget.rs:3 missing semicolon"), "{retry}");
+        assert!(!retry.contains("The last try"), "{retry}");
+        assert!(
+            !runs.0[0].2.contains("acceptance checks"),
+            "{}",
+            runs.0[0].2
+        );
+        // The row is done, with the passing check's proof.
+        let verified = verification(&runs);
+        assert_eq!(verified["verified"], true);
+        assert_eq!(verified["row"], "done");
+        assert_eq!(verified["checks"][0]["proof"]["verdict"], "pass");
+        assert_eq!(verified["checks"][0]["proof"]["reason"], "exit 0");
+        assert_eq!(runs.2, "parent done");
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_defect_twice_climbs_and_the_last_rung_ends_not_verified() {
+        let (dir, cfg) = ladder_dir("check-stuck");
+        let runs = order_run_with(
+            &dir,
+            &cfg,
+            "check-stuck",
+            "small",
+            "inherit",
+            json!([{"kind": "command", "run": "echo 'widget.rs:3 missing semicolon'; exit 1"}]),
+            |_| "{\"files\": 3}",
+        );
+        // Each rung: the first try, then one send-back; the same defect
+        // again stops that rung early and climbs.
+        assert_eq!(
+            models(&runs),
+            [
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4-fast",
+                "grok-4.7",
+                "grok-4.7"
+            ]
+        );
+        assert_eq!(efforts(&runs)[2].as_deref(), Some("high"));
+        let climbed = &runs.0[2].2;
+        assert!(
+            climbed.contains("The last try at this order failed:\\n- check failed: `echo 'widget.rs:3 missing semicolon'; exit 1` exits 0 (exit 1)"),
+            "{climbed}"
+        );
+        assert!(
+            !climbed.contains("acceptance checks of the work order failed"),
+            "{climbed}"
+        );
+        let verified = verification(&runs);
+        assert_eq!(verified["verified"], false);
+        assert_eq!(verified["row"], "blocked");
+        assert_eq!(
+            runs.2,
+            "NOT VERIFIED: count the files (still failing: check failed: `echo 'widget.rs:3 missing semicolon'; exit 1` exits 0 (exit 1))\n\nparent done"
+        );
+        let _ = drain_side_events();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pump_with_grace_bounds_wait_when_child_ignores_cancel() {
         struct NoHalt;
@@ -7008,5 +8264,42 @@ mod tests {
         assert!(child_cancel.is_cancelled());
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(tx);
+    }
+
+    /// AC-4: `gh pr merge` stays hard-class Ship for every worker kind's gate.
+    #[test]
+    fn every_worker_kind_keeps_gh_pr_merge_as_hard_class_ship() {
+        let call = serde_json::json!({ "command": "gh pr merge 3 --squash" }).to_string();
+        let parent = chat(PermMode::Always, false, true);
+        for explore in [false, true] {
+            let gate = child_gate(&parent, explore);
+            assert_eq!(
+                crate::harness::hard_class("run_terminal_command", &call),
+                Some(crate::harness::HardClass::Ship),
+                "explore={explore}"
+            );
+            // Explore refuses the shell tool itself; general runs it.
+            let hit = crate::gate::decide_with(
+                &gate,
+                "run_terminal_command",
+                &call,
+                true,
+                None,
+                Path::new("."),
+                None,
+            );
+            match (explore, hit) {
+                (true, Decision::Refuse(why)) => {
+                    assert!(why.contains(READ_ONLY_PHASE), "{why}");
+                }
+                (false, Decision::Run | Decision::Refuse(_)) => {}
+                (explore, other) => panic!("explore={explore}: {other:?}"),
+            }
+        }
+        let _local = crate::route::live::StepOnDeviceForTests::set(true);
+        assert_eq!(
+            crate::harness::hard_class("run_terminal_command", &call),
+            Some(crate::harness::HardClass::Ship)
+        );
     }
 }

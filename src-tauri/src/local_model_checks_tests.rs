@@ -5,7 +5,7 @@ use nyx_core::local_picker::CpuSimd;
 use nyx_core::local_setup::model_by_id;
 
 const NOW: u64 = 1_800_000_000_000;
-const TWELVE_B: &str = "gemma-4-12b-it-abliterated-q4_k";
+const E4B: &str = "gemma-4-e4b-it-abliterated-q4_k";
 const RELEASES: &str = r#"[{"id":"huihui-ai/Huihui-Qwen3-14B-abliterated-GGUF"},{"id":"huihui-ai/Qwen3-14B-GGUF"},{"id":"huihui-ai/Huihui-embeddinggemma-300M-abliterated-GGUF"}]"#;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -19,7 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A 24 GB GPU with 32 GB of RAM, running the 12B.
+/// A 24 GB GPU with 32 GB of RAM, running the E4B.
 fn gaming_pc(_: &Path) -> Machine {
     Machine {
         profile: Profile {
@@ -32,7 +32,7 @@ fn gaming_pc(_: &Path) -> Machine {
             gpu_name: String::new(),
             amd_windows: false,
         },
-        installed: model_by_id(TWELVE_B),
+        installed: model_by_id(E4B),
     }
 }
 
@@ -67,7 +67,7 @@ fn a_check_offers_the_bigger_catalog_model_and_reads_huihui_ai_only() {
     let run = run_check(&gaming_pc(Path::new("")), &mut get);
     assert_eq!(
         run.upgrade.as_ref().map(Suggestion::title).as_deref(),
-        Some("Gemma 4 31B fits this PC")
+        Some("Gemma 4 26B-A4B fits this PC")
     );
     assert_eq!(
         run.releases
@@ -118,10 +118,10 @@ fn the_upgrade_posts_once_and_releases_wait_for_the_second_check() {
     {
         let cards = posted.borrow();
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].title, "Gemma 4 31B fits this PC");
+        assert_eq!(cards[0].title, "Gemma 4 26B-A4B fits this PC");
         assert_eq!(
             cards[0].source_id,
-            "local-model:catalog:gemma-4-31b-it-abliterated-q4_k"
+            "local-model:catalog:gemma-4-26b-a4b-it-abliterated-q4_k"
         );
     }
     let t = lm::load(&dir);
@@ -212,12 +212,12 @@ fn off_by_default_and_check_now_needs_it_on() {
 #[test]
 fn the_installed_model_is_the_added_catalog_file() {
     let dir = temp_dir("installed");
-    let twelve = model_by_id(TWELVE_B).expect("12B");
+    let twelve = model_by_id(E4B).expect("E4B");
     let file = dir.join(Path::new(twelve.file).file_name().expect("name"));
     std::fs::write(&file, b"gguf").expect("model file");
     let pick = serde_json::json!({ "ownFiles": [file.to_string_lossy()] });
     std::fs::write(dir.join("local_ai.json"), pick.to_string()).expect("pick");
-    assert_eq!(installed_model(&dir).map(|m| m.id), Some(TWELVE_B));
+    assert_eq!(installed_model(&dir).map(|m| m.id), Some(E4B));
 
     // A model file the catalog doesn't list: nothing to compare.
     let other = dir.join("my-own-model.Q4_K_M.gguf");
@@ -251,7 +251,7 @@ fn an_unread_list_says_so_and_the_next_read_still_seeds() {
     );
     assert_eq!(
         *posted.borrow(),
-        vec!["Gemma 4 31B fits this PC".to_string()]
+        vec!["Gemma 4 26B-A4B fits this PC".to_string()]
     );
     assert!(lm::load(&dir).seeded);
 
@@ -294,7 +294,7 @@ fn a_suggestion_that_could_not_be_posted_comes_back_next_week() {
     );
     assert_eq!(
         *posted.borrow(),
-        vec!["Gemma 4 31B fits this PC".to_string()]
+        vec!["Gemma 4 26B-A4B fits this PC".to_string()]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -331,9 +331,9 @@ fn a_pick_is_saved_as_offered_before_it_is_posted() {
         seen_at_post.borrow_mut().push(
             lm::load(&dir)
                 .suggested
-                .contains("catalog:gemma-4-31b-it-abliterated-q4_k"),
+                .contains("catalog:gemma-4-26b-a4b-it-abliterated-q4_k"),
         );
-        assert_eq!(card.title, "Gemma 4 31B fits this PC");
+        assert_eq!(card.title, "Gemma 4 26B-A4B fits this PC");
         Ok(true)
     };
     assert_eq!(

@@ -88,6 +88,12 @@ enum Record {
         message_id: String,
         origin: TurnOrigin,
     },
+    /// A plain-chat turn is in flight: items after the last usage belong to it
+    /// until a later usage (or compaction+usage) closes it. Survives a crash;
+    /// on reopen with no live run the transcript shows [`INTERRUPTED_HERE`].
+    TurnOpen {
+        at: u64,
+    },
 }
 
 /// What produced an assistant message: ids only.
@@ -117,6 +123,10 @@ const THOUGHT_RECORD: &str = "thought";
 const REACTION_RECORD: &str = "reaction";
 const REPLY_LINK_RECORD: &str = "reply_link";
 const TURN_ROUTE_RECORD: &str = "turn_route";
+const TURN_OPEN_RECORD: &str = "turn_open";
+
+/// Shown in the chat when a turn was mid-save and the process died.
+pub const INTERRUPTED_HERE: &str = "Interrupted here";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -587,6 +597,8 @@ pub(crate) fn record_turn_with(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        let _ = take_typed_ask(&id);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
@@ -602,7 +614,8 @@ pub(crate) fn record_turn_with(
         lines.push(b'\n');
     }
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        let _ = take_typed_ask(&id);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     append_lines(&id, &lines)?;
@@ -610,11 +623,137 @@ pub(crate) fn record_turn_with(
         let _ = note_title(&id, user_text);
     }
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        let _ = take_typed_ask(&id);
+        remove_chat_files(&id)?;
+        return Ok(());
+    }
+    let _ = take_typed_ask(&id);
+    bump_history();
+    Ok(())
+}
+
+/// Append turn items mid-run without a usage line. When `open` is true, also
+/// writes a [`Record::TurnOpen`] so a crash leaves a recoverable marker.
+/// One write + one sync for the whole batch (no per-token sync).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_turn_progress(
+    id: &str,
+    cwd: &str,
+    model: &str,
+    items: &[InputItem],
+    thoughts: &[TurnThought],
+    open: bool,
+) -> Result<(), String> {
+    if items.is_empty() && thoughts.is_empty() && !open {
+        return Ok(());
+    }
+    let id = safe_id(id)?.to_string();
+    if tombstoned(&id) {
+        return Ok(());
+    }
+    touch(&id, cwd, model)?;
+    let mut lines = Vec::new();
+    for value in with_thoughts(&id, items, thoughts)
+        .iter()
+        .map(record_json)
+        .chain(open.then(|| {
+            json!({
+                "type": TURN_OPEN_RECORD,
+                "at": nyx_core::now_ms(),
+            })
+        }))
+    {
+        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
+        lines.push(b'\n');
+    }
+    if tombstoned(&id) {
+        remove_chat_files(&id)?;
+        return Ok(());
+    }
+    append_lines(&id, &lines)?;
+    if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     bump_history();
     Ok(())
+}
+
+/// True while a run is registered, the agent loop is writing a reply, or a
+/// task hub still holds the session.
+pub(crate) fn session_busy(id: &str) -> bool {
+    let running = runs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains_key(id);
+    let replying = replying()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .contains_key(id);
+    running || replying || crate::tasks::session_is_live(id)
+}
+
+/// A [`Record::TurnOpen`] sits after the last usage: the turn never closed.
+pub fn turn_is_open(info: &SessionInfo) -> bool {
+    has_open_turn(&info.records)
+}
+
+/// Open turn on disk and no live run: the chat shows [`INTERRUPTED_HERE`].
+pub fn turn_was_interrupted(info: &SessionInfo) -> bool {
+    has_open_turn(&info.records) && !session_busy(&info.id)
+}
+
+fn has_open_turn(records: &[Record]) -> bool {
+    let mut open = false;
+    for record in records {
+        match record {
+            Record::TurnOpen { .. } => open = true,
+            Record::Usage { .. } => open = false,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// Typed text for a tidied ask, so mid-turn saves keep what was typed.
+fn typed_asks() -> &'static Mutex<std::collections::HashMap<String, (String, String)>> {
+    static TYPED: OnceLock<Mutex<std::collections::HashMap<String, (String, String)>>> =
+        OnceLock::new();
+    TYPED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Remember that chat `id`'s mid-turn ask should be saved as `typed` even
+/// though the model saw `sent`. Cleared when the turn's final save runs.
+pub(crate) fn note_typed_ask(id: &str, typed: &str, sent: &str) {
+    if typed == sent || id.is_empty() {
+        return;
+    }
+    typed_asks()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(id.to_string(), (typed.to_string(), sent.to_string()));
+}
+
+/// Take and clear any typed-ask override for `id`.
+pub(crate) fn take_typed_ask(id: &str) -> Option<(String, String)> {
+    typed_asks()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(id)
+}
+
+/// Restore typed text onto a copy of mid-turn items when tidy ran.
+pub(crate) fn with_typed_ask(id: &str, items: &[InputItem]) -> Vec<InputItem> {
+    let mut out = items.to_vec();
+    if let Some((typed, sent)) = typed_asks()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(id)
+        .cloned()
+    {
+        crate::route::cleanup::restore_typed(&mut out, &sent, &typed);
+    }
+    out
 }
 
 /// A turn's items as saved: each thought goes before the first tool call or
@@ -751,11 +890,12 @@ fn write_compaction(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     let mut lines = Vec::new();
@@ -770,9 +910,11 @@ fn write_compaction(
     }
     append_lines(&id, &lines)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        let _ = take_typed_ask(&id);
+        remove_chat_files(&id)?;
         return Ok(());
     }
+    let _ = take_typed_ask(&id);
     bump_history();
     Ok(())
 }
@@ -788,16 +930,17 @@ pub fn record_usage(
 ) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     if tombstoned(&id) {
+        remove_chat_files(&id)?;
         return Ok(());
     }
     touch(&id, cwd, model)?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     append_json(&id, &usage_json(usage, meter, None))?;
     if tombstoned(&id) {
-        let _ = fs::remove_file(session_file(&id)?);
+        remove_chat_files(&id)?;
         return Ok(());
     }
     bump_history();
@@ -1028,7 +1171,32 @@ pub fn rename_session(id: &str, title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Cancel any run bound to this id, then remove the file.
+/// A deleted chat's session file and its span trace.
+fn remove_chat_files(id: &str) -> Result<(), String> {
+    let _ = fs::remove_file(session_file(id)?);
+    let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), id);
+    Ok(())
+}
+
+/// Every session with a run or a reply going now.
+pub fn live_session_ids() -> HashSet<String> {
+    let mut ids: HashSet<String> = runs()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    ids.extend(
+        replying()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .cloned(),
+    );
+    ids
+}
+
+/// Cancel any run bound to this id, then remove the file and its span trace.
 pub fn delete_session(id: &str) -> Result<(), String> {
     let id = safe_id(id)?.to_string();
     let path = session_file(&id)?;
@@ -1059,6 +1227,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     if path.is_file() {
         fs::remove_file(&path).map_err(|err| err.to_string())?;
     }
+    let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
     drop(_lock);
     let media = sessions_dir().join(&id);
     if media.is_dir() {
@@ -1348,7 +1517,8 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Thought(_)
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
-            | Record::TurnRoute { .. } => {}
+            | Record::TurnRoute { .. }
+            | Record::TurnOpen { .. } => {}
         }
     }
     out
@@ -1513,7 +1683,8 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Thought(_)
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
-            | Record::TurnRoute { .. } => {}
+            | Record::TurnRoute { .. }
+            | Record::TurnOpen { .. } => {}
         }
     }
     Ok(out)
@@ -1583,7 +1754,8 @@ fn replay(records: &[Record]) -> Replay {
             Record::Thought(_)
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
-            | Record::TurnRoute { .. } => {}
+            | Record::TurnRoute { .. }
+            | Record::TurnOpen { .. } => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -1794,6 +1966,9 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
             Record::Thought(text) if thoughts => pairs.push(("thought".into(), text.clone())),
             _ => {}
         }
+    }
+    if turn_was_interrupted(info) {
+        pairs.push(("assistant".into(), INTERRUPTED_HERE.into()));
     }
     pairs
 }
@@ -2219,6 +2394,9 @@ fn parse_record(value: &Value) -> Option<Record> {
                 arm: opt_string_field(value, "arm"),
             },
         }),
+        TURN_OPEN_RECORD => Some(Record::TurnOpen {
+            at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
+        }),
         _ => None,
     }
 }
@@ -2232,7 +2410,8 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Thought(_)
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
-            | Record::TurnRoute { .. } => {}
+            | Record::TurnRoute { .. }
+            | Record::TurnOpen { .. } => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2266,6 +2445,7 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::Reaction { .. }
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
+                            | Record::TurnOpen { .. }
                     )
                 });
                 let first_own = items.len() - own;
@@ -2347,6 +2527,7 @@ fn record_json(record: &Record) -> Value {
             put_opt(&mut v, "arm", origin.arm.as_deref());
             v
         }
+        Record::TurnOpen { at } => json!({"type": TURN_OPEN_RECORD, "at": at}),
     }
 }
 
@@ -4750,5 +4931,258 @@ mod tests {
         assert!(!crate::lead::lead_on(id));
         assert_eq!(crate::held::held_secrets(id), Vec::<String>::new());
         let _ = fs::remove_dir_all(&cfg);
+    }
+
+    fn say_hi(id: &str) {
+        record_turn(
+            id,
+            "",
+            "grok-4",
+            &[InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            &Usage::default(),
+            "included",
+            "hi",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn delete_session_takes_its_span_file_and_leaves_safety_records() {
+        use crate::harness::{append_span, span_path, AccessMode, Span};
+        let cfg = crate::harness::test_dir("del-spans");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-del-spans";
+        say_hi(id);
+        for chat in [id, "shell-keep-spans"] {
+            let span = Span::soft_allow(
+                chat,
+                "click",
+                "{}",
+                "ok",
+                "",
+                AccessMode::Supervised,
+                "grok_build",
+            );
+            append_span(&cfg, &span).unwrap();
+        }
+        let events = cfg.join(crate::harness::safety_events::EVENTS_FILE);
+        fs::write(&events, "e\n").unwrap();
+
+        delete_session(id).unwrap();
+
+        assert!(!session_file(id).unwrap().exists());
+        assert!(!span_path(&cfg, id).exists());
+        assert!(span_path(&cfg, "shell-keep-spans").exists());
+        assert_eq!(fs::read_to_string(&events).unwrap(), "e\n");
+
+        say_hi("shell-no-spans");
+        assert_eq!(delete_session("shell-no-spans"), Ok(()));
+        assert!(!session_file("shell-no-spans").unwrap().exists());
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_write_to_a_deleted_chat_removes_its_span_file() {
+        use crate::harness::{append_span, span_path, AccessMode, Span};
+        let cfg = crate::harness::test_dir("tomb-spans");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let id = "shell-tomb-spans";
+        let late_span = || {
+            let span = Span::soft_allow(id, "click", "{}", "ok", "", AccessMode::Supervised, "x");
+            append_span(&cfg, &span).unwrap();
+            assert!(span_path(&cfg, id).exists());
+        };
+        say_hi(id);
+        tombstone(id);
+
+        late_span();
+        record_usage(id, "", "grok-4", &Usage::default(), "included").unwrap();
+        assert!(!span_path(&cfg, id).exists());
+        assert!(!session_file(id).unwrap().exists());
+
+        late_span();
+        say_hi(id);
+        assert!(!span_path(&cfg, id).exists());
+        assert!(!session_file(id).unwrap().exists());
+
+        assert_eq!(remove_chat_files(id), Ok(()));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn live_session_ids_lists_a_running_session_until_it_ends() {
+        let id = "shell-live-ids";
+        assert!(!live_session_ids().contains(id));
+        let run = attach_run(id, CancelToken::new());
+        assert!(live_session_ids().contains(id));
+        drop(run);
+        assert!(!live_session_ids().contains(id));
+        let reply = mark_replying(id);
+        assert!(live_session_ids().contains(id));
+        drop(reply);
+        assert!(!live_session_ids().contains(id));
+    }
+
+    /// AC-1: kill after the second tool batch → reopen shows ask + both
+    /// batches + Interrupted here.
+    #[test]
+    fn mid_turn_kill_after_two_batches_shows_interrupted_with_tools() {
+        let (_dir, _guard) = isolated("mid-turn-kill");
+        let id = "native-mid-turn-kill";
+        let [c1, o1] = read_call("b1");
+        let [c2, o2] = read_call("b2");
+        append_turn_progress(id, "/work", "grok-4.7", &[user("fix both")], &[], true).unwrap();
+        append_turn_progress(id, "/work", "grok-4.7", &[c1, o1], &[], false).unwrap();
+        append_turn_progress(id, "/work", "grok-4.7", &[c2, o2], &[], false).unwrap();
+        let info = load_session(id).unwrap();
+        assert!(turn_is_open(&info), "no usage yet");
+        assert!(turn_was_interrupted(&info));
+        let rows = shown(id);
+        assert_eq!(rows[0], ("user".into(), "fix both".into()));
+        assert_eq!(
+            rows.iter()
+                .filter(|(r, t)| r == "assistant" && t.starts_with("Tool read_file"))
+                .count(),
+            2,
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows.last().map(|(r, t)| (r.as_str(), t.as_str())),
+            Some(("assistant", INTERRUPTED_HERE))
+        );
+        let calls = info
+            .input()
+            .into_iter()
+            .filter(|i| matches!(i, InputItem::FunctionCall { .. }))
+            .count();
+        assert_eq!(calls, 2);
+    }
+
+    /// AC-2: a finished turn leaves one record per item (no mid-turn dupes).
+    #[test]
+    fn finished_turn_after_mid_saves_has_one_of_each_item() {
+        let (_dir, _guard) = isolated("mid-turn-finish");
+        let id = "native-mid-turn-finish";
+        let [c1, o1] = read_call("f1");
+        let ask = user("one batch then done");
+        append_turn_progress(
+            id,
+            "/work",
+            "grok-4.7",
+            std::slice::from_ref(&ask),
+            &[],
+            true,
+        )
+        .unwrap();
+        append_turn_progress(
+            id,
+            "/work",
+            "grok-4.7",
+            &[c1.clone(), o1.clone()],
+            &[],
+            false,
+        )
+        .unwrap();
+        let reply = assistant("Done.");
+        record_turn_with(
+            id,
+            "/work",
+            "grok-4.7",
+            std::slice::from_ref(&reply),
+            &[thought(1, 0, "ok")],
+            &Usage::default(),
+            "",
+            "one batch then done",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        assert!(!turn_is_open(&info));
+        assert!(!turn_was_interrupted(&info));
+        let items = info.input();
+        assert_eq!(items, vec![ask, c1, o1, reply], "exactly one of each item");
+        let shown = shown_pairs(&info);
+        assert!(
+            !shown.iter().any(|(_, t)| t == INTERRUPTED_HERE),
+            "{shown:?}"
+        );
+        let file = fs::read_to_string(session_file(id).unwrap()).unwrap();
+        let calls = file.matches("\"type\":\"function_call\"").count();
+        assert_eq!(calls, 1, "{file}");
+        let opens = file.matches("\"type\":\"turn_open\"").count();
+        assert_eq!(opens, 1, "{file}");
+        let usages = file.matches("\"type\":\"usage\"").count();
+        assert_eq!(usages, 1, "{file}");
+    }
+
+    /// AC-3: mid-turn progress then a compacted final save still agree.
+    #[test]
+    fn compacted_final_save_after_mid_turn_agrees() {
+        let (_dir, _guard) = isolated("mid-turn-compact");
+        let id = "native-mid-turn-compact";
+        let [c1, o1] = read_call("k1");
+        append_turn_progress(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("long turn"), c1, o1],
+            &[],
+            true,
+        )
+        .unwrap();
+        let kept = [
+            summary_of("Prior work."),
+            user("long turn"),
+            assistant("Wrapped up."),
+        ];
+        record_compacted_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &kept,
+            (2, 0),
+            &[thought(0, 0, "folding")],
+            &Usage::default(),
+            "",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        assert!(!turn_is_open(&info));
+        assert_eq!(info.input(), kept.to_vec());
+        let shown = shown(id);
+        assert!(
+            !shown.iter().any(|(_, t)| t == INTERRUPTED_HERE),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|(r, t)| r == "user" && t == "long turn"),
+            "{shown:?}"
+        );
+    }
+
+    /// AC-4: an open marker with a live reply is not shown as interrupted.
+    #[test]
+    fn open_turn_with_live_reply_is_not_interrupted() {
+        let (_dir, _guard) = isolated("mid-turn-live");
+        let id = "native-mid-turn-live";
+        append_turn_progress(id, "/work", "grok-4.7", &[user("still going")], &[], true).unwrap();
+        let _reply = mark_replying(id);
+        let info = load_session(id).unwrap();
+        assert!(turn_is_open(&info));
+        assert!(!turn_was_interrupted(&info));
+        let shown = shown_pairs(&info);
+        assert!(
+            !shown.iter().any(|(_, t)| t == INTERRUPTED_HERE),
+            "{shown:?}"
+        );
+        drop(_reply);
+        let info = load_session(id).unwrap();
+        assert!(turn_was_interrupted(&info));
+        assert_eq!(
+            shown_pairs(&info).last().map(|(_, t)| t.as_str()),
+            Some(INTERRUPTED_HERE)
+        );
     }
 }

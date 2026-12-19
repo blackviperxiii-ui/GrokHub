@@ -73,9 +73,7 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         [
             ("Gemma 4 E2B", "ok"),
             ("Gemma 4 E4B", "slow"),
-            ("Gemma 4 31B", "wontFit"),
             ("Gemma 4 26B-A4B", "wontFit"),
-            ("Gemma 4 12B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e2b-it-abliterated-q4_k");
@@ -84,8 +82,8 @@ fn a_t1_laptop_preselects_e2b_and_hides_what_cant_run() {
         "Needs 6 GB of spare RAM; this PC has 4 GB, so it may be slow."
     );
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 8.2 GB of memory; this PC has 6 GB."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 6 GB."
     );
     let e2b = picker
         .models
@@ -106,49 +104,43 @@ fn an_8_gb_gpu_preselects_e4b() {
         [
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 31B", "slow"),
             ("Gemma 4 26B-A4B", "slow"),
-            ("Gemma 4 12B", "slow"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 10 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 15 GB of GPU memory; this PC has 8 GB, so part of it runs on the CPU and it may be slow."
     );
 }
 
 #[test]
-fn a_16_gb_gpu_shows_the_31b_as_slow_with_partial_offload() {
+fn a_16_gb_gpu_preselects_the_e4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RX 9070 XT", 16_304)], 59_392));
     assert_eq!(
         named(&order),
         [
             ("Gemma 4 26B-A4B", "fast"),
-            ("Gemma 4 12B", "fast"),
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 31B", "slow"),
         ]
     );
-    assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 31B"),
-        "Needs 20 GB of GPU memory; this PC has 15.9 GB, so part of it runs on the CPU and it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Fits in 15.9 GB of GPU memory, about 60 tok/s."
     );
 }
 
 #[test]
-fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
+fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_e4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RTX 4090", 24_576)], 65_536));
     assert!(order.iter().all(|(_, b)| *b == "fast"), "{order:?}");
-    assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
         named(&order),
         [
-            ("Gemma 4 31B", "fast"),
             ("Gemma 4 26B-A4B", "fast"),
-            ("Gemma 4 12B", "fast"),
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
         ]
@@ -158,8 +150,8 @@ fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
         "the optional makers show too"
     );
     assert_eq!(
-        why(&picker, "Gemma 4 31B"),
-        "Fits in 24 GB of GPU memory, about 35 tok/s."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Fits in 24 GB of GPU memory, about 60 tok/s."
     );
 }
 
@@ -172,15 +164,13 @@ fn an_apple_16_gb_mac_preselects_e4b_on_unified_memory() {
         [
             ("Gemma 4 E4B", "fast"),
             ("Gemma 4 E2B", "fast"),
-            ("Gemma 4 12B", "slow"),
-            ("Gemma 4 31B", "wontFit"),
             ("Gemma 4 26B-A4B", "wontFit"),
         ]
     );
     assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
-        why(&picker, "Gemma 4 12B"),
-        "Needs 14 GB of unified memory; this PC has 11.2 GB, so it may be slow."
+        why(&picker, "Gemma 4 26B-A4B"),
+        "Needs 17 GB of memory; this PC has 14 GB."
     );
     let s = status(
         &m.profile(),
@@ -210,7 +200,7 @@ fn status_names_the_model_picked_for_this_pc_and_says_when_nothing_is_set_up() {
     let m = machine(vec![gpu("RTX 4090", 24_576)], 65_536);
     let p = m.profile();
     let picker = picker(&p, &BenchCache::new(), &[], &LocalAiConfig::default());
-    assert_eq!(picker.selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(picker.selected, "gemma-4-e4b-it-abliterated-q4_k");
     let s = status(
         &p,
         &picker,
@@ -223,7 +213,7 @@ fn status_names_the_model_picked_for_this_pc_and_says_when_nothing_is_set_up() {
     assert_eq!(
         (s.model.as_str(), s.state.as_str(), s.reason.as_str()),
         (
-            "Gemma 4 26B-A4B",
+            "Gemma 4 E4B",
             "Not set up",
             "No local engine or model is installed yet."
         )
@@ -588,7 +578,7 @@ fn optional_makers_follow_the_defaults_and_are_never_preselected() {
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 27);
+        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 11);
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.
@@ -647,7 +637,7 @@ fn an_old_manual_pick_becomes_an_added_file_and_old_auto_drops_its_tuning() {
     assert_eq!(c.manual.deny_apps, ["blender"]);
     // Auto never applied the tuning, so it must not start applying now; a
     // catalog id is no file and is dropped.
-    let auto = r#"{"mode":"auto","localModel":{"selected":"gemma-4-12b-it-abliterated-q4_k"},
+    let auto = r#"{"mode":"auto","localModel":{"selected":"gemma-4-e4b-it-abliterated-q4_k"},
         "manual":{"ngl":20,"ctx":8192,"kv":"q8","denyApps":["blender"]}}"#;
     std::fs::write(dir.join(FILE), auto).unwrap();
     let c = load(&dir);
@@ -851,12 +841,12 @@ fn the_machine_reading_files_bench_speeds_under_the_key_the_engine_uses() {
         disk_kind: lp::DiskKind::Unknown,
         ram_speed_mhz: None,
     };
-    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown";
+    let key = "NVIDIA GeForce RTX 4070:12282:32768:Unknown|loaded-backend-v1=Unknown";
     assert_eq!(bench_key_from(&m, None), key);
     assert_eq!(bench_key_from(&m, Some(&live)), key);
     assert_eq!(
         bench_key_from(&machine(Vec::new(), 8_192), None),
-        "cpu:0:8192:Unknown"
+        "cpu:0:8192:Unknown|loaded-backend-v1=CPU"
     );
 }
 
@@ -1251,6 +1241,65 @@ fn picking_a_model_turns_dynamic_off_and_auto_turns_it_on_across_a_relaunch() {
     local_sidecar::clear_paths_cache();
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
+fn enabling_dynamic_with_a_pin_restores_auto_without_loading() {
+    let dir = test_dir("dynamic-restores-auto");
+    let other = test_dir("dynamic-restores-auto-relaunch");
+    let pick = "qwen3.8-flash-next";
+    save(
+        &dir,
+        &LocalAiConfig {
+            preferred_model: pick.into(),
+            ..LocalAiConfig::default()
+        },
+    )
+    .unwrap();
+    local_task::set_dynamic(&dir, false).unwrap();
+
+    let no_load = |_: &Path| panic!("changing Dynamic must not load a model");
+    let off = set_dynamic_with(&dir, false, no_load, view_isolated).unwrap();
+    assert_eq!(off.config.preferred_model, pick);
+    assert_eq!(load(&dir).preferred_model, pick);
+    assert!(!off.running.dynamic);
+
+    set_manual_load_error(Some("stale load failure".into()));
+    let auto = set_dynamic_with(&dir, true, no_load, view_isolated).unwrap();
+    assert!(auto.config.preferred_model.is_empty());
+    assert!(load(&dir).preferred_model.is_empty());
+    assert!(auto.running.dynamic);
+    assert_eq!(auto.load_error, None);
+    assert_eq!(take_manual_load_error(), None);
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("local_routing.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted, serde_json::json!({ "dynamic": true }));
+    local_task::dynamic(&other);
+    assert!(local_task::dynamic(&dir));
+
+    local_sidecar::clear_paths_cache();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(other);
+}
+
+#[test]
+fn dynamic_without_a_pin_only_changes_the_routing_flag() {
+    let dir = test_dir("dynamic-no-pin");
+    save(&dir, &LocalAiConfig::default()).unwrap();
+    let path = dir.join(FILE);
+    let original = std::fs::read(&path).unwrap();
+    let no_load = |_: &Path| panic!("changing Dynamic must not load a model");
+
+    for on in [true, false] {
+        let v = set_dynamic_with(&dir, on, no_load, view_isolated).unwrap();
+        assert!(v.config.preferred_model.is_empty());
+        assert_eq!(v.running.dynamic, on);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(local_task::dynamic(&dir), on);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

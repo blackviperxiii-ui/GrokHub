@@ -7,7 +7,7 @@ import { initScript } from "../mock-tauri.mjs";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const STYLES = readFileSync(join(ROOT, "src/styles.css"), "utf8");
 
-export const MAIN_VIEWS = ["Chat", "Home", "Pulse", "Code", "Settings"] as const;
+export const MAIN_VIEWS = ["Chat", "Home", "Pulse", "Settings"] as const;
 
 export const PAGE_ERROR_MESSAGE = "This page hit a snag. Reload to keep going.";
 export const APP_ERROR_MESSAGE =

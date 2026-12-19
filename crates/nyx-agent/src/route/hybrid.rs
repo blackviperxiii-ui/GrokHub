@@ -58,6 +58,7 @@ impl HybridStep {
                 self.done_check.trim()
             )),
             source: Some("hybrid_planner".to_string()),
+            ..TodoItem::default()
         }
     }
 

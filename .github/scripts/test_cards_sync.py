@@ -6,11 +6,14 @@ table of canned replies.
 
     python3 .github/scripts/test_cards_sync.py
 """
+import http.server
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -369,6 +372,123 @@ class CardsSyncTest(unittest.TestCase):
         rec = self.run_done(self.merged_pr(), replies)
         self.assertEqual([(m, u, b) for m, u, b in rec.writes()],
                          [("PATCH", f"{ISSUES}/7", {"state": "closed", "state_reason": "completed"})])
+
+
+class ScriptedServer:
+    """A real local HTTP server that answers each request with the next scripted reply."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.methods = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                outer.methods.append(self.command)
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                status, headers, body = outer.replies.pop(0)
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PATCH = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/repos/{REPO}/issues"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+OK = (200, {"Content-Type": "application/json"}, b'[{"number": 7}]')
+UNAVAILABLE = (503, {}, b"Service Unavailable")
+
+
+class RetryTests(unittest.TestCase):
+    """cards_sync.req against a real local server: GETs retry transient errors, writes never do."""
+
+    def serve(self, replies):
+        env = mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
+        env.start()
+        self.addCleanup(env.stop)
+        server = ScriptedServer(replies)
+        self.addCleanup(server.close)
+        self.slept = []
+        for p in (mock.patch.object(cards_sync, "sleep", self.slept.append), mock.patch("builtins.print")):
+            p.start()
+            self.addCleanup(p.stop)
+        return server
+
+    def test_get_retries_a_503_then_returns_the_200_body(self):
+        server = self.serve([UNAVAILABLE, OK])
+        self.assertEqual(cards_sync.req(server.url), [{"number": 7}])
+        self.assertEqual(server.methods, ["GET", "GET"])
+        self.assertEqual(self.slept, [2])
+
+    def test_four_straight_503s_still_fail_with_a_clear_error(self):
+        server = self.serve([UNAVAILABLE] * 4)
+        with self.assertRaises(RuntimeError) as ctx:
+            cards_sync.req(server.url)
+        self.assertIn("GET " + server.url + " -> 503 after 4 tries", str(ctx.exception))
+        self.assertEqual(len(server.methods), 4)
+        self.assertEqual(self.slept, [2, 4, 8])
+
+    def test_writes_are_never_retried(self):
+        for method in ("POST", "PATCH"):
+            with self.subTest(method=method):
+                server = self.serve([UNAVAILABLE, OK])
+                with self.assertRaises(RuntimeError) as ctx:
+                    cards_sync.req(server.url, method, {"state": "closed"})
+                self.assertIn(f"{method} {server.url} -> 503: ", str(ctx.exception))
+                self.assertEqual(server.methods, [method])
+                self.assertEqual(self.slept, [])
+
+    def test_a_client_error_fails_at_once(self):
+        server = self.serve([(404, {}, b"Not Found"), OK])
+        with self.assertRaises(RuntimeError) as ctx:
+            cards_sync.req(server.url)
+        self.assertIn("-> 404: ", str(ctx.exception))
+        self.assertEqual(server.methods, ["GET"])
+        self.assertEqual(self.slept, [])
+
+    def test_a_secondary_rate_limit_waits_for_retry_after(self):
+        server = self.serve([(403, {"Retry-After": "7"}, b"secondary rate limit"), OK])
+        self.assertEqual(cards_sync.req(server.url), [{"number": 7}])
+        self.assertEqual(self.slept, [7])
+
+    def test_a_429_retry_after_is_capped(self):
+        server = self.serve([(429, {"Retry-After": "3600"}, b"slow down"), OK])
+        self.assertEqual(cards_sync.req(server.url), [{"number": 7}])
+        self.assertEqual(self.slept, [cards_sync.MAX_RETRY_AFTER])
+
+    def test_a_plain_403_fails_at_once(self):
+        server = self.serve([(403, {}, b"Resource not accessible by integration"), OK])
+        with self.assertRaises(RuntimeError):
+            cards_sync.req(server.url)
+        self.assertEqual(server.methods, ["GET"])
+
+    def test_a_dropped_connection_on_get_is_retried(self):
+        calls = []
+
+        def flaky(r, timeout):
+            calls.append(r.get_method())
+            raise urllib.error.URLError(ConnectionResetError("reset"))
+
+        server = self.serve([])
+        with mock.patch.object(cards_sync.urllib.request, "urlopen", flaky):
+            with self.assertRaises(urllib.error.URLError):
+                cards_sync.req(server.url)
+        self.assertEqual(calls, ["GET"] * 4)
+        self.assertEqual(self.slept, [2, 4, 8])
 
 
 if __name__ == "__main__":

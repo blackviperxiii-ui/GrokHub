@@ -12,13 +12,10 @@ pub const NIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const NIGHT_CHECK_STDOUT_CAP: u64 = 64 * 1024;
 
 /// Run `cmd` the way the cabin's night gate does, and return a host receipt
-/// that [`crate::skip_night_check_receipt`] can read. A forbidden command, a
-/// non-zero exit, a timeout, or a spawn failure become a failing receipt so
-/// the job is skipped.
+/// that [`crate::skip_night_check_receipt`] can read. A non-zero exit, a
+/// timeout, or a spawn failure become a failing receipt so the job is
+/// skipped.
 pub fn run_night_check_command(cmd: &str) -> String {
-    if crate::forbidden_reason(cmd).is_some() {
-        return format!("$ {cmd}\nexit 1 · 0ms\n");
-    }
     let start = Instant::now();
     let mut shell = night_check_shell(cmd);
     match output_within(&mut shell, NIGHT_CHECK_TIMEOUT, NIGHT_CHECK_STDOUT_CAP) {

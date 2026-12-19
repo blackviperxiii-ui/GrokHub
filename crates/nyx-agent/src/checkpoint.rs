@@ -1039,10 +1039,14 @@ pub fn uncovered(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize) -> 
                 .filter(|w| !STOP_WORDS.contains(&w.as_str()))
                 .collect();
             !todos.iter().any(|t| {
-                let text = t.content.to_ascii_lowercase();
-                matches!(t.status.as_str(), "completed" | "cancelled")
-                    && !keys.is_empty()
-                    && keys.iter().all(|k| text.contains(k.as_str()))
+                // A ledger row covers an item by what it was for and found too.
+                let text = std::iter::once(t.content.as_str())
+                    .chain(t.order.as_deref())
+                    .chain(t.findings.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                closed(t) && !keys.is_empty() && keys.iter().all(|k| text.contains(k.as_str()))
             })
         })
         .cloned()

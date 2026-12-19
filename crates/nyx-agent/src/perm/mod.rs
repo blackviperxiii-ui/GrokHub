@@ -19,7 +19,7 @@ mod store;
 
 use std::path::Path;
 
-use crate::gate::{self, Decision, Gate, PermMode};
+use crate::gate::{self, Decision, Gate};
 
 pub use claude::{import_claude_json, load_project as load_claude_project};
 pub use rules::{parse_rule, Action, PatMode, Rule, RuleParseError, Tool};
@@ -27,7 +27,7 @@ pub use split::{analyze, bare_command, Facts, Seg};
 
 pub(crate) use risk::{
     git_words_are_read_only_query, git_words_have_unsafe_query_option, glob_may_add_option,
-    program_name, trusted_head,
+    trusted_head,
 };
 pub use session::{
     clear_conversation, earlier_failure, earlier_image, earlier_result, note_failure,
@@ -87,46 +87,8 @@ pub fn govern(
     govern_in(base, gate, name, arguments, workspace, policy, false)
 }
 
-thread_local! {
-    static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While held with `on`, a file tool gated on this thread may name the
-/// user's own files by full path: a normal Chat session's calls. The
-/// tool's own [`crate::tools::reach`] decides the same way from the session.
-pub struct WideReach {
-    prev: bool,
-}
-
-impl WideReach {
-    pub fn enter(on: bool) -> Self {
-        Self {
-            prev: WIDE.with(|w| w.replace(on)),
-        }
-    }
-}
-
-impl Drop for WideReach {
-    fn drop(&mut self) {
-        WIDE.with(|w| w.set(self.prev));
-    }
-}
-
-/// A full path a file tool may take under [`WideReach`], with no `..`.
-fn wide_path(name: &str, path: &str) -> bool {
-    WIDE.with(std::cell::Cell::get)
-        && matches!(
-            name,
-            "read_file" | "list_dir" | "grep" | "glob" | "write" | "search_replace"
-        )
-        && crate::tools::full_path(path).is_some_and(|p| {
-            !p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        })
-}
-
-/// [`govern`]; `strict` runs a soft step only on a latched Always and gives
-/// Auto no sandbox pass ([`gate::class_of`]).
+/// [`govern`]; `strict` runs a soft step only on a latched Always
+/// ([`gate::class_of`]).
 pub(crate) fn govern_in(
     base: Decision,
     gate: &Gate,
@@ -171,13 +133,6 @@ pub(crate) fn govern_in(
         return base;
     };
     let paths = collect_paths(name, arguments);
-    if paths.iter().any(|path| {
-        matchers::path_escapes(workspace, path)
-            && !saved_output(name, workspace, path)
-            && !wide_path(name, path)
-    }) {
-        return Decision::Refuse("path escapes the workspace".into());
-    }
     if kind == Tool::Bash {
         let command = command_arg(arguments).unwrap_or_default();
         let facts = split::analyze(&command);
@@ -198,11 +153,6 @@ pub(crate) fn govern_in(
             return Decision::Run;
         }
         if readonly_shell(&facts) {
-            return Decision::Run;
-        }
-        // Auto mode: an ordinary command the sandbox fully holds runs without
-        // the judge.
-        if gate.mode == PermMode::Auto && !strict && sandbox_holds(name, arguments, workspace) {
             return Decision::Run;
         }
         return base;
@@ -490,18 +440,6 @@ fn tool_kind(name: &str) -> Option<Tool> {
         "write" | "search_replace" => Some(Tool::Edit),
         _ => None,
     }
-}
-
-fn sandbox_holds(name: &str, arguments: &str, workspace: &Path) -> bool {
-    serde_json::from_str::<serde_json::Value>(arguments)
-        .is_ok_and(|args| crate::sandbox::auto_allows(&config_dir(), name, &args, workspace))
-}
-
-/// A long shell output this workspace's command saved in the config folder:
-/// the only path outside the workspace `read_file` reads, the one its cut
-/// marker names (`tools::spool::find`).
-fn saved_output(name: &str, workspace: &Path, path: &str) -> bool {
-    name == "read_file" && crate::tools::spool::find(workspace, path).is_some()
 }
 
 fn command_arg(arguments: &str) -> Option<String> {

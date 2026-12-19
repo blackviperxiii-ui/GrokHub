@@ -4,7 +4,7 @@
 //! GROKHUB_EVAL_API_KEY=... cargo run -p nyx-agent --example live_eval -- \
 //!     --budget-usd 1.00 [--k 3] [--model grok-4.3] [--effort low] \
 //!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|local-first] \
-//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills|do-anything] \
+//!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills|do-anything|orchestrator] \
 //!     [--ablate-skill <skill-name>] [--skill-override <path>] [--out report.md]
 //!
 //! `--auth signin` (Grok only) uses the app's saved "Sign in with Grok",
@@ -68,6 +68,20 @@
 //! helpers on the cheap lane. A pass writes `enabled = true` to your own
 //! `boundary_routing.toml`, only when that file isn't there yet, so a choice
 //! you made by hand stands.
+//!
+//! `--suite orchestrator --ab orchestration` pairs a single agent against an
+//! orchestrated one (the lead plan with one helper per part) on nine coding
+//! tasks: four small, two medium, three large. The report gives each arm its
+//! pass rate, p50 wall time, tokens, cost per accepted result and model calls,
+//! overall and by size. Only the large (Long) asks decide. A cloud run that
+//! solves no fewer of them and is cheaper per accepted result or faster writes
+//! `long_asks = true` to your own `orchestration.toml`, only when that file
+//! isn't there yet. With `--provider local` the run turns Offline on for this
+//! process first, so it makes no online calls, and it never turns the setting on:
+//!
+//! cargo run --release -p nyx-agent --example live_eval -- --suite orchestrator \
+//!     --ab orchestration --provider local --provider-model <model> \
+//!     --budget-usd 0.01 --k 1 --out orchestrator-local.md
 //!
 //! Stalls and cut-short runs: every model call has a wall-clock limit
 //! (`--call-timeout-secs`, default 240) and is tried again up to `--retries`
@@ -282,9 +296,17 @@ fn main() {
         Provider::Local => {
             let model =
                 provider_model.unwrap_or_else(|| fail("--provider local needs --provider-model"));
-            opts.model = model.clone();
+            let prefix = nyx_agent::route::local::LOCAL_PREFIX;
+            let model = model.trim().trim_start_matches(prefix).to_string();
+            // The app names an on-device model `local:<id>`, and the engine keys
+            // the on-device rules (no helpers, lean prompt) off that prefix.
+            opts.model = format!("{prefix}{model}");
             let token = std::env::var("GROKHUB_EVAL_LOCAL_TOKEN").unwrap_or_default();
-            let client = LocalClient::new(&env("GROKHUB_EVAL_LOCAL_URL"), token.trim(), &model);
+            let url = env("GROKHUB_EVAL_LOCAL_URL");
+            if opts.suite == nyx_agent::EvalSuite::Orchestrator {
+                nyx_agent::orchestrator_local_only(&url, &scratch).unwrap_or_else(|e| fail(&e));
+            }
+            let client = LocalClient::new(&url, token.trim(), &model);
             if let Err(e) = check_tool_calls(&client, &model) {
                 fail(&format!("{model} can't make tool calls here: {e}"));
             }
@@ -442,6 +464,15 @@ fn main() {
                 eprintln!("boundary routing passed; your own boundary_routing.toml stays as it is")
             }
             Err(err) => eprintln!("boundary routing passed but turning it on failed: {err}"),
+        }
+    }
+    if nyx_agent::orchestrator_passed(&report) {
+        match nyx_agent::route::orchestration::adopt_after_pass(&app_config) {
+            Ok(true) => eprintln!("orchestration passed: Long asks now get the lead plan"),
+            Ok(false) => {
+                eprintln!("orchestration passed; your own orchestration.toml stays as it is")
+            }
+            Err(err) => eprintln!("orchestration passed but turning it on failed: {err}"),
         }
     }
     let md = nyx_agent::render_live(&report);

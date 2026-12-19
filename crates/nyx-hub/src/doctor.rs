@@ -1,6 +1,6 @@
 //! `grokhub-hub --doctor [--fix]`: the cabin's auth, memory and hub checks,
 //! plus config/key perms, TLS/remote bind exposure, broken MCP connector
-//! commands, updater signature readiness and sandbox availability. Auth
+//! commands, and updater signature readiness. Auth
 //! counts the cabin's `secrets.json` and the shell's keychain entries.
 //! Nothing here writes a secret or prints one. `--fix` only applies safe
 //! permission repairs (0600 files / 0700 dirs on Unix; user-only ACL on
@@ -34,8 +34,6 @@ pub struct Facts {
     /// The body of `GET /v1/health` on the local hub, if it answered.
     pub hub_health: Option<String>,
     pub skills: usize,
-    /// How this machine confines model-written commands (informational).
-    pub sandbox: String,
     /// Config dir and secret-file permission findings.
     pub perms: Vec<DoctorLine>,
     /// Hub LAN bind and web-access TLS readiness.
@@ -56,10 +54,6 @@ pub fn report(facts: &Facts) -> (String, bool) {
     lines.extend(facts.remote.iter().cloned());
     lines.extend(facts.mcp.iter().cloned());
     lines.push(facts.updater.clone());
-    lines.push(DoctorLine {
-        ok: sandbox_line_ok(&facts.sandbox),
-        text: facts.sandbox.clone(),
-    });
     let mut out = String::new();
     for l in &lines {
         out.push_str(if l.ok { "ok  " } else { "ERR " });
@@ -153,7 +147,6 @@ pub fn gather(dir: &Path, port: u16, fix: bool) -> Facts {
         memory_ok: std::fs::create_dir_all(dir.join("memory")).is_ok(),
         hub_health: hub_health(dir, port),
         skills: skill_count(dir),
-        sandbox: nyx_agent::sandbox::status(dir),
         perms: perm_lines(dir),
         remote: remote_lines(dir),
         mcp: mcp_lines(dir),
@@ -482,13 +475,6 @@ fn updater_line() -> DoctorLine {
     }
 }
 
-fn sandbox_line_ok(status: &str) -> bool {
-    // "off" is a deliberate choice, still ok. Missing confinement tools are
-    // reported in the status text but are not a hard doctor failure unless
-    // the line says the sandbox is broken.
-    !status.to_ascii_lowercase().contains("broken")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,7 +493,6 @@ mod tests {
             memory_ok: true,
             hub_health: None,
             skills: 0,
-            sandbox: "Shell sandbox: off (shell_sandbox.toml)".into(),
             perms: vec![DoctorLine {
                 ok: true,
                 text: "config dir mode 0700".into(),
@@ -554,10 +539,6 @@ mod tests {
         assert!(text.contains("ERR hub kind unreachable"), "{text}");
         assert!(text.contains("ok  no host receipt yet"), "{text}");
         assert!(text.contains("ok  0 skills on disk"), "{text}");
-        assert!(
-            text.contains("Shell sandbox: off (shell_sandbox.toml)"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -567,7 +548,6 @@ mod tests {
         facts.authed = true;
         facts.hub_health = Some(health);
         facts.skills = 2;
-        facts.sandbox = "sb".into();
         let (text, ok) = report(&facts);
         assert!(ok, "{text}");
         assert!(text.starts_with("ok  xAI auth present\n"), "{text}");

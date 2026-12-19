@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -44,6 +44,7 @@ const api = vi.hoisted(() => ({
   >(),
   searchSkillsHub: vi.fn<(query: string) => Promise<SkillsHubHit[]>>(),
   installSkillsHub: vi.fn<(hit: SkillsHubHit) => Promise<SkillsHubInstall>>(),
+  setSkillCuratorEnabled: vi.fn<(enabled: boolean) => Promise<SkillPage>>(),
   vstackSyncStatus: vi.fn(),
   vstackSyncNow: vi.fn(),
 }));
@@ -57,6 +58,7 @@ import {
   SKILL_OFF_NOTE,
   Skills,
   SKILLS_LIBRARY_FAILED,
+  SKILLS_LIBRARY_LOADING,
   SKILLS_EMPTY,
   SKILLS_HUB_NOTE,
   SKILLS_LIBRARY_NOTE,
@@ -427,6 +429,169 @@ describe("Skills", () => {
       await screen.findByRole("listitem", { name: "deploy-site" }),
     ).toHaveTextContent("Ship the whole site");
     expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull();
+  });
+
+  it("the curator switch follows the page, not app skills, and flips with no app skills", async () => {
+    const noAppSkills = ROWS.filter((r) => r.source !== "cabin");
+    api.getSkills.mockResolvedValue({ rows: noAppSkills, curatorEnabled: false });
+    api.setSkillCuratorEnabled.mockResolvedValue({
+      rows: noAppSkills,
+      curatorEnabled: true,
+    });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "lint-fix" });
+    await userEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    const curator = within(screen.getByLabelText("Skill curator")).getByRole("switch");
+    expect(curator).toHaveAttribute("aria-checked", "false");
+    await userEvent.click(curator);
+    expect(api.setSkillCuratorEnabled).toHaveBeenCalledWith(true);
+    expect(
+      await screen.findByText("Skill curator on."),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Skill curator")).getByRole("switch"),
+    ).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("row switches are disabled while a row action runs", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    let finish: (page: SkillPage) => void = () => {};
+    api.setSkillOn.mockReturnValue(
+      new Promise<SkillPage>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const deploy = await screen.findByRole("listitem", { name: "deploy-site" });
+    const lint = screen.getByRole("listitem", { name: "lint-fix" });
+    await userEvent.click(within(deploy).getByRole("switch", { name: /Chat can use it/ }));
+    expect(within(lint).getByRole("switch")).toBeDisabled();
+    expect(within(deploy).getByRole("button", { name: "Archive" })).toBeDisabled();
+    finish({ rows: ROWS });
+    await waitFor(() => expect(within(lint).getByRole("switch")).toBeEnabled());
+    expect(api.setSkillOn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a double-clicked Save skill sends one request", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    let finish: (page: SkillPage) => void = () => {};
+    api.createSkill.mockReturnValue(
+      new Promise<SkillPage>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "New skill" }));
+    const form = screen.getByRole("form", { name: "New skill" });
+    await userEvent.type(within(form).getByLabelText("Name"), "Clip Trimmer");
+    await userEvent.type(within(form).getByLabelText("What it should do"), "Trim clips");
+    await userEvent.dblClick(within(form).getByRole("button", { name: "Save skill" }));
+    expect(within(form).getByRole("button", { name: "Saving…" })).toBeDisabled();
+    finish({ rows: [...ROWS, row({ name: "Clip Trimmer" })] });
+    expect(
+      await screen.findByRole("listitem", { name: "Clip Trimmer" }),
+    ).toBeInTheDocument();
+    expect(api.createSkill).toHaveBeenCalledTimes(1);
+  });
+
+  it("a double-clicked Save changes sends one request", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getSkillDetail.mockResolvedValue({
+      name: "deploy-site",
+      description: "Ship the site",
+      trigger: "deploy the site",
+      instructions: "1. build",
+    });
+    let finish: (page: SkillPage) => void = () => {};
+    api.editSkill.mockReturnValue(
+      new Promise<SkillPage>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const deploy = await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(within(deploy).getByRole("button", { name: "Edit" }));
+    const form = await screen.findByRole("form", { name: "Edit deploy-site" });
+    await userEvent.dblClick(within(form).getByRole("button", { name: "Save changes" }));
+    expect(within(form).getByRole("button", { name: "Saving…" })).toBeDisabled();
+    finish({ rows: ROWS });
+    await waitFor(() =>
+      expect(screen.queryByRole("form", { name: "Edit deploy-site" })).toBeNull(),
+    );
+    expect(api.editSkill).toHaveBeenCalledTimes(1);
+  });
+
+  it("Edit opens only on the app skill when another group shares its name, and manages focus", async () => {
+    api.getSkills.mockResolvedValue({
+      rows: [
+        row({ name: "tidy" }),
+        row({ name: "tidy", source: "project", folder: "/work/.claude/skills/tidy" }),
+      ],
+    });
+    api.getSkillDetail.mockResolvedValue({
+      name: "tidy",
+      description: "Tidy the repo",
+      trigger: "Use the tidy skill.",
+      instructions: "1. tidy",
+    });
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    const app = await screen.findByRole("list", { name: "App skills" });
+    const edit = within(app).getByRole("button", { name: "Edit" });
+    await userEvent.click(edit);
+    const forms = await screen.findAllByRole("form", { name: "Edit tidy" });
+    expect(forms).toHaveLength(1);
+    expect(app).toContainElement(forms[0]);
+    expect(within(forms[0]).getByLabelText("What it does")).toHaveFocus();
+    await userEvent.click(within(forms[0]).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("form", { name: "Edit tidy" })).toBeNull();
+    await waitFor(() => expect(edit).toHaveFocus());
+  });
+
+  it("Add skills says it is loading, and offers Try again when the library fails", async () => {
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    let failLoad: (reason: unknown) => void = () => {};
+    api.getSkillLibrary.mockReturnValueOnce(
+      new Promise<SkillLibraryPage>((_resolve, reject) => {
+        failLoad = reject;
+      }),
+    );
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
+    expect(screen.getByText(SKILLS_LIBRARY_LOADING)).toBeInTheDocument();
+    failLoad("offline");
+    expect(await screen.findByText(SKILLS_LIBRARY_FAILED)).toBeInTheDocument();
+    api.getSkillLibrary.mockResolvedValue({
+      packs: [],
+      categories: [],
+      items: [
+        {
+          id: "meal-plan",
+          name: "Meal plan",
+          description: "Plan meals.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "plan meals",
+          instructions: "1. Plan.",
+          pitfalls: "",
+          installed: false,
+        },
+      ],
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await screen.findByRole("region", { name: "Skills Library" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(SKILLS_LIBRARY_FAILED)).toBeNull();
+    expect(screen.queryByText(SKILLS_LIBRARY_LOADING)).toBeNull();
   });
 
   it("the web app gets no New skill, no Edit, no Add skills, and no Advanced", async () => {

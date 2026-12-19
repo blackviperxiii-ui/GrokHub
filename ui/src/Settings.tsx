@@ -80,7 +80,7 @@ import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { isMac, keyLabel } from "./features/rail/keyLabel";
 
 export const DESKTOP_NOTE =
-  `${PRODUCT_NAME} can see your screen, click and type. A step it can't undo is refused; sending, paying and passwords stay on their rails. Nothing waits for your OK.`;
+  `${PRODUCT_NAME} can see your screen, click and type. Steps it can undo are backed up first. Nothing waits for your OK.`;
 
 export const GENERAL_EMPTY =
   "Nothing here on this device. The work folder and approvals are in Defaults.";
@@ -475,7 +475,20 @@ export function Settings({
               aria-label="Matching settings"
             >
               {searchResults.length === 0 ? (
-                <li className="settings-search-empty">No settings match “{trimmedSearch}”.</li>
+                <li className="settings-search-empty">
+                  <span>No settings match “{trimmedSearch}”.</span>
+                  <button
+                    type="button"
+                    className="quiet"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setSearchPick(0);
+                    }}
+                  >
+                    Clear search
+                  </button>
+                </li>
               ) : (
                 searchResults.map((entry, i) => (
                   <li

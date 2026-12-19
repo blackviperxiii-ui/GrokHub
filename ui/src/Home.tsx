@@ -23,6 +23,7 @@ import {
 } from "./api";
 import { engineStripChips, QuickChips, useChipRow } from "./Chips";
 import { errorText } from "./errorText";
+import { ago } from "./ago";
 import { FollowUpRow } from "./Goals";
 import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
@@ -48,9 +49,11 @@ const PRESETS: Record<string, string> = {
 export interface HomeRoutes {
   onOpen: (view: View) => void;
   onOpenChat: (id: string) => void;
-  /** Puts the text in the chat box; nothing is sent. */
+  /** Opens an editable idea draft; nothing is sent until Send. */
   onAsk: (text: string) => void;
-  onSettings: (section: Section) => void;
+  /** Runs a complete action prompt through Chat immediately. */
+  onAskNow: (text: string) => void;
+  onSettings: (section: Section, failure?: string) => void;
   /** Opens Phone and chat apps inside Connectors. */
   onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
@@ -97,7 +100,7 @@ export function runAction(
 ) {
   switch (a.kind) {
     case "ask":
-      return go.onAsk(a.ask);
+      return go.onAskNow(a.ask);
     case "openChat":
       return go.onOpenChat(a.id);
     case "nav":
@@ -107,38 +110,46 @@ export function runAction(
     case "settings":
       return go.onSettings(a.section as Section);
     case "runPlaybook":
-      // A new Workboard card runs it; its ask lands in the chat box unsent.
+      // Create the Workboard card, then run its complete ask through Chat.
       if (remote) return go.onSettings("playbooks");
       void homeRunPlaybook(a.id).then(
-        (work) => go.onAsk(work.prompt),
-        () => go.onSettings("playbooks"),
+        (work) => go.onAskNow(work.prompt),
+        (err) => {
+          const failure = errorText(err, "Couldn't start the playbook. Check Playbook settings.");
+          say(failure);
+          go.onSettings("playbooks", failure);
+        },
       );
       return;
     case "review":
       return go.onOpen("workboard");
     case "turnOn":
       if (!remote && TURN_ON_HERE.has(a.feature)) {
-        void homeTurnOn(a.feature).then(reload, () => go.onSettings(FEATURE_SECTION[a.feature] ?? "general"));
+        void homeTurnOn(a.feature).then(reload, (err) => {
+          const failure = errorText(err, "Couldn't turn this feature on. Check its settings.");
+          say(failure);
+          go.onSettings(FEATURE_SECTION[a.feature] ?? "general", failure);
+        });
         return;
       }
       return go.onSettings(FEATURE_SECTION[a.feature] ?? "general");
     case "toggle":
       return go.onSettings(FEATURE_SECTION[a.feature] ?? "general");
     case "openUrl":
-      if (remote) void openExternal(a.url).catch(() => {});
-      else void openUrl(a.url).catch(() => {});
+      if (remote) void openExternal(a.url).catch((err) => say(errorText(err, "Couldn't open the link.")));
+      else void openUrl(a.url).catch((err) => say(errorText(err, "Couldn't open the link.")));
       return;
     case "play":
-      if (!remote) void libraryPlay(a.appId).catch(() => {});
+      if (!remote) void libraryPlay(a.appId).catch((err) => say(errorText(err, "Couldn't start the game. Is Steam installed?")));
       return;
     case "openClip":
-      if (!remote) void homeOpenClip(a.index).catch(() => {});
+      if (!remote) void homeOpenClip(a.index).catch((err) => say(errorText(err, "Couldn't open the clip.")));
       return;
     case "steamFriends":
-      if (!remote) void libraryFriends().catch(() => {});
+      if (!remote) void libraryFriends().catch((err) => say(errorText(err, "Couldn't open Steam Friends.")));
       return;
     case "steamSettings":
-      if (!remote) void librarySteamSettings().catch(() => {});
+      if (!remote) void librarySteamSettings().catch((err) => say(errorText(err, "Couldn't open Steam settings.")));
       return;
     case "setup":
       // The OS prompt shows on the computer, so a paired browser can't run it.
@@ -301,9 +312,9 @@ function away(tile: HomeTile): boolean {
 }
 
 /** A tile's body, a button where the tile goes somewhere. */
-function Go({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+function Go({ label, description, onClick, children }: { label: string; description?: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" className="home-go" aria-label={label} onClick={onClick}>
+    <button type="button" className="home-go" aria-label={label} aria-description={description} onClick={onClick}>
       {children}
     </button>
   );
@@ -369,7 +380,7 @@ function body(
             )}
             <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
-          {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAsk} />}
+          {tile.followUp && <FollowUpRow followUp={tile.followUp} onAsk={go.onAskNow} />}
         </>
       );
     }
@@ -428,6 +439,7 @@ function body(
             <button
               type="button"
               className="home-row"
+              title={idea.skill ? undefined : "Review or edit this idea in Chat before sending"}
               onClick={() => {
                 // A skill idea is added from Pulse, where Add skill says what it saved.
                 if (idea.skill) {
@@ -539,6 +551,7 @@ export function Home({
     if (chip.action === "note") {
       if (chip.noteFor) setNoteFor(chip.noteFor);
     } else if (chip.action === "go" && chip.view) go.onOpen(chip.view as View);
+    else if (chip.action === "ask") go.onAskNow(chip.value);
     else go.onAsk(chip.value);
   }
   // The game a "Leave a note" chip opened the note dialog for.
@@ -658,6 +671,12 @@ export function Home({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, reads]);
+
+  const phone = remote ? null : page?.phone;
+  const phoneStatus = phone
+    ? `${phone.app} connected · ${phone.lastDoneMs === null ? "No messages yet" : `last message ${ago(phone.lastDoneMs, now)}`}`
+    : "Easiest: Telegram · Scan QR to pair";
+  const phoneWarning = phone?.problem ? "There was a problem with the last message." : undefined;
 
   // Ask again at the fastest tile's cadence, re-arming only after a read
   // cycle completes so slow probes can never pile up.
@@ -792,10 +811,12 @@ export function Home({
               <h3>Phone &amp; chat apps</h3>
               <Go
                 label="Message me from my phone"
+                description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
                 onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
               >
                 <span className="home-strong">Message me from my phone</span>
-                <span className="home-muted">Easiest: Telegram · Scan QR to pair</span>
+                <span className="home-muted">{phoneStatus}</span>
+                {phoneWarning && <span className="home-muted">{phoneWarning}</span>}
               </Go>
             </div>
           )}

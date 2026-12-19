@@ -462,22 +462,45 @@ pub fn path_escapes(workspace: &Path, raw: &str) -> bool {
 }
 
 pub fn path_rule_matches(rule: &Rule, workspace: &Path, raw: &str) -> bool {
-    if path_escapes(workspace, raw) {
-        return false;
-    }
     let Some(pattern) = rule.pattern.as_deref() else {
         return true;
     };
     if pattern.is_empty() || pattern == "*" {
         return true;
     }
-    let Some(forms) = path_forms(workspace, raw) else {
+    // A path outside the workspace is matched by its full form, so the
+    // user's own deny and ask rules still reach it.
+    let Some(forms) = path_forms(workspace, raw).or_else(|| outside_form(workspace, raw)) else {
         return false;
     };
     if rule.mode == PatMode::Domain {
         return false;
     }
     forms.iter().any(|form| glob_match(pattern, form, true))
+}
+
+/// The full form of a path outside the workspace: `~` read as the home
+/// folder, a relative path read from the workspace.
+fn outside_form(workspace: &Path, raw: &str) -> Option<Vec<String>> {
+    let raw = strip_verbatim(&raw.trim().replace('\\', "/"));
+    let full = if let Some(rest) = raw.strip_prefix('~') {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| h.to_string_lossy().replace('\\', "/"))?;
+        format!(
+            "{}/{}",
+            home.trim_end_matches('/'),
+            rest.trim_start_matches('/')
+        )
+    } else if is_absolute(&raw) {
+        raw
+    } else {
+        format!(
+            "{}/{raw}",
+            workspace_string(workspace).trim_end_matches('/')
+        )
+    };
+    lexical_absolute(&full).map(|abs| vec![abs])
 }
 
 pub fn tool_reaches(rule_tool: Tool, kind: Tool) -> bool {

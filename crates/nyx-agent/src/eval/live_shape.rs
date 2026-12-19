@@ -149,6 +149,11 @@ pub const AB_FLAGS: &[AbFlag] = &[
         file: crate::route::boundary::CONFIG,
         key: "enabled",
     },
+    AbFlag {
+        name: ORCHESTRATION,
+        file: crate::route::orchestration::CONFIG,
+        key: crate::route::orchestration::KEY,
+    },
     // Not a setting: the on arm gets a copy of the user's own dream lessons,
     // shown in its throwaway folder; the off arm gets none.
     AbFlag {
@@ -161,6 +166,10 @@ pub const AB_FLAGS: &[AbFlag] = &[
 /// The `--ab` arm that tests effort held between boundaries and briefed
 /// helpers on the cheap lane (round 3 item 34), off until a run passes it.
 pub const BOUNDARY_ROUTING: &str = "boundary_routing";
+
+/// The `--ab` arm that tests orchestration on long asks (the paired
+/// orchestrator eval): on, a long top-level ask runs as a lead.
+pub const ORCHESTRATION: &str = "orchestration";
 
 /// The `--ab` arm that tests the user's dream lessons (round 3 item 39).
 pub const DREAM_LESSONS: &str = "dream_lessons";

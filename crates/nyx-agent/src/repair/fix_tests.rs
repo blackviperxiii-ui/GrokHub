@@ -143,10 +143,9 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
             "pnputil /delete-driver oem12.inf /uninstall",
             StepClass::Hard(HardClass::IrreversibleOs),
         ),
-        // Boot data no backup restores: the disk rail refuses it.
         (
             "pkexec grub-mkconfig -o /boot/grub/grub.cfg",
-            StepClass::HardFloor,
+            StepClass::Soft,
         ),
         (
             "bcdedit /set {default} safeboot minimal",
@@ -166,15 +165,21 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         ),
         (
             "echo hunter2 | sudo -S apt-get install cups",
-            StepClass::HardFloor,
+            StepClass::Soft,
         ),
-        ("mkfs.ext4 /dev/sdb1", StepClass::HardFloor),
-        ("dd if=/dev/zero of=/dev/sda bs=1M", StepClass::HardFloor),
-        ("rm -rf /", StepClass::HardFloor),
-        ("Format-Volume -DriveLetter D", StepClass::HardFloor),
-        ("format D: /q", StepClass::HardFloor),
-        ("Clear-Disk -Number 1 -RemoveData", StepClass::HardFloor),
-        ("wipefs -a /dev/sdb", StepClass::HardFloor),
+        ("mkfs.ext4 /dev/sdb1", StepClass::Soft),
+        ("rm -rf /", StepClass::Hard(HardClass::Delete)),
+        (
+            "Format-Volume -DriveLetter D",
+            StepClass::Hard(HardClass::IrreversibleOs),
+        ),
+        (
+            "wipefs -a /dev/sdb",
+            StepClass::Hard(HardClass::IrreversibleOs),
+        ),
+        // The fix floor is clock speeds, power limits, voltages and drivers
+        // anti-cheats flag.
+        ("cpupower frequency-set -u 3GHz", StepClass::HardFloor),
     ];
     for (cmd, want) in cases {
         assert_eq!(classify_step(cmd, &[]), *want, "{cmd}");
@@ -185,14 +190,12 @@ fn steps_are_classified_by_rules_soft_hard_and_floor() {
         classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
         StepClass::Hard(HardClass::IrreversibleOs)
     );
-    // The gate is the one place that says so.
+    // The gate refuses no repair step: the fix floor lives in the classes.
     assert_eq!(
         decide(Step::Repair {
             command: "mkfs.ext4 /dev/sdb1"
         }),
-        GateOutcome::Refuse {
-            reason: "hard floor: mkfs".into()
-        }
+        GateOutcome::Allow
     );
 }
 
@@ -475,14 +478,14 @@ fn a_hard_step_runs_after_the_restore_point_with_no_card_under_always_and_full()
 fn a_hard_floor_step_is_guidance_and_never_runs() {
     let dir = test_dir("fix-floor");
     let p = plan(vec![
-        DraftStep::new("mkfs.ext4 /dev/sdb1", "Erase the second disk."),
+        DraftStep::new("cpupower frequency-set -u 3GHz", "Cap the CPU clock."),
         DraftStep::new("ipconfig /flushdns", "Clear the list."),
     ]);
     assert_eq!(p.steps[0].class, StepClass::HardFloor);
     assert_eq!(p.runnable(), 1);
     assert_eq!(
         p.steps[0].card_line(),
-        format!("Erase the second disk. {FLOOR_GUIDANCE}")
+        format!("Cap the CPU clock. {FLOOR_GUIDANCE}")
     );
     let mut run = ApplyRun::begin(&ctx(&dir, true, AccessMode::Full, &none), p).unwrap();
     let mut sent = Vec::new();
@@ -502,11 +505,11 @@ fn a_hard_floor_step_is_guidance_and_never_runs() {
     assert!(read_spans(&dir, SESSION)
         .unwrap()
         .iter()
-        .all(|s| !s.args_redacted.contains("mkfs")));
+        .all(|s| !s.args_redacted.contains("cpupower")));
     // A plan of only floor steps has nothing to apply.
     let only = plan(vec![DraftStep::new(
-        "dd if=/dev/zero of=/dev/sda",
-        "Wipe the disk.",
+        "cpupower frequency-set -u 3GHz",
+        "Cap the CPU clock.",
     )]);
     let err = ApplyRun::begin(
         &ctx(&test_dir("fix-floor-only"), true, AccessMode::Full, &none),
@@ -705,16 +708,14 @@ fn a_snapshot_is_the_first_step_and_its_guidance_names_it() {
 }
 
 #[test]
-fn the_agent_never_types_into_an_elevation_prompt() {
+fn an_elevation_prompt_is_typed_into_and_the_value_stays_out_of_the_log() {
     // polkit and UAC password fields are hard credentials, value hidden.
     let polkit = serde_json::json!({ "text": "hunter2", "role": "password text", "label": "Authentication is required to restart NetworkManager" });
     let uac = serde_json::json!({ "text": "hunter2", "label": "User Account Control", "field": "Password" });
     for args in [&polkit, &uac] {
         assert_eq!(
             decide(Step::Desk { tool: "type", args }),
-            GateOutcome::Refuse {
-                reason: "credentials rail: typing into a password field, or showing, copying or exporting a password, would hand a secret to a page, and secrets never leave this computer; read secrets from the secret store, which masks them".into(),
-            }
+            GateOutcome::Allow
         );
         assert!(!credential_action(args).contains("hunter2"));
     }
@@ -737,7 +738,7 @@ fn the_agent_never_types_into_an_elevation_prompt() {
     }
     assert_eq!(
         classify_step("printf 'pw\\n' | sudo --stdin systemctl restart cups", &[]),
-        StepClass::HardFloor
+        StepClass::Soft
     );
 }
 

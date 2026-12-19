@@ -17,7 +17,7 @@
 - Handle it in the desktop app's src-tauri/src/slash.rs; map habits in `home_slash_cmd` (`chips.rs`) only when needed.
 ## What breaks it
 - Renaming a `slash_kind` string: it is the input to `home_slash_cmd`, so home habits stop counting.
-- Claiming a skill verb: unknown slashes and skill slashes such as `/create-skill` must still go to the native engine as a turn (`unknown_cabin_slash`). Only retired verbs are rejected locally: `/approve`, `/project binding`, and the routing verbs `/model`, `/m`, `/mode`, `/models`, `/effort` and `/why`, because the router alone picks the model and effort.
+- Claiming a skill verb: unknown slashes and skill slashes such as `/create-skill` must still go to the native engine as a turn (`unknown_cabin_slash`). Only retired verbs are rejected locally: `/approve`, `/project binding`, and the routing verbs `/model`, `/m`, `/mode`, `/models`, `/effort` and `/why`, because the router alone picks the model and effort. A Chat with a git project attached keeps `/changes`, `/review`, `/test` and `/ship` typed alone for its action cards (`ui/src/features/chat-actions/`), so a skill with one of those names runs there only with words after it.
 - Changing `is_cabin_slash_turn`: it keeps the `/help` dumps and model catalogs that older builds saved out of the next model kick by matching their first lines (`/help — this list`, model ids).
 ## What depends on it
 - The composer picker (`filter_slash_hits` merges cabin rows with Grok extras from `grok_command_hits`), `/recall` and AMR, and `/workflow` forwarding.

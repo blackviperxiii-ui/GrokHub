@@ -17,7 +17,6 @@ import {
   type PulsePage,
   type TileView,
 } from "./api";
-import { isCodeSession } from "./features/code/codeSessionHelpers";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";
@@ -384,11 +383,10 @@ export function ChatSide({
 export const RECENT_MAX = 5;
 export const RECENT_EMPTY = "Other chats show up here.";
 
-/** The chats to list beside `openId`: newest first, without it, Main, or
- * Code project sessions (those stay in the Editor Projects tab). */
+/** The chats to list beside `openId`: newest first, without it or Main. */
 export function recentChats(rows: ChatRow[], openId: string | undefined): ChatRow[] {
   return rows
-    .filter((row) => row.id !== openId && !row.main && !isCodeSession(row))
+    .filter((row) => row.id !== openId && !row.main)
     .sort((a, b) => b.updated - a.updated)
     .slice(0, RECENT_MAX);
 }

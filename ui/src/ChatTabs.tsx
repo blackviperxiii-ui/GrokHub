@@ -84,7 +84,7 @@ export function ChatTabs({
         if (n !== tick.current) return;
         setTabs(live);
         setArchived(arch);
-        setDeleted(trash.filter((tab) => !tab.project));
+        setDeleted(trash);
       },
       (err) => {
         if (n === tick.current) onError(String(err));
@@ -291,7 +291,7 @@ export function ChatTabs({
             <Plus size={16} strokeWidth={1.8} aria-hidden />
           </button>
         </Tooltip>
-        <Tooltip label="Chat tools">
+        <Tooltip label="Chat tools" disabled={menu?.kind === "tools"}>
           <button
             type="button"
             className="chat-tab-tools"
@@ -489,9 +489,9 @@ function ToolsMenu({
   const ref = useDismiss<HTMLDivElement>(true, onClose);
   return (
     <Menu ref={ref} className="feed-menu tab-menu" aria-label="Chat tools" style={{ left: at.x, top: at.y }} onClose={onClose}>
-      <p className="feed-menu-date">Archived</p>
+      <p className="tab-menu-heading">Archived</p>
       {archived.length === 0 ? (
-        <p className="feed-menu-date">No archived chats</p>
+        <p className="tab-menu-empty">No archived chats</p>
       ) : (
         archived.map((tab) => (
           <MenuItem
@@ -505,9 +505,9 @@ function ToolsMenu({
           </MenuItem>
         ))
       )}
-      <p className="feed-menu-date">Recently deleted</p>
+      <p className="tab-menu-heading">Recently deleted</p>
       {deleted.length === 0 ? (
-        <p className="feed-menu-date">Trash is empty</p>
+        <p className="tab-menu-empty">Trash is empty</p>
       ) : (
         deleted.map((tab) => (
           <MenuItem

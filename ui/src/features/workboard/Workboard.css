@@ -273,7 +273,7 @@
   content: "";
   position: absolute;
   inset: auto var(--space-8) 0;
-  border-block-end: 2px solid var(--red);
+  border-block-end: 2px solid var(--amber);
 }
 
 .wb-composer {
@@ -300,12 +300,18 @@
 }
 
 .workboard.page-shell .workboard-add input {
-  flex: 1 1 13rem;
+  flex: 1 1 10rem;
   min-width: 0;
   border-color: color-mix(in srgb, var(--border) 80%, transparent);
   transition:
     border-color var(--t-fast) var(--ease-out),
     background-color var(--t-fast) var(--ease-out);
+}
+
+@media (max-width: 600px) {
+  .workboard.page-shell .workboard-add input {
+    flex: 1 1 45%;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -967,7 +973,7 @@
   content: "";
   position: absolute;
   inset: auto var(--space-8) 0;
-  border-block-end: 2px solid var(--red);
+  border-block-end: 2px solid var(--amber);
 }
 
 .pulse-head-actions {
@@ -1231,16 +1237,6 @@
 .fix-backdrop .live-steps li {
   border-color: color-mix(in srgb, var(--border) 60%, transparent);
   background: color-mix(in srgb, var(--raised) 65%, var(--panel));
-}
-
-.fix-backdrop .live-steps li[data-mark="needsOk"] {
-  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
-  background: color-mix(in srgb, var(--amber-wash) 60%, var(--panel));
-}
-
-.fix-backdrop .live-steps li[data-mark="failed"] {
-  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
-  background: color-mix(in srgb, var(--red-wash) 60%, var(--panel));
 }
 
 .fix-backdrop .live-steps li[data-mark="done"] {

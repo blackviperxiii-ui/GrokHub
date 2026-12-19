@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AddDevice, JOIN_HINT, MATTER_NOTE } from "./AddDevice";
+import { AddDevice, JOIN_HINT, MATTER_NOTE, NEW_HINT } from "./AddDevice";
 import * as api from "./api";
 
 vi.mock("./api", () => ({
@@ -36,7 +36,9 @@ describe("AddDevice", () => {
     const onNote = vi.fn();
     render(<AddDevice onNote={onNote} />);
     expect(await screen.findByText(MATTER_NOTE)).toBeInTheDocument();
-    expect(screen.getByText(/Fabrics on the LAN: AABB/)).toBeInTheDocument();
+    expect(screen.getByText("Found another smart-home hub on your network.")).toBeVisible();
+    expect(screen.getByText("1 device on your network is ready to add.")).toBeVisible();
+    expect(screen.getByText(/Fabrics on the LAN: AABB/)).not.toBeVisible();
     expect(screen.getByText(JOIN_HINT)).toBeInTheDocument();
   });
 
@@ -52,5 +54,18 @@ describe("AddDevice", () => {
       expect(api.commissionHomeMatter).toHaveBeenCalledWith("3497-011-2332");
       expect(onNote).toHaveBeenCalledWith(expect.stringContaining("fabric table is full"));
     });
+  });
+
+  it("marks the picked path with aria-pressed and swaps the hint", async () => {
+    const user = userEvent.setup();
+    render(<AddDevice onNote={vi.fn()} />);
+    const shared = await screen.findByRole("button", { name: "Already in Apple Home or Google Home" });
+    const fresh = screen.getByRole("button", { name: "New device" });
+    await waitFor(() => expect(shared).toHaveAttribute("aria-pressed", "true"));
+    expect(fresh).toHaveAttribute("aria-pressed", "false");
+    await user.click(fresh);
+    expect(fresh).toHaveAttribute("aria-pressed", "true");
+    expect(shared).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(NEW_HINT)).toBeInTheDocument();
   });
 });

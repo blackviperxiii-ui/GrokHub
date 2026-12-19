@@ -133,10 +133,7 @@ fn the_answer_command_has_no_card_to_answer_and_writes_nothing() {
     let card = old_card(&d, "ep-1", 3, "send");
     assert_eq!(
         tauri::async_runtime::block_on(crate::episode_answer()),
-        Err(
-            "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused."
-                .into()
-        )
+        Err("Nothing on this chat waits for an OK: desktop steps run without one.".into())
     );
     assert_eq!(card, "epk-ep-1-3");
     assert_eq!(
@@ -208,6 +205,7 @@ impl DesktopOps for Desk {
             image_data_url: self.image.clone(),
             failed: self.failed,
             mcp_app: None,
+            ..Default::default()
         }
     }
 }
@@ -440,18 +438,14 @@ fn every_deny_row_reads_as_written() {
         1,
         "click",
         "deny",
-        "backup rail: this step can't be backed up or undone, so it does not run",
+        "a desktop task can't ask for a merge",
     );
     span(&d, "ep-1", 2, "click", "deny", "denied");
     let p = panel(&d, "chat", "ep-1", 0, 0, None, false, false);
     assert_eq!(
         decisions(&p),
         vec![
-            (
-                1,
-                "deny",
-                "backup rail: this step can't be backed up or undone, so it does not run"
-            ),
+            (1, "deny", "a desktop task can't ask for a merge"),
             (2, "deny", "denied"),
         ]
     );

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use nyx_core::workflow::{Gate, GateKind, Proof, Template, Verdict};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::board_github::{GhCall, GithubCall};
 use crate::harness::{GateOutcome, HardHit, Step, APPROVAL_TTL};
@@ -28,17 +29,18 @@ const TAIL_LINES: usize = 6;
 const PIXEL_TOLERANCE: u8 = 16;
 
 /// A gate command that is a hard-class action must be marked risky (it runs
-/// behind its rail or not at all), and one GrokHub never runs is refused
-/// outright.
+/// behind its auto-backup), and one that changes clocks or installs a driver
+/// anti-cheats flag is refused outright.
 pub fn command_check(step: &str, run: &str, risky: bool) -> Result<(), String> {
-    match repair_hit(run) {
-        HardHit::Floor(f) => Err(format!(
-            "step \"{step}\" runs a command {product} never runs ({})",
-            f.reason,
+    if let Some(reason) = crate::repair::repair_floor(run) {
+        return Err(format!(
+            "step \"{step}\" runs a command {product} never runs ({reason})",
             product = nyx_core::brand::product_name()
-        )),
+        ));
+    }
+    match repair_hit(run) {
         HardHit::Class(c) if !risky => Err(format!(
-            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it runs behind its rail or not at all",
+            "step \"{step}\" is a hard-class action ({}) and must be marked risky; it runs behind its auto-backup",
             c.label()
         )),
         _ => Ok(()),
@@ -224,11 +226,11 @@ pub fn run_gate(step: &str, gate: &Gate, ctx: &GateCtx) -> GateRun {
                 0 => COMMAND_TIMEOUT,
                 s => Duration::from_secs(u64::from(*s)),
             };
-            GateRun::Done(command_proof(
-                &run_shell(run, ctx.cwd, timeout),
-                expect,
-                *stays_up_s,
-            ))
+            let mut proof = command_proof(&run_shell(run, ctx.cwd, timeout), expect, *stays_up_s);
+            if let Some(sha) = git_head_sha(ctx.cwd) {
+                proof = proof.with_artifact_version(sha);
+            }
+            GateRun::Done(proof)
         }
         Gate::FileExists { path } => GateRun::Done(file_proof(&resolve(ctx.cwd, path))),
         Gate::CiGreen { target } => ci_green(ctx.github, target),
@@ -459,16 +461,91 @@ fn expect_match(expect: &str, output: &str) -> Result<(), String> {
     }
 }
 
+/// Returns the trimmed `git rev-parse HEAD` commit SHA in `cwd`, if available.
+fn git_head_sha(cwd: &Path) -> Option<String> {
+    let mut cmd = nyx_core::proc_util::command("git");
+    cmd.args(["rev-parse", "HEAD"]).current_dir(cwd);
+    let out = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(5), 256)?;
+    let sha = out.trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// Files hashed for one [`paths_version`] at most.
+const VERSION_FILES: usize = 5000;
+
+/// One artifact version for everything under `paths` (each relative to
+/// `cwd`): SHA-256 over every file's path and its own SHA-256, in path
+/// order, a missing path counted as missing. `None` when `paths` is empty.
+pub fn paths_version(cwd: &Path, paths: &[String]) -> Option<String> {
+    let paths: Vec<&str> = paths
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for path in &paths {
+        collect_files(&resolve(cwd, path), &mut files);
+    }
+    files.sort();
+    files.dedup();
+    files.truncate(VERSION_FILES);
+    let mut hash = Sha256::new();
+    for file in &files {
+        hash.update(file.to_string_lossy().as_bytes());
+        hash.update(file_sha256(file).as_deref().unwrap_or("missing").as_bytes());
+    }
+    for path in &paths {
+        if !resolve(cwd, path).exists() {
+            hash.update(format!("{path}:missing").as_bytes());
+        }
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if out.len() >= VERSION_FILES {
+        return;
+    }
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.file_name().is_some_and(|n| n == ".git") {
+            continue;
+        }
+        collect_files(&child, out);
+    }
+}
+
+/// Computes lowercase hex SHA-256 of the file bytes at `path`.
+fn file_sha256(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn file_proof(path: &Path) -> Proof {
     let shown = path.display().to_string();
     if path.exists() {
-        Proof::new(
+        let mut proof = Proof::new(
             GateKind::FileExists,
             Verdict::Pass,
             "the file is there",
             "disk",
         )
-        .with_evidence(vec![shown])
+        .with_evidence(vec![shown]);
+        if let Some(hash) = file_sha256(path) {
+            proof = proof.with_artifact_version(hash);
+        }
+        proof
     } else {
         Proof::new(
             GateKind::FileExists,
@@ -547,12 +624,12 @@ pub fn ci_green(github: &dyn GithubCall, target: &str) -> GateRun {
     match get(format!(
         "/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100"
     )) {
-        Ok(v) => ci_proof(&v, target),
+        Ok(v) => ci_proof(&v, target, &sha),
         Err(e) => GateRun::Wait { reason: e },
     }
 }
 
-fn ci_proof(runs: &Value, target: &str) -> GateRun {
+fn ci_proof(runs: &Value, target: &str, head_sha: &str) -> GateRun {
     let list = runs["check_runs"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         return GateRun::Wait {
@@ -603,7 +680,11 @@ fn ci_proof(runs: &Value, target: &str) -> GateRun {
     };
     let mut evidence = vec![target.to_string()];
     evidence.extend(failed.into_iter().take(3));
-    GateRun::Done(proof.with_evidence(evidence))
+    GateRun::Done(
+        proof
+            .with_evidence(evidence)
+            .with_artifact_version(head_sha),
+    )
 }
 
 /// `shot` against `reference`: the share of pixels where any channel moved by
@@ -641,7 +722,7 @@ pub fn screenshot_proof(shot: &Path, reference: &Path, max_diff_pct: u8) -> Proo
     } else {
         Verdict::Fail
     };
-    Proof::new(
+    let mut proof = Proof::new(
         GateKind::ScreenshotDiff,
         verdict,
         &format!("{reason} (at most {max_diff_pct}%)"),
@@ -650,7 +731,11 @@ pub fn screenshot_proof(shot: &Path, reference: &Path, max_diff_pct: u8) -> Proo
     .with_evidence(vec![
         shot.display().to_string(),
         format!("{differ} of {total} pixels"),
-    ])
+    ]);
+    if let Some(hash) = file_sha256(shot) {
+        proof = proof.with_artifact_version(hash);
+    }
+    proof
 }
 
 #[cfg(test)]

@@ -395,7 +395,6 @@ fn the_bench_records_every_hot_path_span() {
     assert_eq!(n("harness:egress_guard"), 22, "one per stub send");
     for name in [
         "route:snapshot",
-        "route:week_budget",
         "route:verify_counts",
         "route:ladder",
         "route:providers",

@@ -56,6 +56,7 @@ impl Tool {
                 size: b.size,
                 sha256: b.sha256.into(),
                 format: b.format.into(),
+                version: None,
             })
     }
 
@@ -218,6 +219,7 @@ mod tests {
             size: body.len() as u64,
             sha256: md::sha256_hex(body),
             format: format.into(),
+            version: None,
         }
     }
 

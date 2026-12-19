@@ -663,7 +663,7 @@ async fn start_session(
     use ashpd::desktop::PersistMode;
 
     let options = SelectDevicesOptions::default()
-        .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+        .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
         .set_restore_token(token.filter(|value| !value.trim().is_empty()));
     let selected = match drive(
@@ -806,9 +806,9 @@ async fn select_monitor_sources(session: &RdSession, cancel: &AtomicBool) -> boo
         }
     };
     let options = SelectSourcesOptions::default()
-        .set_sources(ashpd::enumflags2::BitFlags::from_flag(SourceType::Monitor))
+        .set_sources(SourceType::MONITOR)
         .set_multiple(true)
-        .set_cursor_mode(CursorMode::Hidden)
+        .set_cursor_mode(CursorMode::HIDDEN)
         .set_persist_mode(PersistMode::DoNot);
     match drive(
         cancel,

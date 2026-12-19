@@ -8,7 +8,7 @@ use nyx_core::wire::{AcpEvent, ElicitAsk, GrokUsage, PermissionAsk, TodoWire, To
 use crate::gate::{Gate, PermitWait};
 use crate::tools::DesktopOps;
 use crate::{
-    run_loop, AuthKind, CancelToken, HaltCheck, InputItem, LoopEvent, LoopIn, ModelClient,
+    run_loop_pictures, AuthKind, CancelToken, HaltCheck, InputItem, LoopEvent, LoopIn, ModelClient,
     SteerQueue, StopReason, Usage,
 };
 
@@ -19,6 +19,16 @@ pub trait Engine {
         image: Option<&str>,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String>;
+    /// One user turn with every attached picture. An engine that reads one
+    /// picture a turn gets the first.
+    fn prompt_pictures(
+        &mut self,
+        text: &str,
+        images: &[&str],
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
+        self.prompt(text, images.first().copied(), emit)
+    }
     fn cancel(&self);
 }
 
@@ -247,7 +257,7 @@ impl NativeEngine {
     /// Brain 1: sort the ask and store its Brief for the trail.
     /// The Brief changes nothing about the run or its reply. It is returned so
     /// the turn's router can read its intent, care, domain and confidence.
-    fn write_brief(&self, text: &str, has_image: bool) -> crate::brain::Brief {
+    fn write_brief(&self, text: &str, pictures: usize) -> crate::brain::Brief {
         let recent = self.recent_user_texts();
         let background = self.is_background();
         // A chat opened from a card: the Brief reads the person's words, and
@@ -259,7 +269,7 @@ impl NativeEngine {
         let anchor = carried.or_else(|| self.card_anchor());
         let input = crate::brain::BriefInput {
             text,
-            files: usize::from(has_image),
+            files: pictures,
             tools: &[],
             recent: &recent,
             background,
@@ -420,10 +430,19 @@ impl Engine for NativeEngine {
         image: Option<&str>,
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
+        self.prompt_pictures(text, image.as_slice(), emit)
+    }
+
+    fn prompt_pictures(
+        &mut self,
+        text: &str,
+        images: &[&str],
+        emit: &mut dyn FnMut(AcpEvent),
+    ) -> Result<(), String> {
         // A steer left from the last run would fold into this one unread.
         let steer = self.steer.clone();
         hand_back_unsteered(&steer, emit);
-        self.prompt_turn(text, image, &mut |ev| {
+        self.prompt_turn(text, images, &mut |ev| {
             if matches!(ev, AcpEvent::Done { .. }) {
                 hand_back_unsteered(&steer, emit);
             }
@@ -446,7 +465,7 @@ impl NativeEngine {
     fn prompt_turn(
         &mut self,
         text: &str,
-        image: Option<&str>,
+        images: &[&str],
         emit: &mut dyn FnMut(AcpEvent),
     ) -> Result<(), String> {
         let hub = crate::tasks::hub_for(&self.conversation_id);
@@ -471,13 +490,13 @@ impl NativeEngine {
                 serde_json::json!({"source": "startup"}),
             );
         }
-        if image.is_none() && crate::compact::is_manual_compact_command(text) {
+        if images.is_empty() && crate::compact::is_manual_compact_command(text) {
             return self.compact_now(emit);
         }
-        if image.is_none() && crate::memory::is_flush_command(text) {
+        if images.is_empty() && crate::memory::is_flush_command(text) {
             return self.flush_now(emit);
         }
-        if image.is_none() && crate::memory::is_dream_command(text) {
+        if images.is_empty() && crate::memory::is_dream_command(text) {
             return self.dream_now(emit);
         }
         // Playbooks 8: a banned ask is never sent, stored or sorted. The chat
@@ -489,12 +508,12 @@ impl NativeEngine {
             });
             return Ok(());
         }
-        let brief = self.write_brief(text, image.is_some());
+        let brief = self.write_brief(text, images.len());
         crate::tools::note_turn_brief(&self.conversation_id, &brief);
         // LO-43: a plain read-only ask ("list my skills") runs its one tool
         // and answers from a template, with no model call.
         let turn = crate::brain::instant::Turn {
-            image: image.is_some(),
+            image: !images.is_empty(),
             background: self.is_background(),
             episode: self.episode_seed.is_some(),
         };
@@ -522,13 +541,16 @@ impl NativeEngine {
                     text,
                     brief: &brief,
                     recent: &self.recent_user_texts(),
-                    image: image.is_some(),
+                    image: !images.is_empty(),
                     background: self.is_background(),
                     instant,
                 })
             })
             .flatten();
         let text = tidied.as_deref().unwrap_or(typed);
+        if let Some(sent) = tidied.as_deref() {
+            crate::session::note_typed_ask(&self.conversation_id, typed, sent);
+        }
         let policy = crate::perm::Policy::load(&self.workspace);
         crate::mcp::set_workspace(&self.workspace);
         let input = LoopIn {
@@ -569,45 +591,51 @@ impl NativeEngine {
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
-        let out = run_loop(&input, &mut self.history, text, image, &mut |ev| match ev {
-            LoopEvent::Meter { used, limit } => {
-                meter_used = used;
-                meter_limit = limit;
-                shown.end_step();
-            }
-            LoopEvent::Compact {
-                started,
-                usage,
-                error,
-                server,
-            } => {
-                emit(AcpEvent::Compact {
+        let out = run_loop_pictures(
+            &input,
+            &mut self.history,
+            text,
+            images,
+            &mut |ev| match ev {
+                LoopEvent::Meter { used, limit } => {
+                    meter_used = used;
+                    meter_limit = limit;
+                    shown.end_step();
+                }
+                LoopEvent::Compact {
                     started,
-                    usage: grok_usage(&usage, kind, meter_used, meter_limit),
+                    usage,
                     error,
                     server,
-                });
-            }
-            LoopEvent::Usage(total) => {
-                let turn = total.saturating_delta(&before_usage);
-                emit(turn_usage_event(
-                    &total,
-                    &turn,
-                    kind,
-                    meter_used,
-                    meter_limit,
-                    None,
-                    None,
-                ));
-            }
-            other => {
-                for ev in shown.pass(other) {
-                    if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
-                        emit(acp);
+                } => {
+                    emit(AcpEvent::Compact {
+                        started,
+                        usage: grok_usage(&usage, kind, meter_used, meter_limit),
+                        error,
+                        server,
+                    });
+                }
+                LoopEvent::Usage(total) => {
+                    let turn = total.saturating_delta(&before_usage);
+                    emit(turn_usage_event(
+                        &total,
+                        &turn,
+                        kind,
+                        meter_used,
+                        meter_limit,
+                        None,
+                        None,
+                    ));
+                }
+                other => {
+                    for ev in shown.pass(other) {
+                        if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
+                            emit(acp);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
         for ev in shown.finish() {
             if let Some(acp) = to_acp(ev, kind, &session, meter_used, meter_limit) {
                 emit(acp);
@@ -631,9 +659,14 @@ impl NativeEngine {
                 meter,
             );
         } else {
-            let mut fresh = self.history.get(before_len..).unwrap_or(&[]).to_vec();
-            if let Some(sent) = &tidied {
-                crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
+            // Mid-turn saves already wrote history[..disk_at]; append only the
+            // unsaved tail so finished turns keep one record per item.
+            let start = out.disk_at.unwrap_or(before_len).max(before_len);
+            let mut fresh = self.history.get(start..).unwrap_or(&[]).to_vec();
+            if out.disk_at.is_none() {
+                if let Some(sent) = &tidied {
+                    crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
+                }
             }
             let _ = crate::session::record_turn_with(
                 &session,
@@ -655,6 +688,11 @@ impl NativeEngine {
                 emit(AcpEvent::Err(message));
                 "error".into()
             }
+            StopReason::VerificationExhausted { command, attempts } => format!(
+                "{}{}",
+                nyx_core::work_chat::VERIFICATION_EXHAUSTED_PREFIX,
+                nyx_core::work_resume::verify_exhausted_blocker(&command, attempts)
+            ),
         };
         let used = crate::compact::estimate_input_tokens(&self.history);
         let dropped = self.watch_turn_cache(&delta, out.compacted);
@@ -1006,6 +1044,7 @@ impl NativeEngine {
                 0,
                 None,
             ));
+            crate::route::switch_cost::note_compacted(&self.conversation_id);
         }
         match compact_result {
             Ok(done) => {
@@ -1157,6 +1196,16 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                     status: t.status,
                     how: t.how,
                     source: t.source,
+                    order: t.order,
+                    worker: t.worker,
+                    model: t.model,
+                    rung: t.rung,
+                    findings: t.findings,
+                    decisions: t.decisions,
+                    verification: t.verification.map(|v| nyx_core::wire::TodoVerification {
+                        checks: v.checks,
+                        verdict: v.verdict,
+                    }),
                 })
                 .collect(),
         ),
@@ -1168,17 +1217,6 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
         } => AcpEvent::Unverified {
             paths,
             replaced_text,
-        },
-        LoopEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
-        } => AcpEvent::SendHold {
-            id,
-            label,
-            state,
-            seconds,
         },
         LoopEvent::McpApp { id, app } => AcpEvent::McpApp {
             id,
@@ -1319,10 +1357,17 @@ mod tests {
     impl ModelClient for CacheWarm {
         fn stream(
             &self,
-            _req: &crate::ResponsesRequest,
+            req: &crate::ResponsesRequest,
             _cancel: &CancelToken,
             _sink: &mut dyn FnMut(crate::StreamEvent),
         ) -> Result<crate::TurnOutput, crate::ClientError> {
+            // The done-list judge is not one of the prompts being measured.
+            if crate::judge::is_judge_request(req) {
+                return Ok(crate::TurnOutput {
+                    text: crate::judge::passing_verdict(req),
+                    ..Default::default()
+                });
+            }
             let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::TurnOutput {
                 text: "ok".into(),
@@ -1626,7 +1671,10 @@ mod tests {
                 .input
                 .iter()
                 .any(|item| crate::compact::message_text(item) == crate::brain::BRIEF_PROMPT);
-            let text = if brief {
+            let verdict = crate::judge::passing_verdict(req);
+            let text = if crate::judge::is_judge_request(req) {
+                verdict.as_str()
+            } else if brief {
                 self.briefs
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 r#"{"intent":"task","care":"careful","mood":"calm","domain":"files"}"#

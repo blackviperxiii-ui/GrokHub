@@ -37,7 +37,6 @@ pub mod chips;
 pub mod claude_chat;
 mod code_agent;
 mod code_keep;
-mod code_panel_cmd;
 mod code_rollback;
 mod code_sessions;
 mod commands;
@@ -58,15 +57,12 @@ pub(crate) mod companions;
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
-pub use nyx_code::deploy as code_deploy;
-pub use nyx_code::files as code_files;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
-pub use nyx_code::term as code_term;
 pub mod battlenet;
 #[cfg(desktop)]
 mod board_watch;
@@ -126,7 +122,6 @@ mod local_use;
 mod mcp_app_frame;
 #[cfg(test)]
 mod md_fixtures;
-pub mod meetings;
 pub mod memory;
 mod mission;
 pub mod model_library;
@@ -181,6 +176,7 @@ pub mod queue;
 pub mod remote;
 pub mod remote_devices;
 pub mod remote_tls;
+mod reply_notifications;
 #[cfg(test)]
 mod reply_sources_fixtures;
 pub mod review_cards;
@@ -200,7 +196,6 @@ pub mod screenshot_offer;
 pub mod self_improve;
 #[cfg(desktop)]
 pub mod self_review;
-mod send_hold;
 pub mod sessions_board;
 pub mod settings;
 pub mod shell_update;
@@ -278,8 +273,6 @@ struct ShellState {
     /// A Pulse card's report, by its chat, for that chat's next message to
     /// carry unseen.
     card_carry: Mutex<HashMap<String, String>>,
-    /// The folder each Code tab session works in.
-    code_sessions: code_sessions::Folders,
     /// Focus help: the app the user was just in (chip + one context line).
     #[cfg(desktop)]
     focus_help: Mutex<focus_help::FocusHelp>,
@@ -713,13 +706,11 @@ fn tell_display(window: &tauri::WebviewWindow) {
     });
 }
 
-/// True when `conversation_id` belongs to a Code tab session (in-memory, on-disk mark, or guard).
+/// True when `conversation_id` codes: it has a project attached, or its agent
+/// is bound to code.
 fn is_code_session(state: &ShellState, conversation_id: Option<&str>) -> bool {
-    conversation_id.is_some_and(|id| {
-        state.code_sessions.holds(id)
-            || code_sessions::is_code_marked(&state.config_dir, id)
-            || nyx_agent::code_guard::is_set(id)
-    })
+    conversation_id
+        .is_some_and(|id| own_folder(state, id).is_some() || nyx_agent::code_guard::is_set(id))
 }
 
 /// The composer's command list for a draft that starts with `/`.
@@ -820,7 +811,6 @@ fn run_slash_line(
             return Err("/sh works on your computer.".into());
         }
         let check = command_box::check(
-            &state.config_dir,
             &workspace_of(state, conversation_id),
             line,
             current(state).code_ship,
@@ -894,7 +884,7 @@ fn engine_op(
 ) -> Result<Option<slash::Effect>, String> {
     let notice = |text: String| Ok(Some(slash::Effect::Notice { text }));
     // Typed in a Code tab session, the work runs in that session's folder.
-    let own_folder = conversation_id.and_then(|id| state.code_sessions.of(id));
+    let own_folder = conversation_id.and_then(|id| own_folder(state, id));
     // Work started from a scratch chat runs as scratch too: no memory in, none out.
     let scratch = conversation_id.is_some_and(nyx_agent::scratch::is_scratch);
     match op {
@@ -1368,23 +1358,15 @@ pub(crate) struct Turn {
 /// The chat the window has open, reopened at the next launch; empty for none.
 /// A failed write only loses that, so chat goes on.
 pub(crate) fn set_last_chat(state: &ShellState, conversation_id: &str) {
-    // The Chat tab's own: a session in the Code tab's agent window is not
-    // what Chat reopens.
-    if state.code_sessions.holds(conversation_id) {
-        return;
-    }
     let mut pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
     *pick += 1;
     save_last_chat(state, conversation_id);
 }
 
-/// A chat load starting: it makes every load and pick before it stale. A Code
-/// tab session's load leaves the Chat tab's alone.
-pub(crate) fn begin_chat_load(state: &ShellState, conversation_id: &str) -> u64 {
+/// A chat load starting: it makes every load and pick before it stale.
+pub(crate) fn begin_chat_load(state: &ShellState) -> u64 {
     let mut pick = state.chat_pick.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.code_sessions.holds(conversation_id) {
-        *pick += 1;
-    }
+    *pick += 1;
     *pick
 }
 
@@ -1398,9 +1380,6 @@ pub(crate) fn end_chat_load(state: &ShellState, ticket: u64, conversation_id: &s
 }
 
 fn save_last_chat(state: &ShellState, conversation_id: &str) {
-    if state.code_sessions.holds(conversation_id) {
-        return;
-    }
     let now = current(state);
     if now.last_chat == conversation_id {
         return;
@@ -1431,9 +1410,12 @@ pub(crate) async fn chat_turn(
     // Kept with the chat when some of the message isn't the person's, so it
     // reads no more than this when it is sent again.
     turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;
-    let files = state.trays.take(&conversation_id, &attachments)?;
-    let own_folder = state.code_sessions.of(&conversation_id);
-    if files.is_empty() {
+    // Only a message the person typed stops to ask where it runs. A queued
+    // card or an automation has nobody to answer, so it takes the router's
+    // default.
+    let asks = !typed.as_str().trim().is_empty();
+    let own_folder = own_folder(state, &conversation_id);
+    if attachments.is_empty() {
         let bench_cwd = own_folder
             .clone()
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace))
@@ -1452,7 +1434,10 @@ pub(crate) async fn chat_turn(
                 },
             );
             let stop = "end_turn".to_string();
-            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            let done_ev = agent::UiEvent::Done {
+                stop: stop.clone(),
+                worked: false,
+            };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
@@ -1465,24 +1450,21 @@ pub(crate) async fn chat_turn(
         }
     }
     let asked = text.clone();
-    // A card's chat shows Stop on its card while this turn runs.
-    card_chat::turn_began(&conversation_id);
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
-    // A session the agent window started, while it shows it, has a lead: it
-    // works its task list from the first message, with nothing to approve.
-    let lead = state.code_sessions.holds(&conversation_id)
-        && lead::is_lead(&state.config_dir, &conversation_id);
-    let mode = lead::first_mode(mode, lead)
-        .unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
+    let mode = mode.unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
     let session = session(state, &conversation_id);
     let config_dir = state.config_dir.clone();
-    // A Code tab session works in its own project's folder, not the app's.
-    // Its agent pushes through the Code tab's push guard and codes with the
-    // bundled skills always on.
+    // A chat with a project attached works in that folder, pushes through the
+    // push guard, codes with the bundled skills always on and hands a merge
+    // into a protected branch to the person.
     let coding = own_folder.is_some();
-    code_agent::bind(&state.config_dir, &conversation_id, coding);
-    nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
     if coding {
+        code_agent::bind_project(&state.config_dir, &conversation_id);
+    } else {
+        code_agent::bind(&state.config_dir, &conversation_id, false);
+    }
+    nyx_agent::code_panel::bind_session(&conversation_id, &state.config_dir, own_folder.as_deref());
+    if coding && asks {
         let work = own_folder
             .clone()
             .unwrap_or_else(|| agent::workspace_for(&settings.workspace));
@@ -1509,7 +1491,10 @@ pub(crate) async fn chat_turn(
                 },
             );
             let stop = "needs_confirm".to_string();
-            let done_ev = agent::UiEvent::Done { stop: stop.clone() };
+            let done_ev = agent::UiEvent::Done {
+                stop: stop.clone(),
+                worked: false,
+            };
             inbox::note(&conversation_id, &done_ev);
             let _ = app.emit(
                 CHAT_EVENT,
@@ -1521,6 +1506,13 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
+    // Long-reasoning "Online or offline?" confirm is retired: the auto-router
+    // picks itself. Saved Long reasoning prefs stay on disk and no longer steer.
+    // The files leave the tray only once no ask stopped the turn, so the
+    // answer's re-send still finds them.
+    let files = state.trays.take(&conversation_id, &attachments)?;
+    // A card's chat shows Stop on its card while this turn runs.
+    card_chat::turn_began(&conversation_id);
     // A scratch chat feeds nothing that outlives it: no taste note, no
     // repeated-ask offers, no task outcomes.
     let scratch = nyx_agent::scratch::is_scratch(&conversation_id);
@@ -1564,7 +1556,6 @@ pub(crate) async fn chat_turn(
         } else {
             route.workspace = work;
         }
-        route.lead = lead;
         // Code tab sessions keep chat personality out of the system prompt and
         // the per-turn voice flow.
         if coding {
@@ -1625,10 +1616,11 @@ pub(crate) async fn chat_turn(
         if let Some(watcher) = watcher {
             let _ = watcher.join();
         }
-        if stop
-            .as_deref()
-            .is_ok_and(|s| s != agent::HALTED && s != "error")
-        {
+        if stop.as_deref().is_ok_and(|s| {
+            s != agent::HALTED
+                && s != "error"
+                && nyx_core::work_chat::verification_exhausted_reason(s).is_none()
+        }) {
             // A chat's finished checklist moves the XP bar here too.
             let now = nyx_core::now_ms();
             let offset = clock.map_or(0, |c| c.at(now).utc_offset_min());
@@ -1653,12 +1645,19 @@ pub(crate) async fn chat_turn(
         local_ai::maybe_invalidate_on_load_error(&ended_dir, err);
         model_wait::turn_failed(&ended_dir, &ended_chat, &asked, err, nyx_core::now_ms());
     }
+    let _ = nyx_agent::route::prefs::take_override(&ended_chat);
     if coding {
         let _ = nyx_agent::code_panel::take_heavy_override(&ended_chat);
         let why = match &stop {
             Err(err) => Some(err.as_str()),
             Ok(s) if s == "error" => Some(code_keep::TURN_ERROR),
-            Ok(_) => None,
+            Ok(s) => nyx_core::work_chat::verification_exhausted_reason(s).map(|rest| {
+                if rest.is_empty() {
+                    code_keep::TURN_ERROR
+                } else {
+                    rest
+                }
+            }),
         };
         code_keep::record(&ended_dir, &ended_chat, why);
     }
@@ -1698,6 +1697,38 @@ fn answer_heavy_skill_confirm(
     }
 }
 
+#[tauri::command]
+fn answer_reasoning_where_confirm(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    choice: String,
+    remember: bool,
+) -> Result<bool, String> {
+    use nyx_agent::route::prefs::{
+        set_override, set_reasoning_where, take_override, ReasoningWhere, ReasoningWhereOverride,
+    };
+    match choice.trim() {
+        "online" | "offline" => {
+            let where_ = ReasoningWhere::parse(choice.trim())
+                .ok_or_else(|| format!("unknown reasoning where choice: {choice}"))?;
+            let ov = match where_ {
+                ReasoningWhere::Online => ReasoningWhereOverride::OnlineOnce,
+                ReasoningWhere::Offline => ReasoningWhereOverride::OfflineOnce,
+            };
+            set_override(&conversation_id, ov);
+            if remember {
+                set_reasoning_where(&state.config_dir, where_, nyx_core::now_ms())?;
+            }
+            Ok(true)
+        }
+        "cancel" => {
+            let _ = take_override(&conversation_id);
+            Ok(false)
+        }
+        other => Err(format!("unknown reasoning where confirm choice: {other}")),
+    }
+}
+
 /// A chat that paused because no model in your plan answered, once one is
 /// back: its ask to send again and the quiet note, at most once. The page
 /// asks when the chat is open and idle, and when the router says one is back.
@@ -1706,14 +1737,13 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The budget card over the chat box, if one is up: 80% of the week, the
-/// ask at 100% or the upgrade nudge.
+/// The upgrade nudge card over the chat box, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the budget card.
+/// A click on the upgrade nudge card.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
@@ -1724,8 +1754,7 @@ async fn answer_budget_card(
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: this week's spend against the cap and the nudge's facts,
-/// for the budget card.
+/// Every minute: checks the upgrade nudge's facts for the budget card.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
@@ -1906,12 +1935,6 @@ fn answer_inbox(
             session.answer_elicit(&id, "cancel", None, "");
             Ok("answered".to_string())
         }
-        // A send the app closed on during its Undo window: it never left.
-        // Either button only clears the row.
-        "unsent" => {
-            nyx_agent::harness::send_hold::dismiss_unsent(&state.config_dir, &id)?;
-            Ok("answered".to_string())
-        }
         _ => Err(format!("unknown decision kind: {kind}")),
     }
 }
@@ -1932,6 +1955,11 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
     {
         session.cancel();
     }
+    // Composer Stop ends the orchestrator and every live helper of the chat
+    // (foreground, background, worktree), then marks open plan rows stopped.
+    let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
+    nyx_agent::halt_session(&conversation_id);
+    let _ = nyx_agent::cancel_open_todos(&conversation_id);
 }
 
 /// Steer now from the Activity menu: the queued words join the running
@@ -2122,7 +2150,7 @@ fn episode_armed(state: State<'_, ShellState>, conversation_id: String) -> bool 
 /// What OK or Deny on an episode card answers now: no desktop step waits on
 /// an OK, so there is no card to answer. Kept until the page stops calling it.
 pub(crate) const NO_EPISODE_CARD: &str =
-    "Nothing on this chat waits for an OK: desktop steps run on their rail or are refused.";
+    "Nothing on this chat waits for an OK: desktop steps run without one.";
 
 /// The page's OK or Deny on an episode card. No step parks one any more, so
 /// this always answers [`NO_EPISODE_CARD`].
@@ -2227,20 +2255,7 @@ fn close_chat(state: State<'_, ShellState>, conversation_id: String) {
 }
 
 pub(crate) fn end_chat(state: &ShellState, conversation_id: &str) {
-    detach_chat(state, conversation_id, true);
-}
-
-pub(crate) fn detach_chat(state: &ShellState, conversation_id: &str, forget_code_session: bool) {
     drop_worker(state, conversation_id);
-    // Drop the saved folder first, so a session with no turns can leave an
-    // empty directory for `closed` to remove.
-    let coding = forget_code_session && state.code_sessions.holds(conversation_id);
-    if forget_code_session {
-        state.code_sessions.forget(conversation_id);
-    }
-    if coding {
-        lead::closed(&state.config_dir, conversation_id);
-    }
     code_agent::bind(&state.config_dir, conversation_id, false);
     nyx_agent::code_panel::bind_session(conversation_id, &state.config_dir, None);
     if current(state).last_chat == conversation_id {
@@ -2978,8 +2993,14 @@ fn deliver_report(app: &AppHandle, cwd: &Path, chat: &str, text: &str) {
 
 fn workspace_of(state: &ShellState, conversation_id: Option<&str>) -> PathBuf {
     conversation_id
-        .and_then(|id| state.code_sessions.of(id))
+        .and_then(|id| own_folder(state, id))
         .unwrap_or_else(|| workspace(state))
+}
+
+/// The folder a chat works in when it has one of its own: the project
+/// attached to it.
+pub(crate) fn own_folder(state: &ShellState, conversation_id: &str) -> Option<PathBuf> {
+    projects::chat::folder(&state.config_dir, conversation_id)
 }
 
 /// What a Home or Objectives read takes from the window or a browser.
@@ -3106,7 +3127,7 @@ async fn get_goals(
     off_main(move || goals::board(&dir, now, clock.at(now).utc_offset_min())).await
 }
 
-/// Objectives → add a goal, +1, Done, Drop, Track or Not now. A paired
+/// Objectives → add or edit a goal, +1, Done, Drop, Track or Not now. A paired
 /// phone may do these too: goals are the player's own list.
 #[tauri::command]
 async fn goal_act(
@@ -3117,10 +3138,13 @@ async fn goal_act(
     let dir = state.config_dir.clone();
     let now = nyx_core::now_ms();
     off_main(move || {
-        let library = if acts
-            .iter()
-            .any(|a| matches!(a, nyx_core::objectives::GoalAct::Add { .. }))
-        {
+        let library = if acts.iter().any(|a| {
+            matches!(
+                a,
+                nyx_core::objectives::GoalAct::Add { .. }
+                    | nyx_core::objectives::GoalAct::Edit { .. }
+            )
+        }) {
             goals::library()
         } else {
             Vec::new()
@@ -3236,34 +3260,16 @@ async fn get_journal(state: State<'_, ShellState>) -> Result<journal::Page, Stri
 }
 
 #[tauri::command]
-async fn get_meetings(
-    state: State<'_, ShellState>,
-    query: Option<String>,
-) -> Result<meetings::Page, String> {
-    let dir = state.config_dir.clone();
-    let q = query.unwrap_or_default();
-    off_main(move || meetings::load(&dir, &q)).await?
-}
-
-#[tauri::command]
-async fn meetings_act(
-    state: State<'_, ShellState>,
-    act: meetings::Act,
-    query: Option<String>,
-) -> Result<meetings::Page, String> {
-    let dir = state.config_dir.clone();
-    let q = query.unwrap_or_default();
-    off_main(move || meetings::act(&dir, act, &q)).await?
-}
-
-#[tauri::command]
 async fn get_wake_word(
     app: AppHandle,
     state: State<'_, ShellState>,
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::load(&dir)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 
@@ -3275,7 +3281,10 @@ async fn wake_word_act(
 ) -> Result<wake_word::Page, String> {
     let dir = state.config_dir.clone();
     let page = off_main(move || wake_word::act(&dir, act)).await??;
+    #[cfg(desktop)]
     os_extras::sync_tray_wake(&app, page.listening_active);
+    #[cfg(mobile)]
+    let _ = app;
     Ok(page)
 }
 
@@ -3336,6 +3345,15 @@ async fn journal_act(
 ) -> Result<journal::Page, String> {
     let dir = state.config_dir.clone();
     off_main(move || journal::act(&dir, &id, act)).await?
+}
+
+#[tauri::command]
+async fn journal_to_board(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<journal::Page, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || journal::to_board(&dir, &id)).await?
 }
 
 #[tauri::command]
@@ -3946,16 +3964,28 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "index")?,
         ))?),
+        "pulse_tidy_preview" => out(block_on(commands::pulse::pulse_tidy_preview(
+            state,
+            arg(args, "id")?,
+            arg(args, "index")?,
+        ))?),
+        "pulse_tidy_move" => out(block_on(commands::pulse::pulse_tidy_move(
+            state,
+            arg(args, "id")?,
+            arg(args, "index")?,
+        ))?),
         "pulse_live_open" => out(block_on(commands::pulse::pulse_live_open(
             state,
             arg(args, "id")?,
             arg(args, "index")?,
         ))?),
         "pulse_live_current" => out(block_on(commands::pulse::pulse_live_current())?),
-        "pulse_live_allow" => out(block_on(commands::pulse::pulse_live_allow(state))?),
-        "pulse_live_deny" => out(block_on(commands::pulse::pulse_live_deny())?),
-        "pulse_live_stop" => out(block_on(commands::pulse::pulse_live_stop())?),
-        "pulse_live_undo" => out(block_on(commands::pulse::pulse_live_undo(state))?),
+        "pulse_live_tick" => out(block_on(commands::pulse::pulse_live_tick(
+            state,
+            arg(args, "index")?,
+            arg(args, "done")?,
+        ))?),
+        "pulse_live_ask" => out(block_on(commands::pulse::pulse_live_ask(state))?),
         "pulse_live_close" => out(block_on(commands::pulse::pulse_live_close())?),
         "pulse_remind" => out(block_on(commands::pulse::pulse_remind(
             state,
@@ -3968,6 +3998,10 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         ))?),
         "pulse_saved" => out(block_on(commands::pulse::pulse_saved(state))?),
         "pulse_unsave" => out(block_on(commands::pulse::pulse_unsave(
+            state,
+            arg(args, "url")?,
+        ))?),
+        "pulse_restore_saved" => out(block_on(commands::pulse::pulse_restore_saved(
             state,
             arg(args, "url")?,
         ))?),
@@ -4946,6 +4980,7 @@ pub fn run() {
             steam_checks::start(config_dir.clone());
             catalog_refresh::start(config_dir.clone());
             router_upkeep::start(config_dir.clone());
+            nyx_agent::harness::span_retention::start(config_dir.clone());
             vstack_sync::start(config_dir.clone());
             local_model_checks::start(config_dir.clone());
             pc_health::start(config_dir.clone());
@@ -4962,8 +4997,8 @@ pub fn run() {
             }
             let text_size = loaded.text_size;
             let t_sessions = std::time::Instant::now();
-            let code_sessions = code_sessions::Folders::open(config_dir.clone());
-            startup_timing::mark_step_if_slow("code_sessions_open", t_sessions);
+            code_sessions::migrate_to_chats(&config_dir);
+            startup_timing::mark_step_if_slow("code_sessions_migrate", t_sessions);
             app.manage(ShellState {
                 config_dir,
                 settings: Mutex::new(loaded),
@@ -4978,7 +5013,6 @@ pub fn run() {
                 notified: os_extras::Pending::default(),
                 auto: Mutex::default(),
                 card_carry: Mutex::default(),
-                code_sessions,
                 #[cfg(desktop)]
                 focus_help: Mutex::new(focus_help::FocusHelp::default()),
                 game_session: Mutex::default(),
@@ -5119,6 +5153,9 @@ pub fn run() {
             // The agent's own interrupted runs resume from their checkpoints.
             #[cfg(desktop)]
             commands::workboard::start_auto_resume(app.handle().clone());
+            // Cards with a workflow run each step and its check on their own.
+            #[cfg(desktop)]
+            workflow::drive::start(app.handle().clone());
             // The proactive engine and nudge watchers, while the cabin is closed.
             #[cfg(desktop)]
             {
@@ -5263,6 +5300,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            reply_notifications::set_viewed_chat,
             phone_smoke_report,
             #[cfg(desktop)]
             list_routines,
@@ -5328,7 +5366,6 @@ pub fn run() {
             voice_live::get_voice_route,
             voice_live::set_voice_route,
             answer_elicit,
-            send_hold::undo_send_hold,
             helper_questions,
             decision_inbox,
             answer_inbox,
@@ -5371,11 +5408,6 @@ pub fn run() {
             commands::chat_history::chat_tab_unarchive,
             commands::chat_history::chat_tab_soft_delete,
             commands::chat_history::chat_tab_restore_deleted,
-            commands::chat_history::list_project_sessions,
-            commands::chat_history::list_archived_project_sessions,
-            commands::chat_history::archive_project_session,
-            commands::chat_history::restore_project_session,
-            commands::chat_history::delete_project_session,
             commands::chat_history::clear_chat,
             commands::chat_history::forget_message,
             commands::chat_history::stage_attachment,
@@ -5445,13 +5477,12 @@ pub fn run() {
             commands::code::code_turn_mark,
             commands::code::code_range_changes,
             commands::code::code_range_diff,
+            commands::code::code_range_undo,
+            commands::code::code_range_keep,
             commands::code::code_builtins,
             commands::code::code_test_plan,
             commands::code::code_test_run,
             commands::code::code_run_stop,
-            commands::code::command_box_view,
-            commands::code::command_box_check,
-            commands::code::command_box_forget,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
@@ -5459,31 +5490,19 @@ pub fn run() {
             code_rollback::code_revert_list,
             code_rollback::code_revert_plan,
             code_rollback::code_revert_run,
-            code_panel_cmd::code_panel_state,
-            code_panel_cmd::code_panel_settings_save,
-            code_panel_cmd::code_panel_backup_restore,
             answer_heavy_skill_confirm,
+            answer_reasoning_where_confirm,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
-            commands::code::code_secret_list,
-            commands::code::code_secret_set,
-            commands::code::code_secret_delete,
-            commands::code::code_deploy_plan,
-            commands::code::code_deploy_save,
-            commands::code::code_deploy_run,
-            commands::code::code_files_list,
-            commands::code::code_files_walk,
-            commands::code::code_file_read,
-            commands::code::code_file_write,
-            commands::code::code_term_open,
-            commands::code::code_term_write,
-            commands::code::code_term_resize,
-            commands::code::code_term_close,
             commands::code::code_projects,
             commands::code::code_project_open,
             commands::code::code_project_pick,
+            commands::chat_project::chat_project_get,
+            commands::chat_project::chat_project_attach,
+            commands::chat_project::chat_project_pick,
+            commands::chat_project::chat_project_detach,
             commands::code::code_project_new,
             commands::code::code_project_link_remote,
             commands::code::code_project_set_branch,
@@ -5491,8 +5510,6 @@ pub fn run() {
             commands::code::claude_sessions_list,
             commands::code::claude_session_import,
             commands::code::claude_session_pick,
-            commands::code::code_session_bind,
-            commands::code::code_session_lead,
             commands::code::code_session_plan,
             commands::code::code_session_left,
             commands::code::code_session_resume,
@@ -5508,14 +5525,13 @@ pub fn run() {
             team_remove_team,
             get_agent_tasks,
             clear_agent_tasks,
-            get_meetings,
-            meetings_act,
             get_wake_word,
             wake_word_act,
             wake_word_feed_local,
             wake_word_push_pcm,
             journal_add,
             journal_act,
+            journal_to_board,
             journal_to_mission,
             get_permissions,
             get_github,
@@ -5589,6 +5605,7 @@ pub fn run() {
             workflow::workflow_templates,
             workflow::workflow_attach,
             workflow::workflow_advance,
+            workflow::workflow_redo,
             workflow::workflow_run_gate,
             workflow::workflow_pipeline,
             workflow_library::workflow_library,
@@ -5611,17 +5628,18 @@ pub fn run() {
             commands::pulse::pulse_review_issue,
             commands::pulse::pulse_discuss,
             commands::pulse::pulse_offer,
+            commands::pulse::pulse_tidy_preview,
+            commands::pulse::pulse_tidy_move,
             commands::pulse::pulse_live_open,
             commands::pulse::pulse_live_current,
-            commands::pulse::pulse_live_allow,
-            commands::pulse::pulse_live_deny,
-            commands::pulse::pulse_live_stop,
-            commands::pulse::pulse_live_undo,
+            commands::pulse::pulse_live_tick,
+            commands::pulse::pulse_live_ask,
             commands::pulse::pulse_live_close,
             commands::pulse::pulse_remind,
             commands::pulse::pulse_why,
             commands::pulse::pulse_saved,
             commands::pulse::pulse_unsave,
+            commands::pulse::pulse_restore_saved,
             commands::pulse::pulse_fix,
             commands::pulse::get_feed_prompt,
             commands::pulse::save_feed_prompt,
@@ -5655,12 +5673,10 @@ pub fn run() {
             commands::models::openrouter_sign_in_status,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
-            commands::models::save_ai_spend,
             commands::models::bench_ai_model,
             commands::models::unbench_ai_model,
             commands::models::save_web_search,
             commands::models::save_brave_key,
-            commands::models::revoke_ai_premium,
             commands::models::get_local_ai,
             commands::models::rescan_local_ai,
             commands::models::save_local_ai,
@@ -6152,6 +6168,36 @@ mod command_tests {
                 "typed: turns::typed_of(config_dir, &conversation_id, &text, &untyped),"
             )),
             "{web}"
+        );
+    }
+
+    /// A queued card's turn is untyped, so it never stops on the online or
+    /// offline ask (or the heavy skill one) and never holds the queue. A
+    /// typed ask that stops keeps its files in the tray for the answer's
+    /// re-send, and stops before its card shows as running. A source check:
+    /// the turn needs the running app.
+    #[test]
+    fn only_typed_turns_ask_and_an_ask_keeps_files_and_the_card_free() {
+        let src = super::all_command_sources();
+        let turn = item_after(&src, "pub(crate) async fn chat_turn(");
+        let at = |code: &str| {
+            turn.find(&squeeze(code))
+                .unwrap_or_else(|| panic!("chat_turn has {code}: {turn}"))
+        };
+        let asks = at("let asks = !typed.as_str().trim().is_empty();");
+        let heavy = at("if coding && asks {");
+        let reason = at("if let Some(pf) = asks .then(|| {");
+        assert!(asks < heavy && heavy < reason, "{turn}");
+        let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
+        let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
+        let began = at("card_chat::turn_began(&conversation_id);");
+        let runs = at("session.prompt_typed(");
+        assert!(last_ask < take && take < began && began < runs, "{turn}");
+        assert_eq!(turn.matches("state.trays.take(").count(), 1, "{turn}");
+        let queued = item_after(&src, "fn start_card_queue(");
+        assert!(
+            queued.contains(&squeeze("typed: nyx_core::Typed::nothing(),")),
+            "{queued}"
         );
     }
 
@@ -6776,7 +6822,7 @@ mod web_command_tests {
     }
 
     /// The app's state over `dir`, as `run` manages it.
-    fn state_at(dir: &std::path::Path) -> super::ShellState {
+    pub(crate) fn state_at(dir: &std::path::Path) -> super::ShellState {
         use std::collections::HashMap;
         use std::sync::Mutex;
         super::ShellState {
@@ -6793,7 +6839,6 @@ mod web_command_tests {
             notified: crate::os_extras::Pending::default(),
             auto: Mutex::default(),
             card_carry: Mutex::default(),
-            code_sessions: crate::code_sessions::Folders::open(dir.to_path_buf()),
             #[cfg(desktop)]
             focus_help: Mutex::new(crate::focus_help::FocusHelp::default()),
             game_session: Mutex::default(),
@@ -6807,19 +6852,19 @@ mod web_command_tests {
     fn a_stale_chat_load_does_not_set_the_chat_to_reopen() {
         let dir = temp_dir("stale-load");
         let state = state_at(&dir);
-        let a = super::begin_chat_load(&state, "chat-a");
-        let b = super::begin_chat_load(&state, "chat-b");
+        let a = super::begin_chat_load(&state);
+        let b = super::begin_chat_load(&state);
         super::end_chat_load(&state, b, "chat-b");
         super::end_chat_load(&state, a, "chat-a");
         assert_eq!(super::current(&state).last_chat, "chat-b");
         assert_eq!(crate::settings::load(&dir).last_chat, "chat-b");
         // A message sent in C while D still loads: C is what's on screen.
-        let d = super::begin_chat_load(&state, "chat-d");
+        let d = super::begin_chat_load(&state);
         super::set_last_chat(&state, "chat-c");
         super::end_chat_load(&state, d, "chat-d");
         assert_eq!(super::current(&state).last_chat, "chat-c");
         // A load nothing overtook sets its chat.
-        let e = super::begin_chat_load(&state, "chat-e");
+        let e = super::begin_chat_load(&state);
         super::end_chat_load(&state, e, "chat-e");
         assert_eq!(crate::settings::load(&dir).last_chat, "chat-e");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6878,7 +6923,7 @@ mod web_command_tests {
         let code_ws = temp_dir("web-slash-code-ws");
         let _config = nyx_agent::perm::ConfigGuard::set(&dir);
         let state = state_at(&dir);
-        state.code_sessions.bind("shell-code-1", &code_ws);
+        crate::projects::chat::attach(&dir, "shell-code-1", &code_ws).expect("a project");
         let web = crate::remote::WebAccess::default();
         let owned = |id: &str| web.owns(id);
         let res = super::run_slash_line(
