@@ -11923,6 +11923,29 @@ fieldset.channel label {
   box-sizing: border-box;
 }
 
+.mods.page-shell > .empty {
+  margin: 0;
+  padding: 24px 16px;
+  border: 1px dashed color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+:root[data-theme="light"] .mods.page-shell > .empty {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .mods.page-shell > .empty {
+    border-color: var(--border);
+  }
+}
+
+.playbooks > .note .wb-section-meta {
+  display: block;
+  margin-top: 8px;
+}
+
 .skills.page-shell pre,
 .connectors.page-shell pre,
 .marketplace.page-shell pre,
@@ -14304,7 +14327,7 @@ fieldset.channel label {
   }
 
   .agents-toolbar button {
-    flex: 1 1 auto;
+    flex: 0 0 auto;
   }
 
   .agents.page-shell .card.agent {
