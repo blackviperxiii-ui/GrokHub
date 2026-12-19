@@ -284,7 +284,14 @@ fn advance_restarts_a_failed_step_with_no_attempts() {
     record(&mut cards, "w1", 0, pass(GateKind::Reviewer), NOW).unwrap();
     for n in 0..3 {
         let at = NOW + n * 10_000_000;
-        record(&mut cards, "w1", 1, fail(GateKind::Command, "red"), at).unwrap();
+        record(
+            &mut cards,
+            "w1",
+            1,
+            fail(GateKind::Command, &format!("red {n}")),
+            at,
+        )
+        .unwrap();
     }
     assert_eq!(cards[0].status, BoardStatus::Blocked);
     assert_eq!(advance(&mut cards, "w1", NOW + 50_000_000), Ok(1));

@@ -1379,8 +1379,8 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
             .map(|(_, p)| p.clone())
     };
     pick(true, true)
-        .or_else(|| pick(true, false))
         .or_else(|| pick(false, true))
+        .or_else(|| pick(true, false))
         .or_else(|| pick(false, false))
 }
 
