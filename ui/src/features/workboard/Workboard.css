@@ -300,7 +300,7 @@
 }
 
 .workboard.page-shell .workboard-add input {
-  flex: 1 1 13rem;
+  flex: 1 1 10rem;
   min-width: 0;
   border-color: color-mix(in srgb, var(--border) 80%, transparent);
   transition:
