@@ -2105,7 +2105,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .skills .skill-edit,
 .skills .skill-preview {
-  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - 1px));
+  border-radius: var(--radius-md);
   border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
   background: var(--raised);
   padding: var(--space-12);
