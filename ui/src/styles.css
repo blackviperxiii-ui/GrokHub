@@ -8290,6 +8290,28 @@ button.primary:not(.quick-chip) {
   z-index: 30;
 }
 
+.tab-menu-heading {
+  margin: 0;
+  padding: 8px 12px 4px;
+  font-size: var(--font-caption);
+  font-weight: 600;
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.tab-menu-heading:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.tab-menu-empty {
+  margin: 0;
+  padding: 4px 12px 8px;
+  font-size: var(--font-body);
+  color: var(--muted);
+}
+
 /* A Live offer's checklist dialog (ActionMode::Live). */
 .live-window .live-summary {
   margin: 0;
