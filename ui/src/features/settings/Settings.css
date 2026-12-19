@@ -2312,6 +2312,22 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   align-self: flex-start;
 }
 
+.settings-page.page-shell .settings .permissions form.labs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.settings-page.page-shell .settings .permissions form.labs-row > label {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.settings-page.page-shell .settings .permissions form.labs-row .chip {
+  min-height: 36px;
+}
+
 .settings-page.page-shell .settings .permissions .empty {
   margin: 0;
   padding: var(--space-16);
@@ -2359,12 +2375,14 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   margin: 0;
 }
 
-:root[data-theme="light"] .settings-page.page-shell .persona-cards > .card {
+:root[data-theme="light"] .settings-page.page-shell .persona-cards > .card,
+:root[data-theme="light"] .settings-page.page-shell .ai-models .card {
   border-color: var(--border);
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .settings-page.page-shell .persona-cards > .card {
+  :root:not([data-theme]) .settings-page.page-shell .persona-cards > .card,
+  :root:not([data-theme]) .settings-page.page-shell .ai-models .card {
     border-color: var(--border);
   }
 }

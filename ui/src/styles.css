@@ -1592,7 +1592,7 @@ span.profile-avatar {
 .palette ul {
   list-style: none;
   margin: 0;
-  padding: 0 0 8px;
+  padding: 0 0 16px;
   max-height: 50vh;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1600,19 +1600,8 @@ span.profile-avatar {
   scrollbar-width: thin;
   scroll-padding-block: 8px;
   position: relative;
-  border-bottom: 1px solid color-mix(in srgb, var(--red-dim) 34%, transparent);
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
-}
-
-:root[data-theme="light"] .palette ul {
-  border-bottom-color: var(--border);
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .palette ul {
-    border-bottom-color: var(--border);
-  }
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
 }
 
 .palette li {
