@@ -308,6 +308,12 @@
     background-color var(--t-fast) var(--ease-out);
 }
 
+@media (max-width: 600px) {
+  .workboard.page-shell .workboard-add input {
+    flex: 1 1 45%;
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .workboard.page-shell .workboard-add input:hover:not(:focus-visible):not(:disabled) {
     border-color: color-mix(in srgb, var(--muted) 48%, var(--border));

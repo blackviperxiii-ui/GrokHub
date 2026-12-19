@@ -7376,6 +7376,7 @@ button.primary:not(.quick-chip) {
 .library-detail {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 8px;
   align-self: start;
 }
@@ -7403,6 +7404,10 @@ button.primary:not(.quick-chip) {
   margin-top: 8px;
   padding-top: 12px;
   border-top: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+}
+
+.game-companion > button {
+  align-self: flex-start;
 }
 
 :root[data-theme="light"] .game-companion {
