@@ -275,7 +275,11 @@ export function ConnectorAdd({
                 )}
               </li>
             ))}
-            {rows !== null && shown.length === 0 && <li className="note">No connector matches.</li>}
+            {rows !== null && shown.length === 0 && (
+              <li className="note">
+                {query.trim() ? "No connector matches." : "No connectors in the catalog yet."}
+              </li>
+            )}
           </ul>
         </div>
       ) : (

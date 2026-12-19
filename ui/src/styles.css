@@ -12429,6 +12429,11 @@ fieldset.channel label {
   box-shadow: var(--elev-1);
 }
 
+.home-tile.objective-tile .home-go > :is(.xp-bar, .xp-line) {
+  margin-top: auto;
+  padding-top: 8px;
+}
+
 .home.page-shell .home-glance button {
   border-color: color-mix(in srgb, var(--red-dim) 45%, var(--border));
   background: var(--panel);
