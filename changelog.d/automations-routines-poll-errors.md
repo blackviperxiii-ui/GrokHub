@@ -1,0 +1,1 @@
+- Automations: Routines stops checking for updates while the tab or window is hidden, errors read as plain sentences, a failed list refresh no longer hides a finished run's reply, and Pause, Edit and Remove can't be pressed twice.

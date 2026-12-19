@@ -19,6 +19,7 @@ import {
   type SuggestedTile,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
@@ -95,12 +96,14 @@ export function Automations({
   const [keepRunning, setKeepRunning] = useState<boolean | null>(null);
   const [keepBusy, setKeepBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  /** Row id whose Save, Pause/Resume or Remove is in flight. */
+  const [pending, setPending] = useState<string | null>(null);
 
   function reloadAutomations() {
     setNote(null);
     listAutomations().then(
       (got) => setRows(got),
-      (err) => setNote(String(err)),
+      (err) => setNote(errorText(err)),
     );
   }
 
@@ -112,7 +115,7 @@ export function Automations({
         if (!stale) setRows(got);
       },
       (err) => {
-        if (!stale) setNote(String(err));
+        if (!stale) setNote(errorText(err));
       },
     );
     return () => {
@@ -172,7 +175,7 @@ export function Automations({
           if (!dropped) setRows(got);
         },
         (err) => {
-          if (!dropped) setNote(String(err));
+          if (!dropped) setNote(errorText(err));
         },
       );
     }).then(
@@ -190,22 +193,31 @@ export function Automations({
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
-    if (!editing) return;
+    if (!editing || pending !== null) return;
+    const text = editing.text.trim();
+    if (!text) return;
+    setPending(editing.id);
     try {
-      setRows(await editAutomation(editing.id, editing.text.trim()));
+      setRows(await editAutomation(editing.id, text));
       setEditing(null);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
+    } finally {
+      setPending(null);
     }
   }
 
-  async function act(step: () => Promise<AutomationRow[]>) {
+  async function act(id: string, step: () => Promise<AutomationRow[]>) {
+    if (pending !== null) return;
+    setPending(id);
     try {
       setRows(await step());
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
+    } finally {
+      setPending(null);
     }
   }
 
@@ -219,7 +231,7 @@ export function Automations({
       setDraft("");
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setSubmitting(false);
     }
@@ -231,7 +243,7 @@ export function Automations({
       setRows(await addSuggestedAutomation(seed));
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setAdding(null);
     }
@@ -256,7 +268,7 @@ export function Automations({
       setSlotValues({});
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setAdding(null);
     }
@@ -270,10 +282,18 @@ export function Automations({
       const result = await runAutomation(id);
       setResults((now) => ({ ...now, [id]: resultLine(result) }));
       onFinished?.({ id, name, ok: !result.error, text: resultLine(result) });
+    } catch (err) {
+      const text = errorText(err);
+      setResults((now) => ({ ...now, [id]: text }));
+      onFinished?.({ id, name, ok: false, text });
+      setRunning(null);
+      return;
+    }
+    // A failed refresh keeps the run's reply and doesn't report the run again.
+    try {
       setRows(await listAutomations());
     } catch (err) {
-      setResults((now) => ({ ...now, [id]: String(err) }));
-      onFinished?.({ id, name, ok: false, text: String(err) });
+      setNote(errorText(err));
     } finally {
       setRunning(null);
     }
@@ -285,7 +305,7 @@ export function Automations({
       setKeepRunning(await setAutomationsService(next));
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setKeepBusy(false);
     }
@@ -404,8 +424,12 @@ export function Automations({
                       value={editing.text}
                       onChange={(e) => setEditing({ id: row.id, text: e.target.value })}
                     />
-                    <button type="submit" className="primary" disabled={!editing.text.trim()}>
-                      Save
+                    <button
+                      type="submit"
+                      className="primary"
+                      disabled={pending !== null || !editing.text.trim()}
+                    >
+                      {pending === row.id ? "Saving…" : "Save"}
                     </button>
                     <button type="button" className="quiet" onClick={() => setEditing(null)}>
                       Cancel
@@ -417,9 +441,10 @@ export function Automations({
                     question={`Remove ${row.name}?`}
                     detail="It won't run again."
                     action="Remove"
+                    busy={pending !== null}
                     onConfirm={() => {
                       setAsking(null);
-                      void act(() => removeAutomation(row.id));
+                      void act(row.id, () => removeAutomation(row.id));
                     }}
                     onCancel={() => setAsking(null)}
                   />
@@ -435,7 +460,8 @@ export function Automations({
                     <button
                       type="button"
                       className="quiet"
-                      onClick={() => void act(() => setAutomationEnabled(row.id, !row.enabled))}
+                      disabled={pending !== null}
+                      onClick={() => void act(row.id, () => setAutomationEnabled(row.id, !row.enabled))}
                     >
                       {row.enabled ? "Pause" : "Resume"}
                     </button>
@@ -443,7 +469,7 @@ export function Automations({
                       <button
                         type="button"
                         className="quiet"
-                        disabled={editing?.id === row.id}
+                        disabled={pending !== null || editing?.id === row.id}
                         onClick={() => setEditing({ id: row.id, text: row.describe ?? "" })}
                       >
                         Edit
@@ -452,6 +478,7 @@ export function Automations({
                     <button
                       type="button"
                       className="quiet auto-remove-btn"
+                      disabled={pending !== null}
                       onClick={() => setAsking(row.id)}
                     >
                       Remove…
@@ -463,7 +490,7 @@ export function Automations({
           })}
         </ul>
       </section>
-      <Routines />
+      <Routines active={active} />
       {blueprints.length > 0 && (
         <section className="blueprints auto-section" aria-label="Blueprints">
           <div className="auto-section-head">

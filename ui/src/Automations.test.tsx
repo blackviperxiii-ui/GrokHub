@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
@@ -391,6 +391,94 @@ describe("Automations", () => {
       ["auto-1", "summarize my inbox"],
       ["auto-1", "summarize my inbox"],
     ]);
+  });
+});
+
+describe("Automations errors and busy guards", () => {
+  beforeEach(() => {
+    for (const fn of [
+      api.listAutomations,
+      api.runAutomation,
+      api.editAutomation,
+      api.setAutomationEnabled,
+      api.removeAutomation,
+    ])
+      fn.mockReset();
+    api.listSuggestedAutomations.mockReset().mockResolvedValue([]);
+    api.listAutomationBlueprints.mockReset().mockResolvedValue([]);
+    api.getAutomationsService.mockReset().mockRejectedValue("unknown command");
+    ranHandlers.length = 0;
+  });
+
+  it("keeps a finished run's reply and tells chat once when the list refresh fails", async () => {
+    api.listAutomations
+      .mockResolvedValueOnce([row({})])
+      .mockRejectedValueOnce(new Error("automations.json is locked"));
+    api.runAutomation.mockResolvedValue({ text: "3 new mails.", error: "", stop: "end_turn" });
+    const onFinished = vi.fn();
+    render(<Automations onFinished={onFinished} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("automations.json is locked");
+    expect(screen.getByText("3 new mails.")).toBeInTheDocument();
+    expect(onFinished.mock.calls).toEqual([
+      [{ id: "auto-1", name: "summarize my inbox", ok: true, text: "3 new mails." }],
+    ]);
+    expect(screen.getByRole("button", { name: "Run now" })).toBeEnabled();
+  });
+
+  it("shows a thrown error as a plain sentence, not Error: or [object Object]", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    api.runAutomation.mockRejectedValue(new Error("The chat worker stopped."));
+    api.setAutomationEnabled.mockRejectedValue({ code: 7 });
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Run now" }));
+    const card = within(screen.getByRole("listitem", { name: "summarize my inbox" }));
+    expect(await card.findByText("The chat worker stopped.")).toBeInTheDocument();
+    expect(screen.queryByText(/Error: The chat worker stopped/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Something went wrong. Please try again.");
+  });
+
+  it("disables Pause, Edit and Remove while one of them is in flight", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    let finish: (rows: AutomationRow[]) => void = () => {};
+    api.setAutomationEnabled.mockImplementation(
+      () => new Promise<AutomationRow[]>((resolve) => (finish = resolve)),
+    );
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove…" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(api.setAutomationEnabled).toHaveBeenCalledTimes(1);
+    await act(async () => finish([row({ enabled: false })]));
+    expect(await screen.findByRole("button", { name: "Resume" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Remove…" })).toBeEnabled();
+  });
+
+  it("does not save blank words and saves once while a save is in flight", async () => {
+    api.listAutomations.mockResolvedValue([row({})]);
+    let finish: (rows: AutomationRow[]) => void = () => {};
+    api.editAutomation.mockImplementation(
+      () => new Promise<AutomationRow[]>((resolve) => (finish = resolve)),
+    );
+    render(<Automations />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const box = screen.getByRole("textbox", { name: "Edit summarize my inbox" });
+    await userEvent.clear(box);
+    await userEvent.type(box, "   ");
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    expect(api.editAutomation).not.toHaveBeenCalled();
+
+    await userEvent.clear(box);
+    await userEvent.type(box, "every day at 8am summarize my inbox");
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    fireEvent.submit(box.closest("form") as HTMLFormElement);
+    expect(api.editAutomation).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await act(async () => finish([row({ summary: "daily at 08:00" })]));
+    expect(await screen.findByText("daily at 08:00")).toBeInTheDocument();
   });
 });
 

@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunResult } from "./api";
 import type { RoutineRow } from "./routinesApi";
 
@@ -177,6 +177,68 @@ describe("Routines", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("routines folder unreadable");
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("listitem", { name: "greet" })).toBeVisible();
+  });
+});
+
+describe("polling and errors", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+  });
+
+  function setVisibility(state: "visible" | "hidden") {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  it("loads and polls only while the tab is active and the window is visible", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const view = render(<Routines active={false} />);
+    await act(async () => vi.advanceTimersByTime(120_000));
+    expect(api.listRoutines).not.toHaveBeenCalled();
+
+    view.rerender(<Routines active />);
+    expect(await screen.findByRole("listitem", { name: "greet" })).toBeInTheDocument();
+    expect(api.listRoutines).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(api.listRoutines).toHaveBeenCalledTimes(2);
+
+    act(() => setVisibility("hidden"));
+    await act(async () => vi.advanceTimersByTime(180_000));
+    expect(api.listRoutines).toHaveBeenCalledTimes(2);
+    act(() => setVisibility("visible"));
+    expect(api.listRoutines).toHaveBeenCalledTimes(3);
+
+    view.rerender(<Routines active={false} />);
+    await act(async () => vi.advanceTimersByTime(180_000));
+    expect(api.listRoutines).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps a run's report when the list refresh after it fails", async () => {
+    api.runRoutineNow.mockResolvedValue({ text: "say: hi\n\nhi", error: "", stop: "routine" });
+    api.listRoutines.mockResolvedValueOnce([row()]).mockRejectedValueOnce(new Error("routines folder busy"));
+    const user = userEvent.setup();
+    render(<Routines />);
+    const card = within(await screen.findByRole("listitem", { name: "greet" }));
+    await user.click(card.getByRole("button", { name: "Run now" }));
+    expect(await card.findByText("routines folder busy")).toBeInTheDocument();
+    expect(card.getByText(/say: hi/)).toBeInTheDocument();
+    expect(card.getByRole("button", { name: "Run now" })).toBeEnabled();
+  });
+
+  it("shows a failed run and a failed load as plain sentences", async () => {
+    api.runRoutineNow.mockRejectedValue(new Error("step say failed"));
+    const user = userEvent.setup();
+    const view = render(<Routines />);
+    const card = within(await screen.findByRole("listitem", { name: "greet" }));
+    await user.click(card.getByRole("button", { name: "Run now" }));
+    expect(await card.findByText("step say failed")).toBeInTheDocument();
+    expect(screen.queryByText(/Error: step say failed/)).toBeNull();
+    view.unmount();
+
+    api.listRoutines.mockRejectedValueOnce(new Error("routines folder unreadable"));
+    render(<Routines />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^routines folder unreadable$/);
   });
 });
 

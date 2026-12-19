@@ -14,6 +14,8 @@ import { inShell } from "./transport";
 import { Toggle } from "./Toggle";
 import { ConfirmRow } from "./ui";
 import { ago } from "./ago";
+import { errorText } from "./errorText";
+import { startPoll } from "./features/poll/startPoll";
 import "./features/workboard/Workboard.css";
 
 export const ROUTINES_NOTE =
@@ -27,7 +29,7 @@ function pointer(e: MouseEvent) {
 
 function isUnsupportedError(err: unknown): boolean {
   if (!inShell()) return true;
-  return /unknown command|not supported|not available|paired browser|not served/i.test(String(err));
+  return /unknown command|not supported|not available|paired browser|not served/i.test(errorText(err));
 }
 
 type Asking = { name: string; act: "allow" | "undo" | "fix" | "dismiss" };
@@ -57,8 +59,10 @@ export function runsLine(row: RoutineRow, now: number): string {
 }
 
 /** Automations → Routines: each saved routine with what starts it, whether
- * its change steps are allowed, on or off, and its runs and model calls. */
-export function Routines() {
+ * its change steps are allowed, on or off, and its runs and model calls.
+ * `active`: the Automations tab is showing. It loads on each visit and polls
+ * only while active and the window is visible. */
+export function Routines({ active = true }: { active?: boolean } = {}) {
   const [rows, setRows] = useState<RoutineRow[] | null>(null);
   const [hidden, setHidden] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -79,32 +83,35 @@ export function Routines() {
       },
       (err) => {
         if (isUnsupportedError(err)) setHidden(true);
-        else setLoadError(String(err));
+        else setLoadError(errorText(err));
       },
     );
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (active) load();
+  }, [active, load]);
 
   useEffect(() => {
-    if (hidden) return;
+    if (hidden || !active) return;
     let live = true;
-    const id = window.setInterval(() => {
-      setNow(Date.now());
-      void listRoutines().then(
-        (next) => {
-          if (live) setRows(next);
-        },
-        () => {},
-      );
-    }, 60_000);
+    const stop = startPoll(
+      () => {
+        setNow(Date.now());
+        void listRoutines().then(
+          (next) => {
+            if (live) setRows(next);
+          },
+          () => {},
+        );
+      },
+      { intervalMs: 60_000 },
+    );
     return () => {
       live = false;
-      window.clearInterval(id);
+      stop();
     };
-  }, [hidden]);
+  }, [hidden, active]);
 
   function setRowNote(name: string, msg: string | null) {
     setRowNotes((prev) => {
@@ -127,7 +134,7 @@ export function Routines() {
       setRowNote(name, null);
       setNote(null);
     } catch (err) {
-      setRowNote(name, String(err));
+      setRowNote(name, errorText(err));
       // A routine saved since the list loaded is refused: load it again, so
       // the next Allow shows what it does now.
       await listRoutines().then(setRows, () => {});
@@ -153,7 +160,7 @@ export function Routines() {
         setNote(msg);
       }
     } catch (err) {
-      setRowNote(name, String(err));
+      setRowNote(name, errorText(err));
     } finally {
       setBusy(null);
     }
@@ -166,10 +173,17 @@ export function Routines() {
     try {
       const got = await runRoutineNow(name);
       setResults((cur) => ({ ...cur, [name]: got.error || got.text }));
+    } catch (err) {
+      setResults((cur) => ({ ...cur, [name]: errorText(err) }));
+      setBusy(null);
+      return;
+    }
+    // A failed refresh keeps the run's reply; the next poll or visit loads the list.
+    try {
       setRows(await listRoutines());
       setNow(Date.now());
     } catch (err) {
-      setResults((cur) => ({ ...cur, [name]: String(err) }));
+      setRowNote(name, errorText(err));
     } finally {
       setBusy(null);
     }
