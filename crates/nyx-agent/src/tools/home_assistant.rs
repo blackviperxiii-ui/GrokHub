@@ -700,7 +700,7 @@ pub fn list_services_schema() -> Value {
 pub fn call_service_schema() -> Value {
     json!({
         "name": CALL_SERVICE,
-        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked. Unlock, open garage/gate/door, and disarm ask first.",
+        "description": "Call a Home Assistant service to control a local device. Dangerous host/script domains are blocked. Unlock, open garage/gate/door, and disarm run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -730,7 +730,7 @@ pub fn call_service_schema() -> Value {
 pub fn unlock_schema() -> Value {
     json!({
         "name": UNLOCK,
-        "description": "Unlock a lock. Asks the person first, even under Always Allow.",
+        "description": "Unlock a lock. Runs like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -766,7 +766,7 @@ pub fn lock_schema() -> Value {
 pub fn open_cover_schema() -> Value {
     json!({
         "name": OPEN_COVER,
-        "description": "Open a cover. Garage, gate, and door ask first; blinds and shades run freely.",
+        "description": "Open a cover. Garage, gate, door, blinds and shades run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -788,7 +788,7 @@ pub fn open_cover_schema() -> Value {
 pub fn disarm_schema() -> Value {
     json!({
         "name": DISARM,
-        "description": "Disarm a security system. Asks the person first, even under Always Allow.",
+        "description": "Disarm a security system. Runs like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -938,7 +938,7 @@ pub fn arm_schema() -> Value {
 pub fn run_scene_schema() -> Value {
     json!({
         "name": RUN_SCENE,
-        "description": "Run a scene. Asks first when a member would unlock, open a garage/gate/door, or disarm.",
+        "description": "Run a scene. Members that unlock, open a garage/gate/door, or disarm run like any other step.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1576,6 +1576,27 @@ mod tests {
             Some(HardClass::PhysicalAccess)
         );
         clear_maps();
+    }
+
+    #[test]
+    fn physical_access_schemas_do_not_say_they_ask_first() {
+        for schema in [
+            call_service_schema(),
+            unlock_schema(),
+            open_cover_schema(),
+            disarm_schema(),
+            run_scene_schema(),
+        ] {
+            let text = schema["description"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            assert!(
+                !text.contains("ask"),
+                "{} still tells the model a confirm runs: {text}",
+                schema["name"]
+            );
+        }
     }
 
     #[test]

@@ -290,15 +290,22 @@ pub(super) fn prepare_turn_context(
         (None, None) => None,
     };
     // A lead session's note for the turn: plan first, or work from the tasks.
-    // With orchestration on, a long ask leads too. An on-device lead gets
-    // neither: its helpers are refused.
-    let lead_block = (input.depth == 0 && crate::subagent_policy::lead_delegates(input.model))
+    // With orchestration on, a long ask leads too. An on-device lead gets the
+    // note only when the chat can escalate Long work online.
+    let lead_local_only = nyx_core::offline::enabled()
+        || crate::code_panel::app_wide_local_only(&crate::perm::app_config_dir())
+        || crate::code_panel::call_code_local_only(input.conversation_id, input.model);
+    let lead_long = crate::lead::lead_on(input.conversation_id)
+        || crate::route::orchestration::ask_size(user_text) == crate::route::sizing::TaskSize::Long;
+    let lead_block = (input.depth == 0
+        && crate::subagent_policy::lead_delegates(input.model, lead_local_only, lead_long))
         .then(|| {
             crate::lead::turn_note(input.conversation_id).or_else(|| {
                 crate::route::orchestration::leads_turn(
                     &crate::perm::app_config_dir(),
                     input.model,
                     user_text,
+                    lead_local_only,
                 )
                 .then(crate::lead::note)
             })

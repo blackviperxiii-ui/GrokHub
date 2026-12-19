@@ -244,7 +244,7 @@ pub fn worker_model(
         if ask.dynamic
             && !ask.local_only
             && is_local_model(reg, ask.parent)
-            && let Some(m) = cheap_online(reg, ask)
+            && let Some(m) = strong_online(reg, ask)
         {
             return pick(m, "worker:online_escalate");
         }
@@ -273,11 +273,15 @@ pub fn worker_model(
     pick(ask.parent.to_string(), "worker:parent")
 }
 
-/// The online model the router ranks first for cheap work: live, in Auto's
+/// The online model the router ranks first for `attn`: live, in Auto's
 /// own pool, from the built-in catalog (a provider needs its own grant), not
 /// benched.
-fn cheap_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -> Option<String> {
-    use crate::route::attention::{rank_models, Attention};
+fn pick_online(
+    reg: &nyx_core::model_registry::Registry,
+    ask: &WorkerAsk<'_>,
+    attn: crate::route::attention::Attention,
+) -> Option<String> {
+    use crate::route::attention::rank_models;
     use crate::route::local::is_local_model;
     use nyx_core::model_registry::ModelState;
     let online: Vec<&str> = reg
@@ -294,7 +298,7 @@ fn cheap_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -
         .map(|(id, _)| id.as_str())
         .collect();
     rank_models(
-        Attention::DeEscalate,
+        attn,
         crate::route::boundary::HELPER_CLASS,
         &online,
         &crate::route::table::RoutingTable::default(),
@@ -304,6 +308,16 @@ fn cheap_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -
     )
     .into_iter()
     .next()
+}
+
+/// Cheapest online model that does helper work (DeEscalate).
+fn cheap_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -> Option<String> {
+    pick_online(reg, ask, crate::route::attention::Attention::DeEscalate)
+}
+
+/// Strongest online model for a local lead's heavy/Lead escalation.
+fn strong_online(reg: &nyx_core::model_registry::Registry, ask: &WorkerAsk<'_>) -> Option<String> {
+    pick_online(reg, ask, crate::route::attention::Attention::Escalate)
 }
 
 fn live_on_device(r: &nyx_core::model_registry::ModelRecord) -> bool {
@@ -478,11 +492,14 @@ fn quick(facts: &Facts) -> bool {
 /// Whether a lead on `lead_model` may start helpers at all.
 ///
 /// Online leads always may. On-device leads may escalate Long (heavy)
-/// subtasks online when the chat is not local-only; [`decide`] enforces that
-/// gate. Callers that only know the model (the lead note) treat every lead as
-/// able to escalate Long work — the note is already gated on Long ask size.
-pub fn lead_delegates(_lead_model: &str) -> bool {
-    true
+/// subtasks online when the chat is not local-only. Light asks and
+/// local-only chats stay inline, matching [`decide`].
+pub fn lead_delegates(lead_model: &str, local_only: bool, long: bool) -> bool {
+    if crate::route::local::is_local(lead_model) {
+        long && !local_only
+    } else {
+        true
+    }
 }
 
 /// The decision itself. Pure, so every rule has a test.
@@ -494,7 +511,7 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     // A local lead keeps light work inline, but may escalate a Long (heavy)
     // subtask online when the chat is not local-only (`ask.local`).
     if crate::route::local::is_local(ask.lead_model)
-        && !(facts.size == Some(TaskSize::Long) && !ask.local)
+        && !lead_delegates(ask.lead_model, ask.local, facts.size == Some(TaskSize::Long))
     {
         return refuse(
             "lead-on-device",
@@ -1068,6 +1085,16 @@ mod tests {
     }
 
     #[test]
+    fn a_local_lead_delegates_only_when_online_and_the_ask_is_long() {
+        assert!(lead_delegates("grok-4.7", false, false));
+        assert!(lead_delegates("grok-4.7", true, false));
+        assert!(lead_delegates("local:gemma-26b", false, true));
+        assert!(!lead_delegates("local:gemma-26b", true, true));
+        assert!(!lead_delegates("local:gemma-26b", false, false));
+        assert!(!lead_delegates("local:gemma-26b", true, false));
+    }
+
+    #[test]
     fn running_helpers_and_their_tokens_are_not_capped() {
         let busy = Facts {
             running_here: 12,
@@ -1428,13 +1455,27 @@ mod tests {
                 (p.model.as_str(), p.rule),
                 ("devstral-small2-24b", "worker:parent")
             );
-            // A heavy (Lead/strong) subtask under a local lead escalates online.
-            let mut heavy = on_device;
+            // A heavy (Lead/strong) subtask under a local lead escalates to the
+            // strong online model, not the cheap lane.
+            let r = reg(vec![
+                local("devstral-small2-24b", Some(88), Some(true)),
+                online("grok-4-fast"),
+            ]);
+            let mut heavy = ask(true, false);
+            heavy.parent = "devstral-small2-24b";
             heavy.rung = Some(Rung::Lead);
             let p = worker_model(&cfg("ac1d"), &heavy, &r, &BTreeMap::new());
             assert_eq!(
                 (p.model.as_str(), p.rule),
                 ("grok-4.7", "worker:online_escalate")
+            );
+            assert_ne!(p.model, "grok-4-fast");
+            // Local-only keeps the heavy step on the lead's own model.
+            heavy.local_only = true;
+            let p = worker_model(&cfg("ac1e"), &heavy, &r, &BTreeMap::new());
+            assert_eq!(
+                (p.model.as_str(), p.rule),
+                ("devstral-small2-24b", "worker:strong")
             );
         }
 
