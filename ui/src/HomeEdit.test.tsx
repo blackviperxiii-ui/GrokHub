@@ -160,4 +160,13 @@ describe("Edit Home", () => {
     await userEvent.keyboard("{Escape}");
     expect(onDone).toHaveBeenCalledWith(false);
   });
+
+  it("shows an error with Try again and Cancel when homeCatalog returns null", async () => {
+    api.homeCatalog.mockResolvedValueOnce(null as never);
+    render(<HomeEdit onDone={() => {}} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load the Home tiles.");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.queryByText("Loading...")).not.toBeInTheDocument();
+  });
 });

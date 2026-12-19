@@ -82,7 +82,14 @@ export function HomeEdit({ onDone }: { onDone: (saved: boolean) => void }) {
   useEffect(() => {
     let active = true;
     homeCatalog().then(
-      (c) => { if (active) refresh(c); },
+      (c) => {
+        if (!active) return;
+        if (!c || !c.current || !Array.isArray(c.modules) || !Array.isArray(c.presets)) {
+          setNote("Couldn't load the Home tiles.");
+          return;
+        }
+        refresh(c);
+      },
       (err) => { if (active) setNote(errorText(err, "Couldn't load the Home tiles.")); },
     );
     return () => { active = false; };
