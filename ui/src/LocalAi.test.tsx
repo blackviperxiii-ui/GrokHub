@@ -3,7 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   LocalAiConfig,
-  ReasoningWhereChoice,
   LocalAiView,
   LocalDrafterEvent,
   LocalEngineEvent,
@@ -18,7 +17,6 @@ const api = vi.hoisted(() => ({
   rescanLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   saveLocalAi: vi.fn<(config: LocalAiConfig) => Promise<LocalAiView>>(),
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
-  setReasoningWherePref: vi.fn<(choice: ReasoningWhereChoice) => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -279,13 +277,10 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "16 GB GPU": view(
     [
-      model(
-        "Gemma 4 26B-A4B",
-        "fast",
-        "Fits in 15.9 GB of GPU memory, about 60 tok/s.",
-        { preselected: true },
-      ),
-      model("Gemma 4 E4B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s."),
+      model("Gemma 4 E4B", "fast", "Fits in 15.9 GB of GPU memory, about 45 tok/s.", {
+        preselected: true,
+      }),
+      model("Gemma 4 26B-A4B", "fast", "Fits in 15.9 GB of GPU memory, about 60 tok/s."),
       model(
         "Muse Glimmer 1.5 30B",
         "slow",
@@ -296,9 +291,10 @@ const PROFILES: Record<string, LocalAiView> = {
   ),
   "24 GB GPU": view(
     [
-      model("Gemma 4 26B-A4B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s.", {
+      model("Gemma 4 E4B", "fast", "Fits in 24 GB of GPU memory, about 45 tok/s.", {
         preselected: true,
       }),
+      model("Gemma 4 26B-A4B", "fast", "Fits in 24 GB of GPU memory, about 35 tok/s."),
       model(
         "Muse Glimmer 1.5 30B",
         "fast",
@@ -355,8 +351,8 @@ describe("LocalAi", () => {
   it.each([
     ["T1 laptop", "Gemma 4 E2B"],
     ["8 GB GPU", "Gemma 4 E4B"],
-    ["16 GB GPU", "Gemma 4 26B-A4B"],
-    ["24 GB GPU", "Gemma 4 26B-A4B"],
+    ["16 GB GPU", "Gemma 4 E4B"],
+    ["24 GB GPU", "Gemma 4 E4B"],
     ["Apple 16 GB", "Gemma 4 E4B"],
   ] as const)("%s shows Auto's pick, %s, and defaults the selector to Auto", async (profile, pick) => {
     const v = PROFILES[profile];
@@ -454,54 +450,12 @@ describe("LocalAi", () => {
     expect(rows).toHaveTextContent("Off: your pick answers every task.");
   });
 
-  it("saves Online or Offline and Ask once clears the preference", async () => {
-    const v = { ...PROFILES["16 GB GPU"], reasoningWhereAvailable: true };
-    api.getLocalAi.mockResolvedValue(v);
-    api.setReasoningWherePref.mockImplementation(async (choice) => ({
-      ...v,
-      reasoningWhere: choice === "ask_once" ? null : { where: choice, savedAt: 1_700_000_000_000 },
-    }));
-    render(<LocalAi />);
-    const group = await screen.findByRole("group", { name: "Reasoning preference" });
-    const ask = within(group).getByRole("button", { name: "Ask once" });
-    const online = within(group).getByRole("button", { name: "Online" });
-    const offline = within(group).getByRole("button", { name: "Offline" });
-    expect(ask).toHaveAttribute("aria-pressed", "true");
-    await userEvent.click(online);
-    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("online");
-    await waitFor(() => expect(online).toHaveAttribute("aria-pressed", "true"));
-    await userEvent.click(offline);
-    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("offline");
-    await waitFor(() => expect(offline).toHaveAttribute("aria-pressed", "true"));
-    await userEvent.click(ask);
-    expect(api.setReasoningWherePref).toHaveBeenLastCalledWith("ask_once");
-    await waitFor(() => expect(ask).toHaveAttribute("aria-pressed", "true"));
-  });
-
-  it.each(["Local only is on.", "Dynamic is off.", "A preferred model is selected."])(
-    "shows why a remembered reasoning choice is not in use: %s",
-    async (reason) => {
-      api.getLocalAi.mockResolvedValue({
-        ...PROFILES["16 GB GPU"], reasoningWhereAvailable: true,
-        reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
-        reasoningWhereSuppressedReason: reason,
-      });
-      render(<LocalAi />);
-      const group = await screen.findByRole("group", { name: "Reasoning preference" });
-      expect(group).toHaveTextContent(`Not in use: ${reason}`);
-      expect(within(group).getByRole("button", { name: "Offline" })).toHaveAttribute("aria-pressed", "true");
-      expect(api.setReasoningWherePref).not.toHaveBeenCalled();
-    },
-  );
-
-  it("hides the reasoning selector when both routes are not available", async () => {
-    api.getLocalAi.mockResolvedValue({
-      ...PROFILES["16 GB GPU"], reasoningWhereAvailable: false,
-      reasoningWhere: { where: "offline", savedAt: 1_700_000_000_000 },
-    });
+  it("has no Long reasoning group on Local AI", async () => {
+    api.getLocalAi.mockResolvedValue(PROFILES["16 GB GPU"]);
     render(<LocalAi />);
     await screen.findByLabelText("Running now");
     expect(screen.queryByRole("group", { name: "Reasoning preference" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Long reasoning")).toBeNull();
   });
 
   it("turns Local AI off at once and pauses the tidy, without saving the page", async () => {
@@ -627,7 +581,7 @@ describe("LocalAi", () => {
     render(<LocalAi />);
     expect(
       await screen.findByText(
-        "T3 · Gemma 4 26B-A4B · Normal (normal use) · about 40 tok/s · 15.9 GB of GPU memory",
+        "T3 · Gemma 4 E4B · Normal (normal use) · about 40 tok/s · 15.9 GB of GPU memory",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("Detection is limited on this PC:")).toBeInTheDocument();

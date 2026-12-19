@@ -115,7 +115,7 @@ fn an_8_gb_gpu_preselects_e4b() {
 }
 
 #[test]
-fn a_16_gb_gpu_preselects_the_26b_a4b() {
+fn a_16_gb_gpu_preselects_the_e4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RX 9070 XT", 16_304)], 59_392));
     assert_eq!(
         named(&order),
@@ -125,7 +125,7 @@ fn a_16_gb_gpu_preselects_the_26b_a4b() {
             ("Gemma 4 E2B", "fast"),
         ]
     );
-    assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
         why(&picker, "Gemma 4 26B-A4B"),
         "Fits in 15.9 GB of GPU memory, about 60 tok/s."
@@ -133,10 +133,10 @@ fn a_16_gb_gpu_preselects_the_26b_a4b() {
 }
 
 #[test]
-fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_26b_a4b() {
+fn a_24_gb_gpu_recommends_every_model_and_preselects_the_fast_e4b() {
     let (order, selected, picker) = page(&machine(vec![gpu("RTX 4090", 24_576)], 65_536));
     assert!(order.iter().all(|(_, b)| *b == "fast"), "{order:?}");
-    assert_eq!(selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(selected, "gemma-4-e4b-it-abliterated-q4_k");
     assert_eq!(
         named(&order),
         [
@@ -200,7 +200,7 @@ fn status_names_the_model_picked_for_this_pc_and_says_when_nothing_is_set_up() {
     let m = machine(vec![gpu("RTX 4090", 24_576)], 65_536);
     let p = m.profile();
     let picker = picker(&p, &BenchCache::new(), &[], &LocalAiConfig::default());
-    assert_eq!(picker.selected, "gemma-4-26b-a4b-it-abliterated-q4_k");
+    assert_eq!(picker.selected, "gemma-4-e4b-it-abliterated-q4_k");
     let s = status(
         &p,
         &picker,
@@ -213,7 +213,7 @@ fn status_names_the_model_picked_for_this_pc_and_says_when_nothing_is_set_up() {
     assert_eq!(
         (s.model.as_str(), s.state.as_str(), s.reason.as_str()),
         (
-            "Gemma 4 26B-A4B",
+            "Gemma 4 E4B",
             "Not set up",
             "No local engine or model is installed yet."
         )

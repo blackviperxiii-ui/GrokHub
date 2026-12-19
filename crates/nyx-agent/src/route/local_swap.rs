@@ -185,9 +185,9 @@ impl Drop for NonCodingOnlyGuard {
     }
 }
 
-/// A light chat turn the router sent to the loaded pick as it is
-/// (`route:light_chat_local`): it runs there, with no light start, battery or
-/// power-saving step down for it.
+/// When armed, a light chat stays on the loaded home pick. Live routing no
+/// longer arms this: start-light may step a heavy home down to the small
+/// warm model. Tests still cover the latch.
 pub fn keep_pick() -> bool {
     latch_get(&KEEP_PICK)
 }
@@ -850,12 +850,13 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
     if n.forced {
         return (home_path, None);
     }
-    // An 18+ turn goes by what the job needs, not by the pick: a pick that
-    // still refuses (a third-party build with no abliterated or Heretic
-    // mark) hands it to the best uncensored model on disk, even with Keep
-    // loaded or Dynamic off. With none on disk the route says so first
+    // An 18+ or refusal-prone turn goes by what the job needs, not by the
+    // pick: a home that is not in the dedicated uncensored catalog subset
+    // hands it to the best dedicated model on disk, even with Keep loaded
+    // or Dynamic off. With none dedicated, any abliterated build is the
+    // fallback. With none on disk the route says so first
     // (`super::adult::no_local_notice`).
-    if n.task == Some(TaskKind::Adult) && (!uncensored(n.home) || !path_allowed(n.home)) {
+    if n.task == Some(TaskKind::Adult) && (!dedicated_uncensored(n.home) || !path_allowed(n.home)) {
         if let Some(p) = best_uncensored(n) {
             return (p, Some(StandIn::BestFor(TaskKind::Adult)));
         }
@@ -1331,6 +1332,15 @@ pub fn uncensored(file: &Path) -> bool {
         .is_some_and(local_setup::file_is_uncensored)
 }
 
+/// Catalog row tagged for the dedicated uncensored route, or a third-party
+/// file whose name carries an uncensored mark.
+pub fn dedicated_uncensored(file: &Path) -> bool {
+    match catalog_for(file) {
+        Some(m) => m.uncensored,
+        None => uncensored(file),
+    }
+}
+
 /// The uncensored chat model on disk best at 18+ chat: one that fits the
 /// room now when the room is known, else any; on a tie the lighter one.
 fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
@@ -1345,13 +1355,19 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
             .as_ref()
             .is_none_or(|room| fits(m, room, resident, 0))
     };
-    let pick = |only_fitting: bool| {
+    let pick = |dedicated_only: bool, only_fitting: bool| {
         n.on_disk
             .iter()
-            .filter(|(m, p)| m.uncensored() && coding_ok(m) && !n.refused.contains(p))
+            .filter(|(m, p)| {
+                let ok = if dedicated_only {
+                    m.uncensored
+                } else {
+                    m.uncensored()
+                };
+                ok && coding_ok(m) && !n.refused.contains(p)
+            })
             .filter(|(m, _)| !only_fitting || fits_now(m))
             .max_by(|(a, _), (b, _)| {
-                // Prefer the dedicated uncensored route-tag subset first.
                 a.uncensored
                     .cmp(&b.uncensored)
                     .then(
@@ -1362,7 +1378,10 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
             })
             .map(|(_, p)| p.clone())
     };
-    pick(true).or_else(|| pick(false))
+    pick(true, true)
+        .or_else(|| pick(true, false))
+        .or_else(|| pick(false, true))
+        .or_else(|| pick(false, false))
 }
 
 /// An 18+ turn has an uncensored chat model to run on: the pick is one, or

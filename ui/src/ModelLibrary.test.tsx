@@ -289,12 +289,14 @@ describe("ModelLibrary", () => {
     expect(screen.queryByRole("button", { name: /Download everything/ })).toBeNull();
     await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
     expect(api.downloadModels).toHaveBeenCalledWith(["g12", "g12-mtp", "zimg"]);
-    // In-place Cancel with progress on the lineup card, and the bottom queue.
+    // In-place Cancel, progress, and queue count on the lineup card.
     expect(
       await within(panel).findByText("Downloading Gemma 4 E4B: 1.0 of 6.9 GB (14%)"),
     ).toBeInTheDocument();
     expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
-    expect(await screen.findByText("1 more after this one.")).toBeInTheDocument();
+    expect(within(panel).getByText("1 more after this one.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Download queue")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel downloads" })).toBeNull();
     await userEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
     expect(api.cancelModelDownloads).toHaveBeenCalled();
     api.getModelLibrary.mockResolvedValue(library({ status: { ...idle, message: "Downloaded Gemma 4 E4B." } }));
@@ -336,7 +338,7 @@ describe("ModelLibrary", () => {
     ).toBeInTheDocument();
   });
 
-  it("Cancel from the bottom queue also stops the download", async () => {
+  it("Cancel on the lineup card also stops the download", async () => {
     api.getModelLibrary.mockResolvedValue(
       library({
         status: {
@@ -349,8 +351,10 @@ describe("ModelLibrary", () => {
       }),
     );
     render(<ModelLibrary />);
-    await screen.findByRole("region", { name: "Best lineup for this PC" });
-    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    expect(within(panel).getByText("Last one in the queue.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Download queue")).toBeNull();
+    await userEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
     expect(api.cancelModelDownloads).toHaveBeenCalled();
   });
 
@@ -403,13 +407,15 @@ describe("ModelLibrary", () => {
     api.downloadModels.mockResolvedValue(downloading);
     await userEvent.click(within(row).getByRole("button", { name: "Download Demo 4.2 GB" }));
 
-    expect(await screen.findByText("Downloading Demo 4.2 GB: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
-    expect(screen.getByRole("progressbar", { name: "Demo 4.2 GB download progress" })).toHaveAttribute(
+    expect(await within(row).findByText("Downloading Demo 4.2 GB: 2.1 of 4.2 GB (50%)")).toBeInTheDocument();
+    expect(within(row).getByRole("progressbar", { name: "Demo 4.2 GB download progress" })).toHaveAttribute(
       "aria-valuenow",
       "50",
     );
+    expect(within(row).getByText("Last one in the queue.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Download queue")).toBeNull();
     api.cancelModelDownloads.mockResolvedValue(undefined);
-    await userEvent.click(screen.getByRole("button", { name: "Cancel downloads" }));
+    await userEvent.click(within(row).getByRole("button", { name: "Cancel" }));
     expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
   });
   it("shows a failed download's reason on its own row, under its button", async () => {

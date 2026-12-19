@@ -7,8 +7,8 @@
 //! nothing and sends nothing anywhere. The shells own the downloading.
 //!
 //! How each goal maps to hot-swap (`nyx_agent::route::local_swap`):
-//! - Everyday is the auto setup's default: the most capable model that is
-//!   still quick here (speed first, `local_picker::default_among`).
+//! - Everyday is the auto setup's default: the small fast everyday model
+//!   that still runs well here (`local_picker::default_among`).
 //! - Speed is smaller than Everyday, so it is what runs on low battery, while
 //!   a game runs, or when the machine saves power.
 //! - Performance is bigger than Everyday and still fast enough, so it is what

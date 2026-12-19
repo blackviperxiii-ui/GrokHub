@@ -1,0 +1,1 @@
+- Local AI: Long reasoning leftover is gone, Auto home is the small everyday model kept warm at startup, light chat steps down from a loaded 26B, and refusal-prone asks reach the dedicated uncensored local model. Download progress, queue count, and Cancel sit on the lineup card or model row.

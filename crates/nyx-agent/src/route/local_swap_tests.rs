@@ -1846,6 +1846,35 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
 }
 
 #[test]
+fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Load {
+            model: e4b.clone(),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        }
+    );
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e4b, None)),
+            task: Some(TaskKind::Chat),
+            ..now(&e4b, &on_disk)
+        }),
+        Plan::Keep,
+        "a normal ask stays on the everyday model"
+    );
+}
+
+#[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
     const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";
@@ -2229,6 +2258,26 @@ fn a_light_chat_sent_to_the_loaded_pick_stays_on_it() {
         );
     }
     assert_ne!(plan(idle), Plan::Keep, "the guard ends with the turn");
+}
+
+#[test]
+fn a_light_chat_on_a_loaded_heavy_home_steps_down_to_the_small_model() {
+    let disk = disk();
+    let big = file(BIG);
+    let small = file(SMALL);
+    match plan(Now {
+        loaded: Some((&big, None)),
+        start: Some(light(0)),
+        secs_since_use: 10_000,
+        need: Need::Light,
+        ..now(&big, &disk)
+    }) {
+        Plan::Load {
+            model,
+            stand_in: Some(StandIn::StartLight),
+        } => assert_eq!(model, small),
+        other => panic!("light chat should leave the loaded 26B: {other:?}"),
+    }
 }
 
 #[test]

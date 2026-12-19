@@ -323,7 +323,7 @@ pub fn call_model(
         ..RouteCall::default()
     };
     rc.providers = true;
-    let ask_adult = adult::ask_explicit(&sent.input);
+    let ask_adult = adult::ask_explicit(&sent.input) || adult::ask_refusal_prone(&sent.input);
     let must_stay = adult::voice_on(&sent.input);
     let background = call.class.trim().starts_with("background:");
     rc.adult = if background {
@@ -724,9 +724,8 @@ pub struct RouteInput<'a> {
     pub loaded_local_model: Option<&'a str>,
     /// True when this weak client (`T0`/`T1`) can borrow an online paired `T2+` Fleet host's GPU.
     pub fleet_gpu_available: bool,
-    /// Learned or one-shot online/offline preference for long reasoning
-    /// ([`prefs`]). `None` when Local only, Dynamic OFF or a preferred model
-    /// wins, or when nothing is saved.
+    /// Legacy Long reasoning preference. Saved values still deserialize, but
+    /// [`Router::choose`] ignores this field so a hidden pref cannot steer.
     pub reasoning_where: Option<prefs::ReasoningWhere>,
 }
 
@@ -2183,45 +2182,6 @@ impl Router {
             Self::pick_chat_online_first(
                 input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
             )
-        } else if matches!(input.reasoning_where, Some(prefs::ReasoningWhere::Online))
-            && !cloud_ids.is_empty()
-            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms)
-        {
-            // Learned / one-shot "online" preference for long reasoning.
-            rules.push(prefs::ReasoningWhere::Online.rule_id().into());
-            if input.chat_online_first {
-                Self::pick_chat_online_first(
-                    input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms, &mut rules,
-                )
-            } else {
-                Self::pick_model(
-                    input, reg, profiles, &cloud_ids, table, e2, stronger, now_ms, &mut rules,
-                )
-            }
-        } else if matches!(input.reasoning_where, Some(prefs::ReasoningWhere::Offline))
-            && (local_id.is_some()
-                || loaded_local.is_some_and(|loaded| !input.user_bench.matches_model(loaded)))
-        {
-            // Learned / one-shot "offline" preference for long reasoning.
-            rules.push(prefs::ReasoningWhere::Offline.rule_id().into());
-            if let Some(loaded) =
-                loaded_local.filter(|loaded| !input.user_bench.matches_model(loaded))
-            {
-                rules.push("local:reuse_loaded".into());
-                ModelPick {
-                    model: loaded.to_string(),
-                    no_route: false,
-                    replaced: None,
-                }
-            } else if let Some(id) = local_id {
-                ModelPick {
-                    model: id.to_string(),
-                    no_route: false,
-                    replaced: None,
-                }
-            } else {
-                local_paused(&mut rules)
-            }
         } else if gov_paused
             && ((input.local.sensitive && !input.local.cloud_grant)
                 || (input.local.offline
@@ -2529,6 +2489,7 @@ impl Router {
             // guard still forces the turn local or answers with the
             // notice, so no cloud model ever sees it either way.
             rules.push("adult:local_only".into());
+            rules.push("auto:uncensored".into());
             ModelPick {
                 model: id.to_string(),
                 no_route: false,
@@ -4231,6 +4192,28 @@ mod tests {
         assert!(!a.no_route, "{a:?}");
         assert_eq!(a.provider, "local");
         assert!(a.rule_ids.iter().any(|id| id == "adult:local_only"));
+        assert!(a.rule_ids.iter().any(|id| id == "auto:uncensored"));
+    }
+
+    #[test]
+    fn saved_reasoning_where_no_longer_changes_the_route() {
+        let reg = listed(&["grok-4.7"]);
+        let none = BTreeMap::new();
+        let mut plain = input("chat:default", "grok-4.7", 0.8);
+        let mut online = plain.clone();
+        online.reasoning_where = Some(prefs::ReasoningWhere::Online);
+        let mut offline = plain.clone();
+        offline.reasoning_where = Some(prefs::ReasoningWhere::Offline);
+        plain.reasoning_where = None;
+        let a = Router::choose(&plain, &reg, &none, &no_table(), 10);
+        let b = Router::choose(&online, &reg, &none, &no_table(), 10);
+        let c = Router::choose(&offline, &reg, &none, &no_table(), 10);
+        assert_eq!(a.model, b.model);
+        assert_eq!(a.model, c.model);
+        assert_eq!(a.provider, b.provider);
+        assert_eq!(a.provider, c.provider);
+        assert!(!b.rule_ids.iter().any(|id| id == "route:pref_online"));
+        assert!(!c.rule_ids.iter().any(|id| id == "route:pref_offline"));
     }
 
     #[test]
