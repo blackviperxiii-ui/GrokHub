@@ -11648,6 +11648,10 @@ fieldset.channel label {
   .library.page-shell .library-grid.fluid-grid {
     overflow-y: visible;
   }
+
+  .library.page-shell .library-detail .library-art.wide {
+    max-width: 320px;
+  }
 }
 
 /* Compact icon-only rail on narrow/snapped desktop widths so pages keep room. */
@@ -11659,15 +11663,14 @@ fieldset.channel label {
 
   .rail-advanced .rail-mode,
   .rail-advanced .rail-section-label,
+  .rail-advanced .rail-section-toggle,
   .rail-advanced .rail-more-count {
     display: none;
   }
 
-  .rail-advanced .rail-section-toggle {
-    width: 40px;
-    justify-content: center;
-    gap: 0;
-    padding: 0;
+  .rail-advanced .rail-section + .rail-section {
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
   }
 
   .rail-advanced button:not(.rail-mode-btn):not(.rail-section-toggle) {
