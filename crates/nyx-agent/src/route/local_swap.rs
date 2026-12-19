@@ -1380,6 +1380,12 @@ fn best_uncensored(n: &Now<'_>) -> Option<PathBuf> {
     };
     pick(true, true)
         .or_else(|| pick(false, true))
+        .or_else(|| {
+            n.loaded
+                .map(|(path, _)| path)
+                .filter(|path| uncensored(path))
+                .map(Path::to_path_buf)
+        })
         .or_else(|| pick(true, false))
         .or_else(|| pick(false, false))
 }
