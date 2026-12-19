@@ -497,7 +497,12 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
         <div className="labs-row" role="search" aria-label="Filter catalog">
           <label>
             Search catalog
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <input
+              type="search"
+              placeholder="Search plugins…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
           </label>
           {categories.length > 0 && (
             <label>
