@@ -1881,6 +1881,7 @@ mod tests {
             "get_journal",
             "journal_add",
             "journal_act",
+            "journal_to_board",
             "journal_to_mission",
             // Wake word mic opt-in and on-device feed stay on this computer.
             "get_wake_word",

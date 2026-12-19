@@ -507,7 +507,10 @@ pub fn promote_to_board(
 ) -> Option<String> {
     let e = entries.iter_mut().find(|e| e.id == id)?;
     if let Some(existing) = e.board_id.as_ref() {
-        if board.iter().any(|c| c.id == *existing) {
+        if board
+            .iter()
+            .any(|c| c.id == *existing && c.status != crate::BoardStatus::Dismissed)
+        {
             return Some(existing.clone());
         }
     }
@@ -780,6 +783,21 @@ mod tests {
         let again = promote_to_board(&mut entries, &mut board, &id).unwrap();
         assert_eq!(again, board_id);
         assert_eq!(board.len(), 1);
+    }
+
+    #[test]
+    fn promote_to_board_files_a_new_card_when_the_linked_one_was_archived() {
+        let mut entries = Vec::new();
+        let mut board = Vec::new();
+        let id = create_entry(&mut entries, "Should we add Journal?").unwrap();
+        let first = promote_to_board(&mut entries, &mut board, &id).unwrap();
+        board[0].status = crate::BoardStatus::Dismissed;
+        let second = promote_to_board(&mut entries, &mut board, &id).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(board.len(), 2);
+        assert_eq!(entries[0].board_id.as_deref(), Some(second.as_str()));
+        assert_eq!(board[1].status, crate::BoardStatus::Todo);
+        assert_eq!(board[1].title, "Should we add Journal?");
     }
 
     #[test]
