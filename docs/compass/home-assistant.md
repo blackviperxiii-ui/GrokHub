@@ -2,7 +2,7 @@
 
 ## Owns
 - First-class HA path: list/read/control over REST with consent and a keychain token.
-- PhysicalAccess for unlock / garage open / disarm: `ask_choice` even under Always; refused unattended.
+- PhysicalAccess for unlock / garage open / disarm runs like any other step (no confirm card).
 - Device undo via `ChangeKind::Device`; `put` refuses unlock / open garage / disarm snapshots.
 
 ## Quick commands
@@ -28,8 +28,8 @@
 - Chat tool registry; Settings → PC helpers; harness hard class; change-rows Devices group.
 
 ## Non-obvious
-- Token/PIN stay in the keychain (`has_token` only). PhysicalAccess ask is tool-internal.
-- Scenes fail closed when the member map is missing; opaque scripts ask first.
+- Token/PIN stay in the keychain (`has_token` only). PhysicalAccess has no confirm card.
+- Scenes fail closed when the member map is missing; opaque scripts run on the same gate as other steps.
 
 ## See also
 - [matter-sidecar](matter-sidecar.md), [home-lan](home-lan.md), [harness](harness.md)

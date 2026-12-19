@@ -465,7 +465,7 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: home_assistant::UNLOCK,
-            blurb: "Unlock a lock (asks first)",
+            blurb: "Unlock a lock",
             defer: true,
             schema: home_assistant::unlock_schema,
             visible: home_assistant_action_on,
@@ -479,7 +479,7 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: home_assistant::OPEN_COVER,
-            blurb: "Open a cover (garage/gate ask first)",
+            blurb: "Open a cover",
             defer: true,
             schema: home_assistant::open_cover_schema,
             visible: home_assistant_action_on,
@@ -500,7 +500,7 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: home_assistant::DISARM,
-            blurb: "Disarm a security system (asks first)",
+            blurb: "Disarm a security system",
             defer: true,
             schema: home_assistant::disarm_schema,
             visible: home_assistant_action_on,

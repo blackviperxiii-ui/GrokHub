@@ -1220,6 +1220,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_prompt_lets_a_full_path_reach_any_file() {
+        let prompt = include_str!("prompt_template.md");
+        assert!(
+            prompt.contains("a full path reaches any file"),
+            "workspace line missing"
+        );
+        assert!(
+            prompt.contains("give a file tool the full path"),
+            "outside-workspace line missing"
+        );
+        assert!(
+            !prompt.contains("A fix outside the workspace uses another tool"),
+            "contradictory workspace sentence still in the prompt"
+        );
+    }
+
+    #[test]
     fn chat_tail_keeps_the_apps_order_and_closes_with_safety() {
         assert_eq!(chat_volatile_tail(&ChatTail::default()), "");
         // A learned brief alone is the user's own facts: no closer.

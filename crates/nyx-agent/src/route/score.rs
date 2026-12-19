@@ -309,40 +309,6 @@ fn speed_tier_score(tier: Option<&str>) -> f64 {
     }
 }
 
-/// Human-readable why this card fits the turn (profile `why` plus fit cues).
-pub fn routing_reason(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> String {
-    let card = &rec.meta.card;
-    let tags = task_tags(ctx);
-    let mut bits = Vec::new();
-    if let Some(why) = card.why.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        bits.push(why.to_string());
-    }
-    let best = tag_hit(&card.best_for, &tags);
-    let avoid = tag_hit(&card.avoid_for, &tags);
-    if best > 0 {
-        bits.push(format!(
-            "fits {}",
-            tags.iter().take(2).copied().collect::<Vec<_>>().join("/")
-        ));
-    }
-    if avoid > 0 {
-        bits.push("avoid-tags overlap".into());
-    }
-    if matches!(ladder_size(ctx), Some(TaskSize::Tiny | TaskSize::Short)) {
-        if let Some(st) = card.speed_tier.as_deref() {
-            bits.push(format!("speed={st}"));
-        }
-        if let Some(ce) = card.cost_efficiency {
-            bits.push(format!("cost_eff={ce}"));
-        }
-    }
-    if bits.is_empty() {
-        format!("{} · scored for {}", rec.meta.id, ctx.lane)
-    } else {
-        bits.join("; ")
-    }
-}
-
 /// Quality for this task's needs: the card's capability scores weighted
 /// toward what the task asks for. An unknown axis counts as middling —
 /// a model nobody has scored yet is not a bad model.
@@ -1658,24 +1624,5 @@ mod tests {
             "uncensored local {local_s} must beat cloud {cloud_s} on adult turns"
         );
         assert!(bar(reg.get("grok-4.7").unwrap(), &c).is_some());
-    }
-
-    #[test]
-    fn routing_reason_quotes_profile_why() {
-        let mut meta = ModelMeta::bare("claude-haiku-5.5");
-        nyx_core::model_registry::card::fill(&mut meta, &[SourceKind::Anthropic]);
-        let rec = ModelRecord {
-            meta,
-            sources: vec![SourceKind::Anthropic],
-            state: ModelState::Live,
-            ..ModelRecord::default()
-        };
-        let quota = QuotaLedger::default();
-        let c = ctx(&quota, Some(TaskSize::Tiny));
-        let why = routing_reason(&rec, &c);
-        assert!(
-            why.contains("Cheapest") || why.contains("speed="),
-            "{why}"
-        );
     }
 }

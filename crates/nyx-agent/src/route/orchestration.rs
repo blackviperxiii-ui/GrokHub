@@ -61,12 +61,12 @@ pub fn ask_size(text: &str) -> TaskSize {
 }
 
 /// Whether this top-level ask on `model` runs as a lead because orchestration
-/// is on. An on-device lead never does: its helpers are refused, so the lead
-/// note would only spend its calls on refused spawns.
-pub fn leads_turn(config_dir: &Path, model: &str, text: &str) -> bool {
-    crate::subagent_policy::lead_delegates(model)
-        && enabled(config_dir)
-        && ask_size(text) == TaskSize::Long
+/// is on. An on-device lead does so only for a Long ask that is not
+/// local-only: otherwise its helpers are refused, so the lead note would
+/// only spend its calls on refused spawns.
+pub fn leads_turn(config_dir: &Path, model: &str, text: &str, local_only: bool) -> bool {
+    let long = ask_size(text) == TaskSize::Long;
+    crate::subagent_policy::lead_delegates(model, local_only, long) && enabled(config_dir) && long
 }
 
 #[cfg(test)]
@@ -110,10 +110,10 @@ cases like empty input, zero and a missing value that the current code gets wron
         let short = "Make the tests in tests/check.rs pass. Change only src/bug.rs.";
         assert_eq!(ask_size(LONG_ASK), TaskSize::Long);
         assert!(ask_size(short) < TaskSize::Long);
-        assert!(!leads_turn(&dir, CLOUD, LONG_ASK));
+        assert!(!leads_turn(&dir, CLOUD, LONG_ASK, false));
         adopt_after_pass(&dir).unwrap();
-        assert!(leads_turn(&dir, CLOUD, LONG_ASK));
-        assert!(!leads_turn(&dir, CLOUD, short));
+        assert!(leads_turn(&dir, CLOUD, LONG_ASK, false));
+        assert!(!leads_turn(&dir, CLOUD, short, false));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -121,9 +121,13 @@ cases like empty input, zero and a missing value that the current code gets wron
     fn an_on_device_lead_gets_the_note_for_long_asks_to_escalate_online() {
         let dir = fresh("leads-local");
         adopt_after_pass(&dir).unwrap();
-        assert!(leads_turn(&dir, CLOUD, LONG_ASK));
+        assert!(leads_turn(&dir, CLOUD, LONG_ASK, false));
         // Local leads escalate Long/heavy subtasks online; the lead note applies.
-        assert!(leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK));
+        assert!(leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK, false));
+        // Local-only, or a short ask, stays inline: helpers would be refused.
+        assert!(!leads_turn(&dir, "local:qwen3-coder-30b", LONG_ASK, true));
+        let short = "Make the tests in tests/check.rs pass. Change only src/bug.rs.";
+        assert!(!leads_turn(&dir, "local:qwen3-coder-30b", short, false));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
