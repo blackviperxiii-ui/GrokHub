@@ -12080,6 +12080,25 @@ fieldset.channel label {
   margin: 0;
 }
 
+.marketplace.page-shell .card.marketplace-empty {
+  max-width: 100%;
+  width: 100%;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  box-shadow: none;
+}
+
+:root[data-theme="light"] .marketplace.page-shell .card.marketplace-empty {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .marketplace.page-shell .card.marketplace-empty {
+    border-color: var(--border);
+  }
+}
+
 .marketplace.page-shell .rows > .card {
   height: 100%;
 }
