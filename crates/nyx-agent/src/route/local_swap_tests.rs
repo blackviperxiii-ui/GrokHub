@@ -1901,6 +1901,31 @@ fn an_18_plus_turn_keeps_a_fitting_abliterated_model_over_a_dedicated_one_that_d
 }
 
 #[test]
+fn an_18_plus_turn_keeps_a_loaded_abliterated_model_when_no_uncensored_model_fits() {
+    let e2b = file(SMALL);
+    let e4b = file(MID);
+    let on_disk = vec![(m(MID), e4b.clone())];
+    assert!(uncensored(&e2b));
+    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e4b));
+    let tight = local_scale::Room {
+        free_vram_mb: Some(500),
+        free_ram_mb: 0,
+        ..free_room()
+    };
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&e2b, None)),
+            task: Some(TaskKind::Adult),
+            scale: with_room(tight),
+            ..now(&e2b, &on_disk)
+        }),
+        Plan::Keep,
+        "keep the loaded abliterated model rather than unload for a dedicated model that does not fit"
+    );
+}
+
+#[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
     const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";

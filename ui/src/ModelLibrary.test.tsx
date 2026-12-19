@@ -418,6 +418,43 @@ describe("ModelLibrary", () => {
     await userEvent.click(within(row).getByRole("button", { name: "Cancel" }));
     expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
   });
+  it("keeps one progress bar and Cancel when a row download runs beside the lineup card", async () => {
+    const before = library();
+    api.getModelLibrary.mockResolvedValue(before);
+    const mid: LibraryStatus = {
+      job: { id: "g12", line: "Downloading Gemma 4 E4B: 1.0 of 6.9 GB", pct: 14 },
+      queued: 0,
+      message: null,
+      errors: {},
+      running: true,
+    };
+    api.downloadModels.mockResolvedValue(
+      library({
+        tabs: [
+          {
+            ...before.tabs[0],
+            rows: before.tabs[0].rows.map((row) =>
+              row.id === "g12" ? { ...row, state: "downloading" } : row,
+            ),
+          },
+          ...before.tabs.slice(1),
+        ],
+        status: mid,
+      }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    const row = await screen.findByRole("listitem", { name: "Gemma 4 E4B" });
+    await userEvent.click(within(row).getByRole("button", { name: "Download Gemma 4 E4B" }));
+    expect(
+      await within(row).findByRole("progressbar", { name: "Gemma 4 E4B download progress" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    expect(within(panel).getByRole("button", { name: "Download lineup" })).toBeInTheDocument();
+    expect(within(panel).queryByRole("progressbar")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
   it("shows a failed download's reason on its own row, under its button", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     render(<ModelLibrary />);
