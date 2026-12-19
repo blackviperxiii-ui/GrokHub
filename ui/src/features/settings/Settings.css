@@ -713,7 +713,7 @@ span.profile-avatar {
 
 .appearance .chip {
   min-height: 36px;
-  padding: var(--space-4) var(--space-12);
+  padding: var(--space-4) var(--space-8);
   border-color: color-mix(in srgb, var(--border) 85%, transparent);
   transition:
     background-color var(--t-fast) var(--ease-out),
