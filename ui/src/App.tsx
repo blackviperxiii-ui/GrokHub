@@ -973,6 +973,7 @@ export function App() {
                 setPrefill((now) => ({ text: prompt, n: (now?.n ?? 0) + 1, conversationId }));
                 setView("chat");
               }}
+              onOpenChat={openSaved}
             />
           </Page>
         ) : null;

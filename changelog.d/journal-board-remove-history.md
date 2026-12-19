@@ -1,0 +1,1 @@
+- Journal: a × beside each option removes a typo'd one (it clears the leaning if that was the one), To Workboard files the question as one Todo card and then shows On board, and a finished question in History opens its mission chat with Open mission.

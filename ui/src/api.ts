@@ -2436,6 +2436,8 @@ export interface JournalQuestion {
   chosen: string | null;
   /** The chat its mission runs in. */
   mission: string | null;
+  /** Its Workboard card; null when it has none, or the card was deleted or archived. */
+  boardId: string | null;
 }
 
 export interface JournalPage {
@@ -2446,6 +2448,7 @@ export interface JournalPage {
 export type JournalAct =
   | { kind: "addOption"; label: string }
   | { kind: "lean"; optionId: string }
+  | { kind: "removeOption"; optionId: string }
   | { kind: "defer" }
   | { kind: "abandon" }
   | { kind: "reopen" }
@@ -2468,6 +2471,10 @@ export function journalAdd(question: string): Promise<JournalPage> {
 
 export function journalAct(id: string, act: JournalAct): Promise<JournalPage> {
   return invoke<JournalPage>("journal_act", { id, act });
+}
+
+export function journalToBoard(id: string): Promise<JournalPage> {
+  return invoke<JournalPage>("journal_to_board", { id });
 }
 
 export function journalToMission(
