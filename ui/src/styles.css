@@ -1371,6 +1371,12 @@ button.pill:focus-visible {
     display: none;
   }
 
+  .rail-advanced > .rail-sections-scroll > .rail-section > .gh-tooltip-anchor:not(:has(button[data-mobile-nav="true"])),
+  .rail-advanced > .rail-sections-scroll > .gh-tooltip-anchor:not(:has(button[data-mobile-nav="true"])),
+  .rail-advanced > .rail-end > .gh-tooltip-anchor:not(:has(button[data-mobile-nav="true"])) {
+    display: none;
+  }
+
   .rail-advanced button[data-mobile-nav="true"] {
     width: 40px;
     height: 40px;
@@ -1506,7 +1512,7 @@ span.profile-avatar {
     height: calc(var(--tabbar) + env(safe-area-inset-bottom));
     flex-direction: row;
     flex-wrap: nowrap;
-    justify-content: space-between;
+    justify-content: space-around;
     align-items: center;
     padding: 0 12px env(safe-area-inset-bottom);
     background: var(--panel);
@@ -1521,6 +1527,7 @@ span.profile-avatar {
   }
 
   .rail-advanced .rail-end {
+    display: contents;
     padding-top: 0;
     border-top: none;
   }
@@ -6622,6 +6629,38 @@ th,
   white-space: nowrap;
 }
 
+.imagine-gallery:has(.artifact-tile) {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.artifact-tile {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+}
+
+:root[data-theme="light"] .artifact-tile {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .artifact-tile {
+    border-color: var(--border);
+  }
+}
+
+.artifact-tile .imagine-video {
+  aspect-ratio: 16 / 10;
+  background: var(--hover);
+}
+
+.artifact-tile .imagine-caption {
+  color: var(--text);
+  font-weight: 600;
+  margin-top: 4px;
+}
+
 .artifact-tile .card-status {
   font-size: var(--font-caption);
   overflow: hidden;
@@ -6630,8 +6669,11 @@ th,
 }
 
 .artifact-tile .card-media-actions {
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 4px;
+  margin-top: auto;
+  padding-top: 8px;
 }
 
 .lightbox video {
