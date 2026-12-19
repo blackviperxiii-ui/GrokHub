@@ -1,9 +1,9 @@
 //! Learned online/offline preference for long reasoning turns.
 //!
 //! Saved in `{config}/route_prefs.json` as `reasoningWhere` (`online` /
-//! `offline`) plus `savedAt` (unix ms). A one-shot override per conversation
-//! covers "this turn only" answers from the confirm card. Local only, Dynamic
-//! OFF and a manual preferred model win over the preference.
+//! `offline`) plus `savedAt` (unix ms). Old files still deserialize. Live
+//! routing ignores the saved value so a hidden pref cannot steer. A one-shot
+//! override per conversation is kept for the legacy Chat confirm command.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -241,8 +241,8 @@ pub struct ReasoningWherePreflight {
 }
 
 /// Formerly showed the "Online or offline?" card for long reasoning turns.
-/// The auto-router now picks itself; Local AI → Long reasoning stays as a
-/// manual preference via [`effective`]. This always returns `None`.
+/// The auto-router now picks itself. Saved prefs still load; they no longer
+/// steer. This always returns `None`.
 pub fn reasoning_where_preflight(
     _config_dir: &Path,
     _conversation_id: &str,
@@ -365,6 +365,20 @@ mod tests {
         );
         assert_eq!(effective(&dir, "chat-a", true), None);
         let _ = take_override("chat-a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_prefs_without_reasoning_where_still_load() {
+        let dir = scratch("legacy");
+        std::fs::write(dir.join(FILE), "{}").unwrap();
+        assert_eq!(reasoning_where(&dir), None);
+        std::fs::write(
+            dir.join(FILE),
+            r#"{"reasoningWhere":"offline","savedAt":9}"#,
+        )
+        .unwrap();
+        assert_eq!(reasoning_where(&dir), Some(ReasoningWhere::Offline));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

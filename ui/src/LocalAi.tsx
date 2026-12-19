@@ -10,7 +10,6 @@ import {
   onLocalModelLoad,
   rescanLocalAi,
   resetLocalAi,
-  setReasoningWherePref,
   runLocalSpeedTest,
   saveLocalAi,
   setLocalDynamic,
@@ -63,7 +62,6 @@ type NoteScope =
   | "tidy"
   | "engine"
   | "draft"
-  | "reasoningWhere"
   | "general";
 
 interface Note {
@@ -847,57 +845,6 @@ export function LocalAi({
           </p>
         )}
       </div>
-      {view.reasoningWhereAvailable && (
-        <div className="local-reasoning-where" role="group" aria-label="Reasoning preference">
-          <h3>Long reasoning</h3>
-          {view.reasoningWhereSuppressedReason ? (
-            <p className="note">Not in use: {view.reasoningWhereSuppressedReason}</p>
-          ) : (
-            <p className="note">
-              For long Plan, Design, Math and Debug asks: Ask once prompts in Chat;
-              Online or Offline remembers a side.
-            </p>
-          )}
-          <div className="choices" role="group" aria-label="Long reasoning choice">
-            {([
-              ["ask_once", "Ask once"],
-              ["online", "Online"],
-              ["offline", "Offline"],
-            ] as const).map(([choice, label]) => {
-              const selected =
-                (view.reasoningWhere?.where ?? "ask_once") === choice;
-              return (
-                <button
-                  key={choice}
-                  type="button"
-                  className="quiet"
-                  aria-pressed={selected}
-                  disabled={Boolean(pendingActions.reasoningWhere)}
-                  aria-busy={Boolean(pendingActions.reasoningWhere)}
-                  onClick={() => {
-                    if (selected) return;
-                    void runAction("reasoningWhere", async () => {
-                      try {
-                        setView(await setReasoningWherePref(choice));
-                        tell("Reasoning preference saved.", "reasoningWhere");
-                      } catch (err) {
-                        fail(cleanBlockedText(err), "reasoningWhere");
-                      }
-                    });
-                  }}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-          {note?.scope === "reasoningWhere" && (
-            <p className={noteClass} role="status">
-              {note.text}
-            </p>
-          )}
-        </div>
-      )}
       <div className="local-tidy" role="group" aria-label="Typo tidy">
         <Toggle
           checked={view.tidy.on}

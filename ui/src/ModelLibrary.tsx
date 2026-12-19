@@ -363,6 +363,11 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                 onCancel={() => cancelDownloads(row.id)}
                 cancelLabel={canceling ? "Canceling…" : "Cancel"}
               />
+              <p className="note">
+                {status.queued > 0
+                  ? `${status.queued} more after this one.`
+                  : "Last one in the queue."}
+              </p>
               {cancelError?.place === row.id && (
                 <p className="note error" role="status">
                   {cleanErrorText(cancelError.message)}
@@ -522,6 +527,13 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
                   onCancel={() => cancelDownloads("lineup")}
                   cancelLabel={canceling ? "Canceling…" : "Cancel"}
                 />
+                {status.job && (
+                  <p className="note">
+                    {status.queued > 0
+                      ? `${status.queued} more after this one.`
+                      : "Last one in the queue."}
+                  </p>
+                )}
                 {cancelError?.place === "lineup" && (
                   <p className="note error" role="status">
                     {cleanErrorText(cancelError.message)}
@@ -651,21 +663,6 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
         </div>
       )}
       {open.empty && <p className="note">{open.empty}</p>}
-      {status.job && (
-        <div className="local-library-queue" aria-label="Download queue">
-          <p className="note">
-            {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
-          </p>
-          <button type="button" className="quiet" disabled={canceling} onClick={() => cancelDownloads("queue")}>
-            {canceling ? "Canceling…" : "Cancel downloads"}
-          </button>
-          {cancelError?.place === "queue" && (
-            <p className="note error" role="status">
-              {cleanErrorText(cancelError.message)}
-            </p>
-          )}
-        </div>
-      )}
       {(view.notices?.length ?? 0) > 0 && (
         <section className="local-library-notices" aria-label="Recent model changes">
           <ul>

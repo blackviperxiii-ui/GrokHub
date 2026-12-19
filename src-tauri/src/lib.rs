@@ -1507,7 +1507,7 @@ pub(crate) async fn chat_turn(
         }
     }
     // Long-reasoning "Online or offline?" confirm is retired: the auto-router
-    // picks itself. Local AI → Long reasoning remains a manual preference.
+    // picks itself. Saved Long reasoning prefs stay on disk and no longer steer.
     // The files leave the tray only once no ask stopped the turn, so the
     // answer's re-send still finds them.
     let files = state.trays.take(&conversation_id, &attachments)?;
@@ -5483,8 +5483,6 @@ pub fn run() {
             code_rollback::code_revert_run,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
-            commands::models::reset_reasoning_where_pref,
-            commands::models::set_reasoning_where_pref,
             board_watch_cmd::board_watch_view,
             board_watch_cmd::board_watch_save,
             board_watch_cmd::board_watch_mark,

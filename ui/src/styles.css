@@ -9280,8 +9280,7 @@ button.primary:not(.quick-chip) {
   align-items: center;
 }
 
-.local-library-tabs,
-.local-library-queue {
+.local-library-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;

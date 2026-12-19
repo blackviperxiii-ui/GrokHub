@@ -230,12 +230,12 @@ fn an_11_to_12_gb_gpu_gets_e4b() {
 }
 
 #[test]
-fn the_example_amd_16_gb_desktop_is_t3_on_26b_a4b() {
+fn the_example_amd_16_gb_desktop_is_t3_on_e4b() {
     // RX 9070 XT 16 GB + Radeon iGPU (left out), Ryzen 9 9950X3D, 58 GB RAM.
     let p = gpu(&[16_304], 59_392);
     let picks = run(&p);
     assert_eq!(buckets(&picks), [R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&p), "T3");
     assert_eq!(
         why(&picks, "Gemma 4 26B-A4B"),
@@ -274,17 +274,17 @@ fn with_optional_row() -> &'static [LocalModel] {
 }
 
 #[test]
-fn a_24_gb_gpu_gets_the_fast_26b_a4b_and_never_picks_an_optional_model() {
+fn a_24_gb_gpu_gets_the_fast_e4b_and_never_picks_an_optional_model() {
     let p = gpu(&[24_576], 65_536);
     let picks = run(&p);
     assert_eq!(buckets(&picks), [R; 3]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     // Without the cut 31B (T4), the curated 26B-A4B caps the tier at T3.
     assert_eq!(tier(&p), "T3");
     let picks = score(&p, with_optional_row(), &BenchCache::new());
     assert_eq!(picks[0].model.name, "Optional 30B");
     assert_eq!(picks[0].bucket, R);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(
         why(&picks, "Optional 30B"),
         "Fits in 24 GB of GPU memory, about 40 tok/s. Optional: Nyx Agent never picks it for you."
@@ -297,7 +297,7 @@ fn multi_gpu_sums_the_vram_and_still_caps_at_t3() {
     assert_eq!(p.budget(), (Memory::Gpu, 32_768));
     let picks = run(&p);
     assert_eq!(buckets(&picks), [R; 3]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&p), "T3");
 }
 
@@ -328,16 +328,16 @@ fn apple_unified_memory_budgets_70_percent_of_ram() {
 
     let picks = run(&apple(32_768));
     assert_eq!(buckets(&picks), [R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&apple(32_768)), "T3");
 
     let picks = run(&apple(49_152));
     assert_eq!(buckets(&picks), [R, R, R]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
 
     let picks = run(&apple(65_536));
     assert_eq!(buckets(&picks), [R; 3]);
-    assert_eq!(pre(&picks), Some("Gemma 4 26B-A4B"));
+    assert_eq!(pre(&picks), Some("Gemma 4 E4B"));
     assert_eq!(tier(&apple(65_536)), "T3");
 }
 
@@ -410,11 +410,11 @@ fn a_slow_speed_test_demotes_the_default_to_the_next_model() {
 #[test]
 fn the_default_is_speedy_then_capable_and_a_measured_speed_can_change_it() {
     let p = gpu(&[24_576], 65_536);
-    // Estimates: 26B-A4B stays the everyday pick among the curated Gemma defaults.
-    assert_eq!(pre(&run(&p)), Some("Gemma 4 26B-A4B"));
-    // Measured: a slow 26B demotes to E4B.
-    let bench: BenchCache = [("gemma-4-26b-a4b-it-abliterated-q4_k".to_string(), 7.5)].into();
-    assert_eq!(pre(&score(&p, defaults(), &bench)), Some("Gemma 4 E4B"));
+    // Estimates: E4B is the everyday pick; 26B-A4B stays for step-up.
+    assert_eq!(pre(&run(&p)), Some("Gemma 4 E4B"));
+    // Measured: a slow E4B can demote to E2B.
+    let bench: BenchCache = [("gemma-4-e4b-it-abliterated-q4_k".to_string(), 4.0)].into();
+    assert_eq!(pre(&score(&p, defaults(), &bench)), Some("Gemma 4 E2B"));
     // On 12 GB the E4B wins over E2B.
     assert_eq!(pre(&run(&gpu(&[12_288], 4_096))), Some("Gemma 4 E4B"));
 }
@@ -427,11 +427,11 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
         (6_143, Some("Gemma 4 E2B"), "T1"),
         (6_144, Some("Gemma 4 E4B"), "T2"),
         (10_240, Some("Gemma 4 E4B"), "T2"),
-        (15_360, Some("Gemma 4 26B-A4B"), "T3"),
+        (15_360, Some("Gemma 4 E4B"), "T3"),
         // 26B-A4B is the biggest non-optional default, so the tier stays T3.
-        (20_480, Some("Gemma 4 26B-A4B"), "T3"),
-        (24_576, Some("Gemma 4 26B-A4B"), "T3"),
-        (49_152, Some("Gemma 4 26B-A4B"), "T3"),
+        (20_480, Some("Gemma 4 E4B"), "T3"),
+        (24_576, Some("Gemma 4 E4B"), "T3"),
+        (49_152, Some("Gemma 4 E4B"), "T3"),
     ];
     for (vram, want, t) in cases {
         // 4 GB of RAM leaves no CPU budget, so only the GPU counts.
@@ -1079,4 +1079,26 @@ fn auto_home_never_picks_a_big_dense_file_that_would_split_with_the_cpu() {
         (own_speed_on(Some(&gpu(&[24_576], 65_536)), big.bytes) - own_speed(big.bytes)).abs()
             < 1e-9
     );
+}
+
+#[test]
+fn auto_home_prefers_the_small_everyday_catalog_model_over_26b() {
+    let e4b = crate::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").expect("E4B");
+    let g26 = crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").expect("26B");
+    let everyday = AutoFile {
+        path: PathBuf::from("/home/user/models").join(e4b.file),
+        model: Some(e4b),
+        bytes: e4b.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let heavy = AutoFile {
+        path: PathBuf::from("/home/user/models").join(g26.file),
+        model: Some(g26),
+        bytes: g26.download_mb * 1_024 * 1_024,
+        measured: None,
+    };
+    let both = [heavy.clone(), everyday.clone()];
+    assert_eq!(auto_home(&both), Some(everyday.path.clone()));
+    let rx = gpu(&[16_304], 59_392);
+    assert_eq!(auto_home_for(Some(&rx), &both), Some(everyday.path));
 }

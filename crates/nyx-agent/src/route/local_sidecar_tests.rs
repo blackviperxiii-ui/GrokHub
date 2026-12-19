@@ -287,6 +287,20 @@ fn keep_warm_holds_the_model_while_needed_and_unloads_after_the_timeout() {
 }
 
 #[test]
+fn keep_warm_skips_the_load_during_quiet_hours() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = std::env::temp_dir().join(format!("gh-sidecar-warm-quiet-{}", std::process::id()));
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    set_quiet_hours(true);
+    tick_keep_warm(&dir, true);
+    assert_eq!(LAST_NEEDED_SECS.load(Ordering::SeqCst), 0);
+    assert!(!WARMING.load(Ordering::SeqCst));
+    assert!(global_pid().is_none());
+    set_quiet_hours(false);
+}
+
+#[test]
 fn idle_unload_waits_for_requests_in_flight_and_counts_from_the_last_one_done() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     stop_global();

@@ -4347,19 +4347,24 @@ pub fn tick_quiet_unload() {
     }
 }
 
-/// Keep warm only when needed: while the model covers for the cloud (`needed`),
+/// Keep warm when Local AI wants the small default resident (`needed`):
 /// load it ahead of the next request and keep it loaded. Once it isn't needed,
 /// the idle rule unloads it [`super::local_perf::IDLE_UNLOAD_SECS`] later.
-/// The load runs on its own thread; a governor pause or the crash breaker
-/// still refuses it.
+/// The load runs on its own thread. Gaming, pause, quiet hours, a hold or a
+/// start already in flight skip the load so the tick never blocks startup.
 pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
     if !needed {
         return;
     }
-    LAST_NEEDED_SECS.store(unix_secs(), Ordering::SeqCst);
-    if local_gov::paused() || super::local_resident::held() || STARTING.load(Ordering::SeqCst) {
+    if super::gaming::is_active()
+        || quiet_hours()
+        || local_gov::paused()
+        || super::local_resident::held()
+        || STARTING.load(Ordering::SeqCst)
+    {
         return;
     }
+    LAST_NEEDED_SECS.store(unix_secs(), Ordering::SeqCst);
     let loaded = global_slot()
         .lock()
         .expect("sidecar global")

@@ -4472,6 +4472,11 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
         "{:?}",
         t1.rule_ids
     );
+    assert!(
+        t1.rule_ids.iter().any(|r| r == "auto:uncensored"),
+        "{:?}",
+        t1.rule_ids
+    );
     assert_eq!(
         super::local_live::local_reason(&t1.rule_ids, None, false, true, false),
         "keeping explicit content on this computer"
@@ -4540,6 +4545,11 @@ fn multi_turn_sequence_classifies_every_turn_fresh_without_sticky_explicit() {
     );
     assert!(
         !t4.rule_ids.iter().any(|r| r == "adult:local_only"),
+        "{:?}",
+        t4.rule_ids
+    );
+    assert!(
+        !t4.rule_ids.iter().any(|r| r == "auto:uncensored"),
         "{:?}",
         t4.rule_ids
     );

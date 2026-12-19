@@ -1205,7 +1205,7 @@ fn decide_inspect_inner(
     if gaming_guard {
         super::local_prewarm::cancel();
     }
-    let reasoning_where = super::prefs::effective(config_dir, override_key, code_local_only);
+    // Saved Long reasoning prefs stay on disk for old files; they no longer steer.
     let input = RouteInput {
         provider: call.provider,
         class: call.class,
@@ -1302,14 +1302,13 @@ fn decide_inspect_inner(
             && !call.adult
             && !gaming_guard
             && super::fleet_compute::client_should_use_fleet_gpu(),
-        reasoning_where,
+        reasoning_where: None,
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
-    if let Some(where_) = reasoning_where {
-        let tag = where_.rule_id();
-        if !route.rule_ids.iter().any(|r| r == tag) {
-            route.rule_ids.push(tag.into());
+    if call.adult || super::adult::refusal_prone(call.text) {
+        if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
+            route.rule_ids.push("auto:uncensored".into());
         }
     }
     let is_offline = matches!(
@@ -2448,7 +2447,8 @@ pub fn stream_routed(
     // Classify each user turn fresh: only an explicit newest ask or an active
     // 18+ voice keeps a chat turn local. Background work still checks the full
     // history so summaries never send explicit history online.
-    let ask_adult = super::adult::ask_explicit(&sent.input);
+    let ask_adult =
+        super::adult::ask_explicit(&sent.input) || super::adult::ask_refusal_prone(&sent.input);
     let must_stay = super::adult::voice_on(&sent.input);
     let background = class.trim().starts_with("background:");
     let turn_adult = if background {
@@ -2546,6 +2546,18 @@ pub fn stream_routed(
         };
         if !active_decision.route.rule_ids.iter().any(|r| r == rule) {
             active_decision.route.rule_ids.push(rule.into());
+        }
+        if ask_adult
+            && !active_decision
+                .route
+                .rule_ids
+                .iter()
+                .any(|r| r == "auto:uncensored")
+        {
+            active_decision
+                .route
+                .rule_ids
+                .push("auto:uncensored".into());
         }
     }
     let mut active_on_device = on_device;
@@ -2702,13 +2714,8 @@ pub fn stream_routed(
                 )));
             }
             let mut fleet_streamed = false;
-            let _keep_pick = super::local_swap::KeepPickGuard::arm(
-                active_decision
-                    .route
-                    .rule_ids
-                    .iter()
-                    .any(|r| r == super::ask::RULE_LIGHT_CHAT_LOCAL),
-            );
+            // Light chat on a loaded heavy home must still be free to step
+            // down to the small warm model (start-light-work-up).
             let step_out =
                 super::local::serve_request_streaming(class, &sent, cancel, &mut |ev| match ev {
                     None => {

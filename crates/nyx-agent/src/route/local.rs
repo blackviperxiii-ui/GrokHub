@@ -945,9 +945,13 @@ pub fn fallback_active() -> bool {
     FALLBACK_ACTIVE.load(Ordering::SeqCst) && toggle_on()
 }
 
-/// The model should be loaded ahead of time: offline, or online with no cloud
-/// model answering. Online with the cloud up, it loads on demand only.
+/// The model should stay loaded: Local AI is on and a runtime is installed,
+/// or the cloud cannot answer. The sampler keep-warm tick loads it in the
+/// background and holds it; gaming, pause and quiet hours skip that tick.
 pub fn warm_wanted() -> bool {
+    if toggle_on() && installed() {
+        return true;
+    }
     super::connectivity::sync_from_core();
     super::connectivity::state().prefer_local() || fallback_active()
 }
@@ -2474,5 +2478,27 @@ mod w3_tests {
 
         super::super::local_sidecar::clear_paths_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_ai_on_keeps_the_installed_default_warm() {
+        struct WarmDummy;
+        impl LocalRuntime for WarmDummy {
+            fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+                Ok(serde_json::json!({"label": labels[0], "score": 0.9}))
+            }
+            fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+                Ok(serde_json::json!({"summary": "ok"}))
+            }
+            fn difficulty(&self, _: &str) -> Result<Value, String> {
+                Ok(serde_json::json!({"d": 0.2}))
+            }
+        }
+        let before = warm_wanted();
+        {
+            let _on = ForceOn::with(Some(Arc::new(WarmDummy)));
+            assert!(warm_wanted(), "Local AI on with a runtime stays warm");
+        }
+        assert_eq!(warm_wanted(), before);
     }
 }
