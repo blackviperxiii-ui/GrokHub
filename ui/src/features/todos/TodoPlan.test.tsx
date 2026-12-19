@@ -1,9 +1,23 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TodoWire } from "../../api";
+import { steerTask, stopTask, type TodoWire } from "../../api";
 import { RailProvider } from "../rail/RailContext";
 import { DONE_EXIT_MS, RailTodoPlan, TodoPlan, workOrderPhase } from "./TodoPlan";
+
+vi.mock("../../api", () => ({
+  sessionToggleTodo: vi.fn(),
+  stopTask: vi.fn(),
+  steerTask: vi.fn(),
+}));
+
+function rail(todos: TodoWire[], conversationId = "c1") {
+  return (
+    <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
+      <RailTodoPlan todos={todos} conversationId={conversationId} />
+    </RailProvider>
+  );
+}
 
 const TODOS: TodoWire[] = [
   { id: "t1", content: "Inspect codebase", status: "completed", how: "rg search" },
@@ -38,6 +52,7 @@ describe("TodoPlan", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.clearAllMocks();
   });
 
   it("renders count, TodoProgress bar, muted how text, and toggles steps", () => {
@@ -165,5 +180,100 @@ describe("TodoPlan", () => {
     expect(workOrderPhase(stalled[0])).toBe("failed: stalled");
     render(<TodoPlan todos={stalled} surface="rail" conversationId="c1" />);
     expect(screen.getByText("failed: stalled")).toBeVisible();
+  });
+
+  it("keeps a plan with a failed or stopped helper in the rail", () => {
+    for (const bad of ["failed", "cancelled"]) {
+      const plan = orders("done").map((t, i) => (i === 1 ? { ...t, status: bad } : t));
+      const { unmount } = render(rail(plan));
+      act(() => {
+        vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+      });
+      expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
+      unmount();
+    }
+  });
+
+  it("keeps a done plan up while a row is open, then exits once it closes", () => {
+    render(rail(orders("done")));
+    fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 1" }));
+    act(() => {
+      vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+    });
+    expect(screen.getByTestId("plan-detail-wo-1")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide details for Work order 1" }));
+    act(() => {
+      vi.advanceTimersByTime(DONE_EXIT_MS + 50);
+    });
+    expect(screen.queryByRole("region", { name: "Agent plan" })).toBeNull();
+  });
+
+  it("closes Steer when the helper finishes, and on Escape or Cancel", () => {
+    const { rerender } = render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    const openSteer = () => fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    const input = () => screen.queryByRole("textbox", { name: "What Work order 1 should do next" });
+
+    openSteer();
+    fireEvent.keyDown(input()!, { key: "Escape" });
+    expect(input()).toBeNull();
+
+    openSteer();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(input()).toBeNull();
+
+    openSteer();
+    fireEvent.change(input()!, { target: { value: "use the cache" } });
+    rerender(<TodoPlan todos={orders("done")} surface="rail" conversationId="c1" />);
+    expect(input()).toBeNull();
+    expect(steerTask).not.toHaveBeenCalled();
+  });
+
+  it("drops the open row, Steer draft and error when the chat changes", async () => {
+    vi.mocked(stopTask).mockRejectedValueOnce(new Error("helper is gone"));
+    const { rerender } = render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "half typed" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Stop Work order 3" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("helper is gone");
+
+    rerender(<TodoPlan todos={orders("working")} surface="rail" conversationId="c2" />);
+    expect(screen.queryByTestId("plan-detail-wo-2")).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Steer Work order 1" }));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("ignores repeat Stop and Steer clicks while a call is in flight", async () => {
+    let finish!: () => void;
+    vi.mocked(stopTask).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({} as never);
+      }),
+    );
+    render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    const stop = screen.getByRole("button", { name: "Stop Work order 1" });
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+    expect(stopTask).toHaveBeenCalledTimes(1);
+    expect(stop).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer Work order 1" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop Work order 2" })).toBeEnabled();
+
+    await act(async () => {
+      finish();
+    });
+    expect(stop).toBeEnabled();
+  });
+
+  it("shows the model without internal rung jargon", () => {
+    render(<TodoPlan todos={orders("working")} surface="rail" conversationId="c1" />);
+    expect(screen.getAllByText("grok-code-fast")).toHaveLength(3);
+    expect(screen.queryByText(/rung/)).toBeNull();
   });
 });
