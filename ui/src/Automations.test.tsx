@@ -527,6 +527,22 @@ describe("Automations instructions and last reply", () => {
     expect(text).toHaveClass("auto-instructions-text--clamped");
   });
 
+  it("shows a newer saved reply after returning to the tab, not this page's older one", async () => {
+    api.listAutomations.mockResolvedValue([row({ lastReply: "Inbox: 2 new mails." })]);
+    api.runAutomation.mockResolvedValue({ text: "Inbox: 5 new mails.", error: "", stop: "end_turn" });
+    const view = render(<Automations />);
+    const card = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    await userEvent.click(card.getByRole("button", { name: "Run now" }));
+    expect(await card.findByRole("group", { name: "Run reply" })).toHaveTextContent("Inbox: 5 new mails.");
+
+    view.rerender(<Automations active={false} />);
+    api.listAutomations.mockResolvedValue([row({ lastReply: "Inbox is unreachable." })]);
+    view.rerender(<Automations active />);
+    const kept = await screen.findByRole("group", { name: "Last run" });
+    expect(kept).toHaveTextContent("Inbox is unreachable.");
+    expect(screen.queryByText("Inbox: 5 new mails.")).toBeNull();
+  });
+
   it("shows the kept reply as Last run, and this visit's run reply over it", async () => {
     api.listAutomations.mockResolvedValue([
       row({ lastReply: "Inbox: 2 new mails." }),

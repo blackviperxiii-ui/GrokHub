@@ -146,7 +146,11 @@ export function Automations({
     let stale = false;
     listAutomations().then(
       (got) => {
-        if (!stale) setRows(got);
+        if (stale) return;
+        setRows(got);
+        // Runs while the tab was away only reached the saved lastReply: drop
+        // this page's older replies so the newest run shows.
+        setResults({});
       },
       (err) => {
         if (!stale) setNote(errorText(err));
