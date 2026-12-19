@@ -8200,6 +8200,8 @@ button.primary:not(.quick-chip) {
 }
 
 .fix-window {
+  align-self: center;
+  max-width: 100%;
   width: min(560px, 100%);
   max-height: calc(100vh - 32px);
   overflow-y: auto;
@@ -8207,6 +8209,11 @@ button.primary:not(.quick-chip) {
   flex-wrap: nowrap;
   align-items: stretch;
   gap: 8px;
+}
+
+.fix-window > .empty {
+  margin: 0;
+  padding: 12px 0;
 }
 
 .fix-head {
