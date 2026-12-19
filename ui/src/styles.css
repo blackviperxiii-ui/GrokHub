@@ -13436,6 +13436,25 @@ fieldset.channel label {
   }
 }
 
+@media (max-width: 600px) {
+  .rail button[aria-current="page"] {
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
+@media (max-width: 600px) and (hover: hover) and (pointer: fine) {
+  .rail button[aria-current="page"]:hover:not(:disabled),
+  :root[data-theme="light"] .rail button[aria-current="page"]:hover:not(:disabled) {
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
+@media (max-width: 600px) and (hover: hover) and (pointer: fine) and (prefers-color-scheme: light) {
+  :root:not([data-theme]) .rail button[aria-current="page"]:hover:not(:disabled) {
+    box-shadow: inset 0 -2px 0 var(--amber);
+  }
+}
+
 .rail button:focus-visible,
 .rail-advanced .rail-section-toggle:focus-visible {
   outline: 2px solid var(--red);
