@@ -66,6 +66,8 @@ pub struct Row {
     pub wait: String,
     /// Delivery · run · completion line; empty while clear.
     pub lifecycle: String,
+    /// The newest run's reply or error, kept across restarts; `None` before any.
+    pub last_reply: Option<String>,
 }
 
 /// The check gate the Automations page shows on a row.
@@ -93,6 +95,7 @@ pub fn rows(list: &[Automation], clock: LocalClock) -> Vec<Row> {
             },
             wait: nyx_core::wait_line(&a.wait).unwrap_or_default(),
             lifecycle: nyx_core::lifecycle_line(&a.lifecycle).unwrap_or_default(),
+            last_reply: (!a.last_reply.is_empty()).then(|| a.last_reply.clone()),
         })
         .collect()
 }
@@ -342,6 +345,7 @@ pub fn edit_by(
             run_count: old.run_count,
             health: old.health.clone(),
             lifecycle: old.lifecycle.clone(),
+            last_reply: old.last_reply.clone(),
             ..parsed
         };
         list[at] = nyx_core::ensure_automation_schedule(next, clock);
@@ -539,6 +543,12 @@ impl RunResult {
 }
 
 fn settle(a: Automation, result: &RunResult) -> Automation {
+    // The card's "Last run": the error when there is one, else the reply.
+    let reply = match result.failure_reason() {
+        Some(reason) if !reason.trim().is_empty() => reason,
+        _ => result.text.as_str(),
+    };
+    let a = nyx_core::keep_automation_reply(a, reply);
     if let Some(reason) = result.failure_reason() {
         nyx_core::mark_automation_failed(a, reason)
     } else {
@@ -1810,6 +1820,50 @@ mod tests {
         assert_eq!(status, BoardStatus::FollowUp);
         assert_eq!(marks(), marked(4, 2));
         assert_eq!(card_origin(&dir, &mine), RunOrigin::Window);
+    }
+
+    #[test]
+    fn automations_settle_keeps_the_reply_and_an_error_until_a_newer_run() {
+        let dir = temp_dir("last-reply");
+        let list = add(&dir, "every day at 7am check disk", tuesday_8am()).expect("a");
+        assert_eq!(rows(&list, tuesday_8am())[0].last_reply, None);
+        let run = |text: &str, error: &str| RunResult {
+            text: text.into(),
+            error: error.into(),
+            stop: if error.is_empty() {
+                "end_turn"
+            } else {
+                "error"
+            }
+            .into(),
+            delivery: nyx_core::Delivery::NoDestination,
+        };
+        let id = list[0].id.clone();
+        settle_run(&dir, &id, &run("Disk is 91% full.", "")).expect("ok run");
+        let reply = |dir: &Path| {
+            rows(&load(dir).expect("list"), tuesday_8am())[0]
+                .last_reply
+                .clone()
+        };
+        assert_eq!(reply(&dir).as_deref(), Some("Disk is 91% full."));
+
+        settle_run(&dir, &id, &run("   ", "")).expect("empty run");
+        assert_eq!(reply(&dir).as_deref(), Some("Disk is 91% full."));
+
+        settle_run(&dir, &id, &run("", "Add an xAI API key in Settings first."))
+            .expect("failed run");
+        assert_eq!(
+            reply(&dir).as_deref(),
+            Some("Add an xAI API key in Settings first.")
+        );
+
+        settle_run(&dir, &id, &run("Disk is fine now.", "")).expect("newer run");
+        assert_eq!(reply(&dir).as_deref(), Some("Disk is fine now."));
+        let saved = std::fs::read_to_string(path(&dir)).expect("file");
+        assert!(
+            saved.contains(r#""lastReply": "Disk is fine now.""#),
+            "{saved}"
+        );
     }
 
     #[test]

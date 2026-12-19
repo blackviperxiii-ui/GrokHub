@@ -197,6 +197,7 @@ pub fn automation_from_seed(seed: &str) -> Option<Automation> {
             }
             let mins = (loop_interval_ms(&interval)? / 60_000).clamp(1, HEARTBEAT_MAX_MIN);
             Some(Automation {
+                last_reply: String::new(),
                 id: String::new(),
                 name: prompt.clone(),
                 schedule: "heartbeat".into(),

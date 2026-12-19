@@ -53,6 +53,8 @@ import {
   Automations,
   AUTOMATIONS_EMPTY,
   checkLine,
+  INSTRUCTIONS_CLAMP_CHARS,
+  instructionsLine,
   KEEP_RUNNING,
   lifecycleLine,
   waitLine,
@@ -71,6 +73,7 @@ function row(over: Partial<AutomationRow>): AutomationRow {
     gate: { onChange: false, noAgent: false },
     wait: "",
     lifecycle: "",
+    lastReply: null,
     ...over,
   };
 }
@@ -479,6 +482,71 @@ describe("Automations errors and busy guards", () => {
     expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
     await act(async () => finish([row({ summary: "daily at 08:00" })]));
     expect(await screen.findByText("daily at 08:00")).toBeInTheDocument();
+  });
+});
+
+describe("Automations instructions and last reply", () => {
+  beforeEach(() => {
+    for (const fn of [api.listAutomations, api.runAutomation]) fn.mockReset();
+    api.listSuggestedAutomations.mockReset().mockResolvedValue([]);
+    api.listAutomationBlueprints.mockReset().mockResolvedValue([]);
+    api.getAutomationsService.mockReset().mockRejectedValue("unknown command");
+    ranHandlers.length = 0;
+  });
+
+  it("instructionsLine skips empty words and words that repeat the name", () => {
+    expect(instructionsLine(row({ instructions: "  " }))).toBeNull();
+    expect(instructionsLine(row({ name: "Check disk", instructions: "check disk" }))).toBeNull();
+    expect(instructionsLine(row({}))).toBe("every weekday at 9am summarize my inbox");
+  });
+
+  it("shows each card's instructions, even with Edit hidden, and clamps long ones", async () => {
+    const long = `${"Read every unread mail in the work inbox and list who wrote, ".repeat(3)}then draft replies.`;
+    expect(long.length).toBeGreaterThan(INSTRUCTIONS_CLAMP_CHARS);
+    api.listAutomations.mockResolvedValue([
+      row({ describe: null }),
+      row({ id: "auto-2", name: "long one", instructions: long }),
+    ]);
+    render(<Automations />);
+    const short = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    expect(short.getByText("every weekday at 9am summarize my inbox")).toBeInTheDocument();
+    expect(short.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(short.queryByRole("button", { name: "Show more" })).toBeNull();
+
+    const card = within(screen.getByRole("listitem", { name: "long one" }));
+    const text = card.getByText(long);
+    expect(text).toHaveClass("auto-instructions-text--clamped");
+    const more = card.getByRole("button", { name: "Show more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(more).toHaveAttribute("aria-controls", text.id);
+    await userEvent.click(more);
+    expect(text).not.toHaveClass("auto-instructions-text--clamped");
+    const less = card.getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(less);
+    expect(text).toHaveClass("auto-instructions-text--clamped");
+  });
+
+  it("shows the kept reply as Last run, and this visit's run reply over it", async () => {
+    api.listAutomations.mockResolvedValue([
+      row({ lastReply: "Inbox: 2 new mails." }),
+      row({ id: "auto-2", name: "never ran" }),
+    ]);
+    api.runAutomation.mockResolvedValue({ text: "Inbox: 5 new mails.", error: "", stop: "end_turn" });
+    render(<Automations />);
+    const card = within(await screen.findByRole("listitem", { name: "summarize my inbox" }));
+    const kept = card.getByRole("group", { name: "Last run" });
+    expect(kept).toHaveTextContent("Last run");
+    expect(kept).toHaveTextContent("Inbox: 2 new mails.");
+    const never = within(screen.getByRole("listitem", { name: "never ran" }));
+    expect(never.queryByRole("group", { name: "Last run" })).toBeNull();
+    expect(never.queryByRole("group", { name: "Run reply" })).toBeNull();
+
+    await userEvent.click(card.getAllByRole("button", { name: "Run now" })[0]);
+    const fresh = await card.findByRole("group", { name: "Run reply" });
+    expect(fresh).toHaveTextContent("Inbox: 5 new mails.");
+    expect(card.queryByText("Inbox: 2 new mails.")).toBeNull();
+    expect(card.queryByText("Last run")).toBeNull();
   });
 });
 

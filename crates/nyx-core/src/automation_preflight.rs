@@ -268,6 +268,7 @@ mod tests {
 
     fn job(check: &str, instructions: &str, no_agent: bool) -> Automation {
         Automation {
+            last_reply: String::new(),
             id: "auto-1".into(),
             name: "test".into(),
             schedule: "daily".into(),

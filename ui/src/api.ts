@@ -1227,6 +1227,8 @@ export interface AutomationRow {
   wait: string;
   /** Delivery · run · completion line; empty while clear. */
   lifecycle: string;
+  /** The newest run's reply, or its error, kept across restarts; null before any run. */
+  lastReply: string | null;
 }
 
 /** The local wall clock, so next-run times read in the user's own zone. */
