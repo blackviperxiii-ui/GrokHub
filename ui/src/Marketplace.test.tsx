@@ -770,6 +770,84 @@ describe("Marketplace featured catalog, Update and Remove", () => {
     expect(card("ship-kit").getByText("Trusted · off")).toBeVisible();
     expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
   });
+
+  it("drops catalog without clobbering marketUrl on typed fetchList failure", async () => {
+    api.getPlugins.mockResolvedValue(page([], "", "https://example.com/good.json"));
+    api.fetchPluginMarket
+      .mockResolvedValueOnce({
+        entries: [entry({ name: "ship-kit" })],
+        page: page([], "1 entry.", "https://example.com/good.json"),
+        read: true,
+      })
+      .mockResolvedValueOnce({
+        entries: [],
+        page: page([], { ok: false, note: "Bad catalog index." }, "https://example.com/bad.json"),
+        read: false,
+      });
+
+    render(<PluginsTab />);
+    expect(await screen.findByRole("listitem", { name: "ship-kit" })).toBeVisible();
+
+    await userEvent.click(screen.getByText(OTHER_CATALOGS));
+    const urlInput = screen.getByRole("textbox", { name: "Plugin catalog" });
+    await userEvent.clear(urlInput);
+    await userEvent.type(urlInput, "https://example.com/typed.json");
+    await userEvent.click(screen.getByRole("button", { name: "Load catalog" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("Bad catalog index.");
+    expect(screen.queryByRole("listitem", { name: "ship-kit" })).toBeNull();
+    expect(urlInput).toHaveValue("https://example.com/typed.json");
+  });
+
+  it("disables Load catalog when the catalog URL is empty or whitespace", async () => {
+    api.getPlugins.mockResolvedValue(page([], "", ""));
+    render(<PluginsTab />);
+    await screen.findByRole("list", { name: "Installed plugins" }).catch(() => screen.findByText(PLUGINS_EMPTY));
+
+    await userEvent.click(screen.getByText(OTHER_CATALOGS));
+    const loadBtn = screen.getByRole("button", { name: "Load catalog" });
+    const urlInput = screen.getByRole("textbox", { name: "Plugin catalog" });
+    expect(loadBtn).toBeDisabled();
+
+    await userEvent.type(urlInput, "   ");
+    expect(loadBtn).toBeDisabled();
+
+    await userEvent.type(urlInput, "https://example.com/index.json");
+    expect(loadBtn).toBeEnabled();
+  });
+
+  it("shows a Clear button on filtered-empty search that resets query and category", async () => {
+    api.getPlugins.mockResolvedValue(page([], "", "https://example.com/index.json"));
+    api.fetchPluginMarket.mockResolvedValue({
+      entries: [
+        entry({ name: "ship-kit", category: "Dev" }),
+        entry({
+          name: "deploy-kit",
+          description: "Deploy steps",
+          source: "https://example.com/deploy-kit.git",
+          category: "Ops",
+        }),
+      ],
+      page: page([], "2 entries.", "https://example.com/index.json"),
+      read: true,
+    });
+
+    render(<PluginsTab />);
+    expect(await screen.findByRole("listitem", { name: "ship-kit" })).toBeVisible();
+
+    const search = screen.getByRole("searchbox", { name: /Search catalog/i });
+    const category = screen.getByRole("combobox", { name: /Category/i });
+    await userEvent.selectOptions(category, "Ops");
+    await userEvent.type(search, "ship");
+
+    expect(screen.getByText(MARKET_NONE_MATCHED)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+
+    expect(search).toHaveValue("");
+    expect(category).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "ship-kit" })).toBeVisible();
+    expect(screen.getByRole("listitem", { name: "deploy-kit" })).toBeVisible();
+  });
 });
 
 describe("index helpers", () => {
