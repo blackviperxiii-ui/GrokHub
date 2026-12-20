@@ -1,0 +1,1 @@
+- Auto Router: do not train a model or effort on results from another arm in the same turn, or take late results from a different turn.

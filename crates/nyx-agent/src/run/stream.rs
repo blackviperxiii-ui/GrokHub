@@ -245,7 +245,7 @@ pub(super) fn stream_and_decode_step(
     // Hermes 4 (and similar) put `<think>` in content; fold those into the
     // Thought panel even when the tags split across chunks or never close.
     let mut think_tags = nyx_core::ThinkTagFold::new();
-    let streamed = crate::route::live::stream_routed(
+    let streamed = crate::route::live::stream_routed_for_turn(
         input.client,
         &prepared.req,
         input.cancel,
@@ -287,6 +287,7 @@ pub(super) fn stream_and_decode_step(
             }
         },
         prepared.class,
+        state.router_turn_id,
     );
     emit_think_tag_out(
         think_tags.finish(),

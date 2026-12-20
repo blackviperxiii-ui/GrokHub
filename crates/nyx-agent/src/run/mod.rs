@@ -433,6 +433,8 @@ pub struct TurnKept {
 
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
 struct TurnState {
+    /// Stable for this submitted ask, even when its wire messages are rebuilt.
+    router_turn_id: Option<u64>,
     usage: Usage,
     /// The cause a stopping site named, read by [`finish`].
     end: Option<EndCause>,
@@ -575,6 +577,7 @@ impl TurnState {
                 .flatten(),
         );
         Self {
+            router_turn_id: (input.depth == 0).then(crate::route::live::new_user_turn_id),
             usage: input.usage_base.clone(),
             end: None,
             gate: input.gate,

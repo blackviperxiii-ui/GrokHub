@@ -1,0 +1,1 @@
+- Router: sensitive turns now use rule-based classification without adding text embeddings to local routing memory.

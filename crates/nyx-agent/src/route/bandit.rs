@@ -1035,14 +1035,43 @@ fn put(key: &str, p: Pending) {
     });
 }
 
-/// How a call of `key`'s turn ended, and what it cost (xAI ticks, 1e-10 USD).
-pub fn note_call(key: &str, ok: bool, cancelled: bool, ticks: i64) {
+/// Check the sent (and, if reported, served) model and effort, not merely
+/// the first selection. A fast variant or opaque redirect isn't proof of
+/// equivalent treatment. A configured provider's exact wire id is canonical.
+fn matches_executed_arm(planned: &str, used: &super::log::Chosen, served: Option<&str>) -> bool {
+    let Some((model, effort)) = planned.rsplit_once('@') else {
+        return false;
+    };
+    let canonical = |effort: &str| nyx_core::parse_reasoning_effort(effort);
+    let used_effort = used.effort.as_deref().unwrap_or("-");
+    let same_effort = effort == used_effort
+        || canonical(effort).is_some_and(|e| canonical(used_effort) == Some(e));
+    let same_serve = served.is_none_or(|served| {
+        served == used.model
+            || nyx_core::model_registry::split_provider_model(&used.model)
+                .is_some_and(|(id, wire)| id == used.provider && wire == served)
+    });
+    model == used.model && same_effort && same_serve
+}
+
+/// Accumulate evidence only for the exact running turn and arm. A different
+/// arm makes the entire reward ambiguous; the route span still records it.
+pub(super) fn note_call(
+    key: &str,
+    turn: u64,
+    used: &super::log::Chosen,
+    done: &super::live::RouteDone,
+) {
     pending(|map| {
-        if let Some(p) = map.get_mut(key) {
+        if let Some(p) = map.get_mut(key).filter(|p| p.turn == turn && !p.skip) {
+            if !matches_executed_arm(&p.arm, used, done.served_model.as_deref()) {
+                p.skip = true;
+                return;
+            }
             p.calls += 1;
-            p.ok = ok;
-            p.cancelled |= cancelled;
-            p.ticks = p.ticks.saturating_add(ticks.max(0));
+            p.ok = done.ok;
+            p.cancelled |= done.cancelled;
+            p.ticks = p.ticks.saturating_add(done.usage.cost_in_usd_ticks.max(0));
         }
     });
 }
