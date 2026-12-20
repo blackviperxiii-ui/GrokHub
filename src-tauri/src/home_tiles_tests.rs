@@ -442,6 +442,7 @@ fn the_journal_tile_opens_a_mission_chat_only_for_a_viewer_who_sees_it() {
         leaning: None,
         chosen: None,
         mission: mission.map(str::to_string),
+        board_id: None,
     };
     let page = journal::Page {
         active: vec![question(Some("shell-desktop-1")), question(None)],

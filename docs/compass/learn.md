@@ -33,3 +33,5 @@
 
 ## See also
 - [nyx-core](nyx-core.md), [self-improve](self-improve.md), [ask-offers](ask-offers.md), [heartbeat](heartbeat.md), [router](router.md)
+
+Pulse trait signals carry the strength of that action: an explicit like/dislike is one vote, while a glance, reopen or snooze contributes less. Weak evidence does not trip the abrupt reversal used for repeat explicit corrections. Pulse does not reuse legacy taste for a trait the user marked wrong or forgot. The learning pause changes a process-local recording generation; a pending router outcome may settle only in the same unpaused generation. Activity learning controls do not erase independent memory, chat, Pulse preference or local tuning stores.

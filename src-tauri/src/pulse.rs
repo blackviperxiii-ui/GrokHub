@@ -753,7 +753,6 @@ fn build(
         ..Default::default()
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
-    let (today, older) = pc::feed_day(cards, &inputs);
     let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let taste = card_taste::load(config_dir);
     let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
@@ -764,10 +763,13 @@ fn build(
         learned,
         now_ms,
     );
-    // Unified taste, interest weights/mutes, source bias, and trait beliefs.
-    let (today, older) = (
-        card_taste::rank_live_with_signals(today, &signals, now_ms),
-        card_taste::rank_live_with_signals(older, &signals, now_ms),
+    // Rank before Today quotas so an eligible, relevant post can win a slot
+    // rather than being left under Earlier by the pre-ranking time sort.
+    let (today, older) = pc::feed_day_ranked(
+        cards,
+        &inputs,
+        |c| signals.allows_card(c),
+        |posts| card_taste::rank_live_with_signals(posts, &signals, now_ms),
     );
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
     // Only marks which posts are saved; a damaged file shows on the Saved page.
@@ -887,6 +889,9 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         // Not interested trains card taste only, so one or two clicks stay small.
         Act::Dismiss | Act::Delete | Act::Dislike => (None, None),
         Act::NotThis | Act::NotInterested => (Some(Outcome::Dismissed), Some(false)),
+        // Like and Save share one positive reaction. A retry or a Save
+        // on a post already Liked must not teach it twice.
+        Act::Love | Act::Save if card.reaction == Some(CardReaction::Up) => (None, None),
         // Love on a source post also absorbs More like this (shift true).
         Act::Love if source => (Some(Outcome::Accepted), Some(true)),
         Act::Love | Act::Accept | Act::AddSkill | Act::Save => (Some(Outcome::Accepted), None),
@@ -983,10 +988,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 Some(saved) => {
                     saved.reaction = None;
                     learn_taste(config_dir, &card, None, Some(Reaction::Like), now_ms)?;
-                    pulse_feed::with_state(config_dir, |s| {
-                        s.taste_events
-                            .retain(|e| !(e.kind == TasteKind::Love && e.text == card.title));
-                    })?;
+                    pulse_feed::retract_love(config_dir, &card.title, now_ms)?;
                     if card.kind == UpdateKind::Idea {
                         idea_retract(config_dir, &card, InterestSignal::MoreLikeThis, now_ms)?;
                         pulse_feed::with_ideas_state(config_dir, |s| {
@@ -1081,6 +1083,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         Act::Snooze => Some(crate::proactive::Feedback::Later(pc::snooze_until(
             now_ms, day.hour, day.minute,
         ))),
+        Act::Love if !changed => None,
         Act::Accept | Act::AddSkill | Act::Love => Some(crate::proactive::Feedback::Used),
         Act::Dismiss | Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
     };
@@ -1139,20 +1142,21 @@ fn source_more_like(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Result
     )
     .map(|_| ())?;
     let cache_path = config_dir.join(ps::CACHE_FILE);
-    let mut cache = ps::load_cache(&cache_path);
-    cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), 1);
-    cache.queue_related(
-        &ps::related_query(&card.title),
-        card.pulse.because.as_deref(),
-    );
-    if let Some((kind, entry)) = ps::place_from_card(card) {
-        let ready = cache.note_place(kind, &entry);
-        ps::save_cache(&cache_path, &cache)?;
-        if ready {
-            follow_place(config_dir, kind, &entry)?;
-        }
-    } else {
-        ps::save_cache(&cache_path, &cache)?;
+    let place = ps::place_from_card(card);
+    let should_follow = pulse_feed::update_source_cache(&cache_path, |cache| {
+        cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), 1);
+        cache.queue_related_for_card(
+            &card.id,
+            &ps::related_query(&card.title),
+            card.pulse.because.as_deref(),
+        );
+        let ready = place
+            .as_ref()
+            .is_some_and(|(kind, entry)| cache.note_place(*kind, entry));
+        (ready, true)
+    })?;
+    if should_follow && let Some((kind, entry)) = place {
+        follow_place(config_dir, kind, &entry)?;
     }
     Ok(())
 }
@@ -1179,9 +1183,10 @@ fn source_less_like(
     )
     .map(|_| ())?;
     let cache_path = config_dir.join(ps::CACHE_FILE);
-    let mut cache = ps::load_cache(&cache_path);
-    cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
-    ps::save_cache(&cache_path, &cache)?;
+    pulse_feed::update_source_cache(&cache_path, |cache| {
+        cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
+        ((), true)
+    })?;
     Ok(())
 }
 
@@ -1200,9 +1205,11 @@ fn source_unlike_more(config_dir: &Path, card: &UpdateCard, now_ms: u64) -> Resu
     crate::interests::retract_feedback(config_dir, &text, InterestSignal::MoreLikeThis, now_ms)
         .map(|_| ())?;
     let cache_path = config_dir.join(ps::CACHE_FILE);
-    let mut cache = ps::load_cache(&cache_path);
-    cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
-    ps::save_cache(&cache_path, &cache)?;
+    pulse_feed::update_source_cache(&cache_path, |cache| {
+        cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), -1);
+        cache.retract_related_for_card(&card.id);
+        ((), true)
+    })?;
     // Take back Accepted + More like this category points Love wrote.
     retract_idea_like_learned(config_dir, card);
     Ok(())
@@ -1360,10 +1367,7 @@ pub struct TidyPreview {
     pub paths: Vec<String>,
 }
 
-fn tidy_offer(
-    card: &UpdateCard,
-    index: usize,
-) -> Result<&nyx_core::card_report::FixOffer, String> {
+fn tidy_offer(card: &UpdateCard, index: usize) -> Result<&nyx_core::card_report::FixOffer, String> {
     if card.source_id != nyx_core::downloads_tidy::SOURCE_ID {
         return Err("That fix is not a Downloads cleanup move.".into());
     }
@@ -1838,7 +1842,10 @@ mod tests {
         assert_eq!(preview.label, "Move these 2 files to the Recycle Bin");
         assert_eq!(
             preview.names,
-            vec!["OldAppSetup.exe".to_string(), "ToolInstaller.msi".to_string()]
+            vec![
+                "OldAppSetup.exe".to_string(),
+                "ToolInstaller.msi".to_string()
+            ]
         );
         assert!(
             preview
@@ -2214,8 +2221,10 @@ mod tests {
         let d = dirs("post", &sample());
         let loved = act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
         assert!(loved.feed[0].loved);
-        // A second Love adds no second line.
+        let learned = reactions::load(&reactions_path(&d.config));
+        // A retry adds neither another ledger line nor another ranking vote.
         act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love again");
+        assert_eq!(reactions::load(&reactions_path(&d.config)), learned);
         assert_eq!(
             memory(),
             "- [2026-10-25] pulse: liked \"Board\" reason=liked\n"
@@ -2448,6 +2457,34 @@ mod tests {
         assert_eq!(
             discuss(&d.config, "post-1", NOW).map(|s| s.text),
             Err("That card is gone. The page now shows what is left.".to_string())
+        );
+    }
+
+    #[test]
+    fn unlike_retracts_its_unclaimed_search_but_not_another_cards_contribution() {
+        let mut cards = sample();
+        let post = cards.iter_mut().find(|card| card.id == "post-1").unwrap();
+        post.source_id = "pulse:writer:unlike-search".into();
+        post.pulse.because = Some("Rust".into());
+        let d = dirs("unlike-search", &cards);
+        let path = d.config.join(ps::CACHE_FILE);
+        act(&d.config, "post-1", Act::Love, &day(), NOW).expect("love");
+        let queued = ps::load_cache(&path);
+        assert_eq!(queued.related[0].cards[0].card_id, "post-1");
+        let query = queued.related[0].query.clone();
+        pulse_feed::update_source_cache(&path, |cache| {
+            cache.queue_related_for_card("other-post", &query, Some("another anchor"));
+            ((), true)
+        })
+        .unwrap();
+        act(&d.config, "post-1", Act::Unlove, &day(), NOW + 1).expect("unlike");
+        let queued = ps::load_cache(&path);
+        assert_eq!(queued.related.len(), 1);
+        assert_eq!(queued.related[0].cards.len(), 1);
+        assert_eq!(queued.related[0].cards[0].card_id, "other-post");
+        assert_eq!(
+            queued.related[0].topics().collect::<Vec<_>>(),
+            [Some("another anchor")]
         );
     }
 
