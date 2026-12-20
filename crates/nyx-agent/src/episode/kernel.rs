@@ -258,6 +258,7 @@ pub fn run_episode(
         if run.obs.is_none() {
             run.obs = run.observe();
         }
+        run.note_unresolved();
         let turn = match run.ask_worker() {
             Ok(turn) => turn,
             // Stop or Halt mid-call: the top of the loop ends the episode.
@@ -615,7 +616,33 @@ impl Run<'_, '_> {
     /// then once up the route ladder ([`ESCALATED_CLASS`]); each
     /// retry writes a quiet `checker_error` span. Still nothing: a reject
     /// with [`CHECKER_UNAVAILABLE`].
+    /// Put the reconcile note on the next worker step when a desktop or
+    /// browser action is still Dispatched or Unknown. The observation
+    /// taken just above is the fresh look. The records stay unresolved
+    /// until VerifyGate has refused a pass, or resume marks them.
+    fn note_unresolved(&mut self) {
+        let open = crate::harness::desktop_journal::unresolved(self.k.config_dir, &self.ep.chat_id);
+        if open.is_empty() {
+            return;
+        }
+        let note = crate::harness::desktop_journal::reconcile_note(&open);
+        self.ep.note = Some(match self.ep.note.take() {
+            Some(prev) if !prev.contains(crate::harness::desktop_journal::RECONCILE_HEAD) => {
+                format!("{prev}\n{note}")
+            }
+            Some(prev) => prev,
+            None => note,
+        });
+    }
+
     fn check(&mut self, fin: &Observation) -> (Verdict, Option<CallTokens>) {
+        if crate::harness::desktop_journal::has_unresolved(self.k.config_dir, &self.ep.chat_id) {
+            crate::harness::desktop_journal::mark_reconciled(self.k.config_dir, &self.ep.chat_id);
+            return (
+                Verdict::Reject("an action's outcome is still unknown".into()),
+                None,
+            );
+        }
         for i in 0..3 {
             let call = match i {
                 2 => verify_call_at(
@@ -784,7 +811,17 @@ impl Run<'_, '_> {
             owner: None,
             session: Some(&self.ep.chat_id),
         };
+        let journal = crate::harness::desktop_journal::begin(
+            self.k.config_dir,
+            &self.ep.chat_id,
+            &call.call_id,
+            &call.name,
+            &call.arguments,
+        );
         let out = tools::dispatch(&ctx, &call.name, &call.arguments);
+        if let Some(open) = journal {
+            open.settle(&out);
+        }
         if call.name == "screenshot" {
             self.obs = Some(Observation::from_output(&out));
             return (out, None);

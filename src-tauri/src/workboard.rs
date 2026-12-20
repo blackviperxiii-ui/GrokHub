@@ -1169,10 +1169,13 @@ pub(crate) async fn session_toggle_todo(
             rung: t.rung,
             findings: t.findings.clone(),
             decisions: t.decisions.clone(),
-            verification: t.verification.as_ref().map(|v| nyx_core::wire::TodoVerification {
-                checks: v.checks.clone(),
-                verdict: v.verdict.clone(),
-            }),
+            verification: t
+                .verification
+                .as_ref()
+                .map(|v| nyx_core::wire::TodoVerification {
+                    checks: v.checks.clone(),
+                    verdict: v.verdict.clone(),
+                }),
         })
         .collect();
     let event = crate::agent::UiEvent::Todos { todos: wire };
@@ -1312,7 +1315,18 @@ pub fn resume(
             // A card a browser wrote resumes in its chat as a browser's run.
             start_card_run(config_dir, cards, id, &conversation)?;
             // The block names the cut, so it is built before the resume clears it.
-            let prompt = res::resume_block(&cards[i]);
+            let session = cards[i]
+                .checkpoint
+                .as_ref()
+                .map(|cp| cp.session.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| conversation.clone());
+            let open = nyx_agent::harness::desktop_journal::unresolved(config_dir, &session);
+            let tools: Vec<String> = open.iter().map(|r| r.tool.clone()).collect();
+            let prompt = res::with_uncertain(res::resume_block(&cards[i]), &tools);
+            if !tools.is_empty() {
+                nyx_agent::harness::desktop_journal::mark_reconciled(config_dir, &session);
+            }
             nyx_core::mark_touched(cards, id, now);
             nyx_core::resume_inflight_card(cards, id, &conversation);
             let c = &mut cards[i];
