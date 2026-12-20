@@ -291,3 +291,70 @@ fn the_compacted_history_holds_the_merged_summary_and_the_ledger() {
         Some("keep going")
     );
 }
+
+fn screenshot_turn(id: &str, window: &str, image: &str) -> Vec<InputItem> {
+    vec![
+        call(id, "screenshot", "{}"),
+        out(id, window),
+        InputItem::Message {
+            role: "user".into(),
+            content: vec![
+                ContentPart::InputText("image from screenshot".into()),
+                ContentPart::InputImage(image.into()),
+            ],
+        },
+    ]
+}
+
+#[test]
+fn compact_ledger_drops_old_screenshots_and_keeps_hash_and_window() {
+    let mut history = vec![text("user", "look at the desktop")];
+    history.extend(screenshot_turn("s1", "windows: Settings", "data:image/png;base64,SHOT1"));
+    history.extend(screenshot_turn("s2", "windows: Terminal", "data:image/png;base64,SHOT2"));
+    history.extend(screenshot_turn("s3", "windows: Files", "data:image/png;base64,SHOT3"));
+    history.extend(screenshot_turn("s4", "windows: Browser", "data:image/png;base64,SHOT4"));
+    let compacted = super::super::build_compacted_history(&history, "summary body", &[]);
+    let images: Vec<String> = compacted
+        .iter()
+        .flat_map(|item| match item {
+            InputItem::Message { content, .. } => content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::InputImage(url) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(
+        images,
+        vec![
+            "data:image/png;base64,SHOT3".to_string(),
+            "data:image/png;base64,SHOT4".to_string()
+        ]
+    );
+    let blob: String = compacted.iter().map(message_text).collect::<Vec<_>>().join("\n");
+    let hash1 = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"data:image/png;base64,SHOT1");
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert!(blob.contains(&hash1), "{blob}");
+    assert!(blob.contains("windows: Settings"), "{blob}");
+    assert!(
+        !blob.contains("data:image/png;base64,SHOT1"),
+        "old screenshot bytes must go: {blob}"
+    );
+    assert!(
+        compacted
+            .iter()
+            .any(|item| message_text(item).contains("Screenshots:")),
+        "{blob}"
+    );
+}

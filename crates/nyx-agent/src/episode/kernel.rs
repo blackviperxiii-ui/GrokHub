@@ -342,8 +342,18 @@ impl Run<'_, '_> {
         self.ep.trail.push(span);
     }
 
+    fn observation_id(&self) -> String {
+        match &self.obs {
+            Some(obs) => super::observation_id_from(&obs.text, &obs.hash),
+            None => String::new(),
+        }
+    }
+
     /// Record a step: its span, its view line, and the fold calls it caused.
     fn record(&mut self, shape: &StepShape, args_redacted: &str, class: &str, view_id: &str) {
+        let mut shape = shape.clone();
+        shape.observation_id = self.observation_id();
+        let shape = &shape;
         let tokens = self.tokens.take();
         let span = step_span(self.ep, shape, args_redacted, class, tokens);
         let raw = serde_json::to_string(&span).unwrap_or_default();
@@ -1002,6 +1012,7 @@ impl Run<'_, '_> {
                 tool: c.name.clone(),
                 decision: "allow".into(),
                 ui_changed: None,
+                observation_id: self.observation_id(),
                 result: format!(
                     "{} (fan-out {returned}/{take} returned)",
                     result_text(&out, self.k.held)
@@ -1023,11 +1034,13 @@ impl Run<'_, '_> {
         let id = format!("s{n}");
         let args_redacted = arg_line(&call.name, &call.arguments);
         let goal_step = self.ep.goal_step.clone();
+        let observation_id = self.observation_id();
         let shape = |decision: &str, ui: Option<bool>, result: String| StepShape {
             goal_step: goal_step.clone(),
             tool: call.name.clone(),
             decision: decision.into(),
             ui_changed: ui,
+            observation_id: observation_id.clone(),
             result,
         };
         emit(on_event, call, "in_progress", "", None);

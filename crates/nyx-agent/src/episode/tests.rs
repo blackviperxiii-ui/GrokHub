@@ -1590,11 +1590,12 @@ fn idle_stall_and_header_are_named_and_progress_resets_the_stall() {
         tool: "click".into(),
         decision: "allow".into(),
         ui_changed: Some(false),
+        observation_id: "o3".into(),
         result: "click ok".into(),
     };
     assert_eq!(
         shape.line(3),
-        r#"#3 goal="Go" tool=click decision=allow ui_changed=false result="click ok""#
+        r#"#3 goal="Go" tool=click decision=allow outcome=ok ui_changed=false obs=o3 result="click ok""#
     );
     assert!(new_episode_id(T0).starts_with("ep-1a3185c5000-"));
 }
