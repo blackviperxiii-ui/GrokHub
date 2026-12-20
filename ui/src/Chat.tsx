@@ -1043,6 +1043,7 @@ const ToolsUsedCard = memo(function ToolsUsedCard({
             detail={tool.detail}
             picture={tool.picture}
             video={tool.video}
+            hideMedia
           />
         ))}
       </div>
@@ -1091,19 +1092,15 @@ export function previewToolDetail(formatted: string): { text: string; truncated:
   return { text: `${clipped.trimEnd()}…`, truncated: true };
 }
 
-export const ToolCard = memo(function ToolCard({
+const ChatToolMedia = memo(function ChatToolMedia({
   title,
-  status,
   detail,
   picture,
   video,
 }: {
   title: string;
-  status: string;
   detail?: string;
-  /** The made picture's file; shown above the detail once it loads. */
   picture?: string;
-  /** The made video's file; shown above the detail once it loads. */
   video?: string;
 }) {
   const mediaPath = picture ?? video;
@@ -1113,7 +1110,6 @@ export const ToolCard = memo(function ToolCard({
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState(false);
-  const [detailExpanded, setDetailExpanded] = useState(false);
   useEffect(() => {
     if (!mediaPath) return;
     let live = true;
@@ -1133,8 +1129,6 @@ export const ToolCard = memo(function ToolCard({
   const fileName = mediaPath?.split(/[/\\]/).pop() || (isVideo ? "video.mp4" : "image.png");
   const lightboxDescription =
     detail && !detail.startsWith("IMAGINE:") ? detail : `${title} picture (${fileName})`;
-  const formattedDetail = detail ? formatToolDetail(detail) : "";
-  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
   async function saveToLibrary() {
     if (!mediaPath || saving || saved || typeof saveChatMediaToLibrary !== "function") return;
     setSaving(true);
@@ -1148,37 +1142,33 @@ export const ToolCard = memo(function ToolCard({
       setSaving(false);
     }
   }
+  if (!url || !mediaPath) return null;
   return (
-    <div className="card tool" data-status={status}>
-      <span className="card-title">{title}</span>
-      <span className="card-status">{status}</span>
-      {url &&
-        (isVideo ? (
-          <video className="card-video" src={url} controls playsInline aria-label="The video this made" />
-        ) : (
-          <img className="card-picture" src={url} alt="The picture this made" />
-        ))}
-      {url && mediaPath && (
-        <div className="card-media-actions">
-          <button
-            type="button"
-            className="quiet"
-            disabled={saving || saved}
-            onClick={() => void saveToLibrary()}
-          >
-            {saved ? "Saved to Library" : saving ? "Saving…" : "Save to Library"}
-          </button>
-          <button type="button" className="quiet" onClick={() => setLightbox(true)}>
-            Open
-          </button>
-          {saveErr && (
-            <span className="error" role="alert">
-              {saveErr}
-            </span>
-          )}
-        </div>
+    <div className="chat-tool-media">
+      {isVideo ? (
+        <video className="card-video" src={url} controls playsInline aria-label="The video this made" />
+      ) : (
+        <img className="card-picture" src={url} alt="The picture this made" />
       )}
-      {lightbox && url && (
+      <div className="card-media-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={saving || saved}
+          onClick={() => void saveToLibrary()}
+        >
+          {saved ? "Saved to Library" : saving ? "Saving…" : "Save to Library"}
+        </button>
+        <button type="button" className="quiet" onClick={() => setLightbox(true)}>
+          Open
+        </button>
+        {saveErr && (
+          <span className="error" role="alert">
+            {saveErr}
+          </span>
+        )}
+      </div>
+      {lightbox && (
         <Lightbox
           src={url}
           name={fileName}
@@ -1187,6 +1177,35 @@ export const ToolCard = memo(function ToolCard({
           onClose={() => setLightbox(false)}
         />
       )}
+    </div>
+  );
+});
+
+export const ToolCard = memo(function ToolCard({
+  title,
+  status,
+  detail,
+  picture,
+  video,
+  hideMedia,
+}: {
+  title: string;
+  status: string;
+  detail?: string;
+  /** The made picture's file; shown above the detail once it loads. */
+  picture?: string;
+  /** The made video's file; shown above the detail once it loads. */
+  video?: string;
+  hideMedia?: boolean;
+}) {
+  const [detailExpanded, setDetailExpanded] = useState(false);
+  const formattedDetail = detail ? formatToolDetail(detail) : "";
+  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
+  return (
+    <div className="card tool" data-status={status}>
+      <span className="card-title">{title}</span>
+      <span className="card-status">{status}</span>
+      {!hideMedia && <ChatToolMedia title={title} detail={detail} picture={picture} video={video} />}
       {detailView && (
         <>
           <pre className="card-detail">{detailExpanded ? formattedDetail : detailView.text}</pre>
@@ -1678,9 +1697,12 @@ function estimateVirtualRowHeight(
 ): number {
   if (!row) return 60;
   if (row.type === "tools") {
-    return toolsFoldOf(toolFolds[row.key]) === "minimized"
-      ? 38
-      : Math.max(92, row.tools.length * 46 + 24);
+    const media = row.tools.filter((tool) => tool.picture || tool.video).length;
+    const base =
+      toolsFoldOf(toolFolds[row.key]) === "minimized"
+        ? 38
+        : Math.max(92, row.tools.length * 46 + 24);
+    return base + media * 280;
   }
   if (row.type === "savedTools") {
     return toolsFoldOf(toolFolds[row.key]) === "minimized" ? 38 : 96;
@@ -1751,6 +1773,17 @@ const MemoToolsGroupRow = memo(
           fold={fold}
           onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
         />
+        {tools
+          .filter((tool) => tool.picture || tool.video)
+          .map((tool) => (
+            <ChatToolMedia
+              key={tool.id}
+              title={tool.title}
+              detail={tool.detail}
+              picture={tool.picture}
+              video={tool.video}
+            />
+          ))}
       </>
     );
   },

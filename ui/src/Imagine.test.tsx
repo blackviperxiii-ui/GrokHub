@@ -307,15 +307,15 @@ describe("Chat media generation and Library Creations", () => {
       });
     });
 
-    // Tools fold into one collapsed "Used N tools" row; expand to see media.
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
 
     const img = await screen.findByRole("img", { name: "The picture this made" });
     expect(img).toHaveAttribute("src", "data:image/png;base64,IMGDATA");
     const vid = await screen.findByLabelText("The video this made");
     expect(vid.tagName).toBe("VIDEO");
     expect(vid).toHaveAttribute("src", "data:video/mp4;base64,VIDDATA");
+    expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(2);
 
     const saveButtons = screen.getAllByRole("button", { name: "Save to Library" });
     expect(saveButtons).toHaveLength(2);
@@ -324,6 +324,10 @@ describe("Chat media generation and Library Creations", () => {
     await userEvent.click(saveButtons[1]);
     expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(vidPath, "video_generate");
     await waitFor(() => expect(screen.getAllByRole("button", { name: "Saved to Library" })).toHaveLength(2));
+
+    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    expect(screen.getAllByRole("img", { name: "The picture this made" })).toHaveLength(1);
+    expect(screen.getAllByLabelText("The video this made")).toHaveLength(1);
 
     act(() => {
       pushEvent({ conversationId: chatId, event: { kind: "done", stop: "end_turn" } });

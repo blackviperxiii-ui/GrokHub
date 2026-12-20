@@ -918,7 +918,7 @@ describe("Chat", () => {
     }
   });
 
-  it("a finished picture shows in its tool card, and a card with none asks for nothing", async () => {
+  it("a finished picture shows in the chat stream while Used N tools stays collapsed", async () => {
     const made = "/home/user/.config/my-app/sessions/c1/media/image-1-local.png";
     api.chatPicture.mockResolvedValue("data:image/png;base64,iVBORw0KGgo=");
     const finish = holdTurn();
@@ -933,16 +933,21 @@ describe("Chat", () => {
       detail: `IMAGINE: ${made}`,
       picture: made,
     });
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     const picture = await screen.findByRole("img", { name: "The picture this made" });
     expect(picture).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+    expect(screen.getByRole("button", { name: "Save to Library" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open" })).toBeVisible();
     expect(api.chatPicture.mock.calls).toEqual([[made]]);
+    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    expect(screen.getAllByRole("img", { name: "The picture this made" })).toHaveLength(1);
+    expect(screen.getByText("read_file")).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
 
-  it("a picture the app won't read leaves the card as text", async () => {
+  it("a picture the app won't read never draws an img, even while Used N tools stays collapsed", async () => {
     api.chatPicture.mockRejectedValue("Not a picture this app made.");
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -955,9 +960,11 @@ describe("Chat", () => {
       detail: "IMAGINE: /etc/a.png",
       picture: "/etc/a.png",
     });
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    const tools = screen.getByText("Used 1 tool").closest('[data-role="tools"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     await waitFor(() => expect(api.chatPicture).toHaveBeenCalledWith("/etc/a.png"));
+    expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
+    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
     expect(screen.getByText("IMAGINE: /etc/a.png")).toBeInTheDocument();
     emit(id, { kind: "done", stop: "end_turn" });
