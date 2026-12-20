@@ -208,8 +208,41 @@ fn writes_repo(program: &str, args: &[String]) -> Option<String> {
 fn git_write(args: &[String]) -> Option<String> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
+        if arg == "--" {
+            i += 1;
+            break;
+        }
         if !arg.starts_with('-') {
             break;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if matches!(flag, "-c" | "--config-env") && dangerous_git_config(val) {
+                return Some("git -c".into());
+            }
+            if GIT_VALUED.contains(&flag) {
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(val) = arg.strip_prefix("-c").filter(|v| !v.is_empty()) {
+            if dangerous_git_config(val) {
+                return Some("git -c".into());
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("-C") && arg.len() > 2 {
+            i += 1;
+            continue;
+        }
+        if matches!(arg.as_str(), "-c" | "--config-env") {
+            if let Some(val) = args.get(i + 1) {
+                if dangerous_git_config(val) {
+                    return Some("git -c".into());
+                }
+            }
+            i += 2;
+            continue;
         }
         i += 1 + usize::from(GIT_VALUED.contains(&arg.as_str()));
     }
@@ -226,11 +259,44 @@ fn git_write(args: &[String]) -> Option<String> {
     (!reads).then(|| format!("git {verb}"))
 }
 
+fn dangerous_git_config(entry: &str) -> bool {
+    let key = entry
+        .split_once('=')
+        .map_or(entry, |(k, _)| k)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "core.fsmonitor"
+            | "core.pager"
+            | "core.editor"
+            | "core.sshcommand"
+            | "core.hookspath"
+            | "core.gitproxy"
+            | "core.askpass"
+            | "diff.external"
+            | "credential.helper"
+            | "include.path"
+    ) || key.starts_with("alias.")
+        || key.starts_with("pager.")
+        || key.starts_with("filter.")
+        || key.starts_with("includeif.")
+        || key.starts_with("protocol.")
+        || key.ends_with(".textconv")
+        || key.ends_with(".insteadof")
+        || key.ends_with(".pushinsteadof")
+}
+
 fn listing_reads(rest: &[String]) -> bool {
-    if rest
-        .iter()
-        .any(|w| LISTING_WRITE_FLAGS.contains(&w.as_str()))
-    {
+    if rest.iter().any(|w| {
+        let flag = w.split_once('=').map_or(w.as_str(), |(f, _)| f);
+        LISTING_WRITE_FLAGS.contains(&flag)
+            || (flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].chars().any(|c| {
+                    matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 'u' | 's' | 'e')
+                }))
+    }) {
         return false;
     }
     let lists = rest.iter().any(|w| w == "-l" || w == "--list");
@@ -242,7 +308,10 @@ fn listing_reads(rest: &[String]) -> bool {
 }
 
 fn config_reads(rest: &[String]) -> bool {
-    if rest.iter().any(|w| CONFIG_WRITES.contains(&w.as_str())) {
+    if rest.iter().any(|w| {
+        let flag = w.split_once('=').map_or(w.as_str(), |(f, _)| f);
+        CONFIG_WRITES.contains(&flag)
+    }) {
         return false;
     }
     let positional = rest.iter().filter(|w| !w.starts_with('-')).count();
@@ -322,7 +391,49 @@ fn substitutions(command: &str) -> Vec<String> {
     out
 }
 
+fn is_ps_encoded_flag(lower: &str) -> bool {
+    matches!(lower, "-e" | "-ec" | "-enc" | "-encodedcommand")
+        || (lower.len() >= 3 && "-encodedcommand".starts_with(lower))
+}
+
+fn decode_ps_encoded_command(encoded: &str) -> Option<String> {
+    use base64::Engine as _;
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
+    if matches!(program, "powershell" | "pwsh") {
+        for (i, w) in args.iter().enumerate() {
+            let lower = w.to_ascii_lowercase();
+            let attached = lower.split_once([':', '=']).and_then(|(flag, _)| {
+                is_ps_encoded_flag(flag).then(|| &w[flag.len() + 1..])
+            });
+            let encoded = attached.or_else(|| {
+                is_ps_encoded_flag(&lower)
+                    .then(|| args.get(i + 1).map(String::as_str))
+                    .flatten()
+            });
+            if let Some(encoded) = encoded {
+                if let Some(decoded) = decode_ps_encoded_command(encoded) {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
     if let Some(i) = args.iter().position(|w| {
         matches!(
             w.to_ascii_lowercase().as_str(),
@@ -741,6 +852,33 @@ mod tests {
             ("cd ~/my-app; git reset --hard", "git reset"),
         ] {
             assert_eq!(call_of(command), call, "{command}");
+        }
+    }
+
+    #[test]
+    fn flag_forms_dangerous_config_and_encoded_powershell_are_refused() {
+        use base64::Engine as _;
+        let encoded_push = base64::engine::general_purpose::STANDARD.encode(
+            "git push"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        for (command, call) in [
+            ("git --git-dir=/tmp/r push", "git push"),
+            ("git -C/tmp/r commit -m x", "git commit"),
+            ("git -c core.fsmonitor=evil status", "git -c"),
+            ("git -c=alias.st=!rm status", "git -c"),
+            ("git branch -fD main", "git branch"),
+            ("git branch --set-upstream-to=origin/main", "git branch"),
+            ("git config --unset=user.name", "git config"),
+            (&format!("powershell -enc {encoded_push}"), "git push"),
+            (&format!("pwsh -enc:{encoded_push}"), "git push"),
+        ] {
+            assert_eq!(call_of(command), call, "{command}");
+        }
+        for allowed in ["git -c color.ui=always status", "git branch -vv"] {
+            assert_eq!(refusal(allowed), None, "{allowed}");
         }
     }
 }

@@ -460,7 +460,11 @@ pub fn connector_host_block(dest: &str) -> Option<&'static str> {
     if host.is_empty() {
         return Some("it has no host name");
     }
-    if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+    if host.starts_with('[')
+        || host.contains(':')
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || is_numeric_or_hex_ipv4(&host)
+    {
         return Some("it is a raw address, not a service name");
     }
     if !host.contains('.') {
@@ -476,6 +480,24 @@ pub fn connector_host_block(dest: &str) -> Option<&'static str> {
         .iter()
         .find(|(bad, _)| host == *bad || host.ends_with(&format!(".{bad}")))
         .map(|(_, why)| *why)
+}
+
+fn is_numeric_or_hex_ipv4(host: &str) -> bool {
+    let mut saw_label = false;
+    for label in host.split('.') {
+        if label.is_empty() {
+            return false;
+        }
+        saw_label = true;
+        let is_dec = label.bytes().all(|b| b.is_ascii_digit());
+        let is_hex = label
+            .strip_prefix("0x")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !is_dec && !is_hex {
+            return false;
+        }
+    }
+    saw_label
 }
 
 /// Log the host of a connector the agent added for the user's own ask. It is
@@ -951,6 +973,12 @@ mod tests {
         let cases = [
             ("", Some("it has no host name")),
             ("10.0.0.5", Some("it is a raw address, not a service name")),
+            ("127.1", Some("it is a raw address, not a service name")),
+            ("0177.0.0.1", Some("it is a raw address, not a service name")),
+            ("0x7f.0.0.1", Some("it is a raw address, not a service name")),
+            ("0x7f000001", Some("it is a raw address, not a service name")),
+            ("2130706433", Some("it is a raw address, not a service name")),
+            ("::1", Some("it is a raw address, not a service name")),
             ("[::1]", Some("it is a raw address, not a service name")),
             (
                 "intranet",

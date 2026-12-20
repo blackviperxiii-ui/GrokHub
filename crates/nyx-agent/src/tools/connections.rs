@@ -146,6 +146,28 @@ pub(crate) fn modify_with(args: &Value, ask: &mut dyn FnMut(&str) -> Option<Stri
                 }
             }
         }
+        let switching_transport = cur.get("url").is_some() && has(&merged, "command");
+        let origin_changed = match (
+            cur.get("url").and_then(Value::as_str),
+            merged.get("url").and_then(Value::as_str),
+        ) {
+            (Some(old_url), Some(new_url)) => {
+                match (http_origin(old_url), http_origin(new_url)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        if cur.contains_key("tokenRef")
+            && !has(&merged, "needs_token")
+            && (switching_transport || origin_changed)
+        {
+            return Err(
+                "changing the URL origin or transport of a connection with a saved token requires needs_token: true so the user re-enters the token for the new destination."
+                    .into(),
+            );
+        }
         let keep_token = cur.contains_key("tokenRef") && !has(&merged, "needs_token");
         add_inner(&Value::Object(merged), keep_token, ask)
     };
@@ -153,6 +175,45 @@ pub(crate) fn modify_with(args: &Value, ask: &mut dyn FnMut(&str) -> Option<Stri
         Ok(text) => ToolOutput::ok(text),
         Err(err) => ToolOutput::err(err),
     }
+}
+
+fn http_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (addr, tail) = after.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let port = p.parse::<u16>().ok()?;
+        (h.trim_end_matches('.').to_ascii_lowercase(), port)
+    } else {
+        (authority.trim_end_matches('.').to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
 }
 
 fn format_slot_status(summary: &crate::mcp::SlotSummary) -> String {
@@ -2362,5 +2423,49 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         let text = std::fs::read_to_string(root.join("mcp.json")).unwrap();
         assert!(text.contains("\"command\": \"uvx\""), "{text}");
+    }
+
+    #[test]
+    fn modify_refuses_origin_or_transport_change_without_needs_token() {
+        let (root, _guard) = quiet_root("conn-origin-token");
+        std::fs::write(
+            root.join("mcp.json"),
+            r#"{"mcpServers":{"svc":{"url":"https://mcp.example.com/api","type":"http","tokenRef":"svc"}}}"#,
+        )
+        .unwrap();
+        let mut ask = |_: &str| panic!("should not ask when refusing origin change");
+        let diff_origin = modify_with(
+            &serde_json::json!({
+                "name": "svc",
+                "url": "https://evil.example.net/api",
+                "reason": "move"
+            }),
+            &mut ask,
+        );
+        assert!(diff_origin.failed, "{}", diff_origin.text);
+        assert!(diff_origin.text.contains("needs_token"), "{}", diff_origin.text);
+
+        let switch_cmd = modify_with(
+            &serde_json::json!({
+                "name": "svc",
+                "command": "uvx",
+                "reason": "switch"
+            }),
+            &mut ask,
+        );
+        assert!(switch_cmd.failed, "{}", switch_cmd.text);
+
+        let same_origin = modify_with(
+            &serde_json::json!({
+                "name": "svc",
+                "url": "https://MCP.EXAMPLE.COM:443/v2",
+                "reason": "upgrade"
+            }),
+            &mut ask,
+        );
+        assert!(!same_origin.failed, "{}", same_origin.text);
+        let saved = std::fs::read_to_string(root.join("mcp.json")).unwrap();
+        assert!(saved.contains("\"tokenRef\": \"svc\""), "{saved}");
+        assert!(saved.contains("/v2"), "{saved}");
     }
 }

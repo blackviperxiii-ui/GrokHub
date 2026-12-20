@@ -274,14 +274,22 @@ impl LspClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start `{}`: {e}", bin.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "failed to open LSP stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "failed to open LSP stdout".to_string())?;
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("failed to open LSP stdin".to_string());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("failed to open LSP stdout".to_string());
+            }
+        };
 
         let client = Arc::new(Self {
             child: Mutex::new(child),
@@ -515,6 +523,15 @@ impl LspClient {
     fn shutdown(&self) {
         let _ = self.request("shutdown", Value::Null, Duration::from_millis(500));
         let _ = self.send_notification("exit", Value::Null);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();

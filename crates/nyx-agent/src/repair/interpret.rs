@@ -453,7 +453,8 @@ fn mem_size_before(line: &str, marker: &str) -> Option<u64> {
     let token = before
         .split(|c: char| c.is_whitespace() || c == ',')
         .next_back()?;
-    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    let (idx, _) = token.char_indices().next_back()?;
+    let (num, unit) = token.split_at(idx);
     let n: u64 = num.parse().ok()?;
     let mult = match unit.to_ascii_lowercase().as_str() {
         "k" => 1024,
@@ -1380,5 +1381,11 @@ Swap:     2000000000  1900000000   100000000
                 "Your apps are up to date, as of the last update check.".into()
             )]
         );
+    }
+
+    #[test]
+    fn mem_size_before_handles_multibyte_unit_without_panicking() {
+        assert_eq!(mem_size_before("12ü free", "free"), None);
+        assert_eq!(mem_size_before("12G free", "free"), Some(12 * 1024 * 1024 * 1024));
     }
 }

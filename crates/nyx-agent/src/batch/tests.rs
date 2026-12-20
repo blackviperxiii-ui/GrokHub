@@ -730,3 +730,18 @@ fn a_left_behind_batch_whose_cancel_fails_is_tried_again_for_a_week() {
     assert!(load(&dir).jobs.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn corrupt_jobs_json_is_preserved_and_run_falls_back() {
+    let dir = tmp("corrupt-store");
+    let path = store_path(&dir);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bad = "{not valid json";
+    fs::write(&path, bad).unwrap();
+    let fake = Fake::answering(vec![settled(1)], "ok");
+    let out = go(&fake, &dir, &ask("dream"), &|| 100);
+    assert!(matches!(out, Deferred::Fallback(_)));
+    assert_eq!(fake.called("create"), 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    let _ = fs::remove_dir_all(&dir);
+}

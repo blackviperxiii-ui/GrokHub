@@ -604,6 +604,12 @@ pub fn desk_flags(name: &str, gate: &Gate, desktop: Option<&dyn DesktopOps>) -> 
 }
 
 fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
+    if let Some(refused) = ctx
+        .session
+        .and_then(|session| crate::scratch::refuse_tool(session, name, args))
+    {
+        return ToolOutput::err(refused);
+    }
     if ctx.session.is_some_and(crate::code_guard::is_chat_only) && set::is_code_only_tool(name) {
         return ToolOutput::err(set::chat_code_tool_refusal(name));
     }
@@ -1636,6 +1642,27 @@ mod tests {
                 "hardlink to consent store must be refused"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatch_readonly_enforces_scratch_refusal() {
+        let root = crate::harness::test_dir("readonly-scratch");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mem = ws.join("MEMORY.md");
+        std::fs::write(&mem, "secret memory").unwrap();
+        let scratch_id = crate::scratch::shell_id(true, "s1");
+        let ctx = ToolCtx {
+            workspace: &ws,
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner: None,
+            session: Some(&scratch_id),
+        };
+        let out = dispatch_readonly(&ctx, "read_file", &serde_json::json!({ "path": "MEMORY.md" }));
+        assert!(out.failed, "{}", out.text);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

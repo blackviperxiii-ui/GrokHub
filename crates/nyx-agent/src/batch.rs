@@ -172,34 +172,65 @@ fn store_path(dir: &Path) -> PathBuf {
     dir.join("batch").join("jobs.json")
 }
 
-fn load(dir: &Path) -> Store {
-    fs::read_to_string(store_path(dir))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+fn store_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-fn save(dir: &Path, store: &Store) {
+fn load_checked(dir: &Path) -> Result<Store, String> {
     let path = store_path(dir);
-    let Some(parent) = path.parent() else {
-        return;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
-    if fs::create_dir_all(parent).is_err() {
-        return;
+    serde_json::from_str(&text).map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+fn load(dir: &Path) -> Store {
+    load_checked(dir).unwrap_or_default()
+}
+
+fn save(dir: &Path, store: &Store) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = store_path(dir);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent dir", path.display()))?;
+    fs::create_dir_all(parent).map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+    let text = serde_json::to_string_pretty(store).map_err(|err| err.to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = parent.join(format!("jobs.{}.{seq}.part", std::process::id()));
+    if let Err(err) = fs::write(&part, text) {
+        let _ = fs::remove_file(&part);
+        return Err(format!("write {}: {err}", part.display()));
     }
-    let Ok(text) = serde_json::to_string_pretty(store) else {
-        return;
+    if let Err(err) = fs::rename(&part, &path) {
+        let _ = fs::remove_file(&part);
+        return Err(format!("rename {} -> {}: {err}", part.display(), path.display()));
+    }
+    Ok(())
+}
+
+fn mutate<T>(dir: &Path, f: impl FnOnce(&mut Store) -> T) -> Option<T> {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = match load_checked(dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("batch store preserved after load error: {err}");
+            return None;
+        }
     };
-    let part = path.with_extension("json.part");
-    if fs::write(&part, text).is_ok() {
-        let _ = fs::rename(&part, &path);
+    let out = f(&mut store);
+    if let Err(err) = save(dir, &store) {
+        eprintln!("batch store save failed: {err}");
     }
+    Some(out)
 }
 
 fn update(dir: &Path, f: impl FnOnce(&mut Store)) {
-    let mut store = load(dir);
-    f(&mut store);
-    save(dir, &store);
+    let _ = mutate(dir, f);
 }
 
 fn cool(dir: &Path, model: &str, for_ms: u64, now: u64) {
@@ -261,23 +292,30 @@ pub fn run(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let mut store = load(dir);
-    store.cooldown.retain(|_, until| *until > started);
-    for name in [model.as_str(), ALL] {
-        if store.cooldown.contains_key(name) {
-            save(dir, &store);
-            return Deferred::Fallback(format!("batching {name} rests a while"));
-        }
-    }
-    // A batch left behind by a pass that never came back: cancel it so a
-    // request still waiting isn't paid for.
     let wait_ms = policy.max_wait.as_millis() as u64;
-    let (stale, keep): (Vec<Job>, Vec<Job>) = store
-        .jobs
-        .drain(..)
-        .partition(|j| started.saturating_sub(j.submitted_ms) > wait_ms + STALE_GRACE_MS);
-    store.jobs = keep;
-    save(dir, &store);
+    let key = key_of(&model, &body);
+    let init = mutate(dir, |store| {
+        store.cooldown.retain(|_, until| *until > started);
+        for name in [model.as_str(), ALL] {
+            if store.cooldown.contains_key(name) {
+                return Err(format!("batching {name} rests a while"));
+            }
+        }
+        // A batch left behind by a pass that never came back: cancel it so a
+        // request still waiting isn't paid for.
+        let (stale, keep): (Vec<Job>, Vec<Job>) = store
+            .jobs
+            .drain(..)
+            .partition(|j| started.saturating_sub(j.submitted_ms) > wait_ms + STALE_GRACE_MS);
+        store.jobs = keep;
+        let existing = store.jobs.iter().find(|j| j.key == key).cloned();
+        Ok((stale, existing))
+    });
+    let (stale, existing) = match init {
+        Some(Ok(pair)) => pair,
+        Some(Err(msg)) => return Deferred::Fallback(msg),
+        None => return Deferred::Fallback("batch store could not be read".into()),
+    };
     for job in stale {
         // One whose cancel didn't go through stays on record for the next
         // pass to cancel, until a week has passed since it went in.
@@ -286,8 +324,7 @@ pub fn run(
             update(dir, |s| s.jobs.push(job.clone()));
         }
     }
-    let key = key_of(&model, &body);
-    let job = match store.jobs.iter().find(|j| j.key == key).cloned() {
+    let job = match existing {
         Some(job) => job,
         None => {
             let request_id = format!("loadout-{key}");

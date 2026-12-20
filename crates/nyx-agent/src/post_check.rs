@@ -1162,7 +1162,7 @@ const CHANGE_VERBS: [&str; 9] = [
 
 /// Backticked paths after a change verb in one sentence.
 fn claimed_paths(sentence: &str) -> Vec<String> {
-    let lower = sentence.to_lowercase();
+    let lower = sentence.to_ascii_lowercase();
     let Some(verb_at) = CHANGE_VERBS
         .iter()
         .filter_map(|v| {
@@ -1989,7 +1989,11 @@ pub fn capability_refusal_note(offered: &[String], index: &str) -> String {
     if !trimmed.is_empty() {
         const INDEX_CAP: usize = 4_000;
         if trimmed.len() > INDEX_CAP {
-            body.push_str(&trimmed[..INDEX_CAP]);
+            let mut end = INDEX_CAP;
+            while !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.push_str(&trimmed[..end]);
             body.push_str("\n…");
         } else {
             body.push_str(trimmed);
@@ -2772,5 +2776,13 @@ mod tests {
         assert_eq!(refusal_verdict(relayed), RefusalVerdict::NotRefusal);
         let rail = "I can't run the backup step: backup rail: it can't be undone.";
         assert_ne!(refusal_verdict(rail), RefusalVerdict::NotRefusal);
+    }
+
+    #[test]
+    fn claimed_paths_and_refusal_note_survive_multibyte_utf8() {
+        assert_eq!(claimed_paths("İ updated `src/lib.rs`"), vec!["src/lib.rs"]);
+        let index = format!("{}é{}", "a".repeat(3999), "b".repeat(10));
+        let note = capability_refusal_note(&[], &index);
+        assert!(note.contains("…"));
     }
 }

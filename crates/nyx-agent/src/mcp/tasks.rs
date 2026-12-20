@@ -23,6 +23,8 @@ const PER_SERVER: usize = 4;
 const PER_RUN: usize = 8;
 const POLL_FLOOR_MS: u64 = 50;
 const POLL_CAP_MS: u64 = 30_000;
+const DEFAULT_MAX_WAIT_MS: u64 = 10 * 60 * 1000;
+const MAX_POLLS: usize = 600;
 
 #[derive(Clone)]
 struct Bound {
@@ -197,6 +199,26 @@ pub(crate) fn await_task(
     stop: &dyn Fn() -> bool,
     send: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
+    await_task_with_limits(
+        session,
+        server,
+        created,
+        stop,
+        send,
+        Duration::from_millis(DEFAULT_MAX_WAIT_MS),
+        MAX_POLLS,
+    )
+}
+
+fn await_task_with_limits(
+    session: &str,
+    server: &str,
+    created: &Value,
+    stop: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
+    max_wait: Duration,
+    max_polls: usize,
+) -> Result<Value, String> {
     let id = created
         .get("taskId")
         .and_then(Value::as_str)
@@ -214,6 +236,8 @@ pub(crate) fn await_task(
     let mut snap = created.clone();
     let mut answered = HashSet::new();
     let mut input_rounds = 0usize;
+    let started = Instant::now();
+    let mut polls = 0usize;
     loop {
         if stop() {
             cancel_open(session, server, send);
@@ -222,6 +246,12 @@ pub(crate) fn await_task(
         if let Some(ttl) = expired(&snap) {
             finish(&id);
             return Err(format!("mcp task `{id}` expired after {ttl}ms"));
+        }
+        if started.elapsed() >= max_wait || polls >= max_polls {
+            cancel_open(session, server, send);
+            return Err(format!(
+                "mcp task `{id}` timed out after {polls} poll(s)"
+            ));
         }
         match snap.get("status").and_then(Value::as_str).unwrap_or("") {
             "completed" => {
@@ -248,6 +278,7 @@ pub(crate) fn await_task(
                 }
                 match answer_new(server, &snap, &mut answered) {
                     Ok(Some(responses)) => {
+                        polls += 1;
                         send(
                             "tasks/update",
                             json!({ "taskId": id, "inputResponses": responses }),
@@ -259,6 +290,7 @@ pub(crate) fn await_task(
                             cancel_open(session, server, send);
                             return Err(format!("mcp task `{id}` cancelled"));
                         }
+                        polls += 1;
                         snap = tasks_get(send, &id)?;
                     }
                     Err(err) => {
@@ -276,6 +308,7 @@ pub(crate) fn await_task(
                     finish(&id);
                     return Err(format!("mcp task `{id}` expired after {ttl}ms"));
                 }
+                polls += 1;
                 snap = tasks_get(send, &id)?;
             }
         }
@@ -637,5 +670,28 @@ mod tests {
             vec!["orphaned mcp task `task-orphan-1` on server `box`".to_string()]
         );
         assert!(take_orphans("s").is_empty());
+    }
+
+    #[test]
+    fn await_task_with_limits_times_out_and_cancels_without_ttl() {
+        let (_dir, _reset, _guard) = scratch("poll-limit");
+        let mut methods = Vec::new();
+        let created = json!({ "taskId": "task-forever", "status": "working", "pollIntervalMs": 50 });
+        let mut send = |method: &str, _params: Value| {
+            methods.push(method.to_string());
+            Ok(json!({ "taskId": "task-forever", "status": "working", "pollIntervalMs": 50 }))
+        };
+        let err = await_task_with_limits(
+            "s",
+            "box",
+            &created,
+            &|| false,
+            &mut send,
+            Duration::from_secs(10),
+            2,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(methods.iter().any(|m| m == "tasks/cancel"), "{methods:?}");
     }
 }
