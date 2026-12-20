@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -587,6 +586,7 @@ export function RailTodoPlan({
   const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [compact, setCompact] = useState(true);
+  const [prevHeight, setPrevHeight] = useState<number | null>(null);
   const dismissed = dismissedId === planId && allDone;
 
   const slot = useRailSlot({
@@ -600,11 +600,16 @@ export function RailTodoPlan({
     narrowMinHeight: 80,
   });
 
-  useLayoutEffect(() => {
-    setCompact((was) =>
-      latchRailCompact(was, slot.placement.height, RAIL_COMPACT_BELOW, RAIL_EXPAND_ABOVE),
+  if (prevHeight !== slot.placement.height) {
+    setPrevHeight(slot.placement.height);
+    const nextCompact = latchRailCompact(
+      compact,
+      slot.placement.height,
+      RAIL_COMPACT_BELOW,
+      RAIL_EXPAND_ABOVE,
     );
-  }, [slot.placement.height]);
+    if (nextCompact !== compact) setCompact(nextCompact);
+  }
 
   if (!slot.visible || total === 0 || dismissed) return null;
 

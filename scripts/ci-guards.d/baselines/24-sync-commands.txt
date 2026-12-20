@@ -148,3 +148,4 @@ src-tauri/src/commands/memory.rs:undo_forget_memory_row # todo(ci-drift): landed
 src-tauri/src/commands/fleet.rs:forget_device # todo(ci-drift): landed while CI was off
 src-tauri/src/commands/fleet.rs:get_lan_listeners # todo(ci-drift): landed while CI was off
 src-tauri/src/commands/updates.rs:get_shell_update_phase # todo(ci-drift): landed while CI was off
+src-tauri/src/reply_notifications.rs:set_viewed_chat # in-memory: updates viewed chat id for reply notifications
