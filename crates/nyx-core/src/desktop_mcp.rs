@@ -2,7 +2,7 @@
 //!
 //! The cabin process owns the screen. This module never opens a display.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -510,6 +510,19 @@ pub trait DesktopBackend {
     fn game_guard(&mut self) -> crate::game_guard::GameGuard {
         crate::game_guard::GameGuard::default()
     }
+    /// Focused window plus visible top-level windows with rects and z-order.
+    /// `None` when the platform cannot list windows (Bot Desktop, some
+    /// Wayland compositors). Preflight then falls back to the thumbnail.
+    fn window_print(&mut self) -> Option<WindowPrint> {
+        None
+    }
+    /// Small grayscale thumbnail of `monitor` (`"all"` or a monitor id).
+    /// `None` means capture failed or the backend has no thumbnail; that is
+    /// unknown, not stale.
+    fn live_thumb(&mut self, monitor: &str) -> Option<Thumb> {
+        let _ = monitor;
+        None
+    }
 }
 
 /// The accessible label and role of the control under a click (Spike-2b).
@@ -534,6 +547,127 @@ pub struct WindowGeom {
 pub struct DesktopWindows {
     pub titles: Vec<String>,
     pub active: String,
+}
+
+/// One visible top-level window in a [`WindowPrint`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowRow {
+    pub id: String,
+    pub title: String,
+    pub class: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub z: i32,
+}
+
+/// Focused window identity plus visible top-level windows, z-order included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowPrint {
+    pub focused: String,
+    pub windows: Vec<WindowRow>,
+}
+
+/// Grayscale thumbnail of one capture, about 96 px wide.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Thumb {
+    pub w: u16,
+    pub h: u16,
+    pub gray: Vec<u8>,
+}
+
+/// One screenshot Nyx took, kept so later input can check the live screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observation {
+    pub id: String,
+    pub key: String,
+    pub geom: ShotGeom,
+    pub taken_ms: u64,
+    pub fingerprint: Option<WindowPrint>,
+    pub thumb: Option<Thumb>,
+}
+
+/// How many recent observations the ring keeps.
+pub const OBS_RING: usize = 8;
+/// Per-pixel gray delta that still counts as the same pixel.
+pub const THUMB_PIXEL_TOLERANCE: u8 = 18;
+/// Changed-pixel share above this refuses the action (caret, clock, noise stay under).
+pub const THUMB_CHANGE_RATIO: f32 = 0.015;
+const THUMB_WIDTH: u32 = 96;
+
+/// What a window-print comparison found.
+pub fn window_print_change(was: &WindowPrint, now: &WindowPrint) -> Option<&'static str> {
+    if was.focused != now.focused {
+        return Some("focused window");
+    }
+    if was.windows.len() != now.windows.len() {
+        return Some("a window opened or closed");
+    }
+    for (a, b) in was.windows.iter().zip(now.windows.iter()) {
+        if a.id != b.id || a.z != b.z {
+            return Some("a window opened or closed");
+        }
+        if a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height {
+            return Some("a window moved");
+        }
+    }
+    None
+}
+
+/// True when the live thumbnail differs from the observation above the
+/// caret/clock threshold.
+pub fn thumbs_changed(was: &Thumb, now: &Thumb) -> bool {
+    if was.w != now.w || was.h != now.h || was.gray.len() != now.gray.len() || was.gray.is_empty() {
+        return true;
+    }
+    let mut changed = 0usize;
+    for (a, b) in was.gray.iter().zip(now.gray.iter()) {
+        if a.abs_diff(*b) > THUMB_PIXEL_TOLERANCE {
+            changed += 1;
+        }
+    }
+    (changed as f32) / (was.gray.len() as f32) > THUMB_CHANGE_RATIO
+}
+
+/// Downscale a gray buffer to [`THUMB_WIDTH`].
+pub fn thumb_from_gray(gray: &[u8], w: u32, h: u32) -> Option<Thumb> {
+    if w == 0 || h == 0 || gray.len() < (w as usize).saturating_mul(h as usize) {
+        return None;
+    }
+    let tw = THUMB_WIDTH.min(w).max(1);
+    let th = ((h as u64) * (tw as u64) / (w as u64)).max(1) as u32;
+    let mut out = vec![0u8; (tw as usize) * (th as usize)];
+    for y in 0..th {
+        let sy = y * h / th;
+        for x in 0..tw {
+            let sx = x * w / tw;
+            out[(y * tw + x) as usize] = gray[(sy * w + sx) as usize];
+        }
+    }
+    Some(Thumb {
+        w: tw as u16,
+        h: th as u16,
+        gray: out,
+    })
+}
+
+fn stale_msg(id: &str, what: &str) -> String {
+    format!(
+        "Not run: the screen changed since screenshot {id} ({what}). Take a new screenshot and choose again."
+    )
+}
+
+fn unknown_observation_msg() -> String {
+    "Unknown or expired observation_id. Take a new screenshot.".into()
+}
+
+fn observation_id_arg(args: &Value) -> Option<String> {
+    args.get("observation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// An app id `open_app` takes: a Linux desktop id (`org.kde.dolphin`, with or
@@ -574,6 +708,11 @@ pub struct DesktopServer<B: DesktopBackend> {
     backend: B,
     shots: HashMap<String, ShotGeom>,
     watches: crate::file_watch::FileWatches,
+    observations: HashMap<String, Observation>,
+    obs_order: VecDeque<String>,
+    latest_obs: HashMap<String, String>,
+    latest_any: Option<String>,
+    obs_seq: u64,
 }
 
 impl<B: DesktopBackend> DesktopServer<B> {
@@ -583,6 +722,11 @@ impl<B: DesktopBackend> DesktopServer<B> {
             backend,
             shots: HashMap::new(),
             watches: crate::file_watch::FileWatches::default(),
+            observations: HashMap::new(),
+            obs_order: VecDeque::new(),
+            latest_obs: HashMap::new(),
+            latest_any: None,
+            obs_seq: 0,
         }
     }
 
@@ -797,7 +941,8 @@ impl<B: DesktopBackend> DesktopServer<B> {
         if shot.geom.id != key {
             self.shots.insert(shot.geom.id.clone(), shot.geom.clone());
         }
-        let geom = geom_json(&shot.geom);
+        let obs_id = self.record_observation(key, shot.geom.clone());
+        let geom = geom_json(&shot.geom, &obs_id);
         let text = serde_json::to_string(&geom).unwrap_or_else(|_| "{}".into());
         Ok(json!({
             "content": [
@@ -811,6 +956,104 @@ impl<B: DesktopBackend> DesktopServer<B> {
             "structuredContent": geom,
             "isError": false,
         }))
+    }
+
+    fn record_observation(&mut self, key: &str, geom: ShotGeom) -> String {
+        self.obs_seq = self.obs_seq.saturating_add(1);
+        let id = format!("o{}", self.obs_seq);
+        let fingerprint = self.backend.window_print();
+        let thumb = self.backend.live_thumb(key);
+        let obs = Observation {
+            id: id.clone(),
+            key: key.to_string(),
+            geom,
+            taken_ms: crate::now_ms(),
+            fingerprint,
+            thumb,
+        };
+        self.observations.insert(id.clone(), obs);
+        self.obs_order.push_back(id.clone());
+        while self.obs_order.len() > OBS_RING {
+            if let Some(old) = self.obs_order.pop_front() {
+                self.observations.remove(&old);
+                self.latest_obs.retain(|_, v| v != &old);
+                if self.latest_any.as_deref() == Some(old.as_str()) {
+                    self.latest_any = self.obs_order.back().cloned();
+                }
+            }
+        }
+        self.latest_obs.insert(key.to_string(), id.clone());
+        self.latest_any = Some(id.clone());
+        id
+    }
+
+    fn bind_pointer(&self, args: &Value, monitor: &str) -> Result<Option<Observation>, String> {
+        let key = if monitor.is_empty() { "all" } else { monitor };
+        if let Some(id) = observation_id_arg(args) {
+            return self
+                .observations
+                .get(&id)
+                .cloned()
+                .map(Some)
+                .ok_or_else(unknown_observation_msg);
+        }
+        Ok(self
+            .latest_obs
+            .get(key)
+            .and_then(|id| self.observations.get(id))
+            .cloned())
+    }
+
+    fn bind_keys(&self, args: &Value) -> Result<Option<Observation>, String> {
+        if let Some(id) = observation_id_arg(args) {
+            return self
+                .observations
+                .get(&id)
+                .cloned()
+                .map(Some)
+                .ok_or_else(unknown_observation_msg);
+        }
+        Ok(self
+            .latest_any
+            .as_ref()
+            .and_then(|id| self.observations.get(id))
+            .cloned())
+    }
+
+    fn preflight(&mut self, obs: &Observation) -> Result<(), String> {
+        let live_print = self.backend.window_print();
+        if let (Some(was), Some(now)) = (&obs.fingerprint, live_print.as_ref())
+            && let Some(what) = window_print_change(was, now)
+        {
+            return Err(stale_msg(&obs.id, what));
+        }
+        if let Some(was) = &obs.thumb {
+            match self.backend.live_thumb(&obs.key) {
+                Some(now) if thumbs_changed(was, &now) => {
+                    return Err(stale_msg(&obs.id, "the screen content"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn after_input(&mut self, bound: Option<&Observation>, fallback_key: &str) {
+        let key = bound
+            .map(|o| o.key.as_str())
+            .filter(|k| !k.is_empty())
+            .unwrap_or(if fallback_key.is_empty() {
+                "all"
+            } else {
+                fallback_key
+            });
+        let geom = bound
+            .map(|o| o.geom.clone())
+            .or_else(|| self.shots.get(key).cloned());
+        let Some(geom) = geom else {
+            return;
+        };
+        let _ = self.record_observation(key, geom);
     }
 
     /// Spike-2b: the control a `click` with these args would land on, read
@@ -831,7 +1074,14 @@ impl<B: DesktopBackend> DesktopServer<B> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let which = monitor_arg(args);
-        let geom = self.shot_for(&which)?;
+        let bound = self.bind_pointer(args, &which)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
+        let geom = match &bound {
+            Some(obs) => obs.geom.clone(),
+            None => self.shot_for(&which)?,
+        };
         let (sx, sy) = map_screenshot_point(&geom, x, y);
         self.backend.move_abs_on(&geom, sx, sy)?;
         self.backend.button(button, true)?;
@@ -841,15 +1091,24 @@ impl<B: DesktopBackend> DesktopServer<B> {
             self.backend.button(button, true)?;
             self.backend.button(button, false)?;
         }
+        self.after_input(bound.as_ref(), &which);
         Ok(self.input_ok("clicked"))
     }
 
     fn tool_move(&mut self, args: &Value) -> Result<Value, String> {
         let (x, y) = require_xy(args, "x", "y")?;
         let which = monitor_arg(args);
-        let geom = self.shot_for(&which)?;
+        let bound = self.bind_pointer(args, &which)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
+        let geom = match &bound {
+            Some(obs) => obs.geom.clone(),
+            None => self.shot_for(&which)?,
+        };
         let (sx, sy) = map_screenshot_point(&geom, x, y);
         self.backend.move_abs_on(&geom, sx, sy)?;
+        self.after_input(bound.as_ref(), &which);
         Ok(self.input_ok("moved"))
     }
 
@@ -858,7 +1117,14 @@ impl<B: DesktopBackend> DesktopServer<B> {
         let (x1, y1) = require_xy(args, "to_x", "to_y")?;
         let button = button_arg(args)?;
         let which = monitor_arg(args);
-        let geom = self.shot_for(&which)?;
+        let bound = self.bind_pointer(args, &which)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
+        let geom = match &bound {
+            Some(obs) => obs.geom.clone(),
+            None => self.shot_for(&which)?,
+        };
         let (sx0, sy0) = map_screenshot_point(&geom, x0, y0);
         let (sx1, sy1) = map_screenshot_point(&geom, x1, y1);
         self.backend.move_abs_on(&geom, sx0, sy0)?;
@@ -880,6 +1146,7 @@ impl<B: DesktopBackend> DesktopServer<B> {
         let up = self.backend.button(button, false);
         moved?;
         up?;
+        self.after_input(bound.as_ref(), &which);
         Ok(self.input_ok("dragged"))
     }
 
@@ -888,10 +1155,18 @@ impl<B: DesktopBackend> DesktopServer<B> {
         let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
         let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
         let which = monitor_arg(args);
-        let geom = self.shot_for(&which)?;
+        let bound = self.bind_pointer(args, &which)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
+        let geom = match &bound {
+            Some(obs) => obs.geom.clone(),
+            None => self.shot_for(&which)?,
+        };
         let (sx, sy) = map_screenshot_point(&geom, x, y);
         self.backend.move_abs_on(&geom, sx, sy)?;
         self.backend.scroll(round_i32(dx), round_i32(dy))?;
+        self.after_input(bound.as_ref(), &which);
         Ok(self.input_ok("scrolled"))
     }
 
@@ -900,7 +1175,12 @@ impl<B: DesktopBackend> DesktopServer<B> {
             .get("text")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "type needs text.".to_string())?;
+        let bound = self.bind_keys(args)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
         self.backend.type_text(text)?;
+        self.after_input(bound.as_ref(), "all");
         Ok(self.input_ok("typed"))
     }
 
@@ -910,7 +1190,12 @@ impl<B: DesktopBackend> DesktopServer<B> {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "key needs keys.".to_string())?;
         let combo = parse_key_combo(keys)?;
+        let bound = self.bind_keys(args)?;
+        if let Some(obs) = &bound {
+            self.preflight(obs)?;
+        }
         self.backend.key_combo(&combo)?;
+        self.after_input(bound.as_ref(), "all");
         Ok(self.input_ok("keyed"))
     }
 
@@ -1238,7 +1523,7 @@ fn monitor_json(m: &MonitorGeom) -> Value {
     })
 }
 
-fn geom_json(g: &ShotGeom) -> Value {
+fn geom_json(g: &ShotGeom, observation_id: &str) -> Value {
     json!({
         "id": g.id,
         "x": g.x,
@@ -1249,6 +1534,7 @@ fn geom_json(g: &ShotGeom) -> Value {
         "image_w": g.image_w,
         "image_h": g.image_h,
         "scale": g.scale(),
+        "observation_id": observation_id,
     })
 }
 
@@ -1262,6 +1548,10 @@ fn tool_schemas() -> Vec<Value> {
         "enum": ["left", "right", "middle"],
         "description": "Mouse button. Defaults to left.",
     });
+    let observation_id = json!({
+        "type": "string",
+        "description": "observation_id from the last screenshot. Omit to bind to the latest screenshot.",
+    });
     vec![
         tool(
             "list_monitors",
@@ -1271,35 +1561,37 @@ fn tool_schemas() -> Vec<Value> {
         ),
         tool(
             "screenshot",
-            &format!("Capture the screen as PNG, or JPEG when the PNG is large. {COORD_NOTE} The text block is geometry: monitor id, origin, physical size, scale_factor, image size, and scale (physical/image)."),
+            &format!("Capture the screen as PNG, or JPEG when the PNG is large. {COORD_NOTE} The text block is geometry: monitor id, origin, physical size, scale_factor, image size, scale (physical/image), and observation_id. Pass that observation_id on the next click, move, drag, scroll, type, or key."),
             json!({ "monitor": monitor }),
             &[],
         ),
         tool(
             "click",
-            &format!("Click. {COORD_NOTE} double repeats the click."),
+            &format!("Click. {COORD_NOTE} double repeats the click. Pass observation_id from the last screenshot."),
             json!({
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "button": button,
                 "double": { "type": "boolean", "description": "Click twice." },
                 "monitor": monitor,
+                "observation_id": observation_id,
             }),
             &["x", "y"],
         ),
         tool(
             "move",
-            &format!("Move the pointer. {COORD_NOTE}"),
+            &format!("Move the pointer. {COORD_NOTE} Pass observation_id from the last screenshot."),
             json!({
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "monitor": monitor,
+                "observation_id": observation_id,
             }),
             &["x", "y"],
         ),
         tool(
             "drag",
-            &format!("Press, move in steps, and release. {COORD_NOTE}"),
+            &format!("Press, move in steps, and release. {COORD_NOTE} Pass observation_id from the last screenshot."),
             json!({
                 "from_x": { "type": "number" },
                 "from_y": { "type": "number" },
@@ -1307,31 +1599,33 @@ fn tool_schemas() -> Vec<Value> {
                 "to_y": { "type": "number" },
                 "button": button,
                 "monitor": monitor,
+                "observation_id": observation_id,
             }),
             &["from_x", "from_y", "to_x", "to_y"],
         ),
         tool(
             "scroll",
-            &format!("Move the pointer, then scroll by wheel notches. Positive dy is up. Positive dx is right. {COORD_NOTE}"),
+            &format!("Move the pointer, then scroll by wheel notches. Positive dy is up. Positive dx is right. {COORD_NOTE} Pass observation_id from the last screenshot."),
             json!({
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "dx": { "type": "number", "description": "Horizontal notches. Positive is right." },
                 "dy": { "type": "number", "description": "Vertical notches. Positive is up." },
                 "monitor": monitor,
+                "observation_id": observation_id,
             }),
             &["x", "y"],
         ),
         tool(
             "type",
-            "Type Unicode text by injecting keystrokes. Does not read or paste the clipboard.",
-            json!({ "text": { "type": "string" } }),
+            "Type Unicode text by injecting keystrokes. Does not read or paste the clipboard. Pass observation_id from the last screenshot.",
+            json!({ "text": { "type": "string" }, "observation_id": observation_id }),
             &["text"],
         ),
         tool(
             "key",
-            "Press a key combo, for example Return, ctrl+shift+t, alt+F4, super, Page_Down, or an arrow.",
-            json!({ "keys": { "type": "string" } }),
+            "Press a key combo, for example Return, ctrl+shift+t, alt+F4, super, Page_Down, or an arrow. Pass observation_id from the last screenshot.",
+            json!({ "keys": { "type": "string" }, "observation_id": observation_id }),
             &["keys"],
         ),
         tool(
@@ -2142,6 +2436,11 @@ mod tests {
         down: bool,
         window: Option<WindowGeom>,
         guard: crate::game_guard::GameGuard,
+        print: Option<WindowPrint>,
+        thumb: Option<Thumb>,
+        thumb_fail: bool,
+        after_click_print: Option<WindowPrint>,
+        after_click_thumb: Option<Thumb>,
     }
 
     impl DesktopBackend for Fake {
@@ -2187,6 +2486,14 @@ mod tests {
         fn button(&mut self, button: MouseButton, down: bool) -> Result<(), String> {
             self.log.push(format!("btn:{button:?}:{down}"));
             self.down = down;
+            if !down {
+                if let Some(p) = self.after_click_print.clone() {
+                    self.print = Some(p);
+                }
+                if let Some(t) = self.after_click_thumb.clone() {
+                    self.thumb = Some(t);
+                }
+            }
             Ok(())
         }
         fn scroll(&mut self, dx: i32, dy: i32) -> Result<(), String> {
@@ -2237,6 +2544,40 @@ mod tests {
         }
         fn game_guard(&mut self) -> crate::game_guard::GameGuard {
             self.guard
+        }
+        fn window_print(&mut self) -> Option<WindowPrint> {
+            self.print.clone()
+        }
+        fn live_thumb(&mut self, _monitor: &str) -> Option<Thumb> {
+            if self.thumb_fail {
+                None
+            } else {
+                self.thumb.clone()
+            }
+        }
+    }
+
+    fn print_one(focused: &str, id: &str, x: i32, y: i32) -> WindowPrint {
+        WindowPrint {
+            focused: focused.into(),
+            windows: vec![WindowRow {
+                id: id.into(),
+                title: focused.into(),
+                class: "app".into(),
+                x,
+                y,
+                width: 400,
+                height: 300,
+                z: 0,
+            }],
+        }
+    }
+
+    fn solid_thumb(v: u8) -> Thumb {
+        Thumb {
+            w: 4,
+            h: 2,
+            gray: vec![v; 8],
         }
     }
 
@@ -2377,7 +2718,9 @@ mod tests {
         assert!(geom.get("physical_w").is_some());
         assert!(geom.get("image_w").is_some());
         assert!(geom.get("scale").is_some());
+        assert_eq!(geom["observation_id"], "o1");
         assert_eq!(body["result"]["structuredContent"]["id"], "all");
+        assert_eq!(body["result"]["structuredContent"]["observation_id"], "o1");
         let oops = s.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#, on());
         assert_eq!(reply_of(&oops)["error"]["code"], -32601);
         let bad = s.handle_line(
@@ -3622,5 +3965,251 @@ mod tests {
             Some("trash:1")
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn screenshot_issues_an_observation_id() {
+        let mut s = server();
+        let shot = call(&mut s, on(), "screenshot", json!({ "monitor": "all" }));
+        assert_eq!(shot["isError"], false);
+        assert_eq!(shot["structuredContent"]["observation_id"], "o1");
+        let text = shot["content"][1]["text"].as_str().unwrap();
+        assert!(text.contains("\"observation_id\":\"o1\""), "{text}");
+    }
+
+    #[test]
+    fn stale_focused_window_refuses_click_and_sends_no_input() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        let shot = call(&mut s, on(), "screenshot", json!({}));
+        let id = shot["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.backend_mut().print = Some(print_one("Mail", "w2", 10, 10));
+        s.backend_mut().log.clear();
+        let click = call(
+            &mut s,
+            on(),
+            "click",
+            json!({ "x": 1, "y": 1, "observation_id": id }),
+        );
+        assert_eq!(click["isError"], true);
+        let msg = click["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.starts_with("Not run: the screen changed since screenshot o1 (focused window)."),
+            "{msg}"
+        );
+        assert!(msg.contains("Take a new screenshot and choose again."));
+        assert!(
+            s.backend_mut()
+                .log
+                .iter()
+                .all(|e| !e.starts_with("move:") && !e.starts_with("btn:")),
+            "{:?}",
+            s.backend_mut().log
+        );
+    }
+
+    #[test]
+    fn moved_window_refuses_drag() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().print = Some(print_one("Notes", "w1", 80, 40));
+        s.backend_mut().log.clear();
+        let drag = call(
+            &mut s,
+            on(),
+            "drag",
+            json!({ "from_x": 0, "from_y": 0, "to_x": 4, "to_y": 0 }),
+        );
+        assert_eq!(drag["isError"], true);
+        let msg = drag["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("a window moved"), "{msg}");
+        assert!(
+            s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")),
+            "{:?}",
+            s.backend_mut().log
+        );
+    }
+
+    #[test]
+    fn matching_screen_runs_the_click() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        s.backend_mut().thumb = Some(solid_thumb(40));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().log.clear();
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], false);
+        assert_eq!(click["content"][0]["text"], "clicked");
+        assert!(s.backend_mut().log.iter().any(|e| e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn missing_observation_id_binds_the_latest_screenshot() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        let _ = call(&mut s, on(), "screenshot", json!({ "monitor": "all" }));
+        s.backend_mut().print = Some(print_one("Mail", "w2", 10, 10));
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], true);
+        assert!(click["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("focused window"));
+    }
+
+    #[test]
+    fn click_without_a_screenshot_still_runs() {
+        let mut s = server();
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], false);
+        assert_eq!(click["content"][0]["text"], "clicked");
+    }
+
+    #[test]
+    fn unknown_observation_id_is_refused() {
+        let mut s = server();
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().log.clear();
+        let click = call(
+            &mut s,
+            on(),
+            "click",
+            json!({ "x": 1, "y": 1, "observation_id": "o99" }),
+        );
+        assert_eq!(click["isError"], true);
+        assert_eq!(
+            click["content"][0]["text"],
+            "Unknown or expired observation_id. Take a new screenshot."
+        );
+        assert!(s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn chained_click_after_successor_capture_is_allowed() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        s.backend_mut().thumb = Some(solid_thumb(10));
+        s.backend_mut().after_click_print = Some(print_one("Notes — saved", "w1", 10, 10));
+        s.backend_mut().after_click_thumb = Some(solid_thumb(200));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let first = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(first["isError"], false, "{first}");
+        s.backend_mut().log.clear();
+        let second = call(&mut s, on(), "click", json!({ "x": 2, "y": 2 }));
+        assert_eq!(second["isError"], false, "{second}");
+        assert!(s.backend_mut().log.iter().any(|e| e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn caret_blink_does_not_refuse() {
+        let mut was = solid_thumb(40);
+        was.gray[0] = 40;
+        let mut now = was.clone();
+        now.gray[0] = 50;
+        assert!(!thumbs_changed(&was, &now));
+        let mut page = was.clone();
+        page.gray = vec![200; 8];
+        assert!(thumbs_changed(&was, &page));
+
+        let mut s = server();
+        s.backend_mut().thumb = Some(was);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().thumb = Some(now);
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], false, "{click}");
+        assert_eq!(click["content"][0]["text"], "clicked");
+    }
+
+    #[test]
+    fn a_page_change_on_the_thumbnail_refuses_the_click() {
+        let mut s = server();
+        s.backend_mut().thumb = Some(solid_thumb(40));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().thumb = Some(solid_thumb(200));
+        s.backend_mut().log.clear();
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], true);
+        assert!(click["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("the screen content"));
+        assert!(s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn capture_failure_during_preflight_is_not_stale() {
+        let mut s = server();
+        s.backend_mut().thumb = Some(solid_thumb(40));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().thumb_fail = true;
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], false, "{click}");
+        assert_eq!(click["content"][0]["text"], "clicked");
+    }
+
+    #[test]
+    fn an_expired_observation_id_is_refused() {
+        let mut s = server();
+        let first = call(&mut s, on(), "screenshot", json!({}));
+        let id = first["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for _ in 0..OBS_RING {
+            let _ = call(&mut s, on(), "screenshot", json!({}));
+        }
+        s.backend_mut().log.clear();
+        let click = call(
+            &mut s,
+            on(),
+            "click",
+            json!({ "x": 1, "y": 1, "observation_id": id }),
+        );
+        assert_eq!(click["isError"], true);
+        assert_eq!(
+            click["content"][0]["text"],
+            "Unknown or expired observation_id. Take a new screenshot."
+        );
+        assert!(s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn stale_type_and_key_are_refused() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        s.backend_mut().print = Some(print_one("Mail", "w2", 0, 0));
+        let typed = call(&mut s, on(), "type", json!({ "text": "hi" }));
+        assert_eq!(typed["isError"], true);
+        let keyed = call(&mut s, on(), "key", json!({ "keys": "Return" }));
+        assert_eq!(keyed["isError"], true);
+        assert!(s
+            .backend_mut()
+            .log
+            .iter()
+            .all(|e| !e.starts_with("type:") && !e.starts_with("key:")));
+    }
+
+    #[test]
+    fn mcp_schemas_accept_optional_observation_id() {
+        let schemas = tool_schemas();
+        for name in ["click", "move", "drag", "scroll", "type", "key"] {
+            let tool = schemas.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["observation_id"]["type"], "string",
+                "{name}"
+            );
+            let required = tool["inputSchema"]["required"].as_array().unwrap();
+            assert!(
+                !required
+                    .iter()
+                    .any(|v| v.as_str() == Some("observation_id")),
+                "{name}"
+            );
+        }
     }
 }

@@ -599,6 +599,34 @@ mod tests {
         fn game_guard(&mut self) -> nyx_core::game_guard::GameGuard {
             self.guard
         }
+        fn window_print(&mut self) -> Option<nyx_core::desktop_mcp::WindowPrint> {
+            Some(nyx_core::desktop_mcp::WindowPrint {
+                focused: self.windows.active.clone(),
+                windows: self
+                    .windows
+                    .titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| nyx_core::desktop_mcp::WindowRow {
+                        id: t.clone(),
+                        title: t.clone(),
+                        class: String::new(),
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                        z: i as i32,
+                    })
+                    .collect(),
+            })
+        }
+        fn live_thumb(&mut self, _monitor: &str) -> Option<nyx_core::desktop_mcp::Thumb> {
+            Some(nyx_core::desktop_mcp::Thumb {
+                w: 1,
+                h: 1,
+                gray: vec![self.frame],
+            })
+        }
     }
 
     fn desk() -> DesktopServer<Screen> {
@@ -1165,6 +1193,43 @@ mod tests {
                 assert!(nyx_core::is_interactive_role(&t.role), "{t:?}");
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stale_click_writes_a_deny_span_and_skips_the_after_probe() {
+        let dir = crate::test_root("desk-stale");
+        turn(&dir, "full");
+        let mut s = desk();
+        let shot = handle_desk_line(&mut s, &rpc("screenshot", json!({})), ON, &dir, &mut || {
+            false
+        });
+        let body: Value = serde_json::from_str(shot.reply.as_deref().unwrap()).unwrap();
+        let id = body["result"]["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(id.starts_with('o'), "{id}");
+        s.backend_mut().windows.active = "mail Mail".into();
+        s.backend_mut().frame = 9;
+        let out = handle_desk_line(
+            &mut s,
+            &rpc("click", json!({ "x": 5, "y": 5, "observation_id": id })),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        let text = reply_text(&out);
+        assert!(
+            text.starts_with("Not run: the screen changed since screenshot"),
+            "{text}"
+        );
+        assert!(text.contains(&id), "{text}");
+        assert_eq!(s.backend_mut().clicks, 0);
+        let last = spans(&dir).pop().unwrap();
+        assert_eq!(last.decision, "deny");
+        assert!(last.result.contains(&id), "{}", last.result);
+        assert_eq!(last.ui_changed, None, "the after probe stays off");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -634,6 +634,43 @@ fn the_tap_refuses_input_once_the_switch_is_off() {
     );
 }
 
+struct StaleDesk;
+
+impl DesktopOps for StaleDesk {
+    fn halted(&self) -> bool {
+        false
+    }
+    fn locked(&self) -> bool {
+        false
+    }
+    fn call(&self, name: &str, _args: &serde_json::Value) -> ToolOutput {
+        if name == "click" {
+            ToolOutput::err(
+                "Not run: the screen changed since screenshot o1 (focused window). Take a new screenshot and choose again.",
+            )
+        } else {
+            ToolOutput::ok("ok")
+        }
+    }
+    fn hint(&self, _name: &str, args: &serde_json::Value) -> serde_json::Value {
+        args.clone()
+    }
+}
+
+#[test]
+fn a_stale_click_refusal_surfaces_to_the_worker() {
+    let desk = Switched {
+        inner: Box::new(StaleDesk),
+        on: Arc::new(AtomicBool::new(true)),
+    };
+    let out = desk.call("click", &serde_json::json!({"x": 1, "y": 2}));
+    assert!(out.failed);
+    assert_eq!(
+        out.text,
+        "Not run: the screen changed since screenshot o1 (focused window). Take a new screenshot and choose again."
+    );
+}
+
 #[test]
 fn the_hub_is_found_next_to_the_app_or_in_the_package_lib_dir() {
     let me = Path::new("/usr/bin/nyx-agent");

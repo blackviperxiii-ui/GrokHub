@@ -1736,7 +1736,7 @@ impl Related {
 
     pub fn topics(&self) -> impl Iterator<Item = Option<&str>> {
         self.untracked
-            .then(|| self.topic.as_deref())
+            .then_some(self.topic.as_deref())
             .into_iter()
             .chain(self.cards.iter().map(|card| card.topic.as_deref()))
     }
