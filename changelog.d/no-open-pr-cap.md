@@ -1,0 +1,1 @@
+- Agent instructions no longer cap how many pull requests may be open.

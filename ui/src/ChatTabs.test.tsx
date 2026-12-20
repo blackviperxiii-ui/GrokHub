@@ -473,13 +473,28 @@ describe("ChatTabs", () => {
 });
 
 describe("ChatTabs deduplication", () => {
-  it("omits HangoutHeader and disables Start new chat while a reply is busy", async () => {
+  it("omits HangoutHeader and leaves Start new chat available while a reply is busy", async () => {
     expect("HangoutHeader" in chatTabsModule).toBe(false);
     const props = { activeId: "shell-a", draftEmpty: false, onSwitch: () => {}, onNew: () => {}, onClear: async () => {}, onError: () => {} };
-    const view = render(<ChatTabs {...props} busy />);
-    expect(await screen.findByRole("button", { name: "Start new chat" })).toBeDisabled();
-    view.rerender(<ChatTabs {...props} busy={false} />);
-    expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled();
+    render(<ChatTabs {...props} busy />);
+    expect(await screen.findByRole("button", { name: "Start new chat" })).toBeEnabled();
+  });
+
+  it("marks a running chat on its tab", async () => {
+    render(
+      <ChatTabs
+        activeId="shell-a"
+        draftEmpty={false}
+        runningIds={["shell-b"]}
+        onSwitch={() => {}}
+        onNew={() => {}}
+        onClear={async () => {}}
+        onError={() => {}}
+      />,
+    );
+    const beta = await screen.findByRole("tab", { name: /Beta chat/i });
+    expect(within(beta).getByLabelText("Reply running")).toBeVisible();
+    expect(within(screen.getByRole("tab", { name: /Alpha chat/i })).queryByLabelText("Reply running")).toBeNull();
   });
 
   it("lists a deleted chat with a project in Recently deleted like any other", async () => {
