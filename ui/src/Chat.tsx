@@ -44,6 +44,9 @@ import {
   loadChat,
   loadHeldFollowups,
   saveHeldFollowups,
+  loadBusyMode,
+  saveBusyMode,
+  noteTaskHandoff,
   onChatEvent,
   onEventGap,
   onTasksChanged,
@@ -78,6 +81,8 @@ import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
+import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
+import "./features/chat-handoff/busy-mode.css";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
@@ -2004,6 +2009,11 @@ function ChatInner({
     openNow.current = conversationId;
   }, [conversationId]);
   const busyHere = busy && runIn === conversationId;
+  /** Steer joins this reply. Queue holds the line until the reply ends. */
+  const [busyMode, setBusyMode] = useState<BusyMode>("steer");
+  const busyModeNow = useRef<BusyMode>("steer");
+  /** Lines waiting to start after this reply, shown under the composer. */
+  const [queued, setQueued] = useState<string[]>([]);
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
@@ -2407,8 +2417,6 @@ function ChatInner({
     boxUntyped.current = [...boxUntyped.current, ...back];
   }
 
-  /** Lines held for after the reply go back in the box when the chat is
-   * left or the reply stops, never into the next chat by themselves. */
   function persistHeld(id: string, lines: string[]) {
     if (typeof saveHeldFollowups !== "function") return;
     void saveHeldFollowups(id, lines).catch(() => {});
@@ -2420,8 +2428,10 @@ function ChatInner({
   }
 
   function setHeld(id: string, lines: string[]) {
-    if (openNow.current === id) afterReply.current = lines;
-    else {
+    if (openNow.current === id) {
+      afterReply.current = lines;
+      setQueued(lines);
+    } else {
       const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
       run.held = lines;
       parkedRuns.current.set(id, run);
@@ -2429,10 +2439,37 @@ function ChatInner({
     persistHeld(id, lines);
   }
 
+  function chooseBusyMode(mode: BusyMode) {
+    busyModeNow.current = mode;
+    setBusyMode(mode);
+    if (typeof saveBusyMode === "function") void saveBusyMode(conversationId, mode).catch(() => {});
+  }
+
+  function loadBusyModeFor(id: string) {
+    busyModeNow.current = "steer";
+    setBusyMode("steer");
+    if (typeof loadBusyMode !== "function") return;
+    void loadBusyMode(id)
+      .then((mode) => {
+        if (openNow.current !== id) return;
+        const next = asBusyMode(mode);
+        busyModeNow.current = next;
+        setBusyMode(next);
+      })
+      .catch(() => {});
+  }
+
+  function handoffQueued(id: string, text: string) {
+    if (typeof noteTaskHandoff === "function") void noteTaskHandoff(id, text).catch(() => {});
+  }
+
+  /** Lines held for after the reply go back in the box when the chat is
+   * left or the reply stops, never into the next chat by themselves. */
   function heldBackToBox() {
     const waiting = afterReply.current;
     if (waiting.length > 0) {
       afterReply.current = [];
+      setQueued([]);
       persistHeld(conversationId, []);
       untypedBack(waiting);
       draftNow.current = withLines(draftNow.current, waiting);
@@ -2465,6 +2502,7 @@ function ChatInner({
       held: [...afterReply.current],
     });
     persistHeld(id, afterReply.current);
+    setQueued([]);
   }
 
   function restoreParked(id: string): boolean {
@@ -2473,6 +2511,7 @@ function ChatInner({
     setItems(run.items);
     setError(run.error);
     afterReply.current = [...run.held];
+    setQueued([...run.held]);
     replyDone.current = run.replyDone;
     const on = runningChats.current.has(id);
     busyRef.current = on;
@@ -2531,6 +2570,7 @@ function ChatInner({
     if (waiting.length === 0) return;
     const [first, ...rest] = waiting;
     setHeld(id, rest);
+    handoffQueued(id, first);
     if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
     else deliverHeld.current?.(first, id);
   });
@@ -2546,6 +2586,7 @@ function ChatInner({
     if (!runningChats.current.has(id) && next.length > 0) {
       const [first, ...rest] = next;
       setHeld(id, rest);
+      handoffQueued(id, first);
       if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
       else void deliver(first, [], false, undefined, false, undefined, null, id);
     }
@@ -2608,6 +2649,7 @@ function ChatInner({
       setEarlier(transcript.earlier);
       setError(null);
       afterReply.current = [];
+      setQueued([]);
       replyDone.current = false;
       const on = runningChats.current.has(transcript.id);
       busyRef.current = on;
@@ -2617,6 +2659,7 @@ function ChatInner({
       setEarlier(transcript.earlier);
     }
     loadHeldFor(transcript.id);
+    loadBusyModeFor(transcript.id);
   }
 
   function loadHeldFor(id: string) {
@@ -2629,6 +2672,7 @@ function ChatInner({
         if (!runningChats.current.has(id)) {
           const [first, ...rest] = lines;
           setHeld(id, rest);
+          handoffQueued(id, first);
           setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
         }
       })
@@ -2784,6 +2828,11 @@ function ChatInner({
         setBusy(false);
         setRunIn(undefined);
         loadHeldFor(to);
+        loadBusyModeFor(to);
+        setQueued([]);
+      } else {
+        loadBusyModeFor(to);
+        setQueued(heldLines(to));
       }
     }
     if (next.send && next.text) {
@@ -3551,13 +3600,17 @@ function ChatInner({
     const waiting = moved ? (parked?.held ?? []) : afterReply.current;
     if (waiting.length === 0) {
       persistHeld(from, []);
-      if (!moved) parkedRuns.current.delete(from);
+      if (!moved) {
+        setQueued([]);
+        parkedRuns.current.delete(from);
+      }
       return;
     }
     if (moved) {
       if (parked) parked.held = [];
       if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
         setHeld(from, waiting.slice(1));
+        handoffQueued(from, waiting[0]);
         void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
       } else persistHeld(from, waiting);
       return;
@@ -3565,9 +3618,12 @@ function ChatInner({
     if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
       afterReply.current = waiting.slice(1);
       persistHeld(from, afterReply.current);
+      setQueued(afterReply.current);
+      handoffQueued(from, waiting[0]);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
       afterReply.current = [];
+      setQueued([]);
       persistHeld(from, []);
       untypedBack(waiting);
       setDraft((now) => withLines(now, waiting));
@@ -4112,6 +4168,10 @@ function ChatInner({
       setReplyTo(null);
       // A normal typed interjection is sent unchanged to the active turn.
       // If it has just ended, steerIn preserves the existing next-turn fallback.
+      if (busyHere && busyModeNow.current === "queue" && !side && !generated) {
+        setHeld(conversationId, [...heldLines(conversationId), text]);
+        return;
+      }
       if (remote || !busyHere || (!side && !generated)) {
         await steerIn(text);
         return;
@@ -4785,6 +4845,7 @@ function ChatInner({
           </button>
         </div>
       )}
+      <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -4836,11 +4897,16 @@ function ChatInner({
         {!remote && <VoiceButton state={voice.state} session={voice.session} />}
         {busyHere ? (
           <>
+            <BusyModeToggle mode={busyMode} onMode={chooseBusyMode} />
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
               <button
                 type="submit"
                 className="quiet"
-                title="Send this message into the active turn without stopping it"
+                title={
+                  busyMode === "queue"
+                    ? "Queue this message for after the reply"
+                    : "Send this message into the active turn without stopping it"
+                }
               >
                 Send
               </button>
