@@ -2009,6 +2009,10 @@ function ChatInner({
   const busyRef = useRef(false);
   /** Chats whose replies are still running, including ones not on screen. */
   const runningChats = useRef(new Set<string>());
+  /** Chats whose own Send is still waiting. A wake turn has no Send, so its
+   * `done` is what clears the running mark. */
+  const pageSend = useRef(new Set<string>());
+  const deliverHeld = useRef<((text: string, chatId: string) => void) | null>(null);
   const [runningIds, setRunningIds] = useState<string[]>([]);
   /** Live transcript and held lines for a chat that left the screen mid-reply. */
   const parkedRuns = useRef(new Map<string, ParkedRun<Item>>());
@@ -2515,6 +2519,22 @@ function ChatInner({
     } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
 
+  /** A turn the page did not send (a helper wake) ended. Clear its running
+   * mark, and send the next held line unless the person stopped it. */
+  const finishIdleTurn = useEffectEvent((id: string, stop: string) => {
+    if (pageSend.current.has(id)) return;
+    noteRunning(id, false);
+    const parked = parkedRuns.current.get(id);
+    if (parked) parked.busy = false;
+    if (!stop || stop === HALTED_STOP || stop === "cancelled") return;
+    const waiting = heldLines(id);
+    if (waiting.length === 0) return;
+    const [first, ...rest] = waiting;
+    setHeld(id, rest);
+    if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+    else deliverHeld.current?.(first, id);
+  });
+
   const takeUnsteered = useEffectEvent((id: string, texts: string[]) => {
     const extra = texts.map((line) => line.trim()).filter(Boolean);
     if (extra.length === 0) return;
@@ -2876,6 +2896,12 @@ function ChatInner({
         takeUnsteered(id, event.texts);
         return;
       }
+      // A helper wake starts the turn without Send. Mark it running so the
+      // reply's events are kept, on screen or parked.
+      if (event.kind === "awake") {
+        noteRunning(id, true);
+        return;
+      }
       // A helper's question or a report shows whether or not a reply runs.
       if (helper) {
         flushPendingText();
@@ -2912,6 +2938,7 @@ function ChatInner({
           parkedRuns.current.set(id, run);
         }
         applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
         queueText(id, event.text);
@@ -3479,6 +3506,7 @@ function ChatInner({
       setAck(null);
     }
     replyDone.current = onScreen ? false : replyDone.current;
+    pageSend.current.add(from);
     noteRunning(from, true);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
@@ -3502,6 +3530,7 @@ function ChatInner({
       }
     }
     // After the catch rather than in a finally, which React Compiler can't compile yet.
+    pageSend.current.delete(from);
     noteRunning(from, false);
     const parkedEnd = parkedRuns.current.get(from);
     if (parkedEnd) parkedEnd.busy = false;
@@ -3544,6 +3573,9 @@ function ChatInner({
       setDraft((now) => withLines(now, waiting));
     }
   }
+  deliverHeld.current = (text, chatId) => {
+    void deliver(text, [], false, undefined, false, undefined, null, chatId);
+  };
 
   // No model in your plan answered: once one is back, this chat's paused
   // ask goes again by itself, once, with a quiet note naming who answers.

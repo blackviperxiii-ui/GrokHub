@@ -1415,6 +1415,9 @@ pub(crate) async fn chat_turn(
     // card or an automation has nobody to answer, so it takes the router's
     // default.
     let asks = !typed.as_str().trim().is_empty();
+    if asks {
+        helper_asks::user_spoke(&conversation_id);
+    }
     let own_folder = own_folder(state, &conversation_id);
     if attachments.is_empty() {
         let bench_cwd = own_folder
@@ -1961,6 +1964,7 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
     let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
     nyx_agent::halt_session(&conversation_id);
     let _ = nyx_agent::cancel_open_todos(&conversation_id);
+    helper_asks::user_cancelled(&conversation_id);
 }
 
 /// Steer now from the Activity menu: the queued words join the running
@@ -2005,7 +2009,11 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
         let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        (agent::halt(&state.config_dir, chats.values()), open)
+        let stopped = agent::halt(&state.config_dir, chats.values());
+        for chat in chats.keys() {
+            helper_asks::user_cancelled(chat);
+        }
+        (stopped, open)
     };
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
