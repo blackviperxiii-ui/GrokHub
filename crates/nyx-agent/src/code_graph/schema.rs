@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 const DDL: &str = "
 PRAGMA foreign_keys = ON;
@@ -38,7 +38,9 @@ CREATE TABLE edges (
   dst_symbol INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
   dst_name   TEXT NOT NULL,
   kind       TEXT NOT NULL CHECK (kind IN ('calls','imports','extends','contains','references')),
-  line       INTEGER NOT NULL
+  line       INTEGER NOT NULL,
+  import_path TEXT,
+  import_orig TEXT
 );
 CREATE INDEX edges_dst ON edges(dst_symbol, kind);
 CREATE INDEX edges_src ON edges(src_symbol, kind);
