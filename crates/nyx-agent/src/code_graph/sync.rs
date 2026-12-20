@@ -106,7 +106,7 @@ pub fn sync_workspace(
     tx.commit().map_err(|e| e.to_string())?;
 
     if stored.is_empty() || stats.indexed + stats.changed + stats.removed > 0 {
-        resolve::resolve_all(&conn, workspace)?;
+        resolve::resolve_all(&conn)?;
     }
 
     stats.files = count_files(&conn)?;
@@ -195,14 +195,16 @@ fn insert_file(
     for edge in &parsed.edges {
         let src_symbol = edge.src_symbol.map(|i| ids[i]);
         conn.execute(
-            "INSERT INTO edges(src_file, src_symbol, dst_symbol, dst_name, kind, line)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+            "INSERT INTO edges(src_file, src_symbol, dst_symbol, dst_name, kind, line, import_path, import_orig)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)",
             params![
                 file_id,
                 src_symbol,
                 edge.dst_name,
                 edge.kind,
-                edge.line as i64
+                edge.line as i64,
+                edge.import_path,
+                edge.import_orig
             ],
         )
         .map_err(|e| e.to_string())?;

@@ -525,3 +525,191 @@ fn max_chars_cannot_exceed_ceiling() {
     let out = explore(&ws, &cfg, &r).unwrap();
     assert!(out.len() <= 20_000, "ceiling, got {}", out.len());
 }
+
+fn resolved_call_path(conn: &Connection, caller: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT f.path FROM edges e
+         JOIN symbols src ON src.id = e.src_symbol
+         JOIN symbols dst ON dst.id = e.dst_symbol
+         JOIN files f ON f.id = dst.file_id
+         WHERE e.kind = 'calls' AND src.name = ?1",
+        [caller],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn clip_truncates_on_utf8_char_boundary() {
+    let (ws, cfg, _g) = temp_pair("utf8-clip");
+    let mut body = String::from("pub fn wide() {\n");
+    for i in 0..80 {
+        body.push_str(&format!("    let v{i} = \"{}\";\n", "é".repeat(12)));
+    }
+    body.push_str("}\n");
+    write_file(&ws, "a.rs", &body);
+    let full = explore(&ws, &cfg, &req("wide")).unwrap();
+    assert!(full.contains('é'), "fixture must include non-ASCII: {full}");
+    let marker = "... truncated: more; narrow with path=\n";
+    let mut panicked = None;
+    for budget in 80..full.len().min(400) {
+        let mut r = req("wide");
+        r.max_chars = Some(budget);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| explore(&ws, &cfg, &r))) {
+            Ok(Ok(out)) => {
+                assert!(
+                    out.is_char_boundary(out.len()),
+                    "truncated output must stay valid UTF-8"
+                );
+                assert!(out.len() <= budget, "len {} budget {budget}", out.len());
+                if out.len() < full.len() {
+                    assert!(out.contains("truncated"), "{out}");
+                }
+            }
+            Ok(Err(e)) => panic!("explore failed: {e}"),
+            Err(_) => {
+                panicked = Some(budget);
+                break;
+            }
+        }
+    }
+    assert!(
+        panicked.is_none(),
+        "clip panicked at max_chars={panicked:?}; marker_len={}",
+        marker.len()
+    );
+}
+
+#[test]
+fn one_file_sync_does_not_reparse_every_indexed_file() {
+    let (ws, cfg, _g) = temp_pair("reparse");
+    write_file(
+        &ws,
+        "src/dep.ts",
+        "export function helper(): number { return 1; }\n",
+    );
+    write_file(
+        &ws,
+        "src/other.ts",
+        "export function helper(): number { return 2; }\n",
+    );
+    write_file(
+        &ws,
+        "src/app.ts",
+        "import { helper } from './dep';\nexport function run() { return helper(); }\n",
+    );
+    explore(&ws, &cfg, &req("run")).unwrap();
+    let before = PARSE_COUNT.load(Ordering::SeqCst);
+    write_file(
+        &ws,
+        "src/app.ts",
+        "import { helper } from './dep';\nexport function run() { return helper(); }\n// touch\n",
+    );
+    explore(&ws, &cfg, &req("run")).unwrap();
+    let after = PARSE_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        after - before,
+        1,
+        "one changed file must parse once, not reparse the rest"
+    );
+    let conn = open_db(&ws, &cfg);
+    assert_eq!(
+        resolved_call_path(&conn, "run").as_deref(),
+        Some("src/dep.ts")
+    );
+}
+
+#[test]
+fn generic_call_records_callee_not_type_argument() {
+    let (ws, cfg, _g) = temp_pair("generic-call");
+    write_file(
+        &ws,
+        "src/lib.rs",
+        "pub struct Payload;\npub fn helper<T>() -> i32 { 1 }\npub fn run() -> i32 { helper::<Payload>() }\n",
+    );
+    explore(&ws, &cfg, &req("run")).unwrap();
+    let conn = open_db(&ws, &cfg);
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT e.dst_name FROM edges e
+             JOIN symbols src ON src.id = e.src_symbol
+             WHERE e.kind = 'calls' AND src.name = 'run'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(names, vec!["helper".to_string()], "{names:?}");
+    let dst: String = conn
+        .query_row(
+            "SELECT dst.name FROM edges e
+             JOIN symbols src ON src.id = e.src_symbol
+             JOIN symbols dst ON dst.id = e.dst_symbol
+             WHERE e.kind = 'calls' AND src.name = 'run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dst, "helper");
+}
+
+#[test]
+fn import_prefers_exact_path_over_suffix_match() {
+    let mut wrong = Vec::new();
+    for i in 0..16 {
+        let (ws, cfg, _g) = temp_pair(&format!("exact-path-{i}"));
+        write_file(
+            &ws,
+            "src/dep.ts",
+            "export function helper(): number { return 1; }\n",
+        );
+        write_file(
+            &ws,
+            "nested/src/dep.ts",
+            "export function helper(): number { return 2; }\n",
+        );
+        write_file(
+            &ws,
+            "src/app.ts",
+            "import { helper } from './dep';\nexport function run() { return helper(); }\n",
+        );
+        explore(&ws, &cfg, &req("run")).unwrap();
+        let conn = open_db(&ws, &cfg);
+        let path = resolved_call_path(&conn, "run");
+        if path.as_deref() != Some("src/dep.ts") {
+            wrong.push(path);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "exact src/dep.ts must win over nested/src/dep.ts, got {wrong:?}"
+    );
+}
+
+#[test]
+fn aliased_import_resolves_call_to_original_name() {
+    let (ws, cfg, _g) = temp_pair("alias");
+    write_file(
+        &ws,
+        "src/dep.ts",
+        "export function helper(): number { return 1; }\n",
+    );
+    write_file(
+        &ws,
+        "src/other.ts",
+        "export function helper(): number { return 2; }\n",
+    );
+    write_file(
+        &ws,
+        "src/app.ts",
+        "import { helper as renamed } from './dep';\nexport function run() { return renamed(); }\n",
+    );
+    explore(&ws, &cfg, &req("run")).unwrap();
+    let conn = open_db(&ws, &cfg);
+    assert_eq!(
+        resolved_call_path(&conn, "run").as_deref(),
+        Some("src/dep.ts"),
+        "renamed() must resolve to helper in src/dep.ts"
+    );
+}
