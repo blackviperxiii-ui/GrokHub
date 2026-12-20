@@ -73,6 +73,7 @@ mod prompt;
 pub mod providers;
 mod reflect_pass;
 pub mod repair;
+pub mod code_graph;
 pub mod repo_map;
 mod repo_rules;
 pub mod research;
