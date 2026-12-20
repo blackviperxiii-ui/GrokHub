@@ -289,8 +289,10 @@ fn from_store(
         }
     };
     for k in [kind, other(kind)] {
-        if let Some(url) = found(k, net.get(&steam::cover_url(app_id, k)), &mut unreachable) {
-            return Some(url);
+        for url in steam::cover_cdn_urls(app_id, k) {
+            if let Some(art) = found(k, net.get(&url), &mut unreachable) {
+                return Some(art);
+            }
         }
     }
     if unreachable {
@@ -698,6 +700,8 @@ mod tests {
 
     const TALL_620: &str =
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/library_600x900.jpg";
+    const TALL_2X_620: &str =
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/library_600x900_2x.jpg";
     const WIDE_620: &str =
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/620/header.jpg";
     const DETAILS_620: &str =
@@ -733,10 +737,15 @@ mod tests {
         assert_eq!(got.as_deref(), Some("data:image/png;base64,iVBORw0KGgoJ"));
         assert_eq!(
             *net.asked.borrow(),
-            vec![TALL_620.to_string(), WIDE_620.to_string()]
+            vec![
+                TALL_2X_620.to_string(),
+                TALL_620.to_string(),
+                WIDE_620.to_string()
+            ]
         );
         assert_eq!(
-            std::fs::read(config.join("library-art").join("620-header.jpg")).expect("kept"),
+            std::fs::read(config.join("library-art").join("620-library_600x900.jpg"))
+                .expect("kept"),
             PNG
         );
         // The kept copy answers the next ask without the network.
@@ -754,7 +763,7 @@ mod tests {
         let config = temp("miss");
         let net = FakeNet::new(vec![(DETAILS_620.into(), Fetched::Bytes(b"{}".to_vec()))]);
         assert_eq!(cover(&config, None, 620, Shape::Tall, &net, 1_000), None);
-        assert_eq!(net.asked.borrow().len(), 3);
+        assert_eq!(net.asked.borrow().len(), 10);
         let again = FakeNet::new(Vec::new());
         assert_eq!(
             cover(&config, None, 620, Shape::Tall, &again, 1_000 + 3_600),
@@ -773,7 +782,28 @@ mod tests {
             ),
             None
         );
-        assert_eq!(later.asked.borrow().len(), 3);
+        assert_eq!(later.asked.borrow().len(), 10);
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    #[test]
+    fn a_missing_tall_portrait_falls_back_to_the_header() {
+        let config = temp("tall-fallback");
+        let net = FakeNet::new(vec![
+            (TALL_2X_620.into(), Fetched::NotFound),
+            (TALL_620.into(), Fetched::NotFound),
+            (WIDE_620.into(), Fetched::Bytes(JPEG.to_vec())),
+        ]);
+        let got = cover(&config, None, 620, Shape::Tall, &net, 50);
+        assert_eq!(got.as_deref(), Some("data:image/jpeg;base64,/9j/4AECAw=="));
+        assert_eq!(
+            *net.asked.borrow(),
+            vec![
+                TALL_2X_620.to_string(),
+                TALL_620.to_string(),
+                WIDE_620.to_string()
+            ]
+        );
         let _ = std::fs::remove_dir_all(config);
     }
 

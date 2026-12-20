@@ -1978,6 +1978,7 @@ mod tests {
             "library_cover",
             "library_play",
             "get_battlenet",
+            "battlenet_cover",
             "battlenet_play",
             "battlenet_open_folder",
             "companion_frame",

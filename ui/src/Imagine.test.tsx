@@ -73,6 +73,7 @@ vi.mock("./api", async () => {
     getBattlenet: api.getBattlenet,
     getMission: api.getMission,
     libraryCover: api.libraryCover,
+    battlenetCover: vi.fn(),
     libraryPlay: vi.fn(),
     battlenetPlay: vi.fn(),
     battlenetOpenFolder: vi.fn(),
