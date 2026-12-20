@@ -149,7 +149,7 @@ pub fn categories_named(words: &[String]) -> Vec<Category> {
 pub fn nickname(body: &str) -> Option<(String, String)> {
     let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
     let line = line.trim_end_matches(['.', '!']);
-    let lower = line.to_lowercase();
+    let lower = line.to_ascii_lowercase();
     let at = lower.find(" is my name for ")?;
     let nick = line[..at].trim().trim_matches(['"', '\'']);
     let long = line[at + " is my name for ".len()..]
@@ -293,5 +293,13 @@ mod tests {
             "It has plenty of room."
         ));
         assert!(!reply_uses("Likes roguelikes", &[], "Sure, I like that."));
+    }
+
+    #[test]
+    fn nickname_survives_unicode_case_expansion() {
+        assert_eq!(
+            nickname("İstanbul box is my name for my server."),
+            Some(("İstanbul box".to_string(), "server".to_string()))
+        );
     }
 }

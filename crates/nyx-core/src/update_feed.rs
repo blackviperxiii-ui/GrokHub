@@ -2347,8 +2347,17 @@ pub fn public_http_url(url: &str) -> bool {
     else {
         return false;
     };
+    if rest
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let hostport = authority;
     let host = if let Some(v6) = hostport.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {

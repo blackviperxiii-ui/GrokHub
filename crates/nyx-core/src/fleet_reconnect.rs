@@ -601,23 +601,37 @@ fn extract_port(raw: &str) -> Option<u16> {
         .or_else(|| text.rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
 }
 
-/// Load persisted remote hub records from `fleet-peers.json`.
-pub fn load_peers(config_dir: &Path) -> Vec<PeerIdentityRecord> {
+static PEERS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PEERS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_peers_checked(config_dir: &Path) -> Result<Vec<PeerIdentityRecord>, String> {
     let path = config_dir.join(PEERS_FILE);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Vec::new();
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
     };
     if meta.len() > PEERS_CAP {
-        return Vec::new();
+        return Err("fleet-peers.json exceeded size cap".into());
     }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
     };
-    serde_json::from_str::<Vec<PeerIdentityRecord>>(&raw)
-        .unwrap_or_default()
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str::<Vec<PeerIdentityRecord>>(&raw)
+        .map_err(|e| format!("fleet-peers.json unreadable: {e}"))?
         .into_iter()
         .filter(|p| !p.hub_id.trim().is_empty() && validate_peer_endpoint(&p.last_address).is_ok())
-        .collect()
+        .collect())
+}
+
+/// Load persisted remote hub records from `fleet-peers.json`.
+pub fn load_peers(config_dir: &Path) -> Vec<PeerIdentityRecord> {
+    load_peers_checked(config_dir).unwrap_or_default()
 }
 
 /// Save remote hub records to `fleet-peers.json` atomically with user-only
@@ -626,7 +640,8 @@ pub fn save_peers(config_dir: &Path, peers: &[PeerIdentityRecord]) -> Result<(),
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let path = config_dir.join(PEERS_FILE);
     let bytes = serde_json::to_vec_pretty(peers).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!(".{}.{}.tmp", PEERS_FILE, std::process::id()));
+    let seq = PEERS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!(".{}.{}.{seq}.tmp", PEERS_FILE, std::process::id()));
     write_private_synced(&tmp, &bytes).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -641,7 +656,8 @@ pub fn upsert_peer(
     config_dir: &Path,
     record: PeerIdentityRecord,
 ) -> Result<Vec<PeerIdentityRecord>, String> {
-    let mut peers = load_peers(config_dir);
+    let _guard = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut peers = load_peers_checked(config_dir)?;
     if let Some(existing) = peers.iter_mut().find(|p| p.hub_id == record.hub_id) {
         *existing = record;
     } else {
@@ -653,7 +669,8 @@ pub fn upsert_peer(
 
 /// Remove a peer record by `hub_id` (only called on explicit unpair).
 pub fn remove_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<PeerIdentityRecord>, String> {
-    let mut peers = load_peers(config_dir);
+    let _guard = PEERS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut peers = load_peers_checked(config_dir)?;
     peers.retain(|p| p.hub_id != hub_id);
     if peers.is_empty() {
         let path = config_dir.join(PEERS_FILE);
