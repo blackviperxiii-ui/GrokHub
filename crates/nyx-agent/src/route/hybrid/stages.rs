@@ -119,7 +119,7 @@ impl<'a> Plan<'a> {
                     return None;
                 }
                 sources.push(Source {
-                    label: *SECTIONS.get(sources.len())?,
+                    label: SECTIONS.get(sources.len())?,
                     heading: Some(heading),
                     lines: Vec::new(),
                 });

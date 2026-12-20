@@ -436,9 +436,8 @@ fn ask_warm_worker(prompt: &str, cancel: &CancelToken, remaining: Duration) -> O
         cancel,
         remaining,
     );
-    if result.is_none()
-        && !cancel.is_cancelled()
-        && started.elapsed().saturating_add(Duration::from_millis(10)) >= remaining
+    if !cancel.is_cancelled()
+        && slow_unusable(result.as_deref(), started.elapsed(), remaining)
         && let Ok(mut slow) = SLOW_WORKER.lock()
     {
         *slow = Some(SlowWorker {
@@ -447,6 +446,16 @@ fn ask_warm_worker(prompt: &str, cancel: &CancelToken, remaining: Duration) -> O
         });
     }
     result
+}
+
+fn slow_unusable(reply: Option<&str>, elapsed: Duration, budget: Duration) -> bool {
+    // A model that spent most of its budget on non-JSON shouldn't get to
+    // repeat that delay on every optional Chat request either.
+    let slow = elapsed >= Duration::from_millis(1_200)
+        || elapsed.saturating_add(Duration::from_millis(10)) >= budget;
+    slow && !reply
+        .and_then(|raw| serde_json::from_str::<Vec<usize>>(raw.trim()).ok())
+        .is_some_and(|ids| (4..=8).contains(&ids.len()))
 }
 
 fn request_worker(
@@ -933,6 +942,22 @@ mod tests {
         assert!(stall.applies(&old, now));
         assert!(!stall.applies(&new, now));
         assert!(!stall.applies(&old, now + SLOW_WORKER_PAUSE));
+        assert!(slow_unusable(None, WORKER_DEADLINE, WORKER_DEADLINE));
+        assert!(slow_unusable(
+            Some("incomplete [1,2,"),
+            Duration::from_millis(1_500),
+            WORKER_DEADLINE,
+        ));
+        assert!(!slow_unusable(
+            Some("bad"),
+            Duration::from_millis(50),
+            WORKER_DEADLINE,
+        ));
+        assert!(!slow_unusable(
+            Some("[1,7,13,15]"),
+            WORKER_DEADLINE,
+            WORKER_DEADLINE
+        ));
     }
 
     #[test]
@@ -969,9 +994,7 @@ mod tests {
         for index in [1, 8, 13] {
             assert!(reduced.contains(lines[index]));
         }
-        for index in 2..9 {
-            lines[index] = "Do not repeat this step.";
-        }
+        lines[2..9].fill("Do not repeat this step.");
         assert!(excerpt_lines(&lines, "[1,7,13,15]", true).is_none());
     }
 
