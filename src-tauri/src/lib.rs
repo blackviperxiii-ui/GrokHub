@@ -570,14 +570,22 @@ async fn set_grok_cli_proxy(
     };
     let dir = state.config_dir.clone();
     let saved_next = next.clone();
-    off_main(move || settings::save(&dir, &saved_next)).await??;
-    nyx_agent::providers::grok_cli_proxy::set_enabled(on);
-    if on {
-        nyx_agent::providers::grok_cli_proxy::clear_pause();
-        nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
-    }
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+    let shown = off_main(move || {
+        settings::save(&dir, &saved_next)?;
+        nyx_agent::providers::grok_cli_proxy::set_enabled(on);
+        if on {
+            nyx_agent::providers::grok_cli_proxy::clear_pause();
+            nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
+        }
+        Ok::<SettingsView, String>(view(&saved_next))
+    })
+    .await??;
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .grok_cli_proxy = on;
+    Ok(shown)
 }
 
 /// Settings → Local AI → "Retry refused tasks on my local model" (on by default).
@@ -592,10 +600,18 @@ async fn set_retry_refused_locally(
     };
     let dir = state.config_dir.clone();
     let saved_next = next.clone();
-    off_main(move || settings::save(&dir, &saved_next)).await??;
-    nyx_agent::route::refusal_retry::set_enabled(on);
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+    let shown = off_main(move || {
+        settings::save(&dir, &saved_next)?;
+        nyx_agent::route::refusal_retry::set_enabled(on);
+        Ok::<SettingsView, String>(view(&saved_next))
+    })
+    .await??;
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retry_refused_locally = on;
+    Ok(shown)
 }
 
 /// The dock's layout as the person left it (a drag, a resize, a split). It is
@@ -746,18 +762,21 @@ async fn slash_hits(
 #[tauri::command]
 async fn run_slash(
     app: AppHandle,
-    state: State<'_, ShellState>,
     line: String,
     conversation_id: Option<String>,
 ) -> Result<slash::Effect, String> {
-    run_slash_line(
-        &state,
-        &line,
-        false,
-        conversation_id.as_deref(),
-        None,
-        Some(&app),
-    )
+    off_main(move || {
+        let state = app.state::<ShellState>();
+        run_slash_line(
+            &state,
+            &line,
+            false,
+            conversation_id.as_deref(),
+            None,
+            Some(&app),
+        )
+    })
+    .await?
 }
 
 /// `app` reaches this computer's hub for `/sync` and `/inhabit`; a paired
@@ -4829,10 +4848,10 @@ fn phone_smoke_report(app: AppHandle, text: String) -> Result<(), String> {
 }
 
 /// The reply links `open_url` will hand to the default browser: http(s) only,
-/// by the same rule the cabin and the chat page use (`md_link_ok`).
+/// with no userinfo `@` or shell metacharacters (`opener::url_ok`).
 fn openable_url(url: &str) -> Result<&str, String> {
     let url = url.trim();
-    if nyx_core::md_link_ok(url) {
+    if opener::url_ok(url) {
         Ok(url)
     } else {
         Err("Only web links (https:// or http://) open from a reply.".into())
@@ -4872,13 +4891,13 @@ pub fn run() {
                 let _ = nyx_core::paths::migrate_startup_dirs();
             }
             let config_dir = nyx_agent::perm::config_dir();
-            startup_timing::init_log(&config_dir);
-            startup_timing::mark("setup_begin");
             // One app per profile: the egui cabin may hold this config dir.
             #[cfg(desktop)]
             if !app_guard::take_profile(app.handle(), &config_dir) {
                 return Ok(());
             }
+            startup_timing::init_log(&config_dir);
+            startup_timing::mark("setup_begin");
             // A self-update that keeps ending early is put back to the old
             // version, which then runs instead of this one.
             #[cfg(desktop)]
@@ -6050,7 +6069,9 @@ pub fn run() {
                     share.save();
                 }
                 #[cfg(desktop)]
-                fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
+                if let Some(state) = app.try_state::<ShellState>() {
+                    fleet_service::release_shell_lease(&state.config_dir);
+                }
             }
             // macOS hands a clicked nyx:// link to the running app as an event,
             // not as argv, so a skill install link would otherwise do nothing.

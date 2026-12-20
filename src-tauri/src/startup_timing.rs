@@ -186,6 +186,7 @@ pub fn mark_ui(name: &str, ui_ms: Option<u64>) {
     let clean: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+        .take(64)
         .collect();
     match ui_ms {
         Some(ms) => write_line(&format!(
@@ -273,6 +274,29 @@ mod tests {
         for i in 3..=7 {
             assert!(saved.contains(&format!("launch={i}")));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_ui_caps_long_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-startup-timing-cap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOG_FILE);
+        {
+            let mut state = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = state.path.replace(path.clone());
+            drop(state);
+            mark_ui(&"a".repeat(200), Some(12));
+            let mut state = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.path = prev;
+        }
+        let logged = fs::read_to_string(&path).unwrap();
+        assert!(logged.contains(&format!("[startup] ui:{} ui_ms=12", "a".repeat(64))));
+        assert!(!logged.contains(&"a".repeat(65)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

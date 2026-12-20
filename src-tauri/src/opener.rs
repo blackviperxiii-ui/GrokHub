@@ -3,17 +3,20 @@
 //! `target="_blank"` do nothing inside Tauri, so the UI asks for this instead.
 //! Not on the web-access allowlist: a paired browser opens links itself.
 
-/// http(s) with a host, and nothing a shell or `cmd` would read specially.
+/// http(s) with a host, no userinfo `@`, and nothing a shell or `cmd` would read specially.
 pub fn url_ok(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
+    let bytes = url.as_bytes();
+    let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.is_empty()
         && !host.starts_with(':')
+        && !host.contains('@')
         && !url.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
@@ -90,7 +93,11 @@ mod tests {
     #[test]
     fn only_plain_web_pages_pass() {
         assert!(url_ok("https://example.com/a?b=1#c"));
+        assert!(url_ok("HTTPS://example.com/a"));
+        assert!(url_ok("Http://localhost:8080/x"));
         assert!(url_ok("http://localhost:8080/x"));
+        assert!(!url_ok("https://user:pass@example.com/"));
+        assert!(!url_ok("https://trusted.com@evil.com/"));
         assert!(!url_ok("file:///etc/passwd"));
         assert!(!url_ok("javascript:alert(1)"));
         assert!(!url_ok("https://"));
