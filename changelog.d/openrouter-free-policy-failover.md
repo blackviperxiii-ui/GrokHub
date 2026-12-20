@@ -1,0 +1,1 @@
+- Chat: an OpenRouter privacy refusal or repeated `:free` limit leaves that pool and hands the turn to another cloud model or this computer, instead of burning the retry cap on the same `:free` models.

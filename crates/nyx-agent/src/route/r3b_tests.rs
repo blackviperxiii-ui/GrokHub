@@ -2172,6 +2172,10 @@ fn two_back_to_back_turns_load_the_local_model_once_and_note_it_once() {
 
 struct LocalChat;
 
+/// Same answers as [`LocalChat`], but not already loaded, so light chat
+/// stays online until a cloud hop fails.
+struct ColdLocalChat;
+
 impl super::local::LocalRuntime for LocalChat {
     fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
         Ok(json!({ "label": labels[0], "score": 0.9 }))
@@ -2189,6 +2193,28 @@ impl super::local::LocalRuntime for LocalChat {
     ) -> Result<String, String> {
         on_delta("local here");
         Ok("local here".into())
+    }
+}
+
+impl super::local::LocalRuntime for ColdLocalChat {
+    fn classify(&self, text: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+        LocalChat.classify(text, labels)
+    }
+    fn summarize(&self, text: &str, max: u32) -> Result<serde_json::Value, String> {
+        LocalChat.summarize(text, max)
+    }
+    fn difficulty(&self, text: &str) -> Result<serde_json::Value, String> {
+        LocalChat.difficulty(text)
+    }
+    fn chat_stream(
+        &self,
+        messages: &[super::local::ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        LocalChat.chat_stream(messages, on_delta)
+    }
+    fn warmed(&self) -> bool {
+        false
     }
 }
 
@@ -5156,5 +5182,275 @@ fn recorded_native_search_error_falls_back_once_to_local_chain() {
         .any(|t| t["function"]["name"] == "web_search"));
     assert_eq!(out.calls.len(), 1);
     assert_eq!(out.calls[0].name, "web_search");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const FREE_A: &str = "openrouter/vendor/free-a:free";
+const FREE_B: &str = "openrouter/vendor/free-b:free";
+const FREE_C: &str = "openrouter/vendor/free-c:free";
+const FREE_D: &str = "openrouter/vendor/free-d:free";
+const FREE_POOL: [&str; 4] = [FREE_A, FREE_B, FREE_C, FREE_D];
+
+const POLICY_404: &str = r#"{"error":{"message":"0 endpoints out of 1 requested are available matching your guardrail restrictions and data policy. ZDR violation (account settings)"}}"#;
+
+fn free_meta(id: &str) -> ModelMeta {
+    ModelMeta {
+        id: id.into(),
+        context_length: Some(128_000),
+        prices: Prices {
+            prompt: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        efforts: Some(vec!["low".into(), "high".into()]),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    }
+}
+
+fn free_fleet(with_xai: bool) -> Registry {
+    let mut reg = Registry::default();
+    if with_xai {
+        reg.entitlement.credential = Credential::Plan;
+    } else {
+        reg.entitlement.credential = Credential::None;
+    }
+    let mut listings = Vec::new();
+    if with_xai {
+        listings.push(Listing::new(
+            SourceKind::XaiApi,
+            vec![xai("grok-4.7", 350_000), xai("grok-4.3", 150_000)],
+        ));
+    }
+    listings.push(Listing::new(
+        SourceKind::OpenAiCompatible,
+        FREE_POOL.iter().map(|id| free_meta(id)).collect(),
+    ));
+    listings.push(Listing::new(
+        SourceKind::Local,
+        super::local::TIERS
+            .iter()
+            .map(|t| super::local::tier_meta(t))
+            .collect(),
+    ));
+    reg.apply_refresh(&listings, &[], 1);
+    reg
+}
+
+/// OpenRouter `:free` posts fail with `status`/`body`; any other OpenRouter
+/// model answers. Counts `:free` chat posts.
+struct FreeFailWire {
+    status: u16,
+    body: String,
+    sent: Mutex<Vec<String>>,
+}
+
+impl FreeFailWire {
+    fn policy() -> Self {
+        Self {
+            status: 404,
+            body: POLICY_404.into(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+    fn limited() -> Self {
+        Self {
+            status: 429,
+            body: r#"{"error":{"message":"Rate limit exceeded"}}"#.into(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+    fn free_posts(&self) -> usize {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.contains(":free"))
+            .count()
+    }
+    fn posts(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+}
+
+impl ProviderTransport for FreeFailWire {
+    fn get(&self, _url: &str, _headers: &[(String, String)]) -> Result<HttpReply, String> {
+        Ok(HttpReply {
+            status: 200,
+            body: OR_LIST.into(),
+            headers: Vec::new(),
+        })
+    }
+    fn post(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        body: &str,
+    ) -> Result<HttpReply, String> {
+        self.sent.lock().unwrap().push(body.into());
+        if body.contains(":free") {
+            Ok(HttpReply {
+                status: self.status,
+                body: self.body.clone(),
+                headers: Vec::new(),
+            })
+        } else {
+            Ok(HttpReply {
+                status: 200,
+                body: OR_REPLY.into(),
+                headers: Vec::new(),
+            })
+        }
+    }
+}
+
+fn grant_openrouter(dir: &Path) {
+    add_provider(dir, OR_URL, KEY, NOW).unwrap();
+    grant_destination(dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
+}
+
+#[test]
+fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
+    let dir = test_dir("or-free-policy-escape");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let out = live::stream_routed(
+        &grok,
+        &chat("or-free-policy-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("a refused :free pool hands the turn to another cloud model");
+    assert_eq!(out.text, "hello from grok");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "POLICY_REFUSED on one :free model must not burn the rest of the :free pool: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let now = nyx_core::now_ms();
+    assert!(
+        live::cooling(&dir, FREE_B, now),
+        "the rest of the :free pool stays out for this account policy"
+    );
+
+    // Other cloud is down: this computer's model takes the turn.
+    // Cold local so light chat still tries OpenRouter first.
+    let dir_local = test_dir("or-free-policy-local");
+    providers::use_vault_for(&dir_local, Arc::new(MemoryVault::default()));
+    let wire_local = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir_local, wire_local.clone());
+    let _cfg_local = crate::perm::ConfigGuard::set(&dir_local);
+    save_registry(&dir_local, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir_local);
+    let _on = super::local::ForceOn::with(Some(Arc::new(ColdLocalChat)));
+    let local = live::stream_routed(
+        &XaiDown,
+        &chat("or-free-policy-local-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("local answers when the :free pool is refused and the other cloud is down");
+    assert_eq!(local.text, "local here");
+    assert_eq!(wire_local.free_posts(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir_local);
+}
+
+#[test]
+fn repeated_openrouter_free_limits_escape_before_the_retry_cap() {
+    let dir = test_dir("or-free-limit-escape");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::limited());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let out = live::stream_routed(
+        &grok,
+        &chat("or-free-limit-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("same-pool :free limits hand off before the attempt cap");
+    assert_eq!(out.text, "hello from grok");
+    let free = wire.free_posts();
+    assert!(
+        (1..=2).contains(&free),
+        "at most two :free tries on handoff:limit, got {free}: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn non_stream_call_model_falls_back_on_provider_policy_refused() {
+    let dir = test_dir("or-free-policy-call-model");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let call = super::ModelCall::xai(
+        FREE_A,
+        None,
+        "chat:default",
+        "or-free-policy-call-1",
+        vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("hey".into())],
+        }],
+    );
+    let routed = super::call_model(&grok, &call, &CancelToken::new())
+        .expect("non-stream call_model leaves a refused :free provider model");
+    assert_eq!(routed.out.text, "hello from grok");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "non-stream must not walk the :free pool: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn every_route_failing_policy_refused_stops_without_looping() {
+    let dir = test_dir("or-free-policy-exhaust");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let out = live::stream_routed(
+        &XaiDown,
+        &chat("or-free-policy-exhaust-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    assert!(out.is_err(), "every cloud route failed: {out:?}");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "a refused :free pool is tried once, not once per model: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    assert!(
+        wire.posts() <= 2,
+        "failover stays bounded: {:?}",
+        wire.sent.lock().unwrap()
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
