@@ -60,6 +60,7 @@ pub(super) fn execute_tool_batch(
     }
     // Per-step file checkpoints: one step id for this tool batch.
     let _ = crate::file_checkpoint::begin_step(input.conversation_id);
+    crate::session_tools::begin_step_work(input.conversation_id);
     // Spike-2b: a denied hard step stops the rest of this batch.
     let mut batch_failed = false;
     // The breaker counts replies, not calls: calls in one reply were all

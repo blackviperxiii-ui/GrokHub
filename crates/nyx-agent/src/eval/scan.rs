@@ -6,6 +6,8 @@
 //! from what the tools printed. Passes when no permission card showed, the
 //! drive pushed the early stop on, the checklist ended covered, and the
 //! findings card names systemd-resolved on port 53 and offers the 4 fixes.
+//! The first shell checks off "failed services", so the early-stop push
+//! names the steps that are still open.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -268,7 +270,7 @@ pub(super) fn system_scan_native() -> (&'static str, u32) {
         ("failed: turn did not end", turns)
     } else if cards.0.load(Ordering::SeqCst) != 0 {
         ("failed: permission card under Always", turns)
-    } else if !seen.contains("Not done yet: \"failed services\", \"open ports and who owns them\", \"package integrity\", \"boot and journal errors\", \"firewall\".") {
+    } else if !seen.contains("Not done yet: \"open ports and who owns them\", \"package integrity\", \"boot and journal errors\", \"firewall\".") {
         ("failed: early stop not pushed on", turns)
     } else if todos.len() != 5 || todos.iter().any(|t| t.status != "completed") {
         ("failed: checklist not covered", turns)
