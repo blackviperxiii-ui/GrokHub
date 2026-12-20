@@ -366,7 +366,7 @@ pub const NOTHING_YET: &str =
     "Nothing learned yet. It builds up as you use quick chips, cards and runs.";
 pub const HOW_TO_CHANGE: &str = "Forget one with `/learned forget <id>`, rule one out with `/learned wrong <id>`, make one a rule with `/learned always <id>`, or clear all of it with `/learned forget all`. `/learned pause` stops counting until `/learned resume`.";
 pub const PAUSED_NOTE: &str =
-    "Learning is paused. Nothing new is counted until `/learned resume`.\n\n";
+    "Activity learning is paused until `/learned resume`. Separate memory, Pulse preferences and local model tuning have their own controls.\n\n";
 pub const CANT_PIN: &str = "That line is a measurement, so it can't be made a rule.";
 
 /// The lines as Markdown, for the cabin's chat.
@@ -379,6 +379,11 @@ pub fn text(view: &View) -> String {
     for row in &view.rows {
         let proof = match row.stage {
             Stage::Wrong | Stage::Pinned => String::new(),
+            _ if row.key.starts_with("trait:") => format!(
+                " Based on Pulse feedback, {}% sure, {}.",
+                row.sure,
+                row.stage.label(),
+            ),
             _ => format!(
                 " Seen {} times, {}% sure, {}.",
                 row.evidence,
@@ -579,7 +584,7 @@ pub fn run(rest: &str, now_ms: u64) -> String {
             let on = command == Command::Pause;
             Some(match super::hub::set_paused(on) {
                 Ok(()) if on => {
-                    "Learning is paused. Nothing new is counted until `/learned resume`."
+                    "Activity learning is paused until `/learned resume`. Separate memory, Pulse preferences and local model tuning have their own controls."
                         .to_string()
                 }
                 Ok(()) => "Learning is back on.".to_string(),
@@ -587,7 +592,7 @@ pub fn run(rest: &str, now_ms: u64) -> String {
             })
         }
         Command::ForgetAll => Some(match super::hub::forget_all() {
-            Ok(()) => "Forgot everything the app learned.".to_string(),
+            Ok(()) => "Cleared the activity patterns and decisions shown here. Personal cards, chat history, Pulse preferences and separate model tuning were not erased.".to_string(),
             Err(err) => format!("Couldn't clear what the app learned: {err}"),
         }),
     };

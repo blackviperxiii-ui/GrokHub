@@ -1,0 +1,1 @@
+- Learned: pausing activity learning stops adaptive chat routing from learning or exploring, including replies that were pending when learning was paused. Settings now makes clear which activity data it clears and which personal settings it leaves alone.

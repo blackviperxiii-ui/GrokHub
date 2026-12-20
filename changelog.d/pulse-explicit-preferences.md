@@ -1,0 +1,1 @@
+- Pulse: muted topics stay out of feed ranking and matching searches even when past activity would boost them. Explicit likes and dislikes carry more weight than passive looks, repeatedly reopening one card is not treated as repeated interest, and a post you may never have seen no longer counts as a dislike.

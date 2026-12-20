@@ -95,7 +95,7 @@ describe("Learned", () => {
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     expect(await screen.findByText(LEARNED_EMPTY)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Forget everything…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear activity learning…" })).toBeNull();
   });
 
   it("lists each belief with what it says and how sure it is", async () => {
@@ -146,13 +146,13 @@ describe("Learned", () => {
     api.learnedAct.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     await screen.findByRole("list", { name: "Learned" });
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(api.learnedAct).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning" }));
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "forgetAll" });
-    expect(screen.getByRole("status")).toHaveTextContent("Forgot everything.");
+    expect(screen.getByRole("status")).toHaveTextContent("Cleared activity learning.");
     expect(screen.getByText(LEARNED_EMPTY)).toBeVisible();
   });
 
@@ -181,13 +181,13 @@ describe("Learned", () => {
     render(<Learned />);
     await screen.findByRole("list", { name: "Learned" });
     expect(screen.queryByText(LEARNED_PAUSED)).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Pause learning" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pause activity learning" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "pause" });
     expect(screen.getByText(LEARNED_PAUSED)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Resume learning" }));
+    await userEvent.click(screen.getByRole("button", { name: "Resume activity learning" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "resume" });
     expect(screen.queryByText(LEARNED_PAUSED)).toBeNull();
-    expect(screen.getByRole("button", { name: "Pause learning" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Pause activity learning" })).toBeVisible();
   });
 
   it("sets how far an area may go and lists what it decided, newest first", async () => {

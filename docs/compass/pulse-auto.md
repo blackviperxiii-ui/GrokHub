@@ -32,3 +32,5 @@
 
 ## See also
 - [nyx-core](nyx-core.md), [nudge-watchers](nudge-watchers.md)
+
+Explicit topic mutes take precedence over every rank boost and filter search candidates after context blending. Eligible posts are ranked before assigning Today slots, while the date cutoff and per-source cap still apply. Source feedback and writer bookkeeping share a short cache transaction; no network/model work holds the transaction lock.
