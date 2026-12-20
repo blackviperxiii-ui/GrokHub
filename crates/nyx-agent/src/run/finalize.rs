@@ -549,6 +549,8 @@ fn run_judge(
         state.judge_done = true;
         return None;
     }
+    let used = crate::skills::used_skills_in_history(history);
+    let how = crate::skills::how_to_check(input.workspace, &used);
     let verdict = crate::judge::grade(&mut crate::judge::JudgeIn {
         criteria: &criteria,
         model: input.model,
@@ -559,6 +561,7 @@ fn run_judge(
         ran: &kept.ran,
         written: &kept.modified_paths,
         usage: &mut state.usage,
+        how_to_check: how.as_deref(),
     });
     state.judge_rounds += 1;
     match verdict {

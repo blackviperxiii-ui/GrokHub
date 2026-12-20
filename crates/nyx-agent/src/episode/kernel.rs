@@ -695,11 +695,13 @@ impl Run<'_, '_> {
         effort: Option<&str>,
         citation_note: Option<&str>,
     ) -> Result<(String, CallTokens), crate::client::ClientError> {
+        let how = crate::skills::how_to_check(self.k.workspace, &used_skill_names(&self.ep.trail));
+        let goal = super::verify::goal_with_how_to_check(&self.ep.goal, how.as_deref());
         let call = verify_call_with(
             self.k.model,
             class,
             effort,
-            &self.ep.goal,
+            &goal,
             fin,
             &self.ep.id,
             reqs,
@@ -1388,4 +1390,27 @@ fn emit_app(
             .collect(),
         image,
     });
+}
+
+/// Skill names loaded by allowed `skill` calls on this episode, first-seen.
+fn used_skill_names(trail: &[Span]) -> Vec<String> {
+    let mut names = Vec::new();
+    for span in trail {
+        if span.tool != "skill" {
+            continue;
+        }
+        if span.decision != "allow" && span.decision != "approve" {
+            continue;
+        }
+        if span.result.starts_with("failed") {
+            continue;
+        }
+        let Some(name) = crate::skills::skill_name_from_args(&span.args_redacted) else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == &name) {
+            names.push(name);
+        }
+    }
+    names
 }
