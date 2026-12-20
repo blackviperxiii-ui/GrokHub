@@ -341,4 +341,6 @@ impl Episode {
 }
 
 #[cfg(test)]
+mod cite_kernel_tests;
+#[cfg(test)]
 mod tests;

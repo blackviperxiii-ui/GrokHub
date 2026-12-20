@@ -2480,8 +2480,9 @@ mod tests {
         assert_eq!(body["text"]["format"]["type"], "json_schema");
         assert_eq!(body["text"]["format"]["name"], "verify_gate_verdict");
         assert_eq!(
-            body["text"]["format"]["schema"]["properties"]["verdict"]["enum"],
-            json!(["ok", "reject"])
+            body["text"]["format"]["schema"]["properties"]["requirements"]["items"]["properties"]
+                ["status"]["enum"],
+            json!(["met", "unmet", "unknown"])
         );
         let other = responses_body(&format_request(
             "openrouter/some-model",
