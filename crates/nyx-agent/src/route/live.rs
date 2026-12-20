@@ -1199,6 +1199,7 @@ fn decide_inspect_inner(
             size_est.expected_tool_steps,
         );
     }
+    super::local_vision::HelperScope::note_privacy(call.sensitive, call.cloud_grant);
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
@@ -2607,6 +2608,7 @@ pub(crate) fn stream_routed_for_turn(
     let entered = std::time::Instant::now();
     crate::harness::replay::clear_last();
     let dir = crate::perm::app_config_dir();
+    let _vision_helper = super::local_vision::HelperScope::bind(client, cancel);
     // Playbooks 8: a banned ask never leaves the computer, this turn or a later one.
     let mut sent = req.clone();
     super::adult::scrub(&mut sent.input);

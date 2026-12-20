@@ -2020,7 +2020,8 @@ pub(super) fn serve_request_streaming(
     // A server without its vision projector (`--mmproj`) refuses any
     // request with a picture in it, and the picture stays in the chat, so
     // each later turn would fail too: unless the launch reads pictures, the
-    // model is told a picture was there instead. One that reads them gets
+    // model is told a picture was there instead. With the vision helper on,
+    // that stand-in is a short description. One that reads them gets
     // each as PNG or JPEG (WebP transcoded for llama.cpp's stb_image).
     let vision = super::local_vision::prepare_images(&mut req.input, rt.sees_pictures());
     let blind = vision.stripped > 0;
