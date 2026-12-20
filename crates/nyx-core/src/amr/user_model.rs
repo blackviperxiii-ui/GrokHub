@@ -475,7 +475,7 @@ pub struct WipeReport {
     pub locked: usize,
 }
 
-/// Delete every learned line about the user for good: facts, likes,
+/// Delete readable learned lines about the user from active memory: facts, likes,
 /// routines, needs and how they like things done, forgotten ones too. Other
 /// memory (projects, game scans, lessons) stays, and `index.sqlite` starts
 /// over from it, so no wiped line's text is left in the index's file. The
@@ -484,7 +484,8 @@ pub struct WipeReport {
 /// longer on disk, and every proposed USER.md line (each one quoted a
 /// preference, and those all go), so a second Wipe after one that stopped
 /// part way, or after an older Wipe, finishes the job. Only the user's
-/// confirmed click or typing can wipe.
+/// confirmed click or typing can wipe. Close automatic cleanup restore
+/// paths; this is not a secure erase of independently retained backups.
 pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport, AmrError> {
     if store.is_scratch() {
         return Err(AmrError::Scratch);
@@ -492,6 +493,15 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
     // A dream that read the lines first writes its report first.
     let _held = store.hold_reports()?;
     let (ids, locked) = store.user_model_ids_on_disk();
+    let now = crate::now_ms();
+    super::migrate::invalidate_undo(store, now)?;
+    if let Some(mut record) = read_noise_record(store)
+        && record.undone_ms.is_none()
+    {
+        record.undone_ms = Some(now);
+        write_noise_record(store, &record)?;
+    }
+    purge_cleanup_backup_nodes(store, &ids)?;
     for id in &ids {
         store.purge(id)?;
     }
@@ -502,6 +512,62 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
         removed: ids.len(),
         locked,
     })
+}
+
+// A cleanup backup may include projects and locked nodes. Remove only the
+// exact user-model IDs selected by Wipe. The backup directory and its index
+// snapshots are not a secure-erase target; their app restore has been closed.
+fn purge_cleanup_backup_nodes(store: &AmrStore, ids: &[String]) -> Result<(), AmrError> {
+    let Some(folder) = super::migrate::backups_dir(store) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(&folder) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AmrError::Io(err.to_string())),
+    }
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AmrError::Io(err.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| AmrError::Io(err.to_string()))?;
+        let name = entry.file_name();
+        let own = name.to_str().is_some_and(|name| {
+            let name = name.strip_suffix(".partial").unwrap_or(name);
+            name.strip_prefix("amr-")
+                .or_else(|| name.strip_prefix(NOISE_BACKUP_PREFIX))
+                .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !own
+            || !entry
+                .file_type()
+                .map_err(|err| AmrError::Io(err.to_string()))?
+                .is_dir()
+        {
+            continue;
+        }
+        let nodes = entry.path().join("nodes");
+        let Ok(metadata) = fs::symlink_metadata(&nodes) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        for id in ids {
+            let id = super::schema::NodeId::parse(id)?;
+            for ext in ["md", "sealed", "tombstone", "paused"] {
+                match fs::remove_file(nodes.join(format!("{}.{ext}", id.as_str()))) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(AmrError::Io(err.to_string())),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Learned user-model rows (fact, preference, routine, need, mind prior),
@@ -625,6 +691,17 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         .into_iter()
         .find(|n| n.id == id && !superseded.contains(&n.id))
         .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+    // A no-op neither approves a guess nor changes a paused/locked row.
+    if old.body.trim() == text {
+        return Ok(id.to_string());
+    }
+    // Pause is a sidecar tied to the row ID. A new replacement ID would
+    // otherwise become recallable before the existing pause was transferred.
+    if store.is_paused(id) {
+        return Err(AmrError::Paused(
+            "this note is paused; resume it before editing".into(),
+        ));
+    }
     let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
     let draft = NodeDraft {
         id: line_id(text),
@@ -642,14 +719,41 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         },
         consent_ref: String::new(),
     };
-    let new_id = match store.remember(&draft) {
-        Ok(new_id) => new_id.as_str().to_string(),
-        Err(AmrError::DuplicateId(new_id)) => {
-            store.revive(&new_id)?;
-            new_id
+    if draft.id == id {
+        // Case/space corrections share an ID with the current row. Only
+        // rewrite this row in its existing storage tier; don't touch a
+        // different duplicate or change storage tiers in place.
+        if draft.sensitivity != old.sensitivity {
+            return Err(AmrError::DuplicateId(id.to_string()));
         }
-        Err(err) => return Err(err),
+        super::admit::admit(&draft.source, &draft.tags, &draft.body).map_err(AmrError::Refused)?;
+        let mut node = old;
+        node.body = crate::redact::redact_secrets(&draft.body);
+        node.updated = draft.updated;
+        node.source = draft.source;
+        node.confidence = draft.confidence;
+        node.tags = draft.tags;
+        node.why_saved.clear();
+        node.learned.clear();
+        node.continue_learning.clear();
+        store.rewrite(&node)?;
+        return Ok(id.to_string());
+    }
+    let profile = super::schema::Profile {
+        category: old.profile.category,
+        ..Default::default()
     };
+    let meta = super::store::ContextMeta {
+        category: old.category,
+        ..Default::default()
+    };
+    // Identical text may already belong to a different source, visibility
+    // tier, paused row, or tombstone. An edit is not authorization to revive
+    // that other node or replace this row's privacy with its stored tier.
+    let new_id = store
+        .remember_with_meta(&draft, &profile, &meta)?
+        .as_str()
+        .to_string();
     if new_id != id {
         store.link(&new_id, id, EdgeRel::Supersedes)?;
     }
@@ -1295,6 +1399,10 @@ pub fn undo_raw_chat_noise_cleanup(store: &AmrStore, now_ms: u64) -> Result<bool
     if store.is_scratch() {
         return Err(AmrError::Scratch);
     }
+    if read_noise_record(store).is_none() {
+        return Ok(false);
+    }
+    let _held = store.hold_reports()?;
     let Some(mut record) = read_noise_record(store) else {
         return Ok(false);
     };
@@ -1307,7 +1415,6 @@ pub fn undo_raw_chat_noise_cleanup(store: &AmrStore, now_ms: u64) -> Result<bool
     {
         return Ok(false);
     }
-    let _held = store.hold_reports()?;
     if let Some(backup_dir) = super::migrate::backups_dir(store).map(|d| d.join(&record.backup)) {
         if backup_dir.join("nodes").is_dir() {
             for id in &record.archived_ids {

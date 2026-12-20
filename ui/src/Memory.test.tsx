@@ -1,3 +1,4 @@
+import { notifyPersonalChange } from "./personalChanges";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -623,6 +624,47 @@ describe("Memory", () => {
     expect(await screen.findByText("Nothing matches.")).toBeInTheDocument();
   });
 
+  it("does not display a late recall result after the query is changed", async () => {
+    let finish!: (hits: MemoryHit[]) => void;
+    api.searchMemory.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    api.getMemory.mockResolvedValue(notes({ amr: true }));
+    render(<Memory />);
+    const input = await screen.findByLabelText("Search memory");
+    await userEvent.type(input, "old{Enter}");
+    await userEvent.clear(input);
+    await userEvent.type(input, "new");
+    await act(async () => finish([{ scope: "workspace", body: "old result" }]));
+    expect(screen.queryByText("old result")).toBeNull();
+  });
+
+  it("refreshes after a Personal change without overwriting an unsaved note", async () => {
+    api.getMemory
+      .mockResolvedValueOnce(notes({ workspace: "old", rows: [] }))
+      .mockResolvedValueOnce(notes({ workspace: "on disk", rows: [NIGHTS] }));
+    render(<Memory />);
+    const editor = await screen.findByLabelText("Project notes");
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "unsaved");
+    act(() => notifyPersonalChange());
+    expect(await screen.findByText(NIGHTS.text)).toBeInTheDocument();
+    expect(editor).toHaveValue("unsaved");
+  });
+
+  it("ignores an older cross-pane refresh that arrives after the latest one", async () => {
+    let finish!: (notes: MemoryNotes) => void;
+    api.getMemory
+      .mockResolvedValueOnce(notes({ workspace: "initial" }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(notes({ workspace: "latest" }));
+    render(<Memory />);
+    const editor = await screen.findByLabelText("Project notes");
+    act(() => notifyPersonalChange());
+    act(() => notifyPersonalChange());
+    await waitFor(() => expect(editor).toHaveValue("latest"));
+    await act(async () => finish(notes({ workspace: "stale" })));
+    expect(editor).toHaveValue("latest");
+  });
+
   it("a load error is shown instead of the editors", async () => {
     api.getMemory.mockRejectedValue("notes.md is too large to edit here.");
     render(<Memory />);
@@ -720,8 +762,12 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("switch", { name: "Learn from chats" }));
     expect(api.setMemoryWrites).toHaveBeenCalledWith(false);
     expect(
-      await screen.findByText("Not learning from chats. Nothing new is saved."),
+      await screen.findByText("Personal memory writes are off. You can still pause or forget existing cards."),
     ).toBeInTheDocument();
+
+    expect(screen.getByLabelText("Add something about you")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^Add$/ })).toBeDisabled();
+    expect(screen.getByLabelText("New note")).toBeEnabled();
 
     await userEvent.click(screen.getByRole("button", { name: "Forget Lunch is at noon on Friday" }));
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
@@ -852,6 +898,24 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
     expect(screen.getByLabelText("SOUL.md")).not.toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+  });
+
+  it("refreshes generated USER.md after a card change and keeps the SOUL.md draft", async () => {
+    const newest = GENERATED_USER_MD + "- Updated profile card\n";
+    api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
+    api.getMemoryFiles
+      .mockResolvedValueOnce(memFiles({ user: GENERATED_USER_MD }))
+      .mockResolvedValueOnce(memFiles({ user: newest, soul: "Externally updated voice.\n" }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "SOUL.md" }));
+    const soul = screen.getByLabelText("SOUL.md");
+    await userEvent.clear(soul);
+    await userEvent.type(soul, "Unsaved voice");
+    act(() => notifyPersonalChange());
+    await userEvent.click(screen.getByRole("tab", { name: "USER.md" }));
+    await waitFor(() => expect(screen.getByLabelText("USER.md")).toHaveValue(newest));
+    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Unsaved voice");
   });
 
   it("groups lines, searches them, and edits, pauses and forgets one", async () => {
