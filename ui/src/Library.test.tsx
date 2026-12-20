@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   getBattlenet: vi.fn<() => Promise<BattlenetPage>>(),
   getMission: vi.fn<() => Promise<MissionPage>>(),
   libraryCover: vi.fn<(appId: number, shape: CoverShape) => Promise<string | null>>(),
+  battlenetCover: vi.fn<(product: string, shape: CoverShape) => Promise<string | null>>(),
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
   battlenetPlay: vi.fn<(product: string) => Promise<string>>(),
   battlenetOpenFolder: vi.fn<(product: string) => Promise<string>>(),
@@ -162,6 +163,7 @@ describe("Library", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.libraryCover.mockResolvedValue(null);
+    api.battlenetCover.mockResolvedValue(null);
     api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     api.getMission.mockResolvedValue({ mission: null, xp: EMPTY_XP });
     api.getImagine.mockResolvedValue({ tiles: [], ready: true, account: null, canSignIn: false });
@@ -420,6 +422,25 @@ describe("Library", () => {
     expect(api.libraryCover).toHaveBeenCalledWith(620, "tall");
     expect(api.libraryCover).toHaveBeenCalledWith(1145360, "tall");
     expect(api.libraryCover).toHaveBeenCalledWith(620, "wide");
+  });
+
+  it("asks for Battle.net covers and shows the art it gets", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: [] });
+    api.getBattlenet.mockResolvedValue({ found: true, games: BNET });
+    api.battlenetCover.mockImplementation((product, shape) =>
+      Promise.resolve(product === "wow" && shape === "tall" ? "data:image/jpeg;base64,wowcover" : null),
+    );
+    const { container } = render(<Library />);
+    await waitFor(() => expect(container.querySelector("img.library-art.tall")).not.toBeNull());
+    expect(container.querySelector("img.library-art.tall")).toHaveAttribute(
+      "src",
+      "data:image/jpeg;base64,wowcover",
+    );
+    expect(api.battlenetCover).toHaveBeenCalledWith("wow", "tall");
+    expect(api.battlenetCover).toHaveBeenCalledWith("fenris", "tall");
+    expect(api.battlenetCover).toHaveBeenCalledWith("wow", "wide");
+    const diablo = screen.getByRole("button", { name: "Diablo IV" });
+    expect(diablo.querySelector(".placeholder")).toHaveTextContent("DI");
   });
 
   it("says when Steam isn't on this computer", async () => {

@@ -5948,6 +5948,7 @@ pub fn run() {
             commands::games::library_cover,
             commands::games::library_play,
             commands::games::get_battlenet,
+            commands::games::battlenet_cover,
             commands::games::battlenet_play,
             commands::games::battlenet_open_folder,
             commands::games::companion_frame,

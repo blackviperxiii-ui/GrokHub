@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { FileStack, Images } from "lucide-react";
 import {
+  battlenetCover,
   battlenetOpenFolder,
   battlenetPlay,
   chatMedia,
@@ -181,6 +182,7 @@ export function playtimeLabel(minutes: number): string {
 }
 
 const coverKey = (appId: number, shape: CoverShape) => `${appId}:${shape}`;
+const bnetCoverKey = (product: string, shape: CoverShape) => `bnet:${product}:${shape}`;
 
 function initials(name: string): string {
   const words = name.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w));
@@ -863,16 +865,31 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     );
   }
 
+  function wantBnet(product: string, shape: CoverShape) {
+    const key = bnetCoverKey(product, shape);
+    if (asked.current.has(key)) return;
+    asked.current.add(key);
+    battlenetCover(product, shape).then(
+      (src) => setCovers((now) => ({ ...now, [key]: src })),
+      () => setCovers((now) => ({ ...now, [key]: null })),
+    );
+  }
+
   const objective = objectiveText(mission);
   const shown =
     page || bnet.length > 0 ? filterTiles(page?.games ?? [], bnet, tab, query, objective) : [];
   const tile = shown.find((t) => samePick(picked, pickOf(t))) ?? shown[0];
 
   const steamId = tile?.kind === "steam" ? tile.game.appId : undefined;
+  const bnetProduct = tile?.kind === "battlenet" ? tile.game.product : undefined;
   const wantWide = useEffectEvent((appId: number) => wantSteam(appId, "wide"));
+  const wantBnetWide = useEffectEvent((product: string) => wantBnet(product, "wide"));
   useEffect(() => {
     if (steamId !== undefined) wantWide(steamId);
   }, [steamId]);
+  useEffect(() => {
+    if (bnetProduct !== undefined) wantBnetWide(bnetProduct);
+  }, [bnetProduct]);
 
   async function playSteam(g: LibraryGame) {
     setBusy(true);
@@ -992,7 +1009,9 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     key={tileKey(t)}
                     tile={t}
                     src={
-                      t.kind === "steam" ? covers[coverKey(t.game.appId, "tall")] : undefined
+                      t.kind === "steam"
+                        ? covers[coverKey(t.game.appId, "tall")]
+                        : covers[bnetCoverKey(t.game.product, "tall")]
                     }
                     picked={samePick(picked ?? pickOf(tile), pickOf(t))}
                     onPick={() => {
@@ -1001,6 +1020,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     }}
                     onWant={() => {
                       if (t.kind === "steam") wantSteam(t.game.appId, "tall");
+                      else wantBnet(t.game.product, "tall");
                     }}
                   />
                 ))}
@@ -1010,7 +1030,9 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                   name={tileName(tile)}
                   seed={tileSeed(tile)}
                   src={
-                    tile.kind === "steam" ? covers[coverKey(tile.game.appId, "wide")] : undefined
+                    tile.kind === "steam"
+                      ? covers[coverKey(tile.game.appId, "wide")]
+                      : covers[bnetCoverKey(tile.game.product, "wide")]
                   }
                   shape="wide"
                 />

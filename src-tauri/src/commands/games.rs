@@ -44,6 +44,25 @@ pub(crate) async fn library_play(app_id: u32) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub(crate) async fn battlenet_cover(
+    state: State<'_, ShellState>,
+    product: String,
+    shape: library::Shape,
+) -> Result<Option<String>, String> {
+    capabilities::needs(capabilities::current().library, "Library")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let root = nyx_core::steam::detect_root();
+        let net = battlenet::CoverNet {
+            config_dir: dir.clone(),
+        };
+        let now = nyx_core::now_ms() / 1000;
+        battlenet::cover(&dir, root.as_deref(), &product, shape, &net, now)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn get_battlenet() -> Result<battlenet::Page, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     off_main(battlenet::page).await
