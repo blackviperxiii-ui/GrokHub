@@ -1,0 +1,1 @@
+- Agent plan card stays on the Chat rail until Mark done, checks steps off one at a time, and opens a task detail window with Comment.
