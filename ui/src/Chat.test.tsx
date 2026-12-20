@@ -50,6 +50,8 @@ const api = vi.hoisted(() => ({
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
   steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
+  loadHeldFollowups: vi.fn<(id: string) => Promise<string[]>>(),
+  saveHeldFollowups: vi.fn<(id: string, lines: string[]) => Promise<void>>(),
   readTurn: vi.fn((text: string) =>
     Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
   ),
@@ -128,6 +130,8 @@ vi.mock("./api", () => ({
   cancelChat: api.cancelChat,
   chatPicture: api.chatPicture,
   steerChat: api.steerChat,
+  loadHeldFollowups: api.loadHeldFollowups,
+  saveHeldFollowups: api.saveHeldFollowups,
   readTurn: api.readTurn,
   sideChat: api.sideChat,
   tellMain: api.tellMain,
@@ -332,6 +336,8 @@ describe("Chat", () => {
     // The real call always answers with a promise; the page handles its refusal.
     api.closeChat.mockResolvedValue();
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
@@ -2797,6 +2803,8 @@ describe("Chat history", () => {
     for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
     api.closeChat.mockResolvedValue();
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.handler = null;
@@ -3312,6 +3320,8 @@ describe("Chat steering", () => {
     // The reply turns words away unless a test says it takes them, as one
     // that already ended or a research command would.
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
     api.sideChat.mockReset();
     api.tellMain.mockReset();
     api.readTurn.mockReset().mockImplementation((text: string) =>
@@ -3443,6 +3453,22 @@ describe("Chat steering", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(3));
     expect(api.sendChat.mock.calls[2][1]).toBe("and tell me");
     await act(async () => ends[2]("end_turn"));
+  });
+
+  it("unread steers come back as the next turn instead of being dropped", async () => {
+    const ends = turns();
+    api.steerChat.mockResolvedValue(true);
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "then deploy"));
+    emit(id, { kind: "unsteered", texts: ["then deploy"] });
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
+    await act(async () => ends[1]("end_turn"));
   });
 
   it("Clear chat mid-reply opens a chat that shows Send, and the old chat's waiting words go back in the box", async () => {
@@ -3740,6 +3766,8 @@ describe("Chat activity density", () => {
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.steerChat.mockReset().mockResolvedValue(true);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
     api.handler = null;

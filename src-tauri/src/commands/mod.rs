@@ -10,6 +10,7 @@ pub(crate) mod connectors;
 pub(crate) mod desktop_nyx;
 pub(crate) mod fleet;
 pub(crate) mod games;
+pub(crate) mod held_followups;
 pub(crate) mod imagine;
 pub(crate) mod media;
 pub(crate) mod memory;

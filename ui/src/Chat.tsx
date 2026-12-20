@@ -42,6 +42,8 @@ import {
   imagineGenerate,
   imagineImage,
   loadChat,
+  loadHeldFollowups,
+  saveHeldFollowups,
   onChatEvent,
   onEventGap,
   onTasksChanged,
@@ -2403,10 +2405,31 @@ function ChatInner({
 
   /** Lines held for after the reply go back in the box when the chat is
    * left or the reply stops, never into the next chat by themselves. */
+  function persistHeld(id: string, lines: string[]) {
+    if (typeof saveHeldFollowups !== "function") return;
+    void saveHeldFollowups(id, lines).catch(() => {});
+  }
+
+  function heldLines(id: string): string[] {
+    if (openNow.current === id) return [...afterReply.current];
+    return [...(parkedRuns.current.get(id)?.held ?? [])];
+  }
+
+  function setHeld(id: string, lines: string[]) {
+    if (openNow.current === id) afterReply.current = lines;
+    else {
+      const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+      run.held = lines;
+      parkedRuns.current.set(id, run);
+    }
+    persistHeld(id, lines);
+  }
+
   function heldBackToBox() {
     const waiting = afterReply.current;
     if (waiting.length > 0) {
       afterReply.current = [];
+      persistHeld(conversationId, []);
       untypedBack(waiting);
       draftNow.current = withLines(draftNow.current, waiting);
       setDraft(draftNow.current);
@@ -2437,6 +2460,7 @@ function ChatInner({
       replyDone: replyDone.current,
       held: [...afterReply.current],
     });
+    persistHeld(id, afterReply.current);
   }
 
   function restoreParked(id: string): boolean {
@@ -2487,14 +2511,25 @@ function ChatInner({
       return;
     }
     if (runningChats.current.has(here)) {
-      if (openNow.current === here) afterReply.current = [...afterReply.current, text];
-      else {
-        const run = parkedRuns.current.get(here) ?? emptyParked<Item>();
-        run.held = [...run.held, text];
-        parkedRuns.current.set(here, run);
-      }
+      setHeld(here, [...heldLines(here), text]);
     } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
+
+  const takeUnsteered = useEffectEvent((id: string, texts: string[]) => {
+    const extra = texts.map((line) => line.trim()).filter(Boolean);
+    if (extra.length === 0) return;
+    const next = [...heldLines(id)];
+    for (const line of extra) {
+      if (!next.includes(line)) next.push(line);
+    }
+    setHeld(id, next);
+    if (!runningChats.current.has(id) && next.length > 0) {
+      const [first, ...rest] = next;
+      setHeld(id, rest);
+      if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+      else void deliver(first, [], false, undefined, false, undefined, null, id);
+    }
+  });
 
   /** Leaving the open chat for `to`: the box's words stay with the chat
    * they were typed in, and `to`'s own come back. True when words the
@@ -2561,6 +2596,23 @@ function ChatInner({
     } else {
       setEarlier(transcript.earlier);
     }
+    loadHeldFor(transcript.id);
+  }
+
+  function loadHeldFor(id: string) {
+    if (typeof loadHeldFollowups !== "function") return;
+    void loadHeldFollowups(id)
+      .then((lines) => {
+        if (openNow.current !== id || lines.length === 0) return;
+        if (heldLines(id).length > 0) return;
+        setHeld(id, lines);
+        if (!runningChats.current.has(id)) {
+          const [first, ...rest] = lines;
+          setHeld(id, rest);
+          setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+        }
+      })
+      .catch(() => {});
   }
 
   /** Waiting lines of a chat that is about to be wiped, so they can go
@@ -2572,6 +2624,7 @@ function ChatInner({
     afterReply.current = [];
     const run = parkedRuns.current.get(id);
     if (run) run.held = [];
+    persistHeld(id, []);
     return waiting;
   }
 
@@ -2710,6 +2763,7 @@ function ChatInner({
         busyRef.current = false;
         setBusy(false);
         setRunIn(undefined);
+        loadHeldFor(to);
       }
     }
     if (next.send && next.text) {
@@ -2818,6 +2872,10 @@ function ChatInner({
         return;
       }
       const onScreen = id === openNow.current;
+      if (event.kind === "unsteered") {
+        takeUnsteered(id, event.texts);
+        return;
+      }
       // A helper's question or a report shows whether or not a reply runs.
       if (helper) {
         flushPendingText();
@@ -3463,22 +3521,25 @@ function ChatInner({
     const parked = parkedRuns.current.get(from);
     const waiting = moved ? (parked?.held ?? []) : afterReply.current;
     if (waiting.length === 0) {
+      persistHeld(from, []);
       if (!moved) parkedRuns.current.delete(from);
       return;
     }
     if (moved) {
       if (parked) parked.held = [];
       if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
-        if (parked) parked.held = waiting.slice(1);
+        setHeld(from, waiting.slice(1));
         void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
-      }
+      } else persistHeld(from, waiting);
       return;
     }
     if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
       afterReply.current = waiting.slice(1);
+      persistHeld(from, afterReply.current);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
       afterReply.current = [];
+      persistHeld(from, []);
       untypedBack(waiting);
       setDraft((now) => withLines(now, waiting));
     }
@@ -4624,8 +4685,10 @@ function ChatInner({
         onResume={(text) => {
           // A reply still running or ending here takes the resume when it
           // ends (a send now would be dropped); otherwise it goes at once.
-          if (busyRef.current) afterReply.current = [text, ...afterReply.current];
-          else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
+          if (busyRef.current) {
+            afterReply.current = [text, ...afterReply.current];
+            persistHeld(conversationId, afterReply.current);
+          } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
