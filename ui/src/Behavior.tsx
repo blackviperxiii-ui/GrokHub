@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useEffectEvent, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, type Lane } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
@@ -68,20 +68,39 @@ export function Behavior({
   const [note, setNote] = useState<string | null>(null);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const { error, errorScope, localNotices, notifySaved, runSave } = useSettingSave<"chat" | "notifications">(onToast);
+  const pageRef = useRef<BehaviorPage | null>(null);
+  const startRef = useRef("");
+  const endRef = useRef("");
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
 
-  function show(next: BehaviorPage) {
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+  useEffect(() => {
+    startRef.current = start;
+  }, [start]);
+  useEffect(() => {
+    endRef.current = end;
+  }, [end]);
+
+  function applySaved(next: BehaviorPage, syncQuiet: boolean) {
+    const was = pageRef.current?.behavior;
+    pageRef.current = next;
     setPage(next);
-    setStart(next.behavior.quietStart);
-    setEnd(next.behavior.quietEnd);
+    if (syncQuiet || !was || startRef.current === was.quietStart) {
+      startRef.current = next.behavior.quietStart;
+      setStart(next.behavior.quietStart);
+    }
+    if (syncQuiet || !was || endRef.current === was.quietEnd) {
+      endRef.current = next.behavior.quietEnd;
+      setEnd(next.behavior.quietEnd);
+    }
   }
 
   // Runs each time this page shows. A quiet hour typed and not saved keeps the
   // edit; untouched, it takes the saved one.
   const refresh = useEffectEvent((next: BehaviorPage) => {
-    const was = page?.behavior;
-    setPage(next);
-    if (!was || start === was.quietStart) setStart(next.behavior.quietStart);
-    if (!was || end === was.quietEnd) setEnd(next.behavior.quietEnd);
+    applySaved(next, false);
   });
   useEffect(() => {
     getBehavior().then(
@@ -121,29 +140,56 @@ export function Behavior({
     );
   }
 
-  async function save(
+  function enqueueSave(
+    build: (base: BehaviorPage) => { closeToTray: boolean; next: Shape },
+    done: string,
+    scope: "chat" | "notifications",
+    syncQuiet = false,
+  ) {
+    const job = async () => {
+      const base = pageRef.current;
+      if (!base) return;
+      const { closeToTray, next } = build(base);
+      const saved = await runSave(done, () => saveBehavior(closeToTray, next), scope);
+      if (!saved) return;
+      applySaved(saved, syncQuiet);
+      if (saved.closeToTray !== base.closeToTray) onCloseToTray?.(saved.closeToTray);
+    };
+    const run = queueRef.current.then(job, job);
+    queueRef.current = run.catch(() => undefined);
+    return run;
+  }
+
+  function save(
     closeToTray: boolean,
     next: Shape,
     done: string,
     scope: "chat" | "notifications",
+    syncQuiet = false,
   ) {
-    const saved = await runSave(done, () => saveBehavior(closeToTray, next), scope);
-    if (!saved) return;
-    show(saved);
-    if (saved.closeToTray !== loaded.closeToTray) onCloseToTray?.(saved.closeToTray);
+    return enqueueSave(() => ({ closeToTray, next }), done, scope, syncQuiet);
   }
 
   function change(over: Partial<Shape>, done: string) {
-    void save(loaded.closeToTray, { ...b, ...over }, done, "chat");
+    void enqueueSave(
+      (base) => ({ closeToTray: base.closeToTray, next: { ...base.behavior, ...over } }),
+      done,
+      "chat",
+    );
   }
 
   function saveQuiet(event: FormEvent) {
     event.preventDefault();
-    void save(
-      loaded.closeToTray,
-      { ...b, quietStart: start, quietEnd: end },
-      start || end ? "Quiet hours saved" : "No quiet hours",
+    const quietStart = start;
+    const quietEnd = end;
+    void enqueueSave(
+      (base) => ({
+        closeToTray: base.closeToTray,
+        next: { ...base.behavior, quietStart, quietEnd },
+      }),
+      quietStart || quietEnd ? "Quiet hours saved" : "No quiet hours",
       "notifications",
+      true,
     );
   }
 

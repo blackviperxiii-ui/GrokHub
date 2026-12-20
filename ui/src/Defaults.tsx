@@ -86,7 +86,11 @@ export function Defaults({
       }
     } else {
       next = await runSave(label, saveCall);
-      if (!next) return;
+      if (!next) {
+        setApprovals(settings.approvals);
+        setThinking(Boolean(settings.showThinking));
+        return;
+      }
     }
     setWorkspace(next.workspace);
     setApprovals(next.approvals);
@@ -164,7 +168,7 @@ export function Defaults({
           onChange={(e) => {
             const next = e.target.value as Approvals;
             setApprovals(next);
-            void persist(workspace, next, thinking, "Defaults saved");
+            void persist(settings.workspace, next, thinking, "Defaults saved");
           }}
         >
           {(Object.keys(APPROVALS) as Approvals[]).map((value) => (
@@ -179,7 +183,7 @@ export function Defaults({
         checked={thinking}
         onChange={(next) => {
           setThinking(next);
-          void persist(workspace, approvals, next, "Show thinking saved");
+          void persist(settings.workspace, approvals, next, "Show thinking saved");
         }}
       >
         {SHOW_THINKING}

@@ -1,7 +1,7 @@
 // Always-on wake word listening privacy indicator in the desktop top bar.
 // Shows whenever the local wake-word mic gate is active (armed or in-turn),
 // and offers a one-click Off switch so mic access stays transparent.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Mic, MicOff } from "lucide-react";
 import { getWakeWord, wakeWordAct, type WakeWordPage } from "./api";
 
@@ -31,14 +31,16 @@ export function MicPrivacyIndicator({
 }) {
   const [page, setPage] = useState<WakeWordPage | null>(null);
   const [stopping, setStopping] = useState(false);
+  const seqRef = useRef(0);
 
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
+      const seq = seqRef.current;
       try {
         const next = await poll();
-        if (!live) return;
+        if (!live || seq !== seqRef.current) return;
         setPage(next);
         if (next.phase === "off") setStopping(false);
       } catch {
@@ -52,6 +54,7 @@ export function MicPrivacyIndicator({
     const refreshNow = (event: Event) => {
       const detail = (event as CustomEvent<WakeWordPage | undefined>).detail;
       if (detail) {
+        seqRef.current += 1;
         setPage(detail);
         if (detail.phase === "off") setStopping(false);
         return;
@@ -104,9 +107,11 @@ export function MicPrivacyIndicator({
         title="Pause always-on mic listening"
         disabled={stopping}
         onClick={() => {
+          seqRef.current += 1;
           setStopping(true);
           void disarm()
             .then((next) => {
+              seqRef.current += 1;
               setPage(next);
               setStopping(false);
               window.dispatchEvent(

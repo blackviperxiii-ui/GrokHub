@@ -140,8 +140,11 @@ async function openWarm(): Promise<Warm> {
   }
 }
 
+let warmGen = 0;
+
 /** Close the mic now (idle long enough, or the chat went away). */
 export async function closeMic() {
+  warmGen += 1;
   const open = warm;
   warm = null;
   setMicOn(false);
@@ -161,12 +164,20 @@ interface Recording {
 
 async function record(): Promise<Recording> {
   if (!warm) {
-    warm = openWarm();
-    warm.catch(() => {
-      warm = null;
+    const gen = ++warmGen;
+    const opened = openWarm();
+    warm = opened;
+    opened.catch(() => {
+      if (warm === opened) warm = null;
+      void gen;
     });
   }
-  const w = await warm;
+  const myWarm = warm;
+  const myGen = warmGen;
+  const w = await myWarm;
+  if (myGen !== warmGen || warm !== myWarm) {
+    throw new DOMException("Mic closed", "AbortError");
+  }
   setMicOn(true);
   clearTimeout(w.idle);
   w.taking = w.ring;
@@ -176,7 +187,11 @@ async function record(): Promise<Recording> {
       await new Promise((done) => setTimeout(done, TAIL_MS));
       const chunks = w.taking ?? [];
       w.taking = null;
-      w.idle = setTimeout(() => void closeMic(), document.hidden ? 0 : WARM_MS);
+      if (warm === myWarm) {
+        w.idle = setTimeout(() => {
+          if (warm === myWarm) void closeMic();
+        }, document.hidden ? 0 : WARM_MS);
+      }
       const all = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
       let at = 0;
       for (const c of chunks) {
@@ -224,6 +239,7 @@ export function Mic({
   const warmOn = useSyncExternalStore(watchMic, isMicOn);
   const setNote = (note: string) => onError(note);
   const pending = useRef<Promise<Recording | null> | null>(null);
+  const finishing = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // True once the mic is open; until then a permission prompt may hold the focus.
   const opened = useRef(false);
@@ -239,7 +255,7 @@ export function Mic({
   const pressedAt = useRef(0);
 
   function start(how: "hold" | "tap") {
-    if (pending.current || state === "transcribing") return;
+    if (pending.current || finishing.current || state === "transcribing") return;
     onHint?.("");
     heldIn.current = conversationId;
     mode.current = how;
@@ -290,17 +306,15 @@ export function Mic({
 
   async function finish() {
     const started = pending.current;
-    if (!started) return;
+    if (!started || finishing.current) return;
+    finishing.current = true;
     pending.current = null;
     mode.current = null;
     clearTimeout(timer.current);
-    const rec = await started;
-    if (!rec) {
-      setState("idle");
-      return;
-    }
-    setState("transcribing");
     try {
+      const rec = await started;
+      if (!rec) return;
+      setState("transcribing");
       const wav = await rec.stop();
       if (wav.length <= 44) {
         setNote(NOTHING_HEARD);
@@ -317,6 +331,7 @@ export function Mic({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      finishing.current = false;
       setState("idle");
     }
   }

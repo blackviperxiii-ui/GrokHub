@@ -246,8 +246,6 @@ export class VoiceSession {
     try {
       await api.voiceLiveStart(asked);
       if (gen !== this.generation) {
-        await api.voiceLiveStop().catch(() => {});
-        this.starting = false;
         return;
       }
       this.go("start");
@@ -257,15 +255,15 @@ export class VoiceSession {
       const closer = await this.deps.openMic((s, rate) => this.take(s, rate));
       if (gen !== this.generation || this.state === "off") {
         closer();
-        await api.voiceLiveStop().catch(() => {});
-        this.starting = false;
         return;
       }
       this.closeMic = closer;
       this.starting = false;
     } catch (err) {
-      this.starting = false;
-      await this.stop();
+      if (gen === this.generation) {
+        this.starting = false;
+        await this.stop();
+      }
       throw err;
     }
   }

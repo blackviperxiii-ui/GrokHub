@@ -169,4 +169,23 @@ describe("Defaults", () => {
     expect(api.saveDefaults).not.toHaveBeenCalled();
     expect(await screen.findByRole("alert")).toHaveTextContent("C:bad isn't a full folder path.");
   });
+
+  it("reverts approvals and thinking on save failure and sends saved workspace instead of invalid draft", async () => {
+    api.saveDefaults.mockRejectedValueOnce("disk full").mockRejectedValueOnce("disk full");
+    render(<Defaults settings={shape({ workspace: "/safe/work", approvals: "auto", showThinking: false })} />);
+    const input = screen.getByLabelText("Work folder");
+    await userEvent.clear(input);
+    await userEvent.type(input, "relative/bad");
+
+    const select = screen.getByRole("combobox");
+    await userEvent.selectOptions(select, "always");
+    expect(api.saveDefaults).toHaveBeenLastCalledWith("/safe/work", "always", false, false);
+    expect(await screen.findByText("disk full")).toHaveAttribute("role", "alert");
+    expect(select).toHaveValue("auto");
+
+    const toggle = screen.getByRole("switch", { name: /Show thinking/i });
+    await userEvent.click(toggle);
+    expect(api.saveDefaults).toHaveBeenLastCalledWith("/safe/work", "auto", false, true);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+  });
 });

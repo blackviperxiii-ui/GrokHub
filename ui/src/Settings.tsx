@@ -137,6 +137,11 @@ export function Settings({
   /** As the OS has it; null until read. */
   const [autostart, setAutostartShown] = useState<boolean | null>(null);
   const [key, setKey] = useState("");
+  const keyRef = useRef(key);
+  const loadSeq = useRef(0);
+  useEffect(() => {
+    keyRef.current = key;
+  }, [key]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchPick, setSearchPick] = useState(0);
   const { note, ok, fail, clear } = useNote();
@@ -173,12 +178,28 @@ export function Settings({
 
   // Runs each time Settings shows.
   useEffect(() => {
-    getSettings().then(setSettings, fail);
+    const seq = ++loadSeq.current;
+    getSettings().then(
+      (next) => {
+        if (seq === loadSeq.current) setSettings(next);
+      },
+      (err) => {
+        if (seq === loadSeq.current) fail(err);
+      },
+    );
   }, [fail]);
 
   function retryLoad() {
     clear();
-    getSettings().then(setSettings, fail);
+    const seq = ++loadSeq.current;
+    getSettings().then(
+      (next) => {
+        if (seq === loadSeq.current) setSettings(next);
+      },
+      (err) => {
+        if (seq === loadSeq.current) fail(err);
+      },
+    );
   }
 
   // Auto setup saves settings (approvals among them) on its own, so after a
@@ -190,10 +211,17 @@ export function Settings({
       return;
     }
     if (!autoSetupSeen.current) return;
-    getSettings().then((next) => {
-      autoSetupSeen.current = false;
-      setSettings(next);
-    }, fail);
+    const seq = ++loadSeq.current;
+    getSettings().then(
+      (next) => {
+        if (seq !== loadSeq.current) return;
+        autoSetupSeen.current = false;
+        setSettings(next);
+      },
+      (err) => {
+        if (seq === loadSeq.current) fail(err);
+      },
+    );
   }, [section, fail]);
 
   useEffect(() => {
@@ -324,12 +352,15 @@ export function Settings({
   }
 
   async function flip(change: () => Promise<Shape>, toastLabel?: string) {
+    const seq = ++loadSeq.current;
     try {
-      setSettings(await change());
+      const next = await change();
+      if (seq !== loadSeq.current) return;
+      setSettings(next);
       clear();
       if (toastLabel) emitToast("success", toastLabel, undefined, "Settings");
     } catch (err) {
-      fail(err);
+      if (seq === loadSeq.current) fail(err);
     }
   }
 
@@ -346,10 +377,13 @@ export function Settings({
   }
 
   async function saveKey() {
-    if (!key.trim()) return;
+    const sent = key.trim();
+    if (!sent) return;
+    const seq = ++loadSeq.current;
     try {
-      setSettings(await setApiKey(key.trim()));
-      setKey("");
+      const next = await setApiKey(sent);
+      if (seq === loadSeq.current) setSettings(next);
+      if (keyRef.current.trim() === sent) setKey("");
       ok("API key saved in your system keychain.");
     } catch (err) {
       fail(err);
@@ -357,8 +391,10 @@ export function Settings({
   }
 
   async function removeKey() {
+    const seq = ++loadSeq.current;
     try {
-      setSettings(await clearApiKey());
+      const next = await clearApiKey();
+      if (seq === loadSeq.current) setSettings(next);
       ok("API key removed.");
     } catch (err) {
       fail(err);
@@ -544,7 +580,9 @@ export function Settings({
               {section === "behavior" && (
                 <Behavior
                   tray={caps.tray}
-                  onCloseToTray={(closeToTray) => setSettings({ ...loaded, closeToTray })}
+                  onCloseToTray={(closeToTray) =>
+                    setSettings((cur) => (cur ? { ...cur, closeToTray } : cur))
+                  }
                   onToast={emitToast}
                   dock={
                     inShell()
@@ -576,7 +614,7 @@ export function Settings({
                 <Appearance
                   theme={loaded.theme}
                   textSize={Boolean(caps.autoSetup)}
-                  onSaved={(theme) => setSettings({ ...loaded, theme })}
+                  onSaved={(theme) => setSettings((cur) => (cur ? { ...cur, theme } : cur))}
                   onToast={emitToast}
                 />
               )}

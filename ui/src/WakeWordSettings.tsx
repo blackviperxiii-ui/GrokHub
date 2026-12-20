@@ -167,20 +167,35 @@ export function WakeWordSettings() {
   async function saveField(field: TextField, sent = field.draft) {
     const next = await enqueue(async () => {
       const before = latest.current ?? current;
-      if (field.normalize(sent) === field.fromPage(before)) return null;
+      if (field.normalize(sent) === field.fromPage(before)) return undefined;
       return send(field.toAct(sent));
     });
-    if (next) field.setDraft((now) => (now === sent ? field.fromPage(next) : now));
+    if (next === undefined) return;
+    if (next) {
+      field.setDraft((now) => (now === sent ? field.fromPage(next) : now));
+    } else {
+      const rollback = field.fromPage(latest.current ?? current);
+      field.setDraft((now) => (now === sent ? rollback : now));
+    }
   }
 
   // Same rules for the route rows. Rows still without a phrase stay as drafts.
   async function saveRoutes(sent: RouteRow[]) {
     const routes = routesOf(sent);
     const next = await enqueue(async () => {
-      if (sameRoutes(routes, (latest.current ?? current).routes)) return null;
+      if (sameRoutes(routes, (latest.current ?? current).routes)) return undefined;
       return send({ kind: "setRoutes", routes });
     });
-    if (!next) return;
+    if (next === undefined) return;
+    if (!next) {
+      const rollback = (latest.current ?? current).routes;
+      setRows((now) => {
+        if (now !== sent || sameRoutes(rollback, routes)) return now;
+        const drafts = sent.filter((r) => !r.phrase.trim());
+        return [...rowsFrom(rollback, sent), ...drafts];
+      });
+      return;
+    }
     setRows((now) => {
       // Saved as sent (the usual case): keep the rows, keys, order and drafts.
       if (now !== sent || sameRoutes(next.routes, routes)) return now;

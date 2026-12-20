@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
@@ -98,6 +99,19 @@ describe("Labs", () => {
       expect(screen.queryByRole("heading", { name: "Labs" })).toBeNull();
       expect(screen.queryByText(/Switch between beta and stable/)).toBeNull();
       expect(LABS_NOTE).not.toMatch(/cabin/i);
+    } finally {
+      transport.shell = false;
+    }
+  });
+
+  it("shows desktop companion errors instead of silently discarding them", async () => {
+    transport.shell = true;
+    try {
+      desk.desktopNyxSet.mockRejectedValueOnce("desktop overlay blocked");
+      render(<Labs />);
+      const toggle = await screen.findByRole("switch", { name: "Desktop companion" });
+      await userEvent.click(toggle);
+      expect(await screen.findByText(/desktop overlay blocked/)).toBeVisible();
     } finally {
       transport.shell = false;
     }
