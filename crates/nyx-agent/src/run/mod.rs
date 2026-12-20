@@ -1067,6 +1067,9 @@ fn run_turn(
                 }
             };
         if !input.conversation_id.is_empty() {
+            // Check the step off here, before the next model turn, so the
+            // plan card crosses it out even when the model batches todo_write.
+            crate::session_tools::check_off_finished_steps(input.conversation_id, on_event);
             let rows = crate::session_tools::todos_for(input.conversation_id);
             if !rows.is_empty() {
                 on_event(LoopEvent::Todos(rows));
