@@ -237,10 +237,7 @@ fn run_git(args: &[&str]) -> Option<String> {
     let mut cmd = nyx_core::git_cmd::git();
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(15), 2 * 1024 * 1024)
 }
 
 /// Git metadata for every repo in `folders`; hooks and fsmonitor stay off.
@@ -319,6 +316,8 @@ fn backup_tick(config_dir: &Path, now: u64, check: &dyn Fn() -> Option<Reminder>
 
 // ---- Internet log: speed test and export ---------------------------------
 
+const SPEED_TEST_CAP: u64 = 128 * 1024 * 1024;
+
 /// Time one download and log it. Returns the Mbit/s.
 pub fn speed_test(config_dir: &Path) -> Result<f64, String> {
     if !pc_files::switch_on(config_dir, "netLog") {
@@ -336,8 +335,11 @@ pub fn speed_test(config_dir: &Path) -> Result<f64, String> {
     if !(200..300).contains(&resp.status()) {
         return Err(format!("the test server answered {}", resp.status()));
     }
-    let bytes =
-        std::io::copy(&mut resp.into_reader(), &mut std::io::sink()).map_err(|e| e.to_string())?;
+    let bytes = std::io::copy(
+        &mut resp.into_reader().take(SPEED_TEST_CAP),
+        &mut std::io::sink(),
+    )
+    .map_err(|e| e.to_string())?;
     let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut log = nyx_core::net_log::load(config_dir);
     let mbps = log
@@ -367,7 +369,13 @@ fn base_url(endpoint: &str) -> String {
 fn on_lan(endpoint: &str) -> bool {
     let key = pc_files::printer_key(endpoint);
     key.rsplit_once(':')
-        .and_then(|(host, _)| host.parse::<std::net::IpAddr>().ok())
+        .and_then(|(host, _)| {
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            host.parse::<std::net::IpAddr>().ok()
+        })
         .is_some_and(|ip| pc_files::is_lan(&ip))
 }
 

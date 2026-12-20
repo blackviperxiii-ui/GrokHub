@@ -1662,8 +1662,10 @@ fn move_to_name_folder(
     let want = nyx_agent::skill_write::skill_folder(config_dir, skill_name);
     if want.exists() {
         // The same folder (a case-only difference on macOS or Windows) is fine.
-        if fs::canonicalize(&want).ok() == fs::canonicalize(dir).ok() {
-            return Ok(());
+        if let (Ok(a), Ok(b)) = (fs::canonicalize(&want), fs::canonicalize(dir)) {
+            if a == b {
+                return Ok(());
+            }
         }
         let folder = want.file_name().unwrap_or_default().to_string_lossy();
         return Err(format!(

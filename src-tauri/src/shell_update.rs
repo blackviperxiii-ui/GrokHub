@@ -127,7 +127,8 @@ pub fn channel(config_dir: &Path) -> Channel {
 /// baseline.
 pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
     // A catalog saved from the old channel's releases mustn't outlive it.
-    if self::channel(config_dir) != channel {
+    let changed = self::channel(config_dir) != channel;
+    if changed {
         nyx_core::catalog_update::forget(config_dir);
         nyx_core::store_catalog::forget(config_dir);
     }
@@ -135,6 +136,10 @@ pub fn set_channel(config_dir: &Path, channel: Channel) -> Result<(), String> {
     std::fs::write(config_dir.join(CHANNEL_RECEIPT), channel.receipt())
         .map_err(|e| format!("channel receipt: {e}"))?;
     let _ = std::fs::remove_file(config_dir.join(CHANNEL_BETA_SINCE));
+    #[cfg(desktop)]
+    if changed {
+        plugin::clear_staged();
+    }
     Ok(())
 }
 
@@ -371,6 +376,28 @@ pub mod plugin {
 
     static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
     static PHASE: Mutex<UpdatePhase> = Mutex::new(UpdatePhase::Idle);
+    static DOWNLOAD_BUSY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    struct DownloadGuard;
+
+    impl DownloadGuard {
+        fn claim() -> Option<Self> {
+            (!DOWNLOAD_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)).then_some(Self)
+        }
+    }
+
+    impl Drop for DownloadGuard {
+        fn drop(&mut self) {
+            DOWNLOAD_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Clear any staged package and return to idle (used when switching channels).
+    pub fn clear_staged() {
+        *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = UpdatePhase::Idle;
+    }
 
     /// What the chat strip and Updates page show right now.
     pub fn phase() -> UpdatePhase {
@@ -463,6 +490,9 @@ pub mod plugin {
     /// install or restart: the chat stays free, and [`apply`] waits for a
     /// Restart tap. Progress goes out on [`PROGRESS_EVENT`].
     pub async fn download(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+        let Some(_busy) = DownloadGuard::claim() else {
+            return Err("an update is already downloading".into());
+        };
         if matches!(phase(), UpdatePhase::Downloading { .. }) {
             return Err("an update is already downloading".into());
         }
@@ -534,7 +564,12 @@ pub mod plugin {
         // the update still installs.
         let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
         if let Some(target) = appimage.as_deref().filter(|p| p.is_file()) {
-            let _ = crate::update_rollback::prepare(config_dir, target, &version(), &remote);
+            if let Err(e) =
+                crate::update_rollback::prepare(config_dir, target, &version(), &remote)
+            {
+                eprintln!("update rollback prepare failed: {e}");
+                crate::update_rollback::abandon(config_dir);
+            }
         }
         if let Err(e) = staged.update.install(staged.bytes) {
             crate::update_rollback::abandon(config_dir);
