@@ -409,8 +409,10 @@ fn decode_ps_encoded_command(encoded: &str) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     String::from_utf16(&units).ok()
 }
@@ -419,9 +421,9 @@ fn wrapper_script(program: &str, args: &[String]) -> Option<String> {
     if matches!(program, "powershell" | "pwsh") {
         for (i, w) in args.iter().enumerate() {
             let lower = w.to_ascii_lowercase();
-            let attached = lower.split_once([':', '=']).and_then(|(flag, _)| {
-                is_ps_encoded_flag(flag).then(|| &w[flag.len() + 1..])
-            });
+            let attached = lower
+                .split_once([':', '='])
+                .and_then(|(flag, _)| is_ps_encoded_flag(flag).then(|| &w[flag.len() + 1..]));
             let encoded = attached.or_else(|| {
                 is_ps_encoded_flag(&lower)
                     .then(|| args.get(i + 1).map(String::as_str))

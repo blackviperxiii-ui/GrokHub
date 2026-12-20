@@ -208,7 +208,11 @@ fn save(dir: &Path, store: &Store) -> Result<(), String> {
     }
     if let Err(err) = fs::rename(&part, &path) {
         let _ = fs::remove_file(&part);
-        return Err(format!("rename {} -> {}: {err}", part.display(), path.display()));
+        return Err(format!(
+            "rename {} -> {}: {err}",
+            part.display(),
+            path.display()
+        ));
     }
     Ok(())
 }

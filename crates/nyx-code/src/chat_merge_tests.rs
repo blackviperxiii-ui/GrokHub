@@ -56,7 +56,11 @@ fn every_pull_request_merge_waits_for_the_person() {
 #[test]
 fn a_worker_on_main_still_cannot_merge_unattended() {
     let dir = repo("worker-main", "main");
-    for command in ["gh pr merge 3", "git merge feature-x", "git pull origin feature-x"] {
+    for command in [
+        "gh pr merge 3",
+        "git merge feature-x",
+        "git pull origin feature-x",
+    ] {
         assert!(
             decide(&dir, &cfg(), command).is_some(),
             "{command} must stay hard on main"

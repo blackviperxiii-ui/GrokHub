@@ -442,7 +442,10 @@ fn parse_spdx_atom(tokens: &[String], pos: &mut usize) -> Option<bool> {
     }
     *pos += 1;
     let upper = tok.to_ascii_uppercase();
-    if matches!(upper.as_str(), "NOASSERTION" | "NONE" | "PROPRIETARY" | "UNLICENSED") {
+    if matches!(
+        upper.as_str(),
+        "NOASSERTION" | "NONE" | "PROPRIETARY" | "UNLICENSED"
+    ) {
         return Some(false);
     }
     Some(
@@ -2669,8 +2672,12 @@ mod tests {
     fn spdx_parser_respects_parens_and_precedence() {
         assert!(is_allowed_spdx_license("MIT"));
         assert!(is_allowed_spdx_license("(MIT OR Apache-2.0)"));
-        assert!(is_allowed_spdx_license("MIT OR (GPL-3.0-only AND Proprietary)"));
-        assert!(!is_allowed_spdx_license("(MIT OR GPL-3.0-only) AND Proprietary"));
+        assert!(is_allowed_spdx_license(
+            "MIT OR (GPL-3.0-only AND Proprietary)"
+        ));
+        assert!(!is_allowed_spdx_license(
+            "(MIT OR GPL-3.0-only) AND Proprietary"
+        ));
         assert!(!is_allowed_spdx_license("MIT AND Proprietary"));
         assert!(!is_allowed_spdx_license("((MIT)"));
         assert!(!is_allowed_spdx_license("MIT OR"));

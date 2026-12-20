@@ -443,10 +443,14 @@ fn skim_session(path: &Path) -> Skim {
                 match reader.fill_buf() {
                     Ok([]) | Err(_) => break,
                     Ok(avail) => {
-                        let count = avail.iter().position(|&b| b == b'\n').map_or(avail.len(), |i| {
-                            found_nl = true;
-                            i + 1
-                        });
+                        let count =
+                            avail
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map_or(avail.len(), |i| {
+                                    found_nl = true;
+                                    i + 1
+                                });
                         reader.consume(count);
                         if found_nl {
                             break;

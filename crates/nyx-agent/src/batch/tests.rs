@@ -342,7 +342,8 @@ fn the_same_ask_picks_its_batch_back_up_and_a_left_behind_one_is_cancelled() {
             ],
             cooldown: BTreeMap::new(),
         },
-    );
+    )
+    .unwrap();
     let fake = Fake::answering(vec![settled(1)], "resumed");
     *fake.added.borrow_mut() = format!("loadout-{key}");
     // A wide wait, so the minute-old job is still in its window.

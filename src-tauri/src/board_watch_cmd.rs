@@ -11,8 +11,8 @@ use nyx_agent::board_obsidian::ObsidianBoard;
 use nyx_agent::perm::ConfigGuard;
 use nyx_core::board_watch::{card_of_session, open_cards, queue_write, Registry, StartedCard};
 use nyx_core::{
-    load_board_watch, queue_board_write, set_board_watch_enabled, upsert_board_project,
-    BoardActivity, BoardState, ProjectBoard,
+    load_board_watch, queue_board_write, set_board_watch_enabled, BoardActivity, BoardState,
+    ProjectBoard,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -373,7 +373,7 @@ pub async fn board_watch_boards(provider: String, query: String) -> Result<Vec<B
 mod tests {
     use super::*;
     use nyx_core::board_watch::{BoardCard, ClaimProof};
-    use nyx_core::ProjectKind;
+    use nyx_core::{upsert_board_project, ProjectKind};
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(

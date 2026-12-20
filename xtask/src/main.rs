@@ -983,7 +983,10 @@ mod tests {
             replace_line_exact(src, "pkgver=1.0.0", "pkgver=1.0.1"),
             Some("# old pkgver=1.0.0\npkgver=1.0.1\n".into())
         );
-        assert_eq!(replace_line_exact("# pkgver=1.0.0\n", "pkgver=1.0.0", "pkgver=1.0.1"), None);
+        assert_eq!(
+            replace_line_exact("# pkgver=1.0.0\n", "pkgver=1.0.0", "pkgver=1.0.1"),
+            None
+        );
         assert!(civil_date_from_unix(i64::MAX).is_some());
         assert!(civil_date_from_unix(i64::MIN).is_some());
         assert_eq!(civil_date_from_unix(0), Some("1970-01-01".into()));

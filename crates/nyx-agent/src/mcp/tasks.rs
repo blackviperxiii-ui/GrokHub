@@ -249,9 +249,7 @@ fn await_task_with_limits(
         }
         if started.elapsed() >= max_wait || polls >= max_polls {
             cancel_open(session, server, send);
-            return Err(format!(
-                "mcp task `{id}` timed out after {polls} poll(s)"
-            ));
+            return Err(format!("mcp task `{id}` timed out after {polls} poll(s)"));
         }
         match snap.get("status").and_then(Value::as_str).unwrap_or("") {
             "completed" => {
@@ -676,7 +674,8 @@ mod tests {
     fn await_task_with_limits_times_out_and_cancels_without_ttl() {
         let (_dir, _reset, _guard) = scratch("poll-limit");
         let mut methods = Vec::new();
-        let created = json!({ "taskId": "task-forever", "status": "working", "pollIntervalMs": 50 });
+        let created =
+            json!({ "taskId": "task-forever", "status": "working", "pollIntervalMs": 50 });
         let mut send = |method: &str, _params: Value| {
             methods.push(method.to_string());
             Ok(json!({ "taskId": "task-forever", "status": "working", "pollIntervalMs": 50 }))

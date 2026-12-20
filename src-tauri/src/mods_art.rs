@@ -102,7 +102,10 @@ pub fn icon_data_url(
             return None;
         }
         // Reject oversized payloads before base64 decoding.
-        let max_b64 = (IMAGE_CAP as usize).saturating_mul(4).div_ceil(3).saturating_add(4);
+        let max_b64 = (IMAGE_CAP as usize)
+            .saturating_mul(4)
+            .div_ceil(3)
+            .saturating_add(4);
         if b64.len() > max_b64 {
             return None;
         }
@@ -234,7 +237,11 @@ mod tests {
             icon_data_url(&dir, "data:image/png;base64,not-a-png", |_| unreachable!()),
             None
         );
-        let ok = icon_data_url(&dir, "data:image/png;base64,iVBORw0KGgo=", |_| unreachable!());
+        let ok = icon_data_url(
+            &dir,
+            "data:image/png;base64,iVBORw0KGgo=",
+            |_| unreachable!(),
+        );
         assert_eq!(ok.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
         let _ = std::fs::remove_dir_all(&dir);
     }

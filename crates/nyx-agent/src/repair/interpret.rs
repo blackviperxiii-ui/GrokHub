@@ -1386,6 +1386,9 @@ Swap:     2000000000  1900000000   100000000
     #[test]
     fn mem_size_before_handles_multibyte_unit_without_panicking() {
         assert_eq!(mem_size_before("12ü free", "free"), None);
-        assert_eq!(mem_size_before("12G free", "free"), Some(12 * 1024 * 1024 * 1024));
+        assert_eq!(
+            mem_size_before("12G free", "free"),
+            Some(12 * 1024 * 1024 * 1024)
+        );
     }
 }

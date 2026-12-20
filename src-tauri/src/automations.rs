@@ -1946,10 +1946,7 @@ mod tests {
             .expect("second claimed");
         assert_eq!(claimed.id, second_id);
         let jobs = load(&dir).unwrap();
-        assert_eq!(
-            jobs.iter().find(|a| a.id == first_id).unwrap().run_count,
-            0
-        );
+        assert_eq!(jobs.iter().find(|a| a.id == first_id).unwrap().run_count, 0);
         assert_eq!(
             jobs.iter().find(|a| a.id == second_id).unwrap().run_count,
             1

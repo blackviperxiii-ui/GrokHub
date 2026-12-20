@@ -454,7 +454,9 @@ pub fn valid_device_path(device_path: &str) -> bool {
     !rest.is_empty()
         && !rest.ends_with('/')
         && !rest.contains("//")
-        && rest.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
         && rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))

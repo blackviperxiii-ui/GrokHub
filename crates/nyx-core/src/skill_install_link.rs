@@ -456,7 +456,10 @@ mod tests {
             "clawhub/foo?x=1",
             "clawhub/foo#bar",
         ] {
-            assert!(resolve_skill_install_identifier(root, bad).is_err(), "{bad}");
+            assert!(
+                resolve_skill_install_identifier(root, bad).is_err(),
+                "{bad}"
+            );
         }
         assert_eq!(decode_query("caf%C3%A9+skill"), "café skill");
     }

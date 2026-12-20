@@ -176,11 +176,7 @@ impl ToolOutput {
 
     /// Failed result with a kind and one-line hint. The model-facing text
     /// starts with a stable `[kind] hint` prefix, then the tool's own words.
-    pub fn err_kind(
-        text: impl Into<String>,
-        kind: ToolErrorKind,
-        hint: impl Into<String>,
-    ) -> Self {
+    pub fn err_kind(text: impl Into<String>, kind: ToolErrorKind, hint: impl Into<String>) -> Self {
         let body = text.into();
         let hint = hint.into();
         Self {
@@ -279,10 +275,7 @@ pub(crate) fn retry_transient_once(
     first: ToolOutput,
     redo: impl FnOnce() -> ToolOutput,
 ) -> (ToolOutput, bool) {
-    if !first
-        .error_kind
-        .is_some_and(ToolErrorKind::is_transient)
-    {
+    if !first.error_kind.is_some_and(ToolErrorKind::is_transient) {
         return (first, false);
     }
     std::thread::sleep(TRANSIENT_TOOL_BACKOFF);
@@ -1661,7 +1654,11 @@ mod tests {
             owner: None,
             session: Some(&scratch_id),
         };
-        let out = dispatch_readonly(&ctx, "read_file", &serde_json::json!({ "path": "MEMORY.md" }));
+        let out = dispatch_readonly(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "path": "MEMORY.md" }),
+        );
         assert!(out.failed, "{}", out.text);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -277,9 +277,7 @@ fn busy_chats(state: &ShellState) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Sessions board facts from live chats, inbox waits, and transcript PR links.
-/// A tile shows its chat's title and last line, so a paired browser (`web`)
-/// gets only the chats a browser started, never the window's.
+#[cfg(test)]
 pub(crate) fn sessions_board_facts(
     state: &ShellState,
     web: bool,
@@ -469,7 +467,8 @@ pub(crate) async fn sessions_board_reshape_for(
     let dir = state.config_dir.clone();
     let busy = busy_chats(state);
     off_main(move || {
-        let note = sessions_board::update(&dir, |spec| sessions_board::reshape(spec, &instruction))?;
+        let note =
+            sessions_board::update(&dir, |spec| sessions_board::reshape(spec, &instruction))?;
         let facts = sessions_board_facts_from(&dir, web, &busy);
         Ok(sessions_board::ReshapeResult {
             note,

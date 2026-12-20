@@ -523,7 +523,10 @@ pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
     let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(raw.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(e) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -557,8 +560,10 @@ mod tests {
                 let d = &dir;
                 s.spawn(move || {
                     for j in 0..5 {
-                        let mut st = ShellSettings::default();
-                        st.workspace = format!("/home/user/p-{i}-{j}");
+                        let st = ShellSettings {
+                            workspace: format!("/home/user/p-{i}-{j}"),
+                            ..ShellSettings::default()
+                        };
                         save(d, &st).expect("save ok");
                     }
                 });

@@ -761,7 +761,11 @@ impl WebAccess {
                         }
                         let cert = crate::remote_tls::Cert::load_or_make(dir, &hosts)?;
                         let print = cert.fingerprint()?;
-                        let ts_cert = if bind.is_loopback() { None } else { pre_ts_cert };
+                        let ts_cert = if bind.is_loopback() {
+                            None
+                        } else {
+                            pre_ts_cert
+                        };
                         let front = crate::remote_tls::serve_sni(
                             SocketAddr::new(bind, port),
                             inner,

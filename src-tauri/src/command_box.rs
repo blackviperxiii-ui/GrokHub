@@ -80,18 +80,14 @@ struct Push {
 
 fn strip_shell_prefix(word: &str) -> &str {
     let mut w = word.trim_matches(['"', '\'']);
-    loop {
-        if let Some(rest) = w
-            .strip_prefix("$(")
-            .or_else(|| w.strip_prefix('('))
-            .or_else(|| w.strip_prefix('{'))
-            .or_else(|| w.strip_prefix('`'))
-            .or_else(|| w.strip_prefix('\\'))
-        {
-            w = rest.trim_matches(['"', '\'']);
-        } else {
-            break;
-        }
+    while let Some(rest) = w
+        .strip_prefix("$(")
+        .or_else(|| w.strip_prefix('('))
+        .or_else(|| w.strip_prefix('{'))
+        .or_else(|| w.strip_prefix('`'))
+        .or_else(|| w.strip_prefix('\\'))
+    {
+        w = rest.trim_matches(['"', '\'']);
     }
     w
 }

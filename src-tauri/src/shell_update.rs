@@ -376,8 +376,7 @@ pub mod plugin {
 
     static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
     static PHASE: Mutex<UpdatePhase> = Mutex::new(UpdatePhase::Idle);
-    static DOWNLOAD_BUSY: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static DOWNLOAD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     struct DownloadGuard;
 
@@ -564,8 +563,7 @@ pub mod plugin {
         // the update still installs.
         let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
         if let Some(target) = appimage.as_deref().filter(|p| p.is_file()) {
-            if let Err(e) =
-                crate::update_rollback::prepare(config_dir, target, &version(), &remote)
+            if let Err(e) = crate::update_rollback::prepare(config_dir, target, &version(), &remote)
             {
                 eprintln!("update rollback prepare failed: {e}");
                 crate::update_rollback::abandon(config_dir);

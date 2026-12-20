@@ -678,10 +678,8 @@ impl HubShare {
         disk.snapshot = None;
         disk.inhabit = None;
         let mine = peer_keys(&disk);
-        let saved_ids: std::collections::HashSet<String> = lock(&self.saved)
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect();
+        let saved_ids: std::collections::HashSet<String> =
+            lock(&self.saved).iter().map(|(id, _)| id.clone()).collect();
         if let Some(theirs) = load_hub_state(&self.path) {
             keep_theirs(&mut disk, theirs, &self.ours, &saved_ids);
         }

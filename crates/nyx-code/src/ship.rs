@@ -686,7 +686,10 @@ fn load_made(config_dir: &Path) -> MadeStore {
     match serde_json::from_str(&raw) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("ship branches store parse failed for {}: {err}", path.display());
+            eprintln!(
+                "ship branches store parse failed for {}: {err}",
+                path.display()
+            );
             MadeStore::default()
         }
     }

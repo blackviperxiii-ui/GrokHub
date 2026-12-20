@@ -974,10 +974,22 @@ mod tests {
             ("", Some("it has no host name")),
             ("10.0.0.5", Some("it is a raw address, not a service name")),
             ("127.1", Some("it is a raw address, not a service name")),
-            ("0177.0.0.1", Some("it is a raw address, not a service name")),
-            ("0x7f.0.0.1", Some("it is a raw address, not a service name")),
-            ("0x7f000001", Some("it is a raw address, not a service name")),
-            ("2130706433", Some("it is a raw address, not a service name")),
+            (
+                "0177.0.0.1",
+                Some("it is a raw address, not a service name"),
+            ),
+            (
+                "0x7f.0.0.1",
+                Some("it is a raw address, not a service name"),
+            ),
+            (
+                "0x7f000001",
+                Some("it is a raw address, not a service name"),
+            ),
+            (
+                "2130706433",
+                Some("it is a raw address, not a service name"),
+            ),
             ("::1", Some("it is a raw address, not a service name")),
             ("[::1]", Some("it is a raw address, not a service name")),
             (

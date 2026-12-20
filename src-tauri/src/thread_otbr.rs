@@ -383,7 +383,11 @@ fn wait_cmd_within(
     };
     if !status.success() {
         let stderr = rx
-            .recv_timeout(timeout.saturating_sub(start.elapsed()).min(std::time::Duration::from_secs(2)))
+            .recv_timeout(
+                timeout
+                    .saturating_sub(start.elapsed())
+                    .min(std::time::Duration::from_secs(2)),
+            )
             .ok()
             .map(|buf| String::from_utf8_lossy(&buf).into_owned())
             .unwrap_or_default();

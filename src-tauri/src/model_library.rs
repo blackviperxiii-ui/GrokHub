@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_agent::route::local_sidecar;
-use nyx_core::local_picker::{Bucket, Profile};
 #[cfg(test)]
 use nyx_core::local_picker::BenchCache;
+use nyx_core::local_picker::{Bucket, Profile};
 use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab, DISK_HEADROOM_MB};
 use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
@@ -286,7 +286,10 @@ pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(
     let here = |m: &LocalModel| on_disk(config_dir, m);
     offer_with(config_dir, kind, now_ms, here, || {
         let m = crate::local_ai::read_machine(config_dir);
-        let bench = nyx_agent::route::local_bench::verified_cache(config_dir, &crate::local_ai::bench_machine_key(&m));
+        let bench = nyx_agent::route::local_bench::verified_cache(
+            config_dir,
+            &crate::local_ai::bench_machine_key(&m),
+        );
         lib::rows(&m.profile(), &bench, here)
     })
 }
@@ -321,7 +324,10 @@ pub fn refusal_install_offer(config_dir: &Path, now_ms: u64) -> Option<(String, 
     let here = |m: &LocalModel| on_disk(config_dir, m);
     refusal_offer_with(config_dir, now_ms, here, || {
         let m = crate::local_ai::read_machine(config_dir);
-        let bench = nyx_agent::route::local_bench::verified_cache(config_dir, &crate::local_ai::bench_machine_key(&m));
+        let bench = nyx_agent::route::local_bench::verified_cache(
+            config_dir,
+            &crate::local_ai::bench_machine_key(&m),
+        );
         lib::rows(&m.profile(), &bench, here)
     })
 }
@@ -611,7 +617,10 @@ fn in_use_file(config_dir: &Path) -> Option<String> {
 /// The page: reads this PC, so call it off the main thread.
 pub fn view(config_dir: &Path) -> LibraryView {
     let machine = crate::local_ai::read_machine(config_dir);
-    let bench = nyx_agent::route::local_bench::verified_cache(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let bench = nyx_agent::route::local_bench::verified_cache(
+        config_dir,
+        &crate::local_ai::bench_machine_key(&machine),
+    );
     let p = machine.profile();
     let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
@@ -853,7 +862,10 @@ fn suggested_alternative_for_pc(
     extra_skipped: &[&str],
 ) -> Option<lib::SuggestedAlternative> {
     let machine = crate::local_ai::read_machine(config_dir);
-    let bench = nyx_agent::route::local_bench::verified_cache(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let bench = nyx_agent::route::local_bench::verified_cache(
+        config_dir,
+        &crate::local_ai::bench_machine_key(&machine),
+    );
     let rows = lib::rows(&machine.profile(), &bench, |x| on_disk(config_dir, x));
     lib::suggested_alternative_for(m, &rows, extra_skipped)
 }
@@ -1985,9 +1997,8 @@ mod tests {
         let repo = FailingShaRepo {
             body: tiny_gguf("llama"),
         };
-        let err =
-            download_hf_into(&dir, &models, "acme/Model-GGUF", "Model-Q4_K_M.gguf", &repo)
-                .unwrap_err();
+        let err = download_hf_into(&dir, &models, "acme/Model-GGUF", "Model-Q4_K_M.gguf", &repo)
+            .unwrap_err();
         assert!(err.contains("checksum"), "{err}");
         assert!(!models.join("Model-Q4_K_M.gguf").exists());
         assert!(!models.join("Model-Q4_K_M.gguf.part").exists());

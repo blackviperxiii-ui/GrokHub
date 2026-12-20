@@ -295,10 +295,7 @@ static BRIDGE_HOST: Mutex<Option<(Client, BridgeStatus)>> = Mutex::new(None);
 
 /// Stop the Matter bridge sidecar if running so it does not outlive the shell.
 pub fn stop_bridge() {
-    let host = BRIDGE_HOST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let host = BRIDGE_HOST.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((mut client, _)) = host {
         let _ = client.bridge_stop();
     }

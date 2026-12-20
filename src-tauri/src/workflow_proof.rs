@@ -41,13 +41,12 @@ pub fn evidence_image(config_dir: &Path, id: &str, path: &str) -> Result<String,
         return Err("That file is not proof on this card.".into());
     }
     use std::io::Read as _;
-    let sym_meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("The screenshot won't open: {e}"))?;
+    let sym_meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
     if !sym_meta.file_type().is_file() {
         return Err("That proof is not a regular file.".into());
     }
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("The screenshot won't open: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("The screenshot won't open: {e}"))?;

@@ -25,11 +25,7 @@ fn scratch(tag: &str) -> PathBuf {
 #[test]
 fn read_missing_file_sets_not_found_kind() {
     let ws = scratch("read-miss");
-    let out = super::read_file::run(
-        &ws,
-        None,
-        &json!({"target_file": "no-such-file.txt"}),
-    );
+    let out = super::read_file::run(&ws, None, &json!({"target_file": "no-such-file.txt"}));
     assert!(out.failed, "{}", out.text);
     assert_eq!(out.error_kind, Some(ToolErrorKind::NotFound));
     assert!(
@@ -62,11 +58,7 @@ fn search_replace_stale_edit_sets_stale_kind() {
     let ws = scratch("edit-stale");
     let path = ws.join("note.txt");
     std::fs::write(&path, "one\n").unwrap();
-    let _ = super::read_file::run(
-        &ws,
-        Some("chat-kind"),
-        &json!({"target_file": "note.txt"}),
-    );
+    let _ = super::read_file::run(&ws, Some("chat-kind"), &json!({"target_file": "note.txt"}));
     std::fs::write(&path, "two\n").unwrap();
     let out = super::search_replace::run(
         &ws,
@@ -79,11 +71,7 @@ fn search_replace_stale_edit_sets_stale_kind() {
     );
     assert!(out.failed, "{}", out.text);
     assert_eq!(out.error_kind, Some(ToolErrorKind::StaleOrConflict));
-    assert!(
-        out.text.starts_with("[stale_or_conflict] "),
-        "{}",
-        out.text
-    );
+    assert!(out.text.starts_with("[stale_or_conflict] "), "{}", out.text);
 }
 
 #[test]

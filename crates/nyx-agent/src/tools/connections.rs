@@ -151,12 +151,10 @@ pub(crate) fn modify_with(args: &Value, ask: &mut dyn FnMut(&str) -> Option<Stri
             cur.get("url").and_then(Value::as_str),
             merged.get("url").and_then(Value::as_str),
         ) {
-            (Some(old_url), Some(new_url)) => {
-                match (http_origin(old_url), http_origin(new_url)) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => true,
-                }
-            }
+            (Some(old_url), Some(new_url)) => match (http_origin(old_url), http_origin(new_url)) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            },
             _ => false,
         };
         if cur.contains_key("tokenRef")
@@ -208,7 +206,10 @@ fn http_origin(raw: &str) -> Option<(String, String, u16)> {
         let port = p.parse::<u16>().ok()?;
         (h.trim_end_matches('.').to_ascii_lowercase(), port)
     } else {
-        (authority.trim_end_matches('.').to_ascii_lowercase(), default_port)
+        (
+            authority.trim_end_matches('.').to_ascii_lowercase(),
+            default_port,
+        )
     };
     if host.is_empty() {
         return None;
@@ -2443,7 +2444,11 @@ mod tests {
             &mut ask,
         );
         assert!(diff_origin.failed, "{}", diff_origin.text);
-        assert!(diff_origin.text.contains("needs_token"), "{}", diff_origin.text);
+        assert!(
+            diff_origin.text.contains("needs_token"),
+            "{}",
+            diff_origin.text
+        );
 
         let switch_cmd = modify_with(
             &serde_json::json!({

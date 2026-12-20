@@ -263,9 +263,7 @@ pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option
             &dir.join("tailscale-key.pem"),
             cert.key_pem.as_bytes(),
         )
-        .and_then(|()| {
-            write_atomic_file(&dir.join("tailscale-cert.pem"), cert.cert_pem.as_bytes())
-        })
+        .and_then(|()| write_atomic_file(&dir.join("tailscale-cert.pem"), cert.cert_pem.as_bytes()))
         .and_then(|()| write_atomic_file(&dir.join("tailscale-host"), dns_name.as_bytes()));
         return Some(cert);
     }

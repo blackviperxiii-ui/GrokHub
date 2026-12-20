@@ -574,8 +574,6 @@ pub fn forget(
 /// Delete message… with no message named.
 pub const NO_MESSAGE: &str = "Pick the message to delete.";
 
-/// The project row whose folder is `cwd`, if the list has one.
-
 /// The sidebar's folders and projects from `{config}/projects.json`, in file
 /// order; the page builds the tree from `parent`.
 pub fn project_nodes(config_dir: &Path) -> Result<Vec<ProjectNode>, String> {

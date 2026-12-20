@@ -6,7 +6,9 @@ use crate::{browser_attach, channels, off_main, ShellState};
 
 /// Connectors → Phone and chat apps.
 #[tauri::command]
-pub(crate) async fn get_channels(state: State<'_, ShellState>) -> Result<channels::ChannelsView, String> {
+pub(crate) async fn get_channels(
+    state: State<'_, ShellState>,
+) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
     off_main(move || channels::view(&dir, &nyx_agent::channels_net::os_keychain(), None)).await
 }
@@ -71,7 +73,8 @@ pub(crate) async fn approve_channel_code(
     code: String,
 ) -> Result<channels::ChannelsView, String> {
     let dir = state.config_dir.clone();
-    off_main(move || channels::approve(&dir, &nyx_agent::channels_net::os_keychain(), &code)).await?
+    off_main(move || channels::approve(&dir, &nyx_agent::channels_net::os_keychain(), &code))
+        .await?
 }
 
 /// A signed webhook with a fresh secret, shown in this answer only.

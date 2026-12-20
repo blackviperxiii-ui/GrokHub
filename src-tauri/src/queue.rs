@@ -535,7 +535,9 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
                 .map(|record| &record.state);
             Todo {
                 state: todo_state(&todo.status, owner, waiting, working, needs_you),
-                owner: owner.map(|row| row.id.clone()).or_else(|| todo.worker.clone()),
+                owner: owner
+                    .map(|row| row.id.clone())
+                    .or_else(|| todo.worker.clone()),
                 id: todo.id,
                 content: todo.content,
                 status: todo.status,

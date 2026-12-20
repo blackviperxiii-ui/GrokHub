@@ -160,9 +160,9 @@ impl Gateway {
                     self.resume_url = d["resume_gateway_url"]
                         .as_str()
                         .filter(|u| {
-                            if u.chars()
-                                .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '#')
-                            {
+                            if u.chars().any(|c| {
+                                c.is_control() || c.is_whitespace() || c == '\\' || c == '#'
+                            }) {
                                 return false;
                             }
                             u.strip_prefix("wss://").is_some_and(|rest| {
