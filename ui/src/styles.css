@@ -3181,7 +3181,8 @@ button.md-copy {
   gap: 8px;
 }
 
-.chat-media-result {
+.chat-media-result,
+.chat-tool-media {
   flex-basis: 100%;
   display: flex;
   flex-direction: column;
