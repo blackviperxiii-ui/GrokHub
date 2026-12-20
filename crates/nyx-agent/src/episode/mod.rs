@@ -40,8 +40,8 @@ pub use kernel::{
     EPISODE_RULES, FANOUT_CAPPED, MERGE_NOT_HERE, VERIFY_REJECT,
 };
 pub use verify::{
-    parse_verdict, verify_call, verify_call_at, verify_gate, Observation, Verdict,
-    CHECKER_UNAVAILABLE, ESCALATED_CLASS, JUDGE_SYSTEM, OBSERVATION_CAP, VERIFY_FORMAT,
+    goal_with_how_to_check, parse_verdict, verify_call, verify_call_at, verify_gate, Observation,
+    Verdict, CHECKER_UNAVAILABLE, ESCALATED_CLASS, JUDGE_SYSTEM, OBSERVATION_CAP, VERIFY_FORMAT,
 };
 pub use view::{
     clip_bytes, zoom_schema, EpisodeView, FoldDone, Folder, ViewNode, FOLD_CAP_BYTES, FOLD_SYSTEM,
@@ -344,3 +344,5 @@ impl Episode {
 mod cite_kernel_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verification_kernel_tests;
