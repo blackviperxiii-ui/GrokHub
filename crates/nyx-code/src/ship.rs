@@ -622,6 +622,9 @@ fn pr_of(dir: &Path, branch: &str, pinned: bool) -> Pr {
     if nyx_core::offline::refuse().is_err() {
         return Pr::Unknown;
     }
+    if pinned && refuse_untrusted(dir).is_err() {
+        return Pr::Unknown;
+    }
     let Ok(out) = gh(dir, &pr_view_args(branch), pinned).output() else {
         return Pr::Unknown;
     };
@@ -676,18 +679,44 @@ fn made_path(config_dir: &Path) -> PathBuf {
 }
 
 fn load_made(config_dir: &Path) -> MadeStore {
-    std::fs::read_to_string(made_path(config_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let path = made_path(config_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return MadeStore::default();
+    };
+    match serde_json::from_str(&raw) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("ship branches store parse failed for {}: {err}", path.display());
+            MadeStore::default()
+        }
+    }
+}
+
+fn load_made_checked(config_dir: &Path) -> Result<MadeStore, String> {
+    let path = made_path(config_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(MadeStore::default()),
+        Err(err) => return Err(err.to_string()),
+    };
+    serde_json::from_str(&raw).map_err(|err| format!("corrupt {}: {err}", path.display()))
 }
 
 fn save_made(config_dir: &Path, store: &MadeStore) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{BRANCHES_FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, made_path(config_dir)).map_err(|e| e.to_string())
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{BRANCHES_FILE}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, raw) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, made_path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// This branch was made by the Code tab in this repo. A branch made by hand never counts.
@@ -862,6 +891,12 @@ fn plan_on(
         out.blocked = Some(NOT_A_COMMIT.into());
         return out;
     }
+    if sha.is_some() {
+        if let Err(msg) = refuse_untrusted(dir) {
+            out.blocked = Some(msg);
+            return out;
+        }
+    }
     let ctx = match context(dir, config_dir, &probe, sha.is_some()) {
         Ok(ctx) => ctx,
         Err(b) => {
@@ -981,6 +1016,9 @@ fn ship_on(
     probe: Probe,
 ) -> Result<Shipped, String> {
     let pinned = sha.is_some();
+    if pinned {
+        refuse_untrusted(dir)?;
+    }
     let ctx = context(dir, config_dir, &probe, pinned)
         .map_err(|b| b.message(&current_branch(dir).unwrap_or_default()))?;
     let f = &ctx.facts;
@@ -1090,7 +1128,7 @@ pub fn new_branch(
         return Err(clean_output(out.trim()));
     }
     let key = key_of(dir);
-    let mut store = load_made(config_dir);
+    let mut store = load_made_checked(config_dir)?;
     store
         .entries
         .retain(|m| !(m.repo_key == key && m.branch == name));

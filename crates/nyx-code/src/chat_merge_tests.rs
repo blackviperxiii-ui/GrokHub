@@ -233,3 +233,11 @@ fn a_switch_that_may_fail_keeps_main_guarded() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dash_switch_and_repo_override_are_treated_as_unknown() {
+    let dir = repo("dash-override", "feature-x");
+    assert!(decide(&dir, &cfg(), "git checkout - && git merge beta").is_some());
+    assert!(decide(&dir, &cfg(), "git --git-dir=other/.git merge beta").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

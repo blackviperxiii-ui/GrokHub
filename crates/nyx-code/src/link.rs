@@ -32,7 +32,8 @@ pub fn looks_like_remote(url: &str) -> bool {
 
 /// Repo folder name from a remote URL (`owner/name` → `name`).
 pub fn repo_name_from_url(url: &str) -> Option<String> {
-    let u = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let u = url.trim().trim_end_matches('/');
+    let u = u.strip_suffix(".git").unwrap_or(u);
     let last = u.rsplit(['/', ':']).next()?.trim();
     if last.is_empty() || last.contains(' ') {
         return None;
@@ -202,7 +203,7 @@ pub fn checkout_preferred(dir: &Path, branch: &str) -> Option<String> {
         return None;
     }
     if ref_exists(dir, &format!("refs/heads/{branch}")) {
-        return if git_ok(dir, &["checkout", "--", branch]) || git_ok(dir, &["checkout", branch]) {
+        return if git_ok(dir, &["switch", branch]) || git_ok(dir, &["checkout", branch, "--"]) {
             None
         } else {
             Some(format!(
@@ -682,5 +683,21 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover staging: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repo_name_from_url_preserves_trailing_g_i_t_chars() {
+        assert_eq!(
+            repo_name_from_url("https://github.com/org/my-kit"),
+            Some("my-kit".into())
+        );
+        assert_eq!(
+            repo_name_from_url("https://github.com/org/my-kit.git"),
+            Some("my-kit".into())
+        );
+        assert_eq!(
+            repo_name_from_url("https://github.com/org/big-tag.git/"),
+            Some("big-tag".into())
+        );
     }
 }

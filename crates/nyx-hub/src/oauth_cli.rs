@@ -38,7 +38,7 @@ pub fn run(
     if let Some(u) = &started.verification_uri_complete {
         let _ = writeln!(out, "{u}");
     }
-    let mut interval = started.interval.max(1);
+    let mut interval = started.interval.clamp(1, 3600);
     let mut told: Option<String> = None;
     let mut refusals = 0;
     let lasts = Duration::from_secs(started.expires_in);
@@ -51,10 +51,10 @@ pub fn run(
         wait(pause);
         let asked = Instant::now();
         let got = flow.ask(store);
-        spent += pause + asked.elapsed();
+        spent = spent.saturating_add(pause).saturating_add(asked.elapsed());
         match got {
             Ok(Poll::Pending { interval: next }) => {
-                interval = next.max(1);
+                interval = next.clamp(1, 3600);
                 refusals = 0;
             }
             Ok(Poll::Ready { signed_in }) => {
@@ -355,6 +355,36 @@ mod tests {
             Ok(Some("at-1".to_string()))
         );
         assert!(!out.contains("at-1"), "a token must never be printed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamps_extreme_poll_interval_without_overflow() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("hub-oauth-clamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = nyx_agent::perm::ConfigGuard::set(&dir);
+        let start = r#"{"device_code":"dc-1","user_code":"WXYZ-1234","verification_uri":"https://accounts.x.ai/device","interval":18446744073709551615,"expires_in":100}"#;
+        let base = mock(vec![
+            ("/device", 200, start),
+            ("/token", 200, TOKENS),
+            ("/userinfo", 200, USERINFO),
+        ]);
+        // SAFETY: held under ENV lock; mock thread does not read env.
+        unsafe { std::env::set_var(nyx_agent::xai_keychain::TEST_URL_ENV, &base) };
+        let store = Mem::default();
+        let waits = Mutex::new(Vec::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            &store,
+            &|d| waits.lock().unwrap().push(d.as_secs()),
+            &mut out,
+            &mut err,
+        );
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(nyx_agent::xai_keychain::TEST_URL_ENV) };
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(*waits.lock().unwrap(), vec![3600]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

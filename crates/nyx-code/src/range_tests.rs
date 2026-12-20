@@ -232,3 +232,17 @@ fn undo_and_keep_touch_one_file_never_a_folder_and_delete_nothing_on_a_bad_mark(
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn corrupt_marks_json_is_preserved_and_refuses_overwrite() {
+    let Some((root, dir)) = fixture("corrupt-marks") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = marks_path(&config);
+    std::fs::write(&file, "{not json").unwrap();
+    assert!(save_mark(&config, &dir, "1".repeat(40)).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+    let _ = std::fs::remove_dir_all(root);
+}

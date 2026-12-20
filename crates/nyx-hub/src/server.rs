@@ -144,6 +144,7 @@ pub fn serve_with_dir(
         compute,
         os_sync_backend(),
         amr_store,
+        Some(config_dir.to_path_buf()),
     );
     drop(front);
     Ok(())
@@ -190,6 +191,7 @@ pub fn serve_background_compute(
         Some(compute),
         test_sync_backend(),
         None,
+        None,
     )
 }
 
@@ -222,6 +224,7 @@ pub fn serve_background_tls_with_sync(
         None,
         sync_keys,
         amr_store.map(|s| Arc::new(Mutex::new(s))),
+        None,
     )
 }
 
@@ -259,6 +262,7 @@ pub fn serve_lan_with_dir(
         compute,
         os_sync_backend(),
         amr_store,
+        Some(config_dir.to_path_buf()),
     )?
     .0)
 }
@@ -324,6 +328,7 @@ pub fn serve_lan_stoppable_with_dir(
     let fp_for_loop = fp.clone();
     let compute = Some(os_door(config_dir));
     let amr_store = Some(os_amr_store(config_dir));
+    let cfg_dir = Some(config_dir.to_path_buf());
     std::thread::spawn(move || {
         accept_loop(
             state,
@@ -333,6 +338,7 @@ pub fn serve_lan_stoppable_with_dir(
             compute,
             os_sync_backend(),
             amr_store,
+            cfg_dir,
         );
     });
     Ok(ServerHandle {
@@ -353,6 +359,7 @@ fn serve_bind_with(
     compute: Option<Arc<dyn ComputeDoor>>,
     sync_keys: SyncKeyBackend,
     amr_store: SyncAmrStore,
+    config_dir: Option<std::path::PathBuf>,
 ) -> Result<(u16, String), String> {
     let server = Server::http(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let inner = server
@@ -373,6 +380,7 @@ fn serve_bind_with(
             compute,
             sync_keys,
             amr_store,
+            config_dir,
         );
     });
     Ok((bound, fp))
@@ -386,9 +394,11 @@ fn accept_loop(
     compute: Option<Arc<dyn ComputeDoor>>,
     sync_keys: SyncKeyBackend,
     amr_store: SyncAmrStore,
+    config_dir: Option<std::path::PathBuf>,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let cert_fingerprint = cert_fingerprint.map(Arc::<str>::from);
+    let config_dir = config_dir.map(Arc::new);
     for req in server.incoming_requests() {
         let Some(slot) = InFlight::enter(&in_flight, MAX_IN_FLIGHT) else {
             let _ = send_json(
@@ -404,6 +414,7 @@ fn accept_loop(
         let compute = compute.clone();
         let sync_keys = sync_keys.clone();
         let amr_store = amr_store.clone();
+        let cfg_dir = config_dir.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let _ = handle(
@@ -413,6 +424,7 @@ fn accept_loop(
                 compute.as_deref(),
                 &sync_keys,
                 amr_store.as_ref(),
+                cfg_dir.as_deref().map(std::path::PathBuf::as_path),
                 req,
             );
         });
@@ -453,6 +465,7 @@ fn handle(
     compute: Option<&dyn ComputeDoor>,
     sync_keys: &SyncKeyBackend,
     amr_store: Option<&Arc<Mutex<AmrStore>>>,
+    config_dir: Option<&Path>,
     mut req: Request,
 ) -> Result<(), ()> {
     let method = req.method().clone();
@@ -495,6 +508,10 @@ fn handle(
             None
         };
         let mut st = lock(state);
+        let prev_id = pair.device_id.trim();
+        let prev_peer = st.peers.iter().find(|p| p.id == prev_id).cloned();
+        let prev_fleet = st.fleet.iter().find(|c| c.id == prev_id).cloned();
+        let existed = prev_peer.is_some();
         let device_name = pair.device_name.as_deref().unwrap_or("Computer");
         let result = st.pair_with_key(
             &pair.code,
@@ -511,15 +528,34 @@ fn handle(
                 let server_pk_hex = eph.public_key_hex();
                 match eph.agree(&peer_pk, &pair.code, &peer.id, &hub_id, false) {
                     Ok(root_key) => {
-                        let key_id = root_key.key_id();
                         if let Some(stored) = st.peers.iter_mut().find(|p| p.id == peer.id) {
-                            stored.sync_key_id = Some(key_id);
+                            stored.sync_key_id = Some(root_key.key_id());
                             stored.sync_epoch = sync_epoch;
                         }
                         Ok(Some((server_pk_hex, root_key)))
                     }
                     Err(_) => {
-                        let _ = st.remove_peer_without_rotating(&peer.id);
+                        match prev_peer {
+                            Some(old) => {
+                                if let Some(slot) = st.peers.iter_mut().find(|p| p.id == peer.id) {
+                                    *slot = old;
+                                } else {
+                                    st.peers.push(old);
+                                }
+                                if let Some(old_c) = prev_fleet {
+                                    if let Some(slot) =
+                                        st.fleet.iter_mut().find(|c| c.id == peer.id)
+                                    {
+                                        *slot = old_c;
+                                    } else {
+                                        st.fleet.push(old_c);
+                                    }
+                                }
+                            }
+                            None => {
+                                let _ = st.remove_peer_without_rotating(&peer.id);
+                            }
+                        }
                         Err((400u16, "Invalid sync key exchange.".to_string()))
                     }
                 }
@@ -534,7 +570,12 @@ fn handle(
                     &peer.id,
                     Some(&root_key),
                 ) {
-                    let _ = lock(state).remove_peer_without_rotating(&peer.id);
+                    let mut st = lock(state);
+                    if existed {
+                        let _ = st.unpair_peer(&peer.id);
+                    } else {
+                        let _ = st.remove_peer_without_rotating(&peer.id);
+                    }
                     return send_json(req, 500, json!({ "ok": false, "error": why }));
                 }
                 Some(server_pk_hex)
@@ -604,7 +645,7 @@ fn handle(
     if method == Method::Post
         && let Some(name) = path.strip_prefix("/v1/hook/")
     {
-        return hook(req, name);
+        return hook(req, name, config_dir);
     }
 
     let token = bearer(&req);
@@ -1139,7 +1180,7 @@ fn header(req: &Request, name: &'static str) -> String {
 /// `POST /v1/hook/<name>`: an inbound webhook the user set up. It must be
 /// signed (`X-Webhook-Signature: sha256=<hex>` over `"{X-Webhook-Timestamp}.{body}"`),
 /// pass its filters, and is then queued for the app. A web page can't send one.
-fn hook(mut req: Request, name: &str) -> Result<(), ()> {
+fn hook(mut req: Request, name: &str, config_dir: Option<&Path>) -> Result<(), ()> {
     use nyx_core::msg_channels::{self as mc, Received};
     if from_web_page(&req) {
         return send_json(
@@ -1157,8 +1198,9 @@ fn hook(mut req: Request, name: &str) -> Result<(), ()> {
     {
         return reject_body(req, "Couldn't read the request body.");
     }
+    let fallback = nyx_core::paths::config_dir();
     let got = mc::receive(
-        &nyx_core::paths::config_dir(),
+        config_dir.unwrap_or(&fallback),
         name,
         &header(&req, "X-Webhook-Signature"),
         &header(&req, "X-Webhook-Timestamp"),
