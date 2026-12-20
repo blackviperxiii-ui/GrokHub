@@ -433,6 +433,15 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     };
     let until = now_ms.saturating_add(ms);
     cool_until(config_dir, model, until);
+    // Privacy settings belong to the OpenRouter account: one refused `:free`
+    // model means the rest of that pool will refuse the same way.
+    if policy_refused(err) && super::providers::is_free_model(model) {
+        cool_until(
+            config_dir,
+            OPENROUTER_FREE_POOL,
+            now_ms.saturating_add(OUT_FOR_SESSION_MS),
+        );
+    }
     if matches!(rule, "handoff:credit" | "handoff:auth") {
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
@@ -492,6 +501,7 @@ pub(crate) fn cooling(config_dir: &Path, model: &str, now_ms: u64) -> bool {
     let hot = |key: &str| m.get(key).is_some_and(|until| now_ms < *until);
     hot(model)
         || (!model.ends_with(":free") && account_key(model).is_some_and(|account| hot(&account)))
+        || (super::providers::is_free_model(model) && hot(OPENROUTER_FREE_POOL))
         || (!model.contains('/') && !super::local::is_local(model) && hot("xai/*"))
 }
 
@@ -1858,7 +1868,73 @@ pub(crate) fn provider_fallible(err: &ClientError) -> bool {
     ) || matches!(err, ClientError::Transport(m) if !nyx_core::offline::is_refusal(m))
         // OpenRouter's own account settings left this model no endpoint: the
         // next route can take the turn, so the raw notice never ends a chat.
-        || matches!(err, ClientError::Protocol(m) if m == super::providers::POLICY_REFUSED)
+        || policy_refused(err)
+}
+
+/// OpenRouter refused this model under the account's privacy settings.
+pub(crate) fn policy_refused(err: &ClientError) -> bool {
+    matches!(err, ClientError::Protocol(m) if m == super::providers::POLICY_REFUSED)
+}
+
+/// Cooling key for every OpenRouter `:free` model. A privacy refusal is the
+/// account's, so the rest of that pool fails the same way.
+const OPENROUTER_FREE_POOL: &str = "openrouter:free";
+
+/// The pool a failover hop stays inside: OpenRouter `:free`, one paid
+/// provider, xAI, or this computer.
+pub(crate) fn failover_pool(model: &str) -> String {
+    if super::local::is_local(model) {
+        "local".into()
+    } else if super::providers::is_free_model(model) {
+        OPENROUTER_FREE_POOL.into()
+    } else if let Some((provider, _)) = split_provider_model(model) {
+        provider.to_ascii_lowercase()
+    } else {
+        "xai".into()
+    }
+}
+
+/// Leave this failing pool now: a `:free` privacy refusal (the rest of the
+/// pool shares the account settings), or two hops already spent on
+/// `handoff:error` / `handoff:limit` / `handoff:free_cap` inside it.
+pub(crate) fn leave_failing_pool(err: &ClientError, model: &str, same_pool_tries: usize) -> bool {
+    if policy_refused(err) && super::providers::is_free_model(model) {
+        return true;
+    }
+    matches!(
+        super::handoff::stop_rule(err),
+        "handoff:error" | "handoff:limit" | "handoff:free_cap"
+    ) && same_pool_tries >= 2
+}
+
+/// How many models in `tried` share `model`'s failover pool.
+pub(crate) fn same_pool_tries(tried: &[String], model: &str) -> usize {
+    let pool = failover_pool(model);
+    tried.iter().filter(|m| failover_pool(m) == pool).count()
+}
+
+/// Retry pick that ignores added providers, so a hop leaving OpenRouter
+/// `:free` can land on xAI when light chat would otherwise stay in that pool.
+pub(crate) fn decide_retry_off_providers(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+) -> Decision {
+    let mut off = *call;
+    off.providers = false;
+    decide_retry(config_dir, &off, now_ms)
+}
+
+/// Same as [`decide_retry_off_providers`] for the non-stream path, which
+/// re-picks with [`decide`].
+pub(crate) fn decide_off_providers(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+) -> Decision {
+    let mut off = *call;
+    off.providers = false;
+    decide(config_dir, &off, now_ms)
 }
 
 /// The provider model you set up that takes a turn xAI couldn't: its key and a
@@ -3018,9 +3094,10 @@ pub fn stream_routed(
                         _ => {}
                     }
                 }
+                let shown_empty = reply.shown().trim().is_empty();
                 let retryable = attempt < 4
                     && allow_cross_provider_failover
-                    && !streamed
+                    && (!streamed || (policy_refused(&err) && shown_empty))
                     && !matches!(err, ClientError::Cancelled)
                     && if active_on_provider {
                         provider_fallible(&err)
@@ -3056,12 +3133,17 @@ pub fn stream_routed(
                 } else {
                     nyx_core::adult_guard::Dest::Xai
                 };
+                let leave_pool =
+                    leave_failing_pool(&err, &active_model, same_pool_tries(&tried, &active_model));
+                let stays_in_pool =
+                    |m: &str| leave_pool && failover_pool(m) == failover_pool(&active_model);
                 let dec_ok = !next_dec.paused()
                     && !user_bench.matches_model(&cand_model)
                     && cand_model != active_model
                     && (cand_local || !tried.contains(&cand_model))
-                    && (cand_local || !super::adult::to_local(&sent.input, cand_dest));
-                let next = if dec_ok {
+                    && (cand_local || !super::adult::to_local(&sent.input, cand_dest))
+                    && (cand_local || !stays_in_pool(&cand_model));
+                let mut next = if dec_ok {
                     let cand_effort = next_dec.send_effort(req.effort.as_deref());
                     Some((
                         cand_model,
@@ -3070,13 +3152,52 @@ pub fn stream_routed(
                         cand_provider,
                         Some(next_dec),
                     ))
-                } else if let Some(stand_in) = outage_stand_in(&dir, &call, retry_now).filter(|m| {
-                    !tried.contains(m)
-                        && !user_bench.matches_model(m)
-                        && !super::adult::to_local(&sent.input, super::providers::dest(&dir, m))
-                }) {
-                    Some((stand_in, active_effort.clone(), false, true, None))
-                } else if !user_bench.blocks_local()
+                } else {
+                    None
+                };
+                if next.is_none() && leave_pool {
+                    let off = decide_retry_off_providers(&dir, &call, retry_now);
+                    let off_model = off.send_model(&req.model);
+                    let off_local = off.on_device();
+                    let off_provider = off.on_provider() && !off_local;
+                    let off_dest = if off_local {
+                        nyx_core::adult_guard::Dest::Local
+                    } else if off_provider {
+                        super::providers::dest(&dir, &off_model)
+                    } else {
+                        nyx_core::adult_guard::Dest::Xai
+                    };
+                    let off_ok = !off.paused()
+                        && !user_bench.matches_model(&off_model)
+                        && off_model != active_model
+                        && (off_local || !tried.contains(&off_model))
+                        && (off_local || !super::adult::to_local(&sent.input, off_dest))
+                        && (off_local || !stays_in_pool(&off_model));
+                    if off_ok {
+                        next = Some((
+                            off_model,
+                            off.send_effort(req.effort.as_deref()),
+                            off_local,
+                            off_provider,
+                            Some(off),
+                        ));
+                    }
+                }
+                if next.is_none() {
+                    next = outage_stand_in(&dir, &call, retry_now)
+                        .filter(|m| {
+                            !tried.contains(m)
+                                && !user_bench.matches_model(m)
+                                && !stays_in_pool(m)
+                                && !super::adult::to_local(
+                                    &sent.input,
+                                    super::providers::dest(&dir, m),
+                                )
+                        })
+                        .map(|stand_in| (stand_in, active_effort.clone(), false, true, None));
+                }
+                if next.is_none()
+                    && !user_bench.blocks_local()
                     && !(super::auto_route::is_active(code_local_only)
                         && super::gaming::is_active())
                     && super::local::available()
@@ -3100,16 +3221,14 @@ pub fn stream_routed(
                         });
                         break;
                     }
-                    Some((
+                    next = Some((
                         super::local::live_tier().to_string(),
                         sent.effort.clone(),
                         true,
                         false,
                         None,
-                    ))
-                } else {
-                    None
-                };
+                    ));
+                }
                 let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
                     next
                 else {

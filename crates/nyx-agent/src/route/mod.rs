@@ -492,12 +492,21 @@ pub fn call_model(
                 } else {
                     nyx_core::adult_guard::Dest::Xai
                 };
+                let leave_pool = live::leave_failing_pool(
+                    &err,
+                    &sent.model,
+                    live::same_pool_tries(&tried, &sent.model),
+                );
+                let stays_in_pool = |m: &str| {
+                    leave_pool && live::failover_pool(m) == live::failover_pool(&sent.model)
+                };
                 let next_ok = !next.paused()
                     && !bench.matches_model(&next_model)
                     && next_model != sent.model
                     && (next_local
                         || (!tried.contains(&next_model)
-                            && !adult::to_local(&sent.input, next_dest)));
+                            && !adult::to_local(&sent.input, next_dest)
+                            && !stays_in_pool(&next_model)));
                 if next_ok {
                     handoff::log_switch(session_key, &sent.model, &next_model, &err);
                     sent.model = next_model;
@@ -509,9 +518,39 @@ pub fn call_model(
                     short_retried = false;
                     continue;
                 }
-                if !on_provider
-                    && let Some(stand_in) = live::outage_stand_in(&dir, &rc, retry_now)
-                        .filter(|m| !tried.contains(m) && !bench.matches_model(m))
+                if leave_pool {
+                    let off = live::decide_off_providers(&dir, &rc, retry_now);
+                    let off_model = off.send_model(&call.model);
+                    let off_local = off.on_device();
+                    let off_provider = off.on_provider() && !off_local;
+                    let off_dest = if off_local {
+                        nyx_core::adult_guard::Dest::Local
+                    } else if off_provider {
+                        providers::dest(&dir, &off_model)
+                    } else {
+                        nyx_core::adult_guard::Dest::Xai
+                    };
+                    let off_ok = !off.paused()
+                        && !bench.matches_model(&off_model)
+                        && off_model != sent.model
+                        && (off_local
+                            || (!tried.contains(&off_model)
+                                && !adult::to_local(&sent.input, off_dest)
+                                && !stays_in_pool(&off_model)));
+                    if off_ok {
+                        handoff::log_switch(session_key, &sent.model, &off_model, &err);
+                        sent.model = off_model;
+                        sent.effort = off.send_effort(call.effort.as_deref());
+                        on_device = off_local;
+                        on_provider = off_provider;
+                        active_provider = off.route.provider.clone();
+                        active_decision = off;
+                        short_retried = false;
+                        continue;
+                    }
+                }
+                if let Some(stand_in) = live::outage_stand_in(&dir, &rc, retry_now)
+                    .filter(|m| !tried.contains(m) && !bench.matches_model(m) && !stays_in_pool(m))
                 {
                     let stand_dest = providers::dest(&dir, &stand_in);
                     if !adult::to_local(&sent.input, stand_dest) {
