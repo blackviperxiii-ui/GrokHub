@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   addChannelWebhook,
   allowEmailSender,
@@ -19,7 +19,7 @@ import {
   type StartQr,
 } from "./channelsApi";
 import { PRODUCT_NAME } from "./brand";
-import { StatusLine, useNote } from "./ui";
+import { ConfirmRow, StatusLine, useNote } from "./ui";
 
 export const CHANNELS_NOTE = `Message ${PRODUCT_NAME} from your phone through a bot you made. Anyone else who messages the bot gets a pairing code and nothing more, until you enter that code here.`;
 
@@ -33,6 +33,15 @@ export const EMAIL_NOTE =
 
 export const SIGNAL_QR_NOTE =
   "In Signal on your phone, open Settings, then Linked devices, tap the plus and scan this. Waiting for your phone for up to three minutes.";
+
+export const LOAD_FAILED = "Couldn't load your phone and chat apps.";
+
+export const DISCONNECT_CHANNEL_DETAIL = "Its saved token is deleted and it stops listening for messages.";
+
+export const REMOVE_WEBHOOK_DETAIL = "Its secret stops working, so the service that sends to it can't trigger anything.";
+
+/** The one destructive step waiting on a yes, if any. */
+type Confirming = { kind: "disconnect"; channel: ChannelKind } | { kind: "webhook"; name: string } | null;
 
 function statusOf(ch: ChannelState): string {
   if (!ch.live) return "Coming next";
@@ -53,12 +62,43 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   const [signalQr, setSignalQr] = useState<LinkQr | null>(null);
   const [busy, setBusy] = useState(false);
   const [developerOpen, setDeveloperOpen] = useState(false);
+  // The first load shows nothing (the web app has no channels); a failed one says so.
+  const [loadIssue, setLoadIssue] = useState<"failed" | "retrying" | null>(null);
+  const [confirming, setConfirming] = useState<Confirming>(null);
   const sectionRef = useRef<HTMLElement>(null);
-  const { note, ok, fail } = useNote();
+  // Signal linking waits up to three minutes; no state lands after the page is gone.
+  const mounted = useRef(true);
+  const { note, ok, fail, clear } = useNote();
 
   useEffect(() => {
-    getChannels().then(setShown, () => setShown(null));
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
   }, []);
+
+  const fetchChannels = useCallback(() => {
+    getChannels().then(
+      (next) => {
+        if (!mounted.current) return;
+        setShown(next);
+        setLoadIssue(null);
+      },
+      (err: unknown) => {
+        if (!mounted.current) return;
+        setLoadIssue("failed");
+        fail(err);
+      },
+    );
+  }, [fail]);
+
+  useEffect(fetchChannels, [fetchChannels]);
+
+  function retry() {
+    setLoadIssue("retrying");
+    clear();
+    fetchChannels();
+  }
 
   useEffect(() => {
     if (!focusTrigger || !shown) return;
@@ -66,7 +106,26 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     sectionRef.current?.focus({ preventScroll: true });
   }, [focusTrigger, shown]);
 
-  if (!shown) return null;
+  if (!shown) {
+    // Still loading, or the web app (null): nothing to show. A failed load says so.
+    if (!loadIssue) return null;
+    return (
+      <section id="channels" className="channels" aria-label="Phone and chat apps">
+        <h2>Phone and chat apps</h2>
+        <p className="note">{CHANNELS_NOTE}</p>
+        {loadIssue === "retrying" ? (
+          <p className="empty">Loading your phone and chat apps…</p>
+        ) : (
+          <p className="status status--error" role="status">
+            {LOAD_FAILED} {note?.text}
+          </p>
+        )}
+        <button type="button" className="quiet" disabled={loadIssue === "retrying"} onClick={retry}>
+          Try again
+        </button>
+      </section>
+    );
+  }
   // Names come from the shell's channel table, so a new kind needs no code here.
   const names = new Map(shown.channels.map((ch) => [ch.kind, ch.name]));
   const nameOf = (kind: ChannelKind) => names.get(kind) ?? kind;
@@ -75,16 +134,16 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     setBusy(true);
     try {
       const next = await step();
-      if (!next) return false;
+      if (!next || !mounted.current) return false;
       setShown(next);
       setSecret(next.newSecret);
       ok(next.status);
       return true;
     } catch (err) {
-      fail(err);
+      if (mounted.current) fail(err);
       return false;
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   }
 
@@ -107,13 +166,15 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     try {
       shownQr = await signalLinkStart(number);
     } catch (err) {
-      fail(err);
+      if (mounted.current) fail(err);
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
-    if (!shownQr) return;
+    if (!shownQr || !mounted.current) return;
     setSignalQr(shownQr);
-    if (await act(() => signalLinkFinish())) setTokens((t) => ({ ...t, signal: "" }));
+    const linked = await act(() => signalLinkFinish());
+    if (!mounted.current) return;
+    if (linked) setTokens((t) => ({ ...t, signal: "" }));
     setSignalQr(null);
   }
 
@@ -178,24 +239,36 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
         {ch.problem && <div className="card-health">{ch.problem}</div>}
         {!ch.live ? null : ch.connected ? (
           <>
-            <div className="card-buttons">
-              {ch.kind === "telegram" && (
-                <button type="button" disabled={busy} onClick={() => void showQr()}>
-                  {qr ? "Show a new QR code" : "Pair a phone with a QR code"}
-                </button>
-              )}
-              <button
-                type="button"
-                className="quiet danger"
-                disabled={busy}
-                onClick={() => {
+            {confirming?.kind === "disconnect" && confirming.channel === ch.kind ? (
+              <ConfirmRow
+                question={`Disconnect ${ch.name}?`}
+                detail={DISCONNECT_CHANNEL_DETAIL}
+                action="Disconnect"
+                busy={busy}
+                onConfirm={() => {
+                  setConfirming(null);
                   setQr(null);
                   void act(() => disconnectChannel(ch.kind));
                 }}
-              >
-                Disconnect
-              </button>
-            </div>
+                onCancel={() => setConfirming(null)}
+              />
+            ) : (
+              <div className="card-buttons">
+                {ch.kind === "telegram" && (
+                  <button type="button" disabled={busy} onClick={() => void showQr()}>
+                    {qr ? "Show a new QR code" : "Pair a phone with a QR code"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="quiet danger"
+                  disabled={busy}
+                  onClick={() => setConfirming({ kind: "disconnect", channel: ch.kind })}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
             {ch.kind === "email" && (
               <form className="card-buttons" onSubmit={(e) => void allowSender(e)}>
                 <label>
@@ -300,6 +373,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     >
       <h2>Phone and chat apps</h2>
       <p className="note">{CHANNELS_NOTE}</p>
+      <StatusLine note={note} />
       {telegram && (
         <ul className="rows" aria-label="Easiest: Telegram">
           {renderChannel(telegram, true)}
@@ -377,22 +451,38 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
             <p className="note">{WEBHOOKS_NOTE}</p>
             {shown.webhooks.length > 0 && (
               <ul className="rows" aria-label="Webhooks">
-                {shown.webhooks.map((h) => (
-                  <li key={h.name} className="card-buttons">
-                    <span>
-                      {h.name} <code>POST {h.path}</code>
-                    </span>
-                    <button
-                      type="button"
-                      className="quiet danger"
-                      disabled={busy}
-                      aria-label={`Remove webhook ${h.name}`}
-                      onClick={() => void act(() => removeChannelWebhook(h.name))}
-                    >
-                      Remove
-                    </button>
-                  </li>
-                ))}
+                {shown.webhooks.map((h) =>
+                  confirming?.kind === "webhook" && confirming.name === h.name ? (
+                    <li key={h.name}>
+                      <ConfirmRow
+                        question={`Remove webhook ${h.name}?`}
+                        detail={REMOVE_WEBHOOK_DETAIL}
+                        action="Remove"
+                        busy={busy}
+                        onConfirm={() => {
+                          setConfirming(null);
+                          void act(() => removeChannelWebhook(h.name));
+                        }}
+                        onCancel={() => setConfirming(null)}
+                      />
+                    </li>
+                  ) : (
+                    <li key={h.name} className="card-buttons">
+                      <span>
+                        {h.name} <code>POST {h.path}</code>
+                      </span>
+                      <button
+                        type="button"
+                        className="quiet danger"
+                        disabled={busy}
+                        aria-label={`Remove webhook ${h.name}`}
+                        onClick={() => setConfirming({ kind: "webhook", name: h.name })}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ),
+                )}
               </ul>
             )}
             {secret && (
@@ -434,7 +524,6 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
           </ul>
         </>
       )}
-      <StatusLine note={note} />
     </section>
   );
 }

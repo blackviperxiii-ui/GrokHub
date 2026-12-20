@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelKind, ChannelState, Channels as Shape, LinkQr, StartQr } from "./channelsApi";
@@ -19,7 +19,15 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./channelsApi", () => api);
 
-import { Channels, QR_NOTE, SIGNAL_QR_NOTE } from "./Channels";
+import {
+  CHANNELS_NOTE,
+  Channels,
+  DISCONNECT_CHANNEL_DETAIL,
+  LOAD_FAILED,
+  QR_NOTE,
+  REMOVE_WEBHOOK_DETAIL,
+  SIGNAL_QR_NOTE,
+} from "./Channels";
 
 const row = (kind: ChannelKind, name: string, live: boolean, setupLabel = `${name} bot token`): ChannelState => ({
   kind,
@@ -317,9 +325,78 @@ describe("Phone and chat apps", () => {
     expect(screen.getByText("POST /v1/hook/deploys")).toBeTruthy();
 
     await userEvent.click(screen.getByRole("button", { name: "Remove webhook deploys" }));
+    // Removing asks first, and Keep leaves the webhook alone.
+    expect(api.removeChannelWebhook).not.toHaveBeenCalled();
+    const ask = screen.getByRole("group", { name: "Remove webhook deploys?" });
+    expect(ask).toHaveTextContent(REMOVE_WEBHOOK_DETAIL);
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Remove webhook deploys?" })).toBeNull();
+    expect(api.removeChannelWebhook).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove webhook deploys" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Remove webhook deploys?" })).getByRole("button", { name: "Remove" }),
+    );
     expect(api.removeChannelWebhook).toHaveBeenCalledWith("deploys");
     expect(await screen.findByText("Removed deploys. Its secret no longer works.")).toBeTruthy();
     expect(screen.queryByText(secret)).toBeNull();
+  });
+
+  it("says the apps couldn't load and loads them again on Try again", async () => {
+    api.getChannels.mockRejectedValueOnce("The hub isn't running.").mockResolvedValueOnce(none);
+    render(<Channels />);
+    const error = await screen.findByRole("status");
+    expect(error).toHaveTextContent(`${LOAD_FAILED} The hub isn't running.`);
+    expect(screen.getByRole("heading", { name: "Phone and chat apps" })).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Easiest: Telegram" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getChannels).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("list", { name: "Easiest: Telegram" })).toBeTruthy();
+    expect(screen.queryByText(LOAD_FAILED, { exact: false })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("asks before disconnecting a channel, and Keep leaves it connected", async () => {
+    const connected: Shape = {
+      ...none,
+      channels: none.channels.map((ch) => (ch.kind === "telegram" ? { ...ch, connected: true, running: true } : ch)),
+    };
+    api.getChannels.mockResolvedValue(connected);
+    api.disconnectChannel.mockResolvedValue({ ...none, status: "Disconnected Telegram." });
+    render(<Channels />);
+    await userEvent.click(await screen.findByRole("button", { name: "Disconnect" }));
+    expect(api.disconnectChannel).not.toHaveBeenCalled();
+    const ask = screen.getByRole("group", { name: "Disconnect Telegram?" });
+    expect(ask).toHaveTextContent(DISCONNECT_CHANNEL_DETAIL);
+
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Disconnect Telegram?" })).toBeNull();
+    expect(screen.getByText("Listening for messages")).toBeTruthy();
+    expect(api.disconnectChannel).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Disconnect Telegram?" })).getByRole("button", { name: "Disconnect" }),
+    );
+    expect(api.disconnectChannel).toHaveBeenCalledWith("telegram");
+    expect(await screen.findByText("Disconnected Telegram.")).toBeTruthy();
+  });
+
+  it("shows the status line right under the intro, above the chat apps", async () => {
+    api.getChannels.mockResolvedValue({
+      ...none,
+      pending: [{ channel: "telegram", code: "ABCD-1234", label: "@user", expiresMs: 1 }],
+    });
+    api.approveChannelCode.mockResolvedValue({ ...none, status: "Paired @user on Telegram." });
+    render(<Channels />);
+    await userEvent.type(await screen.findByLabelText("Pairing code"), "ABCD-1234");
+    await userEvent.click(screen.getByRole("button", { name: "Pair" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Paired @user on Telegram.");
+    expect(status.previousElementSibling).toHaveTextContent(CHANNELS_NOTE);
+    const easiest = screen.getByRole("list", { name: "Easiest: Telegram" });
+    expect(status.compareDocumentPosition(easiest) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("lists recent answers and their problems", async () => {

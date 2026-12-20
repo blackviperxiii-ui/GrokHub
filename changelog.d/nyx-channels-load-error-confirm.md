@@ -1,0 +1,1 @@
+- Phone and chat apps: a failed load now says so with Try again instead of hiding the section, Disconnect and webhook Remove ask first, and the status line sits right under the intro.
