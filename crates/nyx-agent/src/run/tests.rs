@@ -14000,3 +14000,46 @@ fn every_end_cause_has_its_own_word_and_reason() {
         EndCause::Error
     );
 }
+
+#[test]
+fn natural_hybrid_chat_sends_one_reduced_cloud_request_or_the_unmodified_ask() {
+    let doc = (0..15)
+        .map(|i| format!("Source line {i}: {}", "ordinary project notes ".repeat(8)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ask = format!("Give me the key takeaways:\n{doc}");
+    for (name, reply, reduced) in [
+        ("good", Some("[1,7,13,15]"), true),
+        ("busy", None, false),
+        ("invalid", Some("[1,2,3,4]"), false),
+    ] {
+        let dir = workspace(&format!("auto-hybrid-{name}"));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let conv = (0..)
+            .map(|i| format!("hybrid-text-{name}-{i}"))
+            .find(|id| !crate::route::guard::in_holdout(id))
+            .expect("non-holdout session");
+        crate::code_guard::set_chat_only(&conv, true);
+        let stub = crate::route::hybrid::summary::WorkerStub::install(reply);
+        let script = said(&["Here are the main points from the supplied text."]);
+        let _tool_lists = ToolListRecord::start();
+        let (out, history, _) = run_asked(&script, &dir, &conv, &ask);
+        crate::code_guard::set_chat_only(&conv, false);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(out.stop, StopReason::EndTurn, "{name}");
+        assert_eq!(stub.calls(), 1, "{name}");
+        assert_eq!(seen.len(), 1, "{name}");
+        assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()], "{name}");
+        let (wire, _) = crate::route::live::last_user_text(&seen[0]);
+        if reduced {
+            assert!(wire.starts_with("Give the main takeaways as bullets"));
+            assert!(wire.contains("Source line 14:"));
+            assert!(!wire.contains("Source line 13:"));
+        } else {
+            assert_eq!(wire, ask);
+        }
+        let (stored, _) = crate::route::live::last_user_text(&history);
+        assert_eq!(stored, ask, "the chat keeps the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

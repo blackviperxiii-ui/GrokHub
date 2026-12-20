@@ -2590,7 +2590,7 @@ pub fn stream_routed(
     sink: &mut dyn FnMut(StreamEvent),
     class: &str,
 ) -> Result<TurnOutput, ClientError> {
-    stream_routed_for_turn(client, req, cancel, sink, class, None)
+    stream_routed_for_turn(client, req, cancel, sink, class, None, None)
 }
 
 /// The native turn loop keeps this identity across tool steps, input
@@ -2602,6 +2602,7 @@ pub(crate) fn stream_routed_for_turn(
     sink: &mut dyn FnMut(StreamEvent),
     class: &str,
     turn_id: Option<u64>,
+    hybrid_text: Option<&str>,
 ) -> Result<TurnOutput, ClientError> {
     let entered = std::time::Instant::now();
     crate::harness::replay::clear_last();
@@ -2791,28 +2792,43 @@ pub(crate) fn stream_routed_for_turn(
     if active_on_device {
         super::adult::unlock_local(&mut sent.input);
     }
-    // A direct, tool-free "Hybrid summary:" ask may use the warm local chat
-    // child to select literal excerpts. The normal cloud decision and its
-    // egress and retry gates still own the only externally sent request.
+    // Read-only preprocessing is at most one warm local call. The normal
+    // online route and its egress gates still own every external request.
+    let hybrid_text = hybrid_text.filter(|ask| *ask == text);
     let mut restore_hybrid = None;
     let mut hybrid_elapsed = None;
-    let mut hybrid_started = false;
+    let mut hybrid_rule = None;
     let mut hybrid_full_local = false;
-    if fixed_eval.is_none()
+    if let Some(ask) = hybrid_text
+        && fixed_eval.is_none()
         && !active_on_device
-        && class.starts_with("chat:")
-        && !code_local_only
+        && !in_helper()
         && !turn_adult
         && !needs_image
         && !call.sensitive
         && !user_bench.blocks_local()
+        && !active_decision.holdout
+        && !active_decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|rule| rule == "probation:canary")
+        && is_chat_surface(
+            class,
+            &sent.conversation_id,
+            "",
+            code_local_only,
+            super::voice_route::active_reply_pref(&dir),
+            super::voice_route::session_active(),
+        )
         && crate::code_guard::is_chat_only(&sent.conversation_id)
-        && super::hybrid::summary::requested(&text)
     {
         let hybrid_at = std::time::Instant::now();
-        restore_hybrid = super::hybrid::summary::compress(&mut sent, cancel);
+        restore_hybrid = super::hybrid::summary::compress(&mut sent, cancel, ask);
         hybrid_elapsed = Some(hybrid_at.elapsed());
-        hybrid_started = restore_hybrid.is_some();
+        hybrid_rule = restore_hybrid
+            .as_ref()
+            .map(super::hybrid::summary::Restore::rule);
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
         }
@@ -3488,9 +3504,20 @@ pub(crate) fn stream_routed_for_turn(
     if let Some(t) = hybrid_elapsed {
         active_decision.timing.insert("hybrid:local_worker".into(), t.as_micros().min(u32::MAX.into()) as u32);
     }
-    if hybrid_started {
-        let rule = if hybrid_full_local { "hybrid:restored_original_for_local" } else { super::hybrid::summary::RULE };
+    if let Some(rule) = hybrid_rule {
         active_decision.route.rule_ids.push(rule.into());
+        if hybrid_full_local {
+            active_decision
+                .route
+                .rule_ids
+                .push("hybrid:restored_original_for_local".into());
+        }
+        // A cloud arm must not learn that it answered the original prompt
+        // when it only saw excerpts chosen by another model.
+        let key = episode_key(&call);
+        let turn = call_turn(&call);
+        super::bandit::skip(key, turn);
+        super::knn::forget_turn(key, turn);
     }
     route_log(&dir, &call, &active_decision, &done);
     if out.is_ok() {

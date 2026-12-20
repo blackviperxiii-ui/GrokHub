@@ -485,6 +485,8 @@ struct TurnState {
     /// A chat-only turn whose model reached for a tool: the step ran again
     /// with tools on, and so does every step after it.
     tools_forced: bool,
+    /// Optional hybrid preprocessing is attempted once per submitted turn.
+    hybrid_considered: bool,
     handback_noted: bool,
     mcp_miss_noted: bool,
     last_step_failed: bool,
@@ -620,6 +622,7 @@ impl TurnState {
             announced_repair: false,
             require_tool_next: false,
             tools_forced: false,
+            hybrid_considered: false,
             handback_noted: false,
             mcp_miss_noted: false,
             last_step_failed: false,
