@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use super::lessons;
 use super::loops::{self, LoopEntry, Outcome, REPEAT_CALL};
 use super::verify::{
-    verify_call, verify_call_at, verify_gate, Observation, Verdict, CHECKER_UNAVAILABLE,
-    ESCALATED_CLASS,
+    citation_reject, evidence_from_trail, read_checker, requirement_line_result, requirements,
+    structured_verdict, validate_citations, verify_call_with, verify_text, CheckerRead,
+    Observation, Verdict, CHECKER_UNAVAILABLE, CITATION_REASKS, ESCALATED_CLASS,
 };
 use super::view::{zoom_schema, EpisodeView, Folder, ZOOM_TOOL};
 use super::{
@@ -26,7 +27,7 @@ use crate::harness::{
     VERIFY_TOOL,
 };
 use crate::route::{
-    call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE,
+    call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE, CLASS_JUDGE,
 };
 use crate::run::{HaltCheck, LoopEvent, SteerQueue};
 use crate::tools::{self, DesktopOps, ToolCtx, ToolOutput};
@@ -579,8 +580,8 @@ impl Run<'_, '_> {
         // Item 24: a total the claim gets wrong is a reject in code, before
         // (and instead of) the checker's call.
         let sums = crate::post_check::arithmetic(text);
-        let (verdict, tokens) = match sums.first() {
-            Some(f) => (Verdict::Reject(f.detail.clone()), None),
+        let (verdict, tokens, detail) = match sums.first() {
+            Some(f) => (Verdict::Reject(f.detail.clone()), None, String::new()),
             None => self.check(&fin),
         };
         let mut check = Span::deny(&self.ep.chat_id, VERIFY_TOOL, "{}", "", "soft");
@@ -589,7 +590,11 @@ impl Run<'_, '_> {
         match verdict {
             Verdict::Ok => {
                 check.result = "pass".into();
-                check.claim = "VERIFY_OK".into();
+                check.claim = if detail.is_empty() {
+                    "VERIFY_OK".into()
+                } else {
+                    format!("VERIFY_OK {detail}")
+                };
                 self.write(check);
                 self.end(EpisodeEnd::Verified);
                 Some(EpisodeStop::Ended(EpisodeEnd::Verified))
@@ -635,30 +640,25 @@ impl Run<'_, '_> {
         });
     }
 
-    fn check(&mut self, fin: &Observation) -> (Verdict, Option<CallTokens>) {
+    fn check(&mut self, fin: &Observation) -> (Verdict, Option<CallTokens>, String) {
         if crate::harness::desktop_journal::has_unresolved(self.k.config_dir, &self.ep.chat_id) {
             crate::harness::desktop_journal::mark_reconciled(self.k.config_dir, &self.ep.chat_id);
             return (
                 Verdict::Reject("an action's outcome is still unknown".into()),
                 None,
+                String::new(),
             );
         }
+        let reqs = requirements(&self.ep.goal);
+        let evidence = evidence_from_trail(&self.ep.trail, &self.ep.id);
         for i in 0..3 {
-            let call = match i {
-                2 => verify_call_at(
-                    self.k.model,
-                    ESCALATED_CLASS,
-                    self.k.effort,
-                    &self.ep.goal,
-                    fin,
-                    &self.ep.id,
-                ),
-                _ => verify_call(self.k.model, &self.ep.goal, fin, &self.ep.id),
+            let (class, effort) = match i {
+                2 => (ESCALATED_CLASS, self.k.effort),
+                _ => (CLASS_JUDGE, Some(BACKGROUND_EFFORT)),
             };
-            match verify_gate(self.k.client, &call, self.k.cancel) {
-                Ok((v, t)) => {
-                    self.usage.add(&usage_of(&t));
-                    return (v, Some(t));
+            match self.ask_checker(fin, &reqs, &evidence, class, effort, None) {
+                Ok((text, tokens)) => {
+                    return self.settle_checker(fin, &reqs, &evidence, class, effort, text, tokens);
                 }
                 Err(_) if self.k.cancel.is_cancelled() || self.k.halt.halted() => break,
                 Err(e) => {
@@ -679,7 +679,93 @@ impl Run<'_, '_> {
                 }
             }
         }
-        (Verdict::Reject(CHECKER_UNAVAILABLE.into()), None)
+        (
+            Verdict::Reject(CHECKER_UNAVAILABLE.into()),
+            None,
+            String::new(),
+        )
+    }
+
+    fn ask_checker(
+        &mut self,
+        fin: &Observation,
+        reqs: &[super::verify::Requirement],
+        evidence: &[super::verify::EvidenceItem],
+        class: &str,
+        effort: Option<&str>,
+        citation_note: Option<&str>,
+    ) -> Result<(String, CallTokens), crate::client::ClientError> {
+        let call = verify_call_with(
+            self.k.model,
+            class,
+            effort,
+            &self.ep.goal,
+            fin,
+            &self.ep.id,
+            reqs,
+            evidence,
+            citation_note,
+        );
+        let (text, tokens) = verify_text(self.k.client, &call, self.k.cancel)?;
+        self.usage.add(&usage_of(&tokens));
+        Ok((text, tokens))
+    }
+
+    /// Read the checker reply. Citation problems re-ask at most twice, then
+    /// reject with the problem named. Unparseable structured replies fall
+    /// back to the old verdict.
+    fn settle_checker(
+        &mut self,
+        fin: &Observation,
+        reqs: &[super::verify::Requirement],
+        evidence: &[super::verify::EvidenceItem],
+        class: &str,
+        effort: Option<&str>,
+        mut text: String,
+        mut tokens: CallTokens,
+    ) -> (Verdict, Option<CallTokens>, String) {
+        let mut fixes = 0u32;
+        loop {
+            match read_checker(&text) {
+                CheckerRead::Fallback(v) => return (v, Some(tokens), String::new()),
+                CheckerRead::Structured(reply) => {
+                    match validate_citations(&reply, reqs, evidence, &self.ep.id) {
+                        Ok(()) => {
+                            let detail = requirement_line_result(&reply);
+                            return (structured_verdict(&reply, reqs), Some(tokens), detail);
+                        }
+                        Err(problems) => {
+                            if fixes >= CITATION_REASKS {
+                                return (citation_reject(&problems), Some(tokens), String::new());
+                            }
+                            fixes += 1;
+                            let note = problems.join("; ");
+                            match self.ask_checker(fin, reqs, evidence, class, effort, Some(&note))
+                            {
+                                Ok((next, t)) => {
+                                    text = next;
+                                    tokens = t;
+                                }
+                                Err(_) if self.k.cancel.is_cancelled() || self.k.halt.halted() => {
+                                    return (
+                                        Verdict::Reject(CHECKER_UNAVAILABLE.into()),
+                                        Some(tokens),
+                                        String::new(),
+                                    );
+                                }
+                                Err(_) => {
+                                    return (
+                                        citation_reject(&problems),
+                                        Some(tokens),
+                                        String::new(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The checker rejected with no detector finding, or could not run: a
