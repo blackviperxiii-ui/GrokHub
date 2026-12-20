@@ -376,6 +376,18 @@ impl BenchCache {
         Self::load(config_dir).for_machine(machine)
     }
 
+    /// Evidence for one exact, verified engine/backend. An unmarked build
+    /// or an unknown backend has no trustworthy timings.
+    pub fn for_verified_engine(mut self, machine: &str, build: u32) -> Self {
+        if !attributed_backend(machine) {
+            return Self::new();
+        }
+        self.entries.retain(|_, entry| {
+            entry.machine.as_deref() == Some(machine) && entry.engine_build == Some(build)
+        });
+        self
+    }
+
     /// The entries measured on `machine`, plus the ones with no machine.
     pub fn for_machine(mut self, machine: &str) -> Self {
         self.entries.retain(|_, e| {

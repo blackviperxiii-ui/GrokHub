@@ -1337,7 +1337,8 @@ fn view_with(
     // A restart must still honor Advanced: apply before the page is painted.
     apply(&config);
     let p = machine.profile();
-    let bench = BenchCache::load_for(config_dir, &bench_machine_key(machine));
+    let bench =
+        nyx_agent::route::local_bench::verified_cache(config_dir, &bench_machine_key(machine));
     let picker = picker(&p, &bench, found, &config);
     let live = local_live::snapshot(config_dir);
     let loaded_catalog =

@@ -72,6 +72,7 @@ pub struct Sidecar {
     launch_log: Option<LaunchLog>,
     loaded_backend: Mutex<Option<Backend>>,
     failed_chat_allocation: AtomicBool,
+    bench_engine: Option<super::local_bench::ManagedBenchEngine>,
     restarts: AtomicU64,
     /// Unix seconds of the last successful use (idle unload).
     last_used_secs: AtomicU64,
@@ -1115,6 +1116,14 @@ pub(crate) fn active_loaded_backend() -> Option<Backend> {
     *side.loaded_backend.lock().ok()?
 }
 
+/// Verified build/backend snapshot for the current process, with no probe.
+pub(crate) fn active_bench_engine() -> Option<(super::local_bench::ManagedBenchEngine, Backend)> {
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref().filter(|side| side.alive())?;
+    let backend = (*side.loaded_backend.lock().ok()?)?;
+    Some((side.bench_engine.clone()?, backend))
+}
+
 /// Why the engine died while loading, from its log and exit, in words a
 /// person can act on. `None` when neither says anything.
 pub fn death_reason(log: &str, status: Option<std::process::ExitStatus>) -> Option<String> {
@@ -1402,6 +1411,7 @@ fn start_planned(
         retry = true;
         let port = free_loopback_port()?;
         let token = random_token();
+        let bench_engine = super::local_bench::ManagedBenchEngine::capture(&paths.binary);
         let (child, routed, embedding_model, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
@@ -1424,6 +1434,7 @@ fn start_planned(
             launch_log,
             loaded_backend: Mutex::new(None),
             failed_chat_allocation: AtomicBool::new(false),
+            bench_engine,
             restarts: AtomicU64::new(0),
             last_used_secs: AtomicU64::new(unix_secs()),
             idle_unload_secs: idle,
@@ -2512,6 +2523,9 @@ fn load_for(
     requested_model: Option<&str>,
     allow_loaded_reuse: bool,
 ) -> Result<(Busy, bool), String> {
+    if matches!(want, Want::Request) {
+        super::local_prewarm::cancel();
+    }
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
@@ -2769,6 +2783,7 @@ fn load_for(
                     side.model.clone(),
                     side.routed,
                     side.verify_backend(),
+                    side.bench_engine.clone(),
                 );
                 set_last_error(None);
                 note_chat_request(want);
@@ -3810,17 +3825,19 @@ const PREWARM_LOOK_SECS: u64 = 60;
 /// usual chat time (see `local_habit`) it looks at them all again, unless a
 /// game is running.
 pub fn tick_prewarm(config_dir: &Path) {
-    if super::gaming::is_active() {
+    let admission = super::local_prewarm::admission_epoch();
+    if !super::local_prewarm::allowed(
+        super::local::switched_on(),
+        quiet_hours(),
+        in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
+        super::gaming::is_active(),
+        local_gov::level(),
+    ) {
         super::local_prewarm::cancel();
         return;
     }
     let now = unix_secs();
-    if !super::local::switched_on()
-        || quiet_hours()
-        || super::local_prewarm::busy()
-        || local_gov::paused()
-        || super::local_resident::held()
-        || STARTING.load(Ordering::SeqCst)
+    if super::local_prewarm::busy()
         || now.saturating_sub(LAST_PREWARM_LOOK.load(Ordering::SeqCst)) < PREWARM_LOOK_SECS
     {
         return;
@@ -3872,7 +3889,13 @@ pub fn tick_prewarm(config_dir: &Path) {
         files.extend(drafter);
     }
     let habit = !gaming && super::local_habit::tick(now);
-    if super::local_prewarm::start(files, gaming, habit) && habit {
+    if super::local_prewarm::allowed(
+        super::local::switched_on(),
+        quiet_hours(),
+        in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
+        super::gaming::is_active(),
+        local_gov::level(),
+    ) && super::local_prewarm::start(files, gaming, habit, admission) && habit {
         let why = Some("a usual chat time is near");
         health::log_to(config_dir, "habit_warm", why, None);
     }
@@ -4393,7 +4416,10 @@ pub(crate) fn try_hybrid_background() -> Option<Busy> {
             && !quiet_hours()
             && !code_holds_sidecar()
             && !super::gaming::is_active()
-            && matches!(local_gov::level(), nyx_core::local_governor::Level::Normal | nyx_core::local_governor::Level::RampUp)
+            && matches!(
+                local_gov::level(),
+                nyx_core::local_governor::Level::Normal | nyx_core::local_governor::Level::RampUp
+            )
             && !STARTING.load(Ordering::SeqCst)
             && !STOP_PENDING.load(Ordering::SeqCst)
             && in_flight() == 0

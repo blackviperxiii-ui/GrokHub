@@ -1,0 +1,3 @@
+- Local AI: file prewarming now yields to a foreground load, quiet hours, disabling Local AI, and throttled or unloaded power states. A cancellation racing with startup is retained.
+- Local AI: a file warm-up stops rather than continuing blind if the free-memory probe disappears mid-read.
+- Local AI: cancellation also invalidates an in-progress model discovery scan before it can start prewarming.

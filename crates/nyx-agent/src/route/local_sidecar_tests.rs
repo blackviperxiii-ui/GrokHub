@@ -131,6 +131,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         launch_log: None,
         loaded_backend: Mutex::new(None),
         failed_chat_allocation: AtomicBool::new(false),
+        bench_engine: None,
         restarts: AtomicU64::new(0),
         last_used_secs: AtomicU64::new(last_used_secs),
         idle_unload_secs,
