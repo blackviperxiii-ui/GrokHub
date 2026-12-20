@@ -1,0 +1,1 @@
+- A queued task starts with the finished task's id, goal, status, result, files and todos. That record and the rest of the queue stay after a reload.

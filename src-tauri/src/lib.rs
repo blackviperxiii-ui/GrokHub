@@ -1454,6 +1454,13 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
+    // A queued task starts with the finished task's record, not only the new line.
+    let text = crate::chat_handoff::with_context(
+        &state.config_dir,
+        &conversation_id,
+        &text,
+        typed.as_str(),
+    );
     let asked = text.clone();
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     let mode = mode.unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
@@ -6196,6 +6203,10 @@ mod command_tests {
             .expect("chat_turn notes the message");
         let runs = turn.find("session.prompt_typed(").expect("the turn runs");
         assert!(noted < runs, "{turn}");
+        let handoff = turn
+            .find(&squeeze("crate::chat_handoff::with_context("))
+            .expect("chat_turn gives the next task the finished handoff");
+        assert!(noted < handoff && handoff < runs, "{turn}");
         let send = item_after(&src, "async fn send_chat(");
         assert!(
             send.contains(&squeeze(

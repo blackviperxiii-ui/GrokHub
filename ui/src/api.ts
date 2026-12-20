@@ -933,8 +933,18 @@ export function noteTaskHandoff(conversationId: string, text: string): Promise<v
 
 export function loadTaskHandoff(
   conversationId: string,
-): Promise<{ text: string; at: number } | null> {
-  return invoke<{ text: string; at: number } | null>("load_task_handoff", { conversationId });
+): Promise<{
+  id: string;
+  goal: string;
+  status: string;
+  summary: string;
+  files: string[];
+  todos: string[];
+  text: string;
+  at: number;
+  used: boolean;
+} | null> {
+  return invoke("load_task_handoff", { conversationId });
 }
 
 export function closeChat(conversationId: string): Promise<void> {
