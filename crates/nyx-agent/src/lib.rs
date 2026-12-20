@@ -18,6 +18,7 @@ pub mod circuit_breaker;
 pub mod claude_plan;
 mod client;
 mod close_check;
+pub mod code_graph;
 pub mod code_guard;
 pub mod code_panel;
 mod compact;
