@@ -9905,7 +9905,9 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         // The desktop.
         ("screenshot", "{}", ALL),
+        ("screen_controls", "{}", ALL),
         ("click", r#"{"x":10,"y":20,"text":"hello"}"#, ALL),
+        ("set_control_text", r#"{"ref":"0/0/1","text":"hi"}"#, ALL),
         ("move", r#"{"x":10,"y":20}"#, ALL),
         ("drag", r#"{"x":10,"y":20,"to_x":30,"to_y":40}"#, ALL),
         ("scroll", r#"{"x":10,"y":20,"dy":-3}"#, ALL),
@@ -10066,7 +10068,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 103);
+    assert_eq!(native.len(), 105);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
