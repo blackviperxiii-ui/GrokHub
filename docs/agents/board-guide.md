@@ -8,7 +8,7 @@ You don't need Notion access: the issue is your copy of the card.
 1. Open issues with your label: nyx, cursor or antigravity.
 2. Do High priority first, then lowest Order (both are shown on the card, linked from the issue).
 3. Each issue links its Notion card and copies its Evidence / Fix / Acceptance.
-4. Don't start a new issue while you already have 2 open PRs.
+4. There is no open-PR count cap.
 
 ## Board terms used in issues
 - Status: Idea, Ready, Doing, Waiting, Needs you, Done, Notes.
@@ -37,7 +37,7 @@ You don't need Notion access: the issue is your copy of the card.
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
 - No force-pushes.
 - Run fmt, lint and tests locally before pushing, then push once.
-- At most 2 open PRs per coder.
+- There is no open-PR count cap.
 - Merges: open the PR with the hold label and stop; auto-merge skips held PRs
   and runs only for a PR labelled `merge-ok`. The builder never creates or applies
   `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`
