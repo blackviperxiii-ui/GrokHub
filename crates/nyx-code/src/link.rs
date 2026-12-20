@@ -125,6 +125,8 @@ fn remote_key(url: &str) -> String {
     format!("{host}{path}")
 }
 
+static CLONE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Clone `url` into `dest` (parent must exist). `github_token` is used only for
 /// HTTPS GitHub clones and never logged. Existing `dest` is left alone on failure.
 pub fn clone_remote(url: &str, dest: &Path, github_token: Option<&str>) -> Result<(), String> {
@@ -137,12 +139,20 @@ pub fn clone_remote(url: &str, dest: &Path, github_token: Option<&str>) -> Resul
     }
     let parent = dest.parent().ok_or_else(|| "Bad clone path.".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let seq = CLONE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".clone-{}-{}-{seq}.tmp",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
+        std::process::id()
+    );
+    let staging = parent.join(tmp_name);
+    let _ = std::fs::remove_dir_all(&staging);
 
     let mut c = nyx_core::proc_util::command("git");
     c.arg("-c")
         .arg("core.fsmonitor=false")
         .args(["clone", "--", &clone_url(url)])
-        .arg(dest)
+        .arg(&staging)
         .envs(github_auth_env(github_token))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -150,21 +160,35 @@ pub fn clone_remote(url: &str, dest: &Path, github_token: Option<&str>) -> Resul
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
     hide_windows_console(&mut c);
-    let out = c
-        .output()
-        .map_err(|_| "git isn't installed or couldn't start".to_string())?;
-    if out.status.success() {
-        return Ok(());
+    let out = match c.output() {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err("git isn't installed or couldn't start".to_string());
+        }
+    };
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = redact_secrets(err.trim());
+        return Err(if msg.is_empty() {
+            "git clone failed.".into()
+        } else {
+            format!("git clone failed: {msg}")
+        });
     }
-    // Clone failed: remove a partial dir so local work elsewhere stays clean.
-    let _ = std::fs::remove_dir_all(dest);
-    let err = String::from_utf8_lossy(&out.stderr);
-    let msg = redact_secrets(err.trim());
-    Err(if msg.is_empty() {
-        "git clone failed.".into()
-    } else {
-        format!("git clone failed: {msg}")
-    })
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "That folder already exists: {}. Open it instead of cloning again.",
+            dest.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&staging, dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Could not finalize clone: {e}"));
+    }
+    Ok(())
 }
 
 /// Soft checkout of `branch` when it exists locally or on origin. Never deletes
@@ -638,6 +662,25 @@ mod tests {
         let config = std::fs::read_to_string(dest.join(".git/config")).unwrap();
         assert!(!config.contains("sk-abcdefghijklmnopqrstuv"), "{config}");
         assert!(!config.contains("extraheader"), "{config}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_clone_leaves_no_staging_dir() {
+        let tmp = std::env::temp_dir().join(format!("link-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("app");
+        let missing = tmp.join("does-not-exist.git");
+        let res = clone_remote(missing.to_str().unwrap(), &dest, None);
+        assert!(res.is_err());
+        assert!(!dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

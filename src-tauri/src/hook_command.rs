@@ -297,12 +297,13 @@ fn flag_word(word: &str, program: &str) -> (String, Option<Secret>) {
         None => None,
     };
     if let Some((name, value, sep)) = split {
-        if let Some(secret) = secret_flag(name, program) {
-            return match hide_flag_value(secret, value) {
+        return match secret_flag(name, program) {
+            Some(secret) => match hide_flag_value(secret, value) {
                 Some(shown) => (format!("{name}{sep}{shown}"), None),
                 None => unchanged,
-            };
-        }
+            },
+            None => unchanged,
+        };
     }
     match secret_flag(word, program) {
         Some(secret) => (word.to_string(), Some(secret)),
@@ -418,9 +419,12 @@ fn hide_named_and_urls(command: &str, program: &str) -> String {
                     // `Authorization: Bearer <token>`: the token is the value.
                     let word = run_len(&rest[at..], |c| c.is_ascii_alphabetic());
                     let scheme = rest[at..at + word].to_ascii_lowercase();
-                    if AUTH_SCHEMES.contains(&scheme.as_str()) && rest[at + word..].starts_with(' ')
-                    {
-                        at += word + 1;
+                    if AUTH_SCHEMES.contains(&scheme.as_str()) {
+                        let tail = &rest[at + word..];
+                        let ws = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+                        if ws > 0 {
+                            at += word + ws;
+                        }
                     }
                 }
                 // `KEY="value"`: the quote stays, the value inside is hidden.

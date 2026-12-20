@@ -2380,7 +2380,7 @@ async fn ship_commit(
     confirmed: bool,
     command: Option<String>,
 ) -> Result<code_commit::Committed, String> {
-    let dir = workspace_of(&state, Some(&conversation_id));
+    let dir = workspace_for_code_cmd(&state, Some(&conversation_id))?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     let draft = code_commit::Draft {
@@ -2412,7 +2412,7 @@ async fn ship_waive(
     at_ms: u64,
     index: u32,
 ) -> Result<queue::Queue, String> {
-    let dir = workspace_of(&state, Some(&conversation_id));
+    let dir = workspace_for_code_cmd(&state, Some(&conversation_id))?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || {
@@ -3014,6 +3014,25 @@ fn workspace_of(state: &ShellState, conversation_id: Option<&str>) -> PathBuf {
     conversation_id
         .and_then(|id| own_folder(state, id))
         .unwrap_or_else(|| workspace(state))
+}
+
+/// Like [`workspace_of`], but refuses to fall back to the global workspace
+/// when the chat has an attached project that is missing or unreadable.
+fn workspace_for_code_cmd(
+    state: &ShellState,
+    conversation_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(id) = conversation_id else {
+        return Ok(workspace(state));
+    };
+    match projects::chat::attached(&state.config_dir, id)? {
+        Some(projects::chat::Attached::Here(path)) => Ok(path),
+        Some(projects::chat::Attached::Missing(path)) => Err(format!(
+            "This chat's attached project folder is missing ({}). Reconnect it or detach it first.",
+            path.display()
+        )),
+        None => Ok(workspace(state)),
+    }
 }
 
 /// The folder a chat works in when it has one of its own: the project

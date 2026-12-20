@@ -78,8 +78,26 @@ struct Push {
     words: Vec<String>,
 }
 
+fn strip_shell_prefix(word: &str) -> &str {
+    let mut w = word.trim_matches(['"', '\'']);
+    loop {
+        if let Some(rest) = w
+            .strip_prefix("$(")
+            .or_else(|| w.strip_prefix('('))
+            .or_else(|| w.strip_prefix('{'))
+            .or_else(|| w.strip_prefix('`'))
+            .or_else(|| w.strip_prefix('\\'))
+        {
+            w = rest.trim_matches(['"', '\'']);
+        } else {
+            break;
+        }
+    }
+    w
+}
+
 fn is_git_cmd(word: &str) -> bool {
-    let w = word.trim_matches(['"', '\'']);
+    let w = strip_shell_prefix(word);
     let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
     base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
 }
@@ -112,26 +130,48 @@ fn pushes(command: &str) -> Vec<Push> {
                 break;
             }
         }
-        if words.get(i).map(|w| w.trim_matches(['"', '\''])) != Some("push") {
+        if words
+            .get(i)
+            .map(|w| w.trim_matches(['"', '\'', ')', '}', '`']))
+            != Some("push")
+        {
             continue;
         }
         let mut push = Push::default();
-        for w in &words[i + 1..] {
-            let w = w.trim_matches(['"', '\'']);
+        let mut j = i + 1;
+        while let Some(raw) = words.get(j) {
+            let w = raw.trim_matches(['"', '\'', ')', '}', '`']);
             if let Some(long) = w.strip_prefix("--") {
-                if long.starts_with("force") || long == "mirror" {
+                if long.starts_with("force")
+                    || matches!(long, "mirror" | "all" | "prune" | "delete")
+                {
                     push.force = true;
+                } else if let Some(repo) = long.strip_prefix("repo=") {
+                    if !repo.is_empty() {
+                        push.words.insert(0, repo.to_string());
+                    }
+                } else if matches!(long, "repo" | "push-option" | "receive-pack" | "exec") {
+                    if long == "repo" {
+                        if let Some(next) = words.get(j + 1) {
+                            push.words
+                                .insert(0, next.trim_matches(['"', '\'', ')', '}', '`']).into());
+                        }
+                    }
+                    j += 1;
                 }
             } else if let Some(short) = w.strip_prefix('-') {
-                if short.contains('f') {
+                if short.contains('f') || short.contains('d') {
                     push.force = true;
+                } else if short == "o" {
+                    j += 1;
                 }
             } else {
-                if w.starts_with('+') {
+                if w.starts_with('+') || w.starts_with(':') {
                     push.force = true;
                 }
                 push.words.push(w.to_string());
             }
+            j += 1;
         }
         out.push(push);
     }
@@ -150,7 +190,10 @@ fn targets(words: &[String], current: Option<&str>) -> Vec<String> {
         .filter_map(|spec| {
             let spec = spec.trim_start_matches('+');
             let dst = spec.rsplit_once(':').map_or(spec, |(_, d)| d);
-            let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+            let dst = dst
+                .strip_prefix("refs/heads/")
+                .or_else(|| dst.strip_prefix("heads/"))
+                .unwrap_or(dst);
             if dst == "HEAD" || dst.is_empty() {
                 current.map(str::to_string)
             } else {
