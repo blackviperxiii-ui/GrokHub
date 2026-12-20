@@ -93,6 +93,66 @@ pub fn lock_titles() -> Vec<String> {
     titles
 }
 
+/// How long `screen_controls` may walk the focused window.
+pub const CONTROLS_CAP: Duration = Duration::from_millis(1500);
+
+/// Actionable controls of the focused window. `Err` when python3 or pyatspi
+/// is missing, the walk times out, or an anti-cheat is reading the screen.
+pub fn atspi_controls() -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+    if crate::game_guard::current()
+        .blocks(crate::game_guard::Guarded::WindowCheck)
+        .is_some()
+    {
+        return Err(nyx_core::desktop_mcp::CONTROLS_UNAVAILABLE.into());
+    }
+    let mut cmd = nyx_core::proc_util::command("python3");
+    cmd.args(["-c", nyx_core::desktop_mcp::ATSPI_CONTROLS_PY]);
+    let Some((code, out)) = run_status(cmd, CONTROLS_CAP) else {
+        return Err(nyx_core::desktop_mcp::CONTROLS_UNAVAILABLE.into());
+    };
+    if code == 2 || code != 0 {
+        return Err(nyx_core::desktop_mcp::CONTROLS_UNAVAILABLE.into());
+    }
+    Ok(out
+        .lines()
+        .filter_map(nyx_core::desktop_mcp::parse_control_line)
+        .collect())
+}
+
+/// Exit code and stdout when the helper finishes within `timeout`.
+fn run_status(mut cmd: Command, timeout: Duration) -> Option<(i32, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut rest = stdout.take(OUT_CAP as u64);
+        let _ = rest.read_to_end(&mut buf);
+        let _ = std::io::copy(&mut rest.into_inner(), &mut std::io::sink());
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().ok()?;
+                return Some((
+                    status.code().unwrap_or(1),
+                    String::from_utf8_lossy(&out).into_owned(),
+                ));
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// The control at a screen point, read-only and capped at [`HIT_CAP`].
 /// `None` on a timeout, no python3 or pyatspi, or no control there.
 pub fn atspi_target_at(x: i32, y: i32) -> Option<nyx_core::desktop_mcp::ClickTarget> {
@@ -109,6 +169,20 @@ pub fn atspi_target_at(x: i32, y: i32) -> Option<nyx_core::desktop_mcp::ClickTar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_are_unavailable_without_pyatspi() {
+        let listed = atspi_controls();
+        match listed {
+            Ok(rows) => {
+                for row in rows {
+                    assert!(!row.id.is_empty());
+                    assert!(!row.password || !row.label.contains('\t'));
+                }
+            }
+            Err(msg) => assert!(msg.contains("not available"), "{msg}"),
+        }
+    }
 
     #[test]
     fn a_hung_helper_is_killed_at_the_cap() {

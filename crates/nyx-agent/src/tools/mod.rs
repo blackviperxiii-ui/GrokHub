@@ -486,7 +486,8 @@ pub fn dispatch_for_job(
             Some(desktop) => fence_desktop("screenshot", desktop.look(&args)),
             None => ToolOutput::err("There is no screen to look at here."),
         },
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => {
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => {
             match run_desktop(ctx) {
                 Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
                 None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),

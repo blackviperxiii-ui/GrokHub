@@ -351,7 +351,9 @@ pub fn desktop_tool_guarded(name: &str) -> bool {
     matches!(
         name,
         "screenshot"
+            | "screen_controls"
             | "click"
+            | "set_control_text"
             | "move"
             | "drag"
             | "scroll"
