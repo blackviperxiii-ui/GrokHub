@@ -5667,6 +5667,14 @@ export function libraryCover(
   return invoke<string | null>("library_cover", { appId, shape });
 }
 
+/** A Battle.net cover as a `data:` URL, or null when none is available. */
+export function battlenetCover(
+  product: string,
+  shape: CoverShape,
+): Promise<string | null> {
+  return invoke<string | null>("battlenet_cover", { product, shape });
+}
+
 /** Ask Steam to start the game. Resolves to a line to show. */
 export function libraryPlay(appId: number): Promise<string> {
   return invoke<string>("library_play", { appId });

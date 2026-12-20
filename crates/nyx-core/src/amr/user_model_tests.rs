@@ -1637,3 +1637,61 @@ fn wipe_closes_both_cleanup_undos_and_preserves_unrelated_backup_nodes() {
         assert!(path.join("nodes/project-wipe-fixture.md").is_file());
     }
 }
+
+#[test]
+fn contextual_repeat_cannot_overwrite_a_correction_or_a_paused_or_less_private_card() {
+    use crate::amr::write::{remember_context, sensitivity_for};
+
+    let tmp = Tmp::new("contextual-repeat");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let first = ContextCard {
+        summary: "Prefers tea when starting work".into(),
+        learned: "Chooses tea in the morning".into(),
+        category: "preferences".into(),
+        ..ContextCard::default()
+    };
+    let old = remember_context(&store, &first, time).unwrap();
+    let edited = "Prefers green tea when starting work";
+    let corrected = edit_node(&store, old.id(), edited, time + 1).unwrap();
+    let repeat = ContextCard {
+        summary: edited.into(),
+        continue_learning: "Watch which drink is chosen".into(),
+        ..first.clone()
+    };
+    assert_eq!(
+        remember_context(&store, &repeat, time + 2).unwrap().id(),
+        corrected
+    );
+    let saved = store.live_node(&corrected).unwrap();
+    assert!(saved.learned.is_empty() && saved.continue_learning.is_empty());
+    assert_eq!(saved.source, "user");
+
+    let other = ContextCard {
+        summary: "Keeps a paper notebook beside the desk".into(),
+        learned: "Writes ideas on paper".into(),
+        ..first
+    };
+    let plain = remember_context(&store, &other, time + 3).unwrap();
+    let using_paused = ContextCard {
+        learned: "Writes every plan by hand".into(),
+        ..other.clone()
+    };
+    pause_node(&store, plain.id(), true).unwrap();
+    remember_context(&store, &using_paused, time + 4).unwrap();
+    let saved = store.live_node(plain.id()).unwrap();
+    assert_eq!(saved.learned, other.learned);
+    assert_eq!(saved.profile.evidence(), 1);
+    pause_node(&store, plain.id(), false).unwrap();
+
+    let private = ContextCard {
+        learned: "Uses notebook for sample.keeper@example.com account".into(),
+        ..other
+    };
+    assert!(sensitivity_for(&private.learned).sealed());
+    remember_context(&store, &private, time + 5).unwrap();
+    let saved = store.live_node(plain.id()).unwrap();
+    assert!(!saved.sensitivity.sealed());
+    assert_eq!(saved.learned, "Writes ideas on paper");
+    assert_eq!(saved.profile.evidence(), 1);
+}

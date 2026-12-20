@@ -75,6 +75,229 @@ pub fn is_wow_product(code: &str) -> bool {
     code == "wow" || code.starts_with("wow_") || code.starts_with("wowt") || code == "wowz"
 }
 
+/// Steam app id when this Battle.net product is also sold on Steam, so the
+/// Library can reuse Steam's public portrait and header (no key).
+pub fn steam_app_id(product: &str) -> Option<u32> {
+    Some(match product {
+        "fenris" => 2_344_520,
+        "pro" => 2_357_570,
+        "osi" => 2_536_520,
+        "wlby" => 1_378_990,
+        "odin" => 2_000_950,
+        "lazr" => 3_595_230,
+        "zeus" => 1_985_810,
+        "fore" => 1_985_820,
+        "auks" | "viper" => 1_938_090,
+        _ => return None,
+    })
+}
+
+fn classic_wow(code: &str) -> bool {
+    code.contains("classic")
+}
+
+/// Official Blizzard (or Steam, for Call of Duty: Black Ops 4) art URLs,
+/// best first. No API key. Tall prefers a portrait when one exists.
+pub fn blizzard_cover_urls(product: &str, tall: bool) -> &'static [&'static str] {
+    if classic_wow(product) {
+        return if tall {
+            WOW_CLASSIC_TALL
+        } else {
+            WOW_CLASSIC_WIDE
+        };
+    }
+    // wowxptr is PTR as well, but `is_wow_product` only matches wowt / wow_*.
+    if is_wow_product(product) || product.starts_with("wowx") {
+        return if tall { WOW_TALL } else { WOW_WIDE };
+    }
+    match (product, tall) {
+        ("fenris", true) => FENRIS_TALL,
+        ("fenris", false) => FENRIS_WIDE,
+        ("pro", true) => PRO_TALL,
+        ("pro", false) => PRO_WIDE,
+        ("osi", true) => OSI_TALL,
+        ("osi", false) => OSI_WIDE,
+        ("d3" | "diablo3", true) => D3_TALL,
+        ("d3" | "diablo3", false) => D3_WIDE,
+        ("anbs", true) => ANBS_TALL,
+        ("anbs", false) => ANBS_WIDE,
+        ("hs_beta", true) => HS_TALL,
+        ("hs_beta", false) => HS_WIDE,
+        ("heroes", true) => HEROES_TALL,
+        ("heroes", false) => HEROES_WIDE,
+        ("s1", true) => S1_TALL,
+        ("s1", false) => S1_WIDE,
+        ("s2", true) => S2_TALL,
+        ("s2", false) => S2_WIDE,
+        ("w3", true) => W3_TALL,
+        ("w3", false) => W3_WIDE,
+        ("rtro", true) => RTRO_TALL,
+        ("rtro", false) => RTRO_WIDE,
+        ("wlby", true) => WLBY_TALL,
+        ("wlby", false) => WLBY_WIDE,
+        ("viper", true) => VIPER_TALL,
+        ("viper", false) => VIPER_WIDE,
+        ("odin", true) => ODIN_TALL,
+        ("odin", false) => ODIN_WIDE,
+        ("lazr", true) => LAZR_TALL,
+        ("lazr", false) => LAZR_WIDE,
+        ("zeus", true) => ZEUS_TALL,
+        ("zeus", false) => ZEUS_WIDE,
+        ("fore", true) => FORE_TALL,
+        ("fore", false) => FORE_WIDE,
+        ("auks", true) => AUKS_TALL,
+        ("auks", false) => AUKS_WIDE,
+        ("gryphon", true) => GRYPHON_TALL,
+        ("gryphon", false) => GRYPHON_WIDE,
+        _ => &[],
+    }
+}
+
+/// Hosts the Library may fetch Battle.net art from.
+pub fn cover_host_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    matches!(
+        host,
+        "blz-contentstack-images.akamaized.net"
+            | "bnetproduct-a.akamaihd.net"
+            | "news.blizzard.com"
+            | "store.steampowered.com"
+    ) || (!host.contains(['@', ':']) && host.ends_with(".steamstatic.com"))
+}
+
+const WOW_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
+    "https://bnetproduct-a.akamaihd.net//fe4/e09d3a01538f92686e2d7e30dc89ee1e-prod-mobile-bg.jpg",
+];
+const WOW_WIDE: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt95337a370ecaa8b8/6ab1bdcb4b66aa5dac91d54b/BG_Masthead_3_2600.jpg",
+    "https://bnetproduct-a.akamaihd.net//fe4/e09d3a01538f92686e2d7e30dc89ee1e-prod-mobile-bg.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
+];
+const WOW_CLASSIC_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt8b3f311b12c5b391/6a9222612437ed42f9d486c2/wow-classic.png",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
+];
+const WOW_CLASSIC_WIDE: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt8b3f311b12c5b391/6a9222612437ed42f9d486c2/wow-classic.png",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt95337a370ecaa8b8/6ab1bdcb4b66aa5dac91d54b/BG_Masthead_3_2600.jpg",
+];
+const FENRIS_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2344520/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2344520/library_600x900.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt7e63ffa7acc28b95/692f34c7826cf18bafcedc51/d4-open-graph_001.jpg",
+];
+const FENRIS_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2344520/header.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt7e63ffa7acc28b95/692f34c7826cf18bafcedc51/d4-open-graph_001.jpg",
+];
+const PRO_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2357570/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2357570/library_600x900.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt2477dcaf4ebd440c/blt45586c965db08717/6823abc24dee72d806fff5e2/OpenGraph.jpg",
+];
+const PRO_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2357570/header.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt2477dcaf4ebd440c/blt45586c965db08717/6823abc24dee72d806fff5e2/OpenGraph.jpg",
+];
+const OSI_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt185726ac34f99175/698100271279400c31d2c641/infernal_OG.webp",
+];
+const OSI_WIDE: &[&str] = OSI_TALL;
+const D3_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blte3178c04d93773f1/67ce27f440e6651e27e17582/og_image.webp?imwidth=800",
+    "https://bnetproduct-a.akamaihd.net//fad/6a06a79f8b1134a80d794dc24c9cd2d1-prod-mobile-bg.jpg",
+];
+const D3_WIDE: &[&str] = D3_TALL;
+const ANBS_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt99d398f5d19bd01b/6b10ad2d183c784b9374e47f/DI_RIF_OG-Image@2x_enUS.jpg",
+    "https://news.blizzard.com/images/thumbnails/social-sharing-diablo-immortal.jpg",
+];
+const ANBS_WIDE: &[&str] = ANBS_TALL;
+const HS_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/bltc965041283bac56c/bltb63724ed0240c11c/64bea534c08ccabec09b2915/Showcase.jpg",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/bltc965041283bac56c/blt2a00940d7f28339b/64bea585e26c5443e04bc2a4/Masthead.png",
+];
+const HS_WIDE: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/bltc965041283bac56c/blt2a00940d7f28339b/64bea585e26c5443e04bc2a4/Masthead.png",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/bltc965041283bac56c/bltb63724ed0240c11c/64bea534c08ccabec09b2915/Showcase.jpg",
+];
+const HEROES_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt8c01f980b76eb350/67ce291560fcdc2c6cfed487/og_image.webp",
+];
+const HEROES_WIDE: &[&str] = HEROES_TALL;
+const S1_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt9cbae43d0642e6ba/6a9b42028102310ecb81e0e3/OG_Image.png?imwidth=800",
+];
+const S1_WIDE: &[&str] = S1_TALL;
+const S2_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltbe2068a317e02d9f/6966bac0fb2fd910dbda4a26/og_image.webp",
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt47620dd0ad424ebb/6a2c6b4a7a1ef4aa3fcbc23d/overview_thumbnail.png",
+];
+const S2_WIDE: &[&str] = S2_TALL;
+const W3_TALL: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt806d59ff0b4e0508/6aa88158ad9209ba7f5629ef/rebirth_og.png",
+    "https://bnetproduct-a.akamaihd.net//5f/3d885e4077747a04a646186a17607769-WC3R_2020_Orc_Art_Shop_Product_Page_Assets_prod-card-vert_TS03.jpg",
+];
+const W3_WIDE: &[&str] = &[
+    "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt806d59ff0b4e0508/6aa88158ad9209ba7f5629ef/rebirth_og.png",
+];
+const RTRO_TALL: &[&str] =
+    &["https://news.blizzard.com/images/thumbnails/social-sharing-blizzard.jpg"];
+const RTRO_WIDE: &[&str] = RTRO_TALL;
+const WLBY_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1378990/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1378990/library_600x900.jpg",
+];
+const WLBY_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1378990/header.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1378990/capsule_616x353.jpg",
+];
+const VIPER_TALL: &[&str] = AUKS_TALL;
+const VIPER_WIDE: &[&str] = AUKS_WIDE;
+const ODIN_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2000950/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2000950/library_600x900.jpg",
+    "https://bnetproduct-a.akamaihd.net//5e/294eb830c6db1959b3db3b4cbbcfe7fc-_Kronos-Bnet_Game-Card_Product_Vert-700x850.jpg",
+];
+const ODIN_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2000950/header.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2000950/capsule_616x353.jpg",
+];
+const LAZR_TALL: &[&str] = AUKS_TALL;
+const LAZR_WIDE: &[&str] = AUKS_WIDE;
+const ZEUS_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985810/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985810/library_600x900.jpg",
+];
+const ZEUS_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985810/header.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985810/capsule_616x353.jpg",
+];
+const FORE_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985820/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985820/library_600x900.jpg",
+    "https://bnetproduct-a.akamaihd.net//6a/238445d222b2b650eec86a37e4c2ba67-CODVG_Reveal_Ultimate_Keyart_Textless-Bnet-Shop_Card_Product_Vert-700x850_02a.jpg",
+];
+const FORE_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985820/header.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1985820/capsule_616x353.jpg",
+];
+const AUKS_TALL: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1938090/library_600x900_2x.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1938090/library_600x900.jpg",
+];
+const AUKS_WIDE: &[&str] = &[
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1938090/header.jpg",
+    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1938090/capsule_616x353.jpg",
+];
+const GRYPHON_TALL: &[&str] =
+    &["https://news.blizzard.com/images/thumbnails/social-sharing-warcraft-rumble.jpg"];
+const GRYPHON_WIDE: &[&str] = GRYPHON_TALL;
+
 /// Battle.net's own entries in the database, not games.
 fn is_launcher_product(code: &str) -> bool {
     matches!(code, "agent" | "bna" | "battle.net" | "bts")
@@ -1030,6 +1253,62 @@ mod tests {
             Some(WowFlavor::Ptr)
         );
         assert_eq!(wow_running(&[]), None);
+    }
+
+    #[test]
+    fn blizzard_covers_name_public_art_for_every_listed_product() {
+        for code in [
+            "wow",
+            "wow_classic",
+            "wow_classic_era",
+            "wow_classic_ptr",
+            "wowt",
+            "wowxptr",
+            "wow_beta",
+            "pro",
+            "fenris",
+            "osi",
+            "d3",
+            "anbs",
+            "hs_beta",
+            "heroes",
+            "s1",
+            "s2",
+            "w3",
+            "rtro",
+            "wlby",
+            "viper",
+            "odin",
+            "lazr",
+            "zeus",
+            "fore",
+            "auks",
+            "gryphon",
+        ] {
+            let tall = blizzard_cover_urls(code, true);
+            let wide = blizzard_cover_urls(code, false);
+            assert!(!tall.is_empty(), "{code} tall");
+            assert!(!wide.is_empty(), "{code} wide");
+            for url in tall.iter().chain(wide.iter()) {
+                assert!(cover_host_ok(url), "{url}");
+                assert!(url.starts_with("https://"), "{url}");
+            }
+        }
+        assert_eq!(steam_app_id("fenris"), Some(2_344_520));
+        assert_eq!(steam_app_id("pro"), Some(2_357_570));
+        assert_eq!(steam_app_id("wow"), None);
+        assert!(blizzard_cover_urls("wow", true)[0].contains("wow-thumbnail"));
+        assert!(blizzard_cover_urls("wow_classic", true)[0].contains("wow-classic"));
+        assert!(blizzard_cover_urls("wowt", true)[0].contains("wow-thumbnail"));
+        assert!(blizzard_cover_urls("wowxptr", true)[0].contains("wow-thumbnail"));
+        assert!(!cover_host_ok("https://evil.example/x.jpg"));
+        assert!(!cover_host_ok("http://news.blizzard.com/x.jpg"));
+        assert!(cover_host_ok(
+            "https://cloudflare.steamstatic.com/steam/apps/620/header.jpg"
+        ));
+        assert!(!cover_host_ok(
+            "https://me@x.steamstatic.com.evil.example/a.jpg"
+        ));
     }
 
     #[test]
