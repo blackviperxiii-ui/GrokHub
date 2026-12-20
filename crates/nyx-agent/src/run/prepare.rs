@@ -413,6 +413,7 @@ pub(super) struct PreparedRequest {
     pub(super) remember: bool,
     pub(super) hold_stream: bool,
     pub(super) class: &'static str,
+    pub(super) hybrid_text: bool,
     pub(super) _require_tool: Option<crate::route::local_http::RequireToolGuard>,
 }
 
@@ -483,8 +484,15 @@ pub(super) fn build_step_request(
     crate::image_budget::apply_image_budget(&mut wire);
     // Order 0.5: casual Hangout sends no tools unless this ask is an
     // action or the Brief is a task. A missing Brief keeps today's list.
-    let hybrid_summary = chat_isolated && input.depth == 0
-        && crate::route::hybrid::summary::requested(user_text);
+    let hybrid_summary = chat_isolated
+        && input.depth == 0
+        && input.gate.attended
+        && crate::harness::current_origin() == crate::harness::Origin::User
+        && !state.tools_forced
+        && !state.require_tool_next
+        && crate::route::hybrid::summary::is_current_plain_ask(history, user_text);
+    let hybrid_text = hybrid_summary && state.turns == 1 && !state.hybrid_considered;
+    state.hybrid_considered |= hybrid_text;
     let chat_only = hybrid_summary
         || (!state.tools_forced && turn_is_chat_only(input.conversation_id, user_text));
     let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
@@ -620,6 +628,7 @@ pub(super) fn build_step_request(
         remember,
         hold_stream,
         class,
+        hybrid_text,
         _require_tool,
     })
 }

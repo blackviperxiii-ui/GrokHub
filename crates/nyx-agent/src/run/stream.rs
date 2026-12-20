@@ -288,6 +288,7 @@ pub(super) fn stream_and_decode_step(
         },
         prepared.class,
         state.router_turn_id,
+        prepared.hybrid_text.then_some(user_text),
     );
     emit_think_tag_out(
         think_tags.finish(),
