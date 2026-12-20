@@ -962,7 +962,9 @@ impl WebAccess {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_deref()
                 {
-                    let _ = rem.save(dir);
+                    if let Err(err) = rem.save(dir) {
+                        eprintln!("remote: failed to save remembered devices after forget: {err}");
+                    }
                 }
             }
             removed
@@ -990,7 +992,9 @@ impl WebAccess {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_deref()
             {
-                let _ = rem.save(dir);
+                if let Err(err) = rem.save(dir) {
+                    eprintln!("remote: failed to save remembered devices after forget_all: {err}");
+                }
             }
         }
         if let Some(run) = self
@@ -1057,17 +1061,33 @@ impl Job {
 
 fn accept_loop(server: &Server, job: &Job) {
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let busy_503 = Arc::new(AtomicUsize::new(0));
     for req in server.incoming_requests() {
         if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
             in_flight.fetch_sub(1, Ordering::SeqCst);
-            send_json(
-                req,
-                503,
-                &json!({
-                    "ok": false,
-                    "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
-                }),
-            );
+            if busy_503.fetch_add(1, Ordering::SeqCst) < 8 {
+                let busy = Arc::clone(&busy_503);
+                std::thread::spawn(move || {
+                    struct BusyGuard(Arc<AtomicUsize>);
+                    impl Drop for BusyGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _g = BusyGuard(busy);
+                    send_json(
+                        req,
+                        503,
+                        &json!({
+                            "ok": false,
+                            "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
+                        }),
+                    );
+                });
+            } else {
+                busy_503.fetch_sub(1, Ordering::SeqCst);
+                drop(req);
+            }
             continue;
         }
         let slot = Slot(Arc::clone(&in_flight));
@@ -1333,10 +1353,14 @@ fn forward_node_request(
         .and_then(|()| stream.write_all(body))
         .map_err(|_| "Couldn't reach companions host.".to_string())?;
     let mut raw = Vec::new();
+    let max_resp = MAX_BODY + 8192;
     stream
-        .take(MAX_BODY as u64 + 8192)
+        .take(max_resp as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|_| "Companions host didn't answer.".to_string())?;
+    if raw.len() > max_resp {
+        return Err("Companions host reply is too large.".to_string());
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1366,7 +1390,7 @@ fn forward_node_request(
     Ok((status, resp_body, ctype, allow_origin))
 }
 
-fn proxy_node(mut req: Request, job: &Job, slot: Slot, subpath: &str) {
+fn proxy_node(mut req: Request, job: &Job, _slot: Slot, subpath: &str) {
     let origin = req
         .headers()
         .iter()
@@ -1422,9 +1446,6 @@ fn proxy_node(mut req: Request, job: &Job, slot: Slot, subpath: &str) {
             413,
             &json!({ "ok": false, "error": "That request is too big." }),
         );
-    }
-    if subpath == "/next" {
-        drop(slot);
     }
     match forward_node_request(
         port,
@@ -1605,8 +1626,12 @@ fn stream(req: Request, streams: &Streams, since: Option<u64>) {
     let (tx, rx) = mpsc::sync_channel::<String>(STREAM_QUEUE);
     {
         let mut hub = streams.lock().unwrap_or_else(|e| e.into_inner());
-        hub.txs
-            .retain(|tx| tx.try_send(": ping\n\n".to_string()).is_ok());
+        hub.txs.retain(|tx| {
+            !matches!(
+                tx.try_send(": ping\n\n".to_string()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        });
         if hub.txs.len() >= MAX_STREAMS {
             drop(hub);
             return send_json(

@@ -156,7 +156,12 @@ export function packageMsix({
 
 function argVal(argv, flag) {
   const idx = argv.indexOf(flag);
-  return idx === -1 ? null : argv[idx + 1] ?? null;
+  if (idx === -1) return null;
+  const val = argv[idx + 1];
+  if (!val || val.startsWith("-")) {
+    throw new Error(`package-windows-msix: ${flag} requires a value`);
+  }
+  return val;
 }
 
 function defaultHubExe(root) {
@@ -178,6 +183,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ROOT,
     argVal(argv, "--stage-dir") ?? path.join("dist-release", ".msix-stage"),
   );
+  if (stageDir === ROOT || stageDir === path.parse(stageDir).root) {
+    throw new Error(`package-windows-msix: refusing unsafe --stage-dir: ${stageDir}`);
+  }
   const appExe = path.resolve(
     ROOT,
     argVal(argv, "--app-exe") ?? path.join("src-tauri", "target", "release", "nyx-agent.exe"),

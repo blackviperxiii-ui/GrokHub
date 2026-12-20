@@ -319,10 +319,16 @@ fn plan_bump(root: &Path, new_version: &str, today: &str) -> Result<BumpPlan, St
         ),
     ] {
         let text = read_rel(root, rel)?;
-        if !text.contains(&from) {
-            return Err(format!("{rel} missing {from:?}"));
-        }
-        plan.writes.push((rel.into(), text.replacen(&from, &to, 1)));
+        let updated = if rel.ends_with("PKGBUILD") {
+            replace_line_exact(&text, &from, &to)
+                .ok_or_else(|| format!("{rel} missing line {from:?}"))?
+        } else {
+            if !text.contains(&from) {
+                return Err(format!("{rel} missing {from:?}"));
+            }
+            text.replacen(&from, &to, 1)
+        };
+        plan.writes.push((rel.into(), updated));
     }
     // AUR .SRCINFO tracks PKGBUILD: bump pkgver and the source tag together.
     // scripts/aur-srcinfo.py --check (ci-guards) catches non-version drift.
@@ -541,18 +547,40 @@ fn today_utc() -> String {
     "YYYY-MM-DD".into()
 }
 
+fn replace_line_exact(text: &str, from: &str, to: &str) -> Option<String> {
+    let mut replaced = false;
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = chunk.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = chunk.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (chunk, "")
+        };
+        if !replaced && line == from {
+            out.push_str(to);
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(ending);
+    }
+    replaced.then_some(out)
+}
+
 fn civil_date_from_unix(secs: i64) -> Option<String> {
     // Days since Unix epoch → civil date (Howard Hinnant algorithm).
-    let z = secs.div_euclid(86_400) + 719_468;
+    let z = secs.div_euclid(86_400).checked_add(719_468)?;
     let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
+    let doe = z.checked_sub(era.checked_mul(146_097)?)? as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = (yoe as i64).checked_add(era.checked_mul(400)?)?;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let y = if m <= 2 { y.checked_add(1)? } else { y };
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
@@ -946,5 +974,18 @@ mod tests {
         assert!(fx
             .get("CHANGELOG.md")
             .contains("- (no changelog fragments)"));
+    }
+
+    #[test]
+    fn replace_line_exact_and_civil_date_overflow_guards() {
+        let src = "# old pkgver=1.0.0\npkgver=1.0.0\n";
+        assert_eq!(
+            replace_line_exact(src, "pkgver=1.0.0", "pkgver=1.0.1"),
+            Some("# old pkgver=1.0.0\npkgver=1.0.1\n".into())
+        );
+        assert_eq!(replace_line_exact("# pkgver=1.0.0\n", "pkgver=1.0.0", "pkgver=1.0.1"), None);
+        assert!(civil_date_from_unix(i64::MAX).is_some());
+        assert!(civil_date_from_unix(i64::MIN).is_some());
+        assert_eq!(civil_date_from_unix(0), Some("1970-01-01".into()));
     }
 }

@@ -257,11 +257,11 @@ sha256_of() {
 latest_tag() {
   local url tag=""
   if [[ "$CHANNEL" == stable ]]; then
-    url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" ||
+    url="$(curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" ||
       die "couldn't reach GitHub to find the newest release"
     tag="${url##*/tag/}"
   else
-    tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=20" |
+    tag="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases?per_page=20" |
       sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\(v[0-9.]*-beta\.[0-9]*\)".*/\1/p' | head -n1)" ||
       die "couldn't reach GitHub to find the newest beta"
   fi
@@ -377,7 +377,11 @@ place_mac_app() {
   name="$(basename "$app")"
   mkdir -p "$dest"
   rm -rf "${dest:?}/.${name:?}.new"
-  cp -R "$app" "$dest/.$name.new"
+  if ! cp -R "$app" "$dest/.$name.new"; then
+    hdiutil detach -quiet "$mnt" || true
+    rm -rf "${dest:?}/.${name:?}.new"
+    die "couldn't copy $name from $1"
+  fi
   hdiutil detach -quiet "$mnt" || true
   # Swap in the new app with renames, so a failed copy leaves the old one.
   rm -rf "${dest:?}/${name:?}.old"
@@ -391,11 +395,14 @@ install_desktop_entry() {
   local src="$1"
   local dst="$2"
   local bin="$3"
-  local name tmp
+  local name tmp esc_bin
   name="$(basename "$bin")"
+  esc_bin="${bin//\\/\\\\}"
+  esc_bin="${esc_bin//&/\\&}"
+  esc_bin="${esc_bin//|/\\|}"
   tmp="$(mktemp)"
-  sed -e "s|^Exec=${name}\\( %u\\)\\?\$|Exec=${bin} %u|" \
-      -e "s|^TryExec=${name}\$|TryExec=${bin}|" \
+  sed -e "s|^Exec=${name}\\( %u\\)\\?\$|Exec=${esc_bin} %u|" \
+      -e "s|^TryExec=${name}\$|TryExec=${esc_bin}|" \
       "$src" >"$tmp"
   install -Dm644 "$tmp" "$dst"
   rm -f "$tmp"

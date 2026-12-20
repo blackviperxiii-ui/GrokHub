@@ -317,18 +317,22 @@ pub(crate) fn run_bin_raw(
         .spawn()
         .map_err(|err| RunBinErr::Spawn(format!("{bin}: {err}")))?;
     let stdout = child.stdout.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let stderr = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     let status = loop {
@@ -349,8 +353,13 @@ pub(crate) fn run_bin_raw(
             }
         }
     }?;
-    let stdout = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    let wait = std::time::Duration::from_millis(500);
+    let stdout = stdout
+        .and_then(|rx| rx.recv_timeout(wait).ok())
+        .unwrap_or_default();
+    let stderr = stderr
+        .and_then(|rx| rx.recv_timeout(wait).ok())
+        .unwrap_or_default();
     Ok(std::process::Output {
         status,
         stdout,

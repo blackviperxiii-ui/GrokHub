@@ -169,6 +169,13 @@ fn handle_client(stream: UnixStream, hub: &Hub) {
         Ok(stream) => stream,
         Err(_) => return,
     };
+    if !allowed {
+        let _ = write_response(
+            &mut write,
+            &DeskResponse::fail(0, "The desktop broker refused a different user.", false),
+        );
+        return;
+    }
     let mut reader = BufReader::new(stream);
     loop {
         if hub.stop.load(Ordering::SeqCst) {
@@ -184,14 +191,6 @@ fn handle_client(stream: UnixStream, hub: &Hub) {
         };
         if line.trim().is_empty() {
             continue;
-        }
-        if !allowed {
-            let id = decode_id(&line);
-            let _ = write_response(
-                &mut write,
-                &DeskResponse::fail(id, "The desktop broker refused a different user.", false),
-            );
-            break;
         }
         let req = match nyx_core::desktop_mcp::decode_desk_request(&line) {
             Ok(req) => req,
@@ -217,14 +216,6 @@ fn current_gate() -> CallGate {
         enabled: crate::host::settings().desktop_control,
         halted: super::read_halt_stamp().is_some_and(|ms| stamp_halts(ms, started)),
     }
-}
-
-#[cfg(not(test))]
-fn decode_id(line: &str) -> u64 {
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|value| value.get("id").and_then(|id| id.as_u64()))
-        .unwrap_or(0)
 }
 
 #[cfg(not(test))]
@@ -402,7 +393,7 @@ impl DesktopBackend for BrokerClient {
         self.call(|id| DeskRequest::Locked { id })
             .ok()
             .and_then(|resp| resp.locked)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     fn pace(&mut self) {
