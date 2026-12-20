@@ -300,7 +300,8 @@ fn allocation_failure_retires_the_trial_without_a_successful_reply() {
     };
     save(&dir, &[(tag.key.clone(), rec)].into());
     assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), trial);
-    failed_allocation(&dir, &tag);
+    assert!(failed_allocation(&dir, &tag));
+    assert!(!failed_allocation(&dir, &tag), "do not schedule a second restart");
     let rec = load(&dir).remove(&tag.key).unwrap();
     assert!(rec.banned.contains(&label));
     assert_eq!(rec.stats(&label).n, 0);

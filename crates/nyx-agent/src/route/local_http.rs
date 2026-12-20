@@ -238,8 +238,20 @@ impl HttpLocalRuntime {
             }
             Err(err) => {
                 crate::circuit_breaker::global().record_failure(&cb_key);
+                if let nyx_core::http::Error::Status { code, body, .. } = &err {
+                    self.note_chat_load_error(*code, body);
+                }
                 Err(request_failed_http(err))
             }
+        }
+    }
+
+    fn note_chat_load_error(&self, code: u16, body: &str) {
+        if self.routed && self.busy.is_some()
+            && self.model == super::local_preset::SLOT_CHAT
+            && is_lazy_chat_load_error(code, body)
+        {
+            super::local_sidecar::note_lazy_chat_allocation_failure(&self.token);
         }
     }
 
@@ -254,6 +266,7 @@ impl HttpLocalRuntime {
         if resp.status() >= 400 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
+            self.note_chat_load_error(status, &body);
             return Err(status_message(status, &body));
         }
         let v: Value = resp
@@ -532,20 +545,32 @@ impl HttpLocalRuntime {
         if sent.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        match sent {
+        let result = match sent {
             Ok(resp) if resp.status() >= 400 => {
                 let code = resp.status();
                 let body = resp.into_string().unwrap_or_default();
-                Ok(Err(StatusBody { code, body }))
+                Err(StatusBody { code, body })
             }
-            Ok(resp) => Ok(Ok(resp)),
-            Err(nyx_core::http::Error::Status { code, body, .. }) => {
-                Ok(Err(StatusBody { code, body }))
-            }
-            Err(other) => Err(request_failed_http(other)),
+            Ok(resp) => return Ok(Ok(resp)),
+            Err(nyx_core::http::Error::Status { code, body, .. }) => Err(StatusBody { code, body }),
+            Err(other) => return Err(request_failed_http(other)),
+        };
+        if let Err(status) = &result {
+            self.note_chat_load_error(status.code, &status.body);
         }
+        Ok(result)
     }
 }
+
+fn is_lazy_chat_load_error(code: u16, body: &str) -> bool {
+    if code != 500 {
+        return false;
+    }
+    serde_json::from_str::<Value>(body).is_ok_and(|body| {
+        body.pointer("/error/message").and_then(Value::as_str) == Some("model name=chat failed to load")
+    })
+}
+
 
 impl LocalRuntime for HttpLocalRuntime {
     fn sees_pictures(&self) -> bool {
@@ -592,6 +617,7 @@ impl LocalRuntime for HttpLocalRuntime {
         if resp.status() >= 400 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
+            self.note_chat_load_error(status, &body);
             return Err(status_message(status, &body));
         }
         let ctype = resp.content_type().to_string();
@@ -1801,6 +1827,17 @@ impl LocalRuntime for FleetGpuRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_pinned_router_chat_load_failure_is_an_oom_candidate() {
+        let response = |message| serde_json::json!({
+            "error": {"message": message, "type": "server_error"}
+        }).to_string();
+        assert!(is_lazy_chat_load_error(500, &response("model name=chat failed to load")));
+        assert!(!is_lazy_chat_load_error(500, &response("model name=embed failed to load")));
+        assert!(!is_lazy_chat_load_error(503, &response("model name=chat failed to load")));
+        assert!(!is_lazy_chat_load_error(500, &response("inference failed after chat had loaded")));
+    }
+
     use super::*;
     use crate::route::local_sidecar::fake_server::FakeServer;
 
