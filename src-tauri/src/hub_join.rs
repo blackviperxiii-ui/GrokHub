@@ -142,11 +142,23 @@ fn sync_cursors_path(config_dir: &Path) -> PathBuf {
     config_dir.join(SYNC_CURSORS_FILE)
 }
 
-fn load_sync_cursors(config_dir: &Path) -> BTreeMap<String, PeerSyncMeta> {
-    let Ok(raw) = std::fs::read_to_string(sync_cursors_path(config_dir)) else {
-        return BTreeMap::new();
+static SYNC_CURSORS_LOCK: Mutex<()> = Mutex::new(());
+
+fn load_sync_cursors_checked(config_dir: &Path) -> Result<BTreeMap<String, PeerSyncMeta>, String> {
+    let raw = match std::fs::read_to_string(sync_cursors_path(config_dir)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.to_string()),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    if raw.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
+}
+
+fn load_sync_cursors(config_dir: &Path) -> BTreeMap<String, PeerSyncMeta> {
+    let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_sync_cursors_checked(config_dir).unwrap_or_default()
 }
 
 fn save_sync_cursors(
@@ -174,7 +186,11 @@ fn update_peer_sync_meta(
     if hub_id.trim().is_empty() {
         return;
     }
-    let mut map = load_sync_cursors(config_dir);
+    let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+        eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
+        return;
+    };
     let entry = map.entry(hub_id.to_string()).or_default();
     update(entry);
     let _ = save_sync_cursors(config_dir, &map);
@@ -184,7 +200,11 @@ fn remove_peer_sync_meta(config_dir: &Path, hub_id: &str) {
     if hub_id.trim().is_empty() {
         return;
     }
-    let mut map = load_sync_cursors(config_dir);
+    let _guard = SYNC_CURSORS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut map) = load_sync_cursors_checked(config_dir) else {
+        eprintln!("fleet sync: cursors file unreadable; leaving it untouched");
+        return;
+    };
     if map.remove(hub_id).is_some() {
         let _ = save_sync_cursors(config_dir, &map);
     }
@@ -553,6 +573,10 @@ pub fn join_with_access(
         .agree_hex(hub_sync_pk, code, assigned_device_id, &hub_id, true)
         .map_err(|_| "Couldn't verify encrypted sync key exchange with the other computer.")?;
 
+    let peer_lock = (!hub_id.is_empty()).then(|| peer_op_lock(&hub_id));
+    let _peer_guard = peer_lock
+        .as_ref()
+        .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
     let joined = Joined {
         address: address.clone(),
         hub_id: hub_id.clone(),
@@ -2851,5 +2875,20 @@ mod tests {
         assert!(!sync_cursors_path(&peer_cfg).exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_sync_cursors_is_preserved_by_update() {
+        let dir = temp("corrupt-cursors");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(sync_cursors_path(&dir), "{broken").unwrap();
+        update_peer_sync_meta(&dir, "hub-1", |m| {
+            m.sync_epoch = 7;
+        });
+        assert_eq!(
+            std::fs::read_to_string(sync_cursors_path(&dir)).unwrap(),
+            "{broken"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

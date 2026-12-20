@@ -716,6 +716,16 @@ impl WebAccess {
         dispatch: Dispatch,
         assets: Assets,
     ) -> Result<WebAccessView, String> {
+        let pre_ts_cert = match tls {
+            Some(dir) if !bind.is_loopback() => tailscale_dns_name()
+                .map(|s| s.trim().trim_end_matches('.').to_string())
+                .filter(|s| crate::remote_tls::valid_magic_dns(s))
+                .and_then(|dns| {
+                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
+                        .map(|ts_cert| (dns, ts_cert))
+                }),
+            _ => None,
+        };
         {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.is_none() {
@@ -751,17 +761,7 @@ impl WebAccess {
                         }
                         let cert = crate::remote_tls::Cert::load_or_make(dir, &hosts)?;
                         let print = cert.fingerprint()?;
-                        let ts_cert = if bind.is_loopback() {
-                            None
-                        } else {
-                            tailscale_dns_name()
-                                .map(|s| s.trim().trim_end_matches('.').to_string())
-                                .filter(|s| crate::remote_tls::valid_magic_dns(s))
-                                .and_then(|dns| {
-                                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
-                                        .map(|ts_cert| (dns, ts_cert))
-                                })
-                        };
+                        let ts_cert = if bind.is_loopback() { None } else { pre_ts_cert };
                         let front = crate::remote_tls::serve_sni(
                             SocketAddr::new(bind, port),
                             inner,
@@ -1181,6 +1181,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
             };
             if let Some(dir) = &job.store_dir {
                 if let Err(err) = rem.save(dir) {
+                    rem.forget(&view.id);
                     return send_json(req, 500, &json!({ "ok": false, "error": err }));
                 }
             }

@@ -200,6 +200,33 @@ pub fn valid_magic_dns(name: &str) -> bool {
     })
 }
 
+static TS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn precreate_private(path: &Path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let _ = opts.open(path);
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = TS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 /// Fetches or loads a Tailscale MagicDNS HTTPS certificate for `dns_name`.
 /// Returns `None` gracefully if `tailscale cert` fails or isn't enabled.
 pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option<Cert> {
@@ -209,17 +236,19 @@ pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option
     }
     let dir = config_dir.join(DIR);
     let _ = std::fs::create_dir_all(&dir);
-    let tmp_cert = dir.join(".tmp-tailscale-cert.pem");
-    let tmp_key = dir.join(".tmp-tailscale-key.pem");
-    let fetched = nyx_core::proc_util::command("tailscale")
-        .args(["cert", "--cert-file"])
+    let seq = TS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_cert = dir.join(format!(".tmp-tailscale-cert-{pid}-{seq}.pem"));
+    let tmp_key = dir.join(format!(".tmp-tailscale-key-{pid}-{seq}.pem"));
+    precreate_private(&tmp_cert);
+    precreate_private(&tmp_key);
+    let mut cmd = nyx_core::proc_util::command("tailscale");
+    cmd.args(["cert", "--cert-file"])
         .arg(&tmp_cert)
         .arg("--key-file")
         .arg(&tmp_key)
-        .arg(dns_name)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
+        .arg(dns_name);
+    let fetched = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(30), 64 * 1024)
         .and_then(|_| {
             let cert = Cert {
                 cert_pem: std::fs::read_to_string(&tmp_cert).ok()?,
@@ -230,16 +259,14 @@ pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option
     let _ = std::fs::remove_file(&tmp_cert);
     let _ = std::fs::remove_file(&tmp_key);
     if let Some(cert) = fetched {
-        if nyx_core::state::write_private_synced(
+        let _ = nyx_core::state::write_private_synced(
             &dir.join("tailscale-key.pem"),
             cert.key_pem.as_bytes(),
         )
-        .is_ok()
-            && std::fs::write(dir.join("tailscale-cert.pem"), &cert.cert_pem).is_ok()
-            && std::fs::write(dir.join("tailscale-host"), dns_name).is_ok()
-        {
-            return Some(cert);
-        }
+        .and_then(|()| {
+            write_atomic_file(&dir.join("tailscale-cert.pem"), cert.cert_pem.as_bytes())
+        })
+        .and_then(|()| write_atomic_file(&dir.join("tailscale-host"), dns_name.as_bytes()));
         return Some(cert);
     }
     let saved_host = std::fs::read_to_string(dir.join("tailscale-host")).ok()?;
@@ -346,6 +373,7 @@ where
     F: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    const AWAITING_CAP: Duration = Duration::from_secs(600);
     let (mut front_in, mut front_out) = tokio::io::split(front);
     let (mut back_in, mut back_out) = tokio::io::split(back);
     let mut up = vec![0u8; 16 * 1024];
@@ -355,6 +383,11 @@ where
     let mut head = 0;
     let mut quiet_from = tokio::time::Instant::now();
     loop {
+        let wait_limit = if awaiting {
+            idle.max(AWAITING_CAP)
+        } else {
+            idle
+        };
         tokio::select! {
             read = front_in.read(&mut up), if sending => match read {
                 // The browser is done sending; its reply may still be coming.
@@ -367,6 +400,7 @@ where
                 Ok(n) => {
                     if !awaiting && ends_head(&mut head, &up[..n]) {
                         awaiting = true;
+                        quiet_from = tokio::time::Instant::now();
                     }
                     if !pass(&mut back_out, &up[..n], idle).await {
                         break;
@@ -385,7 +419,7 @@ where
                 }
                 _ => break,
             },
-            () = tokio::time::sleep_until(quiet_from + idle), if !awaiting => break,
+            () = tokio::time::sleep_until(quiet_from + wait_limit) => break,
         }
     }
     // Tells the browser the connection ended on purpose.

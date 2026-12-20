@@ -6119,6 +6119,8 @@ fn quit_steps() {
     // Its X server would outlive the app otherwise.
     bot_screen::stop();
     channels::stop_all();
+    wake_word::stop_capture_loop();
+    home_matter::stop_bridge();
 }
 
 /// A Windows update ends the process from inside the updater (it starts the
@@ -6132,7 +6134,9 @@ pub(crate) fn before_update_exit(app: &AppHandle) {
         nyx_core::stop_advertise();
         share.save();
     }
-    fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
+    if let Some(state) = app.try_state::<ShellState>() {
+        fleet_service::release_shell_lease(&state.config_dir);
+    }
     app.cleanup_before_exit();
 }
 

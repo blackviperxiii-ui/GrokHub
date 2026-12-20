@@ -282,6 +282,14 @@ pub fn enable(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(default_infra_interface);
+    if !thread_otbr::valid_infra_if(&iface) {
+        return Err("Invalid network interface name.".into());
+    }
+    if let Some(port) = device_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if !thread_otbr::valid_device_path(port) {
+            return Err("Invalid Thread radio device path.".into());
+        }
+    }
 
     let decision = thread_otbr::decide_otbr(
         TargetOs::current(),
@@ -305,6 +313,9 @@ pub fn enable(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&detected_port);
+            if !thread_otbr::valid_device_path(port) {
+                return Err("Invalid Thread radio device path.".into());
+            }
             run_linux_otbr(port, &iface, unit_installed)?;
             Ok(view(config_dir))
         }
@@ -322,6 +333,9 @@ pub fn enable(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&detected_port);
+            if !thread_otbr::valid_device_path(port) {
+                return Err("Invalid Thread radio device path.".into());
+            }
             run_macos_otbr(port, &iface)?;
             Ok(view(config_dir))
         }
@@ -330,29 +344,85 @@ pub fn enable(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_linux_otbr(port: &str, iface: &str, unit_installed: bool) -> Result<(), String> {
-    let defaults = thread_otbr::generate_defaults_file(port, iface);
-    let escaped_defaults = defaults.replace('\'', "'\\''");
-    let script = if unit_installed {
-        format!(
-            "printf '%s' '{escaped_defaults}' > {OTBR_DEFAULTS_PATH} && systemctl enable --now {OTBR_SYSTEMD_UNIT}"
-        )
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_cmd_within(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let _ = (&mut err).take(4096).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+            let _ = tx.send(buf);
+        });
     } else {
-        format!(
-            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y otbr-agent; fi; \
-             printf '%s' '{escaped_defaults}' > {OTBR_DEFAULTS_PATH} && systemctl enable --now {OTBR_SYSTEMD_UNIT}"
-        )
+        let _ = tx.send(Vec::new());
+    }
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} timed out."));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} failed: {e}"));
+            }
+        }
     };
-    let out = nyx_core::proc_util::command("pkexec")
-        .args(["sh", "-c", &script])
-        .output()
-        .map_err(|e| format!("Couldn't run pkexec to configure {OTBR_SYSTEMD_UNIT}: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("OTBR setup failed: {}", err.trim()));
+    if !status.success() {
+        let stderr = rx
+            .recv_timeout(timeout.saturating_sub(start.elapsed()).min(std::time::Duration::from_secs(2)))
+            .ok()
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        let trimmed = stderr.trim();
+        return Err(if trimmed.is_empty() {
+            format!("{label} failed.")
+        } else {
+            format!("{label} failed: {trimmed}")
+        });
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_otbr(port: &str, iface: &str, unit_installed: bool) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let defaults = thread_otbr::try_generate_defaults_file(port, iface)?;
+    let script = if unit_installed {
+        format!("tee {OTBR_DEFAULTS_PATH} >/dev/null && systemctl enable --now {OTBR_SYSTEMD_UNIT}")
+    } else {
+        format!(
+            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y otbr-agent; fi && \
+             tee {OTBR_DEFAULTS_PATH} >/dev/null && systemctl enable --now {OTBR_SYSTEMD_UNIT}"
+        )
+    };
+    let mut child = nyx_core::proc_util::command("pkexec")
+        .args(["sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Couldn't run pkexec to configure {OTBR_SYSTEMD_UNIT}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(defaults.as_bytes())
+            .map_err(|e| format!("Couldn't write OTBR configuration: {e}"))?;
+    }
+    wait_cmd_within(child, std::time::Duration::from_secs(120), "OTBR setup")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -362,7 +432,9 @@ fn run_linux_otbr(_port: &str, _iface: &str, _unit_installed: bool) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-fn run_macos_otbr(_port: &str, _iface: &str) -> Result<(), String> {
+fn run_macos_otbr(port: &str, iface: &str) -> Result<(), String> {
+    use std::process::Stdio;
+    let _ = thread_otbr::try_generate_defaults_file(port, iface)?;
     let cmd_str = format!(
         "launchctl bootstrap system {OTBR_LAUNCHD_PLIST_PATH} || launchctl kickstart -k system/{OTBR_LAUNCHD_LABEL}"
     );
@@ -370,15 +442,18 @@ fn run_macos_otbr(_port: &str, _iface: &str) -> Result<(), String> {
         "do shell script \"{}\" with administrator privileges",
         cmd_str.replace('"', "\\\"")
     );
-    let out = nyx_core::proc_util::command("osascript")
+    let child = nyx_core::proc_util::command("osascript")
         .args(["-e", &osa])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Couldn't start {OTBR_LAUNCHD_LABEL}: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("OTBR LaunchDaemon failed: {}", err.trim()));
-    }
-    Ok(())
+    wait_cmd_within(
+        child,
+        std::time::Duration::from_secs(120),
+        "OTBR LaunchDaemon",
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -472,5 +547,13 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("spinel+hdlc+uart:///dev/ttyACM0?uart-baudrate=460800"));
+    }
+
+    #[test]
+    fn enable_rejects_injection_in_device_or_iface() {
+        let dir = std::env::temp_dir().join(format!("gh-otbr-inj-{}", std::process::id()));
+        assert!(enable(&dir, Some("/dev/ttyACM0"), Some("eth0;id")).is_err());
+        assert!(enable(&dir, Some("/dev/ttyACM0\" $(id)"), Some("eth0")).is_err());
+        assert!(enable(&dir, Some("/dev/../etc/shadow"), Some("eth0")).is_err());
     }
 }

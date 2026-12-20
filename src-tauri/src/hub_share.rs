@@ -97,9 +97,14 @@ struct Ours {
 /// What another app saved to the file since this one read it stays: its
 /// paired computers, its inbox where this app holds none, and its snapshot
 /// and inhabit bundle where they aren't the copy dropped at launch.
-fn keep_theirs(mine: &mut HubState, theirs: HubState, ours: &Ours) {
+fn keep_theirs(
+    mine: &mut HubState,
+    theirs: HubState,
+    ours: &Ours,
+    saved_ids: &std::collections::HashSet<String>,
+) {
     for peer in theirs.peers {
-        if !mine.peers.iter().any(|p| p.id == peer.id) {
+        if !saved_ids.contains(&peer.id) && !mine.peers.iter().any(|p| p.id == peer.id) {
             mine.peers.push(peer);
         }
     }
@@ -127,6 +132,8 @@ pub struct HubPeers {
 pub struct HubShare {
     hub: Arc<Mutex<HubState>>,
     path: PathBuf,
+    /// Serializes load-merge-save in `persist()` so concurrent writes never interleave.
+    persist_lock: Mutex<()>,
     /// The paired computers as the file last had them from this app.
     saved: Mutex<Vec<PeerKey>>,
     /// The share and hand-off the file held at launch.
@@ -249,6 +256,7 @@ impl HubShare {
         Self {
             hub: Arc::new(Mutex::new(state)),
             path,
+            persist_lock: Mutex::new(()),
             saved: Mutex::new(peers.clone()),
             ours,
             at_code: Mutex::new(peers),
@@ -406,11 +414,14 @@ impl HubShare {
         if !removed {
             return Err("That computer is not paired.".into());
         }
-        if let Some(ref backend) = self.sync_keys {
-            let _ = nyx_agent::fleet_keys::store_sync_root_key(&**backend, peer_id, None);
-        }
+        let key_err = self.sync_keys.as_ref().and_then(|backend| {
+            nyx_agent::fleet_keys::store_sync_root_key(&**backend, peer_id, None).err()
+        });
         self.recheck();
         self.persist();
+        if let Some(err) = key_err {
+            return Err(err);
+        }
         Ok(self.view())
     }
 
@@ -428,7 +439,6 @@ impl HubShare {
         self.view()
     }
 
-    /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
     /// Stops sharing AND tears down any stoppable `nyx-hub` listener handle.
     pub fn stop_listener(&self) -> ShareView {
         let _ = self.stop();
@@ -661,14 +671,19 @@ impl HubShare {
     /// Writes the hub's file without the pairing code, the sharing flag, the
     /// `/sync` share or the `/inhabit` hand-off.
     fn persist(&self) {
+        let _persist = lock(&self.persist_lock);
         let mut disk = lock(&self.hub).clone();
         disk.pair = None;
         disk.sharing = false;
         disk.snapshot = None;
         disk.inhabit = None;
         let mine = peer_keys(&disk);
+        let saved_ids: std::collections::HashSet<String> = lock(&self.saved)
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
         if let Some(theirs) = load_hub_state(&self.path) {
-            keep_theirs(&mut disk, theirs, &self.ours);
+            keep_theirs(&mut disk, theirs, &self.ours, &saved_ids);
         }
         if save_hub_state(&self.path, &disk).is_ok() {
             *lock(&self.saved) = mine;
@@ -1528,6 +1543,22 @@ mod tests {
         let stopped = share.stop_listener();
         assert!(!stopped.on);
         assert!(lock(&share.bound).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpair_never_resurrects_peer_from_disk() {
+        let dir = temp("no-resurrect");
+        let share = HubShare::with(&dir, loopback, no_lan);
+        let on = share.start().unwrap();
+        let (status, out) = pair(on.port, &on.code, "Laptop");
+        assert_eq!(status, 200, "{out}");
+        share.save();
+        let peer_id = share.view().peers[0].id.clone();
+        assert_eq!(load_hub_state(&share.path).unwrap().peers.len(), 1);
+        share.unpair_peer(&peer_id).unwrap();
+        assert!(share.view().peers.is_empty());
+        assert!(load_hub_state(&share.path).unwrap().peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
