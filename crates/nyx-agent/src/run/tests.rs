@@ -9323,11 +9323,11 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
             "",
             vec![call("t0", "todo_write", plan), ls("l1", "a"), ls("l2", "b")],
         ),
-        // Services done after 3 tool calls: a boundary, told.
+        // The loop checks services off after those reads. The third tool call
+        // is the gap, and packages close in that same batch, so both
+        // boundaries are told together.
         turn("", vec![mark("t1", "s"), ls("l3", "c")]),
-        // Packages done 1 call later: a boundary too soon, held.
         turn("", vec![mark("t2", "p"), ls("l4", "d")]),
-        // No boundary here, but the held one is told once the gap has passed.
         turn("", vec![ls("l5", "e"), ls("l6", "f")]),
         // The last item: the reply covers it.
         turn(
@@ -9362,10 +9362,7 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
         .collect();
     assert_eq!(
         notes,
-        [
-            "Finished check services. Now on check packages.",
-            "Finished check packages. Now on boot errors.",
-        ]
+        ["Finished check services and check packages. Now on boot errors."]
     );
     // The notes are for the person, not sent back to the model.
     assert_eq!(user_texts(&history), ["scan my computer"]);

@@ -332,15 +332,114 @@ pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, 
     let Some(row) = rows.iter_mut().find(|row| row.status == "in_progress") else {
         return;
     };
+    let step_id = row.id.clone();
+    let plain = row.worker.is_none();
     let line = finding_line(name, failed, output);
-    if row.findings.iter().any(|found| found == &line) {
+    if !row.findings.iter().any(|found| found == &line) {
+        if row.findings.len() >= STEP_FINDING_CAP {
+            row.findings.remove(0);
+        }
+        row.findings.push(line);
+        store_todos(session, &rows);
+    }
+    if plain {
+        note_step_work(session, &step_id, failed);
+    }
+}
+
+#[derive(Default)]
+struct StepWork {
+    order: Vec<String>,
+    ok: HashMap<String, bool>,
+    failed: HashMap<String, bool>,
+}
+
+fn step_work() -> &'static Mutex<HashMap<String, StepWork>> {
+    static MAP: OnceLock<Mutex<HashMap<String, StepWork>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_step_work(session: &str, id: &str, failed: bool) {
+    let mut map = step_work().lock().unwrap_or_else(|err| err.into_inner());
+    let work = map.entry(session.to_string()).or_default();
+    if !work.order.iter().any(|seen| seen == id) {
+        work.order.push(id.to_string());
+    }
+    if failed {
+        work.failed.insert(id.to_string(), true);
+    } else {
+        work.ok.insert(id.to_string(), true);
+    }
+}
+
+/// Drop the work recorded for this batch. Called when the batch starts so a
+/// stopped run cannot check a step off on the next one.
+pub(crate) fn begin_step_work(session: &str) {
+    if session.is_empty() {
         return;
     }
-    if row.findings.len() >= STEP_FINDING_CAP {
-        row.findings.remove(0);
+    step_work()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session);
+}
+
+/// After a batch, check off each plain step that finished with a successful
+/// tool and no failure, through `todo_write` merge, and mark the next pending
+/// step `in_progress`. Findings already on the row stay. Returns whether the
+/// list changed.
+pub(crate) fn check_off_finished_steps(session: &str, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
+    if session.is_empty() {
+        return false;
     }
-    row.findings.push(line);
-    store_todos(session, &rows);
+    let work = step_work()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session)
+        .unwrap_or_default();
+    if work.order.is_empty() {
+        return false;
+    }
+    let rows = todos_for(session);
+    let mut updates = Vec::new();
+    let mut closed = Vec::new();
+    for id in &work.order {
+        let succeeded = work.ok.get(id).copied().unwrap_or(false);
+        let failed = work.failed.get(id).copied().unwrap_or(false);
+        if !succeeded || failed {
+            continue;
+        }
+        let Some(row) = rows.iter().find(|row| row.id == *id) else {
+            continue;
+        };
+        if row.worker.is_some() || row.status != "in_progress" {
+            continue;
+        }
+        updates.push(json!({"id": id, "status": "completed"}));
+        closed.push(id.clone());
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    let still_active = rows
+        .iter()
+        .any(|row| row.status == "in_progress" && !closed.iter().any(|id| id == &row.id));
+    if !still_active {
+        let after = closed
+            .last()
+            .and_then(|id| rows.iter().position(|row| row.id == *id));
+        let next = rows.iter().enumerate().find(|(index, row)| {
+            row.status == "pending"
+                && row.worker.is_none()
+                && after.is_none_or(|done| *index > done)
+        });
+        if let Some((_, row)) = next {
+            updates.push(json!({"id": row.id, "status": "in_progress"}));
+        }
+    }
+    let args = json!({"merge": true, "todos": updates}).to_string();
+    let out = todo_write(session, &args, on_event);
+    !out.failed
 }
 
 /// Change `session`'s rows in place; `edit` returns whether it changed any.
@@ -1748,6 +1847,153 @@ mod tests {
                 .any(|line| line.contains("read_file") && line.contains("port")),
             "step 1 should keep the read result: {:?}",
             final_rows[0].findings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    /// The model writes the plan once and then only runs each step's tool.
+    /// The loop must check that step off before the next model turn, without
+    /// a later `todo_write` batch.
+    #[test]
+    fn a_scripted_run_checks_steps_off_one_by_one_without_a_final_batch() {
+        let dir = scratch("step-checkoff");
+        let cfg = scratch("step-checkoff-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let sample = dir.join("notes.txt");
+        std::fs::write(&sample, "port = 8080\n").unwrap();
+        let session = sid("step-checkoff");
+        let init = json!({
+            "merge": false,
+            "todos": [
+                {"id": "1", "content": "Inspect notes", "status": "in_progress", "how": "read notes.txt"},
+                {"id": "2", "content": "Write the result", "status": "pending", "how": "write out.txt"},
+                {"id": "3", "content": "Patch the port", "status": "pending", "how": "edit notes.txt"}
+            ]
+        })
+        .to_string();
+        let read_args = json!({"target_file": sample.to_string_lossy()}).to_string();
+        let write_args =
+            json!({"path": dir.join("out.txt").to_string_lossy(), "content": "ok"}).to_string();
+        let edit_args = json!({
+            "path": sample.to_string_lossy(),
+            "old_string": "8080",
+            "new_string": "9090"
+        })
+        .to_string();
+
+        let mut snapshots = Vec::new();
+        let (out, _) = run(
+            &dir,
+            &session,
+            chat(false, true),
+            vec![
+                call("1", "todo_write", &init),
+                call("2", "read_file", &read_args),
+                call("3", "write", &write_args),
+                call("4", "search_replace", &edit_args),
+            ],
+            &mut |ev| {
+                if let LoopEvent::Todos(items) = ev {
+                    snapshots.push(items);
+                }
+            },
+        );
+        assert_eq!(out.stop, crate::run::StopReason::EndTurn);
+        let first_close = snapshots
+            .iter()
+            .position(|rows| rows[0].status == "completed")
+            .expect("step 1 checked off after its read, not at turn end");
+        assert_eq!(snapshots[first_close][1].status, "in_progress");
+        assert_eq!(snapshots[first_close][2].status, "pending");
+        assert!(
+            snapshots[first_close][0]
+                .findings
+                .iter()
+                .any(|line| line.contains("read_file") && line.contains("port")),
+            "step 1 keeps the read result: {:?}",
+            snapshots[first_close][0].findings
+        );
+        let second_close = snapshots
+            .iter()
+            .position(|rows| rows[1].status == "completed")
+            .expect("step 2 checked off after its write");
+        assert!(second_close > first_close);
+        assert_eq!(snapshots[second_close][2].status, "in_progress");
+        assert_eq!(snapshots[second_close][0].status, "completed");
+        let third_close = snapshots
+            .iter()
+            .position(|rows| rows[2].status == "completed")
+            .expect("step 3 checked off after its edit");
+        assert!(third_close > second_close);
+
+        let final_rows = todos_for(&session);
+        assert!(
+            final_rows.iter().all(|row| row.status == "completed"),
+            "{final_rows:?}"
+        );
+        assert!(
+            final_rows[0]
+                .findings
+                .iter()
+                .any(|line| line.contains("read_file") && line.contains("port")),
+            "{:?}",
+            final_rows[0].findings
+        );
+        assert!(
+            final_rows[1]
+                .findings
+                .iter()
+                .any(|line| line.contains("write")),
+            "{:?}",
+            final_rows[1].findings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn a_failed_step_tool_leaves_that_step_in_progress() {
+        let dir = scratch("step-fail");
+        let cfg = scratch("step-fail-cfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("step-fail");
+        let init = json!({
+            "todos": [
+                {"id": "1", "content": "Inspect notes", "status": "in_progress"},
+                {"id": "2", "content": "Patch handler", "status": "pending"}
+            ]
+        })
+        .to_string();
+        let missing = json!({"target_file": dir.join("missing.txt").to_string_lossy()}).to_string();
+        let (out, _) = run(
+            &dir,
+            &session,
+            chat(false, true),
+            vec![
+                call("1", "todo_write", &init),
+                call("2", "read_file", &missing),
+                TurnOutput {
+                    text: "The file is missing.".into(),
+                    reasoning: String::new(),
+                    calls: Vec::new(),
+                    usage: Usage::default(),
+                    ..Default::default()
+                },
+            ],
+            &mut |_| {},
+        );
+        assert_eq!(out.stop, crate::run::StopReason::EndTurn);
+        let rows = todos_for(&session);
+        assert_eq!(rows[0].status, "in_progress", "{rows:?}");
+        assert_eq!(rows[1].status, "pending", "{rows:?}");
+        assert!(
+            rows[0]
+                .findings
+                .iter()
+                .any(|line| line.contains("read_file") && line.contains("failed")),
+            "{:?}",
+            rows[0].findings
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
