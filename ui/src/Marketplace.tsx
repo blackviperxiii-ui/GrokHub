@@ -332,8 +332,13 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
     const done = await run(async () => {
       const market = await fetchPluginMarket(url);
       if (mine !== catalogSeq.current) return market.page;
-      showCatalog(market);
-      setMarketUrl(market.page.marketUrl);
+      const outcome = pageOutcome(market.page);
+      if (outcome && !outcome.ok) {
+        dropCatalog();
+      } else {
+        showCatalog(market);
+        setMarketUrl(market.page.marketUrl);
+      }
       return market.page;
     }, "Loading catalog…");
     // A fetch that fails reads nothing, so it never keeps an earlier
@@ -519,7 +524,21 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
           )}
         </div>
       )}
-      {entries.length > 0 && shown.length === 0 && <p className="empty">{MARKET_NONE_MATCHED}</p>}
+      {entries.length > 0 && shown.length === 0 && (
+        <div className="empty">
+          <p>{MARKET_NONE_MATCHED}</p>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setQuery("");
+              setCategory("");
+            }}
+          >
+            Clear
+          </button>
+        </div>
+      )}
       {page && shown.length > 0 && (
         <ul className="rows" aria-label="Marketplace">
           {shown.map((entry) => {
@@ -574,7 +593,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
             Plugin catalog
             <input value={marketUrl} placeholder="Paste a catalog link (https://…)" onChange={(e) => setMarketUrl(e.target.value)} />
           </label>
-          <button type="submit" disabled={busy}>
+          <button type="submit" disabled={busy || !marketUrl.trim()}>
             Load catalog
           </button>
           <button
