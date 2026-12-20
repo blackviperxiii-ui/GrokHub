@@ -12,6 +12,7 @@ import {
   resetEditorDirtyForTests,
   setDirtySource,
   setEditorDirty,
+  subscribeEditorDirty,
   writeEditorDraft,
 } from "./editorDirty";
 
@@ -117,5 +118,18 @@ describe("editorDirty", () => {
     releaseEditorSource(fresh);
     expect(isEditorDirty()).toBe(false);
     expect(editorCloseHandlers()).toBeNull();
+  });
+
+  it("notifies subscribers when close handlers change with the same label", () => {
+    let calls = 0;
+    const stop = subscribeEditorDirty(() => {
+      calls += 1;
+    });
+    const handlers = { save: async () => {}, discard: () => {} };
+    setDirtySource("memory", "SOUL.md", handlers);
+    expect(calls).toBe(1);
+    setDirtySource("memory", "SOUL.md", null);
+    expect(calls).toBe(2);
+    stop();
   });
 });

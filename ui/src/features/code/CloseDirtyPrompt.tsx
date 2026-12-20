@@ -24,14 +24,27 @@ import {
 export function CloseDirtyPrompt() {
   const [asking, setAsking] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [path, setPath] = useState<string | null>(editorDirtyPath());
   const unlistenRef = useRef<(() => void) | null>(null);
-  const liveRef = useRef(true);
+  const mountedRef = useRef(true);
+  const savingRef = useRef(false);
   const attachRef = useRef<() => Promise<void>>(async () => {});
   const box = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => subscribeEditorDirty(() => setPath(editorDirtyPath())), []);
+  useEffect(
+    () =>
+      subscribeEditorDirty(() => {
+        const next = editorDirtyPath();
+        setPath(next);
+        if (next === null) {
+          setAsking(false);
+          setSaveError(null);
+        }
+      }),
+    [],
+  );
 
   useEffect(() => {
     function onBeforeUnload(event: BeforeUnloadEvent) {
@@ -45,7 +58,8 @@ export function CloseDirtyPrompt() {
 
   useEffect(() => {
     if (!inShell()) return;
-    liveRef.current = true;
+    let live = true;
+    mountedRef.current = true;
 
     async function passThrough(): Promise<void> {
       unlistenRef.current?.();
@@ -56,11 +70,11 @@ export function CloseDirtyPrompt() {
       } catch {
         /* web or denied */
       }
-      if (liveRef.current) await attachRef.current();
+      if (live) await attachRef.current();
     }
 
     async function attach(): Promise<void> {
-      if (!liveRef.current) return;
+      if (!live) return;
       try {
         const win = await currentWindow();
         const unlisten = await win.onCloseRequested(async (event) => {
@@ -69,15 +83,17 @@ export function CloseDirtyPrompt() {
           const decision = closeDecision(isEditorDirty(), editorDirtyPath());
           if (decision.kind === "ask") {
             setPath(decision.path);
+            setSaveError(null);
             setAsking(true);
             return;
           }
           await passThrough();
         });
-        if (!liveRef.current) {
+        if (!live) {
           unlisten();
           return;
         }
+        unlistenRef.current?.();
         unlistenRef.current = unlisten;
       } catch {
         /* window gone or API missing */
@@ -91,20 +107,24 @@ export function CloseDirtyPrompt() {
       const decision = closeDecision(isEditorDirty(), editorDirtyPath());
       if (decision.kind === "ask") {
         setPath(decision.path);
+        setSaveError(null);
         setAsking(true);
       }
     };
     void attach();
 
     return () => {
-      liveRef.current = false;
+      live = false;
+      mountedRef.current = false;
       unlistenRef.current?.();
       unlistenRef.current = null;
       delete (window as Window & { __GROKHUB_CLOSE_DIRTY__?: () => void }).__GROKHUB_CLOSE_DIRTY__;
     };
   }, []);
 
-  useModalFocus(box, asking, undefined, () => setAsking(false));
+  useModalFocus(box, asking, undefined, () => {
+    if (!savingRef.current) setAsking(false);
+  });
   useEffect(() => {
     if (asking) cancel.current?.focus();
   }, [asking]);
@@ -120,7 +140,7 @@ export function CloseDirtyPrompt() {
     } catch {
       /* web or denied */
     }
-    if (liveRef.current) await attachRef.current();
+    if (mountedRef.current) await attachRef.current();
   }
 
   // A source whose page is gone has no way to save: offering Save would do nothing.
@@ -128,27 +148,39 @@ export function CloseDirtyPrompt() {
 
   async function onSave() {
     const acts = editorCloseHandlers();
-    if (!acts || !savable || saving) return;
+    if (!acts || !savable || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
+    setSaveError(null);
     try {
       await acts.save();
       if (isEditorDirty()) return;
       setAsking(false);
       await finishAfterClean();
+    } catch (err) {
+      setSaveError(String(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
 
   function onDiscard() {
+    if (savingRef.current) return;
     discardAllDirty();
     clearEditorDraft();
+    setSaveError(null);
     setAsking(false);
     void finishAfterClean();
   }
 
   return (
-    <div className="fix-backdrop" onClick={() => setAsking(false)}>
+    <div
+      className="fix-backdrop"
+      onClick={() => {
+        if (!savingRef.current) setAsking(false);
+      }}
+    >
       <div
         ref={box}
         className="card fix-window confirm-window"
@@ -163,6 +195,11 @@ export function CloseDirtyPrompt() {
             ? `${path} has edits that aren't saved. Save them, discard them, or cancel and keep the window open.`
             : `${path} has edits that can't be saved from here. Discard them, or cancel and keep the window open.`}
         </p>
+        {saveError && (
+          <p className="note status status--error" role="alert">
+            {saveError}
+          </p>
+        )}
         <div className="card-buttons">
           {savable && (
             <button type="button" onClick={() => void onSave()} disabled={saving}>
@@ -172,7 +209,15 @@ export function CloseDirtyPrompt() {
           <button type="button" className="danger" onClick={onDiscard} disabled={saving}>
             {EDITOR_CLOSE_DISCARD}
           </button>
-          <button ref={cancel} type="button" className="quiet" onClick={() => setAsking(false)} disabled={saving}>
+          <button
+            ref={cancel}
+            type="button"
+            className="quiet"
+            onClick={() => {
+              if (!savingRef.current) setAsking(false);
+            }}
+            disabled={saving}
+          >
             {EDITOR_CLOSE_CANCEL}
           </button>
         </div>

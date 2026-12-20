@@ -83,6 +83,7 @@ export function splitRows(hunk: Hunk): SplitRow[] {
   const rows: SplitRow[] = [];
   let dels: DiffLine[] = [];
   let adds: DiffLine[] = [];
+  let prevKind: LineKind | null = null;
   const flush = () => {
     for (let i = 0; i < Math.max(dels.length, adds.length); i++) {
       rows.push({ old: dels[i] ?? null, new: adds[i] ?? null });
@@ -94,11 +95,23 @@ export function splitRows(hunk: Hunk): SplitRow[] {
     if (line.kind === "del") {
       if (adds.length) flush();
       dels.push(line);
+      prevKind = "del";
     } else if (line.kind === "add") {
       adds.push(line);
+      prevKind = "add";
+    } else if (line.kind === "meta") {
+      if (prevKind === "add") {
+        adds.push(line);
+      } else if (prevKind === "del") {
+        dels.push(line);
+      } else {
+        flush();
+        rows.push({ old: line, new: null });
+      }
     } else {
       flush();
-      rows.push({ old: line, new: line.kind === "ctx" ? line : null });
+      rows.push({ old: line, new: line });
+      prevKind = "ctx";
     }
   }
   flush();
