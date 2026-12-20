@@ -2066,7 +2066,7 @@ fn child_system(parent: &str, persona: &str, explore: bool) -> String {
     }
     if explore {
         text.push_str(
-            "You are an explore subagent. You may only use read-only search tools (read_file, list_dir, grep, glob, repo_map, lsp). Never edit files or run shell writes. Return a short summary with file:line references and keep raw tool output in your own context.",
+            "You are an explore subagent. You may only use read-only search tools (read_file, list_dir, grep, glob, repo_map, code_explore, lsp). Never edit files or run shell writes. Return a short summary with file:line references and keep raw tool output in your own context.",
         );
     } else {
         text.push_str(

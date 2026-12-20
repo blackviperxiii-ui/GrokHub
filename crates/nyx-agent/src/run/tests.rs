@@ -6085,6 +6085,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "glob".to_string(),
             "get_command_or_subagent_output".to_string(),
             "repo_map".to_string(),
+            "code_explore".to_string(),
             "write".to_string(),
             "search_replace".to_string(),
             "run_terminal_command".to_string(),
@@ -9644,6 +9645,9 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ("glob", r#"{"pattern":"**/*.rs","path":"crates"}"#, "crates"),
         ("repo_map", r#"{"path":"crates"}"#, "crates"),
         ("repo_map", "{}", ALL),
+        ("code_explore", r#"{"query":"alpha"}"#, "alpha"),
+        ("code_explore", r#"{"query":"alpha","path":"src"}"#, "alpha"),
+        ("code_explore", "{}", ALL),
         ("board_cards", r#"{"assigned":"Nyx"}"#, ALL),
         (
             "lsp",
@@ -9901,7 +9905,9 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         // The desktop.
         ("screenshot", "{}", ALL),
+        ("screen_controls", "{}", ALL),
         ("click", r#"{"x":10,"y":20,"text":"hello"}"#, ALL),
+        ("set_control_text", r#"{"ref":"0/0/1","text":"hi"}"#, ALL),
         ("move", r#"{"x":10,"y":20}"#, ALL),
         ("drag", r#"{"x":10,"y":20,"to_x":30,"to_y":40}"#, ALL),
         ("scroll", r#"{"x":10,"y":20,"dy":-3}"#, ALL),
@@ -10062,7 +10068,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 102);
+    assert_eq!(native.len(), 105);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
