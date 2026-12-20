@@ -169,28 +169,43 @@ pub fn save(
         } else {
             property
         };
-        let mut row = if github {
-            ProjectBoard::github(project_id, &board_id, mine)
-        } else if obsidian {
-            ProjectBoard::obsidian(project_id, &board_id, mine)
-        } else {
-            ProjectBoard::notion(project_id, &board_id, mine)
-        };
-        if let Some((id, _)) = project.clone() {
-            if let Some(existing) = load_board_watch(config_dir)?
-                .projects
-                .into_iter()
-                .find(|row| row.project_id == id)
-            {
-                row = existing;
+        let proj_id = project_id.to_string();
+        let next_provider = input.provider.clone();
+        let next_mine = mine.to_string();
+        let next_prop = property.to_string();
+        let next_kind = kind.to_string();
+        let has_project = project.is_some();
+        nyx_core::board_watch::update_config(config_dir, |cfg| {
+            let mut row = if github {
+                ProjectBoard::github(&proj_id, &board_id, &next_mine)
+            } else if obsidian {
+                ProjectBoard::obsidian(&proj_id, &board_id, &next_mine)
+            } else {
+                ProjectBoard::notion(&proj_id, &board_id, &next_mine)
+            };
+            if has_project {
+                if let Some(existing) = cfg
+                    .projects
+                    .iter()
+                    .find(|r| r.project_id == proj_id)
+                    .cloned()
+                {
+                    row = existing;
+                }
             }
-        }
-        row.provider = input.provider.clone();
-        row.board_id = board_id;
-        row.mine = mine.to_string();
-        row.assignee_property = property.to_string();
-        row.assignee_kind = kind.to_string();
-        upsert_board_project(config_dir, row)?;
+            row.provider = next_provider;
+            row.board_id = board_id;
+            row.mine = next_mine;
+            row.assignee_property = next_prop;
+            row.assignee_kind = next_kind;
+            if let Some(slot) = cfg.projects.iter_mut().find(|r| r.project_id == proj_id) {
+                *slot = row;
+            } else {
+                cfg.projects.push(row);
+            }
+            cfg.enabled = input.enabled;
+        })?;
+        return view_from(config_dir, project);
     }
     set_board_watch_enabled(config_dir, input.enabled)?;
     view_from(config_dir, project)

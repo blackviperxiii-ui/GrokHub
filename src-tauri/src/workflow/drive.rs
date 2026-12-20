@@ -164,8 +164,8 @@ fn dispatch(app: &AppHandle, state: &ShellState, id: &str, now: u64) -> Result<(
         };
         let settings = current(&state);
         let stop = chat_turn(app.clone(), &state, say.chat.clone(), turn, settings).await;
-        // A turn refused before it began leaves the card settled all the same.
-        if stop.is_err() && card_chat::running(&say.chat) {
+        // A turn that ended before chat_turn settled the card still settles it.
+        if card_chat::running(&say.chat) {
             card_chat::turn_ended(&state.config_dir, &say.chat, &stop);
         }
     });
