@@ -2694,6 +2694,38 @@ fn a_refused_steps_span_carries_its_own_step_number() {
 }
 
 #[test]
+fn an_unresolved_action_downgrades_a_checker_ok() {
+    let r = rig("unresolved", Box::new(|_| Act::Done));
+    let open =
+        crate::harness::desktop_journal::begin(&r.dir, CHAT, "c-lost", "click", r#"{"x":1,"y":2}"#)
+            .expect("journal");
+    drop(open);
+    let mut ep = r.episode("Turn on Wi-Fi in Settings");
+    r.run(&mut ep, &mut EpisodeView::default());
+    let spans = r.spans();
+    let first = spans
+        .iter()
+        .find(|s| s.tool == VERIFY_TOOL)
+        .expect("VerifyGate ran");
+    assert_eq!(first.result, "fail", "{}", first.claim);
+    assert!(
+        first.claim.contains("unknown"),
+        "checker Ok must not pass while an action is unresolved: {}",
+        first.claim
+    );
+    let asked = r.model.worker_calls.lock().unwrap();
+    let prompt = first_text(&asked[0], 2);
+    assert!(
+        prompt.contains("may or may not have run"),
+        "resume note missing: {prompt}"
+    );
+    assert!(
+        prompt.contains("do not repeat them"),
+        "resume note missing: {prompt}"
+    );
+}
+
+#[test]
 fn ended_episode_carries_chat_recap_into_next_episode_worker_input() {
     let r = rig("chat-recap", Box::new(|_| Act::Done));
     let mut ep = Episode::begin("ep-recap", CHAT, "and you still aren't", T0, &[]);
