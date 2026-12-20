@@ -50,6 +50,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "glob",
     "get_command_or_subagent_output",
     "repo_map",
+    "code_explore",
     "write",
     "search_replace",
     "run_terminal_command",
@@ -301,6 +302,7 @@ mod tests {
                 "glob",
                 "get_command_or_subagent_output",
                 "repo_map",
+                "code_explore",
                 "write",
                 "search_replace",
                 "run_terminal_command",
@@ -308,8 +310,9 @@ mod tests {
                 "board_cards",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 11);
+        assert_eq!(CODING_TOOLS_LIVE, 12);
         assert!(CODING_TOOLS.contains(&"repo_map"));
+        assert!(CODING_TOOLS.contains(&"code_explore"));
     }
 
     #[test]
@@ -507,6 +510,7 @@ mod tests {
                 "glob",
                 "get_command_or_subagent_output",
                 "repo_map",
+                "code_explore",
                 "write",
                 "search_replace",
                 "run_terminal_command",

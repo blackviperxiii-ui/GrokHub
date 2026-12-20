@@ -2,6 +2,7 @@
 
 pub(crate) mod batch;
 pub(crate) mod board_cards;
+mod code_explore;
 pub(crate) mod coding;
 pub(crate) mod connections;
 pub(crate) mod control;
@@ -622,6 +623,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         "glob" => glob::run(ctx.workspace, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
+        code_explore::NAME => code_explore::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
         "scheduler_list" => control::scheduler_list(),
         // MCP connector search; `tool_search` below is the native deferred index.
@@ -688,6 +690,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "glob"
             | "lsp"
             | "repo_map"
+            | "code_explore"
             | "write"
             | "search_replace"
             | "run_terminal_command"

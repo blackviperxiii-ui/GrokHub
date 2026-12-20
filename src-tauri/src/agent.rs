@@ -3428,6 +3428,7 @@ mod tests {
                 "merge_subagent_work",
                 "merge_work",
                 "repo_map",
+                "code_explore",
                 "lsp",
                 "ptc",
                 "run_tool_script",

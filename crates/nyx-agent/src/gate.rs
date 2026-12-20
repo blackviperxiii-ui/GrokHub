@@ -21,6 +21,7 @@ const READONLY: &[&str] = &[
     "glob",
     "lsp",
     "repo_map",
+    "code_explore",
     "board_cards",
     "get_command_or_subagent_output",
     "scheduler_list",

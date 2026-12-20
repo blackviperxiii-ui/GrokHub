@@ -55,6 +55,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "run_terminal_command",
     "get_command_or_subagent_output",
     "repo_map",
+    "code_explore",
     "todo_write",
     "board_cards",
     "tool_search",
