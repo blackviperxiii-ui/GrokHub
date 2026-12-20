@@ -77,7 +77,7 @@ pub struct LineWrite<'a> {
 pub enum Remembered {
     /// A new node file was written.
     New(String),
-    /// The line was already a node. Its `evidence` went up by one (and a
+    /// The line was already a node. Eligible repeats add evidence (and a
     /// tombstone was lifted on an explicit remember).
     Known(String),
 }
@@ -262,7 +262,7 @@ pub fn remember_context(
             if card.revive {
                 store.revive(&id)?;
             }
-            let _ = store.touch_context(&id, &meta, now_ms);
+            let _ = store.touch_context(&id, &meta, sensitivity, now_ms);
             Ok(Remembered::Known(id))
         }
         Err(err) => Err(err),

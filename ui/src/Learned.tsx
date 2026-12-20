@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   editMemoryRow,
   forgetMemoryRow,
@@ -8,6 +8,7 @@ import {
   learnedAct,
   learnedSay,
   pauseMemoryRow,
+  undoForgetMemoryRow,
   type LearnedAct,
   type LearnedLine,
   type LearnedRow,
@@ -21,6 +22,7 @@ import {
   type TrustRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { subscribePersonalChanges } from "./personalChanges";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
 export const LEARNED_PAUSED = "Activity learning is paused. Existing patterns stay in place. Personal cards, Pulse preferences, and local model tuning have separate controls.";
@@ -35,7 +37,7 @@ export const ASKS_NOTE = `${PRODUCT_NAME} tried these on a share of real work an
 export const ASK_YES = "Yes noted. The change goes in the next time it looks.";
 export const ASK_NO = "No noted. It won't ask about this again for a month.";
 export const DECISIONS_EMPTY = "No changes made yet. When it adjusts something for you, it shows up here.";
-export const LOOPS_NOTE = `Things ${PRODUCT_NAME} noticed in your Personal cards and is still tracking. You can edit, pause, or forget any of them.`;
+export const LOOPS_NOTE = `Things ${PRODUCT_NAME} noticed in your Personal cards and is still tracking. You can pause or forget a loop. Editing its card saves your own words in Personal and ends the old inferred loop.`;
 
 const DIAL: Record<TrustDial, string> = {
   watch: "Watch only",
@@ -211,6 +213,11 @@ function contextualLoops(notes: MemoryNotes): MemoryRow[] {
 export function Learned() {
   const [view, setView] = useState<LearnedView | null>(null);
   const [loops, setLoops] = useState<MemoryRow[]>([]);
+  const [personalWritesOn, setPersonalWritesOn] = useState(true);
+  const [loopReadError, setLoopReadError] = useState<string | null>(null);
+  const [forgottenLoop, setForgottenLoop] = useState<string | null>(null);
+  const loopRead = useRef(0);
+  const loopWriting = useRef(false);
   const [loopEditId, setLoopEditId] = useState<string | null>(null);
   const [loopDraft, setLoopDraft] = useState("");
   const [note, setNote] = useState<string | null>(null);
@@ -219,27 +226,68 @@ export function Learned() {
   const [importing, setImporting] = useState(false);
   const [said, setSaid] = useState<string | null>(null);
 
-  useEffect(() => {
-    getLearned().then(setView, (err) => setNote(errorText(err)));
-    if (typeof getMemory === "function") {
-      getMemory().then(
-        (notes) => setLoops(contextualLoops(notes)),
-        () => {},
-      );
+  const loadLoops = useCallback(async () => {
+    if (typeof getMemory !== "function") return;
+    const read = ++loopRead.current;
+    try {
+      const notes = await getMemory();
+      if (read === loopRead.current) {
+        setLoops(contextualLoops(notes));
+        setPersonalWritesOn(notes.writesOn);
+        setLoopReadError(null);
+      }
+    } catch (err) {
+      if (read === loopRead.current) setLoopReadError(errorText(err));
     }
   }, []);
 
-  async function runLoop(work: Promise<MemoryNotes>, done: string) {
+  const cancelLoopReads = useCallback(() => { ++loopRead.current; }, []);
+
+  useEffect(() => {
+    let live = true;
+    getLearned().then(
+      (next) => { if (live) setView(next); },
+      (err) => { if (live) setNote(errorText(err)); },
+    );
+    queueMicrotask(() => { if (live) void loadLoops(); });
+    const unsubscribe = subscribePersonalChanges(() => void loadLoops());
+    return () => {
+      live = false;
+      cancelLoopReads();
+      unsubscribe();
+    };
+  }, [cancelLoopReads, loadLoops]);
+
+  async function runLoop(work: () => Promise<MemoryNotes>, done: string, after?: () => void) {
+    if (loopWriting.current) return;
+    loopWriting.current = true;
+    const read = loopRead.current;
     setBusy(true);
     try {
-      const next = await work;
-      setLoops(contextualLoops(next));
+      const next = await work();
+      // A later invalidation already asked for a newer copy. Don't replace it
+      // with this operation's older snapshot as its reply arrives.
+      if (read === loopRead.current) {
+        ++loopRead.current;
+        setLoops(contextualLoops(next));
+        setPersonalWritesOn(next.writesOn);
+        setLoopReadError(null);
+      }
       setLoopEditId(null);
       setNote(done);
+      after?.();
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      loopWriting.current = false;
       setBusy(false);
+    }
+  }
+
+  function saveLoop(loop: MemoryRow) {
+    const text = loopDraft.trim();
+    if (text && text !== loop.text.trim() && personalWritesOn && !busy) {
+      void runLoop(() => editMemoryRow(loop.id, text), "Correction saved in Personal.");
     }
   }
 
@@ -281,6 +329,20 @@ export function Learned() {
         <p className="note" role="status">
           {note}
         </p>
+      )}
+      {forgottenLoop && (
+        <button
+          type="button"
+          className="quiet"
+          disabled={busy}
+          onClick={() => void runLoop(
+            () => undoForgetMemoryRow(forgottenLoop),
+            "Restored to Personal.",
+            () => setForgottenLoop(null),
+          )}
+        >
+          Undo last forgotten Personal card
+        </button>
       )}
       {view?.paused && <p className="note warn">{LEARNED_PAUSED}</p>}
       {view && (
@@ -324,14 +386,25 @@ export function Learned() {
         </p>
       )}
       {view && <Trust trust={view.trust} busy={busy} run={run} />}
-      {(view || loops.length > 0) && (
+      {(view || loops.length > 0 || loopReadError) && (
         <details className="learned-details">
           <summary>Details</summary>
           <div className="learned-details-body">
-            {loops.length > 0 && (
+            {loopReadError && (
+              <div role="status">
+                <p className="note">Couldn't read Personal learning loops: {loopReadError}</p>
+                <button type="button" className="quiet" onClick={() => void loadLoops()}>
+                  Retry Personal learning loops
+                </button>
+              </div>
+            )}
+            {!loopReadError && loops.length > 0 && (
               <section aria-label="Active learning loops">
                 <h3>Active learning loops</h3>
                 <p className="note">{LOOPS_NOTE}</p>
+                {!personalWritesOn && (
+                  <p className="note">Personal saving is off. You can still pause or forget existing cards.</p>
+                )}
                 <ul className="rows" aria-label="Contextual learning loops">
                   {loops.map((loop) => (
                     <li
@@ -343,7 +416,18 @@ export function Learned() {
                         <input
                           aria-label={`Steer ${loop.text}`}
                           value={loopDraft}
+                          disabled={busy}
                           onChange={(e) => setLoopDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              saveLoop(loop);
+                            } else if (e.key === "Escape" && !busy) {
+                              e.preventDefault();
+                              setLoopEditId(null);
+                            }
+                          }}
                         />
                       ) : (
                         <div className="card-title">{loop.text}</div>
@@ -367,19 +451,15 @@ export function Learned() {
                           <>
                             <button
                               type="button"
-                              disabled={busy || !loopDraft.trim()}
-                              onClick={() =>
-                                void runLoop(
-                                  editMemoryRow(loop.id, loopDraft.trim()),
-                                  `Updated ${loopDraft.trim()}.`,
-                                )
-                              }
+                              disabled={busy || !personalWritesOn || !loopDraft.trim() || loopDraft.trim() === loop.text.trim()}
+                              onClick={() => saveLoop(loop)}
                             >
                               Save
                             </button>
                             <button
                               type="button"
                               className="quiet"
+                              disabled={busy}
                               onClick={() => setLoopEditId(null)}
                             >
                               Cancel
@@ -391,7 +471,7 @@ export function Learned() {
                               <button
                                 type="button"
                                 className="quiet"
-                                disabled={busy}
+                                disabled={busy || !personalWritesOn}
                                 aria-label={`Edit loop ${loop.text}`}
                                 onClick={() => {
                                   setLoopEditId(loop.id);
@@ -408,10 +488,8 @@ export function Learned() {
                               aria-label={`${loop.paused ? "Resume" : "Pause"} loop ${loop.text}`}
                               onClick={() =>
                                 void runLoop(
-                                  pauseMemoryRow(loop.id, !loop.paused),
-                                  loop.paused
-                                    ? `Resumed learning loop: ${loop.text}.`
-                                    : `Paused learning loop: ${loop.text}.`,
+                                  () => pauseMemoryRow(loop.id, !loop.paused),
+                                  loop.paused ? "Personal learning loop resumed." : "Personal learning loop paused.",
                                 )
                               }
                             >
@@ -423,7 +501,11 @@ export function Learned() {
                               disabled={busy}
                               aria-label={`Forget loop ${loop.text}`}
                               onClick={() =>
-                                void runLoop(forgetMemoryRow(loop.id), `Forgot ${loop.text}.`)
+                                void runLoop(
+                                  () => forgetMemoryRow(loop.id),
+                                  "Personal card forgotten.",
+                                  () => setForgottenLoop(loop.id),
+                                )
                               }
                             >
                               Forget
