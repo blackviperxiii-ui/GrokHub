@@ -68,10 +68,13 @@ pub fn taste<'a>(
         Reaction::Snooze => Kind::Picked,
         Reaction::Delete => Kind::Declined,
     };
+    let (_, weight) = reaction.lean();
     let mut out = Vec::new();
     for key in traits {
-        if let Some(id) = trait_id(key) {
-            push(&mut out, at_ms, kind, "trait", &id);
+        if let Some(subject) = trait_id(key).and_then(|id| Subject::new("trait", &id)) {
+            let mut signal = Signal::new(at_ms, kind, subject);
+            signal.value = weight as f32;
+            out.push(signal);
         }
     }
     out

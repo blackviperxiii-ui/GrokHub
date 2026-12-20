@@ -653,10 +653,10 @@ impl InterestProfile {
                 if !seen_q.insert(q.to_lowercase()) {
                     continue;
                 }
-                out.push(crate::pulse_sources::Related {
-                    query: q,
-                    topic: Some(anchor.clone()),
-                });
+                out.push(crate::pulse_sources::Related::untracked(
+                    q,
+                    Some(anchor.clone()),
+                ));
             }
         }
         out

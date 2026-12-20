@@ -7,7 +7,7 @@
 //! call it without a switch.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -21,9 +21,59 @@ use super::{Engine, Kind, Signal, Subject};
 pub const TICK_MS: u64 = 15_000;
 
 static HUB: OnceLock<Mutex<Engine>> = OnceLock::new();
-/// The user's pause, read from the folder at [`start`] and again at every
-/// look, so a pause in one app stops the other within [`TICK_MS`].
-static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The user's pause, read from the folder at start and every writer tick.
+struct PauseState {
+    // Even values admit recording. Both transitions invalidate deferred work.
+    generation: AtomicU64,
+    writing: Mutex<()>,
+}
+
+impl PauseState {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            writing: Mutex::new(()),
+        }
+    }
+
+    fn update(&self, on: bool) {
+        let before = self.generation.load(Ordering::Acquire);
+        if (before & 1 != 0) == on {
+            return;
+        }
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.generation.load(Ordering::Relaxed);
+        if (current & 1 != 0) != on {
+            self.generation
+                .store(current.wrapping_add(1), Ordering::Release);
+        }
+    }
+
+    fn recording_generation(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        (generation & 1 == 0).then_some(generation)
+    }
+
+    fn record_if_current<R>(&self, generation: u64, write: impl FnOnce() -> R) -> Option<R> {
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        (self.recording_generation() == Some(generation)).then(write)
+    }
+}
+
+static PAUSE: PauseState = PauseState::new();
+
+/// A generation in which new learning can be recorded. Deferred evidence
+/// must match the generation in which it started, not just today's pause state.
+pub fn recording_generation() -> Option<u64> {
+    PAUSE.recording_generation()
+}
+
+/// Commit bounded learning writes only if pause has not changed while they
+/// were queued. The writer must not call back into the learning engine or
+/// change the pause setting while this boundary is held.
+pub fn record_if_current<R>(generation: u64, write: impl FnOnce() -> R) -> Option<R> {
+    PAUSE.record_if_current(generation, write)
+}
 
 fn engine() -> Option<MutexGuard<'static, Engine>> {
     HUB.get()
@@ -36,7 +86,7 @@ pub fn start(config_dir: &Path) {
     let mut first = false;
     HUB.get_or_init(|| {
         first = true;
-        PAUSED.store(super::store::paused(config_dir), Ordering::Relaxed);
+        PAUSE.update(super::store::paused(config_dir));
         if !paused() && super::head_start::claim(config_dir) {
             HEAD_START_BEFORE_MS.store(crate::now_ms(), Ordering::Relaxed);
         }
@@ -52,7 +102,7 @@ pub fn start(config_dir: &Path) {
         .spawn(|| loop {
             std::thread::sleep(Duration::from_millis(TICK_MS));
             if let Some(mut e) = engine() {
-                PAUSED.store(super::store::paused(e.config_dir()), Ordering::Relaxed);
+                PAUSE.update(super::store::paused(e.config_dir()));
                 e.tick(crate::now_ms());
             }
         });
@@ -85,6 +135,9 @@ pub fn set_utc_offset_min(offset_min: i32) {
 }
 
 fn head_start(before_ms: u64) {
+    let Some(generation) = recording_generation() else {
+        return;
+    };
     let Some(config_dir) = engine().map(|e| e.config_dir().to_path_buf()) else {
         return;
     };
@@ -95,7 +148,9 @@ fn head_start(before_ms: u64) {
         local_hour,
     );
     super::head_start::feed(signals, crate::now_ms(), |step| {
-        if let Some(mut e) = engine() {
+        if let Some(mut e) = engine()
+            && recording_generation() == Some(generation)
+        {
             step(&mut e);
         }
     });
@@ -121,7 +176,7 @@ pub fn now() -> super::now::Snapshot {
 
 /// Whether the user has learning paused. While it is, nothing is recorded.
 pub fn paused() -> bool {
-    PAUSED.load(Ordering::Relaxed)
+    recording_generation().is_none()
 }
 
 /// The user's pause or resume. What was learned before stays as it is.
@@ -130,27 +185,23 @@ pub fn set_paused(on: bool) -> Result<(), String> {
         return Ok(());
     };
     super::store::set_paused(e.config_dir(), on)?;
-    PAUSED.store(on, Ordering::Relaxed);
+    PAUSE.update(on);
     Ok(())
 }
 
 /// Records one signal. Memory only; nothing before [`start`] or while
 /// learning is paused.
 pub fn note(signal: Signal) {
-    if paused() {
-        return;
-    }
-    if let Some(mut e) = engine() {
-        e.record(signal);
-    }
+    note_all(std::iter::once(signal));
 }
 
-/// Records several signals under one lock.
+/// Records several signals under one lock. Reject queued events from an
+/// earlier generation rather than backfilling them after a pause/resume.
 pub fn note_all(signals: impl IntoIterator<Item = Signal>) {
-    if paused() {
-        return;
-    }
-    if let Some(mut e) = engine() {
+    if let Some(generation) = recording_generation()
+        && let Some(mut e) = engine()
+        && recording_generation() == Some(generation)
+    {
         for s in signals {
             e.record(s);
         }
@@ -512,4 +563,27 @@ pub fn behavioral_brief_in(
 pub fn behavioral_brief(now_ms: u64, max_chars: usize) -> String {
     read(|e| behavioral_brief_in(e.config_dir(), Some(e.beliefs()), now_ms, max_chars))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_write_cannot_commit_after_pause_or_resume() {
+        let pause = PauseState::new();
+        let queued = pause.recording_generation().unwrap();
+        pause.update(true);
+        assert_eq!(
+            pause.record_if_current(queued, || panic!("paused write")),
+            None::<()>
+        );
+        pause.update(false);
+        assert_eq!(
+            pause.record_if_current(queued, || panic!("stale write")),
+            None::<()>
+        );
+        let current = pause.recording_generation().unwrap();
+        assert_eq!(pause.record_if_current(current, || 42), Some(42));
+    }
 }

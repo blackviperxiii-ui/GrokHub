@@ -1164,17 +1164,29 @@ pub fn plain_why(card: &UpdateCard) -> Option<String> {
 /// `TODAY_MAX` in all), then everything else, newest first. Retired posts are
 /// left out. No score gate: the writer already chose what is worth posting.
 pub fn feed_day(cards: &[UpdateCard], inputs: &PulseInputs) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
+    feed_day_ranked(cards, inputs, |_| true, std::convert::identity)
+}
+
+/// Personalize eligible cards before applying today's limits: a relevant
+/// recent post can win a slot, but never displace a newer day's boundary or
+/// break the per-source diversity cap.
+pub fn feed_day_ranked(
+    cards: &[UpdateCard],
+    inputs: &PulseInputs,
+    allowed: impl Fn(&UpdateCard) -> bool,
+    rank: impl FnOnce(Vec<UpdateCard>) -> Vec<UpdateCard>,
+) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
     let now = inputs.now_ms;
     let mut posts: Vec<UpdateCard> = cards
         .iter()
         .filter(|c| is_feed_card(c) && pulse_visible(c, now) && !post_retired(c, now))
-        .filter(|c| !reaction_quiet(c, inputs))
+        .filter(|c| !reaction_quiet(c, inputs) && allowed(c))
         .cloned()
         .collect();
     posts.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
     let mut today = Vec::new();
     let mut older = Vec::new();
-    for card in posts {
+    for card in rank(posts) {
         let fresh = now < card.created_at.saturating_add(TODAY_WINDOW_MS);
         let from_source = today
             .iter()
@@ -3258,6 +3270,68 @@ mod tests {
         );
         assert_eq!(older, vec!["h3", "s10", "s11", "s12", "s13", "y"]);
         assert_eq!(feed_posts(&cards, &inputs).len(), 18, "nothing is lost");
+    }
+
+    #[test]
+    fn filtering_muted_posts_before_today_slots_makes_room_for_the_next_post() {
+        let now = 8_000_000;
+        let mut cards = vec![
+            source_post("muted", "shared source", now - 1),
+            source_post("first", "shared source", now - 2),
+            source_post("second", "shared source", now - 3),
+        ];
+        cards[0].title = "Compiler performance update".into();
+        cards[1].title = "Bread recipe".into();
+        cards[2].title = "Gardening tips".into();
+        let signals = crate::card_taste::PulseSignals {
+            muted_topics: vec!["compiler".into()],
+            ..Default::default()
+        };
+        let inputs = PulseInputs {
+            now_ms: now,
+            ..Default::default()
+        };
+        let (today, older) = feed_day_ranked(
+            &cards,
+            &inputs,
+            |c| signals.allows_card(c),
+            std::convert::identity,
+        );
+        assert_eq!(
+            today.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(older.is_empty());
+    }
+
+    #[test]
+    fn personalization_can_win_a_today_slot_without_breaking_source_diversity() {
+        let now = 50_000_000;
+        let mut cards = vec![
+            source_post("newest", "shared source", now - 10),
+            source_post("generic", "shared source", now - 20),
+            source_post("tailored", "shared source", now - 30),
+        ];
+        cards[2].pulse.traits = vec!["topic:espresso".into()];
+        let signals = crate::card_taste::PulseSignals {
+            taste_weights: std::collections::BTreeMap::from([("topic:espresso".into(), 1.0)]),
+            ..Default::default()
+        };
+        let inputs = PulseInputs {
+            now_ms: now,
+            ..Default::default()
+        };
+        let (today, older) = feed_day_ranked(
+            &cards,
+            &inputs,
+            |c| signals.allows_card(c),
+            |posts| crate::card_taste::rank_from_signals(posts, None, &signals, now),
+        );
+        assert_eq!(
+            today.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["tailored", "newest"]
+        );
+        assert_eq!(older[0].id, "generic");
     }
 
     #[test]

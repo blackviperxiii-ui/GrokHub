@@ -23,14 +23,14 @@ import {
 import { PRODUCT_NAME } from "./brand";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
-export const LEARNED_PAUSED = "Learning is paused. Nothing new is counted until you turn it back on.";
+export const LEARNED_PAUSED = "Activity learning is paused. Existing patterns stay in place. Personal cards, Pulse preferences, and local model tuning have separate controls.";
 export const LEARNED_EMPTY = "Nothing learned yet. It builds up as you use quick chips, cards and runs.";
 
 export const TRUST_NOTE = `How far ${PRODUCT_NAME} may go in each area. Watch only keeps learning and shows nothing. Offer only asks every time. Act when sure makes a change once you've said yes to it three times, and it can always be undone. Deleting, spending, sending and permissions always ask.`;
 export const TRUST_ASKING = "Too much was undone lately, so everything asks first for a few days.";
 export const TRUST_RESTING = "An area that got worse asks first for a month.";
-export const CARRY_NOTE = `A backup saves everything ${PRODUCT_NAME} learned into one file on this computer so you can copy it to another computer. The report shows any errors ${PRODUCT_NAME} ran into, using numbers only. Nothing leaves your computer.`;
-export const IMPORT_WARN = "Taking in a backup replaces what was learned on this computer. What is here now is kept once, so you can put it back.";
+export const CARRY_NOTE = `A backup saves the activity patterns and decision history shown here so you can move them to another computer. The report shows any errors ${PRODUCT_NAME} ran into, using numbers only. Nothing leaves your computer.`;
+export const IMPORT_WARN = "Taking in a backup replaces the activity patterns and decision history shown here. One copy is kept so you can put it back.";
 export const ASKS_NOTE = `${PRODUCT_NAME} tried these on a share of real work and they held. It asks because of how far you let this area go. A change made this way can still be undone.`;
 export const ASK_YES = "Yes noted. The change goes in the next time it looks.";
 export const ASK_NO = "No noted. It won't ask about this again for a month.";
@@ -193,7 +193,9 @@ const STAGE: Record<LearnedStage, string> = {
 
 function proof(row: LearnedRow) {
   if (row.stage === "wrong" || row.stage === "pinned") return STAGE[row.stage];
-  const seen = row.evidence === 1 ? "Seen once" : `Seen ${row.evidence} times`;
+  const seen = row.key.startsWith("trait:")
+    ? "Based on Pulse feedback"
+    : row.evidence === 1 ? "Seen once" : `Seen ${row.evidence} times`;
   return `${seen} · ${row.sure}% sure · ${STAGE[row.stage]}`;
 }
 
@@ -284,7 +286,7 @@ export function Learned() {
       {view && (
         <div className="card-buttons">
           <button type="button" className="quiet" disabled={busy} onClick={() => void run({ kind: view.paused ? "resume" : "pause" }, view.paused ? "Learning is back on." : "Learning is paused.")}>
-            {view.paused ? "Resume learning" : "Pause learning"}
+            {view.paused ? "Resume activity learning" : "Pause activity learning"}
           </button>
         </div>
       )}
@@ -477,15 +479,15 @@ export function Learned() {
       {view && !empty && !confirming && (
         <div className="card-buttons">
           <button type="button" className="quiet" disabled={busy} onClick={() => setConfirming(true)}>
-            Forget everything…
+            Clear activity learning…
           </button>
         </div>
       )}
       {confirming && (
         <div className="confirm">
-          <p className="note warn">This clears everything {PRODUCT_NAME} learned from how you use it. It can't be undone.</p>
-          <button type="button" disabled={busy} onClick={() => void run({ kind: "forgetAll" }, "Forgot everything.")}>
-            Forget everything
+          <p className="note warn">This clears the activity patterns and decision history shown here. It does not erase personal cards, chat history, Pulse preferences, or separate model tuning. It can't be undone.</p>
+          <button type="button" disabled={busy} onClick={() => void run({ kind: "forgetAll" }, "Cleared activity learning.")}>
+            Clear activity learning
           </button>
           <button type="button" className="quiet" onClick={() => setConfirming(false)}>
             Cancel

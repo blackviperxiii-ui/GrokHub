@@ -36,6 +36,7 @@ pub const HIDE_AT: f64 = -1.5;
 pub const DECAY_HALF_LIFE_MS: u64 = 30 * 86_400_000;
 /// Minimum weight retained by very old events so persistent signals don't vanish.
 const DECAY_FLOOR: f64 = 0.15;
+const IMPLICIT_REPEAT_MS: u64 = 86_400_000;
 /// How far a point of score moves a card on the page, in ms (6 hours).
 pub const RANK_MS_PER_POINT: f64 = 6.0 * 3_600_000.0;
 /// The most a score moves a card, in points.
@@ -182,6 +183,17 @@ impl Taste {
     /// Note a reaction. Dismiss never calls this.
     pub fn record(&mut self, card_id: &str, traits: Vec<String>, reaction: Reaction, now_ms: u64) {
         if traits.is_empty() {
+            return;
+        }
+        // Reopening the same post repeatedly is not independent evidence.
+        if matches!(
+            reaction,
+            Reaction::Engage | Reaction::Dwell | Reaction::Snooze
+        ) && self.events.iter().rev().any(|event| {
+            event.card_id == card_id
+                && event.reaction == reaction
+                && now_ms.saturating_sub(event.at_ms) < IMPLICIT_REPEAT_MS
+        }) {
             return;
         }
         // The app-wide learning engine sees every reaction too (a no-op
@@ -353,6 +365,29 @@ fn trait_topic_value(trait_key: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+fn trait_belief<'a>(
+    beliefs: &'a crate::learn::Beliefs,
+    key: &str,
+) -> Option<&'a crate::learn::Belief> {
+    let id = crate::learn::sources::trait_id(key)?;
+    let subject = crate::learn::Subject::new("trait", &id)?;
+    beliefs.get(&subject)
+}
+
+/// Explicit corrections are authoritative across consumers: an old taste
+/// event must not make a corrected trait rise or drive another search.
+fn suppress_corrected(weights: &mut BTreeMap<String, f64>, beliefs: &crate::learn::Beliefs) {
+    use crate::learn::Standing;
+    weights.retain(|key, _| {
+        !trait_belief(beliefs, key).is_some_and(|belief| {
+            matches!(
+                belief.standing,
+                Standing::Wrong | Standing::Forgotten { .. }
+            )
+        })
+    });
+}
+
 impl PulseSignals {
     /// Build a unified signal snapshot from already-loaded stores.
     pub fn from_stores(
@@ -362,7 +397,10 @@ impl PulseSignals {
         reactions: &crate::reactions::Reactions,
         now_ms: u64,
     ) -> Self {
-        let taste_weights = taste.weights_at(now_ms);
+        let mut taste_weights = taste.weights_at(now_ms);
+        let _ = crate::learn::hub::read(|engine| {
+            suppress_corrected(&mut taste_weights, engine.beliefs());
+        });
         let preferences = preferences_from_weights(&taste_weights);
         let mut interest_weights = Vec::new();
         let mut muted_topics = Vec::new();
@@ -415,6 +453,18 @@ impl PulseSignals {
         Self::from_stores(&profile, &taste, &cache.source_bias, &reactions, now_ms)
     }
 
+    /// An explicit mute wins over all inferred preferences.
+    pub fn topic_is_muted(&self, text: &str) -> bool {
+        self.muted_topics
+            .iter()
+            .any(|topic| crate::interests::names_topic(text, topic))
+    }
+
+    /// Check before placing a post into a feed bucket or scoring it.
+    pub fn allows_card(&self, card: &UpdateCard) -> bool {
+        self.muted_topics.is_empty() || !self.topic_is_muted(&card_haystack(card))
+    }
+
     /// Merge `base_topics` (from `interests.json`) with liked/avoided topic and
     /// subject traits from `card-taste.json` while excluding muted topics.
     pub fn search_topics(&self, base_topics: &[String]) -> Vec<String> {
@@ -433,6 +483,7 @@ impl PulseSignals {
             let trimmed = raw.trim();
             let lower = trimmed.to_lowercase();
             if trimmed.is_empty()
+                || self.topic_is_muted(trimmed)
                 || avoided.iter().any(|a| a == &lower)
                 || seen.iter().any(|s| s == &lower)
             {
@@ -451,9 +502,6 @@ impl PulseSignals {
                     push_unique(&cleaned, &mut out, &mut seen);
                 }
             }
-        }
-        if out.is_empty() && !base_topics.is_empty() {
-            return base_topics.to_vec();
         }
         out
     }
@@ -486,8 +534,8 @@ fn card_haystack(card: &UpdateCard) -> String {
     out
 }
 
-/// Score a card using `learn::hub` trait beliefs (if present and non-zero) with
-/// fallback to decayed `card-taste.json` weights, plus `interests.json` weights
+/// Score a card using `learn::hub` trait beliefs, with fallback to decayed
+/// `card-taste.json` weights only for unknown traits, plus `interests.json` weights
 /// and mutes, `pulse-sources.json` `source_bias`, and quieted reaction categories.
 pub fn score_with_signals(
     card: &UpdateCard,
@@ -495,42 +543,29 @@ pub fn score_with_signals(
     signals: &PulseSignals,
     now_ms: u64,
 ) -> f64 {
+    if !signals.allows_card(card) {
+        return HIDE_AT;
+    }
     let traits = card_traits(card);
     let mut score = 0.0;
     for t in &traits {
-        let belief = beliefs
-            .and_then(|b| {
-                crate::learn::sources::trait_id(t).and_then(|id| {
-                    crate::learn::Subject::new("trait", &id)
-                        .and_then(|s| b.get(&s))
-                        .map(|bl| belief_weight(bl, now_ms))
-                })
-            })
-            .unwrap_or(0.0);
-        if belief != 0.0 {
-            score += belief;
-        } else if let Some(w) = signals.taste_weights.get(t) {
-            score += *w;
-        }
+        // A neutral, wrong or forgotten belief is a real engine decision.
+        // The legacy fit is only for traits the engine has never seen.
+        score += match beliefs.and_then(|b| trait_belief(b, t)) {
+            Some(belief) => belief_weight(belief, now_ms),
+            None => signals.taste_weights.get(t).copied().unwrap_or(0.0),
+        };
     }
 
-    if !signals.muted_topics.is_empty() || !signals.interest_weights.is_empty() {
+    if !signals.interest_weights.is_empty() {
         let haystack = card_haystack(card);
-        if signals
-            .muted_topics
-            .iter()
-            .any(|m| crate::interests::names_topic(&haystack, m))
-        {
-            score += HIDE_AT - 0.1;
-        } else {
-            let mut topic_boost = 0.0;
-            for (topic, weight) in &signals.interest_weights {
-                if crate::interests::names_topic(&haystack, topic) {
-                    topic_boost += *weight;
-                }
+        let mut topic_boost = 0.0;
+        for (topic, weight) in &signals.interest_weights {
+            if crate::interests::names_topic(&haystack, topic) {
+                topic_boost += *weight;
             }
-            score += topic_boost.clamp(-0.8, 1.2);
         }
+        score += topic_boost.clamp(-0.8, 1.2);
     }
 
     if !signals.source_bias.is_empty() {

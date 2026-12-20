@@ -1710,10 +1710,41 @@ pub struct Related {
     pub query: String,
     #[serde(default)]
     pub topic: Option<String>,
+    /// Rows created before provenance was recorded may belong to someone
+    /// other than the card being unliked. Never retract them by inference.
+    #[serde(default = "yes")]
+    pub untracked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<RelatedCard>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedCard {
+    pub card_id: String,
+    pub topic: Option<String>,
+}
+
+impl Related {
+    pub fn untracked(query: String, topic: Option<String>) -> Self {
+        Self {
+            query,
+            topic,
+            untracked: true,
+            cards: Vec::new(),
+        }
+    }
+
+    pub fn topics(&self) -> impl Iterator<Item = Option<&str>> {
+        self.untracked
+            .then(|| self.topic.as_deref())
+            .into_iter()
+            .chain(self.cards.iter().map(|card| card.topic.as_deref()))
+    }
 }
 
 /// Searches queued by More like this, drained when a check starts.
 pub const RELATED_MAX: usize = 5;
+const RELATED_CARD_OWNERS_MAX: usize = 16;
 const RELATED_WORDS: usize = 6;
 
 /// A post title's main words, in order, for a related search.
@@ -1858,25 +1889,72 @@ impl SourceCache {
         }
     }
 
-    /// Queue a related search for the next check. The oldest drops past `RELATED_MAX`.
+    /// Queue a direct (untracked) related search.
     pub fn queue_related(&mut self, query: &str, topic: Option<&str>) {
+        self.queue_related_from(query, topic, None);
+    }
+
+    /// A card owns a retractable contribution to a pending query.
+    pub fn queue_related_for_card(&mut self, card_id: &str, query: &str, topic: Option<&str>) {
+        self.queue_related_from(query, topic, (!card_id.is_empty()).then_some(card_id));
+    }
+
+    fn queue_related_from(&mut self, query: &str, topic: Option<&str>, card_id: Option<&str>) {
         let query = query.trim();
-        if query.is_empty()
-            || self
-                .related
-                .iter()
-                .any(|r| r.query.eq_ignore_ascii_case(query))
-        {
+        if query.is_empty() {
             return;
         }
-        self.related.push(Related {
-            query: query.to_string(),
-            topic: topic.map(str::to_string),
-        });
+        if let Some(row) = self
+            .related
+            .iter_mut()
+            .find(|row| row.query.eq_ignore_ascii_case(query))
+        {
+            match card_id {
+                None if !row.untracked => {
+                    row.untracked = true;
+                    row.topic = topic.map(str::to_string);
+                }
+                Some(card_id)
+                    if row.cards.len() < RELATED_CARD_OWNERS_MAX
+                        && !row.cards.iter().any(|card| card.card_id == card_id) =>
+                {
+                    row.cards.push(RelatedCard {
+                        card_id: card_id.into(),
+                        topic: topic.map(str::to_string),
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+        let topic = topic.map(str::to_string);
+        let row = if let Some(card_id) = card_id {
+            Related {
+                query: query.into(),
+                topic: None,
+                untracked: false,
+                cards: vec![RelatedCard {
+                    card_id: card_id.into(),
+                    topic,
+                }],
+            }
+        } else {
+            Related::untracked(query.into(), topic)
+        };
+        self.related.push(row);
         if self.related.len() > RELATED_MAX {
             let drop = self.related.len() - RELATED_MAX;
             self.related.drain(..drop);
         }
+    }
+
+    /// Forget only this card's unclaimed contribution. Other cards and older
+    /// rows without provenance still own their requests.
+    pub fn retract_related_for_card(&mut self, card_id: &str) {
+        self.related.retain_mut(|row| {
+            row.cards.retain(|card| card.card_id != card_id);
+            row.untracked || !row.cards.is_empty()
+        });
     }
 
     /// Count a Save / More like this toward following a place. True the first time
@@ -3573,6 +3651,59 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_and_legacy_owners_survive_a_card_retracting_its_search() {
+        let mut cache: SourceCache = serde_json::from_str(
+            r#"{"related":[{"query":"legacy query","topic":"legacy anchor"}]}"#,
+        )
+        .unwrap();
+        cache.queue_related_for_card("post-one", "legacy query", Some("first anchor"));
+        cache.queue_related_for_card("post-one", "Shared query", Some("first anchor"));
+        cache.queue_related_for_card("post-two", "shared QUERY", Some("second anchor"));
+        cache.queue_related_for_card("post-one", "single owner", None);
+        cache.queue_related_for_card("post-one", "explicit owner", Some("first anchor"));
+        cache.queue_related("explicit owner", Some("explicit anchor"));
+        assert_eq!(
+            cache.related.len(),
+            4,
+            "bound distinct search queries, not clicks"
+        );
+        cache.retract_related_for_card("post-one");
+
+        let legacy = &cache.related[0];
+        assert!(legacy.untracked);
+        assert_eq!(legacy.topics().collect::<Vec<_>>(), [Some("legacy anchor")]);
+        let shared = &cache.related[1];
+        assert_eq!(shared.query, "Shared query");
+        assert_eq!(shared.cards[0].card_id, "post-two");
+        assert_eq!(shared.topics().collect::<Vec<_>>(), [Some("second anchor")]);
+        let explicit = &cache.related[2];
+        assert_eq!(
+            explicit.topics().collect::<Vec<_>>(),
+            [Some("explicit anchor")]
+        );
+        assert_eq!(cache.related.len(), 3);
+
+        cache.retract_related_for_card("post-two");
+        assert_eq!(cache.related.len(), 2);
+        // Already claimed means there is no pending owner to retract.
+        cache.related.clear();
+        cache.retract_related_for_card("post-two");
+        assert!(cache.related.is_empty());
+    }
+
+    #[test]
+    fn one_pending_search_keeps_a_bounded_number_of_card_owners() {
+        let mut cache = SourceCache::default();
+        for i in 0..(RELATED_CARD_OWNERS_MAX + 3) {
+            cache.queue_related_for_card(&format!("post-{i}"), "shared search", None);
+        }
+        assert_eq!(cache.related.len(), 1);
+        assert_eq!(cache.related[0].cards.len(), RELATED_CARD_OWNERS_MAX);
+        cache.retract_related_for_card("post-0");
+        assert_eq!(cache.related[0].cards.len(), RELATED_CARD_OWNERS_MAX - 1);
+    }
+
+    #[test]
     fn more_like_this_queues_a_search_for_the_posts_own_words() {
         assert_eq!(
             related_query("Rust 1.99 ships async closures for the web"),
@@ -3588,10 +3719,10 @@ mod tests {
         }
         assert_eq!(cache.related.len(), RELATED_MAX);
         assert_eq!(cache.related[0].query, "query 1");
-        let one = [Related {
-            query: "Rust async closures".into(),
-            topic: Some("Rust".into()),
-        }];
+        let one = [Related::untracked(
+            "Rust async closures".into(),
+            Some("Rust".into()),
+        )];
         let reqs = related_requests(&SourceSettings::default(), &one, NOW);
         let got: Vec<(SourceKind, Option<String>, bool)> = reqs
             .iter()

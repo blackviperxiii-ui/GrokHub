@@ -433,7 +433,7 @@ fn the_shared_logs_feed_one_engine() {
     let seen = |key: &Subject| hub::read(|e| e.beliefs().get(key).map(|b| b.shape)).flatten();
     assert_eq!(
         view::run("pause", 0),
-        "Learning is paused. Nothing new is counted until `/learned resume`."
+        "Activity learning is paused until `/learned resume`. Separate memory, Pulse preferences and local model tuning have their own controls."
     );
     assert!(hub::paused());
     assert!(store::paused(&dir));
@@ -605,7 +605,7 @@ fn the_shared_logs_feed_one_engine() {
 
     assert_eq!(
         view::run("forget all", 0),
-        "Forgot everything the app learned."
+        "Cleared the activity patterns and decisions shown here. Personal cards, chat history, Pulse preferences and separate model tuning were not erased."
     );
     // Forget everything clears the rule's passes and the log. The dial is
     // the user's own setting and stays.

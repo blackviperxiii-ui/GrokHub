@@ -550,3 +550,22 @@ fn only_the_exact_served_arm_and_turn_are_used_for_learning() {
         Some("vendor/model-dated")
     ));
 }
+
+#[test]
+fn pause_or_later_resume_discards_pending_observations() {
+    let previous = Pending {
+        generation: 4,
+        calls: 1,
+        ok: true,
+        ..Default::default()
+    };
+    assert!(settle(&previous, false, 5_000).is_some());
+    for generation in [None, Some(6)] {
+        let mut map = [("prior".to_string(), previous.clone())].into();
+        discard_stale(&mut map, generation);
+        assert!(map.is_empty());
+    }
+    let mut map = [("prior".to_string(), previous)].into();
+    discard_stale(&mut map, Some(4));
+    assert_eq!(map.len(), 1);
+}
