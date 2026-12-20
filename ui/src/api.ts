@@ -288,6 +288,8 @@ export type ChatEvent =
       paths: string[];
       replacedText?: string;
     }
+  /** Steers the reply never read; each runs as the next turn. */
+  | { kind: "unsteered"; texts: string[] }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
@@ -900,6 +902,17 @@ export function steerChat(
   text: string,
 ): Promise<boolean> {
   return invoke<boolean>("steer_chat", { conversationId, text });
+}
+
+export function loadHeldFollowups(conversationId: string): Promise<string[]> {
+  return invoke<string[]>("load_held_followups", { conversationId });
+}
+
+export function saveHeldFollowups(
+  conversationId: string,
+  lines: string[],
+): Promise<void> {
+  return invoke<void>("save_held_followups", { conversationId, lines });
 }
 
 export function closeChat(conversationId: string): Promise<void> {

@@ -295,9 +295,6 @@ pub enum LoopEvent {
     },
 }
 
-/// Maximum pending mid-turn steering interjections buffered per turn.
-pub const MAX_STEER_QUEUE: usize = 32;
-
 #[derive(Clone)]
 pub struct SteerQueue {
     inner: Arc<Mutex<VecDeque<String>>>,
@@ -314,8 +311,9 @@ impl SteerQueue {
         let _ = self.try_push(text);
     }
 
-    /// Enqueue a non-empty steering interjection, bounded by [`MAX_STEER_QUEUE`].
-    /// Returns `false` if `text` is blank; drops the oldest queued item if full.
+    /// Enqueue a non-empty steering interjection. Returns `false` if `text` is
+    /// blank. Every non-empty line stays queued; unread lines come back as
+    /// Unsteered for the next turn.
     pub fn try_push(&self, text: impl Into<String>) -> bool {
         let text = text.into();
         let trimmed = text.trim();
@@ -323,9 +321,6 @@ impl SteerQueue {
             return false;
         }
         let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= MAX_STEER_QUEUE {
-            queue.pop_front();
-        }
         queue.push_back(trimmed.to_string());
         true
     }

@@ -94,6 +94,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "answer_elicit",
     "cancel_chat",
     "steer_chat",
+    "load_held_followups",
+    "save_held_followups",
     "close_chat",
     // The decision inbox: a browser sees and answers only its own chats' asks.
     "decision_inbox",

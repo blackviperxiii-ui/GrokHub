@@ -6840,18 +6840,15 @@ fn mid_turn_interjection_queue_delivers_in_order_without_aborting_turn() {
     let hist_blob = format!("{history:?}");
     assert!(hist_blob.contains("done with both notes"), "{hist_blob}");
 
-    // Bounded queue caps at MAX_STEER_QUEUE by dropping oldest.
-    let bounded = SteerQueue::new();
-    for i in 0..(MAX_STEER_QUEUE + 3) {
-        assert!(bounded.try_push(format!("msg-{i}")));
+    // Every steer stays queued: a later line never drops an earlier one.
+    let kept = SteerQueue::new();
+    for i in 0..35 {
+        assert!(kept.try_push(format!("msg-{i}")));
     }
-    let drained = bounded.drain();
-    assert_eq!(drained.len(), MAX_STEER_QUEUE);
-    assert_eq!(drained[0], "msg-3");
-    assert_eq!(
-        drained[MAX_STEER_QUEUE - 1],
-        format!("msg-{}", MAX_STEER_QUEUE + 2)
-    );
+    let drained = kept.drain();
+    assert_eq!(drained.len(), 35);
+    assert_eq!(drained[0], "msg-0");
+    assert_eq!(drained[34], "msg-34");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

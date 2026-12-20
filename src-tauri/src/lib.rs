@@ -109,6 +109,7 @@ mod indexers;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
+mod held_followups;
 mod lead;
 pub mod library;
 #[cfg(desktop)]
@@ -3781,6 +3782,15 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
+        "load_held_followups" => out(commands::held_followups::load_held_followups(
+            state,
+            drive(args)?,
+        )),
+        "save_held_followups" => out(commands::held_followups::save_held_followups(
+            state,
+            drive(args)?,
+            arg(args, "lines")?,
+        )),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -5372,6 +5382,8 @@ pub fn run() {
             reply_pick,
             cancel_chat,
             steer_chat,
+            commands::held_followups::load_held_followups,
+            commands::held_followups::save_held_followups,
             turns::read_turn,
             turns::side_chat,
             turns::tell_main,
