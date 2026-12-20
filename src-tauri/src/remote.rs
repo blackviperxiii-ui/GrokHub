@@ -34,6 +34,8 @@ pub const VERSION: u32 = 1;
 const MAX_BODY: usize = 1024 * 1024;
 /// Calls handled at once; past this a flood gets a 503.
 const MAX_IN_FLIGHT: usize = 32;
+/// Companion `/node/v1/next` long-polls allowed at once without starving API calls.
+const MAX_NODE_POLLS: usize = 64;
 /// Open event streams; one per browser tab is plenty.
 const MAX_STREAMS: usize = 8;
 const PING: Duration = Duration::from_secs(15);
@@ -1065,6 +1067,7 @@ impl Job {
 
 fn accept_loop(server: &Server, job: &Job) {
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let node_polls = Arc::new(AtomicUsize::new(0));
     let busy_503 = Arc::new(AtomicUsize::new(0));
     for req in server.incoming_requests() {
         if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
@@ -1095,6 +1098,7 @@ fn accept_loop(server: &Server, job: &Job) {
             continue;
         }
         let slot = Slot(Arc::clone(&in_flight));
+        let polls = Arc::clone(&node_polls);
         let job = Job {
             pairing: Arc::clone(&job.pairing),
             streams: Arc::clone(&job.streams),
@@ -1106,7 +1110,7 @@ fn accept_loop(server: &Server, job: &Job) {
             remembered: Arc::clone(&job.remembered),
             store_dir: job.store_dir.clone(),
         };
-        std::thread::spawn(move || handle(req, &job, slot));
+        std::thread::spawn(move || handle(req, &job, slot, polls));
     }
 }
 
@@ -1140,7 +1144,7 @@ impl Drop for Slot {
     }
 }
 
-fn handle(mut req: Request, job: &Job, slot: Slot) {
+fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>) {
     let auth = req
         .headers()
         .iter()
@@ -1316,7 +1320,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
             "text/html; charset=utf-8",
             &[("Content-Security-Policy", crate::mcp_app_frame::CSP)],
         ),
-        Route::Node(subpath) => proxy_node(req, job, slot, &subpath),
+        Route::Node(subpath) => proxy_node(req, job, slot, node_polls, &subpath),
         Route::Wrong(status) => {
             send_json(req, status, &json!({ "ok": false, "error": "Not found." }))
         }
@@ -1394,7 +1398,23 @@ fn forward_node_request(
     Ok((status, resp_body, ctype, allow_origin))
 }
 
-fn proxy_node(mut req: Request, job: &Job, _slot: Slot, subpath: &str) {
+fn has_bearer_token(auth: Option<&str>) -> bool {
+    auth.is_some_and(|h| {
+        let t = h.trim();
+        t.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+            && !t[7..].trim().is_empty()
+    })
+}
+
+fn proxy_node(
+    mut req: Request,
+    job: &Job,
+    slot: Slot,
+    node_polls: Arc<AtomicUsize>,
+    subpath: &str,
+) {
+    let mut slot = Some(slot);
     let origin = req
         .headers()
         .iter()
@@ -1451,6 +1471,21 @@ fn proxy_node(mut req: Request, job: &Job, _slot: Slot, subpath: &str) {
             &json!({ "ok": false, "error": "That request is too big." }),
         );
     }
+    let _poll_slot = if subpath == "/next" && method == "GET" && has_bearer_token(auth.as_deref()) {
+        if node_polls.fetch_add(1, Ordering::SeqCst) >= MAX_NODE_POLLS {
+            node_polls.fetch_sub(1, Ordering::SeqCst);
+            return send_json(
+                req,
+                503,
+                &json!({ "ok": false, "error": "Too many companion polls." }),
+            );
+        }
+        // Release the API slot while the authenticated long-poll waits.
+        slot.take();
+        Some(Slot(node_polls))
+    } else {
+        None
+    };
     match forward_node_request(
         port,
         method,
@@ -1630,12 +1665,8 @@ fn stream(req: Request, streams: &Streams, since: Option<u64>) {
     let (tx, rx) = mpsc::sync_channel::<String>(STREAM_QUEUE);
     {
         let mut hub = streams.lock().unwrap_or_else(|e| e.into_inner());
-        hub.txs.retain(|tx| {
-            !matches!(
-                tx.try_send(": ping\n\n".to_string()),
-                Err(mpsc::TrySendError::Disconnected(_))
-            )
-        });
+        hub.txs
+            .retain(|tx| tx.try_send(": ping\n\n".to_string()).is_ok());
         if hub.txs.len() >= MAX_STREAMS {
             drop(hub);
             return send_json(
@@ -3595,5 +3626,111 @@ mod tests {
         assert_eq!(access.bind_ip(), None);
         assert!(!access.view().on);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_next_slot_handoff_and_cap() {
+        use std::net::TcpListener;
+
+        fn test_job(port: u16) -> Job {
+            Job {
+                pairing: Arc::new(Mutex::new(Pairing::new(Instant::now()))),
+                streams: Streams::default(),
+                chats: Chats::default(),
+                dispatch: Arc::new(|_, _| Ok(json!({}))),
+                assets: Arc::new(|_| None),
+                companion_port: Arc::new(Mutex::new(Some(port))),
+                allowed_origins: Arc::new(Vec::new()),
+                remembered: Arc::new(Mutex::new(crate::remote_devices::RememberedStore::default())),
+                store_dir: None,
+            }
+        }
+
+        // Mock upstream companion that notifies when a request arrives and waits for release.
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock companion");
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let upstream_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = upstream.accept().expect("accept upstream");
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                arrived_tx.send(()).unwrap();
+                let _ = release_rx.lock().unwrap().recv();
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let server = Arc::new(Server::http("127.0.0.1:0").expect("bind test server"));
+        let server_port = server.server_addr().to_ip().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let node_polls = Arc::new(AtomicUsize::new(0));
+        let server_loop = Arc::clone(&server);
+        let in_flight_loop = Arc::clone(&in_flight);
+        let node_polls_loop = Arc::clone(&node_polls);
+        let worker_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let req = server_loop.recv().expect("recv req");
+                in_flight_loop.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(Arc::clone(&in_flight_loop));
+                let polls = Arc::clone(&node_polls_loop);
+                let job = test_job(upstream_port);
+                std::thread::spawn(move || proxy_node(req, &job, slot, polls, "/next"));
+            }
+        });
+
+        // 1. Authenticated GET /next releases in_flight and holds node_polls.
+        let auth_client = std::thread::spawn(move || {
+            forward_node_request(
+                server_port,
+                "GET",
+                "/next",
+                None,
+                Some("Bearer dev-token"),
+                None,
+                &[],
+            )
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        let (status, _, _, _) = auth_client.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
+
+        // 2. Unauthenticated GET /next keeps in_flight and does not consume node_polls.
+        let unauth_client = std::thread::spawn(move || {
+            forward_node_request(server_port, "GET", "/next", None, None, None, &[])
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        let (status, _, _, _) = unauth_client.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        // 3. Authenticated GET /next returns 503 when node_polls is at MAX_NODE_POLLS.
+        node_polls.store(MAX_NODE_POLLS, Ordering::SeqCst);
+        let (status, _, _, _) = forward_node_request(
+            server_port,
+            "GET",
+            "/next",
+            None,
+            Some("Bearer dev-token"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+
+        worker_handle.join().unwrap();
+        upstream_handle.join().unwrap();
     }
 }

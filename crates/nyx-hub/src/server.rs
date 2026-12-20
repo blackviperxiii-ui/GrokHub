@@ -96,6 +96,36 @@ fn test_sync_backend() -> SyncKeyBackend {
     Arc::new(MemorySyncBackend::default())
 }
 
+fn restore_pair_snapshot(
+    st: &mut HubState,
+    peer_id: &str,
+    prev_peer: Option<nyx_core::state::Peer>,
+    prev_fleet: Option<nyx_core::fleet::MachineCard>,
+) {
+    match prev_peer {
+        Some(old) => {
+            if let Some(slot) = st.peers.iter_mut().find(|p| p.id == peer_id) {
+                *slot = old;
+            } else {
+                st.peers.push(old);
+            }
+            match prev_fleet {
+                Some(old_card) => {
+                    if let Some(slot) = st.fleet.iter_mut().find(|c| c.id == peer_id) {
+                        *slot = old_card;
+                    } else {
+                        st.fleet.push(old_card);
+                    }
+                }
+                None => st.fleet.retain(|c| c.id != peer_id),
+            }
+        }
+        None => {
+            let _ = st.remove_peer_without_rotating(peer_id);
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct FrameRequest {
@@ -509,9 +539,8 @@ fn handle(
         };
         let mut st = lock(state);
         let prev_id = pair.device_id.trim();
-        let prev_peer = st.peers.iter().find(|p| p.id == prev_id).cloned();
-        let prev_fleet = st.fleet.iter().find(|c| c.id == prev_id).cloned();
-        let existed = prev_peer.is_some();
+        let mut prev_peer = st.peers.iter().find(|p| p.id == prev_id).cloned();
+        let mut prev_fleet = st.fleet.iter().find(|c| c.id == prev_id).cloned();
         let device_name = pair.device_name.as_deref().unwrap_or("Computer");
         let result = st.pair_with_key(
             &pair.code,
@@ -535,27 +564,12 @@ fn handle(
                         Ok(Some((server_pk_hex, root_key)))
                     }
                     Err(_) => {
-                        match prev_peer {
-                            Some(old) => {
-                                if let Some(slot) = st.peers.iter_mut().find(|p| p.id == peer.id) {
-                                    *slot = old;
-                                } else {
-                                    st.peers.push(old);
-                                }
-                                if let Some(old_c) = prev_fleet {
-                                    if let Some(slot) =
-                                        st.fleet.iter_mut().find(|c| c.id == peer.id)
-                                    {
-                                        *slot = old_c;
-                                    } else {
-                                        st.fleet.push(old_c);
-                                    }
-                                }
-                            }
-                            None => {
-                                let _ = st.remove_peer_without_rotating(&peer.id);
-                            }
-                        }
+                        restore_pair_snapshot(
+                            &mut st,
+                            &peer.id,
+                            prev_peer.take(),
+                            prev_fleet.take(),
+                        );
                         Err((400u16, "Invalid sync key exchange.".to_string()))
                     }
                 }
@@ -571,10 +585,17 @@ fn handle(
                     Some(&root_key),
                 ) {
                     let mut st = lock(state);
-                    if existed {
-                        let _ = st.unpair_peer(&peer.id);
-                    } else {
-                        let _ = st.remove_peer_without_rotating(&peer.id);
+                    if st
+                        .peers
+                        .iter()
+                        .any(|p| p.id == peer.id && p.token == peer.token)
+                    {
+                        restore_pair_snapshot(
+                            &mut st,
+                            &peer.id,
+                            prev_peer.take(),
+                            prev_fleet.take(),
+                        );
                     }
                     return send_json(req, 500, json!({ "ok": false, "error": why }));
                 }
@@ -3382,5 +3403,109 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct ToggleFailSyncBackend {
+        fail: std::sync::atomic::AtomicBool,
+        inner: MemorySyncBackend,
+    }
+
+    impl nyx_agent::keyring_blob::Backend for ToggleFailSyncBackend {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, value: &str) -> Result<(), String> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err("keyring locked".to_string());
+            }
+            self.inner.set(account, value)
+        }
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.inner.delete(account)
+        }
+    }
+
+    #[test]
+    fn repair_failure_during_sync_key_store_restores_peer_and_keeps_sync_epoch() {
+        let mut st = sharing();
+        let code1 = st.rotate_pair().code;
+        let state = Arc::new(Mutex::new(st));
+        let cert = Cert::ephemeral().unwrap();
+        let expected_fp = cert.fingerprint().unwrap();
+        let backend = Arc::new(ToggleFailSyncBackend {
+            fail: std::sync::atomic::AtomicBool::new(false),
+            inner: MemorySyncBackend::default(),
+        });
+        let (port, _) =
+            serve_background_tls_with_sync_keys(state.clone(), 0, None, cert, backend.clone())
+                .expect("bind");
+        let client =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &expected_fp)
+                .unwrap();
+
+        let eph1 = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let first = client
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .send_json(json!({
+                "code": code1,
+                "deviceId": "d-existing",
+                "deviceName": "Desktop",
+                "syncPublicKey": eph1.public_key_hex(),
+            }))
+            .unwrap();
+        assert_eq!(first.status(), 200);
+
+        let fleet_card = nyx_core::fleet::MachineCard {
+            id: "d-existing".into(),
+            name: "Desktop".into(),
+            cpu_pct: Some(12),
+            ram_mb: Some(16_384),
+            free_ram_mb: Some(8_192),
+            app_version: "3.14.0".into(),
+            at_ms: 1_000,
+            compute: None,
+        };
+        let (old_token, old_key_id, old_epoch, code2) = {
+            let mut st = state.lock().unwrap();
+            st.fleet.push(fleet_card.clone());
+            let p = st.peers.iter().find(|p| p.id == "d-existing").unwrap();
+            let tok = p.token.clone();
+            let key_id = p.sync_key_id.clone();
+            let epoch = st.sync_epoch;
+            let code = st.rotate_pair().code;
+            (tok, key_id, epoch, code)
+        };
+        assert!(old_key_id.is_some());
+
+        backend.fail.store(true, Ordering::SeqCst);
+        let eph2 = nyx_core::fleet_sync_crypto::EphemeralX25519::generate().unwrap();
+        let failed = client
+            .post(&format!("https://127.0.0.1:{port}/v1/pair"))
+            .any_status()
+            .send_json(json!({
+                "code": code2,
+                "deviceId": "d-existing",
+                "deviceName": "Renamed",
+                "syncPublicKey": eph2.public_key_hex(),
+            }))
+            .unwrap();
+        assert_eq!(failed.status(), 500);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.sync_epoch, old_epoch);
+        let p = st
+            .peers
+            .iter()
+            .find(|p| p.id == "d-existing")
+            .expect("existing peer restored");
+        assert_eq!(p.token, old_token);
+        assert_eq!(p.sync_key_id, old_key_id);
+        assert_eq!(p.name, "Desktop");
+        let card = st
+            .fleet
+            .iter()
+            .find(|c| c.id == "d-existing")
+            .expect("existing fleet card restored");
+        assert_eq!(card.name, fleet_card.name);
     }
 }

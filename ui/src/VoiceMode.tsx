@@ -246,7 +246,7 @@ export class VoiceSession {
     try {
       await api.voiceLiveStart(asked);
       if (gen !== this.generation) {
-        if (!this.starting && this.state === "off") {
+        if (!live && !this.starting && this.state === "off") {
           await api.voiceLiveStop().catch(() => {});
         }
         return;
@@ -258,7 +258,7 @@ export class VoiceSession {
       const closer = await this.deps.openMic((s, rate) => this.take(s, rate));
       if (gen !== this.generation || this.state === "off") {
         closer();
-        if (!this.starting && this.state === "off") {
+        if (!live && !this.starting && this.state === "off") {
           await api.voiceLiveStop().catch(() => {});
         }
         return;

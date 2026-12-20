@@ -255,7 +255,7 @@ fn git_write(args: &[String]) -> Option<String> {
                 .is_none_or(|w| w == "show" || w.starts_with('-')))
         || (verb == "stash" && rest.first().is_some_and(|w| w == "list" || w == "show"))
         || (verb == "config" && config_reads(rest))
-        || (GIT_LISTINGS.contains(&verb.as_str()) && listing_reads(rest));
+        || (GIT_LISTINGS.contains(&verb.as_str()) && listing_reads(verb.as_str(), rest));
     (!reads).then(|| format!("git {verb}"))
 }
 
@@ -282,12 +282,15 @@ fn dangerous_git_config(entry: &str) -> bool {
         || key.starts_with("filter.")
         || key.starts_with("includeif.")
         || key.starts_with("protocol.")
+        || (key.starts_with("credential.") && key.ends_with(".helper"))
+        || (key.starts_with("diff.") && key.ends_with(".command"))
+        || (key.starts_with("merge.") && key.ends_with(".driver"))
         || key.ends_with(".textconv")
         || key.ends_with(".insteadof")
         || key.ends_with(".pushinsteadof")
 }
 
-fn listing_reads(rest: &[String]) -> bool {
+fn listing_reads(verb: &str, rest: &[String]) -> bool {
     if rest.iter().any(|w| {
         let flag = w.split_once('=').map_or(w.as_str(), |(f, _)| f);
         LISTING_WRITE_FLAGS.contains(&flag)
@@ -295,6 +298,7 @@ fn listing_reads(rest: &[String]) -> bool {
                 && !flag.starts_with("--")
                 && flag[1..].chars().any(|c| {
                     matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 'u' | 's' | 'e')
+                        || (verb == "tag" && c == 'a')
                 }))
     }) {
         return false;
@@ -871,15 +875,27 @@ mod tests {
             ("git -C/tmp/r commit -m x", "git commit"),
             ("git -c core.fsmonitor=evil status", "git -c"),
             ("git -c=alias.st=!rm status", "git -c"),
+            (
+                "git -c credential.https://example.com.helper=!sh status",
+                "git -c",
+            ),
+            ("git -c diff.foo.command=sh diff", "git -c"),
+            ("git -c merge.foo.driver=sh status", "git -c"),
             ("git branch -fD main", "git branch"),
             ("git branch --set-upstream-to=origin/main", "git branch"),
+            ("git tag -la", "git tag"),
+            ("git tag -la v1", "git tag"),
             ("git config --unset=user.name", "git config"),
             (&format!("powershell -enc {encoded_push}"), "git push"),
             (&format!("pwsh -enc:{encoded_push}"), "git push"),
         ] {
             assert_eq!(call_of(command), call, "{command}");
         }
-        for allowed in ["git -c color.ui=always status", "git branch -vv"] {
+        for allowed in [
+            "git -c color.ui=always status",
+            "git branch -a",
+            "git branch -vv",
+        ] {
             assert_eq!(refusal(allowed), None, "{allowed}");
         }
     }

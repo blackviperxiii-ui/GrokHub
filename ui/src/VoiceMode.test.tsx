@@ -1043,4 +1043,45 @@ describe("voice banner removal, full teardown on off, and screen-reader announce
     expect(s.state).toBe("listening");
     expect(closed).not.toHaveBeenCalled();
   });
+
+  it("does not stop a newer VoiceSession when an older instance start() resolves late", async () => {
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    api.voiceLiveStart
+      .mockImplementationOnce(() => new Promise<void>((res) => (resolveFirst = res)))
+      .mockImplementationOnce(() => new Promise<void>((res) => (resolveSecond = res)));
+    const closedA = vi.fn();
+    const closedB = vi.fn();
+    const sessionA = new VoiceSession({
+      openMic: async () => closedA,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    const sessionB = new VoiceSession({
+      openMic: async () => closedB,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    made.push(sessionA, sessionB);
+
+    const startA = sessionA.start();
+    await flush();
+    const startB = sessionB.start();
+    await flush();
+    const stopsAfterBStarted = api.voiceLiveStop.mock.calls.length;
+
+    resolveFirst();
+    await startA;
+    expect(api.voiceLiveStop).toHaveBeenCalledTimes(stopsAfterBStarted);
+    expect(closedA).not.toHaveBeenCalled();
+
+    resolveSecond();
+    await startB;
+    expect(sessionB.state).toBe("listening");
+    expect(closedB).not.toHaveBeenCalled();
+  });
 });
