@@ -3270,7 +3270,7 @@ button.danger:not(:disabled)::before {
   }
 }
 
-/* Turn extras (Order 733): the findings, recap and evidence cards under a
+/* Turn extras (Order 733): the findings and recap cards under a
    finished reply, the reply chips on cards that wait, and the inbox. */
 .card.turn-extra {
   flex-direction: column;
@@ -3474,41 +3474,6 @@ button.danger:not(:disabled)::before {
 
 .recap-fold {
   align-self: flex-start;
-}
-
-.evidence-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  min-height: 28px;
-  gap: 8px;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  text-align: left;
-  color: inherit;
-  font: inherit;
-}
-
-.evidence-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.evidence-title {
-  font-weight: 600;
-}
-
-.evidence-section ul {
-  margin: 0;
-  padding-left: 16px;
-}
-
-.evidence-note {
-  color: var(--muted);
-  margin: 0;
 }
 
 /* The decision inbox: one line over the log, opening into a row per
@@ -13599,26 +13564,6 @@ fieldset.channel label {
 .card.turn-extra {
   border-width: 1px;
   border-color: color-mix(in srgb, var(--border) 85%, transparent);
-}
-
-.evidence-head {
-  width: 100%;
-  padding: 4px 0;
-  border-radius: var(--radius-xs);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .evidence-head:hover {
-    color: var(--text);
-  }
-}
-
-.evidence-title {
-  font-size: var(--font-caption);
-  line-height: var(--lh-caption);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
 }
 
 .chip.reply-chip {

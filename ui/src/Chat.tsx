@@ -142,7 +142,7 @@ import {
   THINKING_LABEL,
   type ActivityDensity,
 } from "./features/activity-density/density";
-import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
+import { FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
@@ -262,8 +262,6 @@ export type Item =
   | Extract<ChatEvent, { kind: "findings" }>
   /** The reply's Finished block as a card (Order 733). */
   | Extract<ChatEvent, { kind: "recap" }>
-  /** The evidence receipt for the turn that just ended (Order 733). */
-  | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
@@ -587,7 +585,6 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "mcpApp":
       return [...items, { ...event }];
     case "findings":
-    case "evidence":
       return [...items, { ...event }];
     // The model line sits right under the reply it names, and only when it
     // is news: the chat's first, or a different model than the reply before.
@@ -1450,8 +1447,6 @@ function LogItem({
       return <FindingsCard event={item} onFix={onFix} />;
     case "recap":
       return <RecapCard event={item} />;
-    case "evidence":
-      return <EvidenceCard event={item} />;
     case "modelLine":
       return (
         <ModelLine text={item.text} underBar={item.underBar} warning={item.warning} />
