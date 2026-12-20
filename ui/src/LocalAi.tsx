@@ -307,7 +307,7 @@ export function LocalAi({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -326,7 +326,7 @@ export function LocalAi({
     })?.then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -349,7 +349,7 @@ export function LocalAi({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();

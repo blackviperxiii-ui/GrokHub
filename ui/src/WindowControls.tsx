@@ -52,7 +52,7 @@ export function WindowControls() {
       .catch(() => undefined);
     return () => {
       live = false;
-      void off.then((unlisten) => unlisten?.());
+      void off.then((unlisten) => unlisten?.()).catch(() => {});
     };
   }, []);
 

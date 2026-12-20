@@ -417,7 +417,7 @@ export function App() {
     void onHalt(() => setHaltNote(HALT_DONE)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -437,7 +437,7 @@ export function App() {
     void onSkillInstallOffer((preview) => setSkillInstall(preview)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -474,7 +474,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -564,7 +564,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -578,7 +578,7 @@ export function App() {
     void onAutoResumeStopped(({ text }) => notify("info", text, undefined, "Workboard")).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -618,7 +618,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -661,7 +661,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();

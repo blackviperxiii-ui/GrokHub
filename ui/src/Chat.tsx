@@ -2787,7 +2787,7 @@ function ChatInner({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     helperQuestions(conversationId)
       .then((asks) => {
         if (!dropped && asks.length > 0) setItems((now) => asks.reduce(withHelperAsk, now));
@@ -2798,7 +2798,7 @@ function ChatInner({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stopGap = unlisten;
-    });
+    }).catch(() => {});
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
@@ -3405,7 +3405,7 @@ function ChatInner({
     void onModelBack(() => setModelBack((n) => n + 1)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
