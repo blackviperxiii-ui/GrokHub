@@ -192,6 +192,35 @@ impl RouterPreset {
             if has("--parallel") {
                 put_extra(chat, "parallel", &l.run.seqs().to_string());
             }
+            // The preset child does not receive the single-model argv.
+            // Keep measured tuning knobs and governor sharing settings in
+            // its section, never the embedding child's.
+            for (key, value) in [
+                ("threads", Some(l.threads.to_string())),
+                ("threads-batch", l.threads_batch.map(|v| v.to_string())),
+                ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
+                ("poll", l.run.poll.map(|v| v.to_string())),
+                ("prio", l.run.prio.map(|v| v.to_string())),
+                (
+                    "cache-reuse",
+                    l.run.slots.cache_reuse.map(|v| v.to_string()),
+                ),
+                ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
+                (
+                    "flash-attn",
+                    Some(if l.flash_attn { "on" } else { "off" }.into()),
+                ),
+            ] {
+                if let Some(value) = value.filter(|_| has(&format!("--{key}"))) {
+                    put_extra(chat, key, &value);
+                }
+            }
+            if !l.cpu_only
+                && let Some(device) = &l.device
+                && has("--device")
+            {
+                put_extra(chat, "device", device);
+            }
         }
         let chat_ram = model_ram_mb(&chat.model, chat.ctx_size);
         let Some(embed) = self.models.iter_mut().find(|m| m.embeddings) else {
@@ -387,6 +416,13 @@ pub fn llama_router_args(
 /// True when the installed `llama-server --help` advertises `--models-preset`.
 pub fn supports_router_mode(help_text: &str) -> bool {
     help_text.contains("--models-preset")
+}
+
+pub(crate) fn models_dir_for(model: &Path) -> Option<&Path> {
+    model
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| model.parent())
 }
 
 /// Discover a resident local embedding GGUF in `models_dir` (one level deep or
@@ -659,6 +695,9 @@ mod tests {
             None,
         );
         l.run.fit_off = true;
+        l.threads = 7;
+        l.threads_batch = Some(12);
+        l.run.ubatch = Some(256);
         let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
         let _perf_guard = super::super::local_perf::test_lock();
         super::super::local_perf::set_ctx_override(Some(65_536));
@@ -687,6 +726,22 @@ mod tests {
         let ini = preset.render_ini();
         let (chat_ini, embed_ini) = ini.split_once("[embed]\n").unwrap();
         assert!(chat_ini.contains("fit = off"));
+        for (flag, value) in [
+            ("threads", "7"),
+            ("threads-batch", "12"),
+            ("ubatch-size", "256"),
+        ] {
+            assert!(chat_ini
+                .lines()
+                .any(|line| line == format!("{flag} = {value}")));
+            assert!(!embed_ini
+                .lines()
+                .any(|line| line.starts_with(&format!("{flag} ="))));
+            assert!(l
+                .to_args()
+                .windows(2)
+                .any(|pair| pair == [format!("--{flag}"), value.into()]));
+        }
         assert!(embed_ini.contains("n-gpu-layers = 0"));
         assert!(embed_ini.contains("device = none"));
         assert!(embed_ini.contains("fit = off"));

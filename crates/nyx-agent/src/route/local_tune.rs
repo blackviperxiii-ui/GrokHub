@@ -10,8 +10,9 @@
 //! the promoted arm by [`PROMOTE_MARGIN`] over [`CANARY_SAMPLES`] chat
 //! replies is promoted; otherwise it rolls back. An arm that leaves less
 //! than [`HEADROOM_TARGET_MB`] of VRAM free after loading is banned and
-//! rolled back at once. The reward is decode speed less the time to read a
-//! 1k-token prompt (both from the server's own timings). Under Throttle
+//! excluded from learning as soon as the launch is observed. Compare
+//! estimated model time on matched prefill/decode workloads, not the
+//! particular mix of requests an arm happened to get. Under Throttle
 //! nothing is tuned: the sharing flags decide that launch. With the Local AI
 //! trust dial on offer or watch no canary runs ([`current`]).
 
@@ -52,7 +53,7 @@ pub const HEADROOM_TARGET_MB: u64 = 512;
 /// Replies shorter than this say little about decode speed.
 pub const MIN_REPLY_TOKENS: u64 = 32;
 pub const TUNE_FILE: &str = "local_tune.json";
-const LOADED_KEY_PREFIX: &str = "loaded-backend-v1|";
+const LOADED_KEY_PREFIX: &str = "workload-launch-v4|";
 
 /// Legacy keys describe the requested backend, so cannot be safely relabeled.
 pub(crate) fn performance_key(key: &str, mode: &str) -> String {
@@ -70,6 +71,8 @@ pub struct Stats {
 pub struct Record {
     #[serde(default)]
     pub arms: BTreeMap<String, Stats>,
+    #[serde(default)]
+    workload: BTreeMap<String, BTreeMap<Workload, Stats>>,
     #[serde(default)]
     pub promoted: Option<String>,
     #[serde(default)]
@@ -103,6 +106,7 @@ pub fn candidates(base: Arm, has_ubatch: bool) -> Vec<Arm> {
 }
 
 /// A reply's reward: tokens a second, less the seconds a 1k-token prompt takes.
+#[cfg(test)]
 pub fn reward(tok_s: f64, prompt_tok_s: f64) -> f64 {
     let read_1k = if prompt_tok_s > 0.0 {
         1_000.0 / prompt_tok_s
@@ -110,6 +114,38 @@ pub fn reward(tok_s: f64, prompt_tok_s: f64) -> f64 {
         0.0
     };
     tok_s - 2.0 * read_1k
+}
+
+/// Prefill cost and decode cost select for different settings. Only store
+/// coarse token-count buckets; no text, task IDs, or chats are retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum Workload {
+    Decode,
+    ShortPrefill,
+    LongPrefill,
+}
+
+impl Workload {
+    pub(crate) fn from_prompt_tokens(tokens: u64) -> Self {
+        match tokens {
+            0..=128 => Self::Decode,
+            129..=2048 => Self::ShortPrefill,
+            _ => Self::LongPrefill,
+        }
+    }
+
+    fn reward(self, decode: f64, prefill: f64) -> Option<f64> {
+        let (input, output) = match self {
+            Self::Decode => (0.0, 128.0),
+            Self::ShortPrefill => (768.0, 128.0),
+            Self::LongPrefill => (4096.0, 256.0),
+        };
+        if input > 0.0 && (!prefill.is_finite() || prefill <= 0.0) {
+            return None;
+        }
+        // Score expected model time on a fixed job in this bucket (larger is better).
+        Some(-(output / decode + if input == 0.0 { 0.0 } else { input / prefill }))
+    }
 }
 
 impl Record {
@@ -136,6 +172,32 @@ impl Record {
             .unwrap_or(base)
     }
 
+    /// A narrowly predicted workload can choose a measured alternative at
+    /// a natural launch, never by restarting an already-running model.
+    fn for_workload(&self, cands: &[Arm], base: Arm, work: Workload) -> Arm {
+        const MIN_MATCHED: u32 = 12;
+        const MIN_GAIN: f64 = 0.10;
+        let settled = self.settled(cands, base);
+        let score = |arm: Arm| {
+            self.workload
+                .get(&arm.label())?
+                .get(&work)
+                .filter(|stats| stats.n >= MIN_MATCHED)
+                .map(|stats| stats.mean)
+        };
+        let Some(baseline) = score(settled) else {
+            return settled;
+        };
+        cands
+            .iter()
+            .copied()
+            .filter(|arm| !self.banned.contains(&arm.label()))
+            .filter_map(|arm| Some((arm, score(arm)?)))
+            .filter(|(_, mean)| *mean > baseline + baseline.abs() * MIN_GAIN)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(settled, |(arm, _)| arm)
+    }
+
     fn stats(&self, arm: &str) -> Stats {
         self.arms.get(arm).copied().unwrap_or_default()
     }
@@ -157,14 +219,13 @@ impl Record {
             .map(|s| f64::from(s.n))
             .sum::<f64>()
             .max(1.0);
-        let bar = promote_bar(self.stats(promoted).mean);
         open.into_iter()
-            .map(|l| {
-                let s = self.stats(&l);
-                let ucb = s.mean + 2.0 * (total.ln() / f64::from(s.n.max(1))).sqrt();
-                (l, ucb)
+            .filter_map(|l| {
+                let (base, challenger) = self.matched_scores(promoted, &l)?;
+                let n = f64::from(self.stats(&l).n.max(1));
+                let potential = challenger + 2.0 * (total.ln() / n).sqrt() - promote_bar(base);
+                (potential > 0.0).then_some((l, potential))
             })
-            .filter(|(_, ucb)| *ucb > bar)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(l, _)| l)
     }
@@ -184,29 +245,103 @@ impl Record {
                 self.promoted = Some(base.to_string());
             }
         }
-        if self.canary.is_none() {
-            let promoted = self.promoted.clone().unwrap_or_default();
-            self.canary = self.next_canary(cands, &promoted);
+        if self
+            .promoted
+            .as_ref()
+            .is_some_and(|p| self.banned.contains(p))
+        {
+            // Rebase on a feasible arm after a safety failure, not a
+            // performance win against a baseline that cannot run.
+            self.promoted = cands
+                .iter()
+                .map(Arm::label)
+                .find(|candidate| !self.banned.contains(candidate));
+            self.canary = None;
+        }
+        if self.canary.is_none()
+            && let Some(promoted) = self.promoted.as_deref()
+            && self.stats(promoted).n >= CANARY_SAMPLES
+        {
+            self.canary = self.next_canary(cands, promoted);
         }
     }
 
     /// One chat reply on `arm`. A canary with enough replies is judged:
     /// promoted when it beats the promoted arm, else rolled back.
+    #[cfg(test)]
     pub fn observe(&mut self, arm: &str, r: f64, cands: &[Arm]) {
+        self.observe_workload(arm, r, Workload::Decode, cands);
+    }
+
+    fn observe_workload(&mut self, arm: &str, r: f64, work: Workload, cands: &[Arm]) {
+        if self.banned.contains(arm) || !r.is_finite() {
+            return;
+        }
         let s = self.arms.entry(arm.to_string()).or_default();
         s.n += 1;
         s.mean += (r - s.mean) / f64::from(s.n);
         let n = s.n;
+        let bucket = self
+            .workload
+            .entry(arm.to_string())
+            .or_default()
+            .entry(work)
+            .or_default();
+        bucket.n += 1;
+        bucket.mean += (r - bucket.mean) / f64::from(bucket.n);
+        let promoted = self.promoted.clone().unwrap_or_default();
+        let held = self.stats(&promoted);
+        if self.canary.is_none() && arm == promoted && n >= CANARY_SAMPLES {
+            self.canary = self.next_canary(cands, &promoted);
+            return;
+        }
         if self.canary.as_deref() != Some(arm) || n < CANARY_SAMPLES {
             return;
         }
-        let promoted = self.promoted.clone().unwrap_or_default();
-        let held = self.stats(&promoted);
-        if held.n == 0 || self.stats(arm).mean > promote_bar(held.mean) {
+        // Require matched evidence over incumbent workloads. Allow a few
+        // extra observations for mixed traffic, then stop an inconclusive
+        // canary instead of leaving it active indefinitely.
+        let matched = self.matched_scores(&promoted, arm);
+        if matched.is_none() && held.n >= CANARY_SAMPLES && n < CANARY_SAMPLES * 3 {
+            return;
+        }
+        if matched.is_some_and(|(base, trial)| trial > promote_bar(base)) {
             self.promoted = Some(arm.to_string());
         }
-        let promoted = self.promoted.clone().unwrap_or_default();
-        self.canary = self.next_canary(cands, &promoted);
+        // Reconsider on the next natural start, not on more replies from a
+        // process that will keep running this same configuration.
+        self.canary = None;
+    }
+
+    fn matched_scores(&self, base: &str, trial: &str) -> Option<(f64, f64)> {
+        let baseline = self.workload.get(base)?;
+        let candidate = self.workload.get(trial)?;
+        let total = self.stats(base).n;
+        if total < CANARY_SAMPLES {
+            return None;
+        }
+        let mut matched_base = 0u32;
+        let mut matched_trial = 0u32;
+        let mut a = 0.0;
+        let mut b = 0.0;
+        for (work, left) in baseline {
+            let Some(right) = candidate.get(work).filter(|s| s.n >= 3 && left.n >= 3) else {
+                continue;
+            };
+            let weight = f64::from(left.n);
+            a += left.mean * weight;
+            b += right.mean * weight;
+            matched_base += left.n;
+            matched_trial += right.n;
+        }
+        if matched_base < CANARY_SAMPLES
+            || matched_trial < CANARY_SAMPLES
+            || f64::from(matched_base) < f64::from(total) * 0.8
+        {
+            return None;
+        }
+        let total = f64::from(matched_base);
+        Some((a / total, b / total))
     }
 }
 
@@ -219,8 +354,8 @@ pub fn load(dir: &Path) -> BTreeMap<String, Record> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    // Old records may be CPU speed mislabeled as a GPU. Drop ambiguous
-    // records rather than guessing where they were measured.
+    // Old records may describe settings the child never received. Drop
+    // ambiguous comparisons rather than transferring their scores.
     all.retain(|key, _| key.starts_with(LOADED_KEY_PREFIX));
     all
 }
@@ -237,6 +372,7 @@ fn save(dir: &Path, all: &BTreeMap<String, Record>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
     pub key: String,
+    pub routed: bool,
     pub arm: Arm,
     pub base: Arm,
     pub cands: Vec<Arm>,
@@ -254,13 +390,35 @@ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// The arm the next launch for `key` runs. A canary runs only while the
 /// user's Local AI trust dial lets the app act on its own; on offer or watch
 /// the launch stays on what was already promoted.
+#[cfg(test)]
 pub fn current(dir: &Path, key: &str, cands: &[Arm], base: Arm) -> Arm {
+    current_for(dir, key, cands, base, None)
+}
+
+pub(crate) fn current_for(
+    dir: &Path,
+    key: &str,
+    cands: &[Arm],
+    base: Arm,
+    work: Option<Workload>,
+) -> Arm {
     use nyx_core::learn::decide::{Area, Dial};
     let explore = nyx_core::learn::hub::dial(Area::LocalAi) == Dial::Act;
-    current_under(dir, key, cands, base, explore)
+    let all = load(dir);
+    let Some(r) = all.get(key) else { return base };
+    if !explore {
+        return r.settled(cands, base);
+    }
+    if r.canary.is_none()
+        && let Some(work) = work
+    {
+        return r.for_workload(cands, base, work);
+    }
+    r.current(cands, base)
 }
 
 /// [`current`] with the dial's answer passed in.
+#[cfg(test)]
 pub fn current_under(dir: &Path, key: &str, cands: &[Arm], base: Arm, explore: bool) -> Arm {
     load(dir).get(key).map_or(base, |r| {
         if explore {
@@ -290,6 +448,26 @@ pub fn started(token: &str, dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
     });
 }
 
+/// Only a confirmed chat-child allocation failure can exclude a trial.
+/// Do not penalize the deterministic baseline or unrelated engine errors.
+pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) {
+    if tag.arm == tag.base {
+        return;
+    }
+    let _lock = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(dir);
+    let rec = all.entry(tag.key.clone()).or_default();
+    let label = tag.arm.label();
+    rec.banned.insert(label.clone());
+    if rec.canary.as_deref() == Some(&label) {
+        rec.canary = None;
+    }
+    if rec.promoted.as_deref() == Some(&label) {
+        rec.promoted = Some(tag.base.label());
+    }
+    save(dir, &all);
+}
+
 /// A newly unknown/reloaded child must not keep collecting old measurements.
 pub(crate) fn clear_for(token: &str) {
     let mut run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,10 +477,30 @@ pub(crate) fn clear_for(token: &str) {
 }
 
 /// One chat reply's timings from the running server.
+#[cfg(test)]
 pub fn observe(token: &str, tok_s: f64, prompt_tok_s: f64, reply_tokens: u64) {
+    if reply_tokens >= MIN_REPLY_TOKENS && tok_s.is_finite() && tok_s > 0.0 {
+        store_observation(token, reward(tok_s, prompt_tok_s), Workload::Decode);
+    }
+}
+
+pub(crate) fn observe_chat(
+    token: &str,
+    tok_s: f64,
+    prompt_tok_s: f64,
+    prompt_tokens: u64,
+    reply_tokens: u64,
+) {
     if reply_tokens < MIN_REPLY_TOKENS || !tok_s.is_finite() || tok_s <= 0.0 {
         return;
     }
+    let work = Workload::from_prompt_tokens(prompt_tokens);
+    if let Some(reward) = work.reward(tok_s, prompt_tok_s) {
+        store_observation(token, reward, work);
+    }
+}
+
+fn store_observation(token: &str, reward: f64, work: Workload) {
     let run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(run) = run.as_ref().filter(|r| r.token == token) else {
         return;
@@ -313,7 +511,7 @@ pub fn observe(token: &str, tok_s: f64, prompt_tok_s: f64, reply_tokens: u64) {
     if rec.promoted.is_none() {
         rec.promoted = Some(t.base.label());
     }
-    rec.observe(&t.arm.label(), reward(tok_s, prompt_tok_s), &t.cands);
+    rec.observe_workload(&t.arm.label(), reward, work, &t.cands);
     save(&run.dir, &all);
 }
 

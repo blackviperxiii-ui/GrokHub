@@ -1664,7 +1664,33 @@ impl Router {
         table: &RoutingTable,
         now_ms: u64,
     ) -> Route {
-        let route = Self::choose_among(input, reg, profiles, table, now_ms, false);
+        Self::choose_with_mode(input, reg, profiles, table, now_ms, true)
+    }
+
+    /// Counterfactual selection reads the same snapshot without clearing
+    /// verification state or synchronizing the application's network state.
+    pub(super) fn choose_shadow(
+        input: &RouteInput<'_>,
+        reg: &Registry,
+        profiles: &BTreeMap<String, ModelProfile>,
+        table: &RoutingTable,
+        now_ms: u64,
+    ) -> Route {
+        Self::choose_with_mode(input, reg, profiles, table, now_ms, false)
+    }
+
+    fn choose_with_mode(
+        input: &RouteInput<'_>,
+        reg: &Registry,
+        profiles: &BTreeMap<String, ModelProfile>,
+        table: &RoutingTable,
+        now_ms: u64,
+        live: bool,
+    ) -> Route {
+        if live {
+            connectivity::sync_from_core();
+        }
+        let route = Self::choose_among(input, reg, profiles, table, now_ms, false, live);
         // A picture moves the turn online only when the device would have
         // taken it and an online model that reads pictures is left: a turn
         // that went online anyway never says the picture moved it.
@@ -1674,7 +1700,7 @@ impl Router {
         {
             return route;
         }
-        let online = Self::choose_among(input, reg, profiles, table, now_ms, true);
+        let online = Self::choose_among(input, reg, profiles, table, now_ms, true, live);
         if online.no_route || local::is_local(&online.model) {
             route
         } else {
@@ -1685,6 +1711,7 @@ impl Router {
     /// [`Self::choose`]'s pick. `for_picture` keeps only the online models
     /// listed as reading pictures, and pushes [`local_vision::NO_VISION_RULE`]
     /// when that left one.
+    #[allow(clippy::too_many_arguments)]
     fn choose_among(
         input: &RouteInput<'_>,
         reg: &Registry,
@@ -1692,8 +1719,8 @@ impl Router {
         table: &RoutingTable,
         now_ms: u64,
         for_picture: bool,
+        live: bool,
     ) -> Route {
-        connectivity::sync_from_core();
         let mut rules: Vec<String> = Vec::new();
         let provider = if input.provider.is_empty() {
             PROVIDER_XAI
@@ -2492,7 +2519,9 @@ impl Router {
             if !pick.no_route && !local::is_local(&pick.model) && !no_keys {
                 rules.push("local:escalate_verify".into());
                 pick.replaced = Some(local_tier);
-                local::note_local_verify_failed(false);
+                if live {
+                    local::note_local_verify_failed(false);
+                }
             } else if no_keys {
                 // No sign-in or key: there is no cloud model to escalate to, so
                 // the device keeps the step when it may take it.
@@ -2503,7 +2532,9 @@ impl Router {
                         no_route: false,
                         replaced: Some(input.current_model.trim().to_string()),
                     };
-                    local::note_local_verify_failed(false);
+                    if live {
+                        local::note_local_verify_failed(false);
+                    }
                 }
             } else if pick.no_route && last_resort {
                 // Every plan model down: fall back to local and clear the sticky
@@ -2515,7 +2546,9 @@ impl Router {
                         no_route: false,
                         replaced: Some(input.current_model.trim().to_string()),
                     };
-                    local::note_local_verify_failed(false);
+                    if live {
+                        local::note_local_verify_failed(false);
+                    }
                 }
             }
             pick

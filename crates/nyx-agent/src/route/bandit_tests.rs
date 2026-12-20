@@ -424,3 +424,37 @@ fn pending_cap_evicts_oldest_instead_of_clearing_all() {
     assert!(!map.contains_key("k0"));
     assert!(map.contains_key("k1"));
 }
+
+#[test]
+fn comparisons_are_unserved_and_a_handoff_does_not_teach_the_initial_arm() {
+    let dir = crate::harness::test_dir("route-comparison");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &fleet()).unwrap();
+    let ep = (0..100)
+        .map(|i| format!("route-compare-{i}"))
+        .find(|key| !in_holdout(key))
+        .unwrap();
+    let call = chat(&ep, "Explain eclipse shadows without quoting this fixture.");
+    let first = live::decide(&dir, &call, 1_000);
+    let comparison = first.comparison.as_ref().expect("first chat decision");
+    assert!(comparison.cost_weighted.is_some());
+    assert!(comparison.quality_weighted.is_some());
+    assert!(!comparison.warm_local_eligible);
+    let failed = RouteDone {
+        http: 503,
+        ..RouteDone::default()
+    };
+    let record = live::route_record(&dir, &call, &first, &failed);
+    assert_eq!(
+        record.execution,
+        Some(crate::route::log::RouteExecution::Failed)
+    );
+    assert_eq!(record.comparison.as_ref(), Some(comparison));
+    assert!(!serde_json::to_string(&record)
+        .unwrap()
+        .contains("quoting this fixture"));
+    note_handoff(&ep, crate::route::ladder::turn_hash(call.text));
+    live::route_log(&dir, &call, &first, &done(0));
+    turn(&dir, &chat(&ep, "What about planetary rings?"), 2_000, 0);
+    assert!(read_log(&dir).is_empty());
+}

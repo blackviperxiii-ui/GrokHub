@@ -483,7 +483,10 @@ pub(super) fn build_step_request(
     crate::image_budget::apply_image_budget(&mut wire);
     // Order 0.5: casual Hangout sends no tools unless this ask is an
     // action or the Brief is a task. A missing Brief keeps today's list.
-    let chat_only = !state.tools_forced && turn_is_chat_only(input.conversation_id, user_text);
+    let hybrid_summary = chat_isolated && input.depth == 0
+        && crate::route::hybrid::summary::requested(user_text);
+    let chat_only = hybrid_summary
+        || (!state.tools_forced && turn_is_chat_only(input.conversation_id, user_text));
     let turn_brief = crate::checkpoint::turn_brief(input.conversation_id);
     let model_now = state
         .step_model

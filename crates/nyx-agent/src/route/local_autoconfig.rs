@@ -1687,19 +1687,25 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
-/// Re-key the selected arm using the backend that actually allocated model
-/// weights. Preserve the settings it really ran, not a different future arm.
+/// Never score a launch on a different backend, or under an arm whose
+/// flags no longer match after planning/recovery.
 pub(crate) fn observed_tune_tag(
     l: &LaunchArgs,
-    model: &Path,
     backend: Backend,
+    routed: bool,
 ) -> Option<super::local_tune::Tag> {
-    let mut tag = l.run.tune.as_deref()?.clone();
-    let (_, mode) = tag.key.rsplit_once('|')?;
-    let profile = profile()?;
-    let key = tune_key(model, gguf::model_bytes(model), &profile, backend);
-    tag.key = super::local_tune::performance_key(&key, mode);
-    Some(tag)
+    let tag = l.run.tune.as_deref()?;
+    let expected = if l.cpu_only || (!l.fit && l.ngl == 0) {
+        Backend::Cpu
+    } else {
+        l.backend
+    };
+    (backend == expected
+        && tag.routed == routed
+        && tag.arm.slots == l.run.seqs()
+        && tag.arm.draft == l.draft.is_some()
+        && tag.arm.ubatch == l.run.ubatch.unwrap_or(super::local_tune::UBATCH_DEFAULT))
+    .then(|| tag.clone())
 }
 
 pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
@@ -1974,7 +1980,7 @@ fn planned_as(
     args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
         && options.contains("--fit");
     if !shared {
-        tune(&mut args, &options, &dir, &key, state, p.free_ram_mb);
+        tune(&mut args, &options, &dir, &key, state, &p, (binary, model));
     }
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
@@ -2007,25 +2013,83 @@ fn tune(
     dir: &Path,
     key: &str,
     state: GovState,
-    ram_free_mb: Option<u64>,
+    p: &LocalProfile,
+    (binary, model): (&Path, &Path),
 ) {
     use super::local_tune::{self as t, Arm};
+    let ram_free_mb = p.free_ram_mb;
     let base = Arm {
         slots: args.run.seqs(),
         draft: args.draft.is_some(),
         ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
     };
     let cands = t::candidates(base, options.contains("--ubatch-size"));
-    let key = t::performance_key(key, &format!("{state:?}"));
-    let arm = t::current(dir, &key, &cands, base);
+    let engine = dir
+        .parent()
+        .and_then(nyx_core::runtime_download::installed_build);
+    // Compare arms within the same config envelope. Slots and microbatch
+    // intentionally vary; different memory/compute settings do not share scores.
+    let embed = options
+        .contains("--models-preset")
+        .then(|| super::local_preset::models_dir_for(model))
+        .flatten()
+        .and_then(super::local_preset::discover_embedding_model)
+        .filter(|file| file != model);
+    let routed = embed.is_some();
+    let fingerprint = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        let mtime = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((metadata.len(), mtime.as_nanos()))
+    };
+    let engine_file = fingerprint(binary);
+    let model_file = fingerprint(model);
+    let embed_file = embed.as_deref().and_then(fingerprint);
+    let draft = args.draft.as_deref().map(|d| {
+        (
+            d.kind.spec_type(),
+            d.on_gpu,
+            d.model.as_deref().and_then(fingerprint),
+        )
+    });
+    let projector = args.projector.as_deref().and_then(|v| fingerprint(&v.file));
+    let scope = format!(
+        "{state:?}|{engine:?}:{engine_file:?}:{model_file:?}:{routed}:{embed_file:?}:{draft:?}:{projector:?}|{}:{}:{}|{}:{:?}:{:?}:{}:{:?}:{:?}:{}:{}:{:?}",
+        p.os,
+        p.arch,
+        p.cpu.p_cores,
+        args.ctx,
+        args.kv,
+        args.placement,
+        args.ngl,
+        args.n_cpu_moe,
+        args.device,
+        args.fit,
+        args.threads,
+        args.threads_batch,
+    );
+    let key = t::performance_key(key, &scope);
+    // Only the explicitly long request class reliably predicts heavy
+    // prefill on a new process. Absence of a request (e.g. a prewarm),
+    // or a general hard task without a long prompt, keeps the default.
+    let work = matches!(
+        super::local_task::current_kind(),
+        Some(nyx_core::local_skills::TaskKind::Long),
+    )
+    .then_some(t::Workload::LongPrefill);
+    let arm = t::current_for(dir, &key, &cands, base, work);
     if arm.slots != base.slots {
         args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);
     }
-    if arm.ubatch != base.ubatch {
+    if options.contains("--ubatch-size") {
         args.run.ubatch = Some(arm.ubatch);
     }
     args.run.tune = Some(Box::new(t::Tag {
         key,
+        routed,
         arm,
         base,
         cands,

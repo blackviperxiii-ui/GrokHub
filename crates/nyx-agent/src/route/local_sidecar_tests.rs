@@ -3141,3 +3141,22 @@ fn independent_launch_logs_survive_a_new_server() {
         .unwrap()
         .contains("CPU model buffer"));
 }
+
+#[test]
+fn only_the_current_chat_child_can_reject_a_tuning_arm() {
+    let chat = "spawning server instance with name=chat on port 4010";
+    let embedding_oom = "[4011] out of memory";
+    let chat_oom = "[4010] out of memory";
+    let new_chat = "spawning server instance with name=chat on port 4020";
+    assert!(chat_allocation_failed(chat_oom, false));
+    assert!(!chat_allocation_failed("failed to parse config", false));
+    assert!(!chat_allocation_failed(
+        &format!("{chat}\n{embedding_oom}"),
+        true
+    ));
+    assert!(chat_allocation_failed(&format!("{chat}\n{chat_oom}"), true));
+    assert!(!chat_allocation_failed(
+        &format!("{chat}\n{chat_oom}\n{new_chat}"),
+        true
+    ));
+}

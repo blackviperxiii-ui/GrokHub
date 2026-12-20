@@ -1,0 +1,1 @@
+- Chat: a tool-free “Hybrid summary:” of pasted text can use an already-warm on-device model to select literal excerpts for the normal online summary. If the worker is unavailable, busy, or unhelpful, the original request goes through unchanged.
