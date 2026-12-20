@@ -22,70 +22,78 @@ pub fn schemas() -> Vec<Value> {
         "enum": ["left", "right", "middle"],
         "description": "Mouse button. Defaults to left."
     });
+    let observation_id = json!({
+        "type": "string",
+        "description": "observation_id from the last screenshot. Omit to bind to the latest screenshot."
+    });
     let out = vec![
         tool(
             "screenshot",
-            "Capture the screen as an image. The text is geometry for later clicks.",
+            "Capture the screen as an image. The text is geometry for later clicks, including observation_id. Pass that observation_id on the next click, move, drag, scroll, type, or key.",
             json!({ "monitor": monitor }),
             &[],
         ),
         tool(
             "click",
-            "Click at screenshot coordinates. double repeats the click.",
+            "Click at screenshot coordinates. double repeats the click. Pass observation_id from the last screenshot.",
             json!({
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "button": button,
                 "double": {"type": "boolean"},
-                "monitor": monitor
+                "monitor": monitor,
+                "observation_id": observation_id
             }),
             &["x", "y"],
         ),
         tool(
             "move",
-            "Move the pointer to screenshot coordinates.",
+            "Move the pointer to screenshot coordinates. Pass observation_id from the last screenshot.",
             json!({
                 "x": {"type": "number"},
                 "y": {"type": "number"},
-                "monitor": monitor
+                "monitor": monitor,
+                "observation_id": observation_id
             }),
             &["x", "y"],
         ),
         tool(
             "drag",
-            "Press, move in steps, and release.",
+            "Press, move in steps, and release. Pass observation_id from the last screenshot.",
             json!({
                 "from_x": {"type": "number"},
                 "from_y": {"type": "number"},
                 "to_x": {"type": "number"},
                 "to_y": {"type": "number"},
                 "button": button,
-                "monitor": monitor
+                "monitor": monitor,
+                "observation_id": observation_id
             }),
             &["from_x", "from_y", "to_x", "to_y"],
         ),
         tool(
             "scroll",
-            "Move the pointer, then scroll. Positive dy is up. Positive dx is right.",
+            "Move the pointer, then scroll. Positive dy is up. Positive dx is right. Pass observation_id from the last screenshot.",
             json!({
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "dx": {"type": "number"},
                 "dy": {"type": "number"},
-                "monitor": monitor
+                "monitor": monitor,
+                "observation_id": observation_id
             }),
             &["x", "y"],
         ),
         tool(
             "type",
-            "Type Unicode text by injecting keystrokes. Does not read the clipboard.",
-            json!({ "text": {"type": "string"} }),
+            "Type Unicode text by injecting keystrokes. Does not read the clipboard. Pass observation_id from the last screenshot.",
+            json!({ "text": {"type": "string"}, "observation_id": observation_id }),
             &["text"],
         ),
         tool(
             "key",
-            "Press a key combo, for example Return, ctrl+c, or alt+F4.",
-            json!({ "keys": {"type": "string"} }),
+            "Press a key combo, for example Return, ctrl+c, or alt+F4. Pass observation_id from the last screenshot.",
+            json!({ "keys": {"type": "string"}, "observation_id": observation_id }),
             &["keys"],
         ),
     ];
@@ -124,4 +132,38 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
             "additionalProperties": false
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::schema_check::schema_miss;
+
+    #[test]
+    fn observation_id_is_accepted_and_unknown_keys_are_rejected() {
+        let tools = schemas();
+        for name in ["click", "move", "drag", "scroll", "type", "key"] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                tool["parameters"]["properties"]["observation_id"]["type"], "string",
+                "{name}"
+            );
+            assert_eq!(tool["parameters"]["additionalProperties"], false, "{name}");
+        }
+        assert_eq!(
+            schema_miss(&tools, "click", r#"{"x":1,"y":2,"observation_id":"o1"}"#),
+            None
+        );
+        assert_eq!(
+            schema_miss(&tools, "type", r#"{"text":"hi","observation_id":"o1"}"#),
+            None
+        );
+        let extra = schema_miss(&tools, "click", r#"{"x":1,"y":2,"nope":true}"#).unwrap();
+        assert_eq!(extra, "unknown field nope");
+        let shot = tools.iter().find(|t| t["name"] == "screenshot").unwrap();
+        assert!(shot["description"]
+            .as_str()
+            .unwrap()
+            .contains("observation_id"));
+    }
 }

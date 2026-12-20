@@ -790,6 +790,29 @@ impl DesktopBackend for LiveBackend {
         }
         game_guard::current()
     }
+    fn window_print(&mut self) -> Option<nyx_core::desktop_mcp::WindowPrint> {
+        #[cfg(target_os = "linux")]
+        if self.on_bot() {
+            return None;
+        }
+        if game_guard::current()
+            .blocks(game_guard::Guarded::WindowCheck)
+            .is_some()
+        {
+            return None;
+        }
+        apps::window_print().ok()
+    }
+    fn live_thumb(&mut self, monitor: &str) -> Option<nyx_core::desktop_mcp::Thumb> {
+        let shot = self.screenshot(monitor).ok()?;
+        thumb_from_encoded(&shot.bytes)
+    }
+}
+
+fn thumb_from_encoded(bytes: &[u8]) -> Option<nyx_core::desktop_mcp::Thumb> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let gray = img.to_luma8();
+    nyx_core::desktop_mcp::thumb_from_gray(gray.as_raw(), gray.width(), gray.height())
 }
 
 pub struct NativeDesktop {

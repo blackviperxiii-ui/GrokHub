@@ -26,7 +26,7 @@
 - Native engine computer use (`gate::is_desktop` names the `nyx-desktop__*` tools), Settings → Let Grok control the desktop, and the harness spans and parked cards in the cabin.
 ## Non-obvious
 - `desktop_control` is re-read from `app.json` for every call, so the Settings switch takes effect without restarting the server. Halt is a stamp file compared with the process start time (`stamp_halts`).
-- Coordinates are pixels in the last screenshot of that monitor (or `all`), not physical pixels; before any screenshot they are the monitor's native pixels (`COORD_NOTE`).
+- Coordinates are pixels in the last screenshot of that monitor (or `all`), not physical pixels; before any screenshot they are the monitor's native pixels (`COORD_NOTE`). Each screenshot mints an `observation_id`; click/move/drag/scroll/type/key refuse when the live screen no longer matches that observation.
 - On Linux the cabin holds the portal session and lock; the MCP process talks to it over `desk.sock` (broker), and a second process cannot open another session.
 - An update can move the exe, so sync_native_cua re-reads the current exe path whenever the desktop switch or the engine starts.
 - Unattended Ask denies desktop tools (`Gate` `attended: false`); Plan and btw deny them even on Auto or Always.
