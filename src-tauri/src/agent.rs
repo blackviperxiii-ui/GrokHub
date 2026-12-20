@@ -290,20 +290,6 @@ pub enum UiEvent {
         /// The turn's tool steps, for the card's details fold.
         steps: Vec<WireStep>,
     },
-    /// The evidence receipt for the turn that just ended: what the harness
-    /// recorded, in the cabin receipt's shape (`harness::run_evidence`).
-    Evidence {
-        summary: String,
-        goal: String,
-        goal_detail: String,
-        plan: Vec<String>,
-        actions: Vec<String>,
-        checks: Vec<String>,
-        changes: Vec<String>,
-        confidence: String,
-        recovery: String,
-        tool_ran_not_verified: bool,
-    },
     /// Model badge under a reply (Order 0.104 Spec v2): display
     /// name only, optional under-bar marker, optional non-routing warning.
     /// Not saved; a reopened chat shows none.
@@ -502,27 +488,6 @@ fn recap_event(
                 failed: nyx_core::turn_timeline::tool_status_failed(&row.status),
             })
             .collect(),
-    })
-}
-
-/// The evidence receipt for the chat's newest harness turn, rebuilt from
-/// the span log exactly as the cabin's receipt is.
-fn evidence_event(config_dir: &std::path::Path, chat_id: &str) -> Option<UiEvent> {
-    use nyx_agent::harness as hx;
-    let (spans, _) = hx::read_spans_tail(config_dir, chat_id, hx::SPAN_SEARCH_LINES);
-    let turn = hx::latest_evidence_turn(&spans, chat_id)?;
-    let ev = hx::run_evidence(&spans, chat_id, turn, None, None)?;
-    Some(UiEvent::Evidence {
-        summary: hx::evidence_summary(&ev),
-        goal: ev.goal,
-        goal_detail: ev.goal_detail,
-        plan: ev.plan,
-        actions: ev.actions,
-        checks: ev.checks,
-        changes: ev.changes,
-        confidence: ev.confidence,
-        recovery: ev.recovery,
-        tool_ran_not_verified: ev.tool_ran_not_verified,
     })
 }
 
@@ -1820,7 +1785,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     reply_fold.replace(reply.clone());
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
-                    // evidence receipt the harness recorded for it, then the
                     // line naming the on-device model that answered. The
                     // line is taken either way, so it never outlives its turn.
                     let model_line = model_line_event(route.session, &conversation_id);
@@ -1832,9 +1796,6 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
                             emit(card);
-                        }
-                        if let Some(receipt) = evidence_event(&config_dir, &conversation_id) {
-                            emit(receipt);
                         }
                         let on_device = model_line.is_some();
                         if let Some(line) = model_line {
@@ -2840,6 +2801,58 @@ mod tests {
         assert!(undo.is_empty());
         assert_eq!(steps.len(), 1);
         assert!(!steps[0].failed);
+    }
+
+    #[test]
+    fn a_finished_tool_turn_emits_no_evidence_chat_event() {
+        let (workspace, config) = (temp_dir("no-evidence-ws"), temp_dir("no-evidence-cfg"));
+        std::fs::write(workspace.join("a.txt"), "alpha").expect("seed");
+        let mut span = nyx_agent::harness::Span::soft_allow(
+            "gate-test",
+            "read_file",
+            r#"{"target_file":"a.txt"}"#,
+            "alpha",
+            "read OK",
+            nyx_agent::harness::AccessMode::Supervised,
+            "native",
+        );
+        span.chat_id = "gate-test".into();
+        span.turn = 1;
+        nyx_agent::harness::append_span(&config, &span).expect("seed span");
+        let client = Scripted::new(
+            "read_file",
+            serde_json::json!({"target_file": "a.txt"}),
+            "Read it.",
+        );
+        let run = start_scripted(client, &workspace, &config);
+
+        assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+        let events = run.events.lock().expect("events");
+        for event in events.iter() {
+            let value = serde_json::to_value(event).expect("event json");
+            assert_ne!(
+                value.get("kind").and_then(|kind| kind.as_str()),
+                Some("evidence"),
+                "{events:?}"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UiEvent::Tool { .. })),
+            "{events:?}"
+        );
+        let (spans, _) = nyx_agent::harness::read_spans_tail(
+            &config,
+            "gate-test",
+            nyx_agent::harness::SPAN_SEARCH_LINES,
+        );
+        assert!(
+            nyx_agent::harness::latest_evidence_turn(&spans, "gate-test").is_some(),
+            "{spans:?}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

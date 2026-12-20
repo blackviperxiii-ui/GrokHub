@@ -3,7 +3,6 @@ import type { ChatEvent } from "./api";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
 type RecapEvent = Extract<ChatEvent, { kind: "recap" }>;
-type EvidenceEvent = Extract<ChatEvent, { kind: "evidence" }>;
 
 /** A `report_findings` card (Order 733): what the run found, with a
  * toggle per fix. Run selected puts the chosen prompts in the composer
@@ -147,55 +146,6 @@ export function RecapCard({ event }: { event: RecapEvent }) {
             </ul>
           )}
         </>
-      )}
-    </div>
-  );
-}
-
-function EvidenceSection({ title, lines }: { title: string; lines: string[] }) {
-  if (lines.length === 0) return null;
-  return (
-    <div className="evidence-section">
-      <div className="evidence-title">{title}</div>
-      <ul>
-        {lines.map((line, i) => (
-          <li key={i}>{line}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-/** The evidence receipt under a finished turn (Order 733): a compact proof
- * of what the harness recorded. Closed by default, like the cabin's. */
-export function EvidenceCard({ event }: { event: EvidenceEvent }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="card turn-extra evidence" role="group" aria-label="Evidence">
-      <button
-        type="button"
-        className="evidence-head"
-        aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
-      >
-        <span className="card-title">{event.summary}</span>
-        <span className="evidence-toggle" aria-hidden="true">
-          {open ? "▾" : "▸"}
-        </span>
-      </button>
-      {open && (
-        <div className="evidence-body">
-          <EvidenceSection title="Goal" lines={[event.goal, event.goalDetail].filter(Boolean)} />
-          <EvidenceSection title="Plan status" lines={event.plan} />
-          <EvidenceSection title="Actions" lines={event.actions} />
-          <EvidenceSection title="Checks" lines={event.checks} />
-          <EvidenceSection title="Changes" lines={event.changes} />
-          <EvidenceSection title="Confidence" lines={[event.confidence]} />
-          <EvidenceSection title="Recovery" lines={[event.recovery]} />
-          {event.toolRanNotVerified && (
-            <p className="evidence-note">A successful tool is not proof the goal succeeded.</p>
-          )}
-        </div>
       )}
     </div>
   );

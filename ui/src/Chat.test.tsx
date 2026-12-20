@@ -833,6 +833,26 @@ describe("Chat", () => {
     expect(screen.getByText("read_file")).toBeVisible();
   });
 
+  it("a finished turn does not show an Evidence strip", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("do the work");
+    emit(id, { kind: "text", text: "Fixed it." });
+    emit(id, {
+      kind: "recap",
+      body: "Fixed it.",
+      lines: [{ status: "done", text: "Read the file" }],
+      needsYou: [],
+      undo: [],
+      steps: [{ title: "read_file", failed: false }],
+    });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("1 of 1 done")).toBeVisible();
+    expect(screen.queryByText(/Evidence · Turn/)).toBeNull();
+    expect(screen.queryByRole("group", { name: "Evidence" })).toBeNull();
+  });
+
   it("thinking streams into one thought above the reply, and a tool between starts another", () => {
     let items: Item[] = [{ kind: "user", text: "snap it" }];
     for (const event of [

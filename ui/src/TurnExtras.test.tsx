@@ -4,11 +4,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { ChatEvent } from "./api";
 import rawCss from "./styles.css?raw";
 const css = rawCss.replace(/\r\n/g, "\n");
-import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
+import { FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
 type RecapEvent = Extract<ChatEvent, { kind: "recap" }>;
-type EvidenceEvent = Extract<ChatEvent, { kind: "evidence" }>;
 
 const FINDINGS: FindingsEvent = {
   kind: "findings",
@@ -37,20 +36,6 @@ const RECAP: RecapEvent = {
     { title: "read_file", failed: false },
     { title: "run_command", failed: true },
   ],
-};
-
-const EVIDENCE: EvidenceEvent = {
-  kind: "evidence",
-  summary: "Evidence · Turn 2 · verified · Fix the port",
-  goal: "Fix the port",
-  goalDetail: "",
-  plan: ["verify: port binds"],
-  actions: ["Stopped the other service"],
-  checks: ["Port 53 answers"],
-  changes: [],
-  confidence: "verified",
-  recovery: "unavailable",
-  toolRanNotVerified: false,
 };
 
 describe("ModelLine", () => {
@@ -196,24 +181,5 @@ describe("RecapCard", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show details" }));
     expect(screen.getByText("read_file")).toBeVisible();
     expect(screen.getByText("run_command")).toBeVisible();
-  });
-});
-
-describe("EvidenceCard", () => {
-  it("starts closed on its summary and opens into its sections", async () => {
-    render(<EvidenceCard event={EVIDENCE} />);
-    expect(screen.getByText("Evidence · Turn 2 · verified · Fix the port")).toBeVisible();
-    expect(screen.queryByText("Plan status")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: /Evidence · Turn 2/ }));
-    expect(screen.getByText("Plan status")).toBeVisible();
-    expect(screen.getByText("verify: port binds")).toBeVisible();
-    expect(screen.getByText("Port 53 answers")).toBeVisible();
-    expect(screen.getByText("verified")).toBeVisible();
-  });
-
-  it("warns when tools ran but the goal was not verified", async () => {
-    render(<EvidenceCard event={{ ...EVIDENCE, toolRanNotVerified: true }} />);
-    await userEvent.click(screen.getByRole("button", { name: /Evidence · Turn 2/ }));
-    expect(screen.getByText("A successful tool is not proof the goal succeeded.")).toBeVisible();
   });
 });
