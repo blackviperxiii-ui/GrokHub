@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionsBoardPage } from "./api";
@@ -19,7 +19,7 @@ const external = vi.hoisted(() => ({
 
 vi.mock("./external", () => external);
 
-import { SESSIONS_EMPTY, SessionsBoard } from "./SessionsBoard";
+import { SESSIONS_EMPTY, SESSIONS_FILTERED_EMPTY, SessionsBoard } from "./SessionsBoard";
 
 function page(over: Partial<SessionsBoardPage> = {}): SessionsBoardPage {
   return {
@@ -298,5 +298,84 @@ describe("SessionsBoard", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows Clear on title filter, clears draft or applied query", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    const filterInput = screen.getByLabelText("Filter by title") as HTMLInputElement;
+    await userEvent.type(filterInput, "draft");
+    const clearBtn = screen.getByRole("button", { name: "Clear" });
+    api.getSessionsBoard.mockClear();
+    await userEvent.click(clearBtn);
+    expect(filterInput.value).toBe("");
+    expect(api.getSessionsBoard).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    await userEvent.type(filterInput, "Sessions{enter}");
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledWith("everyone", "Sessions"));
+    api.getSessionsBoard.mockClear();
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledWith("everyone", ""));
+    expect(filterInput.value).toBe("");
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+  });
+
+  it("shows filtered-empty state with Clear filters reset when total > 0", async () => {
+    api.getSessionsBoard
+      .mockResolvedValueOnce(page({ filter: "everyone", query: "", total: 2, shown: 1 }))
+      .mockResolvedValueOnce(
+        page({
+          filter: "involvingMe",
+          query: "",
+          total: 2,
+          shown: 0,
+          columns: [
+            { id: "working", label: "Working", rule: "running", fallback: false, tiles: [] },
+            { id: "done", label: "Done", rule: "idle", fallback: true, tiles: [] },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        page({
+          filter: "involvingMe",
+          query: "nope",
+          total: 2,
+          shown: 0,
+          columns: [
+            { id: "working", label: "Working", rule: "running", fallback: false, tiles: [] },
+            { id: "done", label: "Done", rule: "idle", fallback: true, tiles: [] },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(page({ filter: "everyone", query: "", total: 2, shown: 1 }));
+
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    await userEvent.click(screen.getByRole("button", { name: "Involving me" }));
+    expect(await screen.findByText(SESSIONS_FILTERED_EMPTY)).toBeInTheDocument();
+    expect(screen.queryByText(SESSIONS_EMPTY)).toBeNull();
+
+    const filterInput = screen.getByLabelText("Filter by title") as HTMLInputElement;
+    await userEvent.type(filterInput, "nope{enter}");
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenCalledWith("involvingMe", "nope"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(api.getSessionsBoard).toHaveBeenLastCalledWith("everyone", ""));
+    expect(await screen.findByText("Ship Sessions board")).toBeInTheDocument();
+    expect(filterInput.value).toBe("");
+    expect(screen.getByRole("button", { name: "Everyone" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("ignores Enter in Organize columns during IME composition", async () => {
+    render(<SessionsBoard onOpenChat={() => {}} />);
+    await screen.findByText("Ship Sessions board");
+    const agentInput = screen.getByLabelText("Organize columns");
+    await userEvent.type(agentInput, "rename working to Active");
+    fireEvent.keyDown(agentInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(agentInput, { key: "Enter", keyCode: 229 });
+    expect(api.sessionsBoardReshape).not.toHaveBeenCalled();
   });
 });
