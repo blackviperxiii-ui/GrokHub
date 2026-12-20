@@ -1,3 +1,4 @@
+import { subscribePersonalChanges } from "./personalChanges";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   PERSONAL_ADD_GROUPS,
@@ -286,6 +287,7 @@ export function Memory({
   const [line, setLine] = useState("");
   const [lineGlobal, setLineGlobal] = useState(false);
   const [query, setQuery] = useState("");
+  const searchEpoch = useRef(0);
   const [hits, setHits] = useState<MemoryHit[] | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [editId, setEditId] = useState<string | null>(null);
@@ -316,6 +318,8 @@ export function Memory({
   useEffect(() => {
     if (!restored || restored.n === restoredSeen.current) return;
     restoredSeen.current = restored.n;
+    searchEpoch.current += 1;
+    setHits(null);
     setNotes(restored.notes);
     setFiles((now) => mergeScopeFiles(now, restored.notes, []));
     ok("Restored to Personal.");
@@ -333,6 +337,8 @@ export function Memory({
   /** Shows what the files hold now. An editor with unsaved changes keeps
    * them (and its old base, so its save is checked) unless it is in `replace`. */
   function show(next: MemoryNotes, replace: Scope[]) {
+    searchEpoch.current += 1;
+    setHits(null);
     setNotes(next);
     setFiles((now) => mergeScopeFiles(now, next, replace));
   }
@@ -345,33 +351,46 @@ export function Memory({
 
   useEffect(() => () => setDirtySource("memory", null, null), []);
 
-  // Mount load only. Seeds all three file tabs while preserving any unsaved drafts.
+  // Refresh saved notes and generated files after card changes without replacing drafts.
   useEffect(() => {
     let live = true;
-    getMemory().then(
-      (next) => {
-        if (!live) return;
-        setNotes(next);
-        setFiles((now) => mergeScopeFiles(now, next, []));
-      },
-      (err) => {
-        if (live) fail(err);
-      },
-    );
-    getMemoryFiles().then(
-      (next) => {
-        if (!live) return;
-        setMemFiles(next);
-        setTabFiles((now) => mergeTabFiles(now, next, []));
-      },
-      (err) => {
-        if (!live) return;
-        setFilesFailed(true);
-        fail(err);
-      },
-    );
+    let latestRead = 0;
+    function refreshNotes() {
+      const request = ++latestRead;
+      searchEpoch.current += 1;
+      setHits(null);
+      const current = () => live && request === latestRead;
+      void getMemory().then(
+        (next) => {
+          if (!current()) return;
+          setNotes(next);
+          setFiles((now) => mergeScopeFiles(now, next, []));
+        },
+        (err) => {
+          if (current()) fail(err);
+        },
+      ).then(() => {
+        if (!current()) return;
+        return getMemoryFiles().then(
+          (next) => {
+            if (!current()) return;
+            setFilesFailed(false);
+            setMemFiles(next);
+            setTabFiles((now) => mergeTabFiles(now, next, []));
+          },
+          (err) => {
+            if (!current()) return;
+            setFilesFailed(true);
+            fail(err);
+          },
+        );
+      });
+    }
+    const unsubscribe = subscribePersonalChanges(refreshNotes);
+    refreshNotes();
     return () => {
       live = false;
+      unsubscribe();
     };
   }, [fail, loadTry]);
 
@@ -649,7 +668,8 @@ export function Memory({
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    if (!line.trim()) return;
+    if (busy || !line.trim()) return;
+    setBusy(true);
     try {
       const { status, notes: next } = await addMemory(line.trim(), lineGlobal);
       show(next, []);
@@ -657,6 +677,8 @@ export function Memory({
       ok(`${status}.`);
     } catch (err) {
       fail(err);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -718,13 +740,16 @@ export function Memory({
 
   async function addFact(event: FormEvent) {
     event.preventDefault();
-    if (!fact.trim()) return;
+    if (busy || !notes?.writesOn || !fact.trim()) return;
+    setBusy(true);
     try {
       show(await addPersonalFact(fact.trim(), factGroup), []);
       setFact("");
       ok("Added.");
     } catch (err) {
       fail(err);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -765,10 +790,15 @@ export function Memory({
 
   async function search(event: FormEvent) {
     event.preventDefault();
+    const text = query.trim();
+    if (!text || busy) return;
+    const req = ++searchEpoch.current;
+    setHits(null);
     try {
-      setHits(await searchMemory(query));
+      const result = await searchMemory(text);
+      if (req === searchEpoch.current) setHits(result);
     } catch (err) {
-      fail(err);
+      if (req === searchEpoch.current) fail(err);
     }
   }
 
@@ -1019,7 +1049,7 @@ export function Memory({
   return (
     <PageShell className="memory" aria-label="Personal">
       <PageHead title="Personal">
-        What {PRODUCT_NAME} learns about you — who you are, your interests, likes, dislikes, and preferences — and uses automatically to tailor how it helps you. Stays local on this computer.
+        Review the personal facts and preferences {PRODUCT_NAME} stores on this computer. Cards marked In use can personalize chats; proposed or paused cards are not used.
       </PageHead>
       {inShell() && (
         <div className="memory-hero-actions">
@@ -1069,7 +1099,7 @@ export function Memory({
         onChange={(on) =>
           void apply(
             setMemoryWrites(on),
-            on ? "Learning from chats again." : "Not learning from chats. Nothing new is saved.",
+            on ? "Learning from chats again." : "Personal memory writes are off. You can still pause or forget existing cards.",
           )
         }
       >
@@ -1078,6 +1108,7 @@ export function Memory({
       <form className="add" onSubmit={addFact}>
         <select
           aria-label="Group"
+          disabled={busy || !notes.writesOn}
           value={factGroup}
           onChange={(e) => setFactGroup(e.target.value as PersonalGroupKey)}
         >
@@ -1089,14 +1120,16 @@ export function Memory({
         </select>
         <input
           aria-label="Add something about you"
+          disabled={busy || !notes.writesOn}
           placeholder="In your words, like: I play after the kids are in bed"
           value={fact}
           onChange={(e) => setFact(e.target.value)}
         />
-        <button type="submit" className="primary" disabled={!fact.trim()}>
+        <button type="submit" className="primary" disabled={busy || !notes.writesOn || !fact.trim()}>
           Add
         </button>
       </form>
+      {!notes.writesOn && <p className="note">Turn on Learn from chats to add or edit Personal cards.</p>}
       <StatusLine note={note} className="note" />
       {inShell() && (notes.noiseCount ?? 0) > 0 && (
         <div className="memory-noise-banner" role="group" aria-label="Raw chat cleanup">
@@ -1178,6 +1211,7 @@ export function Memory({
           {view === "map" ? (
             <MemoryMap
               rows={notes.rows}
+              busy={busy}
               renderRow={row}
               onKeep={(_keep, drop) => {
                 const dropped = notes.rows.find((entry) => entry.id === drop);
@@ -1258,7 +1292,7 @@ export function Memory({
           {wipeAsk ? (
             <ConfirmRow
               question="Wipe everything?"
-              detail={`This deletes every line ${PRODUCT_NAME} learned about you and empties your global notes. Project notes stay. It can't be undone, so export first if you want a copy.`}
+              detail="This deletes available Personal cards and empties your global notes. Locked private cards, project notes, and separate activity learning stay. It can't be undone, so export first if you want a copy."
               action="Wipe for good"
               busy={busy}
               onConfirm={() => void wipe()}
@@ -1432,14 +1466,15 @@ export function Memory({
           <form className="add" onSubmit={add}>
             <input
               aria-label="New note"
+              disabled={busy}
               placeholder="Remember something"
               value={line}
               onChange={(e) => setLine(e.target.value)}
             />
-            <Toggle checked={lineGlobal} onChange={setLineGlobal}>
+            <Toggle checked={lineGlobal} disabled={busy} onChange={setLineGlobal}>
               Global
             </Toggle>
-            <button type="submit" disabled={!line.trim()}>
+            <button type="submit" disabled={busy || !line.trim()}>
               Remember
             </button>
           </form>
@@ -1450,9 +1485,13 @@ export function Memory({
               aria-label="Search memory"
               placeholder="Search what chat would recall"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                searchEpoch.current += 1;
+                setHits(null);
+                setQuery(e.target.value);
+              }}
             />
-            <button type="submit" disabled={!query.trim()}>
+            <button type="submit" disabled={busy || !query.trim()}>
               Search
             </button>
           </form>

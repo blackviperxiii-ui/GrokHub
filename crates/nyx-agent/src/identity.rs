@@ -2,8 +2,9 @@
 //!
 //! The stable cabin rules stay byte-stable for the prefix cache. These blocks
 //! sit after voice and notes and before the safety closer. USER is the best
-//! active user-model rows per category when AMR is on, otherwise USER.md. A `proposed` tag
-//! and a superseded row stay out. Every byte is redacted before the cap.
+//! active user-model rows per category when AMR is on, otherwise a manual
+//! USER.md. Generated USER.md is only a display copy, never a recall fallback.
+//! Proposed, paused and superseded rows stay out. Every byte is redacted before the cap.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -48,7 +49,15 @@ fn user_block(config_dir: &Path) -> String {
             return prepare(&lines.join("\n"), USER_BYTE_CAP);
         }
     }
-    file_block(config_dir, "USER.md", USER_BYTE_CAP)
+    let path = config_dir.join("memory").join("USER.md");
+    let raw = read_capped(&path, USER_BYTE_CAP.saturating_mul(4));
+    // The generated file may lag the live store (including while Personal is
+    // closed). If the last usable row was paused or forgotten, there are no
+    // current lines; a stale display copy must not put that fact back in Chat.
+    if raw.starts_with(USER_MD_HEAD) {
+        return String::new();
+    }
+    prepare(&raw, USER_BYTE_CAP)
 }
 
 /// The best facts per category ([`best_per_category`]: confidence ×
@@ -140,12 +149,6 @@ pub fn write_user_md(config_dir: &Path) -> Result<bool, String> {
 
 fn user_store(config_dir: &Path) -> AmrStore {
     crate::memory::amr_store_at(config_dir)
-}
-
-fn file_block(config_dir: &Path, name: &str, cap: usize) -> String {
-    let path = config_dir.join("memory").join(name);
-    let raw = read_capped(&path, cap.saturating_mul(4).max(cap));
-    prepare(&raw, cap)
 }
 
 fn prepare(text: &str, cap: usize) -> String {
@@ -288,6 +291,43 @@ mod tests {
         assert!(!block.contains("rides a blue bike"), "{block}");
         nyx_core::amr::pause_node(&store, paused.id(), false).unwrap();
         assert!(identity_blocks(&dir).contains("rides a blue bike"));
+    }
+
+    #[test]
+    fn stale_generated_user_file_cannot_restore_the_last_paused_or_forgotten_fact() {
+        let (dir, _guard) = temp_cfg("stale-generated-user");
+        fs::write(dir.join("app.json"), "{\"memory_backend\":\"amr\"}\n").unwrap();
+        let store = crate::memory::amr_store_at(&dir);
+        store.init().unwrap();
+        let fact = remember_line(&store, &line("keeps a slate board"), 1).unwrap();
+        assert_eq!(write_user_md(&dir), Ok(true));
+        let user_md = dir.join("memory").join("USER.md");
+        let before = fs::read_to_string(&user_md).unwrap();
+        assert!(before.starts_with(USER_MD_HEAD));
+        assert!(before.contains("keeps a slate board"));
+
+        nyx_core::amr::pause_node(&store, fact.id(), true).unwrap();
+        assert!(!identity_blocks(&dir).contains("keeps a slate board"));
+        nyx_core::amr::pause_node(&store, fact.id(), false).unwrap();
+        assert!(identity_blocks(&dir).contains("keeps a slate board"));
+        nyx_core::amr::forget_node(
+            &store,
+            fact.id(),
+            nyx_core::amr::UserForget::from_click(),
+            2,
+        )
+        .unwrap();
+        assert!(!identity_blocks(&dir).contains("keeps a slate board"));
+        assert_eq!(
+            fs::read_to_string(&user_md).unwrap(),
+            before,
+            "display copy still stale"
+        );
+
+        fs::write(dir.join("app.json"), "{}\n").unwrap();
+        assert!(!identity_blocks(&dir).contains("keeps a slate board"));
+        fs::write(user_md, "keeps a paper chart\n").unwrap();
+        assert!(identity_blocks(&dir).contains("keeps a paper chart"));
     }
 
     #[test]
