@@ -47,10 +47,11 @@ export function ConnectorAdd({
   const [busy, setBusy] = useState<string | null>(null);
   const [picking, setPicking] = useState<CatalogRow | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
 
   async function load(refresh: boolean) {
-    if (refresh) setBusy("refresh");
+    clear();
+    setBusy(refresh ? "refresh" : "load");
     try {
       const view = await connectorCatalog(refresh);
       setRows(Array.isArray(view?.rows) ? view.rows : []);
@@ -58,7 +59,7 @@ export function ConnectorAdd({
     } catch (err) {
       fail(err);
     } finally {
-      if (refresh) setBusy(null);
+      setBusy(null);
     }
   }
 
@@ -114,8 +115,9 @@ export function ConnectorAdd({
       row.tools.length === 0
         ? null
         : row.tools.filter((tool) => picked[tool]);
-    setPicking(null);
-    await run(row.id, () => addCatalogConnector(row.id, include));
+    if (await run(row.id, () => addCatalogConnector(row.id, include))) {
+      setPicking(null);
+    }
   }
 
   const needle = query.trim().toLowerCase();
@@ -172,7 +174,7 @@ export function ConnectorAdd({
             Paste config
           </button>
         </div>
-        <button type="button" className="quiet" onClick={onClose}>
+        <button type="button" className="quiet" disabled={busy !== null} onClick={onClose}>
           Close
         </button>
       </div>
@@ -239,7 +241,17 @@ export function ConnectorAdd({
               {busy === "refresh" ? "Refreshing…" : "Refresh"}
             </button>
           </div>
-          {rows === null && <p className="empty">Loading the catalog…</p>}
+          {rows === null && !note && <p className="empty">Loading the catalog…</p>}
+          {rows === null && note && (
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy !== null}
+              onClick={() => void load(false)}
+            >
+              Try again
+            </button>
+          )}
           <ul className="rows catalog">
             {shown.map((row) => (
               <li key={row.id} className="card connector" aria-label={row.name}>

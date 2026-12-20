@@ -271,7 +271,10 @@ export function Connectors({
       </p>
       {adding && !remote && (
         <ConnectorAdd
-          onChanged={(changed) => setRows(changed.rows)}
+          onChanged={(changed) => {
+            setRows(changed.rows);
+            ok(changed.status);
+          }}
           onClose={() => setAdding(false)}
         />
       )}

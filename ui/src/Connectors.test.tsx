@@ -603,4 +603,42 @@ describe("Connectors", () => {
     expect(api.setConnectorToolEnabled).toHaveBeenCalledWith("box", "search", false);
     expect(within(box).getByRole("switch", { name: "box search on" })).not.toBeChecked();
   });
+
+  it("shows status feedback from ConnectorAdd on the parent page after closing the sheet", async () => {
+    api.listConnectors.mockResolvedValue([]);
+    api.connectorCatalog.mockResolvedValue({
+      rows: [
+        {
+          id: "deepwiki",
+          name: "DeepWiki",
+          publisher: "Devin",
+          category: "Docs",
+          description: "Repo wiki",
+          auth: "none",
+          keyHint: "",
+          target: "npx deepwiki",
+          installed: false,
+          source: "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+          permissions: "Reads public repos.",
+          tools: [],
+        },
+      ],
+      note: null,
+    });
+    api.addCatalogConnector.mockResolvedValue({
+      status: "Added DeepWiki",
+      rows: [row({ name: "deepwiki", status: "not checked" })],
+    });
+
+    render(<Connectors />);
+    await screen.findByText("Add…");
+    await userEvent.click(screen.getByRole("button", { name: "Add…" }));
+    const item = await screen.findByRole("listitem", { name: "DeepWiki" });
+    await userEvent.click(within(item).getByRole("button", { name: "Add" }));
+    const picker = await screen.findByRole("dialog", { name: "Pick tools for DeepWiki" });
+    await userEvent.click(within(picker).getByRole("button", { name: "Add with selected tools" }));
+    await screen.findByRole("listitem", { name: "deepwiki" });
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Added DeepWiki");
+  });
 });

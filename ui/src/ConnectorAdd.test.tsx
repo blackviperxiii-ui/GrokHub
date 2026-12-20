@@ -203,4 +203,54 @@ describe("ConnectorAdd", () => {
     await userEvent.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("replaces loading state with Try again on catalog load failure and retries", async () => {
+    api.connectorCatalog
+      .mockRejectedValueOnce(new Error("catalog unreachable"))
+      .mockResolvedValueOnce({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });
+
+    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("catalog unreachable");
+    expect(screen.queryByText("Loading the catalog…")).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.connectorCatalog).toHaveBeenLastCalledWith(false);
+    expect(await screen.findByRole("listitem", { name: "Brave Search" })).toBeInTheDocument();
+  });
+
+  it("disables Close while busy and keeps tool picker open with selections on failed add", async () => {
+    api.connectorCatalog.mockResolvedValue({
+      rows: [
+        entry({
+          id: "deepwiki",
+          name: "DeepWiki",
+          auth: "none",
+          tools: ["ask_wiki_question", "read_wiki_contents"],
+        }),
+      ],
+      note: null,
+    });
+    let rejectAdd: (err: Error) => void = () => {};
+    api.addCatalogConnector.mockImplementationOnce(
+      () => new Promise<ConnectorsChanged>((_, reject) => (rejectAdd = reject)),
+    );
+
+    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    const deep = await screen.findByRole("listitem", { name: "DeepWiki" });
+    await userEvent.click(within(deep).getByRole("button", { name: "Add" }));
+    const picker = await screen.findByRole("dialog", { name: "Pick tools for DeepWiki" });
+    const contentsSwitch = within(picker).getByRole("switch", { name: "DeepWiki read_wiki_contents on" });
+    await userEvent.click(contentsSwitch);
+    expect(contentsSwitch).not.toBeChecked();
+
+    await userEvent.click(within(picker).getByRole("button", { name: "Add with selected tools" }));
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+
+    rejectAdd(new Error("install failed"));
+    expect(await screen.findByRole("status")).toHaveTextContent("install failed");
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+    const stillOpen = screen.getByRole("dialog", { name: "Pick tools for DeepWiki" });
+    expect(within(stillOpen).getByRole("switch", { name: "DeepWiki ask_wiki_question on" })).toBeChecked();
+    expect(within(stillOpen).getByRole("switch", { name: "DeepWiki read_wiki_contents on" })).not.toBeChecked();
+  });
 });
