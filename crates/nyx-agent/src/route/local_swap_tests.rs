@@ -1647,6 +1647,54 @@ fn keep_loaded_a_forced_file_a_low_battery_and_a_game_keep_their_model_for_a_pic
 }
 
 #[test]
+fn vision_helper_off_still_plans_a_seeing_model() {
+    let dir = tmp("helper-off");
+    std::fs::write(dir.join("vision_helper.toml"), "enabled = false\n").unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let seeing = [MID, SMALL];
+    let running = Now {
+        loaded: Some((&mid, None)),
+        loaded_paired: true,
+        ..now(&home, &disk)
+    };
+    let tight = Now {
+        scale: gpu_room(500),
+        ..running
+    };
+    assert_eq!(
+        vision_plan(&tight, &seeing),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Vision)
+        })
+    );
+}
+
+#[test]
+fn vision_helper_on_leaves_the_blind_actor_in_place() {
+    let dir = tmp("helper-on");
+    std::fs::write(dir.join("vision_helper.toml"), "enabled = true\n").unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let seeing = [MID, SMALL];
+    let running = Now {
+        loaded: Some((&mid, None)),
+        loaded_paired: true,
+        ..now(&home, &disk)
+    };
+    let tight = Now {
+        scale: gpu_room(500),
+        ..running
+    };
+    assert_eq!(vision_plan(&tight, &seeing), None);
+}
+
+#[test]
 fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
     const QWEN_CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
     const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
@@ -2556,9 +2604,7 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
 fn removed_flash_next_shards_no_longer_match_catalog_for() {
     let dir = crate::harness::test_dir("swap-flash-next-gone");
     // Former catalog shard names must not map to a row after curation.
-    let orphan = dir.join(
-        "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf",
-    );
+    let orphan = dir.join("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf");
     std::fs::File::create(&orphan).unwrap().set_len(64).unwrap();
     assert_eq!(catalog_for(&orphan).map(|m| m.id), None);
     assert!(

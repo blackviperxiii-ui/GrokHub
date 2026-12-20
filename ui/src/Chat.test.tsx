@@ -50,6 +50,11 @@ const api = vi.hoisted(() => ({
   cancelChat: vi.fn<(id: string) => Promise<void>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
   steerChat: vi.fn<(id: string, text: string) => Promise<boolean>>(),
+  loadHeldFollowups: vi.fn<(id: string) => Promise<string[]>>(),
+  saveHeldFollowups: vi.fn<(id: string, lines: string[]) => Promise<void>>(),
+  loadBusyMode: vi.fn<(id: string) => Promise<string>>(),
+  saveBusyMode: vi.fn<(id: string, mode: string) => Promise<void>>(),
+  noteTaskHandoff: vi.fn<(id: string, text: string) => Promise<void>>(),
   readTurn: vi.fn((text: string) =>
     Promise.resolve({ route: "steer", text, ack: "Got it, I'll fold that in after this step" }),
   ),
@@ -128,6 +133,11 @@ vi.mock("./api", () => ({
   cancelChat: api.cancelChat,
   chatPicture: api.chatPicture,
   steerChat: api.steerChat,
+  loadHeldFollowups: api.loadHeldFollowups,
+  saveHeldFollowups: api.saveHeldFollowups,
+  loadBusyMode: api.loadBusyMode,
+  saveBusyMode: api.saveBusyMode,
+  noteTaskHandoff: api.noteTaskHandoff,
   readTurn: api.readTurn,
   sideChat: api.sideChat,
   tellMain: api.tellMain,
@@ -332,6 +342,11 @@ describe("Chat", () => {
     // The real call always answers with a promise; the page handles its refusal.
     api.closeChat.mockResolvedValue();
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
+    api.loadBusyMode.mockReset().mockResolvedValue("steer");
+    api.saveBusyMode.mockReset().mockResolvedValue();
+    api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
@@ -1360,17 +1375,17 @@ describe("Chat", () => {
     expect(screen.getByLabelText("Message")).toHaveValue("again");
   });
 
-  it("a mission prefill waits for a running reply", async () => {
+  it("a mission prefill opens its chat while another reply is still running", async () => {
     const finish = holdTurn();
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("hello");
     rerender(
       <Chat onOpenSettings={() => {}} prefill={{ text: "Mission", n: 1, conversationId: "shell-m1" }} />,
     );
-    expect(screen.getByText(MISSION_BUSY)).toBeVisible();
-    expect(screen.getByLabelText("Message")).toHaveValue("");
+    expect(screen.queryByText(MISSION_BUSY)).toBeNull();
+    expect(screen.getByLabelText("Message")).toHaveValue("Mission");
     expect(api.closeChat).not.toHaveBeenCalled();
-    expect(screen.getByText("hello")).toBeVisible();
+    expect(screen.queryByText("hello")).toBeNull();
     finish();
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledWith(id, "hello", undefined));
   });
@@ -2797,6 +2812,11 @@ describe("Chat history", () => {
     for (const fn of [api.sendChat, api.closeChat, api.cancelChat, api.loadChat]) fn.mockReset();
     api.closeChat.mockResolvedValue();
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
+    api.loadBusyMode.mockReset().mockResolvedValue("steer");
+    api.saveBusyMode.mockReset().mockResolvedValue();
+    api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.handler = null;
@@ -2995,18 +3015,35 @@ describe("Chat history", () => {
     expect(screen.getByText("chat C line")).toBeVisible();
   });
 
-  it("opening a chat waits for a running reply", async () => {
+  it("Start new chat while a reply runs leaves that reply going", async () => {
     const finish = holdTurn();
-    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    await startTurn("hello");
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(screen.getByText(OPEN_BUSY)).toBeVisible();
-    expect(api.loadChat).not.toHaveBeenCalled();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hello");
+    await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
+    expect(screen.queryByText("hello")).toBeNull();
     expect(api.closeChat).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message")).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    finish();
+    expect(id).toBeTruthy();
+  });
+
+  it("opening another chat while a reply runs leaves that reply going", async () => {
+    const finish = holdTurn();
+    api.loadChat.mockResolvedValue(SAVED);
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hello");
+    emit(id, { kind: "text", text: "still writing" });
+    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
+    expect(await screen.findByText("pick a paint colour")).toBeVisible();
+    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
+    expect(screen.queryByText("hello")).toBeNull();
+    expect(api.closeChat).not.toHaveBeenCalled();
+    expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
     finish();
   });
 
-  it("a chat picked after the reply's done opens as soon as the reply settles, with no error", async () => {
+  it("a chat picked after the reply's done opens at once, and the running chat stays open", async () => {
     const finish = holdTurn();
     api.loadChat.mockResolvedValue(SAVED);
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
@@ -3014,18 +3051,16 @@ describe("Chat history", () => {
     emit(id, { kind: "text", text: "Test back at ya. What's good?" });
     emit(id, { kind: "done", stop: "end_turn" });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
-    // The app's wrap-up after done finishes before the old chat closes.
-    expect(api.closeChat).not.toHaveBeenCalled();
-    await act(async () => finish());
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(api.closeChat).toHaveBeenCalledWith(id);
+    expect(api.closeChat).not.toHaveBeenCalled();
     expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
+    await act(async () => finish());
     expect(screen.queryByText("Test back at ya. What's good?")).toBeNull();
     expect(screen.queryByText(OPEN_BUSY)).toBeNull();
+    expect(id).not.toBe("shell-saved");
   });
 
-  it("a failed reply's error stays with its chat when another chat was picked after done", async () => {
+  it("a failed reply's error stays with its chat when another chat is opened", async () => {
     let fail: (why: string) => void = () => {};
     api.sendChat.mockImplementation(() => new Promise<string>((_, reject) => (fail = reject)));
     api.loadChat.mockResolvedValue(SAVED);
@@ -3037,90 +3072,49 @@ describe("Chat history", () => {
     await act(async () => fail("The model stopped answering."));
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
     expect(screen.queryByText(/The model stopped answering/)).toBeNull();
+    expect(id).not.toBe("shell-saved");
   });
 
-  it("a message held after the pick goes in the reply's chat, and the pick is dropped", async () => {
-    const ends = (() => {
-      const all: ((stop: string) => void)[] = [];
-      api.sendChat.mockReset().mockImplementation(() => new Promise<string>((resolve) => all.push(resolve)));
-      return all;
-    })();
+  it("send in the open chat while another chat's reply still streams", async () => {
+    const ends: ((stop?: string) => void)[] = [];
+    api.sendChat.mockReset().mockImplementation(
+      () => new Promise<string>((resolve) => ends.push((stop = "end_turn") => resolve(stop))),
+    );
+    api.loadChat.mockResolvedValue(SAVED);
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    const id = await startTurn("first");
-    emit(id, { kind: "done", stop: "end_turn" });
+    const first = await startTurn("hello");
+    emit(first, { kind: "text", text: "working on hello" });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
-    await act(async () => ends[0]("end_turn"));
+    expect(await screen.findByText("pick a paint colour")).toBeVisible();
+    await userEvent.type(screen.getByLabelText("Message"), "from chat B{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1].slice(0, 2)).toEqual([id, "then deploy"]);
-    expect(api.loadChat).not.toHaveBeenCalled();
-    expect(api.closeChat).not.toHaveBeenCalled();
+    expect(api.sendChat.mock.calls[1].slice(0, 2)).toEqual(["shell-saved", "from chat B"]);
+    emit(first, { kind: "text", text: " more" });
+    rerender(<Chat onOpenSettings={() => {}} open={{ id: first, n: 2 }} />);
+    expect(await screen.findByText(/working on hello more/)).toBeVisible();
+    await act(async () => ends[0]("end_turn"));
     await act(async () => ends[1]("end_turn"));
   });
 
-  it("a waiting pick is dropped by picking the open chat again, or by a refused mission", async () => {
+  it("returning to a busy chat restores its live reply", async () => {
     const finish = holdTurn();
-    api.loadChat.mockResolvedValue(SAVED);
-    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    const id = await startTurn("test");
-    emit(id, { kind: "done", stop: "end_turn" });
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    rerender(<Chat onOpenSettings={() => {}} open={{ id, n: 2 }} />);
-    await act(async () => finish());
-    expect(screen.getByText("test")).toBeVisible();
-    expect(api.loadChat).not.toHaveBeenCalled();
-
-    const finishTwo = holdTurn();
-    await startTurn("again");
-    emit(id, { kind: "done", stop: "end_turn" });
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 3 }} />);
-    rerender(
-      <Chat
-        onOpenSettings={() => {}}
-        open={{ id: "shell-saved", n: 3 }}
-        prefill={{ text: "Mission", n: 1, conversationId: "shell-m1" }}
-      />,
+    api.loadChat.mockImplementation((chatId: string) =>
+      Promise.resolve(
+        chatId === "shell-saved"
+          ? SAVED
+          : { id: chatId, title: chatId, lines: [{ role: "user", text: "hello" }], earlier: 0 },
+      ),
     );
-    expect(screen.getByText(MISSION_BUSY)).toBeVisible();
-    await act(async () => finishTwo());
-    expect(screen.getByText("again")).toBeVisible();
-    expect(api.loadChat).not.toHaveBeenCalled();
-  });
-
-  it("a waiting pick says the reply still runs when the wrap-up is slow", async () => {
-    const finish = holdTurn();
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    const id = await startTurn("test");
-    emit(id, { kind: "done", stop: "end_turn" });
+    const id = await startTurn("hello");
+    emit(id, { kind: "text", text: "live tokens" });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
-    expect(await screen.findByText(OPEN_BUSY, {}, { timeout: 3000 })).toBeVisible();
-    api.loadChat.mockResolvedValue(SAVED);
-    await act(async () => finish());
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
-  });
-
-  it("a reply past its done still holds the chat while a held message waits", async () => {
-    const finish = holdTurn();
-    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    const id = await startTurn("first");
-    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
-    emit(id, { kind: "done", stop: "end_turn" });
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(screen.getByText(OPEN_BUSY)).toBeVisible();
-    expect(api.loadChat).not.toHaveBeenCalled();
-    await act(async () => finish());
-  });
-
-  it("the still-running error goes once the reply ends", async () => {
-    const finish = holdTurn();
-    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
-    await startTurn("hello");
-    rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    expect(screen.getByText(OPEN_BUSY)).toBeVisible();
-    await act(async () => finish());
-    await waitFor(() => expect(screen.queryByText(OPEN_BUSY)).toBeNull());
+    emit(id, { kind: "text", text: " keep going" });
+    rerender(<Chat onOpenSettings={() => {}} open={{ id, n: 2 }} />);
+    expect(await screen.findByText(/live tokens keep going/)).toBeVisible();
+    expect(screen.queryByText("pick a paint colour")).toBeNull();
+    finish();
   });
 
   it("a reply that ends with no done event, or with an error, lets the next chat open", async () => {
@@ -3349,6 +3343,11 @@ describe("Chat steering", () => {
     // The reply turns words away unless a test says it takes them, as one
     // that already ended or a research command would.
     api.steerChat.mockReset().mockResolvedValue(false);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
+    api.loadBusyMode.mockReset().mockResolvedValue("steer");
+    api.saveBusyMode.mockReset().mockResolvedValue();
+    api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.sideChat.mockReset();
     api.tellMain.mockReset();
     api.readTurn.mockReset().mockImplementation((text: string) =>
@@ -3482,6 +3481,60 @@ describe("Chat steering", () => {
     await act(async () => ends[2]("end_turn"));
   });
 
+  it("Queue holds a mid-reply line and starts it after the reply, with a handoff", async () => {
+    const ends = turns();
+    api.loadBusyMode.mockResolvedValue("steer");
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "initial task{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+    await userEvent.click(screen.getByRole("button", { name: "Queue" }));
+    expect(api.saveBusyMode).toHaveBeenCalledWith(id, "queue");
+    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
+    expect(api.steerChat).not.toHaveBeenCalled();
+    expect(screen.getByRole("list", { name: "Queued tasks" })).toHaveTextContent("then deploy");
+    expect(api.saveHeldFollowups).toHaveBeenCalledWith(id, ["then deploy"]);
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
+    expect(api.noteTaskHandoff).toHaveBeenCalledWith(id, "then deploy");
+    await act(async () => ends[1]("end_turn"));
+  });
+
+  it("a finished helper wakes an idle chat and its reply shows", async () => {
+    const ends = turns();
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "start the helper{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
+    emit(id, { kind: "awake" });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+    emit(id, { kind: "text", text: "The helper finished the build." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    await waitFor(() => expect(screen.getByText("The helper finished the build.")).toBeVisible());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("unread steers come back as the next turn instead of being dropped", async () => {
+    const ends = turns();
+    api.steerChat.mockResolvedValue(true);
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "first{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await userEvent.type(screen.getByLabelText("Message"), "then deploy{Enter}");
+    await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith(id, "then deploy"));
+    emit(id, { kind: "unsteered", texts: ["then deploy"] });
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
+    await act(async () => ends[1]("end_turn"));
+  });
+
   it("Clear chat mid-reply opens a chat that shows Send, and the old chat's waiting words go back in the box", async () => {
     const ends = turns();
     api.clearChat.mockResolvedValue(null);
@@ -3527,11 +3580,12 @@ describe("Chat steering", () => {
     await waitFor(() => expect(api.clearChat).toHaveBeenCalledWith(old));
     await userEvent.type(screen.getByLabelText("Message"), "fresh start");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
-    await act(async () => ends[0]("cancelled"));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][0]).not.toBe(old);
     expect(api.sendChat.mock.calls[1][1]).toBe("fresh start");
+    await act(async () => ends[0]("cancelled"));
+    expect(api.sendChat).toHaveBeenCalledTimes(2);
+    await act(async () => ends[1]("end_turn"));
   });
 
   it("Stop puts what waited back in the box instead of sending it", async () => {
@@ -3755,7 +3809,7 @@ describe("Chat steering", () => {
     await userEvent.type(box, "focus on tests first");
     const sendBtn = screen.getByRole("button", { name: "Send" });
     expect(sendBtn).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Steer" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
     await userEvent.click(sendBtn);
 
@@ -3776,6 +3830,11 @@ describe("Chat activity density", () => {
     api.getSettings.mockReset().mockResolvedValue(SETTINGS);
     api.getStartChat.mockReset().mockResolvedValue(null);
     api.steerChat.mockReset().mockResolvedValue(true);
+    api.loadHeldFollowups.mockReset().mockResolvedValue([]);
+    api.saveHeldFollowups.mockReset().mockResolvedValue();
+    api.loadBusyMode.mockReset().mockResolvedValue("steer");
+    api.saveBusyMode.mockReset().mockResolvedValue();
+    api.noteTaskHandoff.mockReset().mockResolvedValue();
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
     api.handler = null;

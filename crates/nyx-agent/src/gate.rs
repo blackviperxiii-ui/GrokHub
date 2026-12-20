@@ -21,6 +21,7 @@ const READONLY: &[&str] = &[
     "glob",
     "lsp",
     "repo_map",
+    "code_explore",
     "board_cards",
     "get_command_or_subagent_output",
     "scheduler_list",
@@ -90,7 +91,9 @@ const CONTROL: &[&str] = &[
 ];
 const DESKTOP: &[&str] = &[
     "screenshot",
+    "screen_controls",
     "click",
+    "set_control_text",
     "move",
     "drag",
     "scroll",

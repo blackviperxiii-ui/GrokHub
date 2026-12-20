@@ -792,6 +792,17 @@ impl DesktopBackend for LiveBackend {
     fn target_at(&mut self, x: i32, y: i32) -> Option<nyx_core::desktop_mcp::ClickTarget> {
         crate::uia::target_at(x, y)
     }
+    #[cfg(target_os = "linux")]
+    fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+        if self.on_bot() {
+            return Err(nyx_core::desktop_mcp::CONTROLS_UNAVAILABLE.into());
+        }
+        crate::screen::atspi_controls()
+    }
+    #[cfg(windows)]
+    fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+        crate::uia::list_controls()
+    }
     fn game_guard(&mut self) -> game_guard::GameGuard {
         // The Bot Desktop is its own screen: nothing there reaches a game.
         if self.on_bot() {
@@ -799,6 +810,29 @@ impl DesktopBackend for LiveBackend {
         }
         game_guard::current()
     }
+    fn window_print(&mut self) -> Option<nyx_core::desktop_mcp::WindowPrint> {
+        #[cfg(target_os = "linux")]
+        if self.on_bot() {
+            return None;
+        }
+        if game_guard::current()
+            .blocks(game_guard::Guarded::WindowCheck)
+            .is_some()
+        {
+            return None;
+        }
+        apps::window_print().ok()
+    }
+    fn live_thumb(&mut self, monitor: &str) -> Option<nyx_core::desktop_mcp::Thumb> {
+        let shot = self.screenshot(monitor).ok()?;
+        thumb_from_encoded(&shot.bytes)
+    }
+}
+
+fn thumb_from_encoded(bytes: &[u8]) -> Option<nyx_core::desktop_mcp::Thumb> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let gray = img.to_luma8();
+    nyx_core::desktop_mcp::thumb_from_gray(gray.as_raw(), gray.width(), gray.height())
 }
 
 pub struct NativeDesktop {

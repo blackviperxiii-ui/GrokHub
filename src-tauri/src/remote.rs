@@ -96,6 +96,12 @@ pub const WEB_COMMANDS: &[&str] = &[
     "answer_elicit",
     "cancel_chat",
     "steer_chat",
+    "load_held_followups",
+    "save_held_followups",
+    "load_busy_mode",
+    "save_busy_mode",
+    "note_task_handoff",
+    "load_task_handoff",
     "close_chat",
     // The decision inbox: a browser sees and answers only its own chats' asks.
     "decision_inbox",
@@ -2175,7 +2181,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 113] = [
+        const REVIEWED: [&str; 119] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2229,6 +2235,10 @@ mod tests {
             "list_chat_artifacts",
             "list_connectors",
             "list_suggested_automations",
+            "load_busy_mode",
+            "load_held_followups",
+            "load_task_handoff",
+            "note_task_handoff",
             "nyx_look",
             "pause_memory_row",
             "pulse_act",
@@ -2257,8 +2267,10 @@ mod tests {
             "restore_memory_file",
             "run_automation",
             "run_slash",
+            "save_busy_mode",
             "save_chat_media_to_library",
             "save_feed_prompt",
+            "save_held_followups",
             "save_memory",
             "save_memory_file",
             "search_memory",

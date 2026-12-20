@@ -1,0 +1,1 @@
+- VerifyGate and the careful/critical judge see a used skill's `## Verification` section as "How to check", capped at 800 characters.

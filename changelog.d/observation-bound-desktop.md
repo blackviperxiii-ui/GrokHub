@@ -1,0 +1,1 @@
+- Desktop clicks, drags, scrolls, typing, and keys refuse when the live screen no longer matches the screenshot they bind to. Each screenshot now carries an observation_id.

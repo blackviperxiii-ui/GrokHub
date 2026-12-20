@@ -504,6 +504,162 @@ fn edit_writes_a_user_node_that_supersedes() {
 }
 
 #[test]
+fn editing_a_sealed_row_never_reuses_a_different_plain_row() {
+    let tmp = Tmp::new("edit-sealed-duplicate");
+    let store = tmp.store().with_sealer(Arc::new(HexSealer));
+    let private = note_chat(&store, &chat("Email me at user@example.com", 1), NOW)
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    let public = note_chat(&store, &chat("I drink green tea", 2), NOW + 1)
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    assert!(matches!(
+        edit_node(&store, &private, "I drink green tea", NOW + 2),
+        Err(AmrError::DuplicateId(id)) if id == public
+    ));
+    assert!(store.live_node(&private).unwrap().sensitivity.sealed());
+    assert_eq!(
+        store.live_node(&public).unwrap().sensitivity,
+        Sensitivity::Plain
+    );
+    assert!(store.edges().unwrap().is_empty());
+}
+
+#[test]
+fn editing_does_not_revive_a_forgotten_row_or_activate_a_paused_one() {
+    let tmp = Tmp::new("edit-lifecycle");
+    let store = tmp.store();
+    let old = note_chat(&store, &chat("I drink black tea", 1), NOW)
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    let forgotten = note_chat(&store, &chat("I play chess", 2), NOW + 1)
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    forget_node(&store, &forgotten, UserForget::from_click(), NOW + 2).unwrap();
+    assert!(matches!(
+        edit_node(&store, &old, "I play chess", NOW + 3),
+        Err(AmrError::DuplicateId(id)) if id == forgotten
+    ));
+    assert!(store.live_node(&forgotten).is_none());
+    pause_node(&store, &old, true).unwrap();
+    assert!(matches!(
+        edit_node(&store, &old, "I drink green tea", NOW + 4),
+        Err(AmrError::Paused(_))
+    ));
+    assert!(store.is_paused(&old));
+    assert!(store.recallable().0.is_empty());
+}
+
+#[test]
+fn unchanged_inferred_text_remains_a_guess_until_explicit_approval() {
+    let tmp = Tmp::new("edit-no-op");
+    let store = tmp.store();
+    let text = "I drink green tea";
+    let id = legacy_proposed(&store, text, "chat:test#1", NOW);
+    let before = store.live_node(&id).unwrap();
+    assert_eq!(edit_node(&store, &id, text, NOW + 1).unwrap(), id);
+    assert_eq!(store.live_node(&id).unwrap(), before);
+    assert!(store.recallable().0.is_empty());
+    approve_node(&store, &id, NOW + 2).unwrap();
+    assert_eq!(store.recallable().0[0].id, id);
+}
+
+#[test]
+fn a_case_only_correction_changes_only_the_current_row() {
+    let tmp = Tmp::new("edit-same-key");
+    let store = tmp.store();
+    let old = note_context(
+        &store,
+        &ContextCard {
+            summary: "I prefer firefox".into(),
+            why_saved: "Often opens this browser".into(),
+            learned: "Prefers this browser for reference".into(),
+            continue_learning: "See if the browser remains the default".into(),
+            category: "preferences".into(),
+            ..ContextCard::default()
+        },
+        NOW,
+    )
+    .unwrap()
+    .id()
+    .unwrap()
+    .to_string();
+    assert_eq!(
+        edit_node(&store, &old, "I prefer Firefox", NOW + 1).unwrap(),
+        old
+    );
+    let node = store.live_node(&old).unwrap();
+    assert_eq!(node.body.trim(), "I prefer Firefox");
+    assert_eq!(node.source, "user");
+    assert_eq!(node.category(), Category::Preferences);
+    assert!(
+        node.why_saved.is_empty() && node.learned.is_empty() && node.continue_learning.is_empty()
+    );
+    assert!(store.edges().unwrap().is_empty());
+}
+
+#[test]
+fn changing_a_card_keeps_its_category_but_removes_its_old_learning_loop() {
+    let tmp = Tmp::new("edit-learning-loop");
+    let store = tmp.store();
+    let stamp = crate::oauth::unix_ms_to_rfc3339(NOW);
+    let old = store
+        .remember_with_meta(
+            &NodeDraft {
+                id: line_id("I prefer short weekly reports"),
+                node_type: NodeType::Preference,
+                created: stamp.clone(),
+                updated: stamp,
+                source: "user".into(),
+                confidence: 1.0,
+                tags: vec![],
+                body: "I prefer short weekly reports\n".into(),
+                sensitivity: Sensitivity::Plain,
+                consent_ref: String::new(),
+            },
+            &Profile {
+                category: Some(Category::Preferences),
+                ..Default::default()
+            },
+            &crate::amr::store::ContextMeta {
+                why_saved: "You prefer readable weekly reports".into(),
+                learned: "Short weekly reports are easier to review".into(),
+                continue_learning: "Check whether short weekly reports remain useful".into(),
+                category: "preferences".into(),
+            },
+        )
+        .unwrap();
+    let before = crate::learn::hub::context_habits_in(&tmp.0, None, NOW);
+    assert!(before.iter().any(|habit| habit.has_active_loop()));
+    let new = edit_node(
+        &store,
+        old.as_str(),
+        "I prefer detailed weekly reports",
+        NOW + 1,
+    )
+    .unwrap();
+    let (rows, _) = memory_rows(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, new);
+    assert_eq!(rows[0].text, "I prefer detailed weekly reports");
+    assert_eq!(rows[0].category, Category::Preferences);
+    assert_eq!(rows[0].category_label, "preferences");
+    assert!(rows[0].why_saved.is_empty());
+    assert!(rows[0].learned.is_empty());
+    assert!(rows[0].continue_learning.is_empty());
+    let after = crate::learn::hub::context_habits_in(&tmp.0, None, NOW + 1);
+    assert!(!after.iter().any(|habit| habit.has_active_loop()));
+}
+
+#[test]
 fn no_keyring_pauses_a_personal_note_and_writes_no_file() {
     let tmp = Tmp::new("paused");
     let store = tmp.store();
@@ -1413,4 +1569,129 @@ fn purge_raw_chat_noise_archives_polluted_cards_and_supports_undo() {
     assert_eq!(memory_rows(&store).0.len(), 3 + noisy.len());
     // Second undo is false.
     assert_eq!(undo_raw_chat_noise_cleanup(&store, NOW + 3), Ok(false));
+}
+
+#[test]
+fn wipe_closes_both_cleanup_undos_and_preserves_unrelated_backup_nodes() {
+    use crate::amr::migrate;
+    let tmp = Tmp::new("wipe-cleanup-undo");
+    let store = tmp.store();
+    let stamp = crate::oauth::unix_ms_to_rfc3339(NOW);
+    let noisy = NodeDraft {
+        id: "noise-wipe-fixture".into(),
+        node_type: NodeType::Fact,
+        created: stamp.clone(),
+        updated: stamp.clone(),
+        source: "chat:test#1".into(),
+        confidence: 0.7,
+        tags: vec!["chat".into()],
+        body: "lol\n".into(),
+        sensitivity: Sensitivity::Plain,
+        consent_ref: String::new(),
+    };
+    store
+        .remember_unchecked(&noisy, &Profile::default())
+        .unwrap();
+    store
+        .remember(&NodeDraft {
+            id: "project-wipe-fixture".into(),
+            node_type: NodeType::Project,
+            created: stamp.clone(),
+            updated: stamp,
+            source: "user".into(),
+            confidence: 1.0,
+            tags: vec![],
+            body: "Project notebook stays\n".into(),
+            sensitivity: Sensitivity::Plain,
+            consent_ref: String::new(),
+        })
+        .unwrap();
+    let backup_name = format!("amr-{NOW}");
+    let backup = tmp.0.join("backups").join(&backup_name);
+    migrate::write_backup(store.root(), &backup).unwrap();
+    fs::write(
+        store.root().join("migration.json"),
+        serde_json::json!({
+            "backup": backup_name, "done_ms": NOW, "cleaned": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(migrate::migration_notice(&store, NOW).is_some());
+    let noise = purge_raw_chat_noise(&store, NOW + 1).unwrap();
+    assert_eq!(noise.archived_ids, ["noise-wipe-fixture"]);
+    let noise_backup = tmp.0.join("backups").join(format!("noise-{}", NOW + 1));
+
+    assert_eq!(
+        wipe_user_model(&store, UserForget::from_click())
+            .unwrap()
+            .removed,
+        1
+    );
+    assert_eq!(undo_raw_chat_noise_cleanup(&store, NOW + 2), Ok(false));
+    assert_eq!(migrate::undo_profile_migration(&store, NOW + 2), Ok(false));
+    assert!(store.live_node("noise-wipe-fixture").is_none());
+    assert!(store.live_node("project-wipe-fixture").is_some());
+    for path in [backup, noise_backup] {
+        assert!(!path.join("nodes/noise-wipe-fixture.md").exists());
+        assert!(path.join("nodes/project-wipe-fixture.md").is_file());
+    }
+}
+
+#[test]
+fn contextual_repeat_cannot_overwrite_a_correction_or_a_paused_or_less_private_card() {
+    use crate::amr::write::{remember_context, sensitivity_for};
+
+    let tmp = Tmp::new("contextual-repeat");
+    let store = tmp.store();
+    let time = 1_800_000_000_000;
+    let first = ContextCard {
+        summary: "Prefers tea when starting work".into(),
+        learned: "Chooses tea in the morning".into(),
+        category: "preferences".into(),
+        ..ContextCard::default()
+    };
+    let old = remember_context(&store, &first, time).unwrap();
+    let edited = "Prefers green tea when starting work";
+    let corrected = edit_node(&store, old.id(), edited, time + 1).unwrap();
+    let repeat = ContextCard {
+        summary: edited.into(),
+        continue_learning: "Watch which drink is chosen".into(),
+        ..first.clone()
+    };
+    assert_eq!(
+        remember_context(&store, &repeat, time + 2).unwrap().id(),
+        corrected
+    );
+    let saved = store.live_node(&corrected).unwrap();
+    assert!(saved.learned.is_empty() && saved.continue_learning.is_empty());
+    assert_eq!(saved.source, "user");
+
+    let other = ContextCard {
+        summary: "Keeps a paper notebook beside the desk".into(),
+        learned: "Writes ideas on paper".into(),
+        ..first
+    };
+    let plain = remember_context(&store, &other, time + 3).unwrap();
+    let using_paused = ContextCard {
+        learned: "Writes every plan by hand".into(),
+        ..other.clone()
+    };
+    pause_node(&store, plain.id(), true).unwrap();
+    remember_context(&store, &using_paused, time + 4).unwrap();
+    let saved = store.live_node(plain.id()).unwrap();
+    assert_eq!(saved.learned, other.learned);
+    assert_eq!(saved.profile.evidence(), 1);
+    pause_node(&store, plain.id(), false).unwrap();
+
+    let private = ContextCard {
+        learned: "Uses notebook for sample.keeper@example.com account".into(),
+        ..other
+    };
+    assert!(sensitivity_for(&private.learned).sealed());
+    remember_context(&store, &private, time + 5).unwrap();
+    let saved = store.live_node(plain.id()).unwrap();
+    assert!(!saved.sensitivity.sealed());
+    assert_eq!(saved.learned, "Writes ideas on paper");
+    assert_eq!(saved.profile.evidence(), 1);
 }

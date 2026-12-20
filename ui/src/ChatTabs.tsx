@@ -49,6 +49,7 @@ export function ChatTabs({
   activeId,
   active = true,
   busy = false,
+  runningIds = [],
   draftEmpty,
   onSwitch,
   onNew,
@@ -58,8 +59,10 @@ export function ChatTabs({
   activeId: string;
   /** The Chat tab is on screen, so Ctrl+Shift+A archives or unarchives this chat. */
   active?: boolean;
-  /** A reply is running, so the open chat can't close yet and the key waits. */
+  /** The open chat's reply is running, so archive of that chat waits. */
   busy?: boolean;
+  /** Chats whose replies are running, including ones not on screen. */
+  runningIds?: readonly string[];
   /** Open empty draft shows as "New chat" until the first message names it. */
   draftEmpty: boolean;
   onSwitch: (id: string) => void;
@@ -100,7 +103,7 @@ export function ChatTabs({
   }, [activeId]);
 
   async function switchTo(id: string) {
-    if (busy || id === activeId) return;
+    if (id === activeId) return;
     try {
       await chatTabSwitch(id);
       onSwitch(id);
@@ -120,7 +123,7 @@ export function ChatTabs({
   }
 
   async function archive(id: string) {
-    if (busy) return;
+    if (runningIds.includes(id) || (id === activeId && busy)) return;
     try {
       await chatTabArchive(id);
       if (id === activeId) onNew();
@@ -131,7 +134,7 @@ export function ChatTabs({
   }
 
   async function softDelete(id: string) {
-    if (busy) return;
+    if (runningIds.includes(id) || (id === activeId && busy)) return;
     try {
       await chatTabSoftDelete(id);
       if (id === activeId) onNew();
@@ -142,7 +145,6 @@ export function ChatTabs({
   }
 
   async function restoreArchived(id: string) {
-    if (busy) return;
     try {
       await chatTabUnarchive(id);
       onSwitch(id);
@@ -153,7 +155,6 @@ export function ChatTabs({
   }
 
   async function restoreDeleted(id: string) {
-    if (busy) return;
     try {
       await chatTabRestoreDeleted(id);
       onSwitch(id);
@@ -239,7 +240,8 @@ export function ChatTabs({
             // Main keeps its name even while empty.
             const label =
               tab.id === activeId && draftEmpty && !tab.main ? NEW_CHAT_TAB : shortTitle(tab.title);
-            const kind = tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab";
+            const running = runningIds.includes(tab.id);
+            const kind = `${tab.main ? "chat-tab main" : tab.pinned ? "chat-tab pinned" : "chat-tab"}${running ? " running" : ""}`;
             const selected = tab.id === activeId;
             return (
               <button
@@ -267,6 +269,7 @@ export function ChatTabs({
                   <Pin className="chat-tab-pin" size={11} strokeWidth={1.8} aria-hidden />
                 ) : null}
                 {label}
+                {running ? <span className="chat-tab-running" aria-label="Reply running" /> : null}
               </button>
             );
           })}
@@ -289,7 +292,6 @@ export function ChatTabs({
             type="button"
             className="chat-tab-plus"
             aria-label="Start new chat"
-            disabled={busy}
             onClick={onNew}
           >
             <Plus size={16} strokeWidth={1.8} aria-hidden />
@@ -381,8 +383,8 @@ export function ChatTabs({
       {askClear && (
         <ClearChatDialog
           onConfirm={() => {
-            if (busy) return;
             const id = askClear;
+            if (runningIds.includes(id) || (id === activeId && busy)) return;
             setAskClear(null);
             void clear(id);
           }}

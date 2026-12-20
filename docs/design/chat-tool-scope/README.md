@@ -56,7 +56,7 @@ Decision: every surface gets `read_file`, `list_dir`, `grep`, `glob`, `write`
 and `search_replace` on user and OS paths. Writes go through the same gate,
 AutoBackup and Undo as a Code session. These stay Code-only, because they act
 on the repository and its review flow rather than on the user's files:
-`merge_work`, `merge_subagent_work`, `board_cards`, `repo_map` and `lsp`.
+`merge_work`, `merge_subagent_work`, `board_cards`, `repo_map`, `code_explore` and `lsp`.
 `ptc` and `run_tool_script` also stay Code-only for now: they run model-written
 programs against the tool table, and Chat gets the same reach from the shell
 under the gate. The "use the Code tab" refusal text is gone; a refused

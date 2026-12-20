@@ -2,6 +2,7 @@
 
 pub(crate) mod batch;
 pub(crate) mod board_cards;
+mod code_explore;
 pub(crate) mod coding;
 pub(crate) mod connections;
 pub(crate) mod control;
@@ -479,7 +480,8 @@ pub fn dispatch_for_job(
             Some(desktop) => fence_desktop("screenshot", desktop.look(&args)),
             None => ToolOutput::err("There is no screen to look at here."),
         },
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => {
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => {
             match run_desktop(ctx) {
                 Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
                 None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
@@ -621,6 +623,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         "glob" => glob::run(ctx.workspace, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
+        code_explore::NAME => code_explore::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
         "scheduler_list" => control::scheduler_list(),
         // MCP connector search; `tool_search` below is the native deferred index.
@@ -687,6 +690,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "glob"
             | "lsp"
             | "repo_map"
+            | "code_explore"
             | "write"
             | "search_replace"
             | "run_terminal_command"

@@ -380,6 +380,18 @@ pub fn resume_block(card: &BoardCard) -> String {
     }
 }
 
+/// Append uncertain desktop or browser actions to a resume block. Tool
+/// names only. Empty `tools` leaves the block unchanged.
+pub fn with_uncertain(block: String, tools: &[String]) -> String {
+    if tools.is_empty() {
+        return block;
+    }
+    format!(
+        "{block}\nBefore the interruption these actions may or may not have run: {}. Look at the screen and decide; do not repeat them unless the screen shows they did not happen.",
+        tools.join(", ")
+    )
+}
+
 /// Agent-owned automation and background work may resume on its own. Work you
 /// started (a chat task, a desktop session), or a card you touched, never does.
 pub fn auto_resumable(card: &BoardCard) -> bool {
@@ -736,6 +748,23 @@ mod tests {
         let mut raw = maximal();
         raw.checkpoint.as_mut().unwrap().goal = "目".repeat(1000);
         assert!(resume_block(&raw).len() <= RESUME_BLOCK_MAX);
+    }
+
+    #[test]
+    fn resume_block_includes_uncertain_desktop_actions() {
+        let c = doing(HOST_CABIN);
+        let block = with_uncertain(resume_block(&c), &["click".into(), "type".into()]);
+        assert!(
+            block.contains(
+                "Before the interruption these actions may or may not have run: click, type."
+            ),
+            "{block}"
+        );
+        assert!(
+            block.contains("do not repeat them unless the screen shows they did not happen"),
+            "{block}"
+        );
+        assert_eq!(with_uncertain(resume_block(&c), &[]), resume_block(&c));
     }
 
     #[test]

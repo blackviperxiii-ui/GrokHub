@@ -1,7 +1,7 @@
 # Compass: desktop MCP (`nyx-desktop` server)
 
 ## Owns
-- `grokhub --mcp-desktop`: a stdio JSON-RPC MCP server the native engine reaches as `nyx-desktop` (tools appear as `nyx-desktop__<tool>`): `list_monitors`, `screenshot`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `open_app`, `focus_window`, `delete_files`.
+- `grokhub --mcp-desktop`: a stdio JSON-RPC MCP server the native engine reaches as `nyx-desktop` (tools appear as `nyx-desktop__<tool>`): `list_monitors`, `screenshot`, `screen_controls`, `click`, `set_control_text`, `move`, `drag`, `scroll`, `type`, `key`, `open_app`, `focus_window`, `delete_files`.
 - Pure protocol, geometry, and key parsing in nyx-core; the OS backends (X11, Wayland/KDE portal + libei, uinput, ydotool fallback, Windows SendInput + xcap) in nyx-desktop. The app that hosts them installs a `host::Host` (config folder, switches, lock titles, click target): the cabin in the retired cabin's desktop_mcp.rs, the Tauri shell in `src-tauri/src/lib.rs` with the readers in `crates/nyx-desktop/src/screen.rs`.
 - Spike-2a: `grokhub --mcp-cua` (`run_cua_stdio`), registered as `grokhub-cua` only while desktop control and the `cuaDriver` flag in `app.json` are both on (Linux and macOS; `cua_wanted`, `cua_platform`). It starts `cua-driver serve --socket <config>/cua/driver.sock` (runtime daemon) then `cua-driver mcp --socket` on the same path in `bounded` mode with the cabin manifest (both inherit Bot Desktop `DISPLAY` when that screen runs), and gates every call in `crates/nyx-agent/src/harness/cua.rs` before forwarding.
 ## Quick commands
@@ -26,7 +26,7 @@
 - Native engine computer use (`gate::is_desktop` names the `nyx-desktop__*` tools), Settings → Let Grok control the desktop, and the harness spans and parked cards in the cabin.
 ## Non-obvious
 - `desktop_control` is re-read from `app.json` for every call, so the Settings switch takes effect without restarting the server. Halt is a stamp file compared with the process start time (`stamp_halts`).
-- Coordinates are pixels in the last screenshot of that monitor (or `all`), not physical pixels; before any screenshot they are the monitor's native pixels (`COORD_NOTE`).
+- Coordinates are pixels in the last screenshot of that monitor (or `all`), not physical pixels; before any screenshot they are the monitor's native pixels (`COORD_NOTE`). Each screenshot mints an `observation_id`; click/move/drag/scroll/type/key refuse when the live screen no longer matches that observation. `screen_controls` stores refs against that observation for 30 seconds; a click or `set_control_text` with a stale or unknown ref says to read the controls again.
 - On Linux the cabin holds the portal session and lock; the MCP process talks to it over `desk.sock` (broker), and a second process cannot open another session.
 - An update can move the exe, so sync_native_cua re-reads the current exe path whenever the desktop switch or the engine starts.
 - Unattended Ask denies desktop tools (`Gate` `attended: false`); Plan and btw deny them even on Auto or Always.

@@ -9,6 +9,7 @@ import {
   subscribe,
   type UnlistenFn,
 } from "./transport";
+import { announcePersonalWrite } from "./personalChanges";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
@@ -287,6 +288,10 @@ export type ChatEvent =
       paths: string[];
       replacedText?: string;
     }
+  /** Steers the reply never read; each runs as the next turn. */
+  | { kind: "unsteered"; texts: string[] }
+  /** A background helper finished; the idle chat is starting a turn to read it. */
+  | { kind: "awake" }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
@@ -899,6 +904,47 @@ export function steerChat(
   text: string,
 ): Promise<boolean> {
   return invoke<boolean>("steer_chat", { conversationId, text });
+}
+
+export function loadHeldFollowups(conversationId: string): Promise<string[]> {
+  return invoke<string[]>("load_held_followups", { conversationId });
+}
+
+export function saveHeldFollowups(
+  conversationId: string,
+  lines: string[],
+): Promise<void> {
+  return invoke<void>("save_held_followups", { conversationId, lines });
+}
+
+/** Steer joins the running reply. Queue holds the line for the next turn. */
+export function loadBusyMode(conversationId: string): Promise<string> {
+  return invoke<string>("load_busy_mode", { conversationId });
+}
+
+export function saveBusyMode(conversationId: string, mode: string): Promise<void> {
+  return invoke<void>("save_busy_mode", { conversationId, mode });
+}
+
+/** The queued task that just started as this chat's next turn. */
+export function noteTaskHandoff(conversationId: string, text: string): Promise<void> {
+  return invoke<void>("note_task_handoff", { conversationId, text });
+}
+
+export function loadTaskHandoff(
+  conversationId: string,
+): Promise<{
+  id: string;
+  goal: string;
+  status: string;
+  summary: string;
+  files: string[];
+  todos: string[];
+  text: string;
+  at: number;
+  used: boolean;
+} | null> {
+  return invoke("load_task_handoff", { conversationId });
 }
 
 export function closeChat(conversationId: string): Promise<void> {
@@ -1552,7 +1598,7 @@ export function addMemory(
   text: string,
   global: boolean,
 ): Promise<{ status: string; notes: MemoryNotes }> {
-  return invoke("add_memory", { text, global });
+  return announcePersonalWrite(invoke<{ status: string; notes: MemoryNotes }>("add_memory", { text, global }));
 }
 
 export function searchMemory(query: string): Promise<MemoryHit[]> {
@@ -1560,39 +1606,39 @@ export function searchMemory(query: string): Promise<MemoryHit[]> {
 }
 
 export function editMemoryRow(id: string, text: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("edit_memory_row", { id, text });
+  return announcePersonalWrite(invoke<MemoryNotes>("edit_memory_row", { id, text }));
 }
 
 export function forgetMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("forget_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("forget_memory_row", { id }));
 }
 
 export function undoForgetMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_forget_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_forget_memory_row", { id }));
 }
 
 export function approveMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("approve_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("approve_memory_row", { id }));
 }
 
 /** Undo the About you cleanup: the old lines come back. Desktop only. */
 export function undoProfileCleanup(): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_profile_cleanup");
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_profile_cleanup"));
 }
 
 /** Archive legacy raw chat quote cards from Personal contextual memory
  * without touching SOUL.md, MEMORY.md, or USER.md. Desktop only. */
 export function cleanupRawChatNoise(): Promise<NoiseCleanupResult> {
-  return invoke<NoiseCleanupResult>("cleanup_raw_chat_noise");
+  return announcePersonalWrite(invoke<NoiseCleanupResult>("cleanup_raw_chat_noise"));
 }
 
 /** Undo the most recent raw chat noise cleanup. Desktop only. */
 export function undoRawChatNoise(): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_raw_chat_noise");
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_raw_chat_noise"));
 }
 
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("set_memory_writes", { on });
+  return announcePersonalWrite(invoke<MemoryNotes>("set_memory_writes", { on }));
 }
 
 /** Keep a learned line but stop using it, or use it again. */
@@ -1600,7 +1646,7 @@ export function pauseMemoryRow(
   id: string,
   paused: boolean,
 ): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("pause_memory_row", { id, paused });
+  return announcePersonalWrite(invoke<MemoryNotes>("pause_memory_row", { id, paused }));
 }
 
 /** The groups a line can be added to: the key sent, and the name shown. */
@@ -1619,7 +1665,7 @@ export function addPersonalFact(
   text: string,
   group: PersonalGroupKey,
 ): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("add_personal_fact", { text, group });
+  return announcePersonalWrite(invoke<MemoryNotes>("add_personal_fact", { text, group }));
 }
 
 /** Saves one readable copy in Downloads; returns where. Desktop only. */
@@ -1682,7 +1728,7 @@ export interface PersonalWiped {
 
 /** Deletes every learned line for good. Desktop only. */
 export function wipePersonal(): Promise<PersonalWiped> {
-  return invoke<PersonalWiped>("wipe_personal");
+  return announcePersonalWrite(invoke<PersonalWiped>("wipe_personal"));
 }
 
 /** SOUL / USER / MEMORY tabs in the config memory folder. */
@@ -1728,7 +1774,7 @@ export interface ReflectResult {
 
 /** Reflect over recent chat; returns what was written. */
 export function reflectMemory(conversationId?: string): Promise<ReflectResult> {
-  return invoke<ReflectResult>("reflect_memory", { conversationId });
+  return announcePersonalWrite(invoke<ReflectResult>("reflect_memory", { conversationId }));
 }
 
 export function tidyMemoryLedger(): Promise<MemoryFiles> {

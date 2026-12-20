@@ -191,6 +191,7 @@ export function MemoryMap({
   rows,
   renderRow,
   onKeep,
+  busy = false,
 }: {
   /** The Personal rows; a new list means the memory changed, so the map reloads. */
   rows: MemoryRow[];
@@ -198,9 +199,12 @@ export function MemoryMap({
   renderRow: (row: MemoryRow) => ReactNode;
   /** Settles a disagreement: keep one line, forget the other. */
   onKeep: (keep: string, drop: string) => void;
+  busy?: boolean;
 }) {
-  const [graph, setGraph] = useState<MemoryGraph | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<{ graph: MemoryGraph; rows: MemoryRow[] } | null>(null);
+  const graph = loaded?.rows === rows ? loaded.graph : null;
+  const [failed, setFailed] = useState<{ message: string; rows: MemoryRow[] } | null>(null);
+  const error = failed?.rows === rows ? failed.message : null;
   const [hidden, setHidden] = useState<string[]>([]);
   const [onlyProposed, setOnlyProposed] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
@@ -213,14 +217,14 @@ export function MemoryMap({
     getMemoryGraph().then(
       (next) => {
         if (req !== loadAskRef.current) return;
-        setGraph(next);
-        setError(null);
+        setLoaded({ graph: next, rows });
+        setFailed(null);
       },
       (err: unknown) => {
-        if (req === loadAskRef.current) setError(errorText(err));
+        if (req === loadAskRef.current) setFailed({ message: errorText(err), rows });
       },
     );
-  }, []);
+  }, [rows]);
 
   useEffect(() => {
     const reqRef = loadAskRef;
@@ -228,10 +232,10 @@ export function MemoryMap({
     return () => {
       reqRef.current += 1;
     };
-  }, [loadGraph, rows]);
+  }, [loadGraph]);
 
   function retryLoad() {
-    setError(null);
+    setFailed(null);
     loadGraph();
   }
 
@@ -240,7 +244,7 @@ export function MemoryMap({
       return (
         <div className="memory-map">
           <p className="note warn" role="status">
-            The map couldn't load: {error}
+            The map couldn't {loaded ? "refresh" : "load"}: {error}
           </p>
           <button type="button" className="quiet" onClick={retryLoad}>
             Try again
@@ -250,7 +254,7 @@ export function MemoryMap({
     }
     return <p className="empty">Loading the map…</p>;
   }
-  if (graph.nodes.length === 0) return <p className="empty">{MAP_EMPTY}</p>;
+  if (graph.nodes.length === 0 && graph.locked === 0) return <p className="empty">{MAP_EMPTY}</p>;
 
   const kinds = [...new Set(graph.nodes.map((node) => node.kind))].sort(
     (a, b) => rank(a) - rank(b) || a.localeCompare(b),
@@ -273,6 +277,7 @@ export function MemoryMap({
     layout.placed[0]?.node.id ??
     null;
   const pairs = disagreements(edges);
+  const canResolve = (id: string) => rowOf.has(id) && byId.get(id)?.sealed === false;
 
   function moveFocus(index: number) {
     const next = layout.placed[index]?.node.id;
@@ -284,14 +289,6 @@ export function MemoryMap({
 
   return (
     <div className="memory-map">
-      {error && (
-        <p className="note warn" role="status">
-          The map couldn't refresh: {error}{" "}
-          <button type="button" className="quiet" onClick={retryLoad}>
-            Try again
-          </button>
-        </p>
-      )}
       <div className="memory-map-filters" role="group" aria-label="Map filters">
         {kinds.map((kind) => (
           <label key={kind} className="memory-map-filter">
@@ -317,7 +314,7 @@ export function MemoryMap({
         </p>
       )}
       {nodes.length === 0 ? (
-        <p className="empty">{MAP_NONE_SHOWN}</p>
+        <p className="empty">{graph.nodes.length ? MAP_NONE_SHOWN : MAP_EMPTY}</p>
       ) : (
         <div className="memory-map-canvas">
           <svg
@@ -424,7 +421,7 @@ export function MemoryMap({
           </li>
         ))}
       </ul>
-      {choice && <Picked node={choice} row={rowOf.get(choice.id)} edges={graph.edges} nameOf={nameOf} renderRow={renderRow} onPick={setPicked} />}
+      {choice && <Picked node={choice} row={rowOf.get(choice.id)} edges={edges} nameOf={nameOf} renderRow={renderRow} onPick={setPicked} />}
       {pairs.length > 0 && (
         <div className="memory-map-disagree" role="group" aria-label="Lines that disagree">
           <h3>Lines that disagree</h3>
@@ -435,10 +432,10 @@ export function MemoryMap({
                   {nameOf(a)} <span className="warn">disagrees with</span> {nameOf(b)}
                 </p>
                 <div className="memory-row-actions">
-                  <button type="button" aria-label={`Keep ${nameOf(a)}, forget ${nameOf(b)}`} onClick={() => onKeep(a, b)}>
+                  <button type="button" disabled={busy || !canResolve(a) || !canResolve(b)} aria-label={`Keep ${nameOf(a)}, forget ${nameOf(b)}`} onClick={() => onKeep(a, b)}>
                     Keep the first
                   </button>
-                  <button type="button" aria-label={`Keep ${nameOf(b)}, forget ${nameOf(a)}`} onClick={() => onKeep(b, a)}>
+                  <button type="button" disabled={busy || !canResolve(a) || !canResolve(b)} aria-label={`Keep ${nameOf(b)}, forget ${nameOf(a)}`} onClick={() => onKeep(b, a)}>
                     Keep the second
                   </button>
                 </div>
@@ -514,7 +511,7 @@ function Picked({
   return (
     <div ref={panelRef} tabIndex={-1} className="memory-map-picked" role="group" aria-label={`Picked: ${nodeLabel(node)}`}>
       <h3>{kindLabel(node.kind)}</h3>
-      {row ? <ul className="rows">{renderRow(row)}</ul> : <p className="note">{node.sealed ? MAP_PRIVATE_NOTE : nodeLabel(node)}</p>}
+      {row && !node.sealed ? <ul className="rows">{renderRow(row)}</ul> : <p className="note">{node.sealed ? MAP_PRIVATE_NOTE : nodeLabel(node)}</p>}
       {versions.length > 1 && (
         <div className="memory-map-versions">
           <p className="note">Versions, newest first:</p>

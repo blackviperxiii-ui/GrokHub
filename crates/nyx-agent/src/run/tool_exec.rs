@@ -60,6 +60,7 @@ pub(super) fn execute_tool_batch(
     }
     // Per-step file checkpoints: one step id for this tool batch.
     let _ = crate::file_checkpoint::begin_step(input.conversation_id);
+    crate::session_tools::begin_step_work(input.conversation_id);
     // Spike-2b: a denied hard step stops the rest of this batch.
     let mut batch_failed = false;
     // The breaker counts replies, not calls: calls in one reply were all
@@ -1178,6 +1179,13 @@ fn note_tool(
         None => None,
     };
     let holds = crate::harness::sends_on_wire(&call.name, &call.arguments);
+    let journal = crate::harness::desktop_journal::begin(
+        &config_dir,
+        input.conversation_id,
+        &call.call_id,
+        &call.name,
+        &call.arguments,
+    );
     let dispatched = if holds {
         send_once(input, gate, call, on_event)
     } else {
@@ -1186,6 +1194,9 @@ fn note_tool(
     let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
         Err(output) => {
+            if let Some(open) = journal {
+                open.settle(&output);
+            }
             emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
             return (output, Usage::default());
         }
@@ -1221,6 +1232,9 @@ fn note_tool(
         output,
         usage,
     );
+    if let Some(open) = journal {
+        open.settle(&output);
+    }
     if let Some(action_id) = auto_backup_id {
         if output.failed {
             match crate::harness::rollback_after_failed_verify(&config_dir, &action_id) {
@@ -1835,6 +1849,7 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
     match tool {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
+        "code_explore" => &["query", "path"],
         "write" => &["path", "file_path", "target_file"],
         "search_replace" => &["file_path", "path", "target_file"],
         "run_terminal_command" | "monitor" => &["command"],

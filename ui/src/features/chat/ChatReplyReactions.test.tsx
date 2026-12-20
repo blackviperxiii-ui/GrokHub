@@ -99,6 +99,12 @@ vi.mock("../../api", () => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
+  loadHeldFollowups: () => Promise.resolve([] as string[]),
+  saveHeldFollowups: () => Promise.resolve(),
+  loadBusyMode: () => Promise.resolve("steer"),
+  saveBusyMode: () => Promise.resolve(),
+  noteTaskHandoff: () => Promise.resolve(),
+  loadTaskHandoff: () => Promise.resolve(null),
   onChatEvent: (handler: (envelope: ChatEnvelope) => void) => {
     api.handler = handler;
     return Promise.resolve(() => {});
@@ -399,7 +405,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     expect(within(realBlock).getByRole("button", { name: "Remove reaction ❤️" })).toBeInTheDocument();
   });
 
-  it("clears replyTo on mid-turn Send, scopes applyEvent recap to the current turn, and blocks ChatTabs switch while busy", async () => {
+  it("clears replyTo on mid-turn Send, scopes applyEvent recap to the current turn, and can switch ChatTabs while busy", async () => {
     // 1. applyEvent recap turn boundary
     const items: Item[] = [
       { kind: "user", text: "turn 1 ask" },
@@ -417,7 +423,7 @@ describe("Chat quoted replies and emoji reactions", () => {
     const firstAsst = afterRecap.find((it) => it.kind === "assistant");
     expect(firstAsst && firstAsst.kind === "assistant" ? firstAsst.text : "").toBe("turn 1 answer");
 
-    // 2. mid-turn Send clears replyTo banner & ChatTabs doesn't call chatTabSwitch while busy
+    // 2. mid-turn Send clears replyTo banner; ChatTabs can switch while busy
     let finishTurn!: (stop: string) => void;
     api.sendChat.mockImplementationOnce(
       () =>
@@ -455,17 +461,17 @@ describe("Chat quoted replies and emoji reactions", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("region", { name: "Replying to message" })).toBeNull();
 
-    // Clicking another tab while busy must not mutate backend active tab
-    const otherTab = await screen.findByRole("tab", { name: "Other tab" });
-    fireEvent.click(otherTab);
-    expect(api.chatTabSwitch).not.toHaveBeenCalled();
-
     // Steer mid-turn sends straight through steerChat
     fireEvent.change(input, { target: { value: "change direction" } });
-    expect(screen.queryByRole("button", { name: "Steer" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toHaveAttribute("aria-pressed", "true");
     const sendBtn = screen.getByRole("button", { name: "Send" });
     fireEvent.click(sendBtn);
     await waitFor(() => expect(api.steerChat).toHaveBeenCalledWith("shell-chat-1", "change direction"));
+
+    // Another tab can be picked while this reply runs
+    const otherTab = await screen.findByRole("tab", { name: "Other tab" });
+    fireEvent.click(otherTab);
+    await waitFor(() => expect(api.chatTabSwitch).toHaveBeenCalledWith("shell-other"));
 
     await act(async () => {
       finishTurn("end_turn");

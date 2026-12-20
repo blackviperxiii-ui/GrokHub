@@ -1287,6 +1287,7 @@ fn server_compact(
         rebuilt.push(ledger);
     }
     rebuilt.extend_from_slice(&rest[tail_at..]);
+    keep_recent_screenshots(items, &mut rebuilt);
     crate::image_budget::apply_image_budget(&mut rebuilt);
     let detail = nyx_core::wire::CompactDetail {
         tokens_before: estimate_input_tokens(items),
@@ -1619,6 +1620,7 @@ pub fn build_compacted_history_for(
         .unwrap_or(rest.len());
     out.push(standing_rules_message(&rest[..last_user]));
     out.extend(recent_tail(rest));
+    keep_recent_screenshots(items, &mut out);
     out
 }
 
@@ -2263,6 +2265,268 @@ fn neutralize_compaction_control_tokens(text: &str) -> String {
         .replace("<analysis>", "<\u{200b}analysis>")
         .replace("</summary_request>", "<\u{200b}/summary_request>")
         .replace("<summary_request>", "<\u{200b}summary_request>")
+}
+
+/// Screenshots kept as images after a chat compaction. Older ones become a
+/// hash and window line.
+pub const KEEP_COMPACT_SCREENSHOTS: usize = 2;
+
+struct CompactShot {
+    hash: String,
+    window: String,
+    call: Option<InputItem>,
+    output: Option<InputItem>,
+    image: InputItem,
+}
+
+fn screenshot_hash(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn window_line(output: &str) -> String {
+    if let Some(line) = output.lines().map(str::trim).find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("windows:") || lower.starts_with("window:")
+    }) {
+        return line.chars().take(160).collect();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(output) {
+        if let Some(id) = value.get("observation_id").and_then(Value::as_str) {
+            return format!("observation_id={id}");
+        }
+    }
+    output
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn is_screenshot_image(item: &InputItem) -> bool {
+    let InputItem::Message { content, .. } = item else {
+        return false;
+    };
+    let labeled = content.iter().any(|part| {
+        matches!(part, ContentPart::InputText(text) if text.starts_with("image from screenshot")
+            || text.starts_with("image from look_at_screen"))
+    });
+    labeled
+        && content
+            .iter()
+            .any(|part| matches!(part, ContentPart::InputImage(_)))
+}
+
+fn compact_shots(items: &[InputItem]) -> Vec<CompactShot> {
+    let mut shots = Vec::new();
+    let mut last_call: Option<&InputItem> = None;
+    let mut last_output: Option<&InputItem> = None;
+    let mut last_name = "";
+    for item in items {
+        match item {
+            InputItem::FunctionCall { name, .. } => {
+                last_call = Some(item);
+                last_name = name;
+            }
+            InputItem::FunctionCallOutput { .. } => last_output = Some(item),
+            _ if is_screenshot_image(item) => {
+                let url = match item {
+                    InputItem::Message { content, .. } => content.iter().find_map(|part| {
+                        match part {
+                            ContentPart::InputImage(url) => Some(url.as_str()),
+                            _ => None,
+                        }
+                    }),
+                    _ => None,
+                };
+                let Some(url) = url else {
+                    continue;
+                };
+                let window = match last_output {
+                    Some(InputItem::FunctionCallOutput { output, .. })
+                        if last_name == "screenshot" || last_name == "look_at_screen" =>
+                    {
+                        window_line(output)
+                    }
+                    _ => String::new(),
+                };
+                shots.push(CompactShot {
+                    hash: screenshot_hash(url),
+                    window,
+                    call: last_call.cloned(),
+                    output: last_output.cloned(),
+                    image: item.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    shots
+}
+
+/// Hash and window lines for screenshots older than the last [`KEEP_COMPACT_SCREENSHOTS`].
+pub(crate) fn dropped_screenshot_lines(items: &[InputItem]) -> Vec<String> {
+    let shots = compact_shots(items);
+    let keep_from = shots.len().saturating_sub(KEEP_COMPACT_SCREENSHOTS);
+    shots[..keep_from]
+        .iter()
+        .map(|shot| {
+            if shot.window.is_empty() {
+                format!("sha256={}", shot.hash)
+            } else {
+                format!("sha256={} {}", shot.hash, shot.window)
+            }
+        })
+        .collect()
+}
+
+fn screenshot_note(shot: &CompactShot) -> InputItem {
+    let text = if shot.window.is_empty() {
+        format!("screenshot sha256: {}", shot.hash)
+    } else {
+        format!("screenshot sha256: {}\n{}", shot.hash, shot.window)
+    };
+    InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(text)],
+    }
+}
+
+/// Drop screenshot images older than the last two, keep their hash and window
+/// line, and put the last two images back when the recent tail lost them.
+fn keep_recent_screenshots(original: &[InputItem], compacted: &mut Vec<InputItem>) {
+    let shots = compact_shots(original);
+    if shots.is_empty() {
+        return;
+    }
+    let keep_from = shots.len().saturating_sub(KEEP_COMPACT_SCREENSHOTS);
+    let kept_urls: Vec<String> = shots[keep_from..]
+        .iter()
+        .filter_map(|shot| match &shot.image {
+            InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                ContentPart::InputImage(url) => Some(url.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    for item in compacted.iter_mut() {
+        let InputItem::Message { content, .. } = item else {
+            continue;
+        };
+        let labeled = content.iter().any(|part| {
+            matches!(part, ContentPart::InputText(text) if text.starts_with("image from screenshot")
+                || text.starts_with("image from look_at_screen"))
+        });
+        if !labeled {
+            continue;
+        }
+        for part in content.iter_mut() {
+            let ContentPart::InputImage(url) = part else {
+                continue;
+            };
+            if kept_urls.iter().any(|kept| kept == url) {
+                continue;
+            }
+            let hash = screenshot_hash(url);
+            *part = ContentPart::InputText(format!("screenshot sha256: {hash}"));
+        }
+    }
+    let present: Vec<String> = compacted
+        .iter()
+        .flat_map(|item| match item {
+            InputItem::Message { content, .. } => content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::InputImage(url) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    for shot in &shots[keep_from..] {
+        let url = match &shot.image {
+            InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                ContentPart::InputImage(url) => Some(url.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(url) = url else {
+            continue;
+        };
+        if present.iter().any(|have| have == url) {
+            continue;
+        }
+        if let Some(call) = &shot.call {
+            compacted.push(call.clone());
+        }
+        if let Some(output) = &shot.output {
+            compacted.push(output.clone());
+        }
+        compacted.push(shot.image.clone());
+    }
+    // Last two screenshots stay in the order they were taken.
+    let mut kept_block = Vec::new();
+    for shot in &shots[keep_from..] {
+        let url = match &shot.image {
+            InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                ContentPart::InputImage(url) => Some(url.clone()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(url) = url else {
+            continue;
+        };
+        compacted.retain(|item| match item {
+            InputItem::Message { content, .. } => !content
+                .iter()
+                .any(|part| matches!(part, ContentPart::InputImage(have) if have == &url)),
+            InputItem::FunctionCall { call_id, .. } | InputItem::FunctionCallOutput { call_id, .. } => {
+                let shot_id = match &shot.call {
+                    Some(InputItem::FunctionCall { call_id: id, .. }) => id.as_str(),
+                    _ => "",
+                };
+                shot_id.is_empty() || call_id != shot_id
+            }
+            _ => true,
+        });
+        if let Some(call) = &shot.call {
+            kept_block.push(call.clone());
+        }
+        if let Some(output) = &shot.output {
+            kept_block.push(output.clone());
+        }
+        kept_block.push(shot.image.clone());
+    }
+    compacted.extend(kept_block);
+    for shot in &shots[..keep_from] {
+        let note = screenshot_note(shot);
+        let already = compacted.iter().any(|item| message_text(item) == message_text(&note));
+        if !already {
+            // Keep the hash line next to the ledger, before the recent tail.
+            let at = compacted
+                .iter()
+                .position(|item| {
+                    matches!(item, InputItem::Message { role, .. } if role == "user")
+                        && !message_text(item).starts_with("<conversation_summary>")
+                        && !message_text(item).starts_with(ledger::LEDGER_OPEN)
+                        && !message_text(item).starts_with("<standing_rules>")
+                })
+                .unwrap_or(compacted.len());
+            compacted.insert(at, note);
+        }
+    }
 }
 
 #[path = "compact_ledger.rs"]

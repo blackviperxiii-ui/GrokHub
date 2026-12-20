@@ -15,7 +15,9 @@ use std::path::PathBuf;
 
 use nyx_core::desktop_mcp::DesktopWindows;
 #[cfg(not(any(target_os = "linux", windows)))]
-use nyx_core::desktop_mcp::{WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
+use nyx_core::desktop_mcp::{WindowGeom, WindowPrint, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
+#[cfg(any(target_os = "linux", windows))]
+use nyx_core::desktop_mcp::{WindowPrint, WindowRow};
 
 /// First window (in list order) whose title holds `want`, any case.
 #[cfg(any(target_os = "linux", windows, test))]
@@ -44,12 +46,12 @@ pub(crate) fn windows_changed(before: &DesktopWindows, after: &DesktopWindows) -
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    focus_window, list_windows, open_app, set_window_geometry, trash, window_geometry,
+    focus_window, list_windows, open_app, set_window_geometry, trash, window_geometry, window_print,
 };
 #[cfg(windows)]
 pub(crate) use win::{
     focus_window, list_windows, no_recycle_bin, open_app, set_window_geometry, trash,
-    window_geometry,
+    window_geometry, window_print,
 };
 
 /// `\\?\Volume{GUID}\` → `{GUID}`, the volume's key under Explorer's
@@ -99,6 +101,10 @@ pub(crate) fn focus_window(_title: &str) -> Result<String, String> {
 }
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn list_windows() -> Result<DesktopWindows, String> {
+    Err(APPS_MSG.into())
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn window_print() -> Result<WindowPrint, String> {
     Err(APPS_MSG.into())
 }
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -178,6 +184,54 @@ fn parse_kwin_windows(json: &str) -> Option<DesktopWindows> {
     })
 }
 
+/// The KWin script that lists visible windows with geometry and stacking.
+#[cfg(target_os = "linux")]
+fn kwin_print_script(service: &str) -> String {
+    let service = serde_json::to_string(service).unwrap_or_default();
+    format!(
+        "const list = workspace.windowList ? workspace.windowList() : workspace.clientList();\n\
+         const act = (\"activeWindow\" in workspace ? workspace.activeWindow : workspace.activeClient) || null;\n\
+         const windows = [];\n\
+         for (let i = 0; i < list.length; i++) {{\n\
+           const w = list[i];\n\
+           if (!w.normalWindow || w.minimized) continue;\n\
+           const g = w.frameGeometry || w.geometry || {{}};\n\
+           windows.push({{\n\
+             id: String(w.internalId || w.windowId || i),\n\
+             title: w.caption || \"\",\n\
+             class: w.resourceClass || \"\",\n\
+             x: g.x || 0, y: g.y || 0, width: g.width || 0, height: g.height || 0,\n\
+             z: (w.stackingOrder !== undefined ? w.stackingOrder : i)\n\
+           }});\n\
+         }}\n\
+         const focused = act ? ((act.resourceClass || \"\") + \" \" + (act.caption || \"\")).trim() : \"\";\n\
+         callDBus({service}, \"/grokhub/kwin\", \"{KWIN_REPLY_IFACE}\", \"print\", JSON.stringify({{ focused, windows }}));\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn parse_kwin_print(json: &str) -> Option<WindowPrint> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let windows = v["windows"]
+        .as_array()?
+        .iter()
+        .map(|w| WindowRow {
+            id: w["id"].as_str().unwrap_or("").to_string(),
+            title: w["title"].as_str().unwrap_or("").to_string(),
+            class: w["class"].as_str().unwrap_or("").to_string(),
+            x: w["x"].as_i64().unwrap_or(0) as i32,
+            y: w["y"].as_i64().unwrap_or(0) as i32,
+            width: w["width"].as_u64().unwrap_or(0) as u32,
+            height: w["height"].as_u64().unwrap_or(0) as u32,
+            z: w["z"].as_i64().unwrap_or(0) as i32,
+        })
+        .collect();
+    Some(WindowPrint {
+        focused: v["focused"].as_str()?.to_string(),
+        windows,
+    })
+}
+
 /// What a KWin script's answer means. No answer (a KWin that never called
 /// back) keeps the old behavior: the script ran, so it is taken as done.
 #[cfg(target_os = "linux")]
@@ -194,7 +248,9 @@ mod linux {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
+    use nyx_core::desktop_mcp::{
+        DesktopWindows, WindowGeom, WindowPrint, WindowRow, APPS_MSG, GEOMETRY_MSG, TRASH_MSG,
+    };
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window,
@@ -374,6 +430,58 @@ mod linux {
         x11_windows().map(|x| as_list(&x))
     }
 
+    fn x11_rect(x: &X11Windows, win: Window) -> Option<(i32, i32, u32, u32)> {
+        let geo = x.conn.get_geometry(win).ok()?.reply().ok()?;
+        let at = x
+            .conn
+            .translate_coordinates(win, x.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some((
+            i32::from(at.dst_x),
+            i32::from(at.dst_y),
+            geo.width.into(),
+            geo.height.into(),
+        ))
+    }
+
+    pub(crate) fn window_print() -> Result<WindowPrint, String> {
+        if kde_wayland() {
+            return kwin_print();
+        }
+        if !x11_session() {
+            return Err(APPS_MSG.into());
+        }
+        let x = x11_windows()?;
+        let stacking = atom(&x.conn, "_NET_CLIENT_LIST_STACKING")
+            .ok()
+            .map(|a| prop_windows(&x.conn, x.root, a))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| x.rows.iter().map(|(w, _, _)| *w).collect());
+        let mut windows = Vec::new();
+        for (z, win) in stacking.iter().enumerate() {
+            let Some((_, title, class)) = x.rows.iter().find(|(w, _, _)| w == win) else {
+                continue;
+            };
+            let (px, py, width, height) = x11_rect(&x, *win).unwrap_or((0, 0, 0, 0));
+            windows.push(WindowRow {
+                id: win.to_string(),
+                title: title.clone(),
+                class: class.clone(),
+                x: px,
+                y: py,
+                width,
+                height,
+                z: z as i32,
+            });
+        }
+        Ok(WindowPrint {
+            focused: as_list(&x).active,
+            windows,
+        })
+    }
+
     pub(crate) fn focus_window(title: &str) -> Result<String, String> {
         if kde_wayland() {
             return kwin_focus(title).map(|()| title.to_string());
@@ -533,6 +641,13 @@ mod linux {
             .ok_or_else(|| APPS_MSG.to_string())
     }
 
+    fn kwin_print() -> Result<WindowPrint, String> {
+        let msg = kwin_ask("print", super::kwin_print_script)?;
+        msg.and_then(|m| m.body().deserialize::<String>().ok())
+            .and_then(|json| super::parse_kwin_print(&json))
+            .ok_or_else(|| APPS_MSG.to_string())
+    }
+
     /// Run the script `build` makes for this connection's D-Bus name and
     /// wait briefly for its one call back. `None` when KWin never called.
     fn kwin_ask(
@@ -684,9 +799,10 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom};
+    use nyx_core::desktop_mcp::{DesktopWindows, WindowGeom, WindowPrint, WindowRow};
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::System::Registry::{
         RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
     };
@@ -776,6 +892,54 @@ mod win {
             titles: all.into_iter().map(text_of).collect(),
             active,
         })
+    }
+
+    fn cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
+    pub(crate) fn window_print() -> Result<WindowPrint, String> {
+        let fg = unsafe { GetForegroundWindow() };
+        let focused = if fg.is_null() {
+            String::new()
+        } else {
+            format!("{} {}", class_of(fg), text_of(fg))
+        };
+        let mut windows = Vec::new();
+        for (z, hwnd) in windows().into_iter().enumerate() {
+            if unsafe { IsIconic(hwnd) } != 0 || cloaked(hwnd) {
+                continue;
+            }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+                continue;
+            }
+            windows.push(WindowRow {
+                id: format!("{:p}", hwnd),
+                title: text_of(hwnd),
+                class: class_of(hwnd),
+                x: rc.left,
+                y: rc.top,
+                width: (rc.right - rc.left).max(0) as u32,
+                height: (rc.bottom - rc.top).max(0) as u32,
+                z: z as i32,
+            });
+        }
+        Ok(WindowPrint { focused, windows })
     }
 
     /// The window whose title holds `title`, with its full title.
@@ -1096,6 +1260,25 @@ mod tests {
             })
         );
         assert_eq!(parse_kwin_windows("not json"), None);
+        assert_eq!(
+            parse_kwin_print(
+                r#"{"focused":"Kate Notes","windows":[{"id":"1","title":"Notes","class":"kate","x":10,"y":20,"width":800,"height":600,"z":0}]}"#
+            ),
+            Some(nyx_core::desktop_mcp::WindowPrint {
+                focused: "Kate Notes".into(),
+                windows: vec![nyx_core::desktop_mcp::WindowRow {
+                    id: "1".into(),
+                    title: "Notes".into(),
+                    class: "kate".into(),
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                    z: 0,
+                }],
+            })
+        );
+        assert_eq!(parse_kwin_print("not json"), None);
         let src = include_str!("apps.rs").replace("\r\n", "\n");
         let focus = src
             .split("fn kwin_focus(")

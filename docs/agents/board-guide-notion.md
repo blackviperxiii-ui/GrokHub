@@ -18,7 +18,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 1. Filter: Status = Ready AND Assigned = your name (Nyx, Cursor or Antigravity).
 2. Sort: Priority High first, then lowest Order.
 3. Take the top card. Read the whole body, and the linked GitHub issue if there is one.
-4. Don't start a new card while you already have 2 open PRs.
+4. There is no open-PR count cap.
 
 ## Working a card
 - Start: set Status = Doing and Picked up = now. Add a line to Result saying you started.
@@ -40,7 +40,7 @@ Board: "Grok Bot Command Centre" database, data source "Command Center"
 - Squash-merge style: one clean subject line, no Co-authored-by lines.
 - No force-pushes.
 - Run fmt, lint and tests locally before pushing, then push once.
-- At most 2 open PRs per coder.
+- There is no open-PR count cap.
 - Merges: open the PR with the hold label and stop; auto-merge skips held PRs
   and runs only for a PR labelled `merge-ok`. The builder never creates or applies
   `merge-ok`. The maintainer's integrator verifies, removes hold, applies `merge-ok`

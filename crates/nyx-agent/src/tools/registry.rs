@@ -34,7 +34,8 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
             Some("image")
         }
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => Some("desktop"),
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => Some("desktop"),
         _ => None,
     }
 }
@@ -1115,6 +1116,8 @@ mod tests {
     /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873). The work
     /// ledger's `todo_write` states and `findings`/`decisions` add +167 bytes
     /// (-> chat/agent 16_635, plan/ask 11_586, background 12_040).
+    /// Deferred `code_explore` adds its index line to `tool_search`
+    /// (+77 bytes -> plan/ask 11_759; chat/agent and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1140,7 +1143,7 @@ mod tests {
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_586,
+                11_759,
             ),
             (
                 "background",
@@ -1878,9 +1881,10 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        // Eager `connection_find` takes one preferred slot, so twenty MCP
-        // tools leave fourteen `__` names in the 42-tool payload.
-        assert_eq!(mcp.len(), 14, "{offered:?}");
+        // Eager `connection_find` and core `code_explore` take preferred
+        // slots, so twenty MCP tools leave thirteen `__` names in the
+        // 42-tool payload.
+        assert_eq!(mcp.len(), 13, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2055,7 +2059,13 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        for forbidden in ["repo_map", "lsp", "merge_work", "board_cards"] {
+        for forbidden in [
+            "repo_map",
+            "code_explore",
+            "lsp",
+            "merge_work",
+            "board_cards",
+        ] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(
@@ -2216,6 +2226,7 @@ mod tests {
             "merge_subagent_work",
             "board_cards",
             "repo_map",
+            "code_explore",
             "lsp",
             "run_tool_script",
         ] {
@@ -2233,6 +2244,7 @@ mod tests {
             "merge_subagent_work",
             "board_cards",
             "repo_map",
+            "code_explore",
             "lsp",
             "ptc",
             "run_tool_script",

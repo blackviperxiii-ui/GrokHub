@@ -323,6 +323,13 @@ pub enum UiEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         replaced_text: Option<String>,
     },
+    /// Steers the run never read. The page runs each as the next turn.
+    Unsteered {
+        texts: Vec<String>,
+    },
+    /// A background helper finished and this idle chat is starting a turn
+    /// to read the notice. The page marks the chat running before the reply.
+    Awake,
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
@@ -585,6 +592,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             paths,
             replaced_text,
         },
+        AcpEvent::Unsteered(texts) => UiEvent::Unsteered { texts },
         AcpEvent::McpApp { id, app } => {
             // Require a ui:// URI and HTML before the page hosts the iframe.
             let uri = app
@@ -1066,6 +1074,11 @@ impl Session {
     /// A prompt runs now.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    /// A desktop episode is paused and waiting for the person to continue.
+    pub fn paused(&self) -> bool {
+        self.resume_due.load(Ordering::SeqCst) || self.episode().is_some_and(|open| open.paused)
     }
 
     #[cfg(test)]
@@ -1672,6 +1685,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         };
         let pictures: Vec<&str> = message.images.iter().map(String::as_str).collect();
         let ran = engine.prompt_pictures(&message.text, &pictures, &mut |event| {
+            if let AcpEvent::Unsteered(texts) = &event {
+                let _ = crate::held_followups::append(&config_dir, &conversation_id, texts);
+            }
             let Some(mut ui) = ui_event(event) else {
                 return;
             };
@@ -3142,6 +3158,23 @@ mod tests {
             Some(UiEvent::Thought { text: "hmm".into() })
         );
         assert_eq!(
+            ui_event(AcpEvent::Unsteered(vec!["then deploy".into()])),
+            Some(UiEvent::Unsteered {
+                texts: vec!["then deploy".into()]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(UiEvent::Unsteered {
+                texts: vec!["then deploy".into()]
+            })
+            .expect("json"),
+            serde_json::json!({"kind": "unsteered", "texts": ["then deploy"]})
+        );
+        assert_eq!(
+            serde_json::to_value(UiEvent::Awake).expect("json"),
+            serde_json::json!({"kind": "awake"})
+        );
+        assert_eq!(
             serde_json::to_value(UiEvent::Thought { text: "hmm".into() }).expect("json"),
             serde_json::json!({"kind": "thought", "text": "hmm"})
         );
@@ -3395,6 +3428,7 @@ mod tests {
                 "merge_subagent_work",
                 "merge_work",
                 "repo_map",
+                "code_explore",
                 "lsp",
                 "ptc",
                 "run_tool_script",

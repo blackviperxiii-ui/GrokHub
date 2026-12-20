@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use super::lessons;
 use super::loops::{self, LoopEntry, Outcome, REPEAT_CALL};
 use super::verify::{
-    verify_call, verify_call_at, verify_gate, Observation, Verdict, CHECKER_UNAVAILABLE,
-    ESCALATED_CLASS,
+    citation_reject, evidence_from_trail, read_checker, requirement_line_result, requirements,
+    structured_verdict, validate_citations, verify_call_with, verify_text, CheckerRead,
+    Observation, Verdict, CHECKER_UNAVAILABLE, CITATION_REASKS, ESCALATED_CLASS,
 };
 use super::view::{zoom_schema, EpisodeView, Folder, ZOOM_TOOL};
 use super::{
@@ -26,7 +27,7 @@ use crate::harness::{
     VERIFY_TOOL,
 };
 use crate::route::{
-    call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE,
+    call_model, CallTokens, ModelCall, BACKGROUND_EFFORT, CLASS_COMPACT, CLASS_EPISODE, CLASS_JUDGE,
 };
 use crate::run::{HaltCheck, LoopEvent, SteerQueue};
 use crate::tools::{self, DesktopOps, ToolCtx, ToolOutput};
@@ -258,6 +259,7 @@ pub fn run_episode(
         if run.obs.is_none() {
             run.obs = run.observe();
         }
+        run.note_unresolved();
         let turn = match run.ask_worker() {
             Ok(turn) => turn,
             // Stop or Halt mid-call: the top of the loop ends the episode.
@@ -340,8 +342,18 @@ impl Run<'_, '_> {
         self.ep.trail.push(span);
     }
 
+    fn observation_id(&self) -> String {
+        match &self.obs {
+            Some(obs) => super::observation_id_from(&obs.text, &obs.hash),
+            None => String::new(),
+        }
+    }
+
     /// Record a step: its span, its view line, and the fold calls it caused.
     fn record(&mut self, shape: &StepShape, args_redacted: &str, class: &str, view_id: &str) {
+        let mut shape = shape.clone();
+        shape.observation_id = self.observation_id();
+        let shape = &shape;
         let tokens = self.tokens.take();
         let span = step_span(self.ep, shape, args_redacted, class, tokens);
         let raw = serde_json::to_string(&span).unwrap_or_default();
@@ -578,8 +590,8 @@ impl Run<'_, '_> {
         // Item 24: a total the claim gets wrong is a reject in code, before
         // (and instead of) the checker's call.
         let sums = crate::post_check::arithmetic(text);
-        let (verdict, tokens) = match sums.first() {
-            Some(f) => (Verdict::Reject(f.detail.clone()), None),
+        let (verdict, tokens, detail) = match sums.first() {
+            Some(f) => (Verdict::Reject(f.detail.clone()), None, String::new()),
             None => self.check(&fin),
         };
         let mut check = Span::deny(&self.ep.chat_id, VERIFY_TOOL, "{}", "", "soft");
@@ -588,7 +600,11 @@ impl Run<'_, '_> {
         match verdict {
             Verdict::Ok => {
                 check.result = "pass".into();
-                check.claim = "VERIFY_OK".into();
+                check.claim = if detail.is_empty() {
+                    "VERIFY_OK".into()
+                } else {
+                    format!("VERIFY_OK {detail}")
+                };
                 self.write(check);
                 self.end(EpisodeEnd::Verified);
                 Some(EpisodeStop::Ended(EpisodeEnd::Verified))
@@ -615,23 +631,44 @@ impl Run<'_, '_> {
     /// then once up the route ladder ([`ESCALATED_CLASS`]); each
     /// retry writes a quiet `checker_error` span. Still nothing: a reject
     /// with [`CHECKER_UNAVAILABLE`].
-    fn check(&mut self, fin: &Observation) -> (Verdict, Option<CallTokens>) {
+    /// Put the reconcile note on the next worker step when a desktop or
+    /// browser action is still Dispatched or Unknown. The observation
+    /// taken just above is the fresh look. The records stay unresolved
+    /// until VerifyGate has refused a pass, or resume marks them.
+    fn note_unresolved(&mut self) {
+        let open = crate::harness::desktop_journal::unresolved(self.k.config_dir, &self.ep.chat_id);
+        if open.is_empty() {
+            return;
+        }
+        let note = crate::harness::desktop_journal::reconcile_note(&open);
+        self.ep.note = Some(match self.ep.note.take() {
+            Some(prev) if !prev.contains(crate::harness::desktop_journal::RECONCILE_HEAD) => {
+                format!("{prev}\n{note}")
+            }
+            Some(prev) => prev,
+            None => note,
+        });
+    }
+
+    fn check(&mut self, fin: &Observation) -> (Verdict, Option<CallTokens>, String) {
+        if crate::harness::desktop_journal::has_unresolved(self.k.config_dir, &self.ep.chat_id) {
+            crate::harness::desktop_journal::mark_reconciled(self.k.config_dir, &self.ep.chat_id);
+            return (
+                Verdict::Reject("an action's outcome is still unknown".into()),
+                None,
+                String::new(),
+            );
+        }
+        let reqs = requirements(&self.ep.goal);
+        let evidence = evidence_from_trail(&self.ep.trail, &self.ep.id);
         for i in 0..3 {
-            let call = match i {
-                2 => verify_call_at(
-                    self.k.model,
-                    ESCALATED_CLASS,
-                    self.k.effort,
-                    &self.ep.goal,
-                    fin,
-                    &self.ep.id,
-                ),
-                _ => verify_call(self.k.model, &self.ep.goal, fin, &self.ep.id),
+            let (class, effort) = match i {
+                2 => (ESCALATED_CLASS, self.k.effort),
+                _ => (CLASS_JUDGE, Some(BACKGROUND_EFFORT)),
             };
-            match verify_gate(self.k.client, &call, self.k.cancel) {
-                Ok((v, t)) => {
-                    self.usage.add(&usage_of(&t));
-                    return (v, Some(t));
+            match self.ask_checker(fin, &reqs, &evidence, class, effort, None) {
+                Ok((text, tokens)) => {
+                    return self.settle_checker(fin, &reqs, &evidence, class, effort, text, tokens);
                 }
                 Err(_) if self.k.cancel.is_cancelled() || self.k.halt.halted() => break,
                 Err(e) => {
@@ -652,7 +689,95 @@ impl Run<'_, '_> {
                 }
             }
         }
-        (Verdict::Reject(CHECKER_UNAVAILABLE.into()), None)
+        (
+            Verdict::Reject(CHECKER_UNAVAILABLE.into()),
+            None,
+            String::new(),
+        )
+    }
+
+    fn ask_checker(
+        &mut self,
+        fin: &Observation,
+        reqs: &[super::verify::Requirement],
+        evidence: &[super::verify::EvidenceItem],
+        class: &str,
+        effort: Option<&str>,
+        citation_note: Option<&str>,
+    ) -> Result<(String, CallTokens), crate::client::ClientError> {
+        let how = crate::skills::how_to_check(self.k.workspace, &used_skill_names(&self.ep.trail));
+        let goal = super::verify::goal_with_how_to_check(&self.ep.goal, how.as_deref());
+        let call = verify_call_with(
+            self.k.model,
+            class,
+            effort,
+            &goal,
+            fin,
+            &self.ep.id,
+            reqs,
+            evidence,
+            citation_note,
+        );
+        let (text, tokens) = verify_text(self.k.client, &call, self.k.cancel)?;
+        self.usage.add(&usage_of(&tokens));
+        Ok((text, tokens))
+    }
+
+    /// Read the checker reply. Citation problems re-ask at most twice, then
+    /// reject with the problem named. Unparseable structured replies fall
+    /// back to the old verdict.
+    fn settle_checker(
+        &mut self,
+        fin: &Observation,
+        reqs: &[super::verify::Requirement],
+        evidence: &[super::verify::EvidenceItem],
+        class: &str,
+        effort: Option<&str>,
+        mut text: String,
+        mut tokens: CallTokens,
+    ) -> (Verdict, Option<CallTokens>, String) {
+        let mut fixes = 0u32;
+        loop {
+            match read_checker(&text) {
+                CheckerRead::Fallback(v) => return (v, Some(tokens), String::new()),
+                CheckerRead::Structured(reply) => {
+                    match validate_citations(&reply, reqs, evidence, &self.ep.id) {
+                        Ok(()) => {
+                            let detail = requirement_line_result(&reply);
+                            return (structured_verdict(&reply, reqs), Some(tokens), detail);
+                        }
+                        Err(problems) => {
+                            if fixes >= CITATION_REASKS {
+                                return (citation_reject(&problems), Some(tokens), String::new());
+                            }
+                            fixes += 1;
+                            let note = problems.join("; ");
+                            match self.ask_checker(fin, reqs, evidence, class, effort, Some(&note))
+                            {
+                                Ok((next, t)) => {
+                                    text = next;
+                                    tokens = t;
+                                }
+                                Err(_) if self.k.cancel.is_cancelled() || self.k.halt.halted() => {
+                                    return (
+                                        Verdict::Reject(CHECKER_UNAVAILABLE.into()),
+                                        Some(tokens),
+                                        String::new(),
+                                    );
+                                }
+                                Err(_) => {
+                                    return (
+                                        citation_reject(&problems),
+                                        Some(tokens),
+                                        String::new(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The checker rejected with no detector finding, or could not run: a
@@ -784,7 +909,17 @@ impl Run<'_, '_> {
             owner: None,
             session: Some(&self.ep.chat_id),
         };
+        let journal = crate::harness::desktop_journal::begin(
+            self.k.config_dir,
+            &self.ep.chat_id,
+            &call.call_id,
+            &call.name,
+            &call.arguments,
+        );
         let out = tools::dispatch(&ctx, &call.name, &call.arguments);
+        if let Some(open) = journal {
+            open.settle(&out);
+        }
         if call.name == "screenshot" {
             self.obs = Some(Observation::from_output(&out));
             return (out, None);
@@ -877,6 +1012,7 @@ impl Run<'_, '_> {
                 tool: c.name.clone(),
                 decision: "allow".into(),
                 ui_changed: None,
+                observation_id: self.observation_id(),
                 result: format!(
                     "{} (fan-out {returned}/{take} returned)",
                     result_text(&out, self.k.held)
@@ -898,11 +1034,13 @@ impl Run<'_, '_> {
         let id = format!("s{n}");
         let args_redacted = arg_line(&call.name, &call.arguments);
         let goal_step = self.ep.goal_step.clone();
+        let observation_id = self.observation_id();
         let shape = |decision: &str, ui: Option<bool>, result: String| StepShape {
             goal_step: goal_step.clone(),
             tool: call.name.clone(),
             decision: decision.into(),
             ui_changed: ui,
+            observation_id: observation_id.clone(),
             result,
         };
         emit(on_event, call, "in_progress", "", None);
@@ -1265,4 +1403,27 @@ fn emit_app(
             .collect(),
         image,
     });
+}
+
+/// Skill names loaded by allowed `skill` calls on this episode, first-seen.
+fn used_skill_names(trail: &[Span]) -> Vec<String> {
+    let mut names = Vec::new();
+    for span in trail {
+        if span.tool != "skill" {
+            continue;
+        }
+        if span.decision != "allow" && span.decision != "approve" {
+            continue;
+        }
+        if span.result.starts_with("failed") {
+            continue;
+        }
+        let Some(name) = crate::skills::skill_name_from_args(&span.args_redacted) else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == &name) {
+            names.push(name);
+        }
+    }
+    names
 }

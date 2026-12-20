@@ -16,8 +16,16 @@
 //! A launch that reads pictures gets them as PNG or JPEG: [`prepare_images`]
 //! transcodes WebP and other formats first, since `llama-server`'s
 //! `stb_image` decoder fails on them without a word.
+//!
+//! `{config}/vision_helper.toml` `enabled = true` is off by default. When it
+//! is on and the acting launch cannot see pictures, each picture is sent as
+//! a `background:vision` describe call and the actor gets that short text
+//! instead of [`BLIND_NOTE`]. A local launch that already sees pictures
+//! describes on this computer; otherwise the describe goes online only when
+//! the same rules as [`reads_online`] allow it and the egress guard lets the
+//! call leave. A refused or failed describe falls back to [`BLIND_NOTE`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -26,9 +34,21 @@ use base64::Engine as _;
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::Registry;
 
-use crate::client::{ContentPart, InputItem};
+use crate::client::{
+    CancelToken, ContentPart, InputItem, ModelClient, ResponsesRequest, DEFAULT_MODEL,
+};
 
 use super::RouteInput;
+
+/// Optional describe of pictures a blind local actor cannot see.
+pub const HELPER_CONFIG: &str = "vision_helper.toml";
+/// Class named on the helper's describe call.
+pub const HELPER_CLASS: &str = "background:vision";
+/// How much of a helper description the actor is given.
+pub const DESC_CAP: usize = 400;
+
+type ClientPtr = *const (dyn ModelClient + 'static);
+type Describer = fn(&str) -> Option<String>;
 
 /// What stands in for a picture the running model can't see.
 pub const BLIND_NOTE: &str =
@@ -190,15 +210,35 @@ pub struct VisionOutcome {
     pub stripped: usize,
 }
 
+/// Whether `{config}/vision_helper.toml` turns the helper on. Missing or
+/// unreadable is off.
+pub fn helper_enabled() -> bool {
+    helper_enabled_in(&crate::perm::config_dir())
+}
+
+pub fn helper_enabled_in(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(HELPER_CONFIG))
+        .map(|text| {
+            crate::config_file::parse(HELPER_CONFIG, &text, &["enabled"]).flag("enabled", false)
+        })
+        .unwrap_or(false)
+}
+
 /// Prepare every image in `input` for `llama-server`.
 ///
-/// - When `has_vision` is `false`, strips all images to [`BLIND_NOTE`].
+/// - When `has_vision` is `false` and the helper is off, strips all images to
+///   [`BLIND_NOTE`].
+/// - When `has_vision` is `false` and the helper is on, replaces each picture
+///   with a short description, or [`BLIND_NOTE`] when the describe cannot run.
 /// - When `has_vision` is `true`, keeps PNG/JPEG images and transcodes WebP or
 ///   other non-PNG/JPEG data URLs to PNG so `llama.cpp`'s `stb_image` never
 ///   fails silently. Any image that cannot be decoded falls back to
 ///   [`BLIND_NOTE`].
 pub fn prepare_images(input: &mut [InputItem], has_vision: bool) -> VisionOutcome {
     if !has_vision {
+        if helper_enabled() {
+            return describe_blind(input);
+        }
         return VisionOutcome {
             kept: 0,
             transcoded: 0,
@@ -407,6 +447,204 @@ pub fn strip_images(input: &mut [InputItem]) -> usize {
     n
 }
 
+/// Replace each picture with a helper description, or [`BLIND_NOTE`] when
+/// the describe cannot run. `stripped` counts the fallbacks.
+fn describe_blind(input: &mut [InputItem]) -> VisionOutcome {
+    let mut out = VisionOutcome::default();
+    let adult = super::adult::explicit(input) || super::adult::voice_on(input);
+    for item in input.iter_mut() {
+        let InputItem::Message { content, .. } = item else {
+            continue;
+        };
+        for part in content.iter_mut() {
+            let ContentPart::InputImage(url) = part else {
+                continue;
+            };
+            match describe_picture(url, adult) {
+                Some(text) => {
+                    *part = ContentPart::InputText(text);
+                }
+                None => {
+                    *part = ContentPart::InputText(BLIND_NOTE.into());
+                    out.stripped += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn describe_picture(url: &str, adult: bool) -> Option<String> {
+    if IN_HELPER.with(Cell::get) {
+        return None;
+    }
+    if let Some(text) = TEST_DESCRIBER.with(|slot| slot.borrow().as_ref().and_then(|f| f(url))) {
+        return clip_description(&text);
+    }
+    IN_HELPER.with(|c| c.set(true));
+    let text = describe_local(url).or_else(|| describe_online(url, adult));
+    IN_HELPER.with(|c| c.set(false));
+    text.and_then(|t| clip_description(&t))
+}
+
+fn clip_description(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body: String = trimmed.chars().take(DESC_CAP).collect();
+    Some(format!("Picture: {body}"))
+}
+
+fn describe_local(url: &str) -> Option<String> {
+    let rt = super::local::runtime()?;
+    if !rt.sees_pictures() {
+        return None;
+    }
+    let cancel = helper_cancel();
+    let req = ResponsesRequest {
+        model: "local".into(),
+        effort: Some("low".into()),
+        input: describe_input(url),
+        conversation_id: HELPER_CLASS.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    rt.chat_tools(&req, &cancel).ok().map(|out| out.text)
+}
+
+fn describe_online(url: &str, adult: bool) -> Option<String> {
+    if !online_describe_allowed(adult) {
+        return None;
+    }
+    let data = [crate::harness::DataClass::Chat];
+    crate::harness::guard_quiet(
+        &crate::perm::app_config_dir(),
+        &crate::harness::EgressReq::new(crate::client::RESPONSES_URL, &data),
+    )
+    .ok()?;
+    let cancel = helper_cancel();
+    let req = ResponsesRequest {
+        model: DEFAULT_MODEL.into(),
+        effort: Some("low".into()),
+        input: describe_input(url),
+        conversation_id: HELPER_CLASS.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    HELPER_CLIENT.with(|slot| {
+        let ptr = (*slot.borrow())?;
+        // SAFETY: `HelperScope` stores this pointer only while `stream_routed`
+        // holds the client, and drops the scope before that borrow ends.
+        let client = unsafe { &*ptr };
+        client
+            .stream(&req, &cancel, &mut |_| {})
+            .ok()
+            .map(|out| out.text)
+    })
+}
+
+fn describe_input(url: &str) -> Vec<InputItem> {
+    vec![InputItem::Message {
+        role: "user".into(),
+        content: vec![
+            ContentPart::InputText(
+                "Describe this picture for a model that cannot see it. Name the visible controls, the text, and where they sit. Keep it short.".into(),
+            ),
+            ContentPart::InputImage(url.to_string()),
+        ],
+    }]
+}
+
+/// Same gates as [`reads_online`]: never an 18+ turn, Local only, sensitive
+/// data without a grant, or offline.
+fn online_describe_allowed(adult: bool) -> bool {
+    if adult {
+        return false;
+    }
+    if matches!(
+        super::voice_route::active_reply_pref(&crate::perm::app_config_dir()),
+        Some(super::voice_route::ReplyPref::LocalOnly)
+    ) {
+        return false;
+    }
+    let (sensitive, cloud_grant) = HELPER_PRIVACY.with(Cell::get);
+    if sensitive && !cloud_grant {
+        return false;
+    }
+    if nyx_core::offline::enabled() {
+        return false;
+    }
+    super::connectivity::sync_from_core();
+    if super::connectivity::state().prefer_local() {
+        return false;
+    }
+    HELPER_CLIENT.with(|slot| slot.borrow().is_some())
+}
+
+fn helper_cancel() -> CancelToken {
+    HELPER_CANCEL.with(|slot| slot.borrow().clone().unwrap_or_default())
+}
+
+thread_local! {
+    static IN_HELPER: Cell<bool> = const { Cell::new(false) };
+    static HELPER_CLIENT: RefCell<Option<ClientPtr>> = const { RefCell::new(None) };
+    static HELPER_CANCEL: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+    static HELPER_PRIVACY: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    static TEST_DESCRIBER: RefCell<Option<Describer>> = const { RefCell::new(None) };
+}
+
+/// Holds the turn's model client so a blind local actor can ask it to
+/// describe a picture. Dropped before the client borrow ends.
+pub struct HelperScope {
+    prev_client: Option<ClientPtr>,
+    prev_cancel: Option<CancelToken>,
+    prev_privacy: (bool, bool),
+}
+
+impl HelperScope {
+    pub fn bind(client: &dyn ModelClient, cancel: &CancelToken) -> Self {
+        // SAFETY: Drop clears the pointer before `client` goes away, and the
+        // helper only reads it on this thread while the scope is live.
+        let ptr = unsafe {
+            std::mem::transmute::<*const dyn ModelClient, ClientPtr>(
+                client as *const dyn ModelClient,
+            )
+        };
+        let prev_client = HELPER_CLIENT.with(|slot| slot.replace(Some(ptr)));
+        let prev_cancel = HELPER_CANCEL.with(|slot| slot.replace(Some(cancel.clone())));
+        let prev_privacy = HELPER_PRIVACY.with(Cell::get);
+        Self {
+            prev_client,
+            prev_cancel,
+            prev_privacy,
+        }
+    }
+
+    /// Sensitive data and the cloud grant for this turn, from the router.
+    pub fn note_privacy(sensitive: bool, cloud_grant: bool) {
+        HELPER_PRIVACY.with(|c| c.set((sensitive, cloud_grant)));
+    }
+}
+
+impl Drop for HelperScope {
+    fn drop(&mut self) {
+        HELPER_CLIENT.with(|slot| *slot.borrow_mut() = self.prev_client);
+        HELPER_CANCEL.with(|slot| *slot.borrow_mut() = self.prev_cancel.take());
+        HELPER_PRIVACY.with(|c| c.set(self.prev_privacy));
+    }
+}
+
+/// Test hook: a describe that does not call a model.
+#[cfg(test)]
+pub fn set_test_describer(f: Option<Describer>) {
+    TEST_DESCRIBER.with(|slot| *slot.borrow_mut() = f);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +784,125 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn fake_describe(_url: &str) -> Option<String> {
+        Some("a Settings window with a Wi-Fi toggle that is On".into())
+    }
+
+    fn write_helper(dir: &std::path::Path, on: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(HELPER_CONFIG),
+            format!("enabled = {}\n", if on { "true" } else { "false" }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn helper_off_keeps_the_blind_note() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-vision-helper-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_helper(&dir, false);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        set_test_describer(Some(fake_describe));
+        let mut input = vec![user(vec![
+            ContentPart::InputText("image from screenshot".into()),
+            img(),
+        ])];
+        let out = prepare_images(&mut input, false);
+        set_test_describer(None);
+        assert_eq!(out.stripped, 1);
+        assert_eq!(
+            input[0],
+            user(vec![
+                ContentPart::InputText("image from screenshot".into()),
+                ContentPart::InputText(BLIND_NOTE.into()),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_on_gives_a_description_instead_of_the_blind_note() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-vision-helper-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_helper(&dir, true);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        set_test_describer(Some(fake_describe));
+        let mut input = vec![user(vec![
+            ContentPart::InputText("image from screenshot".into()),
+            img(),
+        ])];
+        let out = prepare_images(&mut input, false);
+        set_test_describer(None);
+        assert_eq!(out.stripped, 0);
+        let InputItem::Message { content, .. } = &input[0] else {
+            panic!("expected message");
+        };
+        let ContentPart::InputText(text) = &content[1] else {
+            panic!("expected description");
+        };
+        assert!(text.starts_with("Picture: "), "{text}");
+        assert!(text.contains("Wi-Fi toggle"), "{text}");
+        assert!(!text.contains(BLIND_NOTE), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_on_falls_back_to_the_blind_note_when_describe_fails() {
+        fn no_describe(_url: &str) -> Option<String> {
+            None
+        }
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-vision-helper-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_helper(&dir, true);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        set_test_describer(Some(no_describe));
+        let mut input = vec![user(vec![img()])];
+        let out = prepare_images(&mut input, false);
+        set_test_describer(None);
+        assert_eq!(out.stripped, 1);
+        assert_eq!(
+            input[0],
+            user(vec![ContentPart::InputText(BLIND_NOTE.into())])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_on_refuses_online_vision_when_offline() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-vision-helper-offline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_helper(&dir, true);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _offline = nyx_core::offline::force_for_thread(true);
+        set_test_describer(None);
+        let mut input = vec![user(vec![img()])];
+        let out = prepare_images(&mut input, false);
+        assert_eq!(out.stripped, 1);
+        assert_eq!(
+            input[0],
+            user(vec![ContentPart::InputText(BLIND_NOTE.into())])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_missing_file_stays_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-vision-helper-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!helper_enabled_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

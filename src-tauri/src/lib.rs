@@ -22,6 +22,7 @@ mod brand_guard;
 pub mod browser_attach;
 pub mod capabilities;
 pub mod card_chat;
+pub(crate) mod chat_handoff;
 mod catalog_refresh;
 pub mod change_rows;
 pub mod changes;
@@ -109,6 +110,7 @@ mod indexers;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
+mod held_followups;
 mod lead;
 pub mod library;
 #[cfg(desktop)]
@@ -1433,6 +1435,9 @@ pub(crate) async fn chat_turn(
     // card or an automation has nobody to answer, so it takes the router's
     // default.
     let asks = !typed.as_str().trim().is_empty();
+    if asks {
+        helper_asks::user_spoke(&conversation_id);
+    }
     let own_folder = own_folder(state, &conversation_id);
     if attachments.is_empty() {
         let bench_cwd = own_folder
@@ -1468,6 +1473,13 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
+    // A queued task starts with the finished task's record, not only the new line.
+    let text = crate::chat_handoff::with_context(
+        &state.config_dir,
+        &conversation_id,
+        &text,
+        typed.as_str(),
+    );
     let asked = text.clone();
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     let mode = mode.unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
@@ -1979,6 +1991,7 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
     let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
     nyx_agent::halt_session(&conversation_id);
     let _ = nyx_agent::cancel_open_todos(&conversation_id);
+    helper_asks::user_cancelled(&conversation_id);
 }
 
 /// Steer now from the Activity menu: the queued words join the running
@@ -2023,7 +2036,11 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
         let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        (agent::halt(&state.config_dir, chats.values()), open)
+        let stopped = agent::halt(&state.config_dir, chats.values());
+        for chat in chats.keys() {
+            helper_asks::user_cancelled(chat);
+        }
+        (stopped, open)
     };
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
@@ -3819,6 +3836,30 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
+        "load_held_followups" => out(commands::held_followups::load_held_followups(
+            state,
+            drive(args)?,
+        )),
+        "save_held_followups" => out(commands::held_followups::save_held_followups(
+            state,
+            drive(args)?,
+            arg(args, "lines")?,
+        )),
+        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
+        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+            state,
+            drive(args)?,
+            arg(args, "mode")?,
+        )),
+        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+            state,
+            drive(args)?,
+            arg(args, "text")?,
+        )),
+        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+            state,
+            drive(args)?,
+        )),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -5410,6 +5451,12 @@ pub fn run() {
             reply_pick,
             cancel_chat,
             steer_chat,
+            commands::held_followups::load_held_followups,
+            commands::held_followups::save_held_followups,
+            commands::chat_handoff::load_busy_mode,
+            commands::chat_handoff::save_busy_mode,
+            commands::chat_handoff::note_task_handoff,
+            commands::chat_handoff::load_task_handoff,
             turns::read_turn,
             turns::side_chat,
             turns::tell_main,
@@ -6200,6 +6247,10 @@ mod command_tests {
             .expect("chat_turn notes the message");
         let runs = turn.find("session.prompt_typed(").expect("the turn runs");
         assert!(noted < runs, "{turn}");
+        let handoff = turn
+            .find(&squeeze("crate::chat_handoff::with_context("))
+            .expect("chat_turn gives the next task the finished handoff");
+        assert!(noted < handoff && handoff < runs, "{turn}");
         let send = item_after(&src, "async fn send_chat(");
         assert!(
             send.contains(&squeeze(

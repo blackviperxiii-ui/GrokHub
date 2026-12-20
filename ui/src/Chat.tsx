@@ -42,6 +42,11 @@ import {
   imagineGenerate,
   imagineImage,
   loadChat,
+  loadHeldFollowups,
+  saveHeldFollowups,
+  loadBusyMode,
+  saveBusyMode,
+  noteTaskHandoff,
   onChatEvent,
   onEventGap,
   onTasksChanged,
@@ -75,6 +80,9 @@ import {
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
+import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
+import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
+import "./features/chat-handoff/busy-mode.css";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
@@ -452,10 +460,7 @@ export const OPEN_BUSY = "A reply is still running. Stop it or wait, then open t
 
 export const EVENTS_LOST = `Lost touch with ${PRODUCT_NAME} on your computer for a while. Part of this reply may be missing.`;
 export const MISSION_BUSY = "A reply is still running. Stop it or wait, then press To mission again.";
-/** How long a chat picked while a finished reply wraps up waits quietly
- * before it says the reply still runs. */
-const OPEN_WAIT_MS = 2000;
-/** Drops a "reply is still running" error once the reply is over. */
+/** Drops a leftover busy error once the open chat is free. */
 function stillBusy(now: string | null) {
   return now === OPEN_BUSY || now === MISSION_BUSY ? null : now;
 }
@@ -2011,17 +2016,30 @@ function ChatInner({
     openNow.current = conversationId;
   }, [conversationId]);
   const busyHere = busy && runIn === conversationId;
+  /** Steer joins this reply. Queue holds the line until the reply ends. */
+  const [busyMode, setBusyMode] = useState<BusyMode>("steer");
+  const busyModeNow = useRef<BusyMode>("steer");
+  /** Lines waiting to start after this reply, shown under the composer. */
+  const [queued, setQueued] = useState<string[]>([]);
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  /** Chats whose replies are still running, including ones not on screen. */
+  const runningChats = useRef(new Set<string>());
+  /** Chats whose own Send is still waiting. A wake turn has no Send, so its
+   * `done` is what clears the running mark. */
+  const pageSend = useRef(new Set<string>());
+  const deliverHeld = useRef<((text: string, chatId: string) => void) | null>(null);
+  const [runningIds, setRunningIds] = useState<string[]>([]);
+  /** Live transcript and held lines for a chat that left the screen mid-reply. */
+  const parkedRuns = useRef(new Map<string, ParkedRun<Item>>());
+  const itemsNow = useRef<Item[]>([]);
+  const errorNow = useRef<string | null>(null);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
    * own wrap-up after it is left. */
   const replyDone = useRef(false);
-  /** A chat picked in that wrap-up: it opens as soon as the reply settles,
-   * so the person never sees "still running" for a reply that finished. */
-  const openAfter = useRef<string | null>(null);
   /** Words a running reply couldn't take: it ended before they reached it,
    * or it runs in another chat. Nothing shows them as waiting; they go as
    * the next message once that reply ends, or back to the box on Stop. */
@@ -2040,7 +2058,9 @@ function ChatInner({
   useLayoutEffect(() => {
     draftNow.current = draft;
     convNow.current = conversationId;
-  }, [draft, conversationId]);
+    itemsNow.current = items;
+    errorNow.current = error;
+  }, [draft, conversationId, items, error]);
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
@@ -2411,16 +2431,122 @@ function ChatInner({
     boxUntyped.current = [...boxUntyped.current, ...back];
   }
 
+  function persistHeld(id: string, lines: string[]) {
+    if (typeof saveHeldFollowups !== "function") return;
+    void saveHeldFollowups(id, lines).catch(() => {});
+  }
+
+  function heldLines(id: string): string[] {
+    if (openNow.current === id) return [...afterReply.current];
+    return [...(parkedRuns.current.get(id)?.held ?? [])];
+  }
+
+  function setHeld(id: string, lines: string[]) {
+    if (openNow.current === id) {
+      afterReply.current = lines;
+      setQueued(lines);
+    } else {
+      const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+      run.held = lines;
+      parkedRuns.current.set(id, run);
+    }
+    persistHeld(id, lines);
+  }
+
+  function chooseBusyMode(mode: BusyMode) {
+    busyModeNow.current = mode;
+    setBusyMode(mode);
+    if (typeof saveBusyMode === "function") void saveBusyMode(conversationId, mode).catch(() => {});
+  }
+
+  function loadBusyModeFor(id: string) {
+    busyModeNow.current = "steer";
+    setBusyMode("steer");
+    if (typeof loadBusyMode !== "function") return;
+    void loadBusyMode(id)
+      .then((mode) => {
+        if (openNow.current !== id) return;
+        const next = asBusyMode(mode);
+        busyModeNow.current = next;
+        setBusyMode(next);
+      })
+      .catch(() => {});
+  }
+
+  async function handoffQueued(id: string, text: string) {
+    if (typeof noteTaskHandoff !== "function") return;
+    try {
+      await noteTaskHandoff(id, text);
+    } catch {
+      // The queued line still starts; the record is best effort.
+    }
+  }
+
   /** Lines held for after the reply go back in the box when the chat is
    * left or the reply stops, never into the next chat by themselves. */
   function heldBackToBox() {
     const waiting = afterReply.current;
     if (waiting.length > 0) {
       afterReply.current = [];
+      setQueued([]);
+      persistHeld(conversationId, []);
       untypedBack(waiting);
       draftNow.current = withLines(draftNow.current, waiting);
       setDraft(draftNow.current);
     }
+  }
+
+  function noteRunning(id: string, on: boolean) {
+    if (on) runningChats.current.add(id);
+    else runningChats.current.delete(id);
+    setRunningIds([...runningChats.current]);
+    if (openNow.current === id) {
+      busyRef.current = on;
+      setBusy(on);
+      setRunIn(on ? id : undefined);
+    }
+  }
+
+  function parkOpenChat() {
+    const id = convNow.current;
+    if (!runningChats.current.has(id) && afterReply.current.length === 0) {
+      parkedRuns.current.delete(id);
+      return;
+    }
+    parkedRuns.current.set(id, {
+      items: itemsNow.current,
+      error: errorNow.current,
+      busy: runningChats.current.has(id),
+      replyDone: replyDone.current,
+      held: [...afterReply.current],
+    });
+    persistHeld(id, afterReply.current);
+    setQueued([]);
+  }
+
+  function restoreParked(id: string): boolean {
+    const run = parkedRuns.current.get(id);
+    if (!run) return false;
+    setItems(run.items);
+    setError(run.error);
+    afterReply.current = [...run.held];
+    setQueued([...run.held]);
+    replyDone.current = run.replyDone;
+    const on = runningChats.current.has(id);
+    busyRef.current = on;
+    setBusy(on);
+    setRunIn(on ? id : undefined);
+    return true;
+  }
+
+  function leaveChat(id: string) {
+    parkOpenChat();
+    if (!runningChats.current.has(id)) closeChat(id).catch(() => {});
+  }
+
+  function applyToChat(id: string, update: (now: Item[]) => Item[]) {
+    if (openNow.current === id) setItems(update);
+    else parkItems(parkedRuns.current, id, update);
   }
 
   /** A message sent while a reply runs joins that reply at its next step and
@@ -2432,17 +2558,62 @@ function ChatInner({
     const label = display !== text ? display : undefined;
     const here = conversationId;
     const took = busyHere ? await Promise.resolve(steerChat(here, text)).catch(() => false) : false;
-    if (openNow.current !== here) return;
     if (took) {
-      setItems((now) => [
-        ...now,
-        { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
-      ]);
+      if (openNow.current === here) {
+        setItems((now) => [
+          ...now,
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+        ]);
+      } else {
+        parkItems(parkedRuns.current, here, (now): Item[] => [
+          ...now,
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+        ]);
+      }
       return;
     }
-    if (busyRef.current) afterReply.current = [...afterReply.current, text];
-    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
+    if (runningChats.current.has(here) || openNow.current !== here) {
+      setHeld(here, [...heldLines(here), text]);
+    } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
+
+  /** A turn the page did not send (a helper wake) ended. Clear its running
+   * mark, and send the next held line unless the person stopped it. */
+  const finishIdleTurn = useEffectEvent((id: string, stop: string) => {
+    if (pageSend.current.has(id)) return;
+    noteRunning(id, false);
+    const parked = parkedRuns.current.get(id);
+    if (parked) parked.busy = false;
+    if (!stop || stop === HALTED_STOP || stop === "cancelled") return;
+    const waiting = heldLines(id);
+    if (waiting.length === 0) return;
+    const [first, ...rest] = waiting;
+    setHeld(id, rest);
+    void (async () => {
+      await handoffQueued(id, first);
+      if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+      else deliverHeld.current?.(first, id);
+    })();
+  });
+
+  const takeUnsteered = useEffectEvent((id: string, texts: string[]) => {
+    const extra = texts.map((line) => line.trim()).filter(Boolean);
+    if (extra.length === 0) return;
+    const next = [...heldLines(id)];
+    for (const line of extra) {
+      if (!next.includes(line)) next.push(line);
+    }
+    setHeld(id, next);
+    if (!runningChats.current.has(id) && next.length > 0) {
+      const [first, ...rest] = next;
+      setHeld(id, rest);
+      void (async () => {
+        await handoffQueued(id, first);
+        if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+        else void deliver(first, [], false, undefined, false, undefined, null, id);
+      })();
+    }
+  });
 
   /** Leaving the open chat for `to`: the box's words stay with the chat
    * they were typed in, and `to`'s own come back. True when words the
@@ -2467,14 +2638,13 @@ function ChatInner({
 
   function startFresh(scratch = false) {
     const nextId = newConversationId(scratch);
-    openAfter.current = null;
     opening.current += 1;
     openNow.current = nextId;
+    parkOpenChat();
     nextAs.current = undefined;
     setAskDelete(null);
     setMsgMenu(null);
     const kept = moveBox(nextId);
-    heldBackToBox();
     leaveSides();
     if (kept) setAck(keptNote);
     touched.current = true;
@@ -2482,13 +2652,17 @@ function ChatInner({
     setItems([]);
     setEarlier(0);
     setError(null);
+    afterReply.current = [];
+    replyDone.current = false;
+    busyRef.current = false;
+    setBusy(false);
+    setRunIn(undefined);
     setConversationId(nextId);
   }
 
   /** `keepBox`: the chat open at the last close coming back on mount keeps
    * whatever is already in the box. */
   function show(transcript: Transcript, keepBox = false) {
-    openAfter.current = null;
     openNow.current = transcript.id;
     nextAs.current = undefined;
     setAskDelete(null);
@@ -2499,16 +2673,67 @@ function ChatInner({
     if (kept) setAck(keptNote);
     setGoalAsk(null);
     setConversationId(transcript.id);
-    setItems(itemsFrom(transcript));
-    setEarlier(transcript.earlier);
-    setError(null);
+    if (!restoreParked(transcript.id)) {
+      setItems(itemsFrom(transcript));
+      setEarlier(transcript.earlier);
+      setError(null);
+      afterReply.current = [];
+      setQueued([]);
+      replyDone.current = false;
+      const on = runningChats.current.has(transcript.id);
+      busyRef.current = on;
+      setBusy(on);
+      setRunIn(on ? transcript.id : undefined);
+    } else {
+      setEarlier(transcript.earlier);
+    }
+    loadHeldFor(transcript.id);
+    loadBusyModeFor(transcript.id);
+  }
+
+  function loadHeldFor(id: string) {
+    if (typeof loadHeldFollowups !== "function") return;
+    void loadHeldFollowups(id)
+      .then((lines) => {
+        if (openNow.current !== id || lines.length === 0) return;
+        if (heldLines(id).length > 0) return;
+        setHeld(id, lines);
+        if (!runningChats.current.has(id)) {
+          const [first, ...rest] = lines;
+          setHeld(id, rest);
+          void handoffQueued(id, first).then(() => {
+            if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+          });
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** Waiting lines of a chat that is about to be wiped, so they can go
+   * back in the box after the wipe. */
+  function takeWaiting(id: string): string[] {
+    const waiting = afterReply.current.length
+      ? [...afterReply.current]
+      : [...(parkedRuns.current.get(id)?.held ?? [])];
+    afterReply.current = [];
+    const run = parkedRuns.current.get(id);
+    if (run) run.held = [];
+    persistHeld(id, []);
+    return waiting;
+  }
+
+  function putWaitingInBox(waiting: string[]) {
+    if (waiting.length === 0) return;
+    afterReply.current = waiting;
+    heldBackToBox();
   }
 
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
+    const waiting = takeWaiting(conversationId);
     show(fresh);
-    heldBackToBox();
+    putWaitingInBox(waiting);
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
@@ -2536,28 +2761,18 @@ function ChatInner({
   function openChat(id: string) {
     // Picking the chat on screen keeps it, and drops a pick still waiting.
     if (id === conversationId) {
-      openAfter.current = null;
       opening.current += 1;
       return;
     }
-    if (busyRef.current) {
-      // Past its `done` with nothing held, the reply here only wraps up:
-      // the pick waits for it rather than refusing.
-      if (replyDone.current && afterReply.current.length === 0 && runIn === conversationId) {
-        openAfter.current = id;
-        window.setTimeout(() => {
-          if (openAfter.current === id) setError(OPEN_BUSY);
-        }, OPEN_WAIT_MS);
-        return;
-      }
-      setError(OPEN_BUSY);
-      return;
-    }
-    openAfter.current = null;
     touched.current = true;
-    closeChat(conversationId).catch(() => {});
+    leaveChat(conversationId);
     // Only the latest pick lands: a slower load picked earlier is dropped.
     const pick = ++opening.current;
+    const parked = parkedRuns.current.get(id);
+    if (parked && (parked.busy || parked.items.length > 0 || runningChats.current.has(id))) {
+      show({ id, title: id, lines: [], earlier: 0 });
+      return;
+    }
     loadChat(id).then(
       (transcript) => {
         if (opening.current === pick) show(transcript);
@@ -2572,10 +2787,6 @@ function ChatInner({
   useEffect(() => {
     if (open) openPicked(open.id);
   }, [open]);
-  const [openNext, setOpenNext] = useState<{ id: string; n: number } | null>(null);
-  useEffect(() => {
-    if (openNext) openPicked(openNext.id);
-  }, [openNext]);
 
   // Deleting the chat on screen starts a new one; deleting another leaves it.
   const dropDeleted = useEffectEvent((ids: string[]) => {
@@ -2599,7 +2810,11 @@ function ChatInner({
       (fresh) => {
         if (openNow.current !== id) return;
         if (fresh) showClearedMain(fresh);
-        else startFresh();
+        else {
+          const waiting = takeWaiting(id);
+          startFresh();
+          putWaitingInBox(waiting);
+        }
       },
       (err) => {
         if (openNow.current === id) setError(String(err));
@@ -2614,12 +2829,13 @@ function ChatInner({
   /** Reloads the saved chat with more of its start. The log has at least as
    * many items as the saved lines it shows, so nothing shown drops off. */
   async function showEarlier() {
-    if (busyRef.current) return;
     const target = conversationId;
     const gen = opening.current;
+    if (runningChats.current.has(target)) return;
     try {
       const loaded = await loadChat(target, items.length + EARLIER_STEP);
-      if (openNow.current !== target || opening.current !== gen || busyRef.current) return;
+      if (openNow.current !== target || opening.current !== gen || runningChats.current.has(target))
+        return;
       show(loaded);
     } catch (err) {
       if (openNow.current === target) setError(String(err));
@@ -2632,28 +2848,35 @@ function ChatInner({
     const to = next.conversationId;
     const switched = !!to && to !== conversationId;
     if (switched) {
-      if (busyRef.current) {
-        openAfter.current = null;
-        setError(MISSION_BUSY);
-        return;
-      }
       touched.current = true;
-      closeChat(conversationId).catch(() => {});
-      openAfter.current = null;
+      leaveChat(conversationId);
       opening.current += 1;
       const kept = moveBox(to);
       leaveSides();
       if (kept) setAck(keptNote);
       setGoalAsk(null);
-      setItems([]);
-      setEarlier(0);
-      setError(null);
       openNow.current = to;
       setConversationId(to);
+      if (!restoreParked(to)) {
+        setItems([]);
+        setEarlier(0);
+        setError(null);
+        afterReply.current = [];
+        replyDone.current = false;
+        busyRef.current = false;
+        setBusy(false);
+        setRunIn(undefined);
+        loadHeldFor(to);
+        loadBusyModeFor(to);
+        setQueued([]);
+      } else {
+        loadBusyModeFor(to);
+        setQueued(heldLines(to));
+      }
     }
     if (next.send && next.text) {
       touched.current = true;
-      if (busyRef.current) {
+      if (runningChats.current.has(openNow.current)) {
         backUntyped.current.set(next.text, [next.text]);
         void steerIn(next.text, next.shown);
       } else {
@@ -2691,9 +2914,9 @@ function ChatInner({
     let dropped = false;
     let stopGap: (() => void) | undefined;
     let pendingText = "";
+    let pendingFor = "";
     let textFrame: number | null = null;
     let textScheduled = false;
-    const sidePrefix = `${conversationId}${SIDE_MARK}`;
 
     const flushPendingText = () => {
       if (dropped) return;
@@ -2703,12 +2926,16 @@ function ChatInner({
       textFrame = null;
       textScheduled = false;
       const chunk = pendingText;
+      const target = pendingFor;
       pendingText = "";
-      if (!chunk) return;
-      setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+      pendingFor = "";
+      if (!chunk || !target) return;
+      applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
     };
 
-    const queueText = (piece: string) => {
+    const queueText = (id: string, piece: string) => {
+      if (pendingFor && pendingFor !== id) flushPendingText();
+      pendingFor = id;
       pendingText += piece;
       if (textScheduled) return;
       textScheduled = true;
@@ -2720,16 +2947,20 @@ function ChatInner({
         textFrame = null;
         textScheduled = false;
         const chunk = pendingText;
+        const target = pendingFor;
         pendingText = "";
-        if (!chunk || dropped) return;
-        setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+        pendingFor = "";
+        if (!chunk || dropped || !target) return;
+        applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
       });
     };
 
     void onChatEvent(({ conversationId: id, event, helper }) => {
       if (dropped) return;
+      const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
-      if (id.startsWith(sidePrefix)) {
+      if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
+        if (!id.startsWith(sidePrefix)) return;
         const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
         if (event.kind === "text") {
           if (fold.afterTool) {
@@ -2750,55 +2981,89 @@ function ChatInner({
         } else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
         return;
       }
-      // A helper's question or a report shows whether or not a reply runs.
-      if (helper) {
-        if (id === conversationId) {
-          flushPendingText();
-          setItems((now) => withHelperEvent(now, event));
-        }
+      const onScreen = id === openNow.current;
+      if (event.kind === "unsteered") {
+        takeUnsteered(id, event.texts);
         return;
       }
-      if (id === conversationId && event.kind === "todos") {
-        setSessionTodos({ chat: conversationId, todos: event.todos });
+      // A helper wake starts the turn without Send. Mark it running so the
+      // reply's events are kept, on screen or parked.
+      if (event.kind === "awake") {
+        noteRunning(id, true);
+        return;
+      }
+      // A helper's question or a report shows whether or not a reply runs.
+      if (helper) {
+        flushPendingText();
+        applyToChat(id, (now) => withHelperEvent(now, event));
+        return;
+      }
+      if (onScreen && event.kind === "todos") {
+        setSessionTodos({ chat: id, todos: event.todos });
         return;
       }
       // An event that lands after the turn ended must not reopen it.
-      if (id !== conversationId || !busyRef.current) return;
+      if (!runningChats.current.has(id)) return;
       if (event.kind === "error") {
         flushPendingText();
-        setError(event.message);
-      } else if (event.kind === "suggestions") setFollowed((n) => n + 1);
-      else if (event.kind === "goal") setGoalAsk({ id: event.id, title: event.title });
-      else if (event.kind === "done") {
+        if (onScreen) setError(event.message);
+        else {
+          const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+          run.error = event.message;
+          parkedRuns.current.set(id, run);
+        }
+      } else if (event.kind === "suggestions") {
+        if (onScreen) setFollowed((n) => n + 1);
+      } else if (event.kind === "goal") {
+        if (onScreen) setGoalAsk({ id: event.id, title: event.title });
+      } else if (event.kind === "done") {
         flushPendingText();
-        replyDone.current = true;
-        setError(stillBusy);
-        setItems(event.stop === HALTED_STOP ? settleHalted : settle);
+        if (onScreen) {
+          replyDone.current = true;
+          setError(stillBusy);
+        } else {
+          const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+          run.replyDone = true;
+          run.error = stillBusy(run.error);
+          parkedRuns.current.set(id, run);
+        }
+        applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
-        queueText(event.text);
+        queueText(id, event.text);
       }
       // Not a transition: one would hold the page's next updates while the
       // card eases in, and typing in the box then loses its first letters.
       else {
         flushPendingText();
-        setItems((now) => applyEvent(now, event));
+        applyToChat(id, (now) => applyEvent(now, event));
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
     }).catch(() => {});
-    helperQuestions(conversationId)
-      .then((asks) => {
-        if (!dropped && asks.length > 0) setItems((now) => asks.reduce(withHelperAsk, now));
-      })
-      .catch(() => {});
     void onEventGap(() => {
       if (!dropped && busyRef.current) setError(EVENTS_LOST);
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stopGap = unlisten;
     }).catch(() => {});
+    return () => {
+      dropped = true;
+      flushPendingText();
+      stop?.();
+      stopGap?.();
+    };
+  }, [voiceSession]);
+
+  useEffect(() => {
+    let dropped = false;
+    helperQuestions(conversationId)
+      .then((asks) => {
+        if (!dropped && asks.length > 0) setItems((now) => asks.reduce(withHelperAsk, now));
+      })
+      .catch(() => {});
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
@@ -2842,17 +3107,9 @@ function ChatInner({
     );
     return () => {
       dropped = true;
-      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(textFrame);
-      }
-      textFrame = null;
-      textScheduled = false;
-      pendingText = "";
-      stop?.();
-      stopGap?.();
       stopTasks?.();
     };
-  }, [conversationId, voiceSession]);
+  }, [conversationId]);
 
   // Find in this chat (Ctrl+F). `at` is the row of the match the person is
   // on, so rows that stream in, load above or go away don't move it; a new
@@ -3283,9 +3540,8 @@ function ChatInner({
   useLayoutEffect(() => keepAtEnd(), [shownCaption]);
 
   function startOver(scratch = false) {
-    if (busy) return false;
     // A browser's chat with no message sent is refused; the new chat starts anyway.
-    closeChat(conversationId).catch(() => {});
+    leaveChat(conversationId);
     startFresh(scratch);
     return true;
   }
@@ -3305,13 +3561,19 @@ function ChatInner({
     /** The bubble's text when it isn't `text`. */
     shown?: string,
     quote?: ReplyRef | null,
+    /** Send in this chat even if another chat is on screen. */
+    chatId?: string,
   ) {
-    if ((!text && files.length === 0) || busyRef.current) return;
-    touched.current = true;
-    setGoalAsk(null);
+    const from = chatId ?? conversationId;
+    if ((!text && files.length === 0) || runningChats.current.has(from)) return;
+    const onScreen = openNow.current === from;
+    if (onScreen) {
+      touched.current = true;
+      setGoalAsk(null);
+    }
     const unread = files.find((f) => f.status);
     if (unread) {
-      setError(`${unread.name}: ${unread.status}`);
+      if (onScreen) setError(`${unread.name}: ${unread.status}`);
       return;
     }
     const activeReply = quote ?? null;
@@ -3321,12 +3583,12 @@ function ChatInner({
     const pictures = files.flatMap((f) => (f.thumb ? [f.thumb] : []));
     if (!again) {
       const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
-      setItems((now) => [
+      applyToChat(from, (now) => [
         ...now,
         label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
       ]);
     }
-    if (fromDraft) {
+    if (fromDraft && onScreen) {
       if (fromDraft === true) {
         setDraft("");
         boxUntyped.current = [];
@@ -3334,14 +3596,13 @@ function ChatInner({
       }
       attach.clear();
     }
-    setError(null);
-    setAck(null);
-    busyRef.current = true;
-    replyDone.current = false;
-    openAfter.current = null;
-    setBusy(true);
-    const from = conversationId;
-    setRunIn(from);
+    if (onScreen) {
+      setError(null);
+      setAck(null);
+    }
+    replyDone.current = onScreen ? false : replyDone.current;
+    pageSend.current.add(from);
+    noteRunning(from, true);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
     let stop = "";
@@ -3349,25 +3610,31 @@ function ChatInner({
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
       stop = await (activeReply
-        ? sendChat(conversationId, text, runs, paths, untyped, activeReply)
+        ? sendChat(from, text, runs, paths, untyped, activeReply)
         : untyped.length
-          ? sendChat(conversationId, text, runs, paths, untyped)
+          ? sendChat(from, text, runs, paths, untyped)
           : paths.length
-            ? sendChat(conversationId, text, runs, paths)
-            : sendChat(conversationId, text, runs));
+            ? sendChat(from, text, runs, paths)
+            : sendChat(from, text, runs));
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === from) setError(String(err));
+      else {
+        const run = parkedRuns.current.get(from) ?? emptyParked<Item>();
+        run.error = String(err);
+        parkedRuns.current.set(from, run);
+      }
     }
     // After the catch rather than in a finally, which React Compiler can't compile yet.
-    busyRef.current = false;
-    setBusy(false);
-    setRunIn(undefined);
-    setError(stillBusy);
+    pageSend.current.delete(from);
+    noteRunning(from, false);
+    const parkedEnd = parkedRuns.current.get(from);
+    if (parkedEnd) parkedEnd.busy = false;
+    if (openNow.current === from) setError(stillBusy);
     voiceSession.replyDone("", from);
     // Another chat opened meanwhile: what waits now was typed there, so it
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
-    if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
+    applyToChat(from, stop === HALTED_STOP ? settleHalted : settle);
     if (!moved && stop === NEEDS_CONFIRM_STOP) {
       const resend = { text, files, as: runs, quote: activeReply };
       askBack.current = resend;
@@ -3375,22 +3642,42 @@ function ChatInner({
     }
     // The reply ended well: a line it couldn't take goes next. Halt, Stop or
     // a failure sends nothing more; what was held goes back in the box.
-    const waiting = afterReply.current;
-    // A chat picked while this reply wrapped up opens now, unless a message
-    // waits to go here: that next reply wins and the pick is dropped.
-    const picked = openAfter.current;
-    openAfter.current = null;
-    if (picked && !moved && waiting.length === 0) setOpenNext((now) => ({ id: picked, n: (now?.n ?? 0) + 1 }));
-    if (waiting.length === 0) return;
-    if (moved || (stop && stop !== HALTED_STOP && stop !== "cancelled")) {
+    const parked = parkedRuns.current.get(from);
+    const waiting = moved ? (parked?.held ?? []) : afterReply.current;
+    if (waiting.length === 0) {
+      persistHeld(from, []);
+      if (!moved) {
+        setQueued([]);
+        parkedRuns.current.delete(from);
+      }
+      return;
+    }
+    if (moved) {
+      if (parked) parked.held = [];
+      if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
+        setHeld(from, waiting.slice(1));
+        await handoffQueued(from, waiting[0]);
+        void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
+      } else persistHeld(from, waiting);
+      return;
+    }
+    if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
       afterReply.current = waiting.slice(1);
+      persistHeld(from, afterReply.current);
+      setQueued(afterReply.current);
+      await handoffQueued(from, waiting[0]);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
       afterReply.current = [];
+      setQueued([]);
+      persistHeld(from, []);
       untypedBack(waiting);
       setDraft((now) => withLines(now, waiting));
     }
   }
+  deliverHeld.current = (text, chatId) => {
+    void deliver(text, [], false, undefined, false, undefined, null, chatId);
+  };
 
   // No model in your plan answered: once one is back, this chat's paused
   // ask goes again by itself, once, with a quiet note naming who answers.
@@ -3931,6 +4218,10 @@ function ChatInner({
       setReplyTo(null);
       // A normal typed interjection is sent unchanged to the active turn.
       // If it has just ended, steerIn preserves the existing next-turn fallback.
+      if (busyHere && busyModeNow.current === "queue" && !side && !generated) {
+        setHeld(conversationId, [...heldLines(conversationId), text]);
+        return;
+      }
       if (remote || !busyHere || (!side && !generated)) {
         await steerIn(text);
         return;
@@ -4282,6 +4573,7 @@ function ChatInner({
           activeId={conversationId}
           active={active}
           busy={busy}
+          runningIds={runningIds}
           draftEmpty={items.length === 0}
           onSwitch={openChat}
           onNew={() => startOver()}
@@ -4290,7 +4582,11 @@ function ChatInner({
             const fresh = await clearChat(id);
             if (openNow.current !== id) return;
             if (fresh) showClearedMain(fresh);
-            else startFresh();
+            else {
+              const waiting = takeWaiting(id);
+              startFresh();
+              putWaitingInBox(waiting);
+            }
           }}
           onError={setError}
         />
@@ -4539,8 +4835,10 @@ function ChatInner({
         onResume={(text) => {
           // A reply still running or ending here takes the resume when it
           // ends (a send now would be dropped); otherwise it goes at once.
-          if (busyRef.current) afterReply.current = [text, ...afterReply.current];
-          else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
+          if (busyRef.current) {
+            afterReply.current = [text, ...afterReply.current];
+            persistHeld(conversationId, afterReply.current);
+          } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
@@ -4605,6 +4903,7 @@ function ChatInner({
           </button>
         </div>
       )}
+      <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -4656,11 +4955,16 @@ function ChatInner({
         {!remote && <VoiceButton state={voice.state} session={voice.session} />}
         {busyHere ? (
           <>
+            <BusyModeToggle mode={busyMode} onMode={chooseBusyMode} />
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
               <button
                 type="submit"
                 className="quiet"
-                title="Send this message into the active turn without stopping it"
+                title={
+                  busyMode === "queue"
+                    ? "Queue this message for after the reply"
+                    : "Send this message into the active turn without stopping it"
+                }
               >
                 Send
               </button>
@@ -4675,7 +4979,7 @@ function ChatInner({
           </button>
         )}
         {(embedded || remote) && (
-          <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
+          <button type="button" className="quiet" onClick={() => startOver()}>
             {embedded ? "New session" : "New chat"}
           </button>
         )}
