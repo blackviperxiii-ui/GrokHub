@@ -2459,8 +2459,13 @@ function ChatInner({
       .catch(() => {});
   }
 
-  function handoffQueued(id: string, text: string) {
-    if (typeof noteTaskHandoff === "function") void noteTaskHandoff(id, text).catch(() => {});
+  async function handoffQueued(id: string, text: string) {
+    if (typeof noteTaskHandoff !== "function") return;
+    try {
+      await noteTaskHandoff(id, text);
+    } catch {
+      // The queued line still starts; the record is best effort.
+    }
   }
 
   /** Lines held for after the reply go back in the box when the chat is
@@ -2570,9 +2575,11 @@ function ChatInner({
     if (waiting.length === 0) return;
     const [first, ...rest] = waiting;
     setHeld(id, rest);
-    handoffQueued(id, first);
-    if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
-    else deliverHeld.current?.(first, id);
+    void (async () => {
+      await handoffQueued(id, first);
+      if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+      else deliverHeld.current?.(first, id);
+    })();
   });
 
   const takeUnsteered = useEffectEvent((id: string, texts: string[]) => {
@@ -2586,9 +2593,11 @@ function ChatInner({
     if (!runningChats.current.has(id) && next.length > 0) {
       const [first, ...rest] = next;
       setHeld(id, rest);
-      handoffQueued(id, first);
-      if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
-      else void deliver(first, [], false, undefined, false, undefined, null, id);
+      void (async () => {
+        await handoffQueued(id, first);
+        if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+        else void deliver(first, [], false, undefined, false, undefined, null, id);
+      })();
     }
   });
 
@@ -2672,8 +2681,9 @@ function ChatInner({
         if (!runningChats.current.has(id)) {
           const [first, ...rest] = lines;
           setHeld(id, rest);
-          handoffQueued(id, first);
-          setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+          void handoffQueued(id, first).then(() => {
+            if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+          });
         }
       })
       .catch(() => {});
@@ -3610,7 +3620,7 @@ function ChatInner({
       if (parked) parked.held = [];
       if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
         setHeld(from, waiting.slice(1));
-        handoffQueued(from, waiting[0]);
+        await handoffQueued(from, waiting[0]);
         void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
       } else persistHeld(from, waiting);
       return;
@@ -3619,7 +3629,7 @@ function ChatInner({
       afterReply.current = waiting.slice(1);
       persistHeld(from, afterReply.current);
       setQueued(afterReply.current);
-      handoffQueued(from, waiting[0]);
+      await handoffQueued(from, waiting[0]);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
       afterReply.current = [];
