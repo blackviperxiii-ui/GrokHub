@@ -109,13 +109,21 @@ fn tier_meta_carries_bench_caps_without_claiming_tools() {
 fn online_escalates_to_cloud_after_local_verify_fail() {
     let reg = fleet();
     let _on = ForceOn::with(Some(Arc::new(FakeRt)));
-    local::note_local_verify_failed(true);
+    local::note_local_verify_failed_with_reason("local verifier did not pass");
     let mut gate = LocalGate::now(false, false, false);
     gate.offline = false;
     gate.local_verify_failed = true;
     let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
     let table = RoutingTable::default();
-    let r = Router::choose(&ask("chat:default", gate), &reg, &profiles, &table, 10);
+    let input = ask("chat:default", gate);
+    let preview = Router::choose_shadow(&input, &reg, &profiles, &table, 10);
+    assert_eq!(preview.model, "grok-4.7");
+    assert!(local::local_verify_failed(), "a preview must not consume the verdict");
+    assert_eq!(
+        local::local_verify_reason().as_deref(),
+        Some("local verifier did not pass")
+    );
+    let r = Router::choose(&input, &reg, &profiles, &table, 10);
     assert_eq!(r.model, "grok-4.7");
     assert!(
         r.rule_ids.contains(&"local:escalate_verify".into()),

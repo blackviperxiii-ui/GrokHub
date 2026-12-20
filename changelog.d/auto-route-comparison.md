@@ -1,0 +1,1 @@
+- Auto Router: record unsent cost- and quality-weighted alternatives for eligible chat turns, distinguish operational status from verification, and do not teach the first model from a reply that switched models.

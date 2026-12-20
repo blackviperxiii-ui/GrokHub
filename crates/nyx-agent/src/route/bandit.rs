@@ -1047,6 +1047,16 @@ pub fn note_call(key: &str, ok: bool, cancelled: bool, ticks: i64) {
     });
 }
 
+/// A handoff made this a multi-model execution. Keep operational evidence
+/// in the route span, but don't ascribe the outcome to the first arm.
+pub(crate) fn note_handoff(key: &str, turn: u64) {
+    pending(|map| {
+        if let Some(p) = map.get_mut(key).filter(|p| p.turn == turn) {
+            p.skip = true;
+        }
+    });
+}
+
 /// C10: you copied a code block from `key`'s latest answer.
 pub fn note_copy(key: &str) {
     pending(|map| {

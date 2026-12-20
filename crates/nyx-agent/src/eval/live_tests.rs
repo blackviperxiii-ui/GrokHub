@@ -1649,6 +1649,14 @@ fn rt05_routing_arm_parses_and_compares_auto_router_vs_flagship_and_local_first(
     let cmp = compare_rt05_arms(&auto, &flagship, Some(&local_first));
     assert_eq!(cmp.auto_router.in_range, 1);
     assert_eq!(cmp.auto_router.per_solved_ticks, Some(2_000));
+    let with_retry = routing_score(&[
+        mk("t1", true, Some("medium"), 2_000),
+        mk("t1", false, Some("medium"), 1_000),
+    ]);
+    assert_eq!(with_retry.per_solved_tokens, Some(2_600));
+    assert_eq!(with_retry.per_solved_ticks, Some(3_000));
+    assert_eq!(with_retry.wall_p50_ms, Some(500));
+    assert_eq!(with_retry.wall_p95_ms, None);
     assert_eq!(cmp.always_flagship.per_solved_ticks, Some(10_000));
     assert_eq!(
         cmp.local_first.as_ref().and_then(|s| s.per_solved_ticks),
@@ -1720,4 +1728,49 @@ fn no_eval_code_hands_a_file_to_the_os_opener() {
             assert!(!text.contains(opener.as_str()), "{name} names {opener}");
         }
     }
+}
+
+#[test]
+fn fixed_baseline_counts_the_model_and_effort_that_were_actually_sent() {
+    struct Wire;
+    impl ModelClient for Wire {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            assert_eq!(req.model, FLAGSHIP_MODEL);
+            assert_eq!(req.effort.as_deref(), Some(FLAGSHIP_EFFORT));
+            Ok(TurnOutput {
+                usage: Usage { input_tokens: 10, output_tokens: 3, ..Usage::default() },
+                ..TurnOutput::default()
+            })
+        }
+    }
+    let original = ResponsesRequest {
+        text_format: None,
+        model: "grok-code-fast-1".into(),
+        effort: Some("low".into()),
+        input: vec![],
+        conversation_id: "synthetic".into(),
+        tools: vec![],
+        hosted_search: false,
+        call_timeout: None,
+    };
+    let mut opts = LiveOpts::new("grok-code-fast-1");
+    opts.routing_arm = Some(RoutingArm::AlwaysFlagship);
+    let cap = Capped::for_provider(Arc::new(Wire), Provider::Grok, 1_000_000_000)
+        .with_fixed(opts.fixed_grok_baseline());
+    let out = cap.stream(&original, &CancelToken::new(), &mut |_| {}).unwrap();
+    let got = cap.take_usage();
+    assert_eq!(got.picks[0].model, FLAGSHIP_MODEL);
+    assert_eq!(got.picks[0].effort.as_deref(), Some(FLAGSHIP_EFFORT));
+    assert_eq!(got.usage.cost_in_usd_ticks, turn_cost(FLAGSHIP_MODEL, &out.usage));
+    assert_eq!(original.model, "grok-code-fast-1");
+    opts.routing_arm = Some(RoutingArm::Fixed);
+    opts.effort = Some("low".into());
+    assert_eq!(opts.fixed_grok_baseline(), Some((original.model, original.effort)));
+    opts.provider = Provider::Local;
+    assert_eq!(opts.fixed_grok_baseline(), None);
 }

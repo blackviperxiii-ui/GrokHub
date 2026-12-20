@@ -507,7 +507,7 @@ impl Sidecar {
             if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
                 autoconfig::note_started_loaded(l, b);
                 if let (Some(tag), Some(dir)) = (
-                    autoconfig::observed_tune_tag(l, &self.model, b),
+                    autoconfig::observed_tune_tag(l, b, self.routed),
                     autoconfig::tune_dir(),
                 ) {
                     let headroom = (b != Backend::Cpu)
@@ -776,10 +776,7 @@ fn select_launch_args(
     // A vision projector rides in the launch (`launch.projector`), planned
     // and counted for a picture turn: it is never picked up from the folder,
     // where another model's projector may sit.
-    let models_dir = model
-        .parent()
-        .and_then(Path::parent)
-        .or_else(|| model.parent());
+    let models_dir = super::local_preset::models_dir_for(model);
     let mut preset =
         super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
     let use_router = router_ok
@@ -1277,6 +1274,35 @@ pub(crate) fn set_test_start_hook(hook: TestStartHook) -> TestStartGuard {
     TestStartGuard
 }
 
+/// For preset mode, an embedding child may fail independently. Only the
+/// latest chat child's own log can reject its tuning arm.
+fn chat_allocation_failed(log: &str, routed: bool) -> bool {
+    if !routed {
+        return autoconfig::oom_in_log(log);
+    }
+    let mut chat_port = None;
+    let mut failed = false;
+    for line in log.lines() {
+        if let Some(port) = line
+            .split("spawning server instance with name=chat on port ")
+            .nth(1)
+            .and_then(|p| p.split_whitespace().next())
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            chat_port = Some(port.to_string());
+            failed = false;
+        } else if chat_port.as_deref().is_some_and(|port| {
+            line.split('[')
+                .skip(1)
+                .any(|entry| entry.split_once(']').is_some_and(|(p, _)| p.trim() == port))
+        }) && autoconfig::oom_in_log(line)
+        {
+            failed = true;
+        }
+    }
+    failed
+}
+
 /// [`start`] with the launch already planned (a warm relaunch plans it as a
 /// fresh start would, while the old server still holds its memory).
 fn start_planned(
@@ -1333,7 +1359,14 @@ fn start_planned(
     let mut blame = ProjectorBlame::default();
     // Router mode is tried first; a start it stops runs as one model.
     let mut router_ok = true;
+    let mut retry = false;
     loop {
+        // A fallback may change the engine mode, the drafter, memory layout
+        // or placement. It is a safety recovery, not a trial of the arm.
+        if retry && let Some(l) = launch.as_mut() {
+            l.run.tune = None;
+        }
+        retry = true;
         let port = free_loopback_port()?;
         let token = random_token();
         let (child, routed, embedding_model, launch_log) = spawn_llama(
@@ -1440,6 +1473,13 @@ fn start_planned(
         let status = side.exit_status();
         side.stop();
         let log = side.log_text();
+        if chat_allocation_failed(&log, routed)
+            && let Some(tag) = launch.as_ref().and_then(|l| l.run.tune.as_deref())
+            && tag.routed == routed
+            && let Some(dir) = autoconfig::tune_dir()
+        {
+            super::local_tune::failed_allocation(&dir, tag);
+        }
         // Say why it died, from its log and exit, not only that it did.
         let err = match death_reason(&log, status).filter(|_| err == DIED) {
             Some(why) => format!("{DIED}: {why}"),
@@ -4295,6 +4335,29 @@ pub fn tick_idle_unload() {
             health::log("stop", Some("idle"));
         }
     }
+}
+
+/// A bounded helper may borrow an already-warm chat child. The lease is
+/// acquired under the slot lock so a normal unload cannot race its request.
+pub(crate) fn try_hybrid_background() -> Option<Busy> {
+    let ready = || {
+        super::local::toggle_on()
+            && !quiet_hours()
+            && !code_holds_sidecar()
+            && !super::gaming::is_active()
+            && matches!(local_gov::level(), nyx_core::local_governor::Level::Normal | nyx_core::local_governor::Level::RampUp)
+            && !STARTING.load(Ordering::SeqCst)
+            && !STOP_PENDING.load(Ordering::SeqCst)
+            && in_flight() == 0
+    };
+    if !ready() {
+        return None;
+    }
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref()?;
+    // A live router parent does not prove its chat child is resident;
+    // an optional summary must not cause a child load or eviction.
+    (ready() && !side.routed && side.alive() && !idle_would_unload(side)).then(|| side.busy())
 }
 
 /// A warm server nothing is using, for a one-word side question: its URL,

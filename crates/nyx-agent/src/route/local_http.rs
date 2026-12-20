@@ -1372,11 +1372,13 @@ fn note_chat_timings(v: &Value, token: Option<&str>) {
     if let Some(token) = token
         && super::local_sidecar::confirm_loaded_backend(token).is_some()
         && let Some(tok_s) = t["predicted_per_second"].as_f64()
+        && let Some(prompt_tokens) = t["prompt_n"].as_u64()
     {
-        super::local_tune::observe(
+        super::local_tune::observe_chat(
             token,
             tok_s,
             t["prompt_per_second"].as_f64().unwrap_or(0.0),
+            prompt_tokens,
             t["predicted_n"].as_u64().unwrap_or(0),
         );
     }

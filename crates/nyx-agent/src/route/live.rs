@@ -615,6 +615,8 @@ pub struct Decision {
     pub timing: BTreeMap<String, u32>,
     /// Brain 2: the turn's goal, logged with the route.
     pub goal: Option<super::goal::RouteGoal>,
+    /// Local-only evidence: alternative policy picks, never dispatched.
+    pub comparison: Option<super::log::RouteComparison>,
 }
 
 impl Decision {
@@ -908,6 +910,7 @@ fn decide_inspect_inner(
     // C10: a step of a typed chat turn that hit trouble, and the turn's band
     // and ladder class for the learner.
     let mut trouble = false;
+    let mut first_typed_step = false;
     let mut chat_band: Option<(Band, &'static str)> = None;
     let pick = match row {
         Some(_) if holdout => Some(Pick {
@@ -929,6 +932,7 @@ fn decide_inspect_inner(
                     as usize;
             }
             let new_turn = ladder::is_new_turn(key, own, turn);
+            first_typed_step = new_turn && ask.is_some();
             if new_turn {
                 let sig = if call.signature.is_empty() {
                     topic_signature(call.text)
@@ -1420,6 +1424,20 @@ fn decide_inspect_inner(
         }
         tune_mark = Some(mark);
     }
+    // Compare policy objectives at the same decision boundary. Keep every
+    // eligibility constraint, pin, and residency signal on the real input.
+    let comparison = (!retry
+        && first_typed_step
+        && !call.sensitive
+        && !call.adult
+        && nyx_core::adult_guard::check(super::ask::own_words(call.text))
+            == nyx_core::adult_guard::Risk::Clean
+        && !gaming_guard
+        && !holdout
+        && !call.step_up
+        && !route.no_route
+        && !key.is_empty())
+    .then(|| compare_objectives(&input, &reg, &profiles, &table, now_ms));
     laps.mark("route:shadow");
     let live = POLICY_LIVE && row.is_some();
     // Item 34: between boundaries the segment's first effort is sent again.
@@ -1499,6 +1517,7 @@ fn decide_inspect_inner(
         tune: tune_mark,
         timing,
         goal,
+        comparison,
     }
 }
 
@@ -1579,14 +1598,14 @@ fn shadow_mark(
     let ok = match &c.change {
         Some(tune::Change::Order { model }) => {
             let t = tune::with_order(table, row.class, model);
-            let r = Router::choose(&shadow, reg, profiles, &t, now_ms);
+            let r = Router::choose_shadow(&shadow, reg, profiles, &t, now_ms);
             !r.no_route && r.model == *model && r.cost_class == CostClass::Included
         }
         Some(tune::Change::Start { effort }) => {
             let floor = Band::of(row, input.bump).floor;
             shadow.start = Some(effort);
             rung(effort).is_some_and(|x| x >= floor)
-                && !Router::choose(&shadow, reg, profiles, table, now_ms).no_route
+                && !Router::choose_shadow(&shadow, reg, profiles, table, now_ms).no_route
         }
         None => false,
     };
@@ -1622,9 +1641,38 @@ fn shadow_arm(
             table
         }
     };
-    let r = Router::choose(&alt, reg, profiles, table, now_ms);
+    let r = Router::choose_shadow(&alt, reg, profiles, table, now_ms);
     (!r.no_route)
         .then(|| super::bandit::arm_id(r.base.as_deref().unwrap_or(&r.model), r.effort.as_deref()))
+}
+
+/// The cost- and quality-weighted alternatives are not wins or estimates
+/// of observed quality. In particular, cold-but-ineligible local stays out.
+fn compare_objectives(
+    input: &RouteInput<'_>,
+    reg: &Registry,
+    profiles: &BTreeMap<String, ModelProfile>,
+    table: &RoutingTable,
+    now_ms: u64,
+) -> super::log::RouteComparison {
+    let alternative = |goal| {
+        let mut alt = input.clone();
+        alt.goal = Some(super::goal::RouteGoal {
+            goal,
+            reason: String::new(),
+        });
+        let r = Router::choose_shadow(&alt, reg, profiles, table, now_ms);
+        (!r.no_route).then_some(Chosen {
+            provider: r.provider,
+            model: r.model,
+            effort: r.effort,
+        })
+    };
+    super::log::RouteComparison {
+        cost_weighted: alternative(super::goal::Goal::Cost),
+        quality_weighted: alternative(super::goal::Goal::Quality),
+        warm_local_eligible: input.local_warm,
+    }
 }
 
 /// The route record for one call. `call.effort` is what was actually sent.
@@ -1743,6 +1791,14 @@ pub fn route_record(
         // Set by `route_log` from load ms + reply timings + launch placement.
         switch: None,
         local: None,
+        comparison: decision.comparison.clone(),
+        execution: Some(if done.cancelled {
+            super::log::RouteExecution::Unobserved
+        } else if done.ok {
+            super::log::RouteExecution::Completed
+        } else {
+            super::log::RouteExecution::Failed
+        }),
     }
 }
 
@@ -2077,6 +2133,9 @@ pub fn route_log(
         ladder::finish(key, class, done.ok);
         if class == super::ask::CHAT_CLASS {
             super::knn::note_done(key, turn_hash(call.text), done.ok, done.cancelled);
+            if !rec.handoffs.is_empty() {
+                super::bandit::note_handoff(key, turn_hash(call.text));
+            }
             super::bandit::note_call(key, done.ok, done.cancelled, done.usage.cost_in_usd_ticks);
         }
     }
@@ -2533,6 +2592,7 @@ pub fn stream_routed(
         ask_adult || must_stay
     };
     let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
+    let fixed_eval = crate::eval::live::fixed_wire_control();
     let mut call = RouteCall {
         provider: super::PROVIDER_XAI,
         class,
@@ -2613,6 +2673,7 @@ pub fn stream_routed(
     // Before the model call, so the reply's first spoken piece already uses
     // the right voice.
     note_here(class, &req.conversation_id, on_device, must_stay);
+    let comparison = decision.comparison.clone();
     let mut active_decision = decision;
     if forced_adult_local {
         let rule = if ask_adult {
@@ -2644,10 +2705,18 @@ pub fn stream_routed(
         active_decision.send_model(&req.model)
     };
     let mut active_effort = effort;
+    if let Some((model, fixed_effort)) = &fixed_eval {
+        if active_on_device || active_on_provider || call.adult {
+            return Err(ClientError::Protocol("fixed Grok eval control has no eligible Grok route".into()));
+        }
+        active_model.clone_from(model);
+        active_effort.clone_from(fixed_effort);
+    }
     // A task an online model refused stays on this computer's model for the
     // rest of the task (released when the top-level turn ends).
     let mut refusal_note_due = false;
-    if !active_on_device
+    if fixed_eval.is_none()
+        && !active_on_device
         && !background
         && super::refusal_retry::enabled()
         && super::refusal_retry::held(&req.conversation_id)
@@ -2680,6 +2749,32 @@ pub fn stream_routed(
     // On this computer's model with 18+ on, only the hard limits stay.
     if active_on_device {
         super::adult::unlock_local(&mut sent.input);
+    }
+    // A direct, tool-free "Hybrid summary:" ask may use the warm local chat
+    // child to select literal excerpts. The normal cloud decision and its
+    // egress and retry gates still own the only externally sent request.
+    let mut restore_hybrid = None;
+    let mut hybrid_elapsed = None;
+    let mut hybrid_started = false;
+    let mut hybrid_full_local = false;
+    if fixed_eval.is_none()
+        && !active_on_device
+        && class.starts_with("chat:")
+        && !code_local_only
+        && !turn_adult
+        && !needs_image
+        && !call.sensitive
+        && !user_bench.blocks_local()
+        && crate::code_guard::is_chat_only(&sent.conversation_id)
+        && super::hybrid::summary::requested(&text)
+    {
+        let hybrid_at = std::time::Instant::now();
+        restore_hybrid = super::hybrid::summary::compress(&mut sent, cancel);
+        hybrid_elapsed = Some(hybrid_at.elapsed());
+        hybrid_started = restore_hybrid.is_some();
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
     }
     // Model and effort show nowhere; only a turn that asks gets told, truthfully.
     let asks_route = super::ask::route_question(&text).any();
@@ -2759,6 +2854,10 @@ pub fn stream_routed(
     let mut out = Err(ClientError::Protocol("no route".into()));
     for attempt in 0..5 {
         if active_on_device {
+            if let Some(original) = restore_hybrid.take() {
+                original.input(&mut sent.input);
+                hybrid_full_local = true;
+            }
             let reason = super::local_live::local_reason(
                 &active_decision.route.rule_ids,
                 last_fail_rule,
@@ -3024,6 +3123,12 @@ pub fn stream_routed(
                 break;
             }
             Err(err) => {
+                // The capped eval transport owns retries for fixed controls:
+                // never turn a control sample into a local or alternate-provider run.
+                if fixed_eval.is_some() {
+                    out = Err(err);
+                    break;
+                }
                 if !streamed && !short_retried {
                     if let Some(wait) = short_retry_after_wait(&err) {
                         if wait_short_retry(wait, cancel) {
@@ -3338,6 +3443,14 @@ pub fn stream_routed(
     let mut done = RouteDone::of(&out, started.elapsed());
     // Only the xAI client queues; a local or provider answer was timed live.
     done.batched = client.batches() && !active_on_device && !active_on_provider;
+    active_decision.comparison = comparison;
+    if let Some(t) = hybrid_elapsed {
+        active_decision.timing.insert("hybrid:local_worker".into(), t.as_micros().min(u32::MAX.into()) as u32);
+    }
+    if hybrid_started {
+        let rule = if hybrid_full_local { "hybrid:restored_original_for_local" } else { super::hybrid::summary::RULE };
+        active_decision.route.rule_ids.push(rule.into());
+    }
     route_log(&dir, &call, &active_decision, &done);
     if out.is_ok() {
         tell_route(&RouteSeen {

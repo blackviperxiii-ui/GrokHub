@@ -3,7 +3,7 @@
 //!
 //! GROKHUB_EVAL_API_KEY=... cargo run -p nyx-agent --example live_eval -- \
 //!     --budget-usd 1.00 [--k 3] [--model grok-4.3] [--effort low] \
-//!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|local-first] \
+//!     [--efforts low,medium,high,xhigh] [--only recall] [--routing-arm auto|flagship|fixed|local-first] \
 //!     [--ab prefix_cache] [--mde 10] [--provider grok|openrouter|local] [--suite default|coding|skills|do-anything|orchestrator] \
 //!     [--ablate-skill <skill-name>] [--skill-override <path>] [--out report.md]
 //!
@@ -100,7 +100,7 @@
 //! cargo run --release -p nyx-agent --example live_eval -- --auth signin \
 //!     --budget-usd 5 --deadline-mins 150 --out rt05-armA.md
 //! cargo run --release -p nyx-agent --example live_eval -- --auth signin \
-//!     --model grok-code-fast-1 --budget-usd 5 --deadline-mins 150 --out rt05-armB.md
+//!     --routing-arm fixed --model grok-code-fast-1 --budget-usd 5 --deadline-mins 150 --out rt05-armB.md
 //!
 //! If a run stops early (deadline or sign-in), open the app again and rerun
 //! the same command with `--resume`. The report's Routing section gives
@@ -272,6 +272,11 @@ fn main() {
     let budget = nyx_agent::parse_live_budget(&budget).unwrap_or_else(|e| fail(&e));
     if signin && opts.provider != Provider::Grok {
         fail("--auth signin works with --provider grok only");
+    }
+    if opts.provider != Provider::Grok
+        && matches!(opts.routing_arm, Some(nyx_agent::RoutingArm::AlwaysFlagship | nyx_agent::RoutingArm::Fixed))
+    {
+        fail("fixed and flagship control arms require --provider grok");
     }
     let client: Arc<dyn nyx_agent::ModelClient + Send + Sync> = match opts.provider {
         Provider::Grok if signin => Arc::new(nyx_agent::XaiClient::new(
