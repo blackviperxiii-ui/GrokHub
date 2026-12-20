@@ -67,6 +67,9 @@ pub struct RouteCall<'a> {
     pub effort: Option<&'a str>,
     pub episode: &'a str,
     pub step: u32,
+    /// Stable process-local user-turn epoch from the native run loop.
+    /// Legacy and synthetic callers without an epoch use the text hash.
+    pub turn_id: Option<u64>,
     /// The chat's span session, for VerifyGate lookups.
     pub session: &'a str,
     pub ctx_tokens: u64,
@@ -717,10 +720,22 @@ fn episode_key<'a>(call: &RouteCall<'a>) -> &'a str {
     }
 }
 
+/// Native submissions get one ephemeral identity per run, not per request.
+/// No prompt text, persisted identity, or wall-clock uniqueness is needed.
+pub(crate) fn new_user_turn_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn call_turn(call: &RouteCall<'_>) -> u64 {
+    call.turn_id.unwrap_or_else(|| turn_hash(call.text))
+}
+
 /// The sizing tracker's key for a call: its episode and turn, the same pair
 /// the ladder's step count uses ([`super::sizing`]).
 fn sizing_key(call: &RouteCall<'_>) -> String {
-    format!("{}\u{1f}{}", episode_key(call), turn_hash(call.text))
+    format!("{}\u{1f}{}", episode_key(call), call_turn(call))
 }
 
 /// VerifyGate rejects so far in the episode, and whether its latest check passed.
@@ -822,7 +837,7 @@ fn decide_inspect_inner(
     let rt = offline_estimator();
     let key = episode_key(call);
     let base_row = class_row(call.class);
-    let turn = turn_hash(call.text);
+    let turn = call_turn(call);
     // A typed chat turn reads its own kind: the lane (its band and model
     // needs) and the effort to start at, blended with its nearest labeled
     // turns when the embedding model is on disk. Everything else keeps its class.
@@ -837,6 +852,13 @@ fn decide_inspect_inner(
             prior: super::ask::prior(key),
         };
         let read = super::ask::read(call.text, &cx);
+        // Sensitive text must not be embedded or retained by the learner.
+        // If a late policy signal marks this same turn sensitive, discard
+        // only that pending example; don't discard an earlier clean turn.
+        if call.sensitive {
+            super::knn::forget_turn(key, turn);
+            return read;
+        }
         // A scratch chat's turns blend with the bank but never join it.
         let bank_key = if crate::scratch::is_scratch(call.session) {
             ""
@@ -1009,9 +1031,11 @@ fn decide_inspect_inner(
     let redo = ask.is_some() && (is_correction(call.text) || super::ask::asks_redo(call.text));
     if !retry && ask.is_some() && !key.is_empty() {
         // The bank learns from turns the read started, never the holdout's fixed rung.
-        match &pick {
-            Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
-            _ => super::knn::forget(key),
+        if !call.sensitive {
+            match &pick {
+                Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
+                _ => super::knn::forget(key),
+            }
         }
         // C10: a new turn settles the last one for the learner.
         super::bandit::on_call(config_dir, key, turn, trouble, redo, now_ms);
@@ -2132,11 +2156,14 @@ pub fn route_log(
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
         ladder::finish(key, class, done.ok);
         if class == super::ask::CHAT_CLASS {
-            super::knn::note_done(key, turn_hash(call.text), done.ok, done.cancelled);
-            if !rec.handoffs.is_empty() {
-                super::bandit::note_handoff(key, turn_hash(call.text));
+            let turn = call_turn(call);
+            if !call.sensitive {
+                super::knn::note_done(key, turn, done.ok, done.cancelled);
             }
-            super::bandit::note_call(key, done.ok, done.cancelled, done.usage.cost_in_usd_ticks);
+            if !rec.handoffs.is_empty() {
+                super::bandit::note_handoff(key, turn);
+            }
+            super::bandit::note_call(key, turn, &rec.used, done);
         }
     }
     // This crate's own tests drive fake clients with made-up model ids: only a
@@ -2182,7 +2209,7 @@ pub fn route_log(
         if done.ok {
             super::sizing::note_served(
                 &sizing_key(call),
-                turn_hash(call.text),
+                call_turn(call),
                 done.usage.output_tokens,
                 super::local::is_local(&rec.used.model)
                     || super::providers::is_free_model(&rec.used.model),
@@ -2563,6 +2590,19 @@ pub fn stream_routed(
     sink: &mut dyn FnMut(StreamEvent),
     class: &str,
 ) -> Result<TurnOutput, ClientError> {
+    stream_routed_for_turn(client, req, cancel, sink, class, None)
+}
+
+/// The native turn loop keeps this identity across tool steps, input
+/// rewrapping, compactions, and retries. Other callers use the old hash.
+pub(crate) fn stream_routed_for_turn(
+    client: &dyn ModelClient,
+    req: &ResponsesRequest,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(StreamEvent),
+    class: &str,
+    turn_id: Option<u64>,
+) -> Result<TurnOutput, ClientError> {
     let entered = std::time::Instant::now();
     crate::harness::replay::clear_last();
     let dir = crate::perm::app_config_dir();
@@ -2599,6 +2639,7 @@ pub fn stream_routed(
         model: &req.model,
         effort: req.effort.as_deref(),
         session: &req.conversation_id,
+        turn_id,
         ctx_tokens: crate::compact::estimate_input_tokens(&req.input),
         text: &text,
         needs_image,
@@ -3796,6 +3837,56 @@ mod card_964_tests {
         let _ = decide_retry(&dir, &call, now + 10);
         assert_eq!(peek_step(&ck, t), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitted_turn_ids_survive_wire_changes_and_distinguish_identical_asks() {
+        let dir = crate::harness::test_dir("distinct-router-turn-ids");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let key = "stable-router-turn";
+        let class_key = format!("{key}\u{1f}chat:default");
+        let at = nyx_core::now_ms();
+        let first = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: DEFAULT_CLASS,
+            model: "grok-4.7",
+            session: key,
+            text: "Explain how eclipse shadows form.",
+            turn_id: Some(new_user_turn_id()),
+            ..RouteCall::default()
+        };
+        let first_id = call_turn(&first);
+        let _ = decide(&dir, &first, at);
+        assert_eq!(peek_step(&class_key, first_id), 1);
+
+        // Compaction or a request rewrite changes the observable text,
+        // but the model turn is still the same. An internal retry adds no step.
+        let rebuilt = RouteCall {
+            text: "Rebuilt context for the same ask.",
+            ..first
+        };
+        let _ = decide(&dir, &rebuilt, at + 1);
+        assert_eq!(sizing_key(&rebuilt), sizing_key(&first));
+        assert_eq!(peek_step(&class_key, first_id), 2);
+        let _ = decide_retry(&dir, &rebuilt, at + 2);
+        assert_eq!(peek_step(&class_key, first_id), 2);
+
+        let second = RouteCall {
+            turn_id: Some(new_user_turn_id()),
+            ..first
+        };
+        let second_id = call_turn(&second);
+        assert_ne!(first_id, second_id);
+        assert_ne!(sizing_key(&first), sizing_key(&second));
+        let _ = decide(&dir, &second, at + 3);
+        assert_eq!(peek_step(&class_key, second_id), 1);
+
+        let legacy = RouteCall {
+            turn_id: None,
+            ..first
+        };
+        assert_eq!(call_turn(&legacy), turn_hash(legacy.text));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

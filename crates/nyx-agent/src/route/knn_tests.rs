@@ -789,3 +789,43 @@ fn stale_turn_done_and_peak_recovery_before_step_down() {
     crate::memory_embed::set_test_model(None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_sensitive_route_keeps_the_previous_clean_example_but_does_not_teach() {
+    use crate::route::live::{self, RouteCall, RouteDone};
+
+    crate::memory_embed::set_test_model(Some(toy_model()));
+    let dir = tmp("sensitive-route");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let key = "knn-sensitive-route";
+    let clean = "how does ray tracing work?";
+    let clean_turn = super::ladder::turn_hash(clean);
+    turn(&dir, key, clean, &[3], true);
+
+    let call = RouteCall {
+        class: "chat:default",
+        session: key,
+        text: "why is my docker container exiting with code 137",
+        sensitive: true,
+        ..RouteCall::default()
+    };
+    let decision = live::decide(&dir, &call, 2_000);
+    live::route_log(&dir, &call, &decision, &RouteDone { ok: true, ..RouteDone::default() });
+    assert_eq!(pending_turn(key), Some(clean_turn));
+    assert!(!bank_path(&dir).exists());
+
+    turn(&dir, key, "solve 3x + 7 = 22", &[2], true);
+    assert_eq!(load_bank(&dir, 64).len(), 1);
+
+    let same = RouteCall {
+        class: "chat:default",
+        session: key,
+        text: "solve 3x + 7 = 22",
+        sensitive: true,
+        ..RouteCall::default()
+    };
+    live::decide(&dir, &same, 3_000);
+    assert!(pending_turn(key).is_none());
+    crate::memory_embed::set_test_model(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
