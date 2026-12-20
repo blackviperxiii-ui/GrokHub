@@ -783,6 +783,17 @@ impl DesktopBackend for LiveBackend {
     fn target_at(&mut self, x: i32, y: i32) -> Option<nyx_core::desktop_mcp::ClickTarget> {
         crate::uia::target_at(x, y)
     }
+    #[cfg(target_os = "linux")]
+    fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+        if self.on_bot() {
+            return Err(nyx_core::desktop_mcp::CONTROLS_UNAVAILABLE.into());
+        }
+        crate::screen::atspi_controls()
+    }
+    #[cfg(windows)]
+    fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+        crate::uia::list_controls()
+    }
     fn game_guard(&mut self) -> game_guard::GameGuard {
         // The Bot Desktop is its own screen: nothing there reaches a game.
         if self.on_bot() {

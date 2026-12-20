@@ -544,14 +544,14 @@ pub fn action_defs() -> &'static [ToolDef] {
             name: "click",
             blurb: "Click on the desktop",
             defer: true,
-            schema: || desktop_schema(1),
+            schema: || desktop_schema(2),
             visible: desktop_on,
         },
         ToolDef {
             name: "move",
             blurb: "Move the desktop pointer",
             defer: true,
-            schema: || desktop_schema(2),
+            schema: || desktop_schema(4),
             visible: desktop_on,
         },
     ];
@@ -560,33 +560,47 @@ pub fn action_defs() -> &'static [ToolDef] {
 
 /// Remaining desktop tools (deferred as a group when desktop is on).
 pub fn desktop_tail_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 4] = [
+    static DEFS: [ToolDef; 6] = [
         ToolDef {
             name: "drag",
             blurb: "Drag on the desktop",
             defer: true,
-            schema: || desktop_schema(3),
+            schema: || desktop_schema(5),
             visible: desktop_on,
         },
         ToolDef {
             name: "scroll",
             blurb: "Scroll on the desktop",
             defer: true,
-            schema: || desktop_schema(4),
+            schema: || desktop_schema(6),
             visible: desktop_on,
         },
         ToolDef {
             name: "type",
             blurb: "Type text on the desktop",
             defer: true,
-            schema: || desktop_schema(5),
+            schema: || desktop_schema(7),
             visible: desktop_on,
         },
         ToolDef {
             name: "key",
             blurb: "Press a key on the desktop",
             defer: true,
-            schema: || desktop_schema(6),
+            schema: || desktop_schema(8),
+            visible: desktop_on,
+        },
+        ToolDef {
+            name: "screen_controls",
+            blurb: "List desktop controls by ref",
+            defer: true,
+            schema: || desktop_schema(1),
+            visible: desktop_on,
+        },
+        ToolDef {
+            name: "set_control_text",
+            blurb: "Type into a desktop control ref",
+            defer: true,
+            schema: || desktop_schema(3),
             visible: desktop_on,
         },
     ];

@@ -91,7 +91,9 @@ const CONTROL: &[&str] = &[
 ];
 const DESKTOP: &[&str] = &[
     "screenshot",
+    "screen_controls",
     "click",
+    "set_control_text",
     "move",
     "drag",
     "scroll",

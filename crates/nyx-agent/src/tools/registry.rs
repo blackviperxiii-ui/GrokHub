@@ -34,7 +34,8 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
             Some("image")
         }
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => Some("desktop"),
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => Some("desktop"),
         _ => None,
     }
 }

@@ -170,10 +170,20 @@ pub(crate) fn add_hints<B: DesktopBackend>(
     }
     let at = match tool {
         "click" => args.clone(),
+        "set_control_text" => args.clone(),
         "drag" => json!({ "x": args["to_x"], "y": args["to_y"], "monitor": args["monitor"] }),
         _ => return,
     };
-    args[hx::TARGET_HINT] = click_hint(server, &at);
+    let hint = click_hint(server, &at);
+    if tool == "set_control_text" {
+        if let Some(label) = hint.get("label").and_then(Value::as_str) {
+            args["label"] = Value::String(label.to_string());
+        }
+        if let Some(role) = hint.get("role").and_then(Value::as_str) {
+            args["role"] = Value::String(role.to_string());
+        }
+    }
+    args[hx::TARGET_HINT] = hint;
 }
 
 /// A trash move with a path on a drive that has no Recycle Bin.
@@ -593,6 +603,26 @@ mod tests {
             self.windows.active = format!("x {got}");
             Ok(got)
         }
+        fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+            Ok(self
+                .controls
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, (x, y, w, h, label, role))| nyx_core::desktop_mcp::ScreenControl {
+                        id: format!("0/{i}"),
+                        role: (*role).into(),
+                        label: (*label).into(),
+                        x: *x,
+                        y: *y,
+                        w: *w,
+                        h: *h,
+                        actions: vec!["click".into()],
+                        password: false,
+                    },
+                )
+                .collect())
+        }
         fn list_windows(&mut self) -> Result<DesktopWindows, String> {
             Ok(self.windows.clone())
         }
@@ -1003,6 +1033,45 @@ mod tests {
 
     fn at(x: i32, y: i32) -> String {
         rpc("click", json!({ "x": x, "y": y }))
+    }
+
+    #[test]
+    fn a_ref_click_on_send_is_classed_from_the_snapshot_label() {
+        let dir = crate::test_root("desk-ref-send");
+        turn(&dir, "full");
+        let mut s = shop();
+        let shot = handle_desk_line(&mut s, &rpc("screenshot", json!({})), ON, &dir, &mut || {
+            false
+        });
+        assert!(reply_result(shot.reply.as_deref().unwrap()).0);
+        let listed = handle_desk_line(
+            &mut s,
+            &rpc("screen_controls", json!({})),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        assert!(
+            reply_text(&listed).contains("0/1"),
+            "{}",
+            reply_text(&listed)
+        );
+        let out = handle_desk_line(
+            &mut s,
+            &rpc("click", json!({ "ref": "0/1" })),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        assert_eq!(reply_text(&out), "clicked");
+        let last = spans(&dir)
+            .into_iter()
+            .rev()
+            .find(|s| s.tool == "click")
+            .unwrap();
+        assert_eq!(last.target_rule, "send:Send");
+        assert_eq!(s.backend_mut().clicks, 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
