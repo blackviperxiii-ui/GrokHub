@@ -1,0 +1,1 @@
+- Download models: one progress bar and Cancel during any download, on the active row, the lineup card, or a queue card when neither shows it; Hugging Face search waits for a typed name and says when nothing matches.
