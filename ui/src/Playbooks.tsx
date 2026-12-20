@@ -44,6 +44,7 @@ export function Playbooks() {
   const [confirmReset, setConfirmReset] = useState<PlaybookRow | null>(null);
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const editorRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const discardRef = useRef<HTMLDivElement>(null);
@@ -97,6 +98,8 @@ export function Playbooks() {
   }
 
   async function runDuplicate(row: PlaybookRow) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const [id, next] = await duplicatePlaybook(row.id);
@@ -107,6 +110,7 @@ export function Playbooks() {
     } catch (err) {
       fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -135,7 +139,8 @@ export function Playbooks() {
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!draft || busy) return;
+    if (!draft || busy || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const [name, next] = await savePlaybook(draft.text);
@@ -147,11 +152,14 @@ export function Playbooks() {
       // The editor stays open with the reason.
       setError(String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function reset(row: PlaybookRow) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setConfirmReset(null);
     try {
@@ -164,6 +172,7 @@ export function Playbooks() {
     } catch (err) {
       fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }

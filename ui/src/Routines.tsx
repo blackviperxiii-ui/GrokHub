@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   allowRoutine,
   applyRoutineFix,
@@ -32,7 +32,9 @@ function isUnsupportedError(err: unknown): boolean {
   return /unknown command|not supported|not available|paired browser|not served/i.test(errorText(err));
 }
 
-type Asking = { name: string; act: "allow" | "undo" | "fix" | "dismiss" };
+type Asking =
+  | { name: string; act: "undo" | "fix" | "dismiss" }
+  | { name: string; act: "allow"; hash: string; changeDetails: string[] };
 
 export function consentLine(row: RoutineRow): string | null {
   const changes = row.changes.join(", ");
@@ -72,16 +74,21 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
   const [asking, setAsking] = useState<Asking | null>(null);
   const [results, setResults] = useState<Record<string, string>>({});
   const [now, setNow] = useState(() => Date.now());
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
 
   const load = useCallback(() => {
+    const seq = ++seqRef.current;
     listRoutines().then(
       (next) => {
+        if (seq !== seqRef.current) return;
         setHidden(false);
         setLoadError(null);
         setRows(next);
         setNow(Date.now());
       },
       (err) => {
+        if (seq !== seqRef.current) return;
         if (isUnsupportedError(err)) setHidden(true);
         else setLoadError(errorText(err));
       },
@@ -97,10 +104,12 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
     let live = true;
     const stop = startPoll(
       () => {
+        if (busyRef.current) return;
+        const seq = seqRef.current;
         setNow(Date.now());
         void listRoutines().then(
           (next) => {
-            if (live) setRows(next);
+            if (live && !busyRef.current && seq === seqRef.current) setRows(next);
           },
           () => {},
         );
@@ -126,6 +135,9 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
   }
 
   async function act(name: string, work: () => Promise<RoutineRow[]>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    seqRef.current += 1;
     setBusy(name);
     setAsking(null);
     try {
@@ -139,12 +151,16 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
       // the next Allow shows what it does now.
       await listRoutines().then(setRows, () => {});
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   }
 
   /** Undo or Apply fix: a status line, then the list again. */
   async function change(name: string, work: () => Promise<string>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    seqRef.current += 1;
     setBusy(name);
     setAsking(null);
     try {
@@ -162,11 +178,15 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
     } catch (err) {
       setRowNote(name, errorText(err));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   }
 
   async function run(name: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    seqRef.current += 1;
     setBusy(name);
     // The list loads again after the run: an open Allow mustn't change under the person.
     setAsking(null);
@@ -175,6 +195,7 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
       setResults((cur) => ({ ...cur, [name]: got.error || got.text }));
     } catch (err) {
       setResults((cur) => ({ ...cur, [name]: errorText(err) }));
+      busyRef.current = false;
       setBusy(null);
       return;
     }
@@ -185,12 +206,13 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
     } catch (err) {
       setRowNote(name, errorText(err));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   }
 
   function ask(e: MouseEvent, next: Asking) {
-    if (!pointer(e) || busy !== null) return;
+    if (!pointer(e) || busy !== null || busyRef.current) return;
     setAsking(next);
   }
 
@@ -295,15 +317,15 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                   onCancel={() => setAsking(null)}
                 />
               )}
-              {isAsking === "allow" && row.hash && (
+              {isAsking === "allow" && asking?.act === "allow" && (
                 <>
-                  <pre className="card-detail">{row.changeDetails.join("\n")}</pre>
+                  <pre className="card-detail">{asking.changeDetails.join("\n")}</pre>
                   <ConfirmRow
                     question={`Allow ${row.name} to change things?`}
                     detail="The steps above will run on their own, as shown. Editing the routine takes this back."
                     action="Allow"
                     busy={busy !== null}
-                    onConfirm={() => void act(row.name, () => allowRoutine(row.name, row.hash ?? ""))}
+                    onConfirm={() => void act(row.name, () => allowRoutine(row.name, asking.hash))}
                     onCancel={() => setAsking(null)}
                   />
                 </>
@@ -348,8 +370,16 @@ export function Routines({ active = true }: { active?: boolean } = {}) {
                     <button
                       type="button"
                       className="quiet"
-                      disabled={busy !== null}
-                      onClick={(e) => ask(e, { name: row.name, act: "allow" })}
+                      disabled={busy !== null || !row.hash}
+                      onClick={(e) => {
+                        if (!row.hash) return;
+                        ask(e, {
+                          name: row.name,
+                          act: "allow",
+                          hash: row.hash,
+                          changeDetails: [...row.changeDetails],
+                        });
+                      }}
                     >
                       Allow changes…
                     </button>

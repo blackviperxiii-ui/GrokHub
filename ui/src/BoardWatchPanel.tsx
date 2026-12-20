@@ -200,8 +200,8 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
       const rows = await boardWatchBoards(draft.provider, query);
       setBoards(rows);
       const first = rows[0];
-      if (first && !draft.boardId) {
-        setDraft({ ...draft, boardId: first.id });
+      if (first) {
+        setDraft((cur) => (cur && !cur.boardId && cur.provider === draft.provider ? { ...cur, boardId: first.id } : cur));
       }
     } catch (err) {
       setError(errorText(err));
@@ -282,9 +282,11 @@ export function BoardWatchPanel({ refresh = 0 }: Props) {
                   onChange={(event) => {
                     const provider = event.target.value;
                     const fields = assigneeFields(provider, "Assigned", "select");
+                    setBoards([]);
                     setDraft({
                       ...draft,
                       provider,
+                      boardId: "",
                       assigneeProperty: fields.assigneeProperty,
                       assigneeKind: fields.assigneeKind,
                     });

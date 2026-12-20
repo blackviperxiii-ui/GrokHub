@@ -46,8 +46,15 @@ export function CardChat({
   onPage: (page: BoardPage) => void;
   onError: (err: unknown) => void;
 }) {
+  const own = ownChat(card);
+  const [prevOwn, setPrevOwn] = useState(own);
   const [started, setStarted] = useState<string | null>(null);
-  const chat = ownChat(card) ?? started;
+  if (prevOwn !== own) {
+    setPrevOwn(own);
+    if (prevOwn !== null && own === null) setStarted(null);
+  }
+  const chat = own ?? started;
+  const [prevChat, setPrevChat] = useState(chat);
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [live, setLive] = useState("");
   const [sending, setSending] = useState(false);
@@ -55,8 +62,20 @@ export function CardChat({
   const [localDraft, setLocalDraft] = useState("");
   const draft = controlledDraft !== undefined ? controlledDraft : localDraft;
   const setDraft = onDraftChange ?? setLocalDraft;
+  const draftRef = useRef(draft);
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
   /** What you just said, until the saved chat has it. */
   const [said, setSaid] = useState<string | null>(null);
+  if (prevChat !== chat) {
+    setPrevChat(chat);
+    if (prevChat !== null) {
+      setLines([]);
+      setLive("");
+      setSaid(null);
+    }
+  }
   const [reload, setReload] = useState(0);
   const running = sending || card.running;
 
@@ -81,7 +100,7 @@ export function CardChat({
     let unlisten: (() => void) | undefined;
     const fold = { text: "", mark: 0, afterTool: false };
     void onChatEvent(({ conversationId, event }) => {
-      if (conversationId !== chat) return;
+      if (gone || conversationId !== chat) return;
       if (event.kind === "text") {
         if (fold.afterTool) {
           fold.mark = fold.text.length;
@@ -123,11 +142,11 @@ export function CardChat({
       const nextSaid = await workboardSay(card.id, text, newConversationId());
       setStarted(nextSaid.conversationId);
       onPage(nextSaid.page);
-      setDraft("");
+      if (draftRef.current === savedDraft) setDraft("");
       setSaid(text || "Work on it");
       await sendChat(nextSaid.conversationId, nextSaid.message);
     } catch (err) {
-      setDraft(savedDraft);
+      if (draftRef.current === "" || draftRef.current === savedDraft) setDraft(savedDraft);
       onError(err);
     } finally {
       sendingRef.current = false;

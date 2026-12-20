@@ -245,6 +245,7 @@ export function TodoPlan({
   const [note, setNote] = useState<string | null>(null);
   const [busyWorkers, setBusyWorkers] = useState<ReadonlySet<string>>(() => new Set());
   const inFlight = useRef(new Set<string>());
+  const toggleSeqRef = useRef(new Map<string, number>());
   const [shownChat, setShownChat] = useState(conversationId);
   const chatRef = useRef(conversationId);
   const { rows, done, total, allDone } = summarizeTodos(todos);
@@ -286,9 +287,21 @@ export function TodoPlan({
       return;
     }
     if (!conversationId || typeof sessionToggleTodo !== "function") return;
-    void sessionToggleTodo(conversationId, index, nextDone).then(
-      (next) => onTodos?.(next),
-      (err) => onError?.(errorText(err)),
+    const chat = conversationId;
+    const key = `${chat}:todo:${index}`;
+    const nextSeq = (toggleSeqRef.current.get(key) ?? 0) + 1;
+    toggleSeqRef.current.set(key, nextSeq);
+    void sessionToggleTodo(chat, index, nextDone).then(
+      (next) => {
+        if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          onTodos?.(next);
+        }
+      },
+      (err) => {
+        if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          onError?.(errorText(err));
+        }
+      },
     );
   };
 

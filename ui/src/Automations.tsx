@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   addAutomation,
   addSuggestedAutomation,
@@ -132,6 +132,11 @@ export function Automations({
   const [submitting, setSubmitting] = useState(false);
   /** Row id whose Save, Pause/Resume or Remove is in flight. */
   const [pending, setPending] = useState<string | null>(null);
+  const pendingRef = useRef(false);
+  const submittingRef = useRef(false);
+  const addingRef = useRef(false);
+  const runningRef = useRef(false);
+  const keepBusyRef = useRef(false);
 
   function reloadAutomations() {
     setNote(null);
@@ -231,9 +236,10 @@ export function Automations({
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
-    if (!editing || pending !== null) return;
+    if (!editing || pending !== null || pendingRef.current) return;
     const text = editing.text.trim();
     if (!text) return;
+    pendingRef.current = true;
     setPending(editing.id);
     try {
       setRows(await editAutomation(editing.id, text));
@@ -242,12 +248,14 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      pendingRef.current = false;
       setPending(null);
     }
   }
 
   async function act(id: string, step: () => Promise<AutomationRow[]>) {
-    if (pending !== null) return;
+    if (pending !== null || pendingRef.current) return;
+    pendingRef.current = true;
     setPending(id);
     try {
       setRows(await step());
@@ -255,6 +263,7 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      pendingRef.current = false;
       setPending(null);
     }
   }
@@ -262,7 +271,8 @@ export function Automations({
   async function add(event: FormEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || submitting) return;
+    if (!text || submitting || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       setRows(await addAutomation(text));
@@ -271,11 +281,14 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
   async function addTile(seed: string) {
+    if (addingRef.current) return;
+    addingRef.current = true;
     setAdding(seed);
     try {
       setRows(await addSuggestedAutomation(seed));
@@ -283,6 +296,7 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      addingRef.current = false;
       setAdding(null);
     }
   }
@@ -296,6 +310,8 @@ export function Automations({
   }
 
   async function saveBlueprint(tile: Blueprint) {
+    if (addingRef.current) return;
+    addingRef.current = true;
     setAdding(tile.id);
     try {
       const values: Record<string, string> = {};
@@ -308,11 +324,14 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      addingRef.current = false;
       setAdding(null);
     }
   }
 
   async function run(id: string) {
+    if (runningRef.current) return;
+    runningRef.current = true;
     const name = rows?.find((row) => row.id === id)?.name ?? "Automation";
     setRunning(id);
     onStarted?.(id, name);
@@ -324,6 +343,7 @@ export function Automations({
       const text = errorText(err);
       setResults((now) => ({ ...now, [id]: text }));
       onFinished?.({ id, name, ok: false, text });
+      runningRef.current = false;
       setRunning(null);
       return;
     }
@@ -333,11 +353,14 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      runningRef.current = false;
       setRunning(null);
     }
   }
 
   async function flipKeepRunning(next: boolean) {
+    if (keepBusyRef.current) return;
+    keepBusyRef.current = true;
     setKeepBusy(true);
     try {
       setKeepRunning(await setAutomationsService(next));
@@ -345,6 +368,7 @@ export function Automations({
     } catch (err) {
       setNote(errorText(err));
     } finally {
+      keepBusyRef.current = false;
       setKeepBusy(false);
     }
   }
