@@ -340,7 +340,11 @@ impl LspClient {
                                     .and_then(Value::as_array)
                                     .cloned()
                                     .unwrap_or_default();
-                                let mut inner = strong.state.inner.lock().unwrap();
+                                let mut inner = strong
+                                    .state
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
                                 inner
                                     .diagnostics
                                     .insert(canonical_uri_key(uri), (Instant::now(), diags));
@@ -350,13 +354,21 @@ impl LspClient {
                         continue;
                     }
                     if let Some(id) = msg.get("id").and_then(Value::as_i64) {
-                        let mut inner = strong.state.inner.lock().unwrap();
+                        let mut inner = strong
+                            .state
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         inner.responses.insert(id, msg);
                         strong.state.cv.notify_all();
                     }
                 }
                 if let Some(strong) = weak.upgrade() {
-                    let mut inner = strong.state.inner.lock().unwrap();
+                    let mut inner = strong
+                        .state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     inner.closed = true;
                     strong.state.cv.notify_all();
                 }
@@ -984,7 +996,11 @@ pub(crate) fn run_with_resolver(
                 let deadline = Instant::now() + wait;
                 loop {
                     {
-                        let inner = client.state.inner.lock().unwrap();
+                        let inner = client
+                            .state
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if let Some((published_at, published)) = inner.diagnostics.get(&uri_key) {
                             if !published.is_empty()
                                 || (warm && published_at.elapsed() >= EMPTY_PUBLISH_SETTLE)
