@@ -224,7 +224,7 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
 /// so the turn settles at the trouble quality and the similar-turn bank
 /// learns that it needed more.
 #[test]
-fn a_step_a_self_check_sent_back_marks_the_turn_as_trouble() {
+fn a_self_check_can_step_up_without_teaching_the_original_arm() {
     let dir = crate::harness::test_dir("bandit-low-check");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
@@ -244,9 +244,11 @@ fn a_step_a_self_check_sent_back_marks_the_turn_as_trouble() {
         (first.route.effort.as_deref(), step.route.effort.as_deref()),
         (Some("medium"), Some("high"))
     );
+    assert!(step.route.rule_ids.iter().any(|rule| rule == "E4"));
     turn(&dir, &chat(ep, "thanks, what about shadows?"), 2_000, 0);
-    let qs: Vec<f64> = read_log(&dir).iter().map(|l| l.q).collect();
-    assert_eq!(qs, [Q_TROUBLE]);
+    // There was real trouble, but the final result came from a different
+    // effort arm. The original medium arm must not learn that result.
+    assert!(read_log(&dir).is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
