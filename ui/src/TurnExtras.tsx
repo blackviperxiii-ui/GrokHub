@@ -3,12 +3,12 @@ import type { ChatEvent } from "./api";
 
 type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
 type RecapEvent = Extract<ChatEvent, { kind: "recap" }>;
-type EvidenceEvent = Extract<ChatEvent, { kind: "evidence" }>;
 
-/** A `report_findings` card (Order 733): what the run found, with a pill
- * per fix. A pill puts its fix in the composer — nothing runs until it is
- * sent, so approvals still apply. Dismiss sets the card aside, as the
- * cabin's ghost pill does. */
+/** A `report_findings` card (Order 733): what the run found, with a
+ * toggle per fix. Run selected puts the chosen prompts in the composer
+ * in card order. Do all uses `event.doAll` when that batch exists,
+ * otherwise every fix prompt. Nothing runs until the composer is sent,
+ * so approvals still apply. Dismiss sets the card aside. */
 export function FindingsCard({
   event,
   onFix,
@@ -18,7 +18,19 @@ export function FindingsCard({
   onFix: (text: string) => void;
 }) {
   const [dismissed, setDismissed] = useState(false);
+  const [selected, setSelected] = useState<ReadonlySet<number>>(() => new Set());
   if (dismissed) return null;
+  const selectedPrompts = event.fixes.flatMap((fix, i) => (selected.has(i) ? [fix.prompt] : []));
+  const doAllPrompts =
+    event.doAll && event.doAll.length > 0 ? event.doAll : event.fixes.map((fix) => fix.prompt);
+  const toggle = (index: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
   return (
     <div className="card turn-extra findings" role="group" aria-label="Findings from this run">
       <div className="card-title">Findings from this run</div>
@@ -31,21 +43,32 @@ export function FindingsCard({
         ))}
       </ul>
       <div className="fix-pills">
-        {event.doAll && (
-          <button type="button" className="chip fix-pill" onClick={() => onFix(event.doAll!.join("\n"))}>
+        {doAllPrompts.length > 0 && (
+          <button type="button" className="chip fix-pill" onClick={() => onFix(doAllPrompts.join("\n"))}>
             Do all
           </button>
         )}
-        {event.fixes.map((fix) => (
+        {event.fixes.map((fix, i) => (
           <button
-            key={fix.label}
+            key={`${i}:${fix.label}`}
             type="button"
             className="chip fix-pill"
-            onClick={() => onFix(fix.prompt)}
+            aria-pressed={selected.has(i)}
+            onClick={() => toggle(i)}
           >
             {fix.label}
           </button>
         ))}
+        {event.fixes.length > 0 && (
+          <button
+            type="button"
+            className="primary"
+            disabled={selectedPrompts.length === 0}
+            onClick={() => onFix(selectedPrompts.join("\n"))}
+          >
+            Run selected ({selectedPrompts.length})
+          </button>
+        )}
         <button type="button" className="chip fix-pill quiet" onClick={() => setDismissed(true)}>
           Dismiss
         </button>
@@ -123,55 +146,6 @@ export function RecapCard({ event }: { event: RecapEvent }) {
             </ul>
           )}
         </>
-      )}
-    </div>
-  );
-}
-
-function EvidenceSection({ title, lines }: { title: string; lines: string[] }) {
-  if (lines.length === 0) return null;
-  return (
-    <div className="evidence-section">
-      <div className="evidence-title">{title}</div>
-      <ul>
-        {lines.map((line, i) => (
-          <li key={i}>{line}</li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-/** The evidence receipt under a finished turn (Order 733): a compact proof
- * of what the harness recorded. Closed by default, like the cabin's. */
-export function EvidenceCard({ event }: { event: EvidenceEvent }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="card turn-extra evidence" role="group" aria-label="Evidence">
-      <button
-        type="button"
-        className="evidence-head"
-        aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
-      >
-        <span className="card-title">{event.summary}</span>
-        <span className="evidence-toggle" aria-hidden="true">
-          {open ? "▾" : "▸"}
-        </span>
-      </button>
-      {open && (
-        <div className="evidence-body">
-          <EvidenceSection title="Goal" lines={[event.goal, event.goalDetail].filter(Boolean)} />
-          <EvidenceSection title="Plan status" lines={event.plan} />
-          <EvidenceSection title="Actions" lines={event.actions} />
-          <EvidenceSection title="Checks" lines={event.checks} />
-          <EvidenceSection title="Changes" lines={event.changes} />
-          <EvidenceSection title="Confidence" lines={[event.confidence]} />
-          <EvidenceSection title="Recovery" lines={[event.recovery]} />
-          {event.toolRanNotVerified && (
-            <p className="evidence-note">A successful tool is not proof the goal succeeded.</p>
-          )}
-        </div>
       )}
     </div>
   );

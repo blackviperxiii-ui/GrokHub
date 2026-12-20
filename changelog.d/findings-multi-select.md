@@ -1,0 +1,1 @@
+- Findings cards let you select several fixes and run them together.

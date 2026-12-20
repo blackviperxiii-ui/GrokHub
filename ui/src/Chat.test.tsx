@@ -566,6 +566,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await userEvent.click(screen.getByRole("button", { name: "Fix port 53 conflict" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
       "Fix port 53 conflict: Stop the other service",
     );
@@ -586,6 +587,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     await userEvent.type(screen.getByLabelText("Message"), " and @file:mine.txt{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1]).toEqual([id, `${prompt} and @file:mine.txt`, undefined, [], [prompt]]);
@@ -829,6 +831,26 @@ describe("Chat", () => {
     expect(bubble?.textContent).toBe("Fixed it.");
     await userEvent.click(screen.getByRole("button", { name: "Show details" }));
     expect(screen.getByText("read_file")).toBeVisible();
+  });
+
+  it("a finished turn does not show an Evidence strip", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("do the work");
+    emit(id, { kind: "text", text: "Fixed it." });
+    emit(id, {
+      kind: "recap",
+      body: "Fixed it.",
+      lines: [{ status: "done", text: "Read the file" }],
+      needsYou: [],
+      undo: [],
+      steps: [{ title: "read_file", failed: false }],
+    });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByText("1 of 1 done")).toBeVisible();
+    expect(screen.queryByText(/Evidence · Turn/)).toBeNull();
+    expect(screen.queryByRole("group", { name: "Evidence" })).toBeNull();
   });
 
   it("thinking streams into one thought above the reply, and a tool between starts another", () => {
@@ -3544,6 +3566,7 @@ describe("Chat steering", () => {
     const id = api.sendChat.mock.calls[0][0];
     emit(id, { kind: "findings", items: [{ severity: "high", text: "Stale config" }], fixes: [{ label: "Fix the config", prompt }], doAll: null });
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     await userEvent.type(screen.getByLabelText("Message"), "{Enter}");
     await waitFor(() =>
       expect(api.sideChat).toHaveBeenCalledWith(id, `${id}~side-1`, prompt, "scan it", "", [prompt]),

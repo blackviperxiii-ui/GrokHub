@@ -1,0 +1,1 @@
+- Chat turns no longer show an Evidence receipt strip.

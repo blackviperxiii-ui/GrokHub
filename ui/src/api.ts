@@ -260,7 +260,7 @@ export type ChatEvent =
         toolResult: unknown;
       };
     }
-  /** A report_findings card: one pill per fix; a pill fills the composer. */
+  /** A report_findings card: one toggle per fix; Run selected fills the composer. */
   | {
       kind: "findings";
       items: { severity: string; text: string }[];
@@ -281,20 +281,6 @@ export type ChatEvent =
    * answered; the chat shows the badge on the first reply and when it changes.
    * Before Done; never saved. */
   | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
-  /** The evidence receipt for the turn that just ended. */
-  | {
-      kind: "evidence";
-      summary: string;
-      goal: string;
-      goalDetail: string;
-      plan: string[];
-      actions: string[];
-      checks: string[];
-      changes: string[];
-      confidence: string;
-      recovery: string;
-      toolRanNotVerified: boolean;
-    }
   /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
   | {
       kind: "unverified";
