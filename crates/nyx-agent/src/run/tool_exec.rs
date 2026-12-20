@@ -738,6 +738,12 @@ pub(crate) fn push_output(
 ) {
     // E1 on a failure, and the A4 stage signals: the next routed step reads them.
     crate::route::ladder::note_tool_run(&call.name, &call.arguments, output.failed);
+    crate::session_tools::note_tool_on_active_step(
+        conversation_id,
+        &call.name,
+        output.failed,
+        &output.text,
+    );
     push_result(history, conversation_id, call, output);
 }
 

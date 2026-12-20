@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { steerTask, stopTask, type TodoWire } from "../../api";
 import { RailProvider } from "../rail/RailContext";
-import { DONE_EXIT_MS, RailTodoPlan, TodoPlan, workOrderPhase } from "./TodoPlan";
+import { latchRailCompact, RailTodoPlan, TodoPlan, workOrderPhase } from "./TodoPlan";
 
 vi.mock("../../api", () => ({
   sessionToggleTodo: vi.fn(),
@@ -104,8 +104,9 @@ describe("TodoPlan", () => {
     expect(screen.getByRole("checkbox", { name: "Inspect codebase" })).toBeVisible();
   });
 
-  it("auto-exits the Chat rail 3 seconds after all non-cancelled steps complete", () => {
+  it("keeps a completed plan on the Chat rail until Mark done", () => {
     const doneTodos = TODOS.map((t) => ({ ...t, status: "completed" }));
+    const onCommentPlan = vi.fn();
     const { rerender } = render(
       <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
         <RailTodoPlan todos={TODOS} conversationId="c1" />
@@ -115,20 +116,53 @@ describe("TodoPlan", () => {
 
     rerender(
       <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
-        <RailTodoPlan todos={doneTodos} conversationId="c1" />
+        <RailTodoPlan todos={doneTodos} conversationId="c1" onCommentPlan={onCommentPlan} />
       </RailProvider>,
     );
     expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
-
     act(() => {
-      vi.advanceTimersByTime(DONE_EXIT_MS - 100);
+      vi.advanceTimersByTime(10_000);
     });
     expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
-
-    act(() => {
-      vi.advanceTimersByTime(150);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    expect(onCommentPlan).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
     expect(screen.queryByRole("region", { name: "Agent plan" })).toBeNull();
+  });
+
+  it("opens a task detail window with Close and Comment", () => {
+    const onComment = vi.fn();
+    render(<TodoPlan todos={TODOS} surface="pill" onComment={onComment} />);
+    fireEvent.click(screen.getByRole("button", { name: /Wire TodoPlan component/ }));
+    const dialog = screen.getByRole("dialog", { name: "Details for Wire TodoPlan component" });
+    expect(within(dialog).getByText("ui/src/features/todos")).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Comment" }));
+    expect(onComment).toHaveBeenCalledWith(TODOS[1]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Details for Wire TodoPlan component" })).toBeNull();
+  });
+
+  it("latches rail compact with hysteresis so small height changes do not flip the plan", () => {
+    expect(latchRailCompact(false, 150, 120, 168)).toBe(false);
+    expect(latchRailCompact(false, 110, 120, 168)).toBe(true);
+    expect(latchRailCompact(true, 150, 120, 168)).toBe(true);
+    expect(latchRailCompact(true, 180, 120, 168)).toBe(false);
+  });
+
+  it("keeps the rail plan up when the rail height changes", () => {
+    const { rerender } = render(
+      <RailProvider className="chat-side" bounds={{ width: 320, height: 800 }}>
+        <RailTodoPlan todos={TODOS} conversationId="c1" />
+      </RailProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
+    rerender(
+      <RailProvider className="chat-side" bounds={{ width: 320, height: 420 }}>
+        <RailTodoPlan todos={TODOS} conversationId="c1" />
+      </RailProvider>,
+    );
+    expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Wire TodoPlan component" })).toBeVisible();
   });
 
   it("AC-1: one Plan card shows three work-order rows through queued → working → checking → done", () => {
@@ -187,26 +221,22 @@ describe("TodoPlan", () => {
       const plan = orders("done").map((t, i) => (i === 1 ? { ...t, status: bad } : t));
       const { unmount } = render(rail(plan));
       act(() => {
-        vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+        vi.advanceTimersByTime(10_000);
       });
       expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
       unmount();
     }
   });
 
-  it("keeps a done plan up while a row is open, then exits once it closes", () => {
+  it("keeps a done plan up while a row is open", () => {
     render(rail(orders("done")));
     fireEvent.click(screen.getByRole("button", { name: "Show details for Work order 1" }));
     act(() => {
-      vi.advanceTimersByTime(DONE_EXIT_MS * 2);
+      vi.advanceTimersByTime(10_000);
     });
     expect(screen.getByTestId("plan-detail-wo-1")).toBeVisible();
-
-    fireEvent.click(screen.getByRole("button", { name: "Hide details for Work order 1" }));
-    act(() => {
-      vi.advanceTimersByTime(DONE_EXIT_MS + 50);
-    });
-    expect(screen.queryByRole("region", { name: "Agent plan" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Details for Work order 1" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Agent plan" })).toBeVisible();
   });
 
   it("closes Steer when the helper finishes, and on Escape or Cancel", () => {
