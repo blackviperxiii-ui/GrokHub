@@ -260,7 +260,7 @@ export type ChatEvent =
         toolResult: unknown;
       };
     }
-  /** A report_findings card: one pill per fix; a pill fills the composer. */
+  /** A report_findings card: one toggle per fix; Run selected fills the composer. */
   | {
       kind: "findings";
       items: { severity: string; text: string }[];

@@ -566,6 +566,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await userEvent.click(screen.getByRole("button", { name: "Fix port 53 conflict" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
       "Fix port 53 conflict: Stop the other service",
     );
@@ -586,6 +587,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     await userEvent.type(screen.getByLabelText("Message"), " and @file:mine.txt{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1]).toEqual([id, `${prompt} and @file:mine.txt`, undefined, [], [prompt]]);
@@ -3544,6 +3546,7 @@ describe("Chat steering", () => {
     const id = api.sendChat.mock.calls[0][0];
     emit(id, { kind: "findings", items: [{ severity: "high", text: "Stale config" }], fixes: [{ label: "Fix the config", prompt }], doAll: null });
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
     await userEvent.type(screen.getByLabelText("Message"), "{Enter}");
     await waitFor(() =>
       expect(api.sideChat).toHaveBeenCalledWith(id, `${id}~side-1`, prompt, "scan it", "", [prompt]),
