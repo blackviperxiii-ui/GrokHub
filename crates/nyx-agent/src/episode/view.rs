@@ -292,8 +292,47 @@ mod tests {
 
     fn step(n: u32) -> String {
         format!(
-            r#"#{n} goal="open the settings" tool=click decision=allow ui_changed=true result="ok""#
+            r#"#{n} goal="open the settings" tool=click decision=allow outcome=ok ui_changed=true obs=o{n} result="ok""#
         )
+    }
+
+    #[test]
+    fn step_line_shows_outcome_ui_changed_and_observation_id() {
+        let shape = crate::episode::StepShape {
+            goal_step: "open the settings".into(),
+            tool: "click".into(),
+            decision: "allow".into(),
+            ui_changed: Some(true),
+            observation_id: "o9".into(),
+            result: "ok".into(),
+        };
+        let line = shape.line(1);
+        assert_eq!(
+            line,
+            r#"#1 goal="open the settings" tool=click decision=allow outcome=ok ui_changed=true obs=o9 result="ok""#
+        );
+        let failed = crate::episode::StepShape {
+            goal_step: "open the settings".into(),
+            tool: "click".into(),
+            decision: "allow".into(),
+            ui_changed: Some(false),
+            observation_id: "abcd1234ef00".into(),
+            result: "failed: no target".into(),
+        };
+        assert!(failed.line(2).contains("outcome=failed"));
+        assert!(failed.line(2).contains("ui_changed=false"));
+        assert!(failed.line(2).contains("obs=abcd1234ef00"));
+        assert_eq!(
+            crate::episode::observation_id_from(
+                r#"{"observation_id":"obs-7","image_w":10}"#,
+                "ffffffffffffffff"
+            ),
+            "obs-7"
+        );
+        assert_eq!(
+            crate::episode::observation_id_from("windows: Settings", "abcdef1234567890"),
+            "abcdef123456"
+        );
     }
 
     #[test]
