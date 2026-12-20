@@ -4410,7 +4410,9 @@ pub fn tick_idle_unload() {
 
 /// A bounded helper may borrow an already-warm chat child. The lease is
 /// acquired under the slot lock so a normal unload cannot race its request.
-pub(crate) fn try_hybrid_background() -> Option<Busy> {
+pub(crate) fn try_hybrid_background(
+    admits: impl FnOnce(&Arc<AtomicUsize>) -> bool,
+) -> Option<Busy> {
     let ready = || {
         super::local::toggle_on()
             && !quiet_hours()
@@ -4431,7 +4433,12 @@ pub(crate) fn try_hybrid_background() -> Option<Busy> {
     let side = slot.as_ref()?;
     // A live router parent does not prove its chat child is resident;
     // an optional summary must not cause a child load or eviction.
-    (ready() && !side.routed && side.alive() && !idle_would_unload(side)).then(|| side.busy())
+    (ready()
+        && !side.routed
+        && side.alive()
+        && !idle_would_unload(side)
+        && admits(&side.in_flight))
+    .then(|| side.busy())
 }
 
 /// A warm server nothing is using, for a one-word side question: its URL,

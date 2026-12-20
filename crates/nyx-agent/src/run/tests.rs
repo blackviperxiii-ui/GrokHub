@@ -14043,3 +14043,66 @@ fn natural_hybrid_chat_sends_one_reduced_cloud_request_or_the_unmodified_ask() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A scripted answer oracle, not a real provider: it checks each cloud wire
+/// request for the evidence needed to solve the same case in both modes.
+#[test]
+fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
+    let source = |marker: &str, fact: &str, detail: &str| {
+        (0..16)
+            .map(|i| {
+                let evidence = match i {
+                    0 => "Trial total: 120 observations",
+                    7 => fact,
+                    12 => detail,
+                    _ => "Ordinary notes used to contextualize the report",
+                };
+                format!("{marker} row {i}: {evidence}. {}", "The review used the same sampling plan. ".repeat(4))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let a = source("alpha", "Net gain was 21 units", "No change to the follow-up window");
+    let b = source("beta", "Net gain was 34 units", "Follow-up window was doubled");
+    let ask = format!("Compare these sources:\nSource A:\n{a}\n\nSource B:\n{b}");
+    for (mode, steps, reduced) in [
+        ("hybrid", vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")], true),
+        ("cloud", vec![None], false),
+        ("mid-failure", vec![Some("[1,8,13,16]"), None], false),
+    ] {
+        let dir = workspace(&format!("multi-hybrid-{mode}"));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let conv = (0..)
+            .map(|i| format!("multi-hybrid-{mode}-{i}"))
+            .find(|id| !crate::route::guard::in_holdout(id))
+            .expect("non-holdout session");
+        crate::code_guard::set_chat_only(&conv, true);
+        let expected_calls = steps.len();
+        let stub = crate::route::hybrid::summary::WorkerStub::install_steps(steps);
+        let script = said(&["Both had 120 observations, but the second reported a larger gain."]);
+        let _tool_lists = ToolListRecord::start();
+        let (out, history, _) = run_asked(&script, &dir, &conv, &ask);
+        crate::code_guard::set_chat_only(&conv, false);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(out.stop, StopReason::EndTurn, "{mode}");
+        assert_eq!(stub.calls(), expected_calls, "{mode}");
+        assert_eq!(seen.len(), 1, "{mode}");
+        assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()]);
+        let (wire, _) = crate::route::live::last_user_text(&seen[0]);
+        for fact in ["120 observations", "21 units", "34 units", "window was doubled"] {
+            assert!(wire.contains(fact), "missing comparison evidence: {mode}");
+        }
+        if reduced {
+            assert!(wire.starts_with("Compare the main points across these sources."));
+            assert!(wire.find("Source A:").unwrap() < wire.find("Source B:").unwrap());
+            assert!(wire.len() * 5 <= ask.len() * 3);
+        } else {
+            assert_eq!(wire, ask, "no partial packet");
+        }
+        let (stored, _) = crate::route::live::last_user_text(&history);
+        assert_eq!(stored, ask);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod hybrid_eval;

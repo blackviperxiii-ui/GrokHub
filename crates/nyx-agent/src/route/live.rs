@@ -2792,7 +2792,7 @@ pub(crate) fn stream_routed_for_turn(
     if active_on_device {
         super::adult::unlock_local(&mut sent.input);
     }
-    // Read-only preprocessing is at most one warm local call. The normal
+    // Read-only preprocessing runs bounded warm local stages. The normal
     // online route and its egress gates still own every external request.
     let hybrid_text = hybrid_text.filter(|ask| *ask == text);
     let mut restore_hybrid = None;
