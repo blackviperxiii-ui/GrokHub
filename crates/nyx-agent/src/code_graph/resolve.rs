@@ -5,8 +5,6 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 
-use super::extract::{self, Lang};
-
 #[derive(Clone)]
 struct Sym {
     id: i64,
@@ -15,7 +13,10 @@ struct Sym {
     kind: String,
 }
 
-pub fn resolve_all(conn: &Connection, workspace: &Path) -> Result<(), String> {
+/// local name, original name, import path
+type ImportBind = (String, String, String);
+
+pub fn resolve_all(conn: &Connection) -> Result<(), String> {
     let symbols = load_symbols(conn)?;
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_file_name: HashMap<(i64, String), Vec<usize>> = HashMap::new();
@@ -27,7 +28,7 @@ pub fn resolve_all(conn: &Connection, workspace: &Path) -> Result<(), String> {
             .push(i);
     }
     let files = load_files(conn)?;
-    let imports = load_imports(workspace, &files);
+    let imports = load_imports(conn)?;
 
     let mut stmt = conn
         .prepare("SELECT id, src_file, dst_name, kind FROM edges WHERE kind != 'contains'")
@@ -93,7 +94,7 @@ fn pick(
     by_name: &HashMap<String, Vec<usize>>,
     by_file_name: &HashMap<(i64, String), Vec<usize>>,
     files: &HashMap<i64, String>,
-    imports: &HashMap<i64, Vec<(String, String)>>,
+    imports: &HashMap<i64, Vec<ImportBind>>,
 ) -> Option<i64> {
     if let Some(idxs) = by_file_name.get(&(src_file, dst_name.to_string()))
         && let Some(id) = best_kind(idxs, symbols, kind)
@@ -101,10 +102,10 @@ fn pick(
         return Some(id);
     }
     if let Some(imps) = imports.get(&src_file) {
-        for (local, path) in imps {
+        for (local, orig, path) in imps {
             if local == dst_name
                 && let Some(file_id) = map_import(src_file, path, files)
-                && let Some(idxs) = by_file_name.get(&(file_id, dst_name.to_string()))
+                && let Some(idxs) = by_file_name.get(&(file_id, orig.to_string()))
                 && let Some(id) = best_kind(idxs, symbols, kind)
             {
                 return Some(id);
@@ -113,7 +114,7 @@ fn pick(
             // the import names the module; still try unique name in that file.
             if local == dst_name
                 && let Some(file_id) = map_import(src_file, path, files)
-                && let Some(idxs) = by_name.get(dst_name)
+                && let Some(idxs) = by_name.get(orig)
             {
                 let in_file: Vec<usize> = idxs
                     .iter()
@@ -272,14 +273,27 @@ fn find_path(norm: &str, files: &HashMap<i64, String>) -> Option<i64> {
         format!("src/{stem}.rs"),
         format!("src/{stem}/mod.rs"),
     ];
-    for (id, path) in files {
-        for c in &candidates {
-            if path == c || path.ends_with(&format!("/{c}")) {
-                return Some(*id);
-            }
-        }
+    let mut exact: Vec<(i64, &str)> = files
+        .iter()
+        .filter(|(_, path)| candidates.iter().any(|c| path.as_str() == c))
+        .map(|(id, path)| (*id, path.as_str()))
+        .collect();
+    if !exact.is_empty() {
+        exact.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+        return Some(exact[0].0);
     }
-    None
+    let mut suffix: Vec<(i64, &str)> = files
+        .iter()
+        .filter(|(_, path)| candidates.iter().any(|c| path.ends_with(&format!("/{c}"))))
+        .map(|(id, path)| (*id, path.as_str()))
+        .collect();
+    suffix.sort_by(|a, b| {
+        a.1.len()
+            .cmp(&b.1.len())
+            .then(a.1.cmp(b.1))
+            .then(a.0.cmp(&b.0))
+    });
+    suffix.first().map(|(id, _)| *id)
 }
 
 fn find_mod(rest: &str, files: &HashMap<i64, String>) -> Option<i64> {
@@ -317,30 +331,29 @@ fn load_files(conn: &Connection) -> Result<HashMap<i64, String>, String> {
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-fn load_imports(
-    workspace: &Path,
-    files: &HashMap<i64, String>,
-) -> HashMap<i64, Vec<(String, String)>> {
-    let mut out: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-    for (id, rel) in files {
-        let abs = workspace.join(rel);
-        let Ok(src) = std::fs::read_to_string(&abs) else {
-            continue;
-        };
-        let Some(lang) = Lang::from_path(&abs) else {
-            continue;
-        };
-        let Some(parsed) = extract::parse_file_quiet(&src, lang) else {
-            continue;
-        };
-        for edge in parsed.edges {
-            if edge.kind == "imports" {
-                let path = edge.import_path.unwrap_or_else(|| edge.dst_name.clone());
-                out.entry(*id).or_default().push((edge.dst_name, path));
-            }
-        }
+fn load_imports(conn: &Connection) -> Result<HashMap<i64, Vec<ImportBind>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT src_file, dst_name, COALESCE(import_orig, dst_name), COALESCE(import_path, dst_name)
+             FROM edges WHERE kind = 'imports'",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out: HashMap<i64, Vec<ImportBind>> = HashMap::new();
+    for row in rows {
+        let (src_file, local, orig, path) = row.map_err(|e| e.to_string())?;
+        out.entry(src_file).or_default().push((local, orig, path));
     }
-    out
+    Ok(out)
 }
 
 fn load_parents(conn: &Connection) -> Result<HashMap<i64, Option<i64>>, String> {

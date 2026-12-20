@@ -79,6 +79,7 @@ pub struct ExtractedEdge {
     pub kind: &'static str,
     pub line: usize,
     pub import_path: Option<String>,
+    pub import_orig: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,11 +89,11 @@ pub struct ExtractedFile {
 }
 
 pub fn parse_file(src: &str, lang: Lang) -> Option<ExtractedFile> {
-    PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
     parse_file_quiet(src, lang)
 }
 
 pub fn parse_file_quiet(src: &str, lang: Lang) -> Option<ExtractedFile> {
+    PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
     let mut parser = Parser::new();
     parser.set_language(&lang.ts_language()).ok()?;
     let tree = parser.parse(src, None)?;
@@ -377,8 +378,8 @@ fn rust_edges(
         }
         "use_declaration" => {
             let path = node.utf8_text(bytes).unwrap_or("").to_string();
-            for name in imported_names(node, bytes) {
-                edges.push(edge(src, name, "imports", line, Some(path.clone())));
+            for (local, orig) in import_bindings(node, bytes) {
+                edges.push(import_edge(src, local, orig, line, Some(path.clone())));
             }
         }
         "impl_item" => {
@@ -421,8 +422,8 @@ fn js_edges(
         }
         "import_statement" => {
             let path = import_source(node, bytes);
-            for name in imported_names(node, bytes) {
-                edges.push(edge(src, name, "imports", line, path.clone()));
+            for (local, orig) in import_bindings(node, bytes) {
+                edges.push(import_edge(src, local, orig, line, path.clone()));
             }
         }
         "extends_clause" | "class_heritage" | "implements_clause" => {
@@ -462,8 +463,8 @@ fn py_edges(
         }
         "import_statement" | "import_from_statement" => {
             let path = node.utf8_text(bytes).unwrap_or("").to_string();
-            for name in imported_names(node, bytes) {
-                edges.push(edge(src, name, "imports", line, Some(path.clone())));
+            for (local, orig) in import_bindings(node, bytes) {
+                edges.push(import_edge(src, local, orig, line, Some(path.clone())));
             }
         }
         "class_definition" => {
@@ -520,7 +521,7 @@ fn go_edges(
                         .to_string()
                 })
             }) {
-                edges.push(edge(src, name, "imports", line, Some(path)));
+                edges.push(import_edge(src, name.clone(), name, line, Some(path)));
             }
         }
         "field_declaration" => {
@@ -557,6 +558,7 @@ fn contains_edges(symbols: &[ExtractedSymbol], edges: &mut Vec<ExtractedEdge>) {
                 kind: "contains",
                 line: sym.start_line,
                 import_path: None,
+                import_orig: None,
             });
             let _ = i;
         } else {
@@ -566,6 +568,7 @@ fn contains_edges(symbols: &[ExtractedSymbol], edges: &mut Vec<ExtractedEdge>) {
                 kind: "contains",
                 line: sym.start_line,
                 import_path: None,
+                import_orig: None,
             });
         }
     }
@@ -595,6 +598,64 @@ fn collect_heritage_names(
             i += 1;
         }
     }
+}
+
+fn import_bindings(node: Node<'_>, bytes: &[u8]) -> Vec<(String, String)> {
+    let mut aliases = Vec::new();
+    collect_aliases(node, bytes, &mut aliases);
+    let mut bindings = aliases.clone();
+    for name in imported_names(node, bytes) {
+        if !bindings
+            .iter()
+            .any(|(local, orig)| local == &name || orig == &name)
+        {
+            bindings.push((name.clone(), name));
+        }
+    }
+    bindings.sort();
+    bindings.dedup();
+    bindings
+}
+
+fn collect_aliases(node: Node<'_>, bytes: &[u8], out: &mut Vec<(String, String)>) {
+    match node.kind() {
+        "import_specifier" | "aliased_import" | "use_as_clause" => {
+            let orig = field_text(node, "name", bytes)
+                .or_else(|| first_ident(node, bytes))
+                .unwrap_or_default();
+            let local = field_text(node, "alias", bytes).unwrap_or_else(|| orig.clone());
+            if !orig.is_empty() && !local.is_empty() {
+                out.push((local, orig));
+            }
+        }
+        _ => {}
+    }
+    let mut i = 0;
+    while let Some(child) = node.child(i) {
+        collect_aliases(child, bytes, out);
+        i += 1;
+    }
+}
+
+fn first_ident(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "field_identifier" | "property_identifier"
+    ) {
+        return node
+            .utf8_text(bytes)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let mut i = 0;
+    while let Some(c) = node.child(i) {
+        if let Some(name) = first_ident(c, bytes) {
+            return Some(name);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn imported_names(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
@@ -681,6 +742,12 @@ fn in_call_or_import(node: Node<'_>) -> bool {
 }
 
 fn last_ident(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if matches!(
+        node.kind(),
+        "type_arguments" | "type_argument_list" | "type_parameters"
+    ) {
+        return None;
+    }
     if matches!(
         node.kind(),
         "identifier" | "type_identifier" | "field_identifier" | "property_identifier"
@@ -820,5 +887,23 @@ fn edge(
         kind,
         line,
         import_path,
+        import_orig: None,
+    }
+}
+
+fn import_edge(
+    src: Option<usize>,
+    local: String,
+    orig: String,
+    line: usize,
+    import_path: Option<String>,
+) -> ExtractedEdge {
+    ExtractedEdge {
+        src_symbol: src,
+        dst_name: local,
+        kind: "imports",
+        line,
+        import_path,
+        import_orig: Some(orig),
     }
 }

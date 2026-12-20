@@ -491,14 +491,25 @@ fn clip(mut text: String, budget: usize) -> String {
         return text;
     }
     let marker = "... truncated: more; narrow with path=\n";
-    let keep = budget.saturating_sub(marker.len());
+    let keep = floor_char_boundary(&text, budget.saturating_sub(marker.len()));
     text.truncate(keep);
     if let Some(i) = text.rfind('\n') {
         text.truncate(i + 1);
     }
     text.push_str(marker);
     if text.len() > budget {
-        text.truncate(budget);
+        let end = floor_char_boundary(&text, budget);
+        text.truncate(end);
     }
     text
+}
+
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
