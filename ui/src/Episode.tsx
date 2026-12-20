@@ -2,7 +2,7 @@
 // thumbnail (never while a credentials step waits), the cards for steps that
 // wait for an OK, and Pause, Stop and Halt. It follows `episode://event`.
 // An Allow with no reply running goes on at once: the chat sends the resume.
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { haltDesktop } from "./api";
 import {
   episodeAnswer,
@@ -90,7 +90,15 @@ export function stepWords(step: EpisodeStep, over: boolean): string {
   }
 }
 
-function ParkCard({ park, onAnswer }: { park: EpisodePark; onAnswer: (approve: boolean) => void }) {
+function ParkCard({
+  park,
+  busy = false,
+  onAnswer,
+}: {
+  park: EpisodePark;
+  busy?: boolean;
+  onAnswer: (approve: boolean) => void;
+}) {
   return (
     <div className="episode-park" role="group" aria-label={`Waiting: ${park.action}`}>
       <p className="episode-park-class">{classWords(park.class)}</p>
@@ -100,10 +108,10 @@ function ParkCard({ park, onAnswer }: { park: EpisodePark; onAnswer: (approve: b
       </div>
       <p className="note">{WAITING_NOTE}</p>
       <div className="episode-actions">
-        <button type="button" onClick={() => onAnswer(true)}>
+        <button type="button" disabled={busy} onClick={() => onAnswer(true)}>
           Allow
         </button>
-        <button type="button" className="link" onClick={() => onAnswer(false)}>
+        <button type="button" className="link" disabled={busy} onClick={() => onAnswer(false)}>
           Deny
         </button>
       </div>
@@ -113,6 +121,7 @@ function ParkCard({ park, onAnswer }: { park: EpisodePark; onAnswer: (approve: b
 
 export function EpisodeView({
   panel,
+  answering = false,
   onAnswer,
   onPause,
   onStop,
@@ -120,6 +129,7 @@ export function EpisodeView({
   onDismiss,
 }: {
   panel: EpisodePanel;
+  answering?: boolean;
   onAnswer: (parkId: string, approve: boolean) => void;
   onPause: () => void;
   onStop: () => void;
@@ -147,7 +157,7 @@ export function EpisodeView({
         </ol>
       )}
       {panel.parks.map((p) => (
-        <ParkCard key={p.id} park={p} onAnswer={(approve) => onAnswer(p.id, approve)} />
+        <ParkCard key={p.id} park={p} busy={answering} onAnswer={(approve) => onAnswer(p.id, approve)} />
       ))}
       {over ? (
         <div className="episode-actions">
@@ -178,10 +188,18 @@ export function EpisodeView({
 }
 
 /** The switch that starts a supervised desktop session on this chat. */
-export function ArmSwitch({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+export function ArmSwitch({
+  on,
+  disabled = false,
+  onChange,
+}: {
+  on: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+}) {
   return (
     <label className="episode-arm">
-      <input type="checkbox" checked={on} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span>{ARM_LABEL}</span>
       <span className="note">{ARM_NOTE}</span>
     </label>
@@ -203,7 +221,16 @@ export function Episode({
   const [panel, setPanel] = useState<SentPanel | null>(null);
   const [armed, setArmed] = useState(false);
   const [failed, setFailed] = useState("");
+  const [answering, setAnswering] = useState(false);
+  const [arming, setArming] = useState(false);
+  const answeringRef = useRef(false);
+  const armingRef = useRef(false);
+  const chatRef = useRef(conversationId);
   const resume = useEffectEvent(() => onResume?.(RESUME_TEXT));
+
+  useEffect(() => {
+    chatRef.current = conversationId;
+  }, [conversationId]);
 
   useEffect(() => {
     let dropped = false;
@@ -212,10 +239,13 @@ export function Episode({
       if (next.conversationId !== conversationId) return;
       setPanel((had) => withFrame(next, had));
       if (next.resume) resume();
-    }).then((unlisten) => {
-      if (dropped) unlisten();
-      else stop = unlisten;
-    });
+    }).then(
+      (unlisten) => {
+        if (dropped) unlisten();
+        else stop = unlisten;
+      },
+      () => {},
+    );
     episodeState(conversationId)
       .then((now) => {
         if (dropped || !now) return;
@@ -245,28 +275,51 @@ export function Episode({
   // The shell answers true when the allowed step waits on a resume: no reply
   // is running to pick the answer up, so the chat sends it now.
   const answer = (parkId: string, approve: boolean) => {
+    if (answeringRef.current) return;
+    answeringRef.current = true;
+    const chat = conversationId;
+    setAnswering(true);
     setFailed("");
-    episodeAnswer(conversationId, parkId, approve)
+    episodeAnswer(chat, parkId, approve)
       .then((due: unknown) => {
-        if (due === true) onResume?.(RESUME_TEXT);
+        if (due === true && chatRef.current === chat) onResume?.(RESUME_TEXT);
       })
-      .catch((e: unknown) => setFailed(String(e)));
+      .catch((e: unknown) => {
+        if (chatRef.current === chat) setFailed(String(e));
+      })
+      .finally(() => {
+        answeringRef.current = false;
+        setAnswering(false);
+      });
   };
 
   const arm = (on: boolean) => {
+    if (armingRef.current) return;
+    armingRef.current = true;
+    const chat = conversationId;
+    setArming(true);
     setFailed("");
-    episodeArm(conversationId, on)
-      .then(setArmed)
-      .catch((e: unknown) => setFailed(String(e)));
+    episodeArm(chat, on)
+      .then((next) => {
+        if (chatRef.current === chat) setArmed(next);
+      })
+      .catch((e: unknown) => {
+        if (chatRef.current === chat) setFailed(String(e));
+      })
+      .finally(() => {
+        armingRef.current = false;
+        setArming(false);
+      });
   };
 
   if (!panel && !desktopOn) return null;
   return (
     <>
-      {desktopOn && !panel && <ArmSwitch on={armed} onChange={arm} />}
+      {desktopOn && !panel && <ArmSwitch on={armed} disabled={arming} onChange={arm} />}
       {panel && (
         <EpisodeView
           panel={panel}
+          answering={answering}
           onAnswer={answer}
           onPause={() => run(episodePause(conversationId))}
           onStop={() => run(episodeStop(conversationId))}

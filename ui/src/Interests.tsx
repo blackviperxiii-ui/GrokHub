@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   addInterest,
   getInterests,
@@ -25,29 +25,60 @@ export function Interests() {
   const [draft, setDraft] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
+
+  function load() {
+    setNote(null);
+    const seq = ++seqRef.current;
+    getInterests().then(
+      (next) => {
+        if (seq === seqRef.current) setPage(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) setNote(errorText(err));
+      },
+    );
+  }
 
   useEffect(() => {
-    getInterests().then(setPage, (err) => setNote(errorText(err)));
+    const seq = ++seqRef.current;
+    getInterests().then(
+      (next) => {
+        if (seq === seqRef.current) setPage(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) setNote(errorText(err));
+      },
+    );
+    return () => {
+      seqRef.current += 1;
+    };
   }, []);
 
   async function run(work: () => Promise<InterestPage>) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const next = await work();
+      if (seq !== seqRef.current) return false;
       setPage(next);
       setNote(next.note || null);
       return true;
     } catch (err) {
-      setNote(errorText(err));
+      if (seq === seqRef.current) setNote(errorText(err));
       return false;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    if (!draft.trim() || busy) return;
+    if (!draft.trim() || busy || busyRef.current) return;
     if (await run(() => addInterest(draft))) setDraft("");
   }
 
@@ -75,6 +106,11 @@ export function Interests() {
         <p className="note" role="status">
           {note}
         </p>
+      )}
+      {page === null && note && (
+        <button type="button" className="quiet" onClick={load}>
+          Try again
+        </button>
       )}
       {page === null && !note && <p className="empty">Loading interests…</p>}
       {page && page.topics.length === 0 && <p className="empty">{INTERESTS_EMPTY}</p>}

@@ -221,6 +221,13 @@ export function History({
   // Only the newest search may fill the page.
   const asked = useRef(0);
   const armTimer = useRef<number | undefined>(undefined);
+  const queryRef = useRef(query);
+  const busyRef = useRef(false);
+  const armedRef = useRef(false);
+
+  useEffect(() => {
+    queryRef.current = query;
+  }, [query]);
 
   function refresh(q: string) {
     const n = ++asked.current;
@@ -265,12 +272,14 @@ export function History({
   // Leaving the page (it stays mounted, hidden) drops an armed Delete all:
   // its window lapses in the app while nobody is looking at the button.
   const leave = useEffectEvent(() => {
-    if (armed) disarm();
+    if (armedRef.current) disarm();
   });
 
   useEffect(() => () => leave(), []);
 
   async function act(step: () => Promise<void>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await step();
@@ -278,8 +287,9 @@ export function History({
     } catch (err) {
       fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
-      refresh(query);
+      refresh(queryRef.current);
     }
   }
 
@@ -331,6 +341,7 @@ export function History({
 
   function disarm() {
     window.clearTimeout(armTimer.current);
+    armedRef.current = false;
     setArmedCount(null);
     void cancelDeleteAll().catch(() => {});
   }
@@ -342,13 +353,14 @@ export function History({
    * never by the rows a search left on screen. */
   function deleteAll() {
     // Not `disabled` while busy: that would drop keyboard focus to the page.
-    if (busy) return;
+    if (busy || busyRef.current) return;
     let none = false;
     let stopped: string | undefined;
     void act(async () => {
       const result: DeleteAllAnswer = await deleteAllChats();
       if (result.state === "deleted") {
         window.clearTimeout(armTimer.current);
+        armedRef.current = false;
         setArmedCount(null);
         setUndo(null);
         for (const id of result.ids ?? []) onDeleted(id);
@@ -360,7 +372,9 @@ export function History({
         disarm();
         return;
       }
-      if (!armed) {
+      if (!armedRef.current) {
+        armedRef.current = true;
+        window.clearTimeout(armTimer.current);
         armTimer.current = window.setTimeout(disarm, DELETE_ALL_ARM_MS);
       }
       setArmedCount(result.count);
@@ -519,6 +533,18 @@ export function History({
       )}
       {saved && <SavedCard saved={saved} onClose={() => setSaved(null)} />}
       {rows === null && !note && <p className="empty">Loading chats…</p>}
+      {rows === null && note?.error && (
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => {
+            clear();
+            refresh(queryRef.current);
+          }}
+        >
+          Try again
+        </button>
+      )}
       {nothing && (
         <div className="empty">
           <p>{searching ? HISTORY_NO_HITS : HISTORY_EMPTY}</p>

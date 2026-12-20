@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { pulseFix, type FixKind, type FixView, type PulseVerdict } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { useModalFocus } from "./ui";
@@ -45,22 +45,14 @@ export function FixWindow({
   const [open, setOpen] = useState<FixKind | null>(null);
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  useModalFocus(box);
+  useModalFocus(box, true, undefined, onClose);
 
   useEffect(() => {
     pulseFix(id).then(setView, (err) => setError(errorText(err)));
   }, [id]);
 
-  const closeOnEscape = useEffectEvent(onClose);
   useEffect(() => {
     close.current?.focus();
-  }, []);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeOnEscape();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   return (

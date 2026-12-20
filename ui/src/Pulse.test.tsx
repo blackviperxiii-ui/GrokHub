@@ -630,6 +630,29 @@ describe("Pulse", () => {
     }
   });
 
+  it("drops a stale background poll that resolves after a newer pulseAct", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let finishPoll!: (p: PulsePage) => void;
+      api.getPulse
+        .mockResolvedValueOnce(PAGE)
+        .mockImplementationOnce(() => new Promise((r) => (finishPoll = r)));
+      api.pulseAct.mockResolvedValueOnce({ ...PAGE, feed: [post({ loved: true })] });
+      render(<Pulse onRun={() => {}} />);
+      const card = await screen.findByRole("listitem", { name: TITLE });
+      await vi.advanceTimersByTimeAsync(REFRESH_MS);
+
+      await userEvent.click(within(card).getByRole("button", { name: "Like" }));
+      await vi.waitFor(() =>
+        expect(within(card).getByRole("button", { name: "Like" })).toHaveAttribute("aria-pressed", "true"),
+      );
+      await act(async () => finishPoll({ ...PAGE, feed: [post({ loved: false })] }));
+      expect(within(card).getByRole("button", { name: "Like" })).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("feed instructions open from the sliders, save, and look for the new post", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

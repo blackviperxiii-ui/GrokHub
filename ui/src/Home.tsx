@@ -656,10 +656,16 @@ export function Home({
     if (prevChat !== conversationId) {
       setPrevChat(conversationId);
       setSlotTiles({});
+      setPage(null);
     }
   }
 
+  const lastChatRef = useRef(conversationId);
   useEffect(() => {
+    if (lastChatRef.current !== conversationId) {
+      lastChatRef.current = conversationId;
+      shown.current = false;
+    }
     const gen = ++genRef.current;
     inFlightSlots.current.clear();
     cycleBusy.current = false;
@@ -699,7 +705,8 @@ export function Home({
     };
     const onShow = () => {
       if (document.visibilityState === "hidden") clearTimeout(timer);
-      else if (!cycleBusy.current) void runReadCycle(conversationId, genRef.current).finally(arm);
+      else if (cycleBusy.current) arm();
+      else void runReadCycle(conversationId, genRef.current).finally(arm);
     };
     arm();
     document.addEventListener("visibilitychange", onShow);
