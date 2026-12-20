@@ -170,6 +170,24 @@ fn map_axis(origin: i32, s: f64, phys: u32, img: u32) -> i32 {
     screen.clamp(origin.min(hi), origin.max(hi))
 }
 
+/// Screenshot pixel for a desktop point: the inverse of [`map_screenshot_point`]
+/// on one axis, before clamping.
+pub fn unmap_screenshot_point(geom: &ShotGeom, x: i32, y: i32) -> (f64, f64) {
+    (
+        unmap_axis(geom.x, x, geom.physical_w, geom.image_w),
+        unmap_axis(geom.y, y, geom.physical_h, geom.image_h),
+    )
+}
+
+fn unmap_axis(origin: i32, screen: i32, phys: u32, img: u32) -> f64 {
+    if phys == 0 {
+        return 0.0;
+    }
+    let img = if img == 0 { phys } else { img };
+    let off = (screen - origin) as f64;
+    (off + 0.5) * (img as f64) / (phys as f64) - 0.5
+}
+
 fn round_i32(v: f64) -> i32 {
     if !v.is_finite() {
         return 0;
@@ -523,7 +541,138 @@ pub trait DesktopBackend {
         let _ = monitor;
         None
     }
+    /// Actionable controls of the focused window, in desktop pixels. The live
+    /// backend reads UI Automation on Windows and AT-SPI on Linux. The default
+    /// (fakes that do not list, macOS, Bot Desktop) is not available.
+    fn list_controls(&mut self) -> Result<Vec<ScreenControl>, String> {
+        Err(CONTROLS_UNAVAILABLE.into())
+    }
 }
+
+/// Why `screen_controls` refuses when the platform cannot read controls.
+pub const CONTROLS_UNAVAILABLE: &str = "Screen controls are not available on this desktop.";
+
+/// How long a `screen_controls` snapshot stays usable.
+pub const CONTROLS_TTL_MS: u64 = 30_000;
+
+/// One actionable control from `screen_controls`. Bounds are desktop pixels.
+/// Password fields keep a label and never a value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenControl {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub actions: Vec<String>,
+    pub password: bool,
+}
+
+/// One `screen_controls` row: `path`, role, label, desktop bounds, actions, password flag.
+/// Fields are tab-separated. The label may be empty; a password row never carries a value.
+pub fn parse_control_line(line: &str) -> Option<ScreenControl> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.split('\t');
+    let id = parts.next()?.trim();
+    let role = parts.next()?.trim();
+    let label = parts.next()?.trim();
+    let x = parts.next()?.trim().parse().ok()?;
+    let y = parts.next()?.trim().parse().ok()?;
+    let w = parts.next()?.trim().parse().ok()?;
+    let h = parts.next()?.trim().parse().ok()?;
+    let actions = parts.next()?.trim();
+    let password = parts.next().unwrap_or("0").trim() == "1";
+    if id.is_empty() || role.is_empty() || w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(ScreenControl {
+        id: id.to_string(),
+        role: role.to_string(),
+        label: label.to_string(),
+        x,
+        y,
+        w,
+        h,
+        actions: actions
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        password,
+    })
+}
+
+/// The AT-SPI walk `screen_controls` runs with `python3 -c` on Linux.
+/// One tab-separated row per actionable control of the focused window.
+/// Exit 2 means no pyatspi. Depth and node caps keep a hung tree bounded.
+pub const ATSPI_CONTROLS_PY: &str = r#"
+import sys
+try:
+    import pyatspi
+except Exception:
+    sys.exit(2)
+NODE_CAP = 80
+DEPTH_CAP = 12
+KEYS = ("push button", "toggle button", "check box", "radio button", "combo box", "menu item", "page tab", "link", "slider", "entry", "password text", "text")
+def has(acc, name):
+    try:
+        return acc.getState().contains(getattr(pyatspi, name))
+    except Exception:
+        return False
+def focused():
+    desk = pyatspi.Registry.getDesktop(0)
+    fallback = None
+    for ai in range(desk.childCount):
+        app = desk.getChildAtIndex(ai)
+        for wi in range(app.childCount):
+            win = app.getChildAtIndex(wi)
+            path = "%d/%d" % (ai, wi)
+            if fallback is None:
+                fallback = (path, win)
+            if has(win, "STATE_FOCUSED") or has(win, "STATE_ACTIVE"):
+                return path, win
+    return fallback
+def walk(acc, path, depth, seen):
+    if seen[0] >= NODE_CAP or depth > DEPTH_CAP:
+        return
+    try:
+        role = acc.getRoleName() or "object"
+        low = role.lower()
+        name = (acc.name or "").replace("\t", " ").replace("\n", " ")
+        password = "password" in low
+        ext = acc.queryComponent().getExtents(0)
+        w, h = int(ext.width), int(ext.height)
+        on = has(acc, "STATE_ENABLED") or has(acc, "STATE_SENSITIVE")
+        showing = has(acc, "STATE_SHOWING") or has(acc, "STATE_VISIBLE")
+        if w > 0 and h > 0 and on and showing and any(k in low for k in KEYS):
+            actions = "click"
+            try:
+                act = acc.queryAction()
+                names = []
+                for i in range(act.nActions):
+                    n = (act.getName(i) or "").replace(",", " ").strip()
+                    if n:
+                        names.append(n)
+                if names:
+                    actions = ",".join(names)
+            except Exception:
+                pass
+            print("%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%d" % (path, role, name, int(ext.x), int(ext.y), w, h, actions, 1 if password else 0))
+            seen[0] += 1
+        for i in range(acc.childCount):
+            walk(acc.getChildAtIndex(i), "%s/%d" % (path, i), depth + 1, seen)
+    except Exception:
+        pass
+root = focused()
+if root:
+    walk(root[1], root[0], 0, [0])
+"#;
 
 /// The accessible label and role of the control under a click (Spike-2b).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -662,6 +811,37 @@ fn unknown_observation_msg() -> String {
     "Unknown or expired observation_id. Take a new screenshot.".into()
 }
 
+fn ref_arg(args: &Value) -> Option<String> {
+    args.get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_controls_again() -> String {
+    "Unknown or stale control ref. read the controls again.".into()
+}
+
+fn control_json(row: &ScreenControl, geom: &ShotGeom) -> Value {
+    let (x, y) = unmap_screenshot_point(geom, row.x, row.y);
+    let (x2, y2) = unmap_screenshot_point(
+        geom,
+        row.x.saturating_add(row.w),
+        row.y.saturating_add(row.h),
+    );
+    json!({
+        "ref": row.id,
+        "role": row.role,
+        "label": row.label,
+        "x": x.round() as i32,
+        "y": y.round() as i32,
+        "w": (x2 - x).round().max(1.0) as i32,
+        "h": (y2 - y).round().max(1.0) as i32,
+        "actions": row.actions,
+    })
+}
+
 fn observation_id_arg(args: &Value) -> Option<String> {
     args.get("observation_id")
         .and_then(Value::as_str)
@@ -713,6 +893,15 @@ pub struct DesktopServer<B: DesktopBackend> {
     latest_obs: HashMap<String, String>,
     latest_any: Option<String>,
     obs_seq: u64,
+    controls: Option<ControlSnap>,
+    controls_ttl_ms: u64,
+}
+
+struct ControlSnap {
+    observation_id: String,
+    taken_ms: u64,
+    geom: ShotGeom,
+    rows: Vec<ScreenControl>,
 }
 
 impl<B: DesktopBackend> DesktopServer<B> {
@@ -727,7 +916,14 @@ impl<B: DesktopBackend> DesktopServer<B> {
             latest_obs: HashMap::new(),
             latest_any: None,
             obs_seq: 0,
+            controls: None,
+            controls_ttl_ms: CONTROLS_TTL_MS,
         }
+    }
+
+    /// Test hook: expire control snapshots sooner than [`CONTROLS_TTL_MS`].
+    pub fn set_controls_ttl_ms(&mut self, ms: u64) {
+        self.controls_ttl_ms = ms;
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
@@ -883,7 +1079,7 @@ impl<B: DesktopBackend> DesktopServer<B> {
         if !desktop_tool_guarded(name) {
             return None;
         }
-        let what = if name == "screenshot" {
+        let what = if name == "screenshot" || name == "screen_controls" {
             Guarded::ScreenCapture
         } else {
             Guarded::DesktopControl
@@ -900,7 +1096,9 @@ impl<B: DesktopBackend> DesktopServer<B> {
         match name {
             "list_monitors" => self.tool_list_monitors(),
             "screenshot" => self.tool_screenshot(args),
+            "screen_controls" => self.tool_screen_controls(args),
             "click" => self.tool_click(args),
+            "set_control_text" => self.tool_set_control_text(args),
             "move" => self.tool_move(args),
             "drag" => self.tool_drag(args),
             "scroll" => self.tool_scroll(args),
@@ -1057,30 +1255,134 @@ impl<B: DesktopBackend> DesktopServer<B> {
     }
 
     /// Spike-2b: the control a `click` with these args would land on, read
-    /// before it runs. `None` when the point or monitor is bad or the
-    /// backend can't tell.
+    /// before it runs. A `ref` uses the snapshot label and role. `None` when
+    /// the point or monitor is bad or the backend can't tell.
     pub fn click_target(&mut self, args: &Value) -> Option<ClickTarget> {
+        if let Some(id) = ref_arg(args) {
+            let row = self.lookup_control(args, &id).ok()?;
+            return Some(ClickTarget {
+                label: row.label,
+                role: row.role,
+            });
+        }
         let (x, y) = require_xy(args, "x", "y").ok()?;
         let geom = self.shot_for(&monitor_arg(args)).ok()?;
         let (sx, sy) = map_screenshot_point(&geom, x, y);
         self.backend.target_at(sx, sy)
     }
 
+    fn tool_screen_controls(&mut self, args: &Value) -> Result<Value, String> {
+        let rows = self.backend.list_controls()?;
+        let which = monitor_arg(args);
+        let key = if which.is_empty() {
+            "all"
+        } else {
+            which.as_str()
+        };
+        let (obs_id, geom) = if let Some(id) = self
+            .latest_obs
+            .get(key)
+            .cloned()
+            .or_else(|| self.latest_any.clone())
+        {
+            let obs = self
+                .observations
+                .get(&id)
+                .ok_or_else(unknown_observation_msg)?;
+            (obs.id.clone(), obs.geom.clone())
+        } else {
+            let geom = self.shot_for(key)?;
+            let id = self.record_observation(key, geom.clone());
+            (id, geom)
+        };
+        let listed: Vec<Value> = rows.iter().map(|row| control_json(row, &geom)).collect();
+        self.controls = Some(ControlSnap {
+            observation_id: obs_id.clone(),
+            taken_ms: crate::now_ms(),
+            geom,
+            rows,
+        });
+        let body = json!({
+            "observation_id": obs_id,
+            "controls": listed,
+        });
+        let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+        Ok(json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": body,
+            "isError": false,
+        }))
+    }
+
+    fn lookup_control(&self, args: &Value, id: &str) -> Result<ScreenControl, String> {
+        let snap = self.controls.as_ref().ok_or_else(read_controls_again)?;
+        if crate::now_ms().saturating_sub(snap.taken_ms) > self.controls_ttl_ms {
+            return Err(read_controls_again());
+        }
+        if !self.observations.contains_key(&snap.observation_id) {
+            return Err(read_controls_again());
+        }
+        if let Some(want) = observation_id_arg(args)
+            && want != snap.observation_id
+        {
+            return Err(read_controls_again());
+        }
+        snap.rows
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .ok_or_else(read_controls_again)
+    }
+
+    fn resolve_ref(&mut self, args: &Value) -> Result<(f64, f64, ShotGeom, Observation), String> {
+        let id = ref_arg(args).ok_or_else(|| "ref is required.".to_string())?;
+        let row = self.lookup_control(args, &id)?;
+        let (obs_id, geom) = {
+            let snap = self.controls.as_ref().ok_or_else(read_controls_again)?;
+            (snap.observation_id.clone(), snap.geom.clone())
+        };
+        let obs = self
+            .observations
+            .get(&obs_id)
+            .cloned()
+            .ok_or_else(read_controls_again)?;
+        if self.preflight(&obs).is_err() {
+            return Err(read_controls_again());
+        }
+        let cx = row.x.saturating_add(row.w / 2);
+        let cy = row.y.saturating_add(row.h / 2);
+        let (sx, sy) = unmap_screenshot_point(&geom, cx, cy);
+        Ok((sx, sy, geom, obs))
+    }
+
     fn tool_click(&mut self, args: &Value) -> Result<Value, String> {
-        let (x, y) = require_xy(args, "x", "y")?;
+        let resolved = if ref_arg(args).is_some() {
+            Some(self.resolve_ref(args)?)
+        } else {
+            None
+        };
+        let (x, y) = match &resolved {
+            Some((x, y, _, _)) => (*x, *y),
+            None => require_xy(args, "x", "y")?,
+        };
         let button = button_arg(args)?;
         let double = args
             .get("double")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let which = monitor_arg(args);
-        let bound = self.bind_pointer(args, &which)?;
-        if let Some(obs) = &bound {
-            self.preflight(obs)?;
-        }
-        let geom = match &bound {
-            Some(obs) => obs.geom.clone(),
-            None => self.shot_for(&which)?,
+        let (bound, geom) = if let Some((_, _, geom, obs)) = resolved {
+            (Some(obs), geom)
+        } else {
+            let bound = self.bind_pointer(args, &which)?;
+            if let Some(obs) = &bound {
+                self.preflight(obs)?;
+            }
+            let geom = match &bound {
+                Some(obs) => obs.geom.clone(),
+                None => self.shot_for(&which)?,
+            };
+            (bound, geom)
         };
         let (sx, sy) = map_screenshot_point(&geom, x, y);
         self.backend.move_abs_on(&geom, sx, sy)?;
@@ -1093,6 +1395,26 @@ impl<B: DesktopBackend> DesktopServer<B> {
         }
         self.after_input(bound.as_ref(), &which);
         Ok(self.input_ok("clicked"))
+    }
+
+    fn tool_set_control_text(&mut self, args: &Value) -> Result<Value, String> {
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "set_control_text needs text.".to_string())?;
+        let id = ref_arg(args).ok_or_else(|| "set_control_text needs ref.".to_string())?;
+        let row = self.lookup_control(args, &id)?;
+        if row.password {
+            return Err("Password fields are not filled by ref. Read the controls again and type only after the user confirms.".into());
+        }
+        let (x, y, geom, obs) = self.resolve_ref(args)?;
+        let (sx, sy) = map_screenshot_point(&geom, x, y);
+        self.backend.move_abs_on(&geom, sx, sy)?;
+        self.backend.button(MouseButton::Left, true)?;
+        self.backend.button(MouseButton::Left, false)?;
+        self.backend.type_text(text)?;
+        self.after_input(Some(&obs), "all");
+        Ok(self.input_ok("typed"))
     }
 
     fn tool_move(&mut self, args: &Value) -> Result<Value, String> {
@@ -1344,6 +1666,7 @@ fn is_input_tool(name: &str) -> bool {
             | "scroll"
             | "type"
             | "key"
+            | "set_control_text"
             | "open_app"
             | "focus_window"
             | "set_window_geometry"
@@ -1566,17 +1889,37 @@ fn tool_schemas() -> Vec<Value> {
             &[],
         ),
         tool(
+            "screen_controls",
+            "List actionable controls of the focused window. Each row has ref, role, label, bounds in the last screenshot, and actions. Password fields show a label only. The snapshot expires after 30 seconds. Pass observation_id from the last screenshot when you have one.",
+            json!({
+                "monitor": monitor,
+                "observation_id": observation_id,
+            }),
+            &[],
+        ),
+        tool(
             "click",
-            &format!("Click. {COORD_NOTE} double repeats the click. Pass observation_id from the last screenshot."),
+            &format!("Click. {COORD_NOTE} Pass ref from screen_controls instead of x and y to click that control. double repeats the click. Pass observation_id from the last screenshot."),
             json!({
                 "x": { "type": "number" },
                 "y": { "type": "number" },
+                "ref": { "type": "string", "description": "Control ref from screen_controls. Use this or x and y." },
                 "button": button,
                 "double": { "type": "boolean", "description": "Click twice." },
                 "monitor": monitor,
                 "observation_id": observation_id,
             }),
-            &["x", "y"],
+            &[],
+        ),
+        tool(
+            "set_control_text",
+            "Click a control from screen_controls and type text into it. Password refs are refused. Pass observation_id from the last screen_controls or screenshot.",
+            json!({
+                "ref": { "type": "string" },
+                "text": { "type": "string" },
+                "observation_id": observation_id,
+            }),
+            &["ref", "text"],
         ),
         tool(
             "move",
@@ -2441,6 +2784,7 @@ mod tests {
         thumb_fail: bool,
         after_click_print: Option<WindowPrint>,
         after_click_thumb: Option<Thumb>,
+        listed: Option<Vec<ScreenControl>>,
     }
 
     impl DesktopBackend for Fake {
@@ -2554,6 +2898,12 @@ mod tests {
             } else {
                 self.thumb.clone()
             }
+        }
+        fn list_controls(&mut self) -> Result<Vec<ScreenControl>, String> {
+            self.log.push("controls".into());
+            self.listed
+                .clone()
+                .ok_or_else(|| CONTROLS_UNAVAILABLE.to_string())
         }
     }
 
@@ -2673,7 +3023,9 @@ mod tests {
         let names = [
             "list_monitors",
             "screenshot",
+            "screen_controls",
             "click",
+            "set_control_text",
             "move",
             "drag",
             "scroll",
@@ -4192,6 +4544,215 @@ mod tests {
             .log
             .iter()
             .all(|e| !e.starts_with("type:") && !e.starts_with("key:")));
+    }
+
+    fn send_row() -> ScreenControl {
+        ScreenControl {
+            id: "0/0/1".into(),
+            role: "push button".into(),
+            label: "Send".into(),
+            x: 20,
+            y: 10,
+            w: 40,
+            h: 20,
+            actions: vec!["click".into()],
+            password: false,
+        }
+    }
+
+    #[test]
+    fn screen_controls_lists_refs_and_hides_password_values() {
+        let mut s = server();
+        s.backend_mut().listed = Some(vec![
+            send_row(),
+            ScreenControl {
+                id: "0/0/2".into(),
+                role: "password text".into(),
+                label: "Password".into(),
+                x: 20,
+                y: 40,
+                w: 80,
+                h: 16,
+                actions: vec!["set".into()],
+                password: true,
+            },
+        ]);
+        let shot = call(&mut s, on(), "screenshot", json!({}));
+        let id = shot["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let listed = call(
+            &mut s,
+            on(),
+            "screen_controls",
+            json!({ "observation_id": id }),
+        );
+        assert_eq!(listed["isError"], false);
+        let rows = listed["structuredContent"]["controls"].as_array().unwrap();
+        assert_eq!(rows[0]["ref"], "0/0/1");
+        assert_eq!(rows[0]["label"], "Send");
+        assert_eq!(rows[0]["role"], "push button");
+        assert_eq!(rows[1]["label"], "Password");
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(listed["structuredContent"]["observation_id"], id);
+    }
+
+    #[test]
+    fn screen_controls_says_when_the_reader_is_missing() {
+        let mut s = server();
+        let listed = call(&mut s, on(), "screen_controls", json!({}));
+        assert_eq!(listed["isError"], true);
+        let msg = listed["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("not available"), "{msg}");
+    }
+
+    #[test]
+    fn click_by_ref_hits_the_control_center() {
+        let mut s = server();
+        s.backend_mut().listed = Some(vec![send_row()]);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let listed = call(&mut s, on(), "screen_controls", json!({}));
+        let id = listed["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.backend_mut().log.clear();
+        let click = call(
+            &mut s,
+            on(),
+            "click",
+            json!({ "ref": "0/0/1", "observation_id": id }),
+        );
+        assert_eq!(click["isError"], false, "{}", click["content"][0]["text"]);
+        let moved = s
+            .backend_mut()
+            .log
+            .iter()
+            .find(|e| e.starts_with("move:"))
+            .cloned()
+            .unwrap();
+        // Center of the Send button at desktop 40,20.
+        assert_eq!(moved, "move:40,20");
+        assert!(s.backend_mut().log.iter().any(|e| e == "btn:Left:true"));
+        let hint = s.click_target(&json!({ "ref": "0/0/1" })).unwrap();
+        assert_eq!(hint.label, "Send");
+        assert_eq!(hint.role, "push button");
+    }
+
+    #[test]
+    fn unknown_or_expired_ref_asks_to_read_the_controls_again() {
+        let mut s = server();
+        s.backend_mut().listed = Some(vec![send_row()]);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let _ = call(&mut s, on(), "screen_controls", json!({}));
+        s.backend_mut().log.clear();
+        let unknown = call(&mut s, on(), "click", json!({ "ref": "nope" }));
+        assert_eq!(unknown["isError"], true);
+        let msg = unknown["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("read the controls again"), "{msg}");
+        s.set_controls_ttl_ms(0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let expired = call(&mut s, on(), "click", json!({ "ref": "0/0/1" }));
+        assert_eq!(expired["isError"], true);
+        let msg = expired["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("read the controls again"), "{msg}");
+        assert!(
+            s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")),
+            "{:?}",
+            s.backend_mut().log
+        );
+    }
+
+    #[test]
+    fn stale_observation_refuses_a_ref_click() {
+        let mut s = server();
+        s.backend_mut().print = Some(print_one("Notes", "w1", 10, 10));
+        s.backend_mut().listed = Some(vec![send_row()]);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let _ = call(&mut s, on(), "screen_controls", json!({}));
+        s.backend_mut().print = Some(print_one("Mail", "w2", 10, 10));
+        s.backend_mut().log.clear();
+        let click = call(&mut s, on(), "click", json!({ "ref": "0/0/1" }));
+        assert_eq!(click["isError"], true);
+        let msg = click["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("read the controls again"), "{msg}");
+        assert!(s.backend_mut().log.iter().all(|e| !e.starts_with("btn:")));
+    }
+
+    #[test]
+    fn coordinate_click_still_needs_no_ref() {
+        let mut s = server();
+        s.backend_mut().listed = Some(vec![send_row()]);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let _ = call(&mut s, on(), "screen_controls", json!({}));
+        s.backend_mut().log.clear();
+        let click = call(&mut s, on(), "click", json!({ "x": 1, "y": 1 }));
+        assert_eq!(click["isError"], false);
+        assert!(s.backend_mut().log.iter().any(|e| e.starts_with("move:")));
+    }
+
+    #[test]
+    fn set_control_text_types_and_refuses_a_password_ref() {
+        let mut s = server();
+        s.backend_mut().listed = Some(vec![
+            ScreenControl {
+                id: "0/0/3".into(),
+                role: "entry".into(),
+                label: "Name".into(),
+                x: 10,
+                y: 10,
+                w: 20,
+                h: 10,
+                actions: vec!["set".into()],
+                password: false,
+            },
+            ScreenControl {
+                id: "0/0/2".into(),
+                role: "password text".into(),
+                label: "Password".into(),
+                x: 10,
+                y: 30,
+                w: 20,
+                h: 10,
+                actions: vec!["set".into()],
+                password: true,
+            },
+        ]);
+        let _ = call(&mut s, on(), "screenshot", json!({}));
+        let _ = call(&mut s, on(), "screen_controls", json!({}));
+        s.backend_mut().log.clear();
+        let typed = call(
+            &mut s,
+            on(),
+            "set_control_text",
+            json!({ "ref": "0/0/3", "text": "Ada" }),
+        );
+        assert_eq!(typed["isError"], false, "{}", typed["content"][0]["text"]);
+        assert!(s.backend_mut().log.iter().any(|e| e == "type:Ada"));
+        let refused = call(
+            &mut s,
+            on(),
+            "set_control_text",
+            json!({ "ref": "0/0/2", "text": "secret" }),
+        );
+        assert_eq!(refused["isError"], true);
+        assert!(!s.backend_mut().log.iter().any(|e| e.contains("secret")));
+    }
+
+    #[test]
+    fn control_line_parses_a_tab_row() {
+        let row =
+            parse_control_line("0/1\tpush button\tSend\t20\t10\t40\t20\tclick,press\t0").unwrap();
+        assert_eq!(row.id, "0/1");
+        assert_eq!(row.label, "Send");
+        assert_eq!(row.actions, vec!["click", "press"]);
+        assert!(!row.password);
+        let secret =
+            parse_control_line("0/2\tpassword text\tPassword\t1\t2\t3\t4\tset\t1").unwrap();
+        assert!(secret.password);
+        assert_eq!(secret.label, "Password");
     }
 
     #[test]

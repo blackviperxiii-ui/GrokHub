@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 
 pub const NAMES: &[&str] = &[
     "screenshot",
+    "screen_controls",
     "click",
+    "set_control_text",
     "move",
     "drag",
     "scroll",
@@ -34,17 +36,34 @@ pub fn schemas() -> Vec<Value> {
             &[],
         ),
         tool(
+            "screen_controls",
+            "List actionable controls of the focused window: ref, role, label, bounds, and actions. Password fields show a label only. The list expires after 30 seconds.",
+            json!({ "monitor": monitor, "observation_id": observation_id }),
+            &[],
+        ),
+        tool(
             "click",
-            "Click at screenshot coordinates. double repeats the click. Pass observation_id from the last screenshot.",
+            "Click at screenshot coordinates, or pass ref from screen_controls instead of x and y. double repeats the click. Pass observation_id from the last screenshot.",
             json!({
                 "x": {"type": "number"},
                 "y": {"type": "number"},
+                "ref": {"type": "string"},
                 "button": button,
                 "double": {"type": "boolean"},
                 "monitor": monitor,
                 "observation_id": observation_id
             }),
-            &["x", "y"],
+            &[],
+        ),
+        tool(
+            "set_control_text",
+            "Click a control from screen_controls and type text into it. Password refs are refused.",
+            json!({
+                "ref": {"type": "string"},
+                "text": {"type": "string"},
+                "observation_id": observation_id
+            }),
+            &["ref", "text"],
         ),
         tool(
             "move",
@@ -152,6 +171,18 @@ mod tests {
         }
         assert_eq!(
             schema_miss(&tools, "click", r#"{"x":1,"y":2,"observation_id":"o1"}"#),
+            None
+        );
+        assert_eq!(
+            schema_miss(&tools, "click", r#"{"ref":"0/0/1","observation_id":"o1"}"#),
+            None
+        );
+        assert_eq!(
+            schema_miss(&tools, "screen_controls", r#"{"observation_id":"o1"}"#),
+            None
+        );
+        assert_eq!(
+            schema_miss(&tools, "set_control_text", r#"{"ref":"0/0/1","text":"hi"}"#),
             None
         );
         assert_eq!(
