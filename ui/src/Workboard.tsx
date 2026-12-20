@@ -106,12 +106,14 @@ export function confirmText(n: number): string {
     : `Delete ${n} archived cards and their logs for good?`;
 }
 
-/** Archived cards whose title, detail or notes hold `query`, any case. */
-export function findArchived(cards: BoardCard[], query: string): BoardCard[] {
+/** Cards whose title, detail or notes hold `query`, any case. */
+export function findCards(cards: BoardCard[], query: string): BoardCard[] {
   const q = query.trim().toLowerCase();
   if (!q) return cards;
   return cards.filter((c) => [c.title, c.detail, c.notes].some((t) => t.toLowerCase().includes(q)));
 }
+
+export const findArchived = findCards;
 
 /** The cabin's Workboards page on the same workboard.json. Every change goes
  * through the shared board lock and merge, so neither app overwrites the
@@ -145,8 +147,12 @@ export function Workboard({
 }) {
   const [kind, setKind] = useState<WorkboardKind>("cards");
   const kindOrder: WorkboardKind[] = ["cards", "sessions"];
+  function selectKind(next: WorkboardKind) {
+    setKind(next);
+    if (next === "sessions") setActiveQuery("");
+  }
   const { onKeyDown: onKindTabsKeyDown } = useRovingTabs({
-    onMove: (index) => setKind(kindOrder[index] ?? kind),
+    onMove: (index) => selectKind(kindOrder[index] ?? kind),
   });
   const [page, setPage] = useState<BoardPage | null>(null);
   const [pick, setPick] = useState<WorkflowPick>(null);
@@ -160,6 +166,7 @@ export function Workboard({
   const [cardNote, setCardNote] = useState<{ id: string; note: NonNullable<Note> } | null>(null);
   const [busy, setBusy] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [activeQuery, setActiveQuery] = useState("");
   const [query, setQuery] = useState("");
   /** A bulk delete waiting for its confirm: days, 0 for all. */
   const [bulk, setBulk] = useState<number | null>(null);
@@ -399,16 +406,24 @@ export function Workboard({
 
   /** A drop: onto a card puts the dragged card just above it, onto a lane at its end. */
   function dropCard(id: string, what: BoardAct) {
-    if (busy) return;
+    if (busy || filtered) return;
     const card = page?.columns.flatMap((c) => c.cards).find((c) => c.id === id);
     if (card) void act(card, what);
   }
 
   const total = page ? page.columns.reduce((n, c) => n + c.cards.length, 0) : 0;
+  const filtered = activeQuery.trim().length > 0;
   const lanes = page ? page.columns.map((c) => ({ lane: c.lane, label: c.label })) : [];
-  const shown = page
-    ? page.columns.filter((col) => col.lane !== "followUp" || col.cards.length > 0 || dragging)
+  const filteredColumns = page
+    ? page.columns.map((col) => ({
+        ...col,
+        cards: filtered ? findCards(col.cards, activeQuery) : col.cards,
+      }))
     : [];
+  const shown = filteredColumns.filter(
+    (col) => col.lane !== "followUp" || col.cards.length > 0 || dragging,
+  );
+  const visibleTotal = shown.reduce((n, c) => n + c.cards.length, 0);
   // Keyboard drag walks these in reading order. Follow up's own cards are not
   // drop spots, so only its lane is.
   const dropOrder = shown.flatMap((col) => [
@@ -443,7 +458,7 @@ export function Workboard({
             aria-selected={kind === "cards"}
             tabIndex={kind === "cards" ? 0 : -1}
             className={kind === "cards" ? "active" : undefined}
-            onClick={() => setKind("cards")}
+            onClick={() => selectKind("cards")}
           >
             Cards
           </button>
@@ -453,7 +468,7 @@ export function Workboard({
             aria-selected={kind === "sessions"}
             tabIndex={kind === "sessions" ? 0 : -1}
             className={kind === "sessions" ? "active" : undefined}
-            onClick={() => setKind("sessions")}
+            onClick={() => selectKind("sessions")}
           >
             Sessions
           </button>
@@ -491,6 +506,25 @@ export function Workboard({
           <p className="wb-help-text">{KEYBOARD_HELP}</p>
         </div>
       </div>
+      <div className="wb-filter-bar">
+        <input
+          aria-label="Find an active card"
+          placeholder="Find an active card"
+          value={activeQuery}
+          onChange={(e) => setActiveQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && activeQuery) {
+              e.preventDefault();
+              setActiveQuery("");
+            }
+          }}
+        />
+        {activeQuery && (
+          <button type="button" className="quiet" onClick={() => setActiveQuery("")}>
+            Clear
+          </button>
+        )}
+      </div>
       <StatusLine note={note} />
       {reattach && (
         <button type="button" className="quiet" disabled={busy} onClick={() => void attachAgain()}>
@@ -524,7 +558,15 @@ export function Workboard({
           </button>
         </div>
       )}
-      {page && total > 0 && (
+      {page && total > 0 && visibleTotal === 0 && (
+        <div className="wb-empty-state">
+          <p className="empty">No active card matches.</p>
+          <button type="button" className="quiet" onClick={() => setActiveQuery("")}>
+            Clear filter
+          </button>
+        </div>
+      )}
+      {page && total > 0 && visibleTotal > 0 && (
         <BoardDndProvider
           active={dragging}
           over={dragOver}
@@ -571,6 +613,7 @@ export function Workboard({
                       at={at}
                       count={col.cards.length}
                       busy={busy}
+                      filtered={filtered}
                       now={now}
                       isOpen={open === card.id}
                       resumable={resumable && Boolean(onResume)}
@@ -648,7 +691,7 @@ export function Workboard({
                 }}
               />
               <ul className="rows" aria-label="Archived cards">
-                {findArchived(page.archived, query).map((card) => (
+                {findCards(page.archived, query).map((card) => (
                   <ArchivedRow
                     key={card.id}
                     card={card}
@@ -658,7 +701,7 @@ export function Workboard({
                   />
                 ))}
               </ul>
-              {findArchived(page.archived, query).length === 0 && (
+              {findCards(page.archived, query).length === 0 && (
                 <p className="card-status">No archived card matches.</p>
               )}
             </>
@@ -1142,6 +1185,7 @@ function BoardCardRow({
   at,
   count,
   busy,
+  filtered,
   now,
   isOpen,
   resumable,
@@ -1168,6 +1212,7 @@ function BoardCardRow({
   at: number;
   count: number;
   busy: boolean;
+  filtered: boolean;
   now: number;
   isOpen: boolean;
   resumable: boolean;
@@ -1194,13 +1239,13 @@ function BoardCardRow({
   const [checking, setChecking] = useState<number | null>(null);
   const [confirmAction, setConfirmAction] = useState<null | "stop" | "unlink" | "delete">(null);
   const [done, total] = card.progress;
-  const canDrag = editing === null && notes === null;
+  const canDrag = !filtered && editing === null && notes === null;
   const canStop =
     (card.running || card.steps.some((s) => s.status === "planned" || s.status === "doing")) &&
     lane !== "done";
   const { attach, attachHandle, rowProps, handleProps, dragging, dropAbove } = useBoardCard(
     { id: card.id, lane },
-    { draggable: !busy && canDrag, droppable: lane !== "followUp" },
+    { draggable: !busy && canDrag, droppable: !filtered && lane !== "followUp" },
   );
 
   async function saveEdit(event: FormEvent) {
