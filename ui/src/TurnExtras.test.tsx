@@ -120,27 +120,52 @@ describe("ModelLine", () => {
 });
 
 describe("FindingsCard", () => {
-  it("renders the findings and a pill per fix; a pill hands its prompt over", async () => {
+  it("renders the findings and toggle chips; a chip selects without applying", async () => {
     const onFix = vi.fn();
     render(<FindingsCard event={FINDINGS} onFix={onFix} />);
     expect(screen.getByText("Findings from this run")).toBeVisible();
     expect(screen.getByText("Port 53 is taken by another service")).toBeVisible();
     expect(screen.getByText("high")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Fix port 53 conflict" }));
-    expect(onFix).toHaveBeenCalledWith("Fix port 53 conflict: Stop the other service");
+    const pill = screen.getByRole("button", { name: "Fix port 53 conflict" });
+    expect(pill).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "Run selected (0)" })).toBeDisabled();
+    await userEvent.click(pill);
+    expect(pill).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Run selected (1)" })).toBeEnabled();
+    expect(onFix).not.toHaveBeenCalled();
   });
 
-  it("offers Do all when a batch exists, and Dismiss sets the card aside", async () => {
+  it("toggles several chips and runs the selected prompts in card order", async () => {
     const onFix = vi.fn();
-    const { rerender } = render(
+    render(<FindingsCard event={FINDINGS} onFix={onFix} />);
+    await userEvent.click(screen.getByRole("button", { name: "Explain all" }));
+    await userEvent.click(screen.getByRole("button", { name: "Fix port 53 conflict" }));
+    expect(screen.getByRole("button", { name: "Fix port 53 conflict" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "Explain all" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (2)" }));
+    expect(onFix).toHaveBeenCalledWith(
+      "Fix port 53 conflict: Stop the other service\nExplain all: Explain each finding",
+    );
+  });
+
+  it("offers Do all from the event batch or every fix, and Dismiss sets the card aside", async () => {
+    const onFix = vi.fn();
+    const { unmount } = render(
       <FindingsCard event={{ ...FINDINGS, doAll: ["Fix 1/2", "Fix 2/2"] }} onFix={onFix} />,
     );
     await userEvent.click(screen.getByRole("button", { name: "Do all" }));
     expect(onFix).toHaveBeenCalledWith("Fix 1/2\nFix 2/2");
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByText("Findings from this run")).toBeNull();
-    rerender(<FindingsCard event={FINDINGS} onFix={onFix} />);
-    expect(screen.queryByRole("button", { name: "Do all" })).toBeNull();
+    unmount();
+    render(<FindingsCard event={FINDINGS} onFix={onFix} />);
+    await userEvent.click(screen.getByRole("button", { name: "Do all" }));
+    expect(onFix).toHaveBeenLastCalledWith(
+      "Fix port 53 conflict: Stop the other service\nExplain all: Explain each finding",
+    );
   });
 });
 

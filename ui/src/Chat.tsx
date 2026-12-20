@@ -1359,7 +1359,7 @@ function LogItem({
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
   onConfirm: (item: Item, yes: boolean) => void;
-  /** A findings pill: put the fix in the composer, unsent. */
+  /** Findings Run selected or Do all: put the prompts in the composer, unsent. */
   onFix: (text: string) => void;
   /** A panel button: the chat sends its action as the next turn. */
   onPanelAction: (panelId: string, action: string) => void;
