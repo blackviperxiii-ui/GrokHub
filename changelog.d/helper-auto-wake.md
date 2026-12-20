@@ -1,0 +1,1 @@
+- A background helper that finishes while its chat is idle starts the parent again so the result is read, unless you stopped the chat. Consecutive wakes stop after three until you send a message.

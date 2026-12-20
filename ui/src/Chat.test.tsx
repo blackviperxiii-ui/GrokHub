@@ -3455,6 +3455,23 @@ describe("Chat steering", () => {
     await act(async () => ends[2]("end_turn"));
   });
 
+  it("a finished helper wakes an idle chat and its reply shows", async () => {
+    const ends = turns();
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "start the helper{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.sendChat.mock.calls[0][0];
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
+    emit(id, { kind: "awake" });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+    emit(id, { kind: "text", text: "The helper finished the build." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    await waitFor(() => expect(screen.getByText("The helper finished the build.")).toBeVisible());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).toBeNull());
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+  });
+
   it("unread steers come back as the next turn instead of being dropped", async () => {
     const ends = turns();
     api.steerChat.mockResolvedValue(true);

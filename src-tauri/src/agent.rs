@@ -327,6 +327,9 @@ pub enum UiEvent {
     Unsteered {
         texts: Vec<String>,
     },
+    /// A background helper finished and this idle chat is starting a turn
+    /// to read the notice. The page marks the chat running before the reply.
+    Awake,
     /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
@@ -1071,6 +1074,11 @@ impl Session {
     /// A prompt runs now.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    /// A desktop episode is paused and waiting for the person to continue.
+    pub fn paused(&self) -> bool {
+        self.resume_due.load(Ordering::SeqCst) || self.episode().is_some_and(|open| open.paused)
     }
 
     #[cfg(test)]
@@ -3161,6 +3169,10 @@ mod tests {
             })
             .expect("json"),
             serde_json::json!({"kind": "unsteered", "texts": ["then deploy"]})
+        );
+        assert_eq!(
+            serde_json::to_value(UiEvent::Awake).expect("json"),
+            serde_json::json!({"kind": "awake"})
         );
         assert_eq!(
             serde_json::to_value(UiEvent::Thought { text: "hmm".into() }).expect("json"),

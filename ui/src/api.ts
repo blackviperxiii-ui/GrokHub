@@ -290,6 +290,8 @@ export type ChatEvent =
     }
   /** Steers the reply never read; each runs as the next turn. */
   | { kind: "unsteered"; texts: string[] }
+  /** A background helper finished; the idle chat is starting a turn to read it. */
+  | { kind: "awake" }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
