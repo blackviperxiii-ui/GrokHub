@@ -2297,6 +2297,14 @@ function ChatInner({
     composerRef.current?.focus();
   }
 
+  function commentInChat(line: string) {
+    setDraft((now) => {
+      const trimmed = now.trim();
+      return trimmed ? `${trimmed}\n${line}` : line;
+    });
+    composerRef.current?.focus();
+  }
+
   const virtualRevealRef = useRef<{
     jumpToMessage: (targetId: string) => void;
     jumpToItem: (index: number) => void;
@@ -4513,6 +4521,8 @@ function ChatInner({
                   );
                 }}
                 onError={setError}
+                onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                onCommentPlan={() => commentInChat("About the completed plan: ")}
               />
             </div>
           )}
@@ -4683,6 +4693,8 @@ function ChatInner({
                 );
               }}
               onError={setError}
+              onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+              onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}

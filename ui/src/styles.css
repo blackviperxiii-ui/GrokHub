@@ -12713,6 +12713,41 @@ fieldset.channel label {
   cursor: pointer;
 }
 
+.todo-plan-open {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.todo-plan-detail-window ul {
+  margin: 4px 0 0;
+  padding-left: 1.2em;
+}
+
+.todo-plan-detail-close {
+  min-width: 2rem;
+}
+
+.todo-plan-detail-comment {
+  display: flex;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.todo-plan-done-actions {
+  justify-content: center;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;

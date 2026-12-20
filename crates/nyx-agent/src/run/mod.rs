@@ -1066,6 +1066,12 @@ fn run_turn(
                     );
                 }
             };
+        if !input.conversation_id.is_empty() {
+            let rows = crate::session_tools::todos_for(input.conversation_id);
+            if !rows.is_empty() {
+                on_event(LoopEvent::Todos(rows));
+            }
+        }
         if let Some(stop) = repeats::after_tool_batch(
             input,
             history,

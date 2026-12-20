@@ -62,7 +62,7 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "todo_write",
-            "description": "Replace the session todo list (the work ledger). Set merge to true to update rows by id. Status is pending, in_progress, waiting_user, waiting_external, completed, cancelled, or failed.",
+            "description": "Replace the session todo list (the work ledger). Set merge to true to update rows by id. After each step's tools finish, merge that row completed with a short finding and set the next in_progress. Do not batch checkoffs at turn end. Status is pending, in_progress, waiting_user, waiting_external, completed, cancelled, or failed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -298,6 +298,49 @@ fn store_todos(session: &str, rows: &[TodoItem]) {
         .insert(session.to_string(), rows.to_vec());
     persist_todos(session, rows);
     crate::tasks::mark_changed(session);
+}
+
+const STEP_FINDING_CAP: usize = 12;
+const STEP_FINDING_CHARS: usize = 160;
+
+fn is_session_tool(name: &str) -> bool {
+    matches!(name, "todo_write" | "ask_user_question" | "report_findings")
+}
+
+fn finding_line(name: &str, failed: bool, output: &str) -> String {
+    let mark = if failed { "failed" } else { "ok" };
+    let head = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let clipped: String = head.chars().take(STEP_FINDING_CHARS).collect();
+    if clipped.is_empty() {
+        format!("{name} ({mark})")
+    } else {
+        format!("{name} ({mark}): {clipped}")
+    }
+}
+
+/// Record one finished tool on the row that is `in_progress` right now, so a
+/// later `todo_write` merge can keep those lines as the step's review notes.
+pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, output: &str) {
+    if session.is_empty() || is_session_tool(name) {
+        return;
+    }
+    let mut rows = todos_for(session);
+    let Some(row) = rows.iter_mut().find(|row| row.status == "in_progress") else {
+        return;
+    };
+    let line = finding_line(name, failed, output);
+    if row.findings.iter().any(|found| found == &line) {
+        return;
+    }
+    if row.findings.len() >= STEP_FINDING_CAP {
+        row.findings.remove(0);
+    }
+    row.findings.push(line);
+    store_todos(session, &rows);
 }
 
 /// Change `session`'s rows in place; `edit` returns whether it changed any.
@@ -1614,11 +1657,15 @@ mod tests {
         let step2_done = json!({"merge": true, "todos": [{"id": "2", "status": "completed"}, {"id": "3", "status": "in_progress"}]}).to_string();
         let step3_done =
             json!({"merge": true, "todos": [{"id": "3", "status": "completed"}]}).to_string();
-        let read_args = json!({"path": sample.to_string_lossy()}).to_string();
+        let read_args = json!({"target_file": sample.to_string_lossy()}).to_string();
         let write_args =
             json!({"path": dir.join("out.txt").to_string_lossy(), "content": "ok"}).to_string();
-        let edit_args =
-            json!({"path": sample.to_string_lossy(), "old": "8080", "new": "9090"}).to_string();
+        let edit_args = json!({
+            "path": sample.to_string_lossy(),
+            "old_string": "8080",
+            "new_string": "9090"
+        })
+        .to_string();
 
         let pair =
             |id_a: &str, name_a: &str, args_a: &str, id_b: &str, name_b: &str, args_b: &str| {
@@ -1648,9 +1695,16 @@ mod tests {
             &session,
             chat(false, true),
             vec![
-                pair("1", "todo_write", &init, "2", "read", &read_args),
+                pair("1", "todo_write", &init, "2", "read_file", &read_args),
                 pair("3", "todo_write", &step1_done, "4", "write", &write_args),
-                pair("5", "todo_write", &step2_done, "6", "edit", &edit_args),
+                pair(
+                    "5",
+                    "todo_write",
+                    &step2_done,
+                    "6",
+                    "search_replace",
+                    &edit_args,
+                ),
                 call("7", "todo_write", &step3_done),
             ],
             &mut |ev| {
@@ -1660,17 +1714,23 @@ mod tests {
             },
         );
         assert_eq!(out.stop, crate::run::StopReason::EndTurn);
-        assert_eq!(
-            snapshots.len(),
-            4,
-            "expected one live LoopEvent::Todos per todo_write"
+        assert!(
+            snapshots.len() >= 4,
+            "expected a live LoopEvent::Todos for each todo_write, got {}",
+            snapshots.len()
         );
         assert_eq!(snapshots[0][0].how.as_deref(), Some("read notes.txt"));
         assert_eq!(snapshots[0][0].status, "in_progress");
-        assert_eq!(snapshots[1][0].status, "completed");
-        assert_eq!(snapshots[1][1].status, "in_progress");
-        assert_eq!(snapshots[2][1].status, "completed");
-        assert_eq!(snapshots[2][2].status, "in_progress");
+        let after_first = snapshots
+            .iter()
+            .find(|rows| rows[0].status == "completed" && rows[1].status == "in_progress")
+            .expect("step 1 completed and step 2 in progress");
+        assert_eq!(after_first[0].status, "completed");
+        let after_second = snapshots
+            .iter()
+            .find(|rows| rows[1].status == "completed" && rows[2].status == "in_progress")
+            .expect("step 2 completed and step 3 in progress");
+        assert_eq!(after_second[1].status, "completed");
 
         let final_rows = todos_for(&session);
         assert_eq!(final_rows.len(), 3);
@@ -1681,6 +1741,14 @@ mod tests {
         assert_eq!(final_rows[0].how.as_deref(), Some("read notes.txt"));
         assert_eq!(final_rows[1].how.as_deref(), Some("edit src/lib.rs"));
         assert_eq!(final_rows[2].how.as_deref(), Some("cargo test --lib"));
+        assert!(
+            final_rows[0]
+                .findings
+                .iter()
+                .any(|line| line.contains("read_file") && line.contains("port")),
+            "step 1 should keep the read result: {:?}",
+            final_rows[0].findings
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
     }
@@ -1892,5 +1960,44 @@ mod tests {
         assert_eq!(rows[1].worker.as_deref(), Some("t1"));
         assert_eq!(rows[1].findings, vec!["Needs a key"]);
         assert_eq!(rows[0].decisions, vec!["Use the old API"]);
+    }
+
+    #[test]
+    fn note_tool_on_active_step_records_work_on_the_in_progress_row() {
+        let cfg = scratch("stepworkcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("stepwork");
+        set_todos_in_cache(
+            &session,
+            vec![
+                TodoItem {
+                    id: "1".into(),
+                    content: "Inspect notes".into(),
+                    status: "in_progress".into(),
+                    ..TodoItem::default()
+                },
+                TodoItem {
+                    id: "2".into(),
+                    content: "Patch handler".into(),
+                    status: "pending".into(),
+                    ..TodoItem::default()
+                },
+            ],
+        );
+        note_tool_on_active_step(&session, "todo_write", false, "ignored");
+        note_tool_on_active_step(&session, "read_file", false, "port = 8080\nmore");
+        let rows = todos_for(&session);
+        assert_eq!(rows[0].findings, vec!["read_file (ok): port = 8080"]);
+        assert!(rows[1].findings.is_empty());
+        let mut merged = todos_for(&session);
+        apply_todos(
+            &mut merged,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}, {"id": "2", "status": "in_progress"}]}),
+        )
+        .unwrap();
+        assert_eq!(merged[0].status, "completed");
+        assert_eq!(merged[0].findings, vec!["read_file (ok): port = 8080"]);
+        assert_eq!(merged[1].status, "in_progress");
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }
