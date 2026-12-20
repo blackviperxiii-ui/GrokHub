@@ -3247,6 +3247,17 @@ describe("Chat history", () => {
     expect(screen.getByText("pick a paint colour")).toBeVisible();
   });
 
+  it("a delete that returns false keeps the message and reports it wasn't saved", async () => {
+    api.getStartChat.mockResolvedValue(SAVED);
+    api.forgetMessage.mockReset().mockResolvedValue(false);
+    render(<Chat onOpenSettings={() => {}} />);
+    fireEvent.contextMenu(await screen.findByText("pick a paint colour"));
+    await userEvent.click(screen.getByRole("menuitem", { name: DELETE_MESSAGE_LABEL }));
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText(/wasn't saved yet/i)).toBeVisible();
+    expect(screen.getByText("pick a paint colour")).toBeVisible();
+  });
+
   it("the web app offers no message menu", async () => {
     api.getStartChat.mockResolvedValue(SAVED);
     api.sendChat.mockResolvedValue("end_turn");

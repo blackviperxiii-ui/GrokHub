@@ -407,4 +407,31 @@ describe("useChipRow", () => {
     expect(api.quickChips).not.toHaveBeenCalled();
     expect(screen.queryByRole("group")).toBeNull();
   });
+
+  it("hides the previous chat's chips immediately when conversationId changes", async () => {
+    api.quickChips
+      .mockResolvedValueOnce([chip("c1", "Old chip", { action: "ask" })])
+      .mockReturnValueOnce(new Promise(() => {}));
+    const Switcher = ({ id }: { id: string }) => {
+      const row = useChipRow({ surface: "composer", conversationId: id, draft: "", busy: false, active: true });
+      return (
+        <QuickChips
+          chips={engineStripChips(row.chips)}
+          busy={false}
+          onTap={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.picked(found);
+          }}
+          onHide={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.hide(found);
+          }}
+        />
+      );
+    };
+    const { rerender } = render(<Switcher id="chat-a" />);
+    expect(await screen.findByRole("button", { name: "Old chip" })).toBeVisible();
+    rerender(<Switcher id="chat-b" />);
+    expect(screen.queryByRole("button", { name: "Old chip" })).toBeNull();
+  });
 });

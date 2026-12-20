@@ -271,4 +271,24 @@ describe("useLocalSetup", () => {
     );
     expect(api.downloadModels).not.toHaveBeenCalled();
   });
+
+  it("stays stopped if Stop is pressed while startLocalEngineDownload resolves with an error", async () => {
+    let finish!: (value: { state: "missing"; progress: number; error: string | null }) => void;
+    api.getLocalAi.mockResolvedValue(view("missing"));
+    api.startLocalEngineDownload.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() => expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1));
+    act(() => result.current.stop());
+    expect(result.current.phase).toEqual({ kind: "stopped" });
+    await act(async () => {
+      finish({ state: "missing", progress: 0, error: "network" });
+      await Promise.resolve();
+    });
+    expect(result.current.phase).toEqual({ kind: "stopped" });
+  });
 });

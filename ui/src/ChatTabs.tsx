@@ -120,6 +120,7 @@ export function ChatTabs({
   }
 
   async function archive(id: string) {
+    if (busy) return;
     try {
       await chatTabArchive(id);
       if (id === activeId) onNew();
@@ -130,6 +131,7 @@ export function ChatTabs({
   }
 
   async function softDelete(id: string) {
+    if (busy) return;
     try {
       await chatTabSoftDelete(id);
       if (id === activeId) onNew();
@@ -140,6 +142,7 @@ export function ChatTabs({
   }
 
   async function restoreArchived(id: string) {
+    if (busy) return;
     try {
       await chatTabUnarchive(id);
       onSwitch(id);
@@ -150,6 +153,7 @@ export function ChatTabs({
   }
 
   async function restoreDeleted(id: string) {
+    if (busy) return;
     try {
       await chatTabRestoreDeleted(id);
       onSwitch(id);
@@ -377,6 +381,7 @@ export function ChatTabs({
       {askClear && (
         <ClearChatDialog
           onConfirm={() => {
+            if (busy) return;
             const id = askClear;
             setAskClear(null);
             void clear(id);
