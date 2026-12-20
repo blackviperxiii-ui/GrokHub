@@ -417,6 +417,15 @@ pub fn citation_reject(problems: &[String]) -> Verdict {
     })
 }
 
+/// Append a used skill's `## Verification` text to the goal the checker sees.
+/// Requirements stay parsed from the original goal.
+pub fn goal_with_how_to_check(goal: &str, how: Option<&str>) -> String {
+    match how.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(how) => format!("{goal}\n\nHow to check:\n{how}"),
+        None => goal.to_string(),
+    }
+}
+
 fn checker_user_text(
     goal: &str,
     obs: &Observation,
@@ -803,5 +812,50 @@ mod tests {
         );
         assert!(body.contains("e1 step=1 tool=click"), "{body}");
         assert!(!body.contains("base64"), "{body}");
+    }
+
+    #[test]
+    fn how_to_check_joins_the_goal_and_leaves_requirements_alone() {
+        assert_eq!(
+            goal_with_how_to_check("Turn on Wi-Fi", None),
+            "Turn on Wi-Fi"
+        );
+        let goal = goal_with_how_to_check("Turn on Wi-Fi", Some("Confirm the toggle is on."));
+        assert_eq!(
+            goal,
+            "Turn on Wi-Fi\n\nHow to check:\nConfirm the toggle is on."
+        );
+        let reqs = requirements("Turn on Wi-Fi");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].id, "r1");
+        assert_eq!(reqs[0].text, "Turn on Wi-Fi");
+        let obs = Observation::from_output(&ToolOutput::ok("windows: Settings"));
+        let call = verify_call_with(
+            "grok-4.3",
+            CLASS_JUDGE,
+            Some(BACKGROUND_EFFORT),
+            &goal,
+            &obs,
+            "ep",
+            &requirements("Turn on Wi-Fi"),
+            &[],
+            None,
+        );
+        let body = match &call.request().input[1] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        assert!(
+            body.contains("Goal:\nTurn on Wi-Fi\n\nHow to check:\nConfirm the toggle is on."),
+            "{body}"
+        );
+        assert!(body.contains("Requirements:\n"), "{body}");
+        assert!(
+            !body.contains("- r1: Confirm the toggle"),
+            "requirements stay from the original goal: {body}"
+        );
     }
 }
