@@ -1,0 +1,1 @@
+- While a reply runs, each chat can Steer the next line into that reply or Queue it. The choice and the queued tasks stay after a reload, and starting a queued task writes a handoff record.

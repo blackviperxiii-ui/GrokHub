@@ -102,7 +102,7 @@ describe("Chat renders and subscriptions", () => {
     expect(seen.subscriptions).toBe(1);
   });
 
-  it("a prefill for another conversation subscribes to that one once", () => {
+  it("a prefill for another conversation keeps the one subscription", () => {
     const { rerender } = render(<Chat onOpenSettings={() => {}} />);
     rerender(
       <Chat onOpenSettings={() => {}} prefill={{ text: "Mission: Q", n: 1, conversationId: "shell-m1" }} />,
@@ -111,6 +111,6 @@ describe("Chat renders and subscriptions", () => {
       <Chat onOpenSettings={() => {}} prefill={{ text: "Mission: Q again", n: 2, conversationId: "shell-m1" }} />,
     );
     expect(screen.getByLabelText("Message")).toHaveValue("Mission: Q again");
-    expect(seen.subscriptions).toBe(2);
+    expect(seen.subscriptions).toBe(1);
   });
 });

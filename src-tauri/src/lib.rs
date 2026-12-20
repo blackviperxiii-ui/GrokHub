@@ -22,6 +22,7 @@ mod brand_guard;
 pub mod browser_attach;
 pub mod capabilities;
 pub mod card_chat;
+pub(crate) mod chat_handoff;
 mod catalog_refresh;
 pub mod change_rows;
 pub mod changes;
@@ -3799,6 +3800,21 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             drive(args)?,
             arg(args, "lines")?,
         )),
+        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
+        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+            state,
+            drive(args)?,
+            arg(args, "mode")?,
+        )),
+        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+            state,
+            drive(args)?,
+            arg(args, "text")?,
+        )),
+        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+            state,
+            drive(args)?,
+        )),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -5392,6 +5408,10 @@ pub fn run() {
             steer_chat,
             commands::held_followups::load_held_followups,
             commands::held_followups::save_held_followups,
+            commands::chat_handoff::load_busy_mode,
+            commands::chat_handoff::save_busy_mode,
+            commands::chat_handoff::note_task_handoff,
+            commands::chat_handoff::load_task_handoff,
             turns::read_turn,
             turns::side_chat,
             turns::tell_main,

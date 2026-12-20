@@ -917,6 +917,26 @@ export function saveHeldFollowups(
   return invoke<void>("save_held_followups", { conversationId, lines });
 }
 
+/** Steer joins the running reply. Queue holds the line for the next turn. */
+export function loadBusyMode(conversationId: string): Promise<string> {
+  return invoke<string>("load_busy_mode", { conversationId });
+}
+
+export function saveBusyMode(conversationId: string, mode: string): Promise<void> {
+  return invoke<void>("save_busy_mode", { conversationId, mode });
+}
+
+/** The queued task that just started as this chat's next turn. */
+export function noteTaskHandoff(conversationId: string, text: string): Promise<void> {
+  return invoke<void>("note_task_handoff", { conversationId, text });
+}
+
+export function loadTaskHandoff(
+  conversationId: string,
+): Promise<{ text: string; at: number } | null> {
+  return invoke<{ text: string; at: number } | null>("load_task_handoff", { conversationId });
+}
+
 export function closeChat(conversationId: string): Promise<void> {
   return invoke<void>("close_chat", { conversationId });
 }
