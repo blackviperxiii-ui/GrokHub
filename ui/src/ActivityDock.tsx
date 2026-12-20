@@ -31,7 +31,6 @@ export function ActivityDock({
   now?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const dock = useDismiss<HTMLElement>(open, () => setOpen(false));
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
     if (fixedNow !== undefined) return;
@@ -40,6 +39,8 @@ export function ActivityDock({
   }, [fixedNow]);
   const now = fixedNow ?? Math.max(tick, ...items.map((i) => i.at));
   const shown = dockItems(items, now);
+  if (open && shown.length === 0) setOpen(false);
+  const dock = useDismiss<HTMLElement>(open && shown.length > 0, () => setOpen(false));
   if (shown.length === 0) return null;
   const waiting = shown.some((i) => i.status === "waiting");
   const listed = shown.slice(0, DOCK_MAX);

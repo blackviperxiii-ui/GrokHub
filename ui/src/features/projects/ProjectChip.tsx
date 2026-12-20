@@ -222,7 +222,15 @@ export function ProjectChip({ state, busy }: { state: ChatProjectState; busy: bo
         </button>
       )}
       {open && (
-        <Menu ref={menuRef} className="card chat-project-menu" aria-label="Attach a project">
+        <Menu
+          ref={menuRef}
+          className="card chat-project-menu"
+          aria-label="Attach a project"
+          onClose={() => {
+            close();
+            toggleRef.current?.focus();
+          }}
+        >
           {recent.state === "ok" &&
             recent.rows.map((row) => (
               <MenuItem key={row.id} className="quiet" onClick={() => choose(row.path)}>
