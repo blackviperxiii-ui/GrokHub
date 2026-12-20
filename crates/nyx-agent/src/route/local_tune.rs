@@ -350,22 +350,26 @@ fn promote_bar(mean: f64) -> f64 {
 }
 
 pub fn load(dir: &Path) -> BTreeMap<String, Record> {
-    let mut all: BTreeMap<String, Record> = std::fs::read_to_string(dir.join(TUNE_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    try_load(dir).unwrap_or_default()
+}
+
+fn try_load(dir: &Path) -> Result<BTreeMap<String, Record>, String> {
+    let text = match std::fs::read_to_string(dir.join(TUNE_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut all: BTreeMap<String, Record> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
     // Old records may describe settings the child never received. Drop
     // ambiguous comparisons rather than transferring their scores.
     all.retain(|key, _| key.starts_with(LOADED_KEY_PREFIX));
-    all
+    Ok(all)
 }
 
-fn save(dir: &Path, all: &BTreeMap<String, Record>) {
-    let Ok(json) = serde_json::to_string_pretty(all) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join(TUNE_FILE), json);
+fn save(dir: &Path, all: &BTreeMap<String, Record>) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?;
+    nyx_core::work_file::write_private_atomic(&dir.join(TUNE_FILE), &json)
 }
 
 /// Which arm a planned launch runs, carried on it to [`started`].
@@ -433,14 +437,20 @@ pub fn current_under(dir: &Path, key: &str, cands: &[Arm], base: Arm, explore: b
 /// replies count for its arm from now on.
 pub fn started(token: &str, dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load(dir);
+    let Ok(mut all) = try_load(dir) else {
+        *running = None;
+        return;
+    };
     all.entry(tag.key.clone()).or_default().started(
         &tag.arm.label(),
         &tag.base.label(),
         headroom_mb,
         &tag.cands,
     );
-    save(dir, &all);
+    if save(dir, &all).is_err() {
+        *running = None;
+        return;
+    }
     *running = Some(Running {
         token: token.to_string(),
         dir: dir.to_path_buf(),
@@ -451,11 +461,21 @@ pub fn started(token: &str, dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
 /// Only a confirmed chat-child allocation failure can exclude a trial.
 /// Do not penalize the deterministic baseline or unrelated engine errors.
 pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) -> bool {
+    record_failed_allocation(dir, tag, save)
+}
+
+fn record_failed_allocation(
+    dir: &Path,
+    tag: &Tag,
+    write: impl FnOnce(&Path, &BTreeMap<String, Record>) -> Result<(), String>,
+) -> bool {
     if tag.arm == tag.base {
         return false;
     }
     let _lock = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load(dir);
+    let Ok(mut all) = try_load(dir) else {
+        return false;
+    };
     let rec = all.entry(tag.key.clone()).or_default();
     let label = tag.arm.label();
     if !rec.banned.insert(label.clone()) {
@@ -467,8 +487,9 @@ pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) -> bool {
     if rec.promoted.as_deref() == Some(&label) {
         rec.promoted = Some(tag.base.label());
     }
-    save(dir, &all);
-    true
+    // The lazy recovery caller only requests a restart when the next
+    // planner can actually read the recorded ban.
+    write(dir, &all).is_ok()
 }
 
 /// A newly unknown/reloaded child must not keep collecting old measurements.
@@ -509,13 +530,15 @@ fn store_observation(token: &str, reward: f64, work: Workload) {
         return;
     };
     let t = &run.tag;
-    let mut all = load(&run.dir);
+    let Ok(mut all) = try_load(&run.dir) else {
+        return;
+    };
     let rec = all.entry(t.key.clone()).or_default();
     if rec.promoted.is_none() {
         rec.promoted = Some(t.base.label());
     }
     rec.observe_workload(&t.arm.label(), reward, work, &t.cands);
-    save(&run.dir, &all);
+    let _ = save(&run.dir, &all);
 }
 
 #[cfg(test)]

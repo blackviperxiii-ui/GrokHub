@@ -298,12 +298,73 @@ fn allocation_failure_retires_the_trial_without_a_successful_reply() {
         canary: Some(label.clone()),
         ..Default::default()
     };
-    save(&dir, &[(tag.key.clone(), rec)].into());
+    save(&dir, &[(tag.key.clone(), rec)].into()).unwrap();
     assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), trial);
     assert!(failed_allocation(&dir, &tag));
-    assert!(!failed_allocation(&dir, &tag), "do not schedule a second restart");
+    assert!(
+        !failed_allocation(&dir, &tag),
+        "do not schedule a second restart"
+    );
     let rec = load(&dir).remove(&tag.key).unwrap();
     assert!(rec.banned.contains(&label));
     assert_eq!(rec.stats(&label).n, 0);
     assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), base);
+}
+
+#[test]
+fn failed_trial_is_not_reported_until_its_ban_is_saved() {
+    let dir = crate::harness::test_dir("local-tune-failed-write");
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let tag = Tag {
+        key: performance_key("fixture", "Normal"),
+        routed: true,
+        arm: trial,
+        base,
+        cands: vec![base, trial],
+    };
+    let rec = Record {
+        promoted: Some(base.label()),
+        canary: Some(trial.label()),
+        ..Default::default()
+    };
+    save(&dir, &[(tag.key.clone(), rec)].into()).unwrap();
+    let path = dir.join(TUNE_FILE);
+    let incumbent = std::fs::read(&path).unwrap();
+
+    assert!(!record_failed_allocation(&dir, &tag, |_, attempted| {
+        assert!(attempted[&tag.key].banned.contains(&trial.label()));
+        Err("injected write failure".into())
+    }));
+    assert_eq!(std::fs::read(&path).unwrap(), incumbent);
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), trial);
+
+    assert!(failed_allocation(&dir, &tag));
+    let recorded = std::fs::read(&path).unwrap();
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), base);
+    assert!(!record_failed_allocation(&dir, &tag, |_, _| panic!(
+        "duplicate ban must not write"
+    )));
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+}
+
+#[test]
+fn unreadable_tuning_history_is_not_replaced_with_empty_state() {
+    let dir = crate::harness::test_dir("local-tune-preserve-history");
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let tag = Tag {
+        key: performance_key("fixture", "Normal"),
+        routed: true,
+        arm: trial,
+        base,
+        cands: vec![base, trial],
+    };
+    let path = dir.join(TUNE_FILE);
+    let old = b"{\"workload-launch-v4|prior\":{";
+    std::fs::write(&path, old).unwrap();
+    assert!(!failed_allocation(&dir, &tag));
+    started("preserve-history", &dir, &tag, None);
+    observe("preserve-history", 40.0, 500.0, 200);
+    assert_eq!(std::fs::read(path).unwrap(), old);
 }

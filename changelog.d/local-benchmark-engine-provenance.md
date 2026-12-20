@@ -1,0 +1,3 @@
+- Local model speed and recommendations now use benchmarks verified for the running managed engine and backend. Unknown or changed engines show estimates rather than another build’s measurements.
+- Local AI: an unsaved first-load benchmark cannot choose a different model or backend.
+- Model Library and installation offers use the same verified-engine benchmark scope as Local AI.

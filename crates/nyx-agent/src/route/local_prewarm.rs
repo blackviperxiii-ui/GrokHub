@@ -34,6 +34,7 @@ const IO_WAITS: u32 = 30;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static RUN_GEN: AtomicU64 = AtomicU64::new(0);
 /// Files warmed: path, size, when (unix seconds).
 static WARMED: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
@@ -74,10 +75,26 @@ pub fn busy() -> bool {
 
 /// Cancel any active or queued model prewarm (e.g. while gaming).
 pub fn cancel() {
+    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
     CANCELLED.store(true, Ordering::SeqCst);
 }
 
-/// True when prewarm was cancelled by the gaming guard.
+fn cancelled_for(epoch: u64) -> bool {
+    CANCEL_EPOCH.load(Ordering::SeqCst) != epoch || cancelled()
+}
+
+pub(super) fn allowed(
+    enabled: bool,
+    quiet: bool,
+    busy: bool,
+    gaming: bool,
+    level: nyx_core::local_governor::Level,
+) -> bool {
+    use nyx_core::local_governor::Level;
+    enabled && !quiet && !busy && !gaming && matches!(level, Level::Normal | Level::RampUp)
+}
+
+/// True when the most recent model warm-up was cancelled.
 pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
 }
@@ -86,12 +103,24 @@ fn now_secs() -> u64 {
     nyx_core::now_ms() / 1000
 }
 
+/// Capture before discovery as well as before actual disk reads.
+pub(super) fn admission_epoch() -> u64 {
+    CANCEL_EPOCH.load(Ordering::SeqCst)
+}
+
+fn admission_current(epoch: u64) -> bool {
+    admission_epoch() == epoch
+}
+
 /// Read the `files` that are [`due`] on one background thread. `gaming`
 /// paces it slower and counts only unused memory as room; `fresh` (a usual
 /// chat time is near) looks at every file however recently it was warmed.
 /// A file still cached is skipped either way. Returns whether a thread
 /// started.
-pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
+pub(super) fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool, epoch: u64) -> bool {
+    if !admission_current(epoch) {
+        return false;
+    }
     let now = now_secs();
     let files: Vec<PathBuf> = {
         let warmed = WARMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,7 +135,7 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
         seen.retain(|f| !super::local_warm::resident_pct(f).is_some_and(|p| p >= CACHED_PCT));
         seen
     };
-    if files.is_empty() || BUSY.swap(true, Ordering::SeqCst) {
+    if files.is_empty() || !admission_current(epoch) || BUSY.swap(true, Ordering::SeqCst) {
         return false;
     }
     let run_gen = RUN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -116,10 +145,10 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
         .spawn(move || {
             lower_priority();
             for f in files {
-                if CANCELLED.load(Ordering::SeqCst) {
+                if cancelled_for(epoch) {
                     break;
                 }
-                warm_one(&f, gaming);
+                warm_one(&f, gaming, epoch);
             }
             if RUN_GEN.load(Ordering::SeqCst) == run_gen {
                 BUSY.store(false, Ordering::SeqCst);
@@ -134,13 +163,13 @@ pub fn start(files: Vec<PathBuf>, gaming: bool, fresh: bool) -> bool {
     true
 }
 
-fn warm_one(path: &Path, gaming: bool) {
+fn warm_one(path: &Path, gaming: bool, epoch: u64) {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let began = Instant::now();
-    match read_into_cache(path, gaming, free_mb) {
+    match read_into_cache(path, gaming, free_mb, epoch) {
         Ok(len) => {
             let at = now_secs();
             let mut warmed = WARMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,6 +189,7 @@ fn read_into_cache(
     path: &Path,
     gaming: bool,
     free: fn(bool) -> Option<u64>,
+    epoch: u64,
 ) -> Result<u64, &'static str> {
     let mut file = std::fs::File::open(path).map_err(|_| "can't open the file")?;
     let len = file.metadata().map_err(|_| "can't read the file")?.len();
@@ -173,7 +203,7 @@ fn read_into_cache(
     let began = Instant::now();
     let mut chunks: u32 = 0;
     loop {
-        if CANCELLED.load(Ordering::SeqCst) {
+        if cancelled_for(epoch) {
             return Err("prewarm cancelled");
         }
         let n = file.read(&mut buf).map_err(|_| "read failed")?;
@@ -184,20 +214,25 @@ fn read_into_cache(
         chunks += 1;
         std::thread::sleep(pace(read, began.elapsed(), rate));
         if chunks.is_multiple_of(8) {
-            wait_for_room(gaming, free)?;
+            wait_for_room(gaming, free, epoch)?;
         }
     }
 }
 
 /// Between chunks: stop when memory runs short, wait while the disk is busy.
-fn wait_for_room(gaming: bool, free: fn(bool) -> Option<u64>) -> Result<(), &'static str> {
+fn wait_for_room(
+    gaming: bool,
+    free: fn(bool) -> Option<u64>,
+    epoch: u64,
+) -> Result<(), &'static str> {
     for _ in 0..IO_WAITS {
-        if CANCELLED.load(Ordering::SeqCst) {
+        if cancelled_for(epoch) {
             return Err("prewarm cancelled");
         }
-        if pressure("memory").is_some_and(|p| p > MEM_BUSY_PCT)
-            || free(gaming).is_some_and(|f| f < SPARE_MB / 2)
-        {
+        let Some(free_mb) = free(gaming) else {
+            return Err("free memory is no longer known");
+        };
+        if pressure("memory").is_some_and(|p| p > MEM_BUSY_PCT) || free_mb < SPARE_MB / 2 {
             return Err("memory got busy");
         }
         if !pressure("io").is_some_and(|p| p > IO_BUSY_PCT) {
@@ -299,15 +334,25 @@ mod tests {
         std::fs::write(&file, vec![1u8; CHUNK * 6 + 5]).expect("write");
         let len = (CHUNK * 6 + 5) as u64;
         assert_eq!(
-            read_into_cache(&file, false, |_| Some(SPARE_MB * 4)),
+            read_into_cache(
+                &file,
+                false,
+                |_| Some(SPARE_MB * 4),
+                CANCEL_EPOCH.load(Ordering::SeqCst)
+            ),
             Ok(len)
         );
         assert_eq!(
-            read_into_cache(&file, false, |_| Some(SPARE_MB - 1)),
+            read_into_cache(
+                &file,
+                false,
+                |_| Some(SPARE_MB - 1),
+                CANCEL_EPOCH.load(Ordering::SeqCst)
+            ),
             Err("not enough free memory")
         );
         assert_eq!(
-            read_into_cache(&file, true, |_| None),
+            read_into_cache(&file, true, |_| None, CANCEL_EPOCH.load(Ordering::SeqCst)),
             Err("not enough free memory"),
             "no reading means no warming"
         );
@@ -340,9 +385,59 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_survives_a_racing_warmup_reset() {
+        let epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
+        cancel();
+        CANCELLED.store(false, Ordering::SeqCst);
+        assert!(cancelled_for(epoch));
+        assert!(!cancelled_for(CANCEL_EPOCH.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn a_cancel_during_model_discovery_invalidates_the_whole_scan() {
+        let scan = admission_epoch();
+        cancel();
+        assert!(!admission_current(scan));
+        assert!(!start(
+            vec![PathBuf::from("not-read.gguf")],
+            false,
+            true,
+            scan
+        ));
+        assert!(admission_current(admission_epoch()));
+        CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn prewarm_yields_to_sleep_settings_foreground_work_and_pressure() {
+        use nyx_core::local_governor::Level;
+        assert!(allowed(true, false, false, false, Level::Normal));
+        assert!(allowed(true, false, false, false, Level::RampUp));
+        assert!(!allowed(false, false, false, false, Level::Normal));
+        assert!(!allowed(true, true, false, false, Level::Normal));
+        assert!(!allowed(true, false, true, false, Level::Normal));
+        assert!(!allowed(true, false, false, true, Level::Normal));
+        assert!(!allowed(true, false, false, false, Level::Throttle));
+        assert!(!allowed(true, false, false, false, Level::Unload));
+    }
+
+    #[test]
+    fn prewarm_stops_if_a_memory_probe_becomes_unavailable() {
+        CANCELLED.store(false, Ordering::SeqCst);
+        assert_eq!(
+            wait_for_room(false, |_| None, CANCEL_EPOCH.load(Ordering::SeqCst)),
+            Err("free memory is no longer known")
+        );
+    }
+
+    #[test]
     fn wait_for_room_exits_immediately_when_cancelled() {
         CANCELLED.store(true, Ordering::SeqCst);
-        let res = wait_for_room(false, |_| Some(SPARE_MB * 2));
+        let res = wait_for_room(
+            false,
+            |_| Some(SPARE_MB * 2),
+            CANCEL_EPOCH.load(Ordering::SeqCst),
+        );
         CANCELLED.store(false, Ordering::SeqCst);
         assert_eq!(res, Err("prewarm cancelled"));
     }

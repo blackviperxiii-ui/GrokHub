@@ -1102,3 +1102,30 @@ fn auto_home_prefers_the_small_everyday_catalog_model_over_26b() {
     let rx = gpu(&[16_304], 59_392);
     assert_eq!(auto_home_for(Some(&rx), &both), Some(everyday.path));
 }
+
+#[test]
+fn current_backend_picker_does_not_borrow_another_engine_build() {
+    let machine = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}CUDA");
+    let model = "fixture";
+    let mut history = BenchCache::new();
+    history.insert_measured(&machine, model, Some(13_369), 100.0, None);
+    history.insert_measured(&machine, model, None, 150.0, None);
+    assert_eq!(
+        history
+            .clone()
+            .for_verified_engine(&machine, 13_368)
+            .get(model),
+        None
+    );
+    history.insert_measured(&machine, model, Some(13_368), 3.0, None);
+    assert_eq!(
+        history
+            .clone()
+            .for_verified_engine(&machine, 13_368)
+            .get(model),
+        Some(3.0)
+    );
+    let unknown = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}Unknown");
+    history.insert_measured(&unknown, model, Some(13_368), 80.0, None);
+    assert!(history.for_verified_engine(&unknown, 13_368).is_empty());
+}

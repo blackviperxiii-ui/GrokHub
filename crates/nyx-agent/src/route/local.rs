@@ -221,7 +221,8 @@ static TIER: AtomicUsize = AtomicUsize::new(0);
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
     if !on {
-        // Off: nothing falls back to the device, so drop the chip and keep-warm.
+        // Off: neither a fallback nor an optional file prewarm may continue.
+        super::local_prewarm::cancel();
         note_fallback(false);
     }
 }
@@ -320,7 +321,7 @@ pub fn hardware_fits(config_dir: &std::path::Path) -> Vec<nyx_core::local_hw_fit
         .and_then(|m| nyx_core::local_picker::build_number(&m.version));
     let profile = lp.picker_profile(build);
     let machine = super::local_bench::machine_key_for_profile(&lp);
-    let bench = nyx_core::local_picker::BenchCache::load_for(config_dir, &machine);
+    let bench = super::local_bench::verified_cache(config_dir, &machine);
     let own = own_uncatalogued_files(config_dir);
     nyx_core::local_hw_fit::fits(
         &profile,

@@ -1,0 +1,1 @@
+- Local tuning saves history atomically and only retries a failed tuning profile after its rollback was actually recorded.
