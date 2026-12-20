@@ -131,6 +131,16 @@ pub fn pinned_ids(config_dir: &Path) -> Vec<String> {
 static PINS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static PINS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn write_pins_atomic(config_dir: &Path, ids: &[String]) -> Result<(), String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+    let seq = PINS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{PINS_FILE}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, config_dir.join(PINS_FILE)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// `/pin`: pins the chat, or unpins it when it is pinned. True when it is
 /// pinned now. A chat with no file yet can't be pinned.
 pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
@@ -149,12 +159,7 @@ pub fn toggle_pin(config_dir: &Path, id: &str) -> Result<bool, String> {
         ids.push(id.to_string());
         true
     };
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let raw = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-    let seq = PINS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = config_dir.join(format!("{PINS_FILE}.{}.{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, config_dir.join(PINS_FILE)).map_err(|e| e.to_string())?;
+    write_pins_atomic(config_dir, &ids)?;
     Ok(pinned)
 }
 
@@ -533,12 +538,12 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
     }
     crate::claude_chat::forget_chats(config_dir, &gone);
     crate::turns::forget_marks(config_dir, &gone);
+    let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pins = pinned_ids(config_dir);
-    let kept: Vec<&String> = pins.iter().filter(|p| !gone.contains(p)).collect();
-    if kept.len() != pins.len() {
-        if let Ok(raw) = serde_json::to_string(&kept) {
-            let _ = std::fs::write(config_dir.join(PINS_FILE), raw);
-        }
+    let before = pins.len();
+    let kept: Vec<String> = pins.into_iter().filter(|p| !gone.contains(p)).collect();
+    if kept.len() != before {
+        let _ = write_pins_atomic(config_dir, &kept);
     }
     Deleted { gone, failed }
 }
