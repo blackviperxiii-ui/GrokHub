@@ -310,6 +310,7 @@ export function AiModels() {
       else fail(err);
       return;
     }
+    if (me !== followed.current) return;
     signingIn.current = false;
     if (gone.current) return;
     setSignIn(null);

@@ -2368,4 +2368,28 @@ describe("Agents", () => {
     expect(await screen.findByText(TASKS_EMPTY)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
   });
+
+  it("does not let an earlier poll overwrite a newer stopTask queue response", async () => {
+    const runningTask = {
+      id: "t1",
+      title: "Build release",
+      status: "running",
+      live: true,
+    };
+    let resolvePoll!: (q: Queue) => void;
+    api.getQueue
+      .mockResolvedValueOnce({ tasks: [runningTask], todos: [], jobs: [] } as Queue)
+      .mockImplementationOnce(() => new Promise((r) => (resolvePoll = r)));
+    api.stopTask.mockResolvedValueOnce({ tasks: [], todos: [], jobs: [] } as Queue);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const row = await screen.findByRole("listitem", { name: "Build release" });
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledTimes(2), { timeout: 4000 }).catch(() => {});
+    await userEvent.click(within(row).getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Build release" })).toBeNull());
+    if (resolvePoll) {
+      await act(async () => resolvePoll({ tasks: [runningTask], todos: [], jobs: [] } as Queue));
+    }
+    expect(screen.queryByRole("listitem", { name: "Build release" })).toBeNull();
+  });
 });

@@ -175,6 +175,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     return () => cancelAnimationFrame(frame);
   }, [shown]);
 
+  const seqRef = useRef(0);
   const show = (next: LibraryView) => {
     setView(next);
     setStatus(next.status);
@@ -185,14 +186,18 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
   const run = async (act: () => Promise<LibraryView>): Promise<boolean> => {
+    const seq = ++seqRef.current;
     setError(null);
     try {
-      show(await act());
+      const next = await act();
+      if (seq === seqRef.current) show(next);
       return true;
     } catch (err) {
-      setError(errorText(err));
-      setLineupBusy(false);
-      setLineupStarted(false);
+      if (seq === seqRef.current) {
+        setError(errorText(err));
+        setLineupBusy(false);
+        setLineupStarted(false);
+      }
       return false;
     }
   };
@@ -229,22 +234,32 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   };
 
   const reload = () => {
+    const seq = ++seqRef.current;
     setError(null);
-    void getModelLibrary().then(show, (err: unknown) => setError(errorText(err)));
+    void getModelLibrary().then(
+      (next) => {
+        if (seq === seqRef.current) show(next);
+      },
+      (err: unknown) => {
+        if (seq === seqRef.current) setError(errorText(err));
+      },
+    );
   };
 
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
+    const initSeq = ++seqRef.current;
     getModelLibrary().then(
       (next) => {
-        if (!dropped) show(next);
+        if (!dropped && initSeq === seqRef.current) show(next);
       },
       (err: unknown) => {
-        if (!dropped) setError(errorText(err));
+        if (!dropped && initSeq === seqRef.current) setError(errorText(err));
       },
     );
     void onModelLibraryEvent((next) => {
+      if (dropped) return;
       setStatus(next);
       if (!next.running && !next.job) {
         setLineupBusy(false);
@@ -253,17 +268,21 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
+        const seq = ++seqRef.current;
         getModelLibrary().then(
           (fresh) => {
-            if (!dropped) show(fresh);
+            if (!dropped && seq === seqRef.current) show(fresh);
           },
           () => undefined,
         );
       }
-    }).then((un) => {
-      if (dropped) un();
-      else stop = un;
-    });
+    }).then(
+      (un) => {
+        if (dropped) un();
+        else stop = un;
+      },
+      () => undefined,
+    );
     return () => {
       dropped = true;
       stop?.();

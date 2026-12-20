@@ -34,6 +34,7 @@ import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
+import { safeExternalUrl } from "./external";
 
 export type LibraryTab =
   | "all"
@@ -642,7 +643,11 @@ function ArtifactsGallery({
           onOpen={() =>
             void run(async () => {
               if (typeof openChatArtifact === "function") await openChatArtifact(open.item.path);
-              else if (open.item.kind === "link") window.open(open.item.path, "_blank", "noopener");
+              else if (open.item.kind === "link") {
+                const safe = safeExternalUrl(open.item.path);
+                if (!safe) throw new Error("Only web links (http or https) can be opened.");
+                window.open(safe, "_blank", "noopener,noreferrer");
+              }
             })
           }
           onCopy={() => void copyPath(open.item.path)}

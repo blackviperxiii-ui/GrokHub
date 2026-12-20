@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getBrowserAttach, saveBrowserAttach, type BrowserAttach as Shape } from "./browserAttachApi";
 import { PRODUCT_NAME } from "./brand";
 
@@ -11,37 +11,48 @@ export function BrowserAttach() {
   const [endpoint, setEndpoint] = useState("");
   const [site, setSite] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const seqRef = useRef(0);
+  const busyRef = useRef(false);
 
   useEffect(() => {
+    const seq = ++seqRef.current;
     getBrowserAttach().then(
       (next) => {
+        if (seq !== seqRef.current) return;
         setShown(next);
         if (next) setEndpoint(next.endpoint);
       },
-      () => setShown(null),
+      () => {
+        if (seq === seqRef.current) setShown(null);
+      },
     );
   }, []);
 
   if (!shown) return null;
 
   async function save(origins: string[], at = endpoint) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setError(null);
     try {
       const next = await saveBrowserAttach(at, origins);
-      if (!next) return false;
+      if (seq !== seqRef.current || !next) return false;
       setShown(next);
       setEndpoint(next.endpoint);
       return true;
     } catch (err) {
-      setError(errorText(err));
+      if (seq === seqRef.current) setError(errorText(err));
       return false;
+    } finally {
+      busyRef.current = false;
     }
   }
 
   async function add(event: FormEvent) {
     event.preventDefault();
     const wanted = site.trim();
-    if (!wanted || !shown) return;
+    if (!wanted || !shown || busyRef.current) return;
     if (await save([...shown.origins, wanted])) setSite("");
   }
 

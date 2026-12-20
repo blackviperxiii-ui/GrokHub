@@ -23,17 +23,39 @@ export function LocalModelsSource() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getLocalModelNews().then(setPage, (err: unknown) => setError(errorText(err)));
+    let live = true;
+    getLocalModelNews().then(
+      (next) => {
+        if (live) setPage(next);
+      },
+      (err: unknown) => {
+        if (live) setError(errorText(err));
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, []);
 
   // A check runs off the page: read its note again until it has finished.
-  const checking = page?.on === true && page.note === CHECKING;
+  const checking = page?.on === true && page.note === CHECKING && !error;
   useEffect(() => {
     if (!checking) return;
+    let live = true;
     const timer = setTimeout(() => {
-      getLocalModelNews().then(setPage, (err: unknown) => setError(errorText(err)));
+      getLocalModelNews().then(
+        (next) => {
+          if (live) setPage(next);
+        },
+        (err: unknown) => {
+          if (live) setError(errorText(err));
+        },
+      );
     }, POLL_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
   }, [checking, page]);
 
   async function run(work: () => Promise<LocalModelNews>) {
