@@ -532,20 +532,36 @@ impl HttpLocalRuntime {
         if sent.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        match sent {
+        let result = match sent {
             Ok(resp) if resp.status() >= 400 => {
                 let code = resp.status();
                 let body = resp.into_string().unwrap_or_default();
-                Ok(Err(StatusBody { code, body }))
+                Err(StatusBody { code, body })
             }
-            Ok(resp) => Ok(Ok(resp)),
-            Err(nyx_core::http::Error::Status { code, body, .. }) => {
-                Ok(Err(StatusBody { code, body }))
-            }
-            Err(other) => Err(request_failed_http(other)),
+            Ok(resp) => return Ok(Ok(resp)),
+            Err(nyx_core::http::Error::Status { code, body, .. }) => Err(StatusBody { code, body }),
+            Err(other) => return Err(request_failed_http(other)),
+        };
+        if self.routed && self.busy.is_some()
+            && self.model == super::local_preset::SLOT_CHAT
+            && let Err(status) = &result
+            && is_lazy_chat_load_error(status)
+        {
+            super::local_sidecar::note_lazy_chat_allocation_failure(&self.token);
         }
+        Ok(result)
     }
 }
+
+fn is_lazy_chat_load_error(status: &StatusBody) -> bool {
+    if status.code != 500 {
+        return false;
+    }
+    serde_json::from_str::<Value>(&status.body).is_ok_and(|body| {
+        body.pointer("/error/message").and_then(Value::as_str) == Some("model name=chat failed to load")
+    })
+}
+
 
 impl LocalRuntime for HttpLocalRuntime {
     fn sees_pictures(&self) -> bool {
@@ -1801,6 +1817,18 @@ impl LocalRuntime for FleetGpuRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_pinned_router_chat_load_failure_is_an_oom_candidate() {
+        let response = |code, message| StatusBody {
+            code,
+            body: serde_json::json!({"error": {"message": message, "type": "server_error"}}).to_string(),
+        };
+        assert!(is_lazy_chat_load_error(&response(500, "model name=chat failed to load")));
+        assert!(!is_lazy_chat_load_error(&response(500, "model name=embed failed to load")));
+        assert!(!is_lazy_chat_load_error(&response(503, "model name=chat failed to load")));
+        assert!(!is_lazy_chat_load_error(&response(500, "inference failed after chat had loaded")));
+    }
+
     use super::*;
     use crate::route::local_sidecar::fake_server::FakeServer;
 

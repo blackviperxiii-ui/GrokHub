@@ -1,0 +1,2 @@
+- Local AI: a confirmed allocation failure while the managed chat child loads on its first request now retires that trial and requests a safe restart. Unrelated server errors and embedding failures do not retire the chat profile.
+- Local AI: CPU-only vision also keeps its visual projector off the GPU in managed mode. Plans with tensor splitting or specialized ROCm load settings take the single-model launch rather than losing those settings at the preset boundary.

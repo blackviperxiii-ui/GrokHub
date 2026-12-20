@@ -450,15 +450,17 @@ pub fn started(token: &str, dir: &Path, tag: &Tag, headroom_mb: Option<u64>) {
 
 /// Only a confirmed chat-child allocation failure can exclude a trial.
 /// Do not penalize the deterministic baseline or unrelated engine errors.
-pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) {
+pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) -> bool {
     if tag.arm == tag.base {
-        return;
+        return false;
     }
     let _lock = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load(dir);
     let rec = all.entry(tag.key.clone()).or_default();
     let label = tag.arm.label();
-    rec.banned.insert(label.clone());
+    if !rec.banned.insert(label.clone()) {
+        return false;
+    }
     if rec.canary.as_deref() == Some(&label) {
         rec.canary = None;
     }
@@ -466,6 +468,7 @@ pub(crate) fn failed_allocation(dir: &Path, tag: &Tag) {
         rec.promoted = Some(tag.base.label());
     }
     save(dir, &all);
+    true
 }
 
 /// A newly unknown/reloaded child must not keep collecting old measurements.
