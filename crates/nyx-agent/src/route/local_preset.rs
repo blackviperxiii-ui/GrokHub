@@ -206,6 +206,7 @@ impl RouterPreset {
             if has("--parallel") {
                 put_extra(chat, "parallel", &l.run.seqs().to_string());
             }
+            chat.extra.retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
             if let Some(unified) = l.run.slots.kv_unified {
                 let flag = if unified { "kv-unified" } else { "no-kv-unified" };
                 if has(&format!("--{flag}")) {
@@ -792,12 +793,20 @@ mod tests {
             mb: 128,
             off_gpu_flag: true,
         }));
+        l.run.slots.kv_unified = Some(false);
+        l.mlock = true;
         let mut vision = RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
         vision.configure_coload(Some(&l), free(Some(48_000)), help);
         let vision_ini = vision.render_ini();
         let (chat_ini, embed_ini) = vision_ini.split_once("[embed]\n").unwrap();
         assert!(chat_ini.contains("no-mmproj-offload = true"));
         assert!(!embed_ini.contains("no-mmproj-offload"));
+        assert!(chat_ini.contains("no-kv-unified = true"));
+        assert!(chat_ini.contains("load-mode = mmap+mlock"));
+        assert!(!embed_ini.contains("load-mode"));
+        l.run.slots.kv_unified = Some(true);
+        vision.configure_coload(Some(&l), free(Some(48_000)), help);
+        assert!(vision.render_ini().lines().any(|line| line == "kv-unified = true"));
         assert!(l.to_args().iter().any(|flag| flag == "--no-mmproj-offload"));
 
         l.tensor_split = Some(vec![4, 6]);

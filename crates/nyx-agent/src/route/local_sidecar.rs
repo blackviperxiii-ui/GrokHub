@@ -1485,7 +1485,12 @@ fn start_planned(
                 if blame.ran() {
                     super::local_vision::note_refused(&paths.binary, &paths.model);
                 }
-                if let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref()) {
+                // A healthy router parent alone says nothing about
+                // whether its lazily loaded chat child fits, either as the
+                // original plan or as a safety fallback.
+                if !routed
+                    && let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref())
+                {
                     if attempt > 0 || gpu_err.is_some() {
                         let tuned = autoconfig::Tuned {
                             ngl: l.ngl,
@@ -1496,9 +1501,7 @@ fn start_planned(
                             clean: 0,
                         };
                         let _ = autoconfig::save_tuned(dir, key, &tuned);
-                    } else if !routed {
-                        // A healthy router parent alone says nothing about
-                        // whether its lazily loaded chat child fits.
+                    } else {
                         let _ = autoconfig::clean_start(dir, key, l.all_layers);
                     }
                 }
