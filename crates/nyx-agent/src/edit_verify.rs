@@ -1057,7 +1057,8 @@ mod tests {
         let dir = temp_ws("verify-exec");
         let cmd = VerifyCommand {
             kind: "shell-check",
-            command: "echo verify-ok > verify.txt && echo done".to_string(),
+            // `;` and not `&&`: Windows runs commands in PowerShell 5.1, which has no `&&`.
+            command: "echo verify-ok > verify.txt; echo done".to_string(),
             label: "echo".to_string(),
         };
         let out = run_verify(&dir, None, &cmd, &|| false);
@@ -1066,6 +1067,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("verify.txt"))
                 .unwrap()
+                .trim_start_matches('\u{feff}')
                 .trim(),
             "verify-ok"
         );
