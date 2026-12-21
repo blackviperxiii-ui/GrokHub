@@ -2040,10 +2040,6 @@ span.profile-avatar {
     mask-image: linear-gradient(to bottom, black calc(100% - 12px), transparent);
   }
 
-  .chat-side:empty {
-    display: none;
-  }
-
   .chat-side > .nyx-dock {
     display: flex;
     flex-direction: column;

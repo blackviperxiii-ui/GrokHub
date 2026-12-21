@@ -196,6 +196,7 @@ describe("styles.css views rail and top bar", () => {
     expect(rule(dock, ".chat-side {")).toContain("width: 180px;");
     const side = mediaBlocks(CSS, `(min-width: ${SIDE_MIN_WIDTH}px)`).find((b) => b.includes(".chat-side {")) ?? "";
     expect(rule(side, ".chat-side {")).toContain("width: 320px;");
+    expect(CSS).not.toMatch(/\.chat-side:empty\s*\{[^}]*display:\s*none/);
   });
 
   it("opens Objectives beside chat's columns at the same widths, hidden below them", () => {
