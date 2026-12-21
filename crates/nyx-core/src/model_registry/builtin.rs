@@ -592,6 +592,40 @@ mod tests {
     ];
 
     #[test]
+    fn openrouter_openai_catalog_priors_enrich_discovered_models() {
+        use crate::model_registry::{card, search_scores, ModelMeta};
+
+        for key in [
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-5.4",
+            "openai/gpt-5.4-mini",
+            "openai/gpt-5.4-pro",
+            "openai/gpt-chat-latest",
+        ] {
+            let mut meta = ModelMeta {
+                id: format!("openrouter/{key}"),
+                ..ModelMeta::default()
+            };
+            card::fill(&mut meta, &[]);
+            assert!(meta.context_length.is_some(), "{key}");
+            assert_eq!(meta.tool_calling, Some(true), "{key}");
+            assert!(
+                meta.input_modalities
+                    .as_ref()
+                    .is_some_and(|modes| modes.iter().any(|m| m == "image")),
+                "{key}"
+            );
+            assert!(
+                search_scores::get(key).is_some_and(|row| row.estimate),
+                "{key}"
+            );
+            assert_eq!(meta.card.caps.search, search_scores::for_id(key), "{key}");
+        }
+    }
+
+    #[test]
     fn the_bundled_file_parses_and_every_row_is_sound() {
         let rows = bundled();
         assert!(rows.len() >= 40, "{} rows", rows.len());
@@ -632,17 +666,25 @@ mod tests {
             for v in [p.intelligence].into_iter().flatten() {
                 assert!(v <= 100, "{}", p.key);
             }
+            if p.gone_since.is_none() {
+                assert!(
+                    p.context.is_some_and(|n| n > 0),
+                    "{}: context required",
+                    p.key
+                );
+                assert!(
+                    p.input.as_ref().is_some_and(|modes| !modes.is_empty()),
+                    "{}: explicit input modalities required",
+                    p.key
+                );
+            }
             // Selection metadata is required: no sparse routing priors.
             assert!(
                 p.caps.is_some() && p.roles.as_ref().is_some_and(|r| !r.is_empty()),
                 "{}: caps and roles required",
                 p.key
             );
-            assert!(
-                p.intelligence.is_some(),
-                "{}: intelligence required",
-                p.key
-            );
+            assert!(p.intelligence.is_some(), "{}: intelligence required", p.key);
             assert!(
                 p.best_for.as_ref().is_some_and(|v| !v.is_empty()),
                 "{}: best_for required",
