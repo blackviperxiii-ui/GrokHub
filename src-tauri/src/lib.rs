@@ -54,6 +54,7 @@ pub(crate) use commands::workboard::{noted_resume, noted_say, sessions_board_fac
 pub mod command_box;
 #[cfg(desktop)]
 pub(crate) mod companions;
+pub mod dialogue_reflect;
 // The Code tab's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
@@ -1361,7 +1362,15 @@ async fn toggle_message_reaction(
     message_id: String,
     emoji: String,
 ) -> Result<Vec<nyx_core::chat_meta::ReactionEntry>, String> {
-    history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
+    let entries =
+        history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)?;
+    let active = entries
+        .iter()
+        .any(|e| e.message_id == message_id && e.emoji == emoji);
+    if active && nyx_core::chat_meta::sentiment_of(&emoji).1 < 0 {
+        dialogue_reflect::note_negative_reaction(&state.config_dir, &emoji);
+    }
+    Ok(entries)
 }
 
 /// One message from the composer: its text, how it runs and attached files
@@ -1406,6 +1415,9 @@ fn save_last_chat(state: &ShellState, conversation_id: &str) {
     let now = current(state);
     if now.last_chat == conversation_id {
         return;
+    }
+    if !now.last_chat.is_empty() {
+        dialogue_reflect::note_chat_switch(&state.config_dir, &now.last_chat);
     }
     let next = ShellSettings {
         last_chat: conversation_id.to_string(),
@@ -1662,6 +1674,7 @@ pub(crate) async fn chat_turn(
             // self-review and skill trials.
             if !scratch {
                 chat_trials::turn_end(&config_dir, &conversation_id, &text, started, now);
+                dialogue_reflect::note_turn_end(&config_dir, &conversation_id, &text);
             }
         }
         stop
@@ -5069,6 +5082,7 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
             {

@@ -1356,7 +1356,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
 
 /// The model Reflect asks first: the signed-in one online, else Local AI when
 /// it runs. `None` leaves the chats to the rules.
-fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static str)> {
+pub(crate) fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static str)> {
     if let Ok((client, _)) = crate::model_client() {
         let client = crate::with_service_tier(client, config_dir);
         return Some((client, nyx_agent::DEFAULT_MODEL));
