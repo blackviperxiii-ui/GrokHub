@@ -6965,6 +6965,56 @@ export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
 }
 
+export interface ChatGptPlanModel {
+  slug: string;
+  displayName: string;
+}
+
+export interface ChatGptPlanStatus {
+  signedIn: boolean;
+  allowed: boolean;
+  email: string | null;
+  models: ChatGptPlanModel[];
+}
+
+export interface ChatGptSignIn {
+  url: string;
+  opened: boolean;
+  why: string;
+}
+
+export interface ChatGptSignInStatus {
+  waiting: ChatGptSignIn | null;
+}
+
+export function chatgptPlanStatus(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("chatgpt_plan_status");
+}
+
+export function startChatGptSignIn(): Promise<ChatGptSignIn> {
+  return invoke<ChatGptSignIn>("start_chatgpt_sign_in");
+}
+
+export function waitChatGptSignIn(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("wait_chatgpt_sign_in");
+}
+
+export function chatgptSignInStatus(): Promise<ChatGptSignInStatus> {
+  return invoke<ChatGptSignInStatus>("chatgpt_sign_in_status");
+}
+
+export function stopChatGptSignIn(): Promise<void> {
+  return invoke<void>("stop_chatgpt_sign_in");
+}
+
+export function allowChatGptPlan(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("allow_chatgpt_plan");
+}
+
+export function signOutChatGptPlan(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("sign_out_chatgpt_plan");
+}
+
 /** Allows a provider's destination so Auto can use its models. */
 export function allowAiProvider(id: string): Promise<AiModelsView> {
   return invoke<AiModelsView>("allow_ai_provider", { id });

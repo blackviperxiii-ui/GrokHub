@@ -5,8 +5,8 @@ use tauri::{AppHandle, State};
 #[cfg(desktop)]
 use crate::claude_chat;
 use crate::{
-    ai_models, capabilities, local_ai, local_engine, local_use, model_library, off_main, opener,
-    openrouter_sign_in, prompt_tidy, ShellState,
+    ai_models, capabilities, chatgpt_sign_in, local_ai, local_engine, local_use, model_library,
+    off_main, opener, openrouter_sign_in, prompt_tidy, ShellState,
 };
 
 #[tauri::command]
@@ -95,6 +95,72 @@ pub(crate) async fn openrouter_sign_in_status() -> Result<openrouter_sign_in::Si
 #[tauri::command]
 pub(crate) async fn stop_openrouter_sign_in() -> Result<(), String> {
     off_main(openrouter_sign_in::stop).await
+}
+
+/// ChatGPT plan status: signed in or not, whether OpenAI is allowed, models.
+#[tauri::command]
+pub(crate) async fn chatgpt_plan_status(
+    state: State<'_, ShellState>,
+) -> Result<nyx_agent::chatgpt_plan::PlanStatus, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_agent::chatgpt_plan::status(&dir)).await
+}
+
+/// Opens the ChatGPT sign-in page, or hands back the link of the one that waits.
+#[tauri::command]
+pub(crate) async fn start_chatgpt_sign_in(
+    state: State<'_, ShellState>,
+) -> Result<chatgpt_sign_in::SignInStarted, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || chatgpt_sign_in::start(&dir, opener::open)).await?
+}
+
+/// Waits for the ChatGPT browser sign-in to end.
+#[tauri::command]
+pub(crate) async fn wait_chatgpt_sign_in() -> Result<nyx_agent::chatgpt_plan::PlanStatus, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    off_main(chatgpt_sign_in::wait).await?
+}
+
+#[tauri::command]
+pub(crate) async fn chatgpt_sign_in_status() -> Result<chatgpt_sign_in::SignInStatus, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    off_main(chatgpt_sign_in::status).await
+}
+
+#[tauri::command]
+pub(crate) async fn stop_chatgpt_sign_in() -> Result<(), String> {
+    off_main(chatgpt_sign_in::stop).await
+}
+
+/// Allow OpenAI so plan chats can leave this computer. The click is the user's.
+#[tauri::command]
+pub(crate) async fn allow_chatgpt_plan(
+    state: State<'_, ShellState>,
+) -> Result<nyx_agent::chatgpt_plan::PlanStatus, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::chatgpt_plan::allow(&dir, nyx_agent::harness::UserClick::from_click())?;
+        Ok(nyx_agent::chatgpt_plan::status(&dir))
+    })
+    .await?
+}
+
+/// Revokes the refresh token and clears the keyring session.
+#[tauri::command]
+pub(crate) async fn sign_out_chatgpt_plan(
+    state: State<'_, ShellState>,
+) -> Result<nyx_agent::chatgpt_plan::PlanStatus, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::chatgpt_plan::sign_out(&dir)?;
+        Ok(nyx_agent::chatgpt_plan::status(&dir))
+    })
+    .await?
 }
 
 /// Allows a provider's destination so Auto can use its models.

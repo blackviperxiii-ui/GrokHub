@@ -350,6 +350,9 @@ pub fn provider(config_dir: &Path, id: &str) -> Option<Provider> {
 /// Playbooks 8: which provider a `provider/model` id goes to, for the pre-send check.
 pub fn dest(config_dir: &Path, model: &str) -> nyx_core::adult_guard::Dest {
     use nyx_core::adult_guard::{dest_of, Dest};
+    if model.starts_with("chatgpt/") {
+        return Dest::OpenAi;
+    }
     let Some(p) = split_provider_model(model).and_then(|(pid, _)| provider(config_dir, pid)) else {
         return Dest::Other;
     };

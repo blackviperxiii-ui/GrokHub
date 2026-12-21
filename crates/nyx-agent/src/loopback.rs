@@ -1,5 +1,5 @@
 //! The `127.0.0.1` redirect a browser sign-in comes back to (MCP servers,
-//! OpenRouter). It answers strays with 404 and reads only `/callback`.
+//! OpenRouter, ChatGPT). It answers strays with 404 and reads the callback path.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -9,10 +9,15 @@ const READ_CAP: usize = 16 * 1024;
 
 /// A listener on a free loopback port and its `http://127.0.0.1:<port>/callback`.
 pub(crate) fn bind() -> Result<(TcpListener, String), String> {
+    bind_path("/callback")
+}
+
+/// Same listener, on `path`. Sign in with ChatGPT uses `/auth/callback`.
+pub(crate) fn bind_path(path: &str) -> Result<(TcpListener, String), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+    Ok((listener, format!("http://127.0.0.1:{port}{path}")))
 }
 
 fn close_page() -> Vec<u8> {
@@ -51,6 +56,18 @@ pub(crate) fn wait_code_until(
     wait: Duration,
     stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    wait_code_until_path(listener, state, who, wait, stop, "/callback")
+}
+
+/// Wait on `path` and return the code and any `client_id` the redirect sent.
+pub(crate) fn wait_hit_until(
+    listener: &TcpListener,
+    state: &str,
+    who: &str,
+    wait: Duration,
+    stop: &dyn Fn() -> bool,
+    path: &str,
+) -> Result<(String, Option<String>), String> {
     let deadline = Instant::now() + wait;
     loop {
         if stop() {
@@ -70,15 +87,27 @@ pub(crate) fn wait_code_until(
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let head = request_line(&mut stream);
-        if !head.starts_with("GET /callback") {
+        let want = format!("GET {path}");
+        if !head.starts_with(&want) {
             let _ = stream.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
             continue;
         }
         let _ = stream.write_all(&close_page());
-        return nyx_core::pkce::loopback_code(&head, state, who);
+        return nyx_core::pkce::loopback_hit(&head, state, who, path);
     }
+}
+
+fn wait_code_until_path(
+    listener: &TcpListener,
+    state: &str,
+    who: &str,
+    wait: Duration,
+    stop: &dyn Fn() -> bool,
+    path: &str,
+) -> Result<String, String> {
+    wait_hit_until(listener, state, who, wait, stop, path).map(|hit| hit.0)
 }
 
 #[cfg(test)]

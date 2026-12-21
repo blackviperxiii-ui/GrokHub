@@ -1582,6 +1582,7 @@ pub fn online_usable(config_dir: &Path) -> bool {
         return true;
     }
     !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
+        || crate::chatgpt_plan::usable(config_dir, super::providers::CALL_DATA)
 }
 
 /// Long-reasoning online/offline confirm when both sides are usable and no
@@ -2678,6 +2679,8 @@ pub(crate) fn stream_routed_for_turn(
     let mut on_device = decision.on_device();
     let dest = if on_device {
         nyx_core::adult_guard::Dest::Local
+    } else if crate::chatgpt_plan::is_model(&decision.send_model(&req.model)) {
+        nyx_core::adult_guard::Dest::OpenAi
     } else if decision.on_provider() {
         super::providers::dest(&dir, &decision.send_model(&req.model))
     } else {
@@ -3123,7 +3126,22 @@ pub(crate) fn stream_routed_for_turn(
                     ),
                 ) == super::refusal_retry::Plan::RetryLocal,
         );
-        let step_out = if active_on_provider {
+        let step_out = if crate::chatgpt_plan::is_model(&active_model) {
+            crate::chatgpt_plan::stream_model(
+                &dir,
+                &active_model,
+                active_effort.as_deref(),
+                &sent,
+                super::providers::call_data(call.sensitive),
+                cancel,
+                &mut |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev)
+                },
+            )
+        } else if active_on_provider {
             let span_id = format!("{}:{now}:{attempt}", req.conversation_id);
             super::providers::stream_model(
                 &dir,
@@ -3568,7 +3586,11 @@ pub fn compact_routed(
         ..RouteCall::default()
     };
     let decision = decide(&dir, &call, nyx_core::now_ms());
-    if decision.paused() || decision.on_device() || decision.on_provider() {
+    if decision.paused()
+        || decision.on_device()
+        || decision.on_provider()
+        || crate::chatgpt_plan::is_model(&decision.send_model(&req.model))
+    {
         return None;
     }
     let started = std::time::Instant::now();
