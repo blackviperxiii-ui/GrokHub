@@ -301,6 +301,7 @@ fn no_money_gate_or_price_ceiling_blocks_routable_models_over_random_signals() {
             },
             background: rng.coin(),
             providers: Vec::new(),
+            chatgpt_plan: false,
         };
         let provider = if rng.next().is_multiple_of(4) {
             live::PROVIDER_GROK_BUILD

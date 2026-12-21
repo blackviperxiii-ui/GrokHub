@@ -92,6 +92,32 @@ static TEST_JWKS: Mutex<Option<Value>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_STREAM: Mutex<Option<String>> = Mutex::new(None);
 
+/// Sign in and grant `CALL_DATA` so route tests can exercise a usable plan
+/// without hitting the OS keyring or OpenAI.
+#[cfg(test)]
+pub(crate) fn install_signed_plan_for_tests(config_dir: &Path) {
+    *TEST_VAULT.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::sync::Arc::new(MemoryVault::default()));
+    save_session(&Session {
+        client_id: "issued-client".into(),
+        access_token: "access-fake-1".into(),
+        refresh_token: "refresh-fake-1".into(),
+        id_token: "id-fake".into(),
+        expires_at_ms: nyx_core::now_ms() + 3_600_000,
+        scope: nyx_core::chatgpt_siwc::SCOPES.into(),
+        email: None,
+        name: None,
+    })
+    .expect("save test session");
+    crate::harness::grant_destination(
+        config_dir,
+        DEST,
+        CALL_DATA,
+        crate::harness::UserClick::from_click(),
+    )
+    .expect("grant OpenAI CALL_DATA");
+}
+
 #[cfg(test)]
 struct SharedVault(std::sync::Arc<MemoryVault>);
 
@@ -381,6 +407,8 @@ impl CatalogSource for ChatGptSource {
                 };
                 meta.tool_calling = Some(true);
                 meta.api_shape = Some("responses".into());
+                meta.input_modalities = Some(vec!["text".into(), "image".into()]);
+                meta.output_modalities = Some(vec!["text".into()]);
                 meta
             })
             .collect();
@@ -518,11 +546,30 @@ fn read_answer(answer: Result<http::Response, http::Error>) -> Result<Value, Str
     }
 }
 
+pub(crate) fn plan_client_error(status: u16, body: &str) -> Option<ClientError> {
+    let message = plan_error_message(status, body)?;
+    Some(match status {
+        400 => ClientError::Protocol(message),
+        401 | 403 => ClientError::Auth { status, message },
+        429 => ClientError::RateLimited {
+            retry_after_secs: None,
+            message,
+        },
+        _ => ClientError::Server {
+            status,
+            message,
+            retry_after_secs: None,
+        },
+    })
+}
+
 fn stream_error(err: &http::Error) -> ClientError {
     match err {
         http::Error::Status { code, body, .. } => {
-            let message = plan_error_message(*code, body)
-                .unwrap_or_else(|| format!("ChatGPT plan request failed ({code})."));
+            if let Some(mapped) = plan_client_error(*code, body) {
+                return mapped;
+            }
+            let message = format!("ChatGPT plan request failed ({code}).");
             match *code {
                 401 | 403 => ClientError::Auth {
                     status: *code,
@@ -598,18 +645,16 @@ fn apply_sse(
         SseEvent::FunctionCall(call) => calls.push(call),
         SseEvent::Completed { usage: got, .. } => *usage = got,
         SseEvent::Error(message) => {
-            return Err(ClientError::Protocol(map_stream_error(&format!(
-                "{message}\n{raw}"
-            ))));
+            return Err(map_stream_client_error(&format!("{message}\n{raw}")));
         }
         SseEvent::ReasoningItem(_) | SseEvent::Sources(_) | SseEvent::Hosted(_) => {}
     }
     Ok(())
 }
 
-fn map_stream_error(message: &str) -> String {
+fn map_stream_client_error(message: &str) -> ClientError {
     for status in [429, 503, 403, 400] {
-        if let Some(mapped) = plan_error_message(status, message) {
+        if let Some(mapped) = plan_client_error(status, message) {
             return mapped;
         }
     }
@@ -627,12 +672,12 @@ fn map_stream_error(message: &str) -> String {
                 "subscription_sharing_user_not_eligible" => 403,
                 _ => 400,
             };
-            if let Some(mapped) = plan_error_message(status, &body) {
+            if let Some(mapped) = plan_client_error(status, &body) {
                 return mapped;
             }
         }
     }
-    message.to_string()
+    ClientError::Protocol(message.to_string())
 }
 
 #[cfg(test)]

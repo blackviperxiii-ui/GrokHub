@@ -250,11 +250,91 @@ fn dotted_version(id: &str) -> Option<String> {
     (digits(major) && digits(minor)).then(|| format!("{stem}-{major}.{minor}"))
 }
 
+/// ChatGPT plan ids reuse the OpenAI profile rows (`chatgpt/gpt-6.1-sol` →
+/// `openai/gpt-6.1-sol`). Other ids stay as written.
+pub(crate) fn profile_lookup_id(id: &str) -> String {
+    let id = id.trim();
+    if let Some(slug) = id
+        .get(.."chatgpt/".len())
+        .filter(|p| p.eq_ignore_ascii_case("chatgpt/"))
+        .and_then(|_| id.get("chatgpt/".len()..))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("openai/{slug}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Bundled OpenAI family rows for `gpt-6.*-astra/sol/terra/luna`. Picks the
+/// newest key already in the profile table; never invents a slug.
+pub(crate) fn openai_family_key(id: &str) -> Option<String> {
+    let mapped = profile_lookup_id(id);
+    let slug = mapped
+        .rsplit('/')
+        .next()
+        .unwrap_or(mapped.as_str())
+        .to_ascii_lowercase();
+    let rest = slug.strip_prefix("gpt-6")?;
+    let rest = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let family = rest.strip_prefix('-').unwrap_or(rest);
+    let family = family.split('-').next().unwrap_or(family);
+    if !matches!(family, "luna" | "terra" | "sol" | "astra") {
+        return None;
+    }
+    let suffix = format!("-{family}");
+    all()
+        .into_iter()
+        .filter(|p| {
+            p.key
+                .strip_prefix("openai/")
+                .is_some_and(|s| s.starts_with("gpt-6") && s.ends_with(&suffix))
+        })
+        .max_by_key(|p| gpt6_rank(&p.key))
+        .map(|p| p.key)
+}
+
+/// Rank `openai/gpt-6-luna` as 6.0 and `openai/gpt-6.3-astra` as 6.3.
+fn gpt6_rank(key: &str) -> (u32, u32) {
+    let slug = key.rsplit('/').next().unwrap_or(key);
+    let Some(rest) = slug.strip_prefix("gpt-6") else {
+        return (0, 0);
+    };
+    if rest.starts_with('-') {
+        return (6, 0);
+    }
+    let Some(ver) = rest.strip_prefix('.') else {
+        return (6, 0);
+    };
+    let minor = ver
+        .split('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (6, minor)
+}
+
 /// The names a registry id may go by, most specific first.
 fn candidates(id: &str) -> Vec<String> {
-    let wire = super::discover::split_provider_model(id).map_or(id, |(_, m)| m);
+    let mapped = profile_lookup_id(id);
+    let mapped_l = mapped.to_ascii_lowercase();
+    let mut out = Vec::new();
+    // Keep the vendor/model form so `openai/*` and `google/*` keys can match.
+    if mapped_l.contains('/') {
+        out.push(mapped_l.clone());
+        let trimmed = trim_suffixes(&mapped_l);
+        if trimmed != mapped_l {
+            out.push(trimmed);
+        }
+    }
+    let wire = super::discover::split_provider_model(&mapped).map_or(mapped.as_str(), |(_, m)| m);
     let wire = wire.to_ascii_lowercase();
-    let mut out = vec![wire.clone()];
+    if !out.contains(&wire) {
+        out.push(wire.clone());
+    }
     let last = wire.rsplit('/').next().unwrap_or(&wire).to_string();
     for base in [wire.clone(), last] {
         let trimmed = trim_suffixes(&base);
@@ -286,6 +366,9 @@ fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
         if hit.is_some() {
             return hit;
         }
+    }
+    if let Some(fam) = openai_family_key(id) {
+        return rows.iter().find(|p| p.key.eq_ignore_ascii_case(&fam));
     }
     None
 }
@@ -764,6 +847,27 @@ mod tests {
         assert_eq!(get("openrouter/openrouter/auto"), None);
         assert_eq!(get("anthropic/claude-sonnet-4"), None);
         assert_eq!(get("openrouter/other/claude-sonnet-5.5-distill"), None);
+    }
+
+    #[test]
+    fn chatgpt_openai_and_google_ids_hit_vendor_profile_keys() {
+        let key = |id: &str| get(id).map(|p| p.key).unwrap_or_default();
+        assert_eq!(key("openai/gpt-6.1-sol"), "openai/gpt-6.1-sol");
+        assert_eq!(key("chatgpt/gpt-6.1-sol"), "openai/gpt-6.1-sol");
+        assert_eq!(key("google/gemini-4-argon"), "google/gemini-4-argon");
+        assert_eq!(key("openai/gpt-6-luna"), "openai/gpt-6-luna");
+        assert_eq!(key("openai/gpt-6.1-terra"), "openai/gpt-6.1-terra");
+        assert_eq!(key("openai/gpt-6-astra"), "openai/gpt-6-astra");
+        assert_eq!(key("chatgpt/gpt-6-astra"), "openai/gpt-6-astra");
+        assert_eq!(key("openai/gpt-6.3-astra"), "openai/gpt-6.3-astra");
+        assert_eq!(key("chatgpt/gpt-6.3-astra"), "openai/gpt-6.3-astra");
+        assert_eq!(key("openai/gpt-6.2-sol"), "openai/gpt-6.2-sol");
+        // Family fallback uses the newest shipped row in that family.
+        assert_eq!(
+            openai_family_key("chatgpt/gpt-6-astra").as_deref(),
+            Some("openai/gpt-6.3-astra")
+        );
+        assert_eq!(get("chatgpt/not-a-real-model"), None);
     }
 
     #[test]

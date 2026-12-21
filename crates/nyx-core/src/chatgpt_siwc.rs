@@ -253,7 +253,8 @@ pub fn verify_id_token(
 /// Plan models the listing marks `visibility: list`. Show `display_name`, send `slug`.
 pub fn parse_plan_models(doc: &Value) -> Vec<(String, String)> {
     let rows = doc
-        .get("data")
+        .get("models")
+        .or_else(|| doc.get("data"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -542,6 +543,26 @@ mod tests {
         assert_eq!(
             parse_plan_models(&doc),
             vec![("gpt-plan".into(), "GPT Plan".into())]
+        );
+    }
+
+    #[test]
+    fn models_key_lists_siwc_rows_the_same_as_data() {
+        let listed = json!({"slug": "gpt-plan", "display_name": "GPT Plan", "visibility": "list"});
+        let hidden = json!({"slug": "hidden", "display_name": "Hidden", "visibility": "hide"});
+        let from_models = json!({"models": [listed.clone(), hidden.clone()]});
+        let from_data = json!({"data": [listed, hidden]});
+        let want = vec![("gpt-plan".into(), "GPT Plan".into())];
+        assert_eq!(parse_plan_models(&from_models), want);
+        assert_eq!(parse_plan_models(&from_data), want);
+        // `models` wins when both keys are present.
+        let both = json!({
+            "models": [{"slug": "from-models", "display_name": "Models", "visibility": "list"}],
+            "data": [{"slug": "from-data", "display_name": "Data", "visibility": "list"}]
+        });
+        assert_eq!(
+            parse_plan_models(&both),
+            vec![("from-models".into(), "Models".into())]
         );
     }
 

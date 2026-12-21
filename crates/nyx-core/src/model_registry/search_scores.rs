@@ -78,10 +78,16 @@ pub fn for_id(id: &str) -> Option<u8> {
     if let Some(row) = get(id) {
         return Some(row.search);
     }
+    let mapped = builtin::profile_lookup_id(id);
+    if mapped != id {
+        if let Some(row) = get(&mapped) {
+            return Some(row.search);
+        }
+    }
     // Same candidate walk the profiles use, against our keys only.
-    let wire = super::discover::split_provider_model(id).map_or(id, |(_, m)| m);
+    let wire = super::discover::split_provider_model(&mapped).map_or(mapped.as_str(), |(_, m)| m);
     let wire = wire.to_ascii_lowercase();
-    let mut names = vec![wire.clone()];
+    let mut names = vec![mapped.to_ascii_lowercase(), wire.clone()];
     let last = wire.rsplit('/').next().unwrap_or(&wire).to_string();
     for base in [wire, last] {
         let trimmed = trim_suffixes(&base);
@@ -107,6 +113,9 @@ pub fn for_id(id: &str) -> Option<u8> {
     // Profile alias: grok-code-fast → grok-code-fast-1.
     if let Some(p) = builtin::get(id) {
         return get(&p.key).map(|r| r.search);
+    }
+    if let Some(fam) = builtin::openai_family_key(id) {
+        return get(&fam).map(|r| r.search);
     }
     None
 }
@@ -210,6 +219,17 @@ mod tests {
         assert_eq!(for_id("qwen3-coder-30b-a3b-q4_k_m"), Some(55));
         assert_eq!(for_id("acme/never-heard-of-it"), None);
         assert_eq!(for_id("local:tiny"), None);
+        assert_eq!(for_id("openai/gpt-6.1-sol"), for_id("chatgpt/gpt-6.1-sol"));
+        assert!(for_id("openai/gpt-6.1-sol").is_some());
+        assert_eq!(
+            for_id("google/gemini-4-argon"),
+            get("google/gemini-4-argon").map(|r| r.search)
+        );
+        assert_eq!(
+            for_id("chatgpt/gpt-6.3-astra"),
+            for_id("openai/gpt-6.3-astra")
+        );
+        assert!(for_id("openai/gpt-6.3-astra").is_some());
     }
 
     #[test]

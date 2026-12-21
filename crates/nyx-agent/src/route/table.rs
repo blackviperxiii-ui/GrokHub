@@ -555,6 +555,9 @@ pub fn is_reasoning_model(
     if efforts.is_some_and(|e| !e.is_empty()) {
         return true;
     }
+    if reg.get(id).and_then(|r| r.meta.reasoning) == Some(true) {
+        return true;
+    }
     nyx_core::accepts_reasoning_effort(id)
 }
 
