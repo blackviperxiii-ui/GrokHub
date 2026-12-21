@@ -900,4 +900,106 @@ describe("Library", () => {
       openSpy.mockRestore();
     }
   });
+
+  it("shows a cleaned Artifacts load error and recovers on Try again", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts
+      .mockRejectedValueOnce({ message: "Error: artifacts store is locked" })
+      .mockResolvedValueOnce([
+        {
+          id: "shell-1:file:notes.txt",
+          kind: "file",
+          name: "notes.txt",
+          path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+          chatId: "shell-1",
+          chatTitle: "Notes",
+          created: 1_700_000_000_000,
+        },
+      ]);
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("artifacts store is locked");
+    expect(alert).not.toHaveTextContent("Error:");
+    expect(alert).not.toHaveTextContent("[object Object]");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Open notes.txt" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("shows a cleaned Creations load error and recovers on Try again", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine
+      .mockRejectedValueOnce(new Error("creations catalog is offline"))
+      .mockResolvedValueOnce({
+        tiles: [
+          {
+            id: "c-0",
+            name: "creation-0.png",
+            title: "Sunset cabin",
+            prompt: "Sunset cabin",
+            createdMs: 1_700_000_000_000,
+            video: false,
+            tall: false,
+          },
+        ],
+        ready: true,
+        account: null,
+        canSignIn: false,
+      });
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("creations catalog is offline");
+    expect(alert).not.toHaveTextContent("Error:");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Open Sunset cabin" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("shows a cleaned Games load error and recovers on Try again", async () => {
+    api.getLibrary
+      .mockRejectedValueOnce({ message: "Error: Steam library folder is missing" })
+      .mockResolvedValueOnce({ steamFound: true, games: GAMES });
+    render(<Library />);
+    expect(await screen.findByText("Steam library folder is missing")).toBeVisible();
+    expect(screen.queryByText(/Error:/)).not.toBeInTheDocument();
+    expect(screen.queryByText("[object Object]")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("list", { name: "Games" })).toBeVisible();
+    expect(gridNames()).toEqual(["Portal 2", "Hades", "Stardew Valley"]);
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("cleans Play and artifact action errors with errorText", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES });
+    api.libraryPlay.mockRejectedValue(new Error("Steam is busy"));
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:file:notes.txt",
+        kind: "file",
+        name: "notes.txt",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+        chatId: "shell-1",
+        chatTitle: "Notes",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.revealChatArtifact.mockRejectedValue({ message: "Error: folder is gone" });
+    render(<Library />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hades" }));
+    const detail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(detail.getByRole("button", { name: "Play" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Steam is busy");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("button", { name: "Open notes.txt" });
+    await userEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("folder is gone");
+    expect(screen.getByRole("status")).not.toHaveTextContent("[object Object]");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+  });
 });
