@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   addCatalogConnector: vi.fn<(id: string, includeTools?: string[] | null) => Promise<ConnectorsChanged>>(),
   addConnectorConfig: vi.fn<(text: string) => Promise<ConnectorsChanged>>(),
   saveConnectorKey: vi.fn(),
+  signInConnector: vi.fn<(name: string) => Promise<ConnectorsChanged>>(),
 }));
 
 vi.mock("./api", () => api);
@@ -50,6 +51,18 @@ function row(name: string): ConnectorRow {
   };
 }
 
+function oauthRow(over: Partial<ConnectorRow>): ConnectorRow {
+  return { ...row("linear"), needsSignIn: true, ...over };
+}
+
+const LINEAR = entry({
+  id: "linear",
+  name: "Linear",
+  auth: "oauth",
+  keyHint: "",
+  permissions: "Reads and edits your Linear issues.",
+});
+
 describe("ConnectorAdd", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
@@ -80,7 +93,7 @@ describe("ConnectorAdd", () => {
       rows: [row("brave-search")],
     });
     const onChanged = vi.fn();
-    render(<ConnectorAdd onChanged={onChanged} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={onChanged} onClose={() => {}} />);
     expect(api.connectorCatalog).toHaveBeenCalledWith(false);
     await screen.findByRole("listitem", { name: "Brave Search" });
     await userEvent.type(screen.getByRole("textbox", { name: "Search connectors" }), "wiki");
@@ -125,7 +138,7 @@ describe("ConnectorAdd", () => {
       status: "Added DeepWiki",
       rows: [row("deepwiki")],
     });
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     const deep = await screen.findByRole("listitem", { name: "DeepWiki" });
     await userEvent.click(within(deep).getByRole("button", { name: "Add" }));
     const picker = await screen.findByRole("dialog", { name: "Pick tools for DeepWiki" });
@@ -140,7 +153,7 @@ describe("ConnectorAdd", () => {
   it("refreshes only on click and adds from a pasted config", async () => {
     api.connectorCatalog.mockResolvedValue({ rows: [], note: null });
     api.addConnectorConfig.mockResolvedValue({ status: "Imported one, two", rows: [row("one"), row("two")] });
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     expect(api.connectorCatalog).toHaveBeenCalledTimes(1);
     api.connectorCatalog.mockResolvedValue({ rows: [], note: "Updated 2 connectors from the official registry." });
     await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
@@ -161,7 +174,7 @@ describe("ConnectorAdd", () => {
 
   it("moves How to add tabs with Arrow / Home / End", async () => {
     api.connectorCatalog.mockResolvedValue({ rows: [], note: null });
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     const catalog = await screen.findByRole("tab", { name: "Catalog" });
     const paste = screen.getByRole("tab", { name: "Paste config" });
     const list = screen.getByRole("tablist", { name: "How to add" });
@@ -179,7 +192,7 @@ describe("ConnectorAdd", () => {
 
   it("distinguishes an empty catalog from a search miss", async () => {
     api.connectorCatalog.mockResolvedValue({ rows: [], note: null });
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     expect(await screen.findByText("No connectors in the catalog yet.")).toBeInTheDocument();
     expect(screen.queryByText("No connector matches.")).not.toBeInTheDocument();
 
@@ -191,7 +204,7 @@ describe("ConnectorAdd", () => {
   it("dismisses the tool picker first and then closes the dialog on Escape", async () => {
     const onClose = vi.fn();
     api.connectorCatalog.mockResolvedValue({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });
-    render(<ConnectorAdd onChanged={() => {}} onClose={onClose} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={onClose} />);
     const brave = await screen.findByRole("listitem", { name: "Brave Search" });
     await userEvent.click(within(brave).getByRole("button", { name: "Add" }));
     expect(await screen.findByRole("dialog", { name: "Pick tools for Brave Search" })).toBeInTheDocument();
@@ -209,7 +222,7 @@ describe("ConnectorAdd", () => {
       .mockRejectedValueOnce(new Error("catalog unreachable"))
       .mockResolvedValueOnce({ rows: [entry({ id: "brave-search", name: "Brave Search" })], note: null });
 
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     expect(await screen.findByRole("status")).toHaveTextContent("catalog unreachable");
     expect(screen.queryByText("Loading the catalog…")).toBeNull();
 
@@ -235,7 +248,7 @@ describe("ConnectorAdd", () => {
       () => new Promise<ConnectorsChanged>((_, reject) => (rejectAdd = reject)),
     );
 
-    render(<ConnectorAdd onChanged={() => {}} onClose={() => {}} />);
+    render(<ConnectorAdd installed={null} onChanged={() => {}} onClose={() => {}} />);
     const deep = await screen.findByRole("listitem", { name: "DeepWiki" });
     await userEvent.click(within(deep).getByRole("button", { name: "Add" }));
     const picker = await screen.findByRole("dialog", { name: "Pick tools for DeepWiki" });
@@ -252,5 +265,88 @@ describe("ConnectorAdd", () => {
     const stillOpen = screen.getByRole("dialog", { name: "Pick tools for DeepWiki" });
     expect(within(stillOpen).getByRole("switch", { name: "DeepWiki ask_wiki_question on" })).toBeChecked();
     expect(within(stillOpen).getByRole("switch", { name: "DeepWiki read_wiki_contents on" })).not.toBeChecked();
+  });
+
+  it("signs in an added OAuth connector right on its catalog card", async () => {
+    api.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    const added = { status: "Added Linear. Sign in to finish", rows: [oauthRow({})] };
+    api.addCatalogConnector.mockResolvedValue(added);
+    let finish: (changed: ConnectorsChanged) => void = () => {};
+    api.signInConnector.mockImplementationOnce(
+      () => new Promise<ConnectorsChanged>((resolve) => (finish = resolve)),
+    );
+    const signedIn = {
+      status: "Signed in to linear",
+      rows: [oauthRow({ needsSignIn: false, account: "Signed in to Linear as user", status: "connected" })],
+    };
+    const onChanged = vi.fn();
+
+    const { rerender } = render(<ConnectorAdd installed={[]} onChanged={onChanged} onClose={() => {}} />);
+    const linear = await screen.findByRole("listitem", { name: "Linear" });
+    expect(linear).toHaveTextContent("Signs in through your browser");
+    await userEvent.click(within(linear).getByRole("button", { name: "Add" }));
+    await userEvent.click(screen.getByRole("button", { name: "Add with selected tools" }));
+    expect(onChanged).toHaveBeenLastCalledWith(added);
+    rerender(<ConnectorAdd installed={added.rows} onChanged={onChanged} onClose={() => {}} />);
+
+    await userEvent.click(within(linear).getByRole("button", { name: "Sign in" }));
+    expect(api.signInConnector).toHaveBeenCalledWith("linear");
+    expect(within(linear).getByRole("button", { name: "Waiting for the browser…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+
+    finish(signedIn);
+    expect(await screen.findByRole("status")).toHaveTextContent("Signed in to linear");
+    expect(onChanged).toHaveBeenLastCalledWith(signedIn);
+    rerender(<ConnectorAdd installed={signedIn.rows} onChanged={onChanged} onClose={() => {}} />);
+    expect(within(linear).queryByRole("button", { name: /Sign in|Waiting/ })).not.toBeInTheDocument();
+    expect(within(linear).getByText("Added")).toBeInTheDocument();
+  });
+
+  it("names a failed sign-in and keeps Sign in on the card", async () => {
+    api.connectorCatalog.mockResolvedValue({ rows: [{ ...LINEAR, installed: true }], note: null });
+    const failed = {
+      status: "Sign-in for linear didn't finish",
+      rows: [oauthRow({ status: "error", error: "The browser sign-in timed out" })],
+    };
+    api.signInConnector.mockResolvedValueOnce(failed);
+    api.signInConnector.mockRejectedValueOnce(new Error("no browser"));
+    const onChanged = vi.fn();
+    render(<ConnectorAdd installed={[oauthRow({})]} onChanged={onChanged} onClose={() => {}} />);
+    const linear = await screen.findByRole("listitem", { name: "Linear" });
+
+    await userEvent.click(within(linear).getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("The browser sign-in timed out");
+    expect(onChanged).toHaveBeenCalledWith(failed);
+
+    await userEvent.click(within(linear).getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("no browser");
+    expect(within(linear).getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
+  it("shows no Sign in for rows that can't or don't need a browser sign-in", async () => {
+    api.connectorCatalog.mockResolvedValue({
+      rows: [
+        { ...LINEAR, installed: true },
+        entry({ id: "notion", name: "Notion", auth: "oauth", installed: true }),
+        entry({ id: "github", name: "GitHub", auth: "oauth", installed: true }),
+        entry({ id: "sentry", name: "Sentry", auth: "oauth", installed: false }),
+      ],
+      note: null,
+    });
+    render(
+      <ConnectorAdd
+        installed={[
+          oauthRow({ needsSignIn: false, account: "Signed in to Linear as user" }),
+          oauthRow({ name: "notion", enabled: false }),
+          oauthRow({ name: "github", browserSignIn: false }),
+          oauthRow({ name: "sentry" }),
+        ]}
+        onChanged={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByRole("listitem", { name: "Linear" });
+    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("listitem", { name: "Sentry" })).getByRole("button", { name: "Add" })).toBeInTheDocument();
   });
 });
