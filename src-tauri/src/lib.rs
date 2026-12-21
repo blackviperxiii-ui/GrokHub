@@ -22,13 +22,13 @@ mod brand_guard;
 pub mod browser_attach;
 pub mod capabilities;
 pub mod card_chat;
-pub(crate) mod chat_handoff;
 mod catalog_refresh;
 pub mod change_rows;
 pub mod changes;
 pub mod channel_asks;
 pub mod channel_inbox;
 pub mod channels;
+pub(crate) mod chat_handoff;
 #[cfg(desktop)]
 pub mod chat_review;
 pub mod chat_tabs;
@@ -88,6 +88,7 @@ pub mod games;
 pub mod goals;
 #[cfg(desktop)]
 pub mod headless_service;
+mod held_followups;
 pub(crate) mod helper_asks;
 #[cfg(desktop)]
 mod helper_loop;
@@ -110,7 +111,6 @@ mod indexers;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
-mod held_followups;
 mod lead;
 pub mod library;
 #[cfg(desktop)]
@@ -6281,11 +6281,10 @@ mod command_tests {
         );
     }
 
-    /// A queued card's turn is untyped, so it never stops on the online or
-    /// offline ask (or the heavy skill one) and never holds the queue. A
-    /// typed ask that stops keeps its files in the tray for the answer's
-    /// re-send, and stops before its card shows as running. A source check:
-    /// the turn needs the running app.
+    /// A queued card's turn is untyped, so it never stops on the heavy skill
+    /// ask and never holds the queue. A typed ask that stops keeps its files
+    /// in the tray for the answer's re-send, and stops before its card shows
+    /// as running. A source check: the turn needs the running app.
     #[test]
     fn only_typed_turns_ask_and_an_ask_keeps_files_and_the_card_free() {
         let src = super::all_command_sources();
@@ -6296,8 +6295,7 @@ mod command_tests {
         };
         let asks = at("let asks = !typed.as_str().trim().is_empty();");
         let heavy = at("if coding && asks {");
-        let reason = at("if let Some(pf) = asks .then(|| {");
-        assert!(asks < heavy && heavy < reason, "{turn}");
+        assert!(asks < heavy, "{turn}");
         let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
         let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
         let began = at("card_chat::turn_began(&conversation_id);");

@@ -668,15 +668,12 @@ impl NativeEngine {
                     crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
                 }
             }
-            let _ = crate::session::record_turn_with(
-                &session,
-                &cwd,
-                &model,
-                &fresh,
+            let thoughts = rebase_thoughts(
                 &shown.thoughts,
-                &delta,
-                meter,
-                typed,
+                self.history.get(before_len..start).unwrap_or(&[]),
+            );
+            let _ = crate::session::record_turn_with(
+                &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
             );
         }
         let stop = match out.stop {
@@ -1320,6 +1317,31 @@ pub(crate) fn runs_as_episode(desktop_on: bool, text: &str) -> bool {
     desktop_on && !crate::research::is_command(text)
 }
 
+/// Shifts `TurnThought` offsets past items flushed mid-turn so
+/// `session::with_thoughts` places post-tool thoughts above their reply.
+fn rebase_thoughts(
+    thoughts: &[crate::session::TurnThought],
+    flushed: &[InputItem],
+) -> Vec<crate::session::TurnThought> {
+    let mut prior_calls = 0usize;
+    let mut prior_texts = 0usize;
+    for item in flushed {
+        match item {
+            InputItem::FunctionCall { .. } => prior_calls += 1,
+            InputItem::Message { role, .. } if role == "assistant" => prior_texts += 1,
+            _ => {}
+        }
+    }
+    thoughts
+        .iter()
+        .map(|t| crate::session::TurnThought {
+            calls: t.calls.saturating_sub(prior_calls),
+            texts: t.texts.saturating_sub(prior_texts),
+            text: t.text.clone(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1599,6 +1621,87 @@ mod tests {
         );
         assert_eq!(loaded.usage.cost_in_usd_ticks, 9);
         assert_eq!(crate::session::resume_input(&cid).unwrap(), resumed);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ToolThenThink;
+    impl ModelClient for ToolThenThink {
+        fn stream(
+            &self,
+            req: &crate::ResponsesRequest,
+            _cancel: &CancelToken,
+            sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            let saw_output = req
+                .input
+                .iter()
+                .any(|item| matches!(item, InputItem::FunctionCallOutput { .. }));
+            if saw_output {
+                sink(crate::StreamEvent::ReasoningDelta(
+                    "mid-turn thought".into(),
+                ));
+                sink(crate::StreamEvent::TextDelta("done".into()));
+                Ok(crate::TurnOutput {
+                    text: "done".into(),
+                    reasoning: "mid-turn thought".into(),
+                    calls: Vec::new(),
+                    usage: Usage::default(),
+                    ..Default::default()
+                })
+            } else {
+                Ok(crate::TurnOutput {
+                    text: String::new(),
+                    reasoning: String::new(),
+                    calls: vec![crate::FunctionCall {
+                        call_id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"target_file":"a.txt"}"#.into(),
+                    }],
+                    usage: Usage::default(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn a_post_tool_thought_is_saved_above_the_reply_after_mid_turn_flush() {
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let dir = std::env::temp_dir().join(format!("gh-eng-mid-thought-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let cid = format!("eng-mid-thought-{}", std::process::id());
+        let mut engine = NativeEngine::new(EngineParts {
+            client: Arc::new(ToolThenThink),
+            workspace: dir.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: cid.clone(),
+            auth_kind: AuthKind::OAuth,
+            max_turns: 4,
+            cancel: CancelToken::new(),
+            steer: SteerQueue::new(),
+            halt: Box::new(NoHalt),
+            gate: crate::Gate::phase_readonly(),
+            desktop: None,
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        engine.prompt("check a.txt", None, &mut |_ev| {}).unwrap();
+        let saved = crate::session::shown_pairs(&crate::session::load_session(&cid).unwrap());
+        let thought_pos = saved
+            .iter()
+            .position(|(role, text)| role == "thought" && text == "mid-turn thought");
+        let reply_pos = saved
+            .iter()
+            .position(|(role, text)| role == "assistant" && text == "done");
+        assert!(
+            thought_pos.is_some() && reply_pos.is_some() && thought_pos < reply_pos,
+            "expected thought above assistant reply, got: {saved:?}"
+        );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
