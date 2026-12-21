@@ -358,6 +358,8 @@ pub struct DialogueReflectReport {
     pub output: DialogueReflectOutput,
     pub tokens: CallTokens,
     pub sync: PlaybookSyncResult,
+    pub personal: crate::personal_evolve::PersonalApplyResult,
+    pub soul: crate::personal_evolve::SoulApplyResult,
 }
 
 /// One persisted entry in `{config}/learn/dialogue_reflect_outcomes.jsonl`.
@@ -729,6 +731,20 @@ pub fn reflect_session(
     let raw_output = parse_output(&routed.out.text)?;
     let output = sanitize_output(raw_output);
     let sync = apply_candidates(config_dir, &info.id, &output.playbook_candidates, now_ms)?;
+    let personal = crate::personal_evolve::apply_personal_updates(
+        config_dir,
+        &info.id,
+        &output.personal_updates,
+        now_ms,
+    )
+    .unwrap_or_default();
+    let soul = crate::personal_evolve::apply_soul_drift(
+        config_dir,
+        &info.id,
+        &output.soul_drift_signals,
+        now_ms,
+    )
+    .unwrap_or_default();
     let record = DialogueReflectRecord {
         session_id: info.id.clone(),
         trigger,
@@ -741,6 +757,8 @@ pub fn reflect_session(
             output,
             tokens: routed.tokens,
             sync,
+            personal,
+            soul,
         },
     )))
 }

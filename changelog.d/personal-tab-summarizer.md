@@ -1,0 +1,1 @@
+- Personal: rolling slot summaries from dialogue reflection, with pin/edit protection; guarded SOUL.md evolution via ChangeLedger with one-click Rollback.

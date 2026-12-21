@@ -48,6 +48,8 @@ const api = vi.hoisted(() => ({
   undoRawChatNoise: vi.fn<() => Promise<MemoryNotes>>(),
   setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
+  pinMemoryRow: vi.fn<(id: string, pinned: boolean) => Promise<MemoryNotes>>(),
+  rollbackSoulMemory: vi.fn<() => Promise<MemoryFiles>>(),
   addPersonalFact: vi.fn<(text: string, group: string) => Promise<MemoryNotes>>(),
   exportPersonal: vi.fn<() => Promise<string>>(),
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
@@ -1041,6 +1043,37 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("button", { name: "Forget Has a dog called Biscuit" }));
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-dog");
     expect(await screen.findByText(/Nothing learned yet/)).toBeInTheDocument();
+  });
+
+  it("pins a Personal card and rolls back an auto SOUL update", async () => {
+    const learned = notes({ rows: [DOG] });
+    api.getMemory.mockResolvedValue(learned);
+    api.pinMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, pinned: true }] }));
+    api.getMemoryFiles.mockResolvedValue(
+      memFiles({
+        soulRollback: {
+          reason: "dialogue_reflect: soul drift (Keeps replies curt and dry)",
+          seq: 3,
+          canRollback: true,
+        },
+      }),
+    );
+    api.rollbackSoulMemory.mockResolvedValue(
+      memFiles({ soul: "Be brief.\n", soulRollback: null }),
+    );
+    render(<Memory />);
+    await screen.findByRole("button", { name: "Pin Has a dog called Biscuit" });
+    await userEvent.click(screen.getByRole("button", { name: "Pin Has a dog called Biscuit" }));
+    expect(api.pinMemoryRow).toHaveBeenCalledWith("mem-dog", true);
+    expect(
+      await screen.findByText("Pinned. Later reflection will leave this card alone."),
+    ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByRole("group", { name: "SOUL auto-update rollback" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Rollback" }));
+    expect(api.rollbackSoulMemory).toHaveBeenCalled();
+    expect(await screen.findByText("SOUL.md restored to the previous copy.")).toBeInTheDocument();
   });
 
   it("adds a line in your words under the group you pick", async () => {

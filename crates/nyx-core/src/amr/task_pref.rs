@@ -214,12 +214,18 @@ pub fn is_question(text: &str) -> bool {
 }
 
 /// Keep a task kind's tags when the user edits its row, so the edited line
-/// is still the answer for that kind. The answer tag goes: an edited row is
-/// followed as written.
+/// is still the answer for that kind. Also keep Personal pin and slot tags
+/// so a later reflection cannot overwrite an edited or pinned card. The
+/// answer tag goes: an edited row is followed as written.
 pub(super) fn edited_tags(old: &[String]) -> Vec<String> {
     let mut tags: Vec<String> = old
         .iter()
-        .filter(|t| t.as_str() == PREF_TAG || t.starts_with(KIND_PREFIX))
+        .filter(|t| {
+            t.as_str() == PREF_TAG
+                || t.as_str() == super::user_model::PINNED_TAG
+                || t.starts_with(KIND_PREFIX)
+                || t.starts_with(super::user_model::SLOT_TAG_PREFIX)
+        })
         .cloned()
         .collect();
     tags.push("edited".into());
