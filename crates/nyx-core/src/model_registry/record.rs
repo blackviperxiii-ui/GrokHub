@@ -385,6 +385,9 @@ pub struct ModelCard {
     /// The profile's tier: `frontier`, `flagship`, `workhorse`, `fast`, `paid`, `free`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// The date (`YYYY-MM-DD`) the provider stopped listing this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_since: Option<String>,
 }
 
 impl ModelCard {
@@ -407,6 +410,7 @@ impl ModelCard {
             && self.ttft_ms.is_none()
             && self.intelligence.is_none()
             && self.tier.is_none()
+            && self.gone_since.is_none()
     }
 
     /// Fill each unknown field from `other` (a bundled prior). Known
@@ -466,6 +470,9 @@ impl ModelCard {
         }
         if self.tier.is_none() {
             self.tier.clone_from(&other.tier);
+        }
+        if self.gone_since.is_none() {
+            self.gone_since.clone_from(&other.gone_since);
         }
     }
 

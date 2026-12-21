@@ -105,6 +105,9 @@ pub struct ScoreCtx<'a> {
     /// The call is a helper's (a subagent's), which can spend a whole step
     /// budget of calls.
     pub helper: bool,
+    /// Multi-agent models are locked out of Auto unless explicitly allowed
+    /// for deep multi-angle research without tools or an explicit user pick.
+    pub allow_multi_agent: bool,
 }
 
 /// A helper may use the free OpenRouter day only while its whole step
@@ -121,6 +124,9 @@ pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str>
         // 18+ runs on the device only — never OpenRouter, never Claude,
         // never xAI. No score can argue with this.
         return Some("score:adult:cloud");
+    }
+    if super::is_multi_agent(&rec.meta.id) && !ctx.allow_multi_agent {
+        return Some("score:multi_agent:locked");
     }
     if let Some(need) = unmet_need(rec, ctx) {
         return Some(need);
@@ -172,6 +178,16 @@ pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str>
     {
         if expires <= utc_day_key(ctx.now_ms + EXPIRY_STOP_DAYS * DAY_MS).as_str() {
             return Some("score:expiring");
+        }
+    }
+    if let Some(gone) = card
+        .gone_since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if gone <= utc_day_key(ctx.now_ms).as_str() {
+            return Some("score:gone");
         }
     }
     if ctx.sensitive && card.data_policy.trains == Some(true) {
@@ -688,7 +704,10 @@ fn tier(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> u8 {
 /// untouched (`score:filters_kept`): a working route beats a dead
 /// stop. Rules that fired are pushed onto `rules`, each at most once.
 fn is_safety_privacy_bar(rule: &str) -> bool {
-    matches!(rule, "score:adult:cloud" | "score:data:trains")
+    matches!(
+        rule,
+        "score:adult:cloud" | "score:data:trains" | "score:multi_agent:locked" | "score:gone"
+    )
 }
 
 /// Rank `ranked` by cost/quality fit, barring ineligible models.
@@ -829,8 +848,10 @@ fn canary_lead(out: &mut Vec<String>, reg: &Registry, ctx: &ScoreCtx<'_>, rules:
         .iter()
         .enumerate()
         .filter(|(_, id)| {
-            reg.get(id)
-                .is_some_and(|r| r.meta.card.probation && !r.probation_failed())
+            !super::is_multi_agent(id)
+                && reg
+                    .get(id)
+                    .is_some_and(|r| r.meta.card.probation && !r.probation_failed())
         })
         .map(|(i, _)| i)
         .collect();
@@ -883,6 +904,7 @@ mod tests {
             now_ms: NOW,
             canary: None,
             helper: false,
+            allow_multi_agent: false,
         }
     }
 
@@ -1003,10 +1025,11 @@ mod tests {
             &[SourceKind::OpenAiCompatible],
         );
         assert_eq!(bar(&free, &c), Some("score:long:free"));
-        let probation = rec(
+        let mut probation = rec(
             "openrouter/thinkingmachines/inkling:free",
             &[SourceKind::OpenAiCompatible],
         );
+        probation.meta.card.gone_since = None;
         let medium = ctx(&quota, Some(TaskSize::Medium));
         assert_eq!(bar(&probation, &medium), Some("score:probation"));
         // …but a probation model may still take a short turn.
@@ -1181,6 +1204,7 @@ mod tests {
         // Empty/whitespace expires string does not falsely bar or penalize.
         let mut blank = dots.clone();
         blank.meta.card.expires = Some("  ".into());
+        blank.meta.card.gone_since = None;
         assert_eq!(bar(&blank, &c), None);
         assert_eq!(risk(&blank, &c), 0.0);
     }
@@ -1625,5 +1649,64 @@ mod tests {
             "uncensored local {local_s} must beat cloud {cloud_s} on adult turns"
         );
         assert!(bar(reg.get("grok-4.7").unwrap(), &c).is_some());
+    }
+
+    #[test]
+    fn gone_since_and_multi_agent_lock_are_never_resurrected() {
+        let mut reg = Registry::default();
+        let mut gone = rec(
+            "openrouter/vendor/old-model",
+            &[SourceKind::OpenAiCompatible],
+        );
+        gone.meta.card.gone_since = Some("2026-11-12".into());
+        let ma = rec("grok-4.20-multi-agent-0309", &[SourceKind::XaiApi]);
+        reg.models.insert(gone.meta.id.clone(), gone);
+        reg.models.insert(ma.meta.id.clone(), ma);
+
+        let table = RoutingTable::default();
+        let quota = QuotaLedger::default();
+        let c = ctx(&quota, Some(TaskSize::Short));
+
+        let mut rules = Vec::new();
+        let kept = order(
+            vec!["openrouter/vendor/old-model".into()],
+            &reg,
+            &table,
+            &c,
+            true,
+            &mut rules,
+        );
+        assert!(kept.is_empty(), "{kept:?} {rules:?}");
+        assert!(rules.contains(&"score:gone".to_string()), "{rules:?}");
+        assert!(
+            !rules.contains(&"score:filters_kept".to_string()),
+            "{rules:?}"
+        );
+
+        let mut rules = Vec::new();
+        let kept = order(
+            vec!["grok-4.20-multi-agent-0309".into()],
+            &reg,
+            &table,
+            &c,
+            true,
+            &mut rules,
+        );
+        assert!(kept.is_empty(), "{kept:?} {rules:?}");
+        assert!(
+            rules.contains(&"score:multi_agent:locked".to_string()),
+            "{rules:?}"
+        );
+        assert!(
+            !rules.contains(&"score:filters_kept".to_string()),
+            "{rules:?}"
+        );
+
+        let mut allowed = c;
+        allowed.allow_multi_agent = true;
+        assert_eq!(
+            bar(reg.get("grok-4.20-multi-agent-0309").unwrap(), &allowed),
+            None
+        );
     }
 }

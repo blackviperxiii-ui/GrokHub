@@ -366,6 +366,7 @@ impl Profile {
             ttft_ms: None,
             intelligence: self.intelligence,
             tier: self.tier.clone(),
+            gone_since: self.gone_since.clone(),
         }
     }
 

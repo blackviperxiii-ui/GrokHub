@@ -138,6 +138,11 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
         pin("moderated"),
     );
     take(&mut meta.card.expires, &card.expires, pin("expires"));
+    take(
+        &mut meta.card.gone_since,
+        &card.gone_since,
+        pin("gone_since"),
+    );
     take(&mut meta.card.hosts, &card.hosts, pin("hosts"));
     take(&mut meta.card.speed_tps, &card.speed_tps, pin("speed_tps"));
     take(
@@ -431,5 +436,15 @@ mod tests {
         assert_eq!(meta.card.speed_tps, Some(200));
         assert_eq!(meta.card.intelligence, Some(85));
         assert_eq!(meta.card.tier.as_deref(), Some("workhorse"));
+    }
+
+    #[test]
+    fn gone_since_propagates_to_model_card() {
+        let mut gone = ModelMeta::bare("openrouter/cohere/north-mini-code:free");
+        fill(&mut gone, &[SourceKind::OpenAiCompatible]);
+        assert_eq!(gone.card.gone_since.as_deref(), Some("2026-11-26"));
+        let mut live = ModelMeta::bare("grok-4.7");
+        fill(&mut live, &[SourceKind::XaiApi]);
+        assert_eq!(live.card.gone_since, None);
     }
 }
