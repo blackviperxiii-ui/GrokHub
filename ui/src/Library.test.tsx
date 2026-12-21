@@ -36,6 +36,7 @@ const api = vi.hoisted(() => ({
   chatMedia: vi.fn<(path: string) => Promise<string>>(),
   openChatArtifact: vi.fn<(path: string) => Promise<void>>(),
   revealChatArtifact: vi.fn<(path: string) => Promise<void>>(),
+  saveChatMediaToLibrary: vi.fn<(path: string, prompt: string) => Promise<ImagineTile>>(),
   companionFrame: vi.fn<
     (noteId: number, lastPlayed: number, steamAppId?: number | null) => Promise<CompanionFrame>
   >(),
@@ -177,6 +178,15 @@ describe("Library", () => {
     api.chatMedia.mockResolvedValue("data:video/mp4;base64,AAAA");
     api.openChatArtifact.mockResolvedValue();
     api.revealChatArtifact.mockResolvedValue();
+    api.saveChatMediaToLibrary.mockResolvedValue({
+      id: "lib-saved",
+      name: "saved.png",
+      title: "art-0.png",
+      prompt: "art-0.png",
+      createdMs: 1_700_000_000_000,
+      video: false,
+      tall: false,
+    });
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
     api.companionNote.mockResolvedValue({ game: "", note: "" });
     api.getGameWatch.mockResolvedValue({ on: false, note: "" });
@@ -1001,5 +1011,137 @@ describe("Library", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("folder is gone");
     expect(screen.getByRole("status")).not.toHaveTextContent("[object Object]");
     expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+  });
+
+  it("saves image and video artifacts to Library and hides the button on file and link rows", async () => {
+    const imgPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/cabin.png";
+    const vidPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/waves.mp4";
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:cabin.png",
+        kind: "image",
+        name: "cabin.png",
+        path: imgPath,
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+      {
+        id: "shell-1:waves.mp4",
+        kind: "video",
+        name: "waves.mp4",
+        path: vidPath,
+        chatId: "shell-1",
+        chatTitle: "ocean clip",
+        created: 1_700_000_000_001,
+      },
+      {
+        id: "shell-1:notes.txt",
+        kind: "file",
+        name: "notes.txt",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+        chatId: "shell-1",
+        chatTitle: "Notes",
+        created: 1_700_000_000_002,
+      },
+      {
+        id: "shell-1:link:0",
+        kind: "link",
+        name: "example.com/docs",
+        path: "https://example.com/docs",
+        chatId: "shell-1",
+        chatTitle: "docs",
+        created: 1_700_000_000_003,
+      },
+    ]);
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    const list = await screen.findByRole("list", { name: "Artifacts" });
+    const tiles = within(list).getAllByRole("listitem");
+
+    expect(within(tiles[0]).getByRole("button", { name: "Save cabin.png to Library" })).toBeVisible();
+    expect(within(tiles[1]).getByRole("button", { name: "Save waves.mp4 to Library" })).toBeVisible();
+    expect(within(tiles[2]).queryByRole("button", { name: /Save .* to Library/ })).toBeNull();
+    expect(within(tiles[3]).queryByRole("button", { name: /Save .* to Library/ })).toBeNull();
+
+    await userEvent.click(within(tiles[0]).getByRole("button", { name: "Save cabin.png to Library" }));
+    expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(imgPath, "cabin.png");
+    const savedImage = await within(tiles[0]).findByRole("button", { name: "Saved cabin.png" });
+    expect(savedImage).toBeDisabled();
+    expect(savedImage).toHaveTextContent("Saved");
+
+    await userEvent.click(within(tiles[1]).getByRole("button", { name: "Save waves.mp4 to Library" }));
+    expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(vidPath, "waves.mp4");
+    const savedVideo = await within(tiles[1]).findByRole("button", { name: "Saved waves.mp4" });
+    expect(savedVideo).toBeDisabled();
+  });
+
+  it("shows Saving while an artifact save is in flight", async () => {
+    let resolveSave: (tile: ImagineTile) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:cabin.png",
+        kind: "image",
+        name: "cabin.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/cabin.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.saveChatMediaToLibrary.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("list", { name: "Artifacts" });
+
+    await userEvent.click(screen.getByRole("button", { name: "Save cabin.png to Library" }));
+    const busy = await screen.findByRole("button", { name: "Saving cabin.png" });
+    expect(busy).toBeDisabled();
+    expect(busy).toHaveTextContent("Saving…");
+
+    act(() =>
+      resolveSave({
+        id: "lib-saved",
+        name: "saved.png",
+        title: "cabin.png",
+        prompt: "cabin.png",
+        createdMs: 1_700_000_000_000,
+        video: false,
+        tall: false,
+      }),
+    );
+    expect(await screen.findByRole("button", { name: "Saved cabin.png" })).toBeDisabled();
+  });
+
+  it("shows an errorText note when saving an artifact fails", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:fail.png",
+        kind: "image",
+        name: "fail.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/fail.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_004,
+      },
+    ]);
+    api.saveChatMediaToLibrary.mockRejectedValueOnce(new Error("That picture is gone."));
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByText("fail.png");
+    await userEvent.click(screen.getByRole("button", { name: "Save fail.png to Library" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("That picture is gone.");
+    expect(screen.getByRole("button", { name: "Save fail.png to Library" })).toBeEnabled();
   });
 });

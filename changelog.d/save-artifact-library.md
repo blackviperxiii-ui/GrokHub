@@ -1,0 +1,1 @@
+- Library: save image and video artifacts to Creations from the Artifacts tab.
