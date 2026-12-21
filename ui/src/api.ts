@@ -2425,6 +2425,11 @@ export function saveChatMediaToLibrary(path: string, prompt: string): Promise<Im
   return invoke<ImagineTile>("save_chat_media_to_library", { path, prompt });
 }
 
+/** Takes one Creation off Library with its wall copy (desktop only). The original stays in Artifacts. */
+export function removeCreation(id: string): Promise<ImaginePage> {
+  return invoke<ImaginePage>("remove_creation", { id });
+}
+
 /** One item in Library → Artifacts (src-tauri/src/artifacts.rs). */
 export type ArtifactKind = "image" | "video" | "file" | "link";
 

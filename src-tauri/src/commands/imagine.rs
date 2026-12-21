@@ -130,6 +130,17 @@ pub(crate) async fn save_chat_media_to_library(
     off_main(move || imagine::save_to_library(&dir, &path, &prompt, nyx_core::now_ms())).await?
 }
 
+/// Library → Creations: take one off. Desktop only: the gallery is the
+/// computer's, not one chat's.
+#[tauri::command]
+pub(crate) async fn remove_creation(
+    state: State<'_, ShellState>,
+    id: String,
+) -> Result<imagine::Page, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || imagine::remove_creation(&dir, &id)).await?
+}
+
 /// Library → Artifacts: images, videos, files and links from every shell chat.
 #[tauri::command]
 pub(crate) async fn list_chat_artifacts(

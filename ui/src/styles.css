@@ -6592,6 +6592,18 @@ th,
   aspect-ratio: 2 / 3;
 }
 
+.imagine-tile-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.imagine-tile-foot .imagine-caption {
+  flex: 1;
+  min-width: 0;
+}
+
 .imagine-caption {
   font-size: var(--font-body);
   color: var(--muted);

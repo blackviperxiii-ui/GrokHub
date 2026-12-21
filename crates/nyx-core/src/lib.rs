@@ -569,7 +569,7 @@ pub use imagine::{
     parse_video_job_status, parse_video_request_id, parse_video_url, pick_fresh_seed,
     retired_imagine_model, try_imagine_video_body, validate_video_keyframes, video_bytes_data_uri,
     video_failure_detail, video_moderation_blocked, video_request_body, video_resolution_for,
-    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, ImageEditReq,
+    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, wall_mark_legacy_saved, ImageEditReq,
     ImageGenerationReq, ImagineKind, ImagineMediaClick, ImagineSpec, ImagineToolboxDock,
     ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio, StorageOptions, VideoBodyReq,
     VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL,

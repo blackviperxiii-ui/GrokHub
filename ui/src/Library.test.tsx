@@ -29,6 +29,7 @@ const api = vi.hoisted(() => ({
   imagineImage: vi.fn<(name: string) => Promise<string>>(),
   imagineThumb: vi.fn<(name: string) => Promise<string>>(),
   imagineCancel: vi.fn<() => Promise<boolean>>(),
+  removeCreation: vi.fn<(id: string) => Promise<ImaginePage>>(),
   onWallNews: vi.fn<(handler: (news: WallNews) => void) => Promise<() => void>>(),
   listChatArtifacts: vi.fn<() => Promise<ChatArtifact[]>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
@@ -705,6 +706,64 @@ describe("Library", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("shows a saved Creation among the wall covers and lets the user remove it on the desktop", async () => {
+    const saved = {
+      id: "gen-1",
+      name: "gen-1_a.png",
+      title: "my neon fox",
+      prompt: "my neon fox",
+      createdMs: 1_700_000_000_000,
+      video: false,
+      tall: false,
+    };
+    const cover = { ...saved, id: "c-1", name: "c-1_a.png", title: "Ember night", prompt: "embers" };
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({ tiles: [saved, cover], ready: true, account: null, canSignIn: false });
+    api.removeCreation.mockResolvedValue({ tiles: [cover], ready: true, account: null, canSignIn: false });
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+      const list = await screen.findByRole("list", { name: "Creations" });
+      expect(within(list).getByRole("button", { name: "Open my neon fox" })).toBeVisible();
+      expect(within(list).getByRole("button", { name: "Open Ember night" })).toBeVisible();
+
+      await userEvent.click(within(list).getByRole("button", { name: "Remove my neon fox from Creations" }));
+      expect(api.removeCreation).toHaveBeenCalledWith("gen-1");
+      await waitFor(() =>
+        expect(within(list).queryByRole("button", { name: "Open my neon fox" })).toBeNull(),
+      );
+      expect(within(list).getByRole("button", { name: "Open Ember night" })).toBeVisible();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("offers no Remove on Creations in the web app", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({
+      tiles: [
+        {
+          id: "gen-1",
+          name: "gen-1_a.png",
+          title: "my neon fox",
+          prompt: "my neon fox",
+          createdMs: 1,
+          video: false,
+          tall: false,
+        },
+      ],
+      ready: true,
+      account: null,
+      canSignIn: false,
+    });
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    await screen.findByRole("button", { name: "Open my neon fox" });
+    expect(screen.queryByRole("button", { name: /^Remove / })).toBeNull();
   });
 
   it("opens Creations Lightbox immediately in loading state, clears with a friendly error, and retries on re-click", async () => {

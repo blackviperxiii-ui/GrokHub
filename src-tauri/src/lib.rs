@@ -5743,6 +5743,7 @@ pub fn run() {
             commands::imagine::chat_picture_thumb,
             commands::imagine::chat_media,
             commands::imagine::save_chat_media_to_library,
+            commands::imagine::remove_creation,
             commands::imagine::list_chat_artifacts,
             commands::imagine::open_chat_artifact,
             commands::imagine::reveal_chat_artifact,

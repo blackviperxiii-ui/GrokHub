@@ -719,7 +719,7 @@ pub fn imagine_result_fit(
     }
 }
 
-/// Twenty live covers. Oldest leaves first.
+/// Twenty live covers. Oldest leaves first. Saved Creations don't count.
 pub const WALL_GIF_MAX: usize = 20;
 /// A new cover every few hours.
 pub const WALL_GIF_EVERY_MS: u64 = 3 * 60 * 60 * 1000;
@@ -743,9 +743,13 @@ pub struct WallGif {
     pub path_a: String,
     pub path_b: String,
     pub tall: bool,
+    /// Made or saved by the user (a Make, or chat media saved to Library),
+    /// not an automatic living wall cover. Never rotated out.
+    #[serde(default)]
+    pub saved: bool,
 }
 
-/// Pin a generated still or video onto the Imagine wall.
+/// Pin a still or video the user made or saved onto the Imagine wall.
 pub fn wall_gif_from_generation(
     path: &str,
     prompt: &str,
@@ -763,6 +767,7 @@ pub fn wall_gif_from_generation(
         path_a: path.clone(),
         path_b: path,
         tall,
+        saved: true,
     }
 }
 
@@ -920,18 +925,35 @@ pub fn wall_can_paint(
     wall_due(last_ms, now_ms, WALL_GIF_EVERY_MS)
 }
 
+/// Drops the oldest automatic covers past `max`, oldest first. Saved
+/// Creations neither count toward `max` nor leave. Both lists come back
+/// oldest first.
 pub fn wall_evict(mut gifs: Vec<WallGif>, max: usize) -> (Vec<WallGif>, Vec<WallGif>) {
     gifs.sort_by(|a, b| {
         a.created_ms
             .cmp(&b.created_ms)
             .then_with(|| a.id.cmp(&b.id))
     });
-    if gifs.len() <= max {
-        return (gifs, Vec::new());
+    let covers = gifs.iter().filter(|g| !g.saved).count();
+    let mut drop_n = covers.saturating_sub(max);
+    gifs.into_iter().partition(|g| {
+        let drop = drop_n > 0 && !g.saved;
+        drop_n -= usize::from(drop);
+        !drop
+    })
+}
+
+/// Rows written before [`WallGif::saved`] existed carry no mark. A living
+/// wall cover is always titled after one of [`WALL_SEEDS`], so any other
+/// unmarked row is something the user made or saved: mark it saved rather
+/// than let the rotation delete it.
+pub fn wall_mark_legacy_saved(gifs: &mut [WallGif]) {
+    for g in gifs.iter_mut().filter(|g| !g.saved) {
+        let title = g.title.trim();
+        g.saved = !WALL_SEEDS
+            .iter()
+            .any(|s| s.title.eq_ignore_ascii_case(title));
     }
-    let drop_n = gifs.len() - max;
-    let evicted = gifs.drain(..drop_n).collect();
-    (gifs, evicted)
 }
 
 pub fn pick_fresh_seed(roll: u64, taken: &[&str]) -> &'static WallSeed {
@@ -1992,6 +2014,7 @@ mod tests {
             path_a: format!("{id}_a.jpg"),
             path_b: format!("{id}_b.jpg"),
             tall: false,
+            saved: false,
         }
     }
 
@@ -2050,6 +2073,48 @@ mod tests {
         let (kept, evicted) = wall_evict(five, WALL_GIF_MAX);
         assert_eq!(kept.len(), 5);
         assert!(evicted.is_empty());
+    }
+
+    #[test]
+    fn saved_creations_never_rotate_out() {
+        let mut saved = gif("mine", 50);
+        saved.saved = true;
+        let mut gifs = vec![saved];
+        gifs.extend((0..25).map(|i| gif(&format!("c{i}"), 100 + i)));
+        let (kept, evicted) = wall_evict(gifs, WALL_GIF_MAX);
+        assert_eq!(kept.len(), 21);
+        assert_eq!(kept[0].id, "mine");
+        assert_eq!(kept[1].id, "c5");
+        assert_eq!(kept.last().unwrap().id, "c24");
+        let gone: Vec<&str> = evicted.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(gone, ["c0", "c1", "c2", "c3", "c4"]);
+
+        // Thirty saved and no covers: nothing leaves.
+        let all_saved: Vec<WallGif> = (0..30)
+            .map(|i| WallGif {
+                saved: true,
+                ..gif(&format!("s{i}"), i)
+            })
+            .collect();
+        let (kept, evicted) = wall_evict(all_saved, WALL_GIF_MAX);
+        assert_eq!(kept.len(), 30);
+        assert!(evicted.is_empty());
+    }
+
+    #[test]
+    fn an_old_wall_keeps_what_the_user_made() {
+        let mut cover = gif("gen-9", 9);
+        cover.title = "ember night".into();
+        let mut rows = vec![cover, gif("gen-8", 8)];
+        rows[1].title = "a snowy cabin".into();
+        wall_mark_legacy_saved(&mut rows);
+        assert!(!rows[0].saved);
+        assert!(rows[1].saved);
+
+        let raw = r#"{"id":"gen-7","title":"t","prompt":"p","createdMs":7,"pathA":"a","pathB":"a","tall":false}"#;
+        let old: WallGif = serde_json::from_str(raw).unwrap();
+        assert!(!old.saved);
+        assert!(wall_gif_from_generation("/tmp/x.png", "x", 1, "1:1").saved);
     }
 
     #[test]
