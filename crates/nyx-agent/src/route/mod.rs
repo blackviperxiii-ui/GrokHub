@@ -357,6 +357,8 @@ pub fn call_model(
     let mut on_device = decision.on_device();
     let dest = if on_device {
         nyx_core::adult_guard::Dest::Local
+    } else if crate::chatgpt_plan::is_model(&sent.model) {
+        nyx_core::adult_guard::Dest::OpenAi
     } else if decision.on_provider() {
         providers::dest(&dir, &sent.model)
     } else {
@@ -430,6 +432,16 @@ pub fn call_model(
             });
             local_live::note_under_bar(&call.conversation_id, under_bar);
             local::serve_model(&call.class, Some(&sent.model), &text, cancel)
+        } else if crate::chatgpt_plan::is_model(&sent.model) {
+            crate::chatgpt_plan::stream_model(
+                &dir,
+                &sent.model,
+                sent.effort.as_deref(),
+                &sent.request(),
+                providers::call_data(rc.sensitive),
+                cancel,
+                &mut |_| {},
+            )
         } else if on_provider {
             let span_id = format!("{session_key}:{now}:{attempt}");
             providers::call_model(
@@ -1156,6 +1168,7 @@ impl Router {
                     !input.quota.anthropic_benched(now_ms)
                 }
                 nyx_core::model_registry::Route::Local => true,
+                nyx_core::model_registry::Route::ChatGptPlan => true,
             }
         };
         let try_subset =
@@ -1343,7 +1356,10 @@ impl Router {
             let theirs: Vec<&str> = ids
                 .iter()
                 .copied()
-                .filter(|m| policy::is_new_provider(reg, m) && allowed(m))
+                .filter(|m| {
+                    (policy::is_new_provider(reg, m) || crate::chatgpt_plan::is_model(m))
+                        && allowed(m)
+                })
                 .collect();
             // Mid-episode, the model the episode runs on keeps the next step.
             if !e2 {

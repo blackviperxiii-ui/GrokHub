@@ -20,6 +20,13 @@ const api = vi.hoisted(() => ({
   openRouterSignInStatus: vi.fn<() => Promise<OpenRouterSignInStatus>>(),
   claudePlanStatus: vi.fn<() => Promise<ClaudePlan>>(),
   claudePlanChats: vi.fn<() => Promise<{ allowed: boolean; chats: string[] }>>(),
+  chatgptPlanStatus: vi.fn(),
+  startChatGptSignIn: vi.fn(),
+  waitChatGptSignIn: vi.fn(),
+  chatgptSignInStatus: vi.fn(),
+  stopChatGptSignIn: vi.fn(),
+  allowChatGptPlan: vi.fn(),
+  signOutChatGptPlan: vi.fn(),
 }));
 vi.mock("./api", () => api);
 
@@ -113,6 +120,13 @@ beforeEach(() => {
   api.claudePlanStatus.mockResolvedValue({ state: "missing" });
   api.claudePlanChats.mockResolvedValue({ allowed: false, chats: [] });
   api.openRouterSignInStatus.mockResolvedValue({ waiting: null });
+  api.chatgptPlanStatus.mockResolvedValue({
+    signedIn: false,
+    allowed: false,
+    email: null,
+    models: [],
+  });
+  api.chatgptSignInStatus.mockResolvedValue({ waiting: null });
 });
 
 describe("AiModels", () => {

@@ -44,6 +44,7 @@ pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
 pub mod chat_view;
+pub mod chatgpt_siwc;
 pub mod chip_health;
 pub mod chip_rank;
 #[cfg(test)]

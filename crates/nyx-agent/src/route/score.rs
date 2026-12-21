@@ -147,6 +147,7 @@ pub(crate) fn bar(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> Option<&'static str>
             }
         }
         Route::Local => {}
+        Route::ChatGptPlan => {}
     }
     if ctx.size.is_some_and(|s| s.size == TaskSize::Long) && route == Route::OpenRouterFree {
         // The corrected rule, at the scorer too (the pick's candidate
@@ -636,11 +637,11 @@ fn tier(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> u8 {
                     3
                 }
             }
-            Route::Xai => 2,
+            Route::Xai | Route::ChatGptPlan => 2,
             Route::Local => 4,
         },
         TaskSize::Medium => match route {
-            Route::Xai => 0,
+            Route::Xai | Route::ChatGptPlan => 0,
             // On hard work a cheap model doesn't lead the paid routes;
             // the weighed score settles them.
             Route::Anthropic | Route::OpenRouterPaid => {
@@ -667,7 +668,7 @@ fn tier(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> u8 {
             // are naturally strong here (frontier cards, nothing at the
             // margin), and the scorer — not a fixed order — settles
             // which paid route carries a given long run.
-            Route::Xai | Route::Anthropic | Route::OpenRouterPaid => 0,
+            Route::Xai | Route::Anthropic | Route::OpenRouterPaid | Route::ChatGptPlan => 0,
             Route::Local => 1,
             Route::OpenRouterFree => 2,
         },

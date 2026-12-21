@@ -122,6 +122,26 @@ fn query_get<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// State is compared in constant time. `error=`, a wrong path, a missing code,
 /// and a state mismatch each return their own error, led by `who` ("Imagine sign-in").
 pub fn loopback_code(raw: &str, expected_state: &str, who: &str) -> Result<String, String> {
+    loopback_code_on(raw, expected_state, who, "/callback")
+}
+
+/// Like [`loopback_code`], on `path` (Sign in with ChatGPT uses `/auth/callback`).
+pub fn loopback_code_on(
+    raw: &str,
+    expected_state: &str,
+    who: &str,
+    path_want: &str,
+) -> Result<String, String> {
+    loopback_hit(raw, expected_state, who, path_want).map(|hit| hit.0)
+}
+
+/// Code and the callback's `client_id`, when the authorize redirect sent one.
+pub fn loopback_hit(
+    raw: &str,
+    expected_state: &str,
+    who: &str,
+    path_want: &str,
+) -> Result<(String, Option<String>), String> {
     let line = raw.lines().next().unwrap_or("").trim();
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -130,8 +150,8 @@ pub fn loopback_code(raw: &str, expected_state: &str, who: &str) -> Result<Strin
         return Err(format!("{who} callback was not a GET"));
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if path != "/callback" {
-        return Err(format!("{who} callback was not /callback"));
+    if path != path_want {
+        return Err(format!("{who} callback was not {path_want}"));
     }
     let q = query_map(query);
     let got_state = query_get(&q, "state").unwrap_or("");
@@ -154,12 +174,24 @@ pub fn loopback_code(raw: &str, expected_state: &str, who: &str) -> Result<Strin
     if !state_ok {
         return Err(format!("{who} state did not match"));
     }
-    Ok(code)
+    let client = query_get(&q, "client_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((code, client))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_callback_path_keeps_state_and_client_id() {
+        let raw = "GET /auth/callback?code=abc&state=st&client_id=issued HTTP/1.1\r\n";
+        let hit = loopback_hit(raw, "st", "ChatGPT sign-in", "/auth/callback").unwrap();
+        assert_eq!(hit, ("abc".into(), Some("issued".into())));
+        assert!(loopback_code(raw, "st", "ChatGPT sign-in").is_err());
+    }
 
     #[test]
     fn form_encodes_unreserved_only_and_keeps_order() {

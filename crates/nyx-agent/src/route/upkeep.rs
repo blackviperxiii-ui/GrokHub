@@ -166,7 +166,11 @@ fn stamp(config_dir: &Path, sign_in: &SignIn) -> String {
             .collect::<Vec<_>>()
             .join(",")
     };
-    format!("{kind};local={};providers={prov}", local::available())
+    let chatgpt = crate::chatgpt_plan::usable(config_dir, providers::CALL_DATA) as u8;
+    format!(
+        "{kind};local={};providers={prov};chatgpt={chatgpt}",
+        local::available()
+    )
 }
 
 /// Ids a default names, kept as ghosts when no source lists them.
@@ -205,6 +209,10 @@ fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Ve
     }
     // Lists nothing while Local AI is off.
     sources.push(&LocalSource);
+    let chatgpt = crate::chatgpt_plan::ChatGptSource {
+        config_dir: config_dir.to_path_buf(),
+    };
+    sources.push(&chatgpt);
     for p in &added {
         sources.push(p);
     }
@@ -366,7 +374,7 @@ mod tests {
                 &dir,
                 &Some(("sk-abcdefghijklmnopqrstuv".into(), Credential::ApiKey))
             ),
-            "key;local=false;providers=0"
+            "key;local=false;providers=0;chatgpt=0"
         );
     }
 
