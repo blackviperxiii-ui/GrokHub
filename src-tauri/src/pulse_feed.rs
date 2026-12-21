@@ -1145,6 +1145,7 @@ fn tick(
     fill_images(config_dir, net().as_ref(), now);
     let state = state(config_dir);
     let quiet = quiet_now(config_dir, &state, now);
+    crate::pulse_weather::tick(config_dir, now, just_opened, quiet);
     if !pw::writer_due(&state, now, just_opened, quiet) {
         return;
     }

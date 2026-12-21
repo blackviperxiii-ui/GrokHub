@@ -1,0 +1,1 @@
+- Pulse: early-morning daily forecast from Open-Meteo and US weather alerts from the National Weather Service, with Settings → Pulse → Weather for place and °F/°C.

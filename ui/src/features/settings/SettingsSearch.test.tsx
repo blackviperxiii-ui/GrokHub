@@ -38,6 +38,7 @@ vi.mock("../../ChangeRows", () => ({ ChangeRows: () => null }));
 vi.mock("../../features/backups/BackupsPanel", () => ({ BackupsPanel: () => null }));
 vi.mock("../../Storage", () => ({ Storage: () => null }));
 vi.mock("../../Learned", () => ({ Learned: () => null }));
+vi.mock("../../features/pulse-weather/PulseWeather", () => ({ PulseWeather: () => null }));
 
 const DESKTOP: Capabilities = {
   desktopControl: true,

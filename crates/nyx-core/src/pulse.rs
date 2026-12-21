@@ -68,6 +68,23 @@ pub struct PulseMeta {
     /// reads (`card_taste`). Empty on cards nobody tagged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traits: Vec<String>,
+    /// Pulse Weather card: daily forecast or an NWS alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather: Option<WeatherCardMeta>,
+}
+
+/// Paint fields for a Pulse Weather card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeatherCardMeta {
+    /// `forecast` or `alert`.
+    pub kind: String,
+    /// NWS severity (`Extreme`, `Severe`, …). Empty on a forecast.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub severity: String,
+    /// When an alert ends, unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// How a verdict reads: normal, worth watching, or worth a look.
