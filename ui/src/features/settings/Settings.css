@@ -1344,6 +1344,55 @@ span.profile-avatar {
   margin-top: var(--space-8);
 }
 
+.connectors-filter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin: var(--space-8) 0 var(--space-12);
+}
+
+.connectors-filter input[type="search"] {
+  width: 100%;
+  max-width: 28rem;
+}
+
+.connectors-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+}
+
+.connectors-filter-pills button {
+  min-height: 30px;
+  padding: var(--space-4) var(--space-12);
+  border-radius: 999px;
+}
+
+.connectors-filter-pills button.quiet {
+  border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  color: var(--muted);
+  background: transparent;
+}
+
+.connectors-filter-pills button[aria-pressed="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.connectors-filter-pills button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+.connectors-filter-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
 .connector-status-row {
   display: flex;
   flex-wrap: wrap;
