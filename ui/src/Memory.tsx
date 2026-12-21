@@ -301,6 +301,7 @@ export function Memory({
   const [fact, setFact] = useState("");
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
+  const [restoreAsk, setRestoreAsk] = useState<MemoryTab | null>(null);
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
   const personalViews = ["list", "map"] as const;
   const { onKeyDown: onPersonalTabsKeyDown } = useRovingTabs({
@@ -336,6 +337,7 @@ export function Memory({
   }
 
   function openTab(next: MemoryTab) {
+    setRestoreAsk(null);
     setTab(next);
   }
 
@@ -491,12 +493,13 @@ export function Memory({
 
   async function restoreTab() {
     const startedTab = tab;
+    setRestoreAsk(null);
     setBusy(true);
     try {
       const next = await restoreMemoryFile(startedTab);
       setTabConflicts((now) => ({ ...now, [startedTab]: undefined }));
       showFiles(next, [startedTab]);
-      ok(`Restored ${startedTab} from its last saved copy.`);
+      ok(`Restored ${startedTab} to the copy from before its last change.`);
     } catch (err) {
       fail(err);
     } finally {
@@ -893,6 +896,9 @@ export function Memory({
     (row) => picked === null || row.category === picked,
   );
   const generated = isGeneratedUserTab(tab, tabFile.base);
+  const editingText =
+    editId === null ? undefined : notes.rows.find((entry) => entry.id === editId)?.text;
+  const editDirty = editingText !== undefined && draft.trim() !== editingText;
   // The map reads the memory store's links, which only the desktop has.
   const mapped = inShell() && notes.amr;
   const view = mapped ? personalView : "list";
@@ -932,7 +938,7 @@ export function Memory({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 saveEdit();
               } else if (e.key === "Escape") {
@@ -1011,7 +1017,8 @@ export function Memory({
                     type="button"
                     className="quiet"
                     aria-label={`Edit ${line.text}`}
-                    disabled={busy || !notes.writesOn}
+                    title={editDirty ? "Save or cancel your open edit first." : undefined}
+                    disabled={busy || !notes.writesOn || editDirty}
                     onClick={() => {
                       setEditId(line.id);
                       setDraft(line.text);
@@ -1337,14 +1344,28 @@ export function Memory({
             <button type="button" className="quiet" disabled={busy} onClick={() => void runReflect()}>
               Review chats for memories
             </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
-              onClick={() => void restoreTab()}
-            >
-              Restore previous copy
-            </button>
+            {restoreAsk === tab ? (
+              <ConfirmRow
+                question="Restore and drop your unsaved edits?"
+                detail={`${tab} goes back to the copy from before its last change.`}
+                action="Restore"
+                cancelLabel="Keep my edits"
+                busy={busy}
+                onConfirm={() => void restoreTab()}
+                onCancel={() => setRestoreAsk(null)}
+              />
+            ) : (
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy || generated || !memFiles || !tabPrev(memFiles, tab)}
+                onClick={() =>
+                  tabFile.draft === tabFile.base ? void restoreTab() : setRestoreAsk(tab)
+                }
+              >
+                Restore previous copy
+              </button>
+            )}
             <button
               type="button"
               className="primary"
