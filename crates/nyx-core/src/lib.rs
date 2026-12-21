@@ -11,6 +11,7 @@ pub mod amr;
 pub mod app_json;
 pub mod app_lock;
 pub mod at_context;
+pub mod anticipation;
 pub mod attach;
 pub mod audio_check;
 pub mod auto_fix;

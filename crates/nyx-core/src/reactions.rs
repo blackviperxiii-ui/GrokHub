@@ -297,6 +297,7 @@ pub fn source_category(source: CandidateSource) -> &'static str {
         CandidateSource::Spans => "unfinished turns",
         CandidateSource::UserModel => "your routines",
         CandidateSource::Objectives => "goal follow-ups",
+        CandidateSource::Anticipation => "chat anticipation",
     }
 }
 
