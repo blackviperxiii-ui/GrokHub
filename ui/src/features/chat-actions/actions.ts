@@ -99,10 +99,24 @@ function hold<T>(key: string, start: RunStart<T>) {
   };
 }
 
-/** Starts a failed run again, for its Retry button. */
+/** Starts a run again: a failed run for Retry, or a finished one for Run
+ * again. A run that is still going is left alone. */
 export function retryRun(key: string) {
   const entry = runs.get(key);
-  if (entry?.run.state === "failed") launch(key, entry.start, entry.users);
+  if (entry && entry.run.state !== "running") launch(key, entry.start, entry.users);
+}
+
+/** A short prompt for the chat to fix tests that just failed. */
+export function fixFailingTestsAsk(command: string, failed: string[], exit: number): string {
+  const names = failed.length > 0 ? ` Failing: ${failed.join(", ")}.` : "";
+  return `Fix the failing tests.${names} ${command} exited ${exit}.`;
+}
+
+/** A short prompt for the chat to fix a review's blockers. */
+export function fixReviewBlockersAsk(findings: { severity: string; text: string }[]): string {
+  const blockers = findings.filter((f) => f.severity === "high").map((f) => f.text);
+  if (blockers.length === 0) return "Fix the review blockers.";
+  return `Fix the review blockers. ${blockers.join(" ")}`;
 }
 
 const RUNNING: Run<never> = { state: "running" };

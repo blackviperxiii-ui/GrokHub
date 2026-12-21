@@ -1490,7 +1490,7 @@ function LogItem({
         </div>
       );
     case "chatAction":
-      return <ChatActionCard item={item} />;
+      return <ChatActionCard item={item} busy={busy} onSend={onFix} />;
     case "confirm":
       return (
         <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>

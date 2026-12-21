@@ -21,6 +21,8 @@ import {
   CHAT_ACTIONS,
   awaitReview,
   failingTests,
+  fixFailingTestsAsk,
+  fixReviewBlockersAsk,
   retryRun,
   runTests,
   useRunOnce,
@@ -49,14 +51,24 @@ export interface ChatActionItem {
   at: number;
 }
 
-export function ChatActionCard({ item }: { item: ChatActionItem }) {
+export function ChatActionCard({
+  item,
+  busy = false,
+  onSend,
+}: {
+  item: ChatActionItem;
+  /** A turn is running in this chat, so Fix waits. */
+  busy?: boolean;
+  /** Sends a fix prompt as the next turn in this chat. */
+  onSend?: (text: string) => void;
+}) {
   const label = CHAT_ACTIONS.find((a) => a.action === item.action)?.label ?? item.action;
   return (
     <div className="card chat-action-card" role="group" aria-label={label}>
       <span className="card-title">{label}</span>
       {item.action === "changes" && <ChangesCard conversationId={item.conversationId} />}
-      {item.action === "test" && <TestCard item={item} />}
-      {item.action === "review" && <ReviewCard item={item} />}
+      {item.action === "test" && <TestCard item={item} busy={busy} onSend={onSend} />}
+      {item.action === "review" && <ReviewCard item={item} busy={busy} onSend={onSend} />}
       {item.action === "ship" && <ShipCard conversationId={item.conversationId} />}
     </div>
   );
@@ -201,7 +213,15 @@ function RunFailed({ error, run }: { error: string; run: string }) {
   );
 }
 
-function TestCard({ item }: { item: ChatActionItem }) {
+function TestCard({
+  item,
+  busy,
+  onSend,
+}: {
+  item: ChatActionItem;
+  busy: boolean;
+  onSend?: (text: string) => void;
+}) {
   const { conversationId } = item;
   const start = useCallback(() => runTests(conversationId), [conversationId]);
   const run = useRunOnce(item.run, start);
@@ -230,6 +250,20 @@ function TestCard({ item }: { item: ChatActionItem }) {
         <summary>Output of {result.command}</summary>
         <pre>{result.output}</pre>
       </details>
+      <div className="card-buttons">
+        {result.exit !== 0 && onSend && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onSend(fixFailingTestsAsk(result.command, failed, result.exit))}
+          >
+            Fix failing tests
+          </button>
+        )}
+        <button type="button" onClick={() => retryRun(item.run)}>
+          Run again
+        </button>
+      </div>
     </>
   );
 }
@@ -241,7 +275,15 @@ export const SEVERITY_WORDS: Record<ReviewFinding["severity"], string> = {
   info: "Note",
 };
 
-function ReviewCard({ item }: { item: ChatActionItem }) {
+function ReviewCard({
+  item,
+  busy,
+  onSend,
+}: {
+  item: ChatActionItem;
+  busy: boolean;
+  onSend?: (text: string) => void;
+}) {
   const { conversationId, at } = item;
   const start = useCallback((signal: AbortSignal) => awaitReview(conversationId, at, signal), [conversationId, at]);
   const run = useRunOnce(item.run, start);
@@ -267,6 +309,13 @@ function ReviewCard({ item }: { item: ChatActionItem }) {
             </li>
           ))}
         </ul>
+      )}
+      {review.blockers > 0 && onSend && (
+        <div className="card-buttons">
+          <button type="button" disabled={busy} onClick={() => onSend(fixReviewBlockersAsk(review.findings))}>
+            Fix blockers
+          </button>
+        </div>
       )}
     </>
   );
@@ -427,6 +476,19 @@ function ShipCard({ conversationId }: { conversationId: string }) {
           {shipped.exit === 0 ? shipped.summary : `It didn't go through (exit code ${shipped.exit}). ${shipped.summary}`}
         </p>
       )}
+      <div className="card-buttons">
+        <button
+          type="button"
+          disabled={working}
+          onClick={() => {
+            setAsking(null);
+            setShipped(null);
+            setReads((n) => n + 1);
+          }}
+        >
+          Check again
+        </button>
+      </div>
     </>
   );
 }
