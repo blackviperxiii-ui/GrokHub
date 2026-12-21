@@ -1305,6 +1305,7 @@ fn every_catalog_coding_model_is_abliterated() {
     assert!(ids.contains(&"devstral-small2-24b-q4_k_m"));
     assert!(!ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!ids.contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
+    assert!(ids.contains(&"qwen2.5-coder-7b-instruct-q4_k_m"));
     assert!(!ids.iter().any(|id| id.contains("hermes")));
 }
 
@@ -1312,9 +1313,10 @@ fn every_catalog_coding_model_is_abliterated() {
 fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     use crate::route::local::{best_local_for_heavy, is_coding_local_id};
 
-    // Cut Qwen2.5-Coder-7B stays excluded from coding picks.
+    // The heretic Qwen2.5-Coder-7B row stays cut. The official instruct row is a coding pick.
     assert!(!is_coding_local_id("qwen2.5-coder-7b-heretic-q4_k_m"));
-    assert!(!is_coding_local_id("local:qwen2.5-coder:7b"));
+    assert!(is_coding_local_id("qwen2.5-coder-7b-instruct-q4_k_m"));
+    assert!(is_coding_local_id("local:qwen2.5-coder:7b"));
     assert!(!is_coding_local_id(
         "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
     ));

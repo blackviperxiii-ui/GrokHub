@@ -43,16 +43,15 @@ fn settled<'a>(
     }
 }
 
-const CHAT_MODELS: [&str; 4] = [
+const CHAT_MODELS: [&str; 3] = [
     "gemma-4-e4b-it-abliterated-q4_k",
-    "ibm-granite4.2-3b-heretic-q4_k_m",
     "gemma-4-e2b-it-abliterated-q4_k",
     "gemma-4-26b-a4b-it-abliterated-q4_k",
 ];
 const CODE_MODELS: [&str; 3] = [
     "qwen3-coder-30b-a3b-q4_k_m",
     "devstral-small2-24b-q4_k_m",
-    "ibm-granite4.2-3b-heretic-q4_k_m",
+    "qwen2.5-coder-7b-instruct-q4_k_m",
 ];
 
 fn game(at_ms: u64, free_ram_mb: u64, free_vram_mb: u64, gpu_pct: u8) -> Sample {
@@ -161,7 +160,7 @@ fn the_games_setting_off_disables_the_reload() {
     assert_eq!(
         decide(&f),
         Decision::Load {
-            model: path("ibm-granite4.2-3b-heretic-q4_k_m"),
+            model: path("gemma-4-e2b-it-abliterated-q4_k"),
             mode: SidecarHolder::Chat,
         }
     );
@@ -185,10 +184,10 @@ fn no_reload_when_the_last_local_use_was_over_an_hour_ago() {
 fn no_reload_when_there_is_no_room_beside_the_game() {
     let disk = disk(&CHAT_MODELS);
     let recent = Some((SidecarHolder::Chat, 10 * H - 60_000));
-    // The 3 GB model needs 3380 + 2048 MB, so 80% of free RAM must reach 5428.
-    let tight = settled(&disk, Some(room(6_700, Some(8_000))), recent);
+    // E2B needs 3888 + 2048 MB, so 80% of free RAM must reach 5936.
+    let tight = settled(&disk, Some(room(7_400, Some(8_000))), recent);
     assert_eq!(decide(&tight), Decision::Hold(Hold::NoRoom));
-    let enough = settled(&disk, Some(room(6_800, Some(8_000))), recent);
+    let enough = settled(&disk, Some(room(7_500, Some(8_000))), recent);
     assert!(matches!(decide(&enough), Decision::Load { .. }));
     // The game is squeezed for VRAM: it is spilling into RAM we'd take.
     let squeezed = settled(&disk, Some(room(40_000, Some(900))), recent);
@@ -205,11 +204,11 @@ fn a_chat_reload_picks_the_lightest_non_coding_model_that_fits() {
     assert_eq!(
         decide(&plenty),
         Decision::Load {
-            model: path("ibm-granite4.2-3b-heretic-q4_k_m"),
+            model: path("gemma-4-e2b-it-abliterated-q4_k"),
             mode: SidecarHolder::Chat,
         }
     );
-    let only_bigger = self::disk(&[CHAT_MODELS[0], CHAT_MODELS[3]]);
+    let only_bigger = self::disk(&[CHAT_MODELS[0], CHAT_MODELS[2]]);
     // 5868 + 2048 = 7916 needs 9895 MB free; the 8399 MB one needs 13059.
     let some = settled(&only_bigger, Some(room(10_000, None)), recent);
     assert_eq!(
@@ -227,17 +226,17 @@ fn a_chat_reload_picks_the_lightest_non_coding_model_that_fits() {
 fn a_code_reload_picks_the_lightest_coding_model_that_fits() {
     let disk = disk(&CODE_MODELS);
     let recent = Some((SidecarHolder::Code, 10 * H - 60_000));
-    // The 3 GB chat model is lighter but not a coding model.
+    // The 7B coder is the lightest coding model that fits.
     let plenty = settled(&disk, Some(room(64_000, Some(8_000))), recent);
     assert_eq!(
         decide(&plenty),
         Decision::Load {
-            model: path("devstral-small2-24b-q4_k_m"),
+            model: path("qwen2.5-coder-7b-instruct-q4_k_m"),
             mode: SidecarHolder::Code,
         }
     );
-    // Devstral needs 16190 + headroom, so 18_000 MB free RAM is still too tight.
-    let tight = settled(&disk, Some(room(18_000, Some(8_000))), recent);
+    // The 7B coder needs 5514 + 2048 MB, so 80% of 9_000 MB free RAM is too tight.
+    let tight = settled(&disk, Some(room(9_000, Some(8_000))), recent);
     assert_eq!(decide(&tight), Decision::Hold(Hold::NoRoom));
 }
 
