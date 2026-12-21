@@ -1,0 +1,1 @@
+- Chat's right sidebar stays visible after a monitor or DPI move, and recovers if a transient resize collapses the rail.
