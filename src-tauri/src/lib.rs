@@ -174,6 +174,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
 pub mod remote_devices;
@@ -5729,6 +5730,10 @@ pub fn run() {
             commands::pulse::get_feed_prompt,
             commands::pulse::save_feed_prompt,
             commands::pulse::pulse_image,
+            commands::pulse::get_pulse_weather,
+            commands::pulse::set_pulse_weather_enabled,
+            commands::pulse::set_pulse_weather_units,
+            commands::pulse::set_pulse_weather_place,
             commands::imagine::get_imagine,
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,

@@ -23,6 +23,7 @@ import { VerdictLine } from "./PulseFix";
 import { reducedMotion } from "./rubberBand";
 import { Menu, MenuItem } from "./Menu";
 import { ConfirmRow, ExternalLink, useDismiss } from "./ui";
+import "./features/pulse-weather/pulse-weather.css";
 
 export {
   Lightbox,
@@ -524,6 +525,9 @@ export function FeedCard({
     "feed-card",
     open ? "open" : "",
     post.images.length > 0 ? "has-media" : "",
+    post.weatherKind === "alert" ? "weather-alert" : "",
+    post.weatherKind === "forecast" ? "weather-forecast" : "",
+    post.weatherSeverity ? `severity-${post.weatherSeverity.toLowerCase()}` : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -633,6 +637,7 @@ export function FeedCard({
           </p>
           <VerdictLine verdict={post.verdict} />
           {post.summary && <Snippet text={post.summary} />}
+          {post.weatherUntil && <p className="weather-until">{post.weatherUntil}</p>}
           {/* A digest's items are its body, so they stay out from behind Show more. */}
           {post.items?.length > 0 && (
             <div className="feed-report">

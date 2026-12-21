@@ -211,6 +211,7 @@ pub mod pulse_auto;
 pub mod pulse_ideas;
 pub mod pulse_sources;
 pub mod pulse_starter;
+pub mod pulse_weather;
 pub mod pulse_writer;
 pub mod quips;
 pub mod reactions;

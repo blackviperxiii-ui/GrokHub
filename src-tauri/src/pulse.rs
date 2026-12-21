@@ -159,6 +159,12 @@ pub struct Post {
     pub issue: bool,
     /// A Done for you card: its Undo and Stop doing this show until answered.
     pub done: Option<DoneView>,
+    /// `forecast` or `alert` on a Pulse Weather card. Empty on other posts.
+    pub weather_kind: String,
+    /// NWS severity on an alert card. Empty otherwise.
+    pub weather_severity: String,
+    /// Local expiry line on an alert, empty when none.
+    pub weather_until: String,
 }
 
 /// A Done for you card's state, as the page needs it.
@@ -340,6 +346,8 @@ pub struct Page {
     pub ideas: Vec<Group>,
     /// What the feed writer's last run did, for an empty feed.
     pub note: String,
+    /// One line when Pulse Weather is on and no place is set yet.
+    pub weather_note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -645,6 +653,31 @@ fn post(
         done: card.done_for_you.as_ref().map(|d| DoneView {
             answered: d.answered,
         }),
+        weather_kind: card
+            .pulse
+            .weather
+            .as_ref()
+            .map(|w| w.kind.clone())
+            .unwrap_or_default(),
+        weather_severity: card
+            .pulse
+            .weather
+            .as_ref()
+            .map(|w| w.severity.clone())
+            .unwrap_or_default(),
+        weather_until: card
+            .pulse
+            .weather
+            .as_ref()
+            .and_then(|w| w.expires_at)
+            .map(|ms| {
+                let offset = pulse_feed::state(config_dir)
+                    .utc_offset_min
+                    .or_else(crate::scheduler::utc_offset)
+                    .unwrap_or(0);
+                format!("Until {}", nyx_core::pulse_weather::local_clock(ms, offset))
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -765,12 +798,13 @@ fn build(
     );
     // Rank before Today quotas so an eligible, relevant post can win a slot
     // rather than being left under Earlier by the pre-ranking time sort.
-    let (today, older) = pc::feed_day_ranked(
+    let (mut today, mut older) = pc::feed_day_ranked(
         cards,
         &inputs,
         |c| signals.allows_card(c),
         |posts| card_taste::rank_live_with_signals(posts, &signals, now_ms),
     );
+    nyx_core::pulse_weather::pin_alerts(&mut today, &mut older, now_ms, pc::TODAY_MAX);
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
     // Only marks which posts are saved; a damaged file shows on the Saved page.
     let saved_list = ps::load_saved(&saved_path(config_dir)).unwrap_or_default();
@@ -781,6 +815,7 @@ fn build(
             .map(|c| post(config_dir, c, &shown, &saved_list, now_ms))
             .collect(),
         note: pulse_feed::state(config_dir).note,
+        weather_note: crate::pulse_weather::page_note(config_dir),
         ideas: pc::group_ideas(cards, &inputs)
             .into_iter()
             .map(|(cat, rows)| Group {
@@ -2419,6 +2454,7 @@ mod tests {
                 today: 0,
                 ideas: Vec::new(),
                 note: String::new(),
+                weather_note: nyx_core::pulse_weather::UNSET_NOTE.to_string(),
             })
         );
     }

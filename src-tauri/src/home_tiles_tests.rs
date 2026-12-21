@@ -491,6 +491,7 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
             ideas: vec![idea(skill)],
         }],
         note: String::new(),
+        weather_note: String::new(),
     };
     let skill = daily_drop_view(&page(true));
     assert_eq!(skill.buttons.len(), 1);

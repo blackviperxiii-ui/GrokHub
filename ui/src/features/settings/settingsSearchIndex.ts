@@ -496,6 +496,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.pulse,
   },
   {
+    id: "pulse-weather",
+    section: "pulse",
+    label: "Pulse Weather",
+    help: "Morning forecast and US weather alerts on Pulse.",
+    keywords: ["weather", "forecast", "alerts", "nws"],
+    targetText: "Pulse Weather",
+    requires: (c) => c.pulse,
+  },
+  {
     id: "pulse-auto-fixes",
     section: "pulse",
     label: "Fixes that run on their own",

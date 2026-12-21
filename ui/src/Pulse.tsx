@@ -813,6 +813,11 @@ export function Pulse({
         </div>
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
+      {page?.weatherNote && tab === "feed" && (
+        <p className="note" role="status">
+          {page.weatherNote}
+        </p>
+      )}
       {tab === "feed" && (
         <ul
           className="rows feed"
