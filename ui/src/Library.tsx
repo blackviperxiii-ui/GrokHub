@@ -761,7 +761,8 @@ function CreationsGallery({ query }: { query: string }) {
   function removeTile(tile: ImagineTile) {
     removeCreation(tile.id).then(
       (page) => setTiles(page?.tiles ?? []),
-      (err) => setError(String(err)),
+      (err) =>
+        setOpenError(`Couldn't remove ${tile.title || "that creation"}: ${errorText(err)}`),
     );
   }
 
