@@ -2006,6 +2006,12 @@ export interface PulsePost {
   issue?: boolean;
   /** A Done for you card: Undo and Stop doing this show until it is answered. */
   done?: { answered: boolean } | null;
+  /** `forecast` or `alert` on a Pulse Weather card. */
+  weatherKind?: string;
+  /** NWS severity on an alert card. */
+  weatherSeverity?: string;
+  /** Local expiry line on an alert. */
+  weatherUntil?: string;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -2174,6 +2180,8 @@ export interface PulsePage {
   today: number;
   /** What the feed writer's last run did, shown on an empty feed. */
   note: string;
+  /** One line when Pulse Weather is on and no place is set yet. */
+  weatherNote?: string;
   /** An empty label is the unlabeled top group. */
   ideas: { label: string; ideas: PulseIdea[] }[];
 }
@@ -6120,6 +6128,37 @@ export function setPcHealth(on: boolean): Promise<PcHealth> {
 
 export function getPulseAuto(): Promise<PulseAuto> {
   return invoke<PulseAuto>("get_pulse_auto");
+}
+
+export interface PulseWeatherPlace {
+  label: string;
+  lat: number;
+  lon: number;
+  countryCode: string;
+}
+
+export interface PulseWeather {
+  enabled: boolean;
+  units: string;
+  query: string;
+  place: PulseWeatherPlace | null;
+  note: string;
+}
+
+export function getPulseWeather(): Promise<PulseWeather> {
+  return invoke<PulseWeather>("get_pulse_weather");
+}
+
+export function setPulseWeatherEnabled(enabled: boolean): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_enabled", { enabled });
+}
+
+export function setPulseWeatherUnits(units: string): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_units", { units });
+}
+
+export function setPulseWeatherPlace(query: string): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_place", { query });
 }
 
 export function setPulseAutoFix(id: string, on: boolean): Promise<PulseAuto> {

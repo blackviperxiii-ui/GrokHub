@@ -1,0 +1,22 @@
+.pulse-weather-place,
+[aria-label="Pulse Weather"] label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.card.feed-card.weather-alert {
+  border-color: color-mix(in srgb, var(--amber) 70%, var(--line));
+}
+
+.card.feed-card.weather-alert.severity-extreme,
+.card.feed-card.weather-alert.severity-severe {
+  border-color: var(--red);
+}
+
+.card.feed-card .weather-until {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted, inherit);
+}
