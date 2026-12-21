@@ -19,6 +19,8 @@ import {
   type StartQr,
 } from "./channelsApi";
 import { PRODUCT_NAME } from "./brand";
+import { copyText } from "./features/clipboard/copyText";
+import { startPoll } from "./features/poll/startPoll";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 
 export const CHANNELS_NOTE = `Message ${PRODUCT_NAME} from your phone through a bot you made. Anyone else who messages the bot gets a pairing code and nothing more, until you enter that code here.`;
@@ -33,6 +35,18 @@ export const EMAIL_NOTE =
 
 export const SIGNAL_QR_NOTE =
   "In Signal on your phone, open Settings, then Linked devices, tap the plus and scan this. Waiting for your phone for up to three minutes.";
+
+export const COPY_LABEL = "Copy";
+export const COPIED_LABEL = "Copied";
+export const COPY_FAILED = "Couldn't copy.";
+export const REFRESH_LABEL = "Refresh";
+/** How often the page reloads channels while a Telegram pairing QR is on screen. */
+export const QR_POLL_MS = 2000;
+const COPY_FLASH_MS = 1500;
+
+function telegramPairedCount(shape: Shape): number {
+  return shape.paired.filter((row) => row.channel === "telegram").length;
+}
 
 export const LOAD_FAILED = "Couldn't load your phone and chat apps.";
 
@@ -65,7 +79,11 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   // The first load shows nothing (the web app has no channels); a failed one says so.
   const [loadIssue, setLoadIssue] = useState<"failed" | "retrying" | null>(null);
   const [confirming, setConfirming] = useState<Confirming>(null);
+  const [copied, setCopied] = useState<"link" | "secret" | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
+  const busyRef = useRef(false);
+  const telegramPairedAtQr = useRef(0);
   // Signal linking waits up to three minutes; no state lands after the page is gone.
   const mounted = useRef(true);
   const { note, ok, fail, clear } = useNote();
@@ -74,6 +92,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
     };
   }, []);
 
@@ -106,6 +125,26 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     sectionRef.current?.focus({ preventScroll: true });
   }, [focusTrigger, shown]);
 
+  useEffect(() => {
+    if (!qr) return;
+    const stop = startPoll(
+      () => {
+        if (busyRef.current) return;
+        void getChannels().then(
+          (next) => {
+            if (!mounted.current || !next) return;
+            setShown(next);
+            setLoadIssue(null);
+            if (telegramPairedCount(next) > telegramPairedAtQr.current) setQr(null);
+          },
+          () => {},
+        );
+      },
+      { intervalMs: QR_POLL_MS },
+    );
+    return stop;
+  }, [qr]);
+
   if (!shown) {
     // Still loading, or the web app (null): nothing to show. A failed load says so.
     if (!loadIssue) return null;
@@ -130,7 +169,21 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
   const names = new Map(shown.channels.map((ch) => [ch.kind, ch.name]));
   const nameOf = (kind: ChannelKind) => names.get(kind) ?? kind;
 
+  async function copy(which: "link" | "secret", text: string) {
+    if (await copyText(text)) {
+      if (!mounted.current) return;
+      setCopied(which);
+      if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => {
+        if (mounted.current) setCopied(null);
+      }, COPY_FLASH_MS);
+    } else if (mounted.current) {
+      fail(COPY_FAILED);
+    }
+  }
+
   async function act(step: () => Promise<Shape | null>): Promise<boolean> {
+    busyRef.current = true;
     setBusy(true);
     try {
       const next = await step();
@@ -143,24 +196,31 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
       if (mounted.current) fail(err);
       return false;
     } finally {
+      busyRef.current = false;
       if (mounted.current) setBusy(false);
     }
   }
 
   async function showQr() {
+    busyRef.current = true;
     setBusy(true);
     try {
-      setQr(await telegramQr());
+      const next = await telegramQr();
+      if (!mounted.current) return;
+      if (shown) telegramPairedAtQr.current = telegramPairedCount(shown);
+      setQr(next);
     } catch (err) {
-      fail(err);
+      if (mounted.current) fail(err);
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
     }
   }
 
   // The number stays in the box: it is not a secret, and the link is for it.
   async function linkSignal() {
     const number = (tokens.signal ?? "").trim();
+    busyRef.current = true;
     setBusy(true);
     let shownQr: LinkQr | null = null;
     try {
@@ -168,6 +228,7 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
     } catch (err) {
       if (mounted.current) fail(err);
     } finally {
+      busyRef.current = false;
       if (mounted.current) setBusy(false);
     }
     if (!shownQr || !mounted.current) return;
@@ -297,7 +358,15 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
                   height={240}
                 />
                 <figcaption className="note">
-                  {QR_NOTE} On the phone itself, open <code>{qr.link}</code>
+                  {QR_NOTE} On the phone itself, open <code>{qr.link}</code>{" "}
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label="Copy Telegram link"
+                    onClick={() => void copy("link", qr.link)}
+                  >
+                    {copied === "link" ? COPIED_LABEL : COPY_LABEL}
+                  </button>
                 </figcaption>
                 <button type="button" className="quiet" onClick={() => setQr(null)}>
                   Hide QR code
@@ -374,6 +443,11 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
       <h2>Phone and chat apps</h2>
       <p className="note">{CHANNELS_NOTE}</p>
       <StatusLine note={note} />
+      <div className="card-buttons">
+        <button type="button" disabled={busy} onClick={() => fetchChannels()}>
+          {REFRESH_LABEL}
+        </button>
+      </div>
       {telegram && (
         <ul className="rows" aria-label="Easiest: Telegram">
           {renderChannel(telegram, true)}
@@ -487,7 +561,15 @@ export function Channels({ focusTrigger = 0 }: { focusTrigger?: number } = {}) {
             )}
             {secret && (
               <p className="note warn" role="group" aria-label="New webhook secret">
-                Secret: <code>{secret}</code>
+                Secret: <code>{secret}</code>{" "}
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-label="Copy webhook secret"
+                  onClick={() => void copy("secret", secret)}
+                >
+                  {copied === "secret" ? COPIED_LABEL : COPY_LABEL}
+                </button>
               </p>
             )}
             <form className="card-buttons" onSubmit={(e) => void addHook(e)}>

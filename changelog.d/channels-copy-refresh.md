@@ -1,0 +1,1 @@
+- Channels: Copy buttons for the Telegram pairing link and a new webhook secret, plus Refresh and QR polling so pending pairings show without leaving the page.
