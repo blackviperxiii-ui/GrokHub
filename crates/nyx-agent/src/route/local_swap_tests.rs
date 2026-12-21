@@ -1696,7 +1696,7 @@ fn vision_helper_on_leaves_the_blind_actor_in_place() {
 
 #[test]
 fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
-    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
     const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
     let qwen = file(QWEN_CODER);
     let hermes = file(HERMES_ADULT);
@@ -1894,6 +1894,45 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
 }
 
 #[test]
+fn an_18_plus_turn_never_falls_back_to_official_coding_or_reasoning_stock() {
+    const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
+    const REASONER: &str = "mistral-ministral3-14b-reasoning-q4_k_m";
+    const DEDICATED: &str = "nous-hermes4-14b-abliterated-q4_k_m";
+    let coder = file(CODER);
+    let dedicated = file(DEDICATED);
+    let on_disk = vec![
+        (m(CODER), coder.clone()),
+        (m(DEVSTRAL), file(DEVSTRAL)),
+        (m(REASONER), file(REASONER)),
+        (m(DEDICATED), dedicated.clone()),
+    ];
+    assert!(!uncensored(&coder));
+    assert!(!dedicated_uncensored(&coder));
+    assert!(!uncensored(&file(DEVSTRAL)));
+    assert!(!uncensored(&file(REASONER)));
+    assert!(dedicated_uncensored(&dedicated));
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&coder, None)),
+            task: Some(TaskKind::Adult),
+            ..now(&coder, &on_disk)
+        }),
+        Plan::Load {
+            model: dedicated.clone(),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        }
+    );
+    // Official stock alone cannot take a refusal-prone turn.
+    let official_only = vec![
+        (m(CODER), coder.clone()),
+        (m(DEVSTRAL), file(DEVSTRAL)),
+        (m(REASONER), file(REASONER)),
+    ];
+    assert!(!uncensored_ready(&coder, &official_only));
+}
+
+#[test]
 fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
     let e2b = file(SMALL);
     let e4b = file(MID);
@@ -1975,8 +2014,8 @@ fn an_18_plus_turn_keeps_a_loaded_abliterated_model_when_no_uncensored_model_fit
 
 #[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
-    const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
-    const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";
+    const CODING_BIG: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const CODING_SMALL: &str = "devstral-small2-24b-q4_k_m";
     let coding_big = file(CODING_BIG);
     let coding_small = file(CODING_SMALL);
     let chat_big = file(BIG);

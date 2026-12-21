@@ -1806,10 +1806,10 @@ fn coding_model_respects_throttle_and_manual_overrides() {
 #[test]
 fn is_coding_model_matches_catalog_coding_models() {
     assert!(is_coding_model(Path::new(
-        "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
+        "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
     )));
     assert!(is_coding_model(Path::new(
-        "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
+        "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf"
     )));
     // Cut coding / non-coding filenames stay unrecognized.
     assert!(!is_coding_model(Path::new(
