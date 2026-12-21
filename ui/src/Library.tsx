@@ -21,6 +21,7 @@ import {
   openChatArtifact,
   removeCreation,
   revealChatArtifact,
+  saveChatMediaToLibrary,
   type BattlenetGame,
   type ChatArtifact,
   type CoverShape,
@@ -552,8 +553,17 @@ function ArtifactsGallery({
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const [saves, setSaves] = useState<Record<string, "saving" | "saved">>({});
   const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
+  const liveRef = useRef(true);
+
+  useEffect(() => {
+    liveRef.current = true;
+    return () => {
+      liveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof listChatArtifacts !== "function") return;
@@ -601,6 +611,26 @@ function ArtifactsGallery({
 
   async function copyPath(path: string) {
     setNote((await copyText(path)) ? "Copied." : "Couldn't copy.");
+  }
+
+  async function saveToLibrary(item: ChatArtifact) {
+    if (item.kind !== "image" && item.kind !== "video") return;
+    if (saves[item.id] || typeof saveChatMediaToLibrary !== "function") return;
+    setNote(null);
+    setSaves((prev) => ({ ...prev, [item.id]: "saving" }));
+    try {
+      await saveChatMediaToLibrary(item.path, item.name);
+      if (!liveRef.current) return;
+      setSaves((prev) => ({ ...prev, [item.id]: "saved" }));
+    } catch (err) {
+      if (!liveRef.current) return;
+      setSaves((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      setNote(errorText(err));
+    }
   }
 
   return (
@@ -654,6 +684,28 @@ function ArtifactsGallery({
                   <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
                     Copy
                   </button>
+                  {(item.kind === "image" || item.kind === "video") &&
+                    typeof saveChatMediaToLibrary === "function" && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={
+                          saves[item.id] === "saved"
+                            ? `Saved ${item.name}`
+                            : saves[item.id] === "saving"
+                              ? `Saving ${item.name}`
+                              : `Save ${item.name} to Library`
+                        }
+                        disabled={saves[item.id] === "saving" || saves[item.id] === "saved"}
+                        onClick={() => void saveToLibrary(item)}
+                      >
+                        {saves[item.id] === "saved"
+                          ? "Saved"
+                          : saves[item.id] === "saving"
+                            ? "Saving…"
+                            : "Save to Library"}
+                      </button>
+                    )}
                 </div>
               </li>
             ))}
