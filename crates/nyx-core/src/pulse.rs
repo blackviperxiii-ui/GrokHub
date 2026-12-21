@@ -375,6 +375,128 @@ pub fn card_category(card: &UpdateCard) -> PulseCategory {
         .unwrap_or_else(|| categorize(&card_text(card)))
 }
 
+/// Area key for diversity: a starter pack named by the because-topic or
+/// traits, else the pack that owns the card's source, else the Pulse category.
+pub fn pulse_area(card: &UpdateCard) -> String {
+    let mut hint = String::new();
+    if let Some(because) = card.pulse.because.as_deref() {
+        hint.push_str(because);
+        hint.push(' ');
+    }
+    for tag in &card.pulse.traits {
+        hint.push_str(tag);
+        hint.push(' ');
+    }
+    if let Some(pack) = pack_named_in(&hint) {
+        return pack.id.to_string();
+    }
+    if let Some((kind, entry)) = card_source_place(card) {
+        if let Some(pack) = crate::pulse_starter::pack_of(kind, &entry) {
+            return pack.id.to_string();
+        }
+    }
+    card_category(card).key().to_string()
+}
+
+/// Pack or category for a free-text topic, used to spread searches.
+pub fn topic_area(text: &str) -> String {
+    pack_named_in(text)
+        .map(|p| p.id.to_string())
+        .unwrap_or_else(|| categorize(text).key().to_string())
+}
+
+/// Human label for Less / Mute on a card.
+pub fn preference_label(card: &UpdateCard) -> String {
+    if let Some(because) = card
+        .pulse
+        .because
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return because.to_string();
+    }
+    let area = pulse_area(card);
+    crate::pulse_starter::pack(&area)
+        .map(|p| p.label.to_string())
+        .unwrap_or_else(|| card_category(card).label().to_string())
+}
+
+/// Words Less / Mute write: the exact topic and the area label.
+pub fn preference_words(card: &UpdateCard) -> Vec<String> {
+    let mut out = Vec::new();
+    let push = |raw: &str, out: &mut Vec<String>| {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !out.iter().any(|have| have.eq_ignore_ascii_case(clean)) {
+            out.push(clean.to_string());
+        }
+    };
+    if let Some(because) = card.pulse.because.as_deref() {
+        push(because, &mut out);
+    }
+    let area = pulse_area(card);
+    if let Some(pack) = crate::pulse_starter::pack(&area) {
+        push(pack.label, &mut out);
+    } else {
+        push(card_category(card).label(), &mut out);
+    }
+    out
+}
+
+fn pack_named_in(text: &str) -> Option<&'static crate::pulse_starter::Pack> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    crate::pulse_starter::PACKS
+        .iter()
+        .find(|pack| pack.named_in(text))
+}
+
+fn card_source_place(card: &UpdateCard) -> Option<(crate::pulse_sources::SourceKind, String)> {
+    if let Some(place) = crate::pulse_sources::place_from_card(card) {
+        return Some(place);
+    }
+    let rest = card.source_id.strip_prefix("source:")?;
+    let (key, url) = rest.split_once(':')?;
+    let kind = crate::pulse_sources::SourceKind::ALL
+        .into_iter()
+        .find(|k| k.key() == key)?;
+    crate::pulse_sources::canonical_entry(kind, url)
+        .ok()
+        .map(|entry| (kind, entry))
+}
+
+/// Round-robin items by area, keeping the incoming order inside each area.
+pub fn mix_by_area<T>(items: Vec<T>, area_of: impl Fn(&T) -> String) -> Vec<T> {
+    let mut queues: Vec<(String, Vec<T>)> = Vec::new();
+    for item in items {
+        let area = area_of(&item);
+        if let Some((_, bucket)) = queues.iter_mut().find(|(id, _)| id == &area) {
+            bucket.push(item);
+        } else {
+            queues.push((area, vec![item]));
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let mut moved = false;
+        for (_, bucket) in &mut queues {
+            if !bucket.is_empty() {
+                out.push(bucket.remove(0));
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    out
+}
+
 fn card_text(card: &UpdateCard) -> String {
     let mut text = card.title.clone();
     for part in [card.body.as_deref(), card.prompt.as_deref()]
@@ -1177,16 +1299,18 @@ pub fn plain_why(card: &UpdateCard) -> Option<String> {
 }
 
 /// The Feed view split in two: today's set (posted in the last
-/// `TODAY_WINDOW_MS`, newest first, at most `TODAY_PER_SOURCE` per source and
-/// `TODAY_MAX` in all), then everything else, newest first. Retired posts are
-/// left out. No score gate: the writer already chose what is worth posting.
+/// `TODAY_WINDOW_MS`, at most `TODAY_PER_SOURCE` per source and
+/// `TODAY_MAX` in all, mixed across areas), then everything else. Retired
+/// posts are left out. No score gate: the writer already chose what is worth posting.
 pub fn feed_day(cards: &[UpdateCard], inputs: &PulseInputs) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
     feed_day_ranked(cards, inputs, |_| true, std::convert::identity)
 }
 
 /// Personalize eligible cards before applying today's limits: a relevant
 /// recent post can win a slot, but never displace a newer day's boundary or
-/// break the per-source diversity cap.
+/// break the per-source diversity cap. Areas are mixed in Today so the top
+/// of the list is varied; extra posts from one area still fill remaining
+/// Today slots instead of being dropped.
 pub fn feed_day_ranked(
     cards: &[UpdateCard],
     inputs: &PulseInputs,
@@ -1201,15 +1325,25 @@ pub fn feed_day_ranked(
         .cloned()
         .collect();
     posts.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-    let mut today = Vec::new();
+    let mut fresh_kept = Vec::new();
     let mut older = Vec::new();
+    let mut per_source: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     for card in rank(posts) {
         let fresh = now < card.created_at.saturating_add(TODAY_WINDOW_MS);
-        let from_source = today
-            .iter()
-            .filter(|t: &&UpdateCard| post_source(t) == post_source(&card))
-            .count();
-        if fresh && today.len() < TODAY_MAX && from_source < TODAY_PER_SOURCE {
+        let source = post_source(&card).to_string();
+        let from_source = per_source.get(&source).copied().unwrap_or(0);
+        if fresh && from_source < TODAY_PER_SOURCE {
+            *per_source.entry(source).or_insert(0) += 1;
+            fresh_kept.push(card);
+        } else {
+            older.push(card);
+        }
+    }
+    let mixed = mix_by_area(fresh_kept, pulse_area);
+    let mut today = Vec::new();
+    for card in mixed {
+        if today.len() < TODAY_MAX {
             today.push(card);
         } else {
             older.push(card);
@@ -3285,7 +3419,15 @@ mod tests {
             today,
             vec!["h1", "h2", "s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09"]
         );
-        assert_eq!(older, vec!["h3", "s10", "s11", "s12", "s13", "y"]);
+        assert_eq!(older.len(), 6);
+        assert!(
+            older.contains(&"h3"),
+            "the third Helldivers post waits past the source cap"
+        );
+        assert!(older.contains(&"y"));
+        for id in ["s10", "s11", "s12", "s13"] {
+            assert!(older.contains(&id), "{older:?}");
+        }
         assert_eq!(feed_posts(&cards, &inputs).len(), 18, "nothing is lost");
     }
 
@@ -3349,6 +3491,77 @@ mod tests {
             ["tailored", "newest"]
         );
         assert_eq!(older[0].id, "generic");
+    }
+
+    #[test]
+    fn today_mixes_areas_first_and_still_keeps_extra_same_area_posts() {
+        let now = 80_000_000;
+        let mut cards = Vec::new();
+        for i in 0..4 {
+            let mut c = source_post(&format!("r{i}"), &format!("rust {i}"), now - i);
+            c.title = format!("Rust compiler notes {i}");
+            c.pulse.because = Some("Rust".into());
+            cards.push(c);
+        }
+        for i in 0..2 {
+            let mut c = source_post(&format!("f{i}"), &format!("f1 {i}"), now - 10 - i);
+            c.title = format!("F1 qualifying {i}");
+            c.pulse.because = Some("F1".into());
+            cards.push(c);
+        }
+        let mut food = source_post("p0", "food 0", now - 20);
+        food.title = "Pasta dough tips".into();
+        food.pulse.because = Some("pasta".into());
+        cards.push(food);
+        let inputs = PulseInputs {
+            now_ms: now,
+            ..Default::default()
+        };
+        let (today, older) = feed_day(&cards, &inputs);
+        let areas: Vec<String> = today.iter().map(pulse_area).collect();
+        assert_eq!(today.len(), 7, "{areas:?}");
+        assert!(older.is_empty(), "every fresh post still fits Today");
+        assert_eq!(
+            today.iter().filter(|c| c.id.starts_with('r')).count(),
+            4,
+            "extra Rust posts are ordered later, not dropped"
+        );
+        let first_three: Vec<&str> = areas.iter().take(3).map(String::as_str).collect();
+        let mut uniq = first_three.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 3, "top of Today mixes areas: {areas:?}");
+        assert_eq!(areas.iter().filter(|a| *a == "programming").count(), 4);
+    }
+
+    #[test]
+    fn mix_by_area_round_robins_without_dropping_items() {
+        let items = vec![
+            ("a1", "programming"),
+            ("a2", "programming"),
+            ("b1", "sports"),
+            ("a3", "programming"),
+            ("c1", "food"),
+        ];
+        let mixed = mix_by_area(items, |(_, area)| (*area).to_string());
+        assert_eq!(
+            mixed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec!["a1", "b1", "c1", "a2", "a3"]
+        );
+        assert_eq!(mixed.len(), 5);
+    }
+
+    #[test]
+    fn preference_words_map_a_card_to_its_topic_and_area() {
+        let mut card = source_post("m", "r/rust", 1);
+        card.title = "Async closures land".into();
+        card.pulse.because = Some("Rust".into());
+        assert_eq!(pulse_area(&card), "programming");
+        assert_eq!(preference_label(&card), "Rust");
+        assert_eq!(
+            preference_words(&card),
+            vec!["Rust".to_string(), "Programming".into()]
+        );
     }
 
     #[test]

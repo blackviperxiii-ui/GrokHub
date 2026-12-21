@@ -282,6 +282,35 @@ pub(crate) fn retract_love(config_dir: &Path, title: &str, now_ms: u64) -> Resul
     })?
 }
 
+/// Undo Less must not leave the writer's "less of this" note in place.
+pub(crate) fn retract_less(config_dir: &Path, title: &str, now_ms: u64) -> Result<(), String> {
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(pw::TASTE_EVENT_CHARS)
+        .collect();
+    with_state(config_dir, |state| {
+        match std::fs::remove_file(config_dir.join(pw::TASTE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some(at) = state
+            .taste_events
+            .iter()
+            .rposition(|event| event.kind == TasteKind::Less && event.text == title)
+        {
+            state.taste_events.remove(at);
+        }
+        state.taste_event_ms = now_ms
+            .max(state.taste_event_ms)
+            .max(state.taste_built_ms.saturating_add(1));
+        Ok(())
+    })?
+}
+
 pub fn state(config_dir: &Path) -> WriterState {
     let _lock = state_lock();
     pw::load_state(&state_path(config_dir))
@@ -661,6 +690,54 @@ fn taste_summary(
     }
 }
 
+/// Starter packs whose listed sources are not on the person's lists yet.
+fn unfollowed_starter_areas(settings: &ps::SourceSettings) -> Vec<String> {
+    nyx_core::pulse_starter::PACKS
+        .iter()
+        .filter(|pack| {
+            !pack
+                .sources
+                .iter()
+                .any(|(kind, entry)| settings_follows(settings, *kind, entry))
+        })
+        .map(|pack| pack.id.to_string())
+        .collect()
+}
+
+fn settings_follows(settings: &ps::SourceSettings, kind: ps::SourceKind, entry: &str) -> bool {
+    let list = match kind {
+        ps::SourceKind::Reddit => &settings.subreddits,
+        ps::SourceKind::GithubReleases => &settings.repos,
+        ps::SourceKind::YouTube => &settings.channels,
+        ps::SourceKind::Rss => &settings.feeds,
+        ps::SourceKind::HackerNews | ps::SourceKind::WebSearch => return false,
+    };
+    list.iter().any(|have| have.eq_ignore_ascii_case(entry))
+}
+
+fn recent_area_counts(cards: &[nyx_core::UpdateCard], now_ms: u64) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for card in cards {
+        if !pc::pulse_visible(card, now_ms) {
+            continue;
+        }
+        if now_ms >= card.created_at.saturating_add(pc::TODAY_WINDOW_MS) {
+            continue;
+        }
+        let area = pc::pulse_area(card);
+        if let Some((_, n)) = counts.iter_mut().find(|(id, _)| id == &area) {
+            *n += 1;
+        } else {
+            counts.push((area, 1));
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(area, n)| format!("- {area}: {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The source lists and per-kind switches in `app.json` (`pulseSources`),
 /// or every source on when it has none. Only `pulse_auto` changes them.
 fn source_settings(config_dir: &Path) -> ps::SourceSettings {
@@ -794,7 +871,25 @@ fn write_post(
     let cards = crate::pulse::cards(config_dir)?;
     let posted_urls: Vec<String> = cards.iter().flat_map(|c| c.citations.clone()).collect();
     let posted_titles: Vec<String> = cards.iter().map(|c| c.title.clone()).collect();
-    let picks = ps::pick_new(&ranked, &cache, &posted_urls, &posted_titles);
+    let mut shown_areas: Vec<String> = cards
+        .iter()
+        .filter(|c| {
+            pc::pulse_visible(c, now_ms)
+                && now_ms < c.created_at.saturating_add(pc::TODAY_WINDOW_MS)
+        })
+        .map(pc::pulse_area)
+        .collect();
+    shown_areas.sort();
+    shown_areas.dedup();
+    let explore_areas = unfollowed_starter_areas(&settings);
+    let picks = ps::pick_new_mixed(
+        &ranked,
+        &cache,
+        &posted_urls,
+        &posted_titles,
+        &shown_areas,
+        &explore_areas,
+    );
     if picks.is_empty() {
         save_scan_cache(&cache_path, cache)?;
         return Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()));
@@ -818,6 +913,14 @@ fn write_post(
             topics_section.push_str("\n\n");
         }
         topics_section.push_str(&mem_section);
+    }
+    let recent_areas = recent_area_counts(&cards, now_ms);
+    if !recent_areas.is_empty() {
+        if !topics_section.is_empty() {
+            topics_section.push_str("\n\n");
+        }
+        topics_section.push_str("Areas posted in the last day:\n");
+        topics_section.push_str(&recent_areas);
     }
     let messages = pw::writer_messages(&pw::WriterInput {
         prompt: state.prompt_or_default(),

@@ -370,7 +370,9 @@ impl InterestProfile {
             if !names_topic(text, &t.topic) {
                 continue;
             }
-            t.last_seen_ms = now_ms;
+            if signal.delta() > 0 {
+                t.last_seen_ms = now_ms;
+            }
             if delta < 0 && t.pinned {
                 continue;
             }
@@ -610,11 +612,26 @@ impl InterestProfile {
         if max == 0 {
             return Vec::new();
         }
-        let anchors: Vec<String> = self
+        let ranked: Vec<String> = self
             .ready_ranked()
             .into_iter()
             .map(|t| t.topic.clone())
             .collect();
+        let mut anchors = Vec::new();
+        let mut seen_areas = Vec::new();
+        for topic in &ranked {
+            let area = crate::pulse::topic_area(topic);
+            if seen_areas.iter().any(|have| have == &area) {
+                continue;
+            }
+            seen_areas.push(area);
+            anchors.push(topic.clone());
+        }
+        for topic in ranked {
+            if !anchors.iter().any(|have| have.eq_ignore_ascii_case(&topic)) {
+                anchors.push(topic);
+            }
+        }
         let mut out = Vec::new();
         let mut seen_q = std::collections::BTreeSet::new();
         for anchor in &anchors {
@@ -785,12 +802,20 @@ impl InterestProfile {
         added
     }
 
-    /// Gently decay stale unpinned, non-explicit topic weights once per
-    /// [`DECAY_EVERY_MS`] after [`DECAY_GRACE_MS`] of inactivity.
+    /// Idle decay for unpinned, non-explicit topics, including Memory.
+    /// After [`DECAY_GRACE_MS`], weight falls by about one point a day since
+    /// the last pass, down to [`WEIGHT_MIN`]. Re-sync does not restore it.
     pub fn decay_stale(&mut self, now_ms: u64) -> usize {
-        if self.last_decay_ms > 0 && now_ms.saturating_sub(self.last_decay_ms) < DECAY_EVERY_MS {
+        const DAY_MS: u64 = 86_400_000;
+        let since = if self.last_decay_ms == 0 {
+            DAY_MS
+        } else {
+            now_ms.saturating_sub(self.last_decay_ms)
+        };
+        if self.last_decay_ms > 0 && since < DAY_MS {
             return 0;
         }
+        let days = u8::try_from((since / DAY_MS).max(1)).unwrap_or(u8::MAX);
         self.last_decay_ms = now_ms;
         let mut decayed = 0;
         for t in &mut self.topics {
@@ -803,7 +828,7 @@ impl InterestProfile {
             {
                 continue;
             }
-            t.weight = t.weight.saturating_sub(DECAY_STEP).max(WEIGHT_MIN);
+            t.weight = t.weight.saturating_sub(days).max(WEIGHT_MIN);
             decayed += 1;
         }
         decayed
@@ -1473,6 +1498,58 @@ mod tests {
     }
 
     #[test]
+    fn probe_queries_cover_distinct_areas_before_a_second_neighbor() {
+        let mut p = InterestProfile::default();
+        p.add("Rust", InterestSource::Memory, 1);
+        p.add("F1", InterestSource::Memory, 1);
+        p.graph.edges.push(InterestEdge {
+            from: "Rust".into(),
+            to: "borrow checker".into(),
+            kind: EdgeKind::Related,
+            weight: EDGE_WEIGHT_START,
+            chat_ids: vec!["a".into(), "b".into()],
+            closed: false,
+            last_seen_ms: 11,
+        });
+        p.graph.edges.push(InterestEdge {
+            from: "Rust".into(),
+            to: "cargo features".into(),
+            kind: EdgeKind::Related,
+            weight: EDGE_WEIGHT_START,
+            chat_ids: vec!["a".into(), "b".into()],
+            closed: false,
+            last_seen_ms: 10,
+        });
+        p.graph.edges.push(InterestEdge {
+            from: "F1".into(),
+            to: "qualifying weather".into(),
+            kind: EdgeKind::Related,
+            weight: EDGE_WEIGHT_START,
+            chat_ids: vec!["a".into(), "b".into()],
+            closed: false,
+            last_seen_ms: 9,
+        });
+        let probes: Vec<(String, Option<String>)> = p
+            .probe_queries(PROBE_MAX)
+            .into_iter()
+            .map(|r| (r.query, r.topic))
+            .collect();
+        assert_eq!(probes.len(), 2, "{probes:?}");
+        assert!(
+            probes
+                .iter()
+                .any(|(q, t)| q == "borrow checker" && t.as_deref() == Some("Rust")),
+            "{probes:?}"
+        );
+        assert!(
+            probes
+                .iter()
+                .any(|(q, t)| q == "qualifying weather" && t.as_deref() == Some("F1")),
+            "{probes:?}"
+        );
+    }
+
+    #[test]
     fn save_strengthens_a_related_edge() {
         let mut p = InterestProfile::default();
         p.add("photography", InterestSource::Memory, 1);
@@ -1547,7 +1624,7 @@ mod tests {
             .is_empty());
         assert_eq!(
             p.find("xAI").map(|t| (t.weight, t.last_seen_ms)),
-            Some((70, 80))
+            Some((70, 0))
         );
         for _ in 0..10 {
             p.feedback("air compressors", InterestSignal::NotInterested, 90);
@@ -1875,7 +1952,24 @@ mod tests {
         let esp_before = p.find("Espresso").unwrap().weight;
         let decayed = p.decay_stale(stale_at);
         assert!(decayed >= 1);
-        assert_eq!(p.find("Rust").unwrap().weight, rust_before - DECAY_STEP);
+        assert_eq!(
+            p.find("Rust").unwrap().weight,
+            rust_before.saturating_sub(1)
+        );
         assert_eq!(p.find("Espresso").unwrap().weight, esp_before);
+    }
+
+    #[test]
+    fn memory_topics_decay_when_idle_and_dislikes_do_not_refresh_last_seen() {
+        let mut p = InterestProfile::default();
+        let t0 = 2_000_000_000;
+        assert!(p.add("Rust", InterestSource::Memory, t0));
+        let before = p.find("Rust").unwrap().weight;
+        assert_eq!(p.find("Rust").map(|t| t.last_seen_ms), Some(t0));
+        p.feedback("Rust notes", InterestSignal::NotInterested, t0 + 50);
+        assert_eq!(p.find("Rust").map(|t| t.last_seen_ms), Some(t0));
+        let stale_at = t0 + DECAY_GRACE_MS + 1;
+        assert!(p.decay_stale(stale_at) >= 1);
+        assert_eq!(p.find("Rust").unwrap().weight, before.saturating_sub(16));
     }
 }

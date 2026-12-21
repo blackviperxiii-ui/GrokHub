@@ -5684,6 +5684,33 @@ https://xstack.grok.me/post ZEPHYRTAIL"
             ),
             "Factorio",
         ));
+        rows.push((
+            "forecast_card",
+            crate::pulse_weather::forecast_card(
+                &crate::pulse_weather::Forecast {
+                    current: 61.4,
+                    high: 68.2,
+                    low: 49.6,
+                    weather_code: 61,
+                    precip_pct: 40,
+                    wind: 12.4,
+                    gusts: 22.1,
+                    uv: 3.4,
+                    sunrise: "2026-12-20T07:12".into(),
+                    sunset: "2026-12-20T17:28".into(),
+                },
+                &crate::pulse_weather::Place {
+                    label: "River City, Texas".into(),
+                    lat: 30.27,
+                    lon: -97.74,
+                    country_code: "US".into(),
+                },
+                crate::pulse_weather::Units::Fahrenheit,
+                "2026-12-20",
+                at,
+            ),
+            "River City, Texas",
+        ));
         rows
     }
 

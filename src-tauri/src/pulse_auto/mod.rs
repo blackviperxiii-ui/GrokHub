@@ -90,6 +90,101 @@ fn apply(
     Ok(change)
 }
 
+/// Sources and drop marks as they stand, so Undo Mute can put back what Mute removed.
+pub fn snapshot(config_dir: &Path) -> Result<(SourceSettings, AutoState), String> {
+    let map = app_json::read(config_dir)?;
+    Ok((settings_in(&map), pa::load(config_dir)))
+}
+
+/// Put back managed sources that Mute dropped, and clear the drop marks Mute added.
+pub fn restore_dropped_since(
+    config_dir: &Path,
+    before_settings: &SourceSettings,
+    before_auto: &AutoState,
+) -> Result<(), String> {
+    let mut outcome = Ok(());
+    app_json::edit(config_dir, |map| {
+        let mut settings = settings_in(map);
+        let mut auto = pa::load(config_dir);
+        let before_dropped = before_auto.dropped.clone();
+        for managed in &before_auto.managed {
+            let key = pa::source_key(managed.kind, &managed.entry);
+            let dropped_by_mute = auto.dropped.iter().any(|have| have == &key)
+                && !before_dropped.iter().any(|have| have == &key);
+            let missing = !auto.managed.iter().any(|have| {
+                have.kind == managed.kind && have.entry.eq_ignore_ascii_case(&managed.entry)
+            });
+            if !dropped_by_mute || !missing {
+                continue;
+            }
+            auto.dropped.retain(|have| have != &key);
+            let was_listed = match managed.kind {
+                SourceKind::Reddit => before_settings
+                    .subreddits
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&managed.entry)),
+                SourceKind::GithubReleases => before_settings
+                    .repos
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&managed.entry)),
+                SourceKind::YouTube => before_settings
+                    .channels
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&managed.entry)),
+                SourceKind::Rss => before_settings
+                    .feeds
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&managed.entry)),
+                SourceKind::HackerNews | SourceKind::WebSearch => false,
+            };
+            if was_listed {
+                let _ = settings.add(managed.kind, &managed.entry);
+            }
+            auto.managed.push(managed.clone());
+        }
+        if let Err(e) = pa::save(config_dir, &auto) {
+            outcome = Err(e);
+            return;
+        }
+        match serde_json::to_value(&settings) {
+            Ok(v) => {
+                map.insert(SOURCES_KEY.into(), v);
+            }
+            Err(e) => outcome = Err(e.to_string()),
+        }
+    })?;
+    outcome
+}
+
+/// Drop the "Show less of" lines Mute caused Pulse to write, so the next pass
+/// does not treat the unmuted area as still blocked.
+pub fn clear_auto_less(config_dir: &Path, words: &[String]) -> Result<(), String> {
+    crate::pulse_feed::with_state(config_dir, |writer| {
+        let mut auto = pa::load(config_dir);
+        let mut lines: Vec<String> = writer.prompt.lines().map(str::to_string).collect();
+        let mut kept = Vec::new();
+        for line in auto.auto_less.drain(..) {
+            let ours = words.iter().any(|word| word.eq_ignore_ascii_case(&line));
+            if !ours {
+                kept.push(line);
+                continue;
+            }
+            if let Some(at) = lines.iter().position(|row| {
+                row.trim()
+                    .trim_start_matches(['-', '*', '•'])
+                    .trim()
+                    .eq_ignore_ascii_case(&line)
+            }) {
+                lines.remove(at);
+            }
+        }
+        auto.auto_less = kept;
+        writer.prompt = lines.join("\n").trim().to_string();
+        pa::save(config_dir, &auto)
+    })??;
+    Ok(())
+}
+
 /// A place Pulse learned from posts the person kept: follow it, and remember
 /// that Pulse added it so it can be dropped again like the rest.
 pub fn follow_place(config_dir: &Path, kind: SourceKind, entry: &str) -> Result<(), String> {

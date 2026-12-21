@@ -398,6 +398,21 @@ fn recency_decay_weights_recent_reactions_more_than_stale_ones() {
 }
 
 #[test]
+fn very_old_reactions_keep_the_decay_floor() {
+    let mut t = Taste::default();
+    let old_ms = 1_000_000_000u64;
+    t.record("ancient", vec!["topic:rust".into()], Reaction::Like, old_ms);
+    let now_ms = old_ms + 400 * 86_400_000;
+    let w = t
+        .weights_at(now_ms)
+        .get("topic:rust")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(w > 0.02, "floor keeps a sliver of the old like: {w}");
+    assert!(w < 0.08, "the floor stays near 0.05, not the old 0.15: {w}");
+}
+
+#[test]
 fn unified_signals_search_topics_promotes_liked_and_suppresses_avoided_and_muted() {
     use crate::interests::{InterestProfile, InterestSource};
     use std::collections::BTreeMap;

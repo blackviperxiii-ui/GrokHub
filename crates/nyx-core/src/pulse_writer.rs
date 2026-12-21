@@ -451,7 +451,7 @@ details: two to five one-line key facts about the story, each under 200 characte
 icon: one emoji for the topic. \
 why: one or two sentences to the reader, starting with \"You\", on why this is in their feed. \
 traits: two to five short lowercase kind:value tags that describe the post, using the kinds topic, subject (who or what it shows), and tone. \
-Never repeat a story from the recent titles. If nothing below is worth a post, reply {\"skip\":true}.";
+Never repeat a story from the recent titles. If one area already has three or more posts in the last day, prefer a different area when another fetched item is also worth posting; still pick breaking news from that area when it is clearly the story. If nothing below is worth a post, reply {\"skip\":true}.";
 
 pub fn writer_messages(input: &WriterInput) -> Vec<(String, String)> {
     let mut user = format!(
@@ -1135,6 +1135,8 @@ mod tests {
         let card = post_card(&post, &research, NOW, None);
         assert_eq!(card.pulse.traits, post.traits);
         assert!(WRITER_RULES.contains("traits"));
+        assert!(WRITER_RULES.contains("three or more posts"));
+        assert!(WRITER_RULES.contains("breaking news"));
     }
 
     #[test]

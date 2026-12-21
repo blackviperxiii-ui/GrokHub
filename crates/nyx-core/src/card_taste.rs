@@ -35,7 +35,7 @@ pub const HIDE_AT: f64 = -1.5;
 /// Half-life for decaying old reaction events in `card-taste.json` (30 days).
 pub const DECAY_HALF_LIFE_MS: u64 = 30 * 86_400_000;
 /// Minimum weight retained by very old events so persistent signals don't vanish.
-const DECAY_FLOOR: f64 = 0.15;
+const DECAY_FLOOR: f64 = 0.05;
 const IMPLICIT_REPEAT_MS: u64 = 86_400_000;
 /// How far a point of score moves a card on the page, in ms (6 hours).
 pub const RANK_MS_PER_POINT: f64 = 6.0 * 3_600_000.0;
@@ -565,7 +565,7 @@ pub fn score_with_signals(
                 topic_boost += *weight;
             }
         }
-        score += topic_boost.clamp(-0.8, 1.2);
+        score += topic_boost.clamp(-0.8, 0.6);
     }
 
     if !signals.source_bias.is_empty() {

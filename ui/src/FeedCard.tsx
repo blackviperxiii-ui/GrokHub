@@ -404,6 +404,10 @@ export interface FeedCardProps {
   onOpenModel?: () => void;
   /** Not interested: off the page immediately, and fewer posts like it. */
   onDislike: () => void;
+  /** Less of this card's topic: hide it and ease matching interests down. */
+  onLess?: () => void;
+  /** Mute this card's topic and area. */
+  onMute?: () => void;
   /** The ⋯ menu's only item: why this card was made. */
   onWhy?: () => Promise<string>;
   /** Hidden until the next 9 AM. Shown when the card says it suits. */
@@ -457,6 +461,8 @@ export function FeedCard({
   onOpenFailed,
   onOpenModel,
   onDislike,
+  onLess,
+  onMute,
   onWhy,
   onSnooze,
   onSave,
@@ -628,6 +634,28 @@ export function FeedCard({
             >
               Not interested
             </MenuItem>
+            {onLess && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onLess();
+                }}
+              >
+                {post.topic ? `Less of ${post.topic}` : "Less of this"}
+              </MenuItem>
+            )}
+            {onMute && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onMute();
+                }}
+              >
+                {post.topic ? `Mute ${post.topic}` : "Mute this"}
+              </MenuItem>
+            )}
           </CardCorner>
         </div>
         <div className="feed-text">
