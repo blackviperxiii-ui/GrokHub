@@ -771,7 +771,7 @@ describe("Memory", () => {
 
     // A clean tab restores without asking.
     api.restoreMemoryFile.mockResolvedValue(memFiles({ soul: "Be kind.\n" }));
-    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
     await userEvent.click(screen.getByRole("button", { name: "Restore previous copy" }));
     expect(screen.queryByRole("group", { name: "Restore and drop your unsaved edits?" })).toBeNull();
     expect(api.restoreMemoryFile).toHaveBeenLastCalledWith("SOUL.md");
