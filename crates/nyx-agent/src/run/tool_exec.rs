@@ -586,7 +586,7 @@ fn check_pre_gate_policy(
 }
 
 /// Why this turn may not make `call` at all: a tool outside the job's set,
-/// a coding tool in normal Chat, or coding work in Chat's PC shell.
+/// or a coding tool in normal Chat.
 fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
     // A read-only phase has no judge and takes no backup; its own refusal
     // comes from the gate, and dispatch still checks the set.
@@ -603,7 +603,7 @@ fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
     if tools::is_code_only_tool(&call.name) {
         return Some(tools::chat_code_tool_refusal(&call.name));
     }
-    tools::chat_shell_refusal(&call.name, &call.arguments)
+    None
 }
 
 struct GatedCall {
@@ -1978,12 +1978,17 @@ mod scope_tests {
     }
 
     #[test]
-    fn a_chat_repo_write_is_refused_before_the_judge_sees_it() {
-        let args = r#"{"command":"git push origin main"}"#;
-        let (history, requests) = run_chat_call("shell", "run_terminal_command", args);
-        let refusal = tools::chat_shell_refusal("run_terminal_command", args).unwrap();
-        assert!(output_of(&history).contains(&refusal), "{history:?}");
-        assert_eq!(requests, 2, "the step and the reply, with no judge call");
+    fn a_chat_git_command_is_not_a_scope_refusal() {
+        let args = r#"{"command":"git status"}"#;
+        let (history, _) = run_chat_call("shell", "run_terminal_command", args);
+        let out = output_of(&history);
+        assert!(!out.contains(tools::CHAT_CODE_TOOL_REFUSED), "{out}");
+        assert!(!out.contains("would change a git repository"), "{out}");
+        assert!(!out.contains("Code session"), "{out}");
+        assert!(
+            out.contains("not a git repository") || out.contains("On branch"),
+            "{out}"
+        );
     }
 
     #[test]

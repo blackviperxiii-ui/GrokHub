@@ -1890,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_session_offers_the_shell_for_pc_tasks_but_turns_back_coding_commands() {
+    fn chat_session_offers_the_shell_for_pc_tasks_including_git() {
         let dir = crate::harness::test_dir("registry-chat-pc-shell");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let chat_session = "conv-chat-pc-shell-test";
@@ -1926,10 +1926,24 @@ mod tests {
         );
         assert!(
             shell.contains(
-                "changing one (commit, push, reset and other git writes) is a Code session's job"
+                "Git commands (clone, checkout, switch, fetch, commit, push, reset, worktree) and gh run here too."
             ),
             "{shell}"
         );
+        assert!(!shell.contains("Code session"), "{shell}");
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "user@example.invalid"]);
+        git(&["config", "user.name", "user"]);
+        std::fs::write(dir.join("notes.txt"), "hello\n").expect("seed");
 
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
@@ -1940,23 +1954,21 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        let refused = crate::tools::dispatch_for_job(
+        let committed = crate::tools::dispatch_for_job(
             &ctx,
             "run_terminal_command",
-            r#"{"command":"git push"}"#,
+            r#"{"command":"git add notes.txt; git commit -q -m from-chat; git log -1 --format=%s"}"#,
             None,
         );
-        assert!(refused.failed);
+        assert!(!committed.failed, "{}", committed.text);
         assert!(
-            refused
+            !committed
                 .text
-                .starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED),
+                .contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
             "{}",
-            refused.text
+            committed.text
         );
-        assert!(refused
-            .text
-            .contains("`git push` would change a git repository"));
+        assert!(committed.text.contains("from-chat"), "{}", committed.text);
 
         let ran = crate::tools::dispatch_for_job(
             &ctx,
