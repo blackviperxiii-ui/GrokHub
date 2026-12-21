@@ -142,6 +142,7 @@ mod priority_tier;
 mod profile;
 mod prompt_tidy;
 pub use nyx_agent::xai_keychain as oauth;
+pub mod chatgpt_sign_in;
 mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
@@ -5762,6 +5763,13 @@ pub fn run() {
             commands::models::wait_openrouter_sign_in,
             commands::models::stop_openrouter_sign_in,
             commands::models::openrouter_sign_in_status,
+            commands::models::chatgpt_plan_status,
+            commands::models::start_chatgpt_sign_in,
+            commands::models::wait_chatgpt_sign_in,
+            commands::models::chatgpt_sign_in_status,
+            commands::models::stop_chatgpt_sign_in,
+            commands::models::allow_chatgpt_plan,
+            commands::models::sign_out_chatgpt_plan,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
             commands::models::bench_ai_model,

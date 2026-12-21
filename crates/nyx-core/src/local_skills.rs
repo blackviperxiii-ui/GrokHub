@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn catalog_scores_win_and_unset_ones_are_worked_out() {
-        let qwen = model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").expect("catalog model");
+        let qwen = model_by_id("qwen3-coder-30b-a3b-q4_k_m").expect("catalog model");
         assert_eq!(skill(qwen, TaskKind::Code), qwen.skills.code);
         let mut bare = *qwen;
         bare.skills = Skills::default();
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_coder_beats_a_writer_at_code_and_loses_at_writing() {
-        let coder = model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").expect("catalog model");
+        let coder = model_by_id("qwen3-coder-30b-a3b-q4_k_m").expect("catalog model");
         let hermes = model_by_id("nous-hermes4-14b-abliterated-q4_k_m").expect("catalog model");
         assert!(skill(coder, TaskKind::Code) > skill(hermes, TaskKind::Code));
         assert!(skill(hermes, TaskKind::Adult) > skill(coder, TaskKind::Adult));

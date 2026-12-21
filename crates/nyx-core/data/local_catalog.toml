@@ -28,12 +28,15 @@
 # `remote_file` is the name in the repo when it differs from `file`, the name
 # on disk: every repo calls its MTP file the same, and they share a folder.
 #
-# Every model is an abliterated (refusal-removed) build: huihui-ai's Gemma 4
-# QAT abliterated GGUFs (Q4_K quants of Google's QAT q4_0 unquantized weights),
-# each pinned by hash. The ids say abliterated, so a stock Gemma file already on
-# disk never matches a row. The banned-ask check (`adult_guard.rs` and the
-# agent's route screen) runs in front of these like any other model. Official Qwen4-35B-A3B stock rows were curated out; the AtomicChat Uncensored
-# build remains, with the shared `qwen4-35b-a3b-mtp` draft heads.
+# Default Gemma 4 rows are huihui-ai's QAT abliterated GGUFs (Q4_K quants of
+# Google's QAT q4_0 unquantized weights), each pinned by hash. The ids say
+# abliterated, so a stock Gemma file already on disk never matches a row. The
+# banned-ask check (`adult_guard.rs` and the agent's route screen) runs in
+# front of these like any other model. Official Qwen4-35B-A3B stock rows were
+# curated out; the AtomicChat Uncensored build remains, with the shared
+# `qwen4-35b-a3b-mtp` draft heads. Coding and the Ministral 3 14B reasoner
+# are official publisher GGUFs (no abliterated/uncensored mark). Dedicated
+# uncensored rows stay for refusal routing.
 #
 # `use_case` is the job a row is for, shown in Download models:
 # general-chat, coding, reasoning, vision, image-gen, video-gen, or voice.
@@ -52,9 +55,10 @@
 # `"none"`), `mem_mb` / `disk_mb`, `license_url`, and `[[model.shards]]` entries
 # (`file`, `sha256`, `bytes`, `place = "mem" | "disk"`).
 #
-# `abliterated = { by, method }` is required on every chat row: who removed
-# the refusals and how (`abliteration` or `heretic`). `refusal_score` is the
-# share of the refusal check's prompts the model answered, once measured.
+# `abliterated = { by, method }` is required on uncensored chat rows: who
+# removed the refusals and how (`abliteration` or `heretic`). Official
+# publisher stock rows omit it. `refusal_score` is the share of the refusal
+# check's prompts the model answered, once measured.
 #
 # `projector` names a chat row's vision projector (a `vision-projector` row,
 # the repo's `mmproj-model-bf16.gguf` under a name of its own). The router
@@ -76,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 18
+version = 20
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -209,41 +213,46 @@ why = "Large Hermes for agentic offline work."
 uncensored = true
 
 [[model]]
-id = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+# Official ggml-org quant of Qwen's Qwen3-Coder-30B-A3B-Instruct. Publisher
+# stock, not abliterated, so refusal routing never treats it as uncensored.
+id = "qwen3-coder-30b-a3b-q4_k_m"
 name = "Qwen3-Coder 30B-A3B"
 vocab = "qwen3"
-repo = "mradermacher/Qwen3-Coder-30B-A3B-Instruct-Heretic-GGUF"
-file = "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
-sha256 = "02badbb766b2999da480c2ef9dd60b7124b7426985129b95b74319bdc1de0149"
-download_mb = 17697
+repo = "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF"
+revision = "ef85c7f175f00be8af4e1de0c14e59ce7e5d0db3"
+uploader = "ggml-org"
+evidence = "published"
+file = "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+sha256 = "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335"
+download_mb = 17155
 quant = "Q4_K_M"
 license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 kind = "chat"
 use_case = "coding"
 optional = true
-abliterated = { by = "dpankros", method = "heretic" }
 badges = ["tools", "moe"]
-skills = { quality = 80, chat = 58, code = 90, reason = 74, write = 52, long = 70, adult = 60 }
+skills = { quality = 80, chat = 58, code = 90, reason = 74, write = 52, long = 70, adult = 40 }
 tier = "T4"
 route = "local:small"
 ctx_default = 32768
 params_b = 30.5
 active_b = 3.3
 ctx_max = 262_144
-run_mb = 19697   # 17697 weights + 1400 KV (same ~43 KiB/tok budget as at 16384, doubled for 32768) + 600
+run_mb = 19155   # 17155 weights + 1400 KV (same ~43 KiB/tok budget as at 16384, doubled for 32768) + 600
 needs_avx2 = true
 drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
 min_budget = { gpu = 8192, unified = 19456, cpu = 19456 }
 tok_s = { gpu = 48, unified = 32, cpu = 18 }
-tok_s_tier = { T4 = 201 }
+tok_s_tier = { T4 = 208 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 best_for = ["code", "tools"]
-avoid_for = ["chat_quick", "vision"]
+avoid_for = ["chat_quick", "vision", "adult"]
 speed_tier = "standard"
 cost_efficiency = 50
 tool_reliability = 90
-why = "Local coding specialist when tools and edits matter."
+why = "Official local coding specialist when tools and edits matter."
 
 [[model]]
 id = "gemma-4-26b-a4b-it-abliterated-q4_k"
@@ -337,21 +346,26 @@ drafter = "muse-glimmer-1.5-30b-dflash"
 projector = "muse-glimmer-1.5-30b-mmproj"
 
 [[model]]
-id = "devstral-small2-24b-abliterated-q4_k_m"
+# Unsloth's GGUF of Mistral's Devstral Small 2 24B Instruct 2512. Base license
+# is Apache-2.0. Official weights, not abliterated.
+id = "devstral-small2-24b-q4_k_m"
 name = "Mistral Devstral Small 2 24B"
 vocab = "mistral-tekken"
-repo = "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"
-file = "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
-sha256 = "de276bac9b034db8695c802537aa6aa5bc35c133db83764d7a2217e66ce443c4"
+repo = "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF"
+revision = "6e458b8add42681bfd023de5eab93637694aaf82"
+uploader = "unsloth"
+evidence = "published"
+file = "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf"
+sha256 = "d14ba9edee1bb4c4996a726deb81e49ae81800a3216f0774634238c380aee496"
 download_mb = 13670
 quant = "Q4_K_M"
 license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 kind = "chat"
 use_case = "coding"
 optional = true
-abliterated = { by = "huihui-ai", method = "abliteration" }
 badges = ["tools"]
-skills = { quality = 76, chat = 52, code = 88, reason = 68, write = 48, long = 64, adult = 58 }
+skills = { quality = 76, chat = 52, code = 88, reason = 68, write = 48, long = 64, adult = 40 }
 tier = "T3"
 route = "local:small"
 ctx_default = 12288
@@ -361,17 +375,18 @@ ctx_max = 262_144
 run_mb = 16190   # 13670 weights + 1920 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; 16384 would be 16830 and past 16 GB) + 600
 needs_avx2 = true
 drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
+projector = "devstral-small2-24b-mmproj"
 min_budget = { gpu = 16384, unified = 16384 }
 tok_s = { gpu = 32, unified = 14, cpu = 4 }
 tok_s_tier = { T4 = 41 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 best_for = ["code"]
-avoid_for = ["chat_quick", "long_reasoning"]
+avoid_for = ["chat_quick", "long_reasoning", "adult"]
 speed_tier = "standard"
 cost_efficiency = 58
 tool_reliability = 88
-why = "Local code model for mid edits offline."
+why = "Official local code model for mid edits offline."
 
 [[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
@@ -412,78 +427,90 @@ why = "Compact local generalist; prefer over large models for routine asks."
 uncensored = true
 
 [[model]]
-id = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
+# Official Mistral GGUF of Ministral 3 14B Reasoning 2512, with its vision
+# projector. Publisher stock, not heretic, so refusal routing skips it.
+id = "mistral-ministral3-14b-reasoning-q4_k_m"
 name = "Mistral Ministral 3 14B Reasoning"
 vocab = "mistral-tekken"
-repo = "coder3101/Ministral-3-14B-Reasoning-2512-heretic-GGUF"
-file = "Ministral-3-14B-Reasoning-2512-heretic-Q4_K_M.gguf"
-sha256 = "3b59f35c7f632cfe79107694a7095f2ad7db4655a6c64cb0afdbe8092a64cdce"
-download_mb = 7857
+repo = "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
+revision = "fe3b038f30334729263d860d5dadbaa34e0f2a18"
+uploader = "mistralai"
+evidence = "published"
+file = "Ministral-3-14B-Reasoning-2512-Q4_K_M.gguf"
+sha256 = "fe08ca2158cd7438211ec6a4e5256d31bc980f016e3f5b635fe91fe6848d461c"
+download_mb = 7858
 quant = "Q4_K_M"
 license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 kind = "chat"
 use_case = "reasoning"
 optional = true
-abliterated = { by = "coder3101", method = "heretic" }
 badges = ["tools", "reasoning"]
-skills = { quality = 62, chat = 62, code = 60, reason = 70, write = 62, long = 52, adult = 62 }
+skills = { quality = 62, chat = 62, code = 60, reason = 70, write = 62, long = 52, adult = 40 }
 tier = "T3"
 route = "local:small"
 ctx_default = 8192
 params_b = 14
 active_b = 14
 ctx_max = 262_144
-run_mb = 9737   # 7857 weights + 1280 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; approx) + 600
+run_mb = 9738   # 7858 weights + 1280 KV (40 layers x 8 KV x hd128 = 160 KiB/tok; approx) + 600
 needs_avx2 = true
 drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
+projector = "mistral-ministral3-14b-reasoning-mmproj"
 min_budget = { gpu = 10240, unified = 10240, cpu = 10240 }
 tok_s = { gpu = 50, unified = 22, cpu = 9 }
 tok_s_tier = { T3 = 46, T4 = 72 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
 best_for = ["reasoning"]
-avoid_for = ["chat_quick"]
+avoid_for = ["chat_quick", "adult"]
 speed_tier = "fast"
 cost_efficiency = 68
 tool_reliability = 82
-why = "Smaller local reasoner when E2B is not enough."
+why = "Official smaller local reasoner when E2B is not enough."
 
 [[model]]
-id = "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl"
-name = "NVIDIA Nemotron 3.5 Bolt E4B"
-vocab = "nemotron3.5-bolt"
-repo = "grumd0/Nemotron-3.5-Bolt-E4B-Heretic-GGUF"
-file = "Nemotron-3.5-Bolt-E4B-Heretic-UD-Q4_K_XL.gguf"
-sha256 = "9d88432dee2d885fe3bb2a68cbf6e76543ddd29609fcfb066dd653b383c0f63a"
-download_mb = 4796
-quant = "Q4_K_XL"
-license = "OpenMDW-1.1"
+# Official Mistral GGUF of Ministral 3 8B Reasoning 2512, with its vision
+# projector. Publisher stock, not heretic, so refusal routing skips it.
+id = "mistral-ministral3-8b-reasoning-q4_k_m"
+name = "Mistral Ministral 3 8B Reasoning"
+vocab = "mistral-tekken"
+repo = "mistralai/Ministral-3-8B-Reasoning-2512-GGUF"
+revision = "4413bc9b7b091ddad28101650d1395f5e045a328"
+uploader = "mistralai"
+evidence = "published"
+file = "Ministral-3-8B-Reasoning-2512-Q4_K_M.gguf"
+sha256 = "894aa3645ef8708a81dbe201c26105ce37c4c741252c89c5a78f81b49ac438c6"
+download_mb = 4958
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 kind = "chat"
-use_case = "general-chat"
+use_case = "reasoning"
 optional = true
-abliterated = { by = "grumd0", method = "heretic" }
-badges = ["tools"]
-skills = { quality = 52, chat = 54, code = 52, reason = 56, write = 50, long = 54, adult = 50 }
+badges = ["tools", "reasoning"]
+skills = { quality = 56, chat = 56, code = 52, reason = 64, write = 56, long = 50, adult = 35 }
 tier = "T2"
 route = "local:small"
-ctx_default = 16384
+ctx_default = 8192
 params_b = 8
-active_b = 4
-ctx_max = 131_072
-run_mb = 6516   # 4796 weights + 1120 KV (Gemma-4-E4B-style arch, ~70 KiB/tok; approx) + 600
+active_b = 8
+ctx_max = 262_144
+run_mb = 6646   # 4958 weights + 1088 KV (34 layers x 8 KV x hd128 = 136 KiB/tok; approx) + 600
 needs_avx2 = true
-min_budget = { gpu = 6656, unified = 6656, cpu = 6656 }
-tok_s = { gpu = 85, unified = 40, cpu = 16 }
-tok_s_tier = { T2 = 64, T3 = 137, T4 = 214 }
+drafter = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
+projector = "mistral-ministral3-8b-reasoning-mmproj"
+min_budget = { gpu = 7168, unified = 7168, cpu = 7168 }
+tok_s = { gpu = 60, unified = 28, cpu = 10 }
+tok_s_tier = { T2 = 34, T3 = 73, T4 = 114 }
 gaming_safe = false
 estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
-best_for = ["chat_quick", "chat", "adult"]
-avoid_for = ["hardest", "long_reasoning"]
+best_for = ["reasoning"]
+avoid_for = ["chat_quick", "adult"]
 speed_tier = "fast"
-cost_efficiency = 85
-tool_reliability = 78
-why = "Fast small local for light offline chat."
-uncensored = true
+cost_efficiency = 74
+tool_reliability = 80
+why = "Official lightweight local reasoner with vision for 8 GB machines."
 
 [[model]]
 id = "gemma-4-e4b-it-abliterated-q4_k"
@@ -524,6 +551,47 @@ cost_efficiency = 88
 tool_reliability = 80
 why = "Small-fast Gemma for everyday local chat."
 uncensored = true
+
+[[model]]
+# Official Qwen GGUF of Qwen2.5-Coder-7B-Instruct. Publisher stock, not
+# abliterated, so refusal routing never treats it as uncensored.
+id = "qwen2.5-coder-7b-instruct-q4_k_m"
+name = "Qwen2.5-Coder 7B Instruct"
+vocab = "qwen2"
+repo = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
+revision = "13fb94bfda8c8cf22497dc57b78f391a9acb426a"
+uploader = "Qwen"
+evidence = "published"
+file = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+sha256 = "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c"
+download_mb = 4466
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "chat"
+use_case = "coding"
+optional = true
+badges = ["tools"]
+skills = { quality = 62, chat = 48, code = 82, reason = 58, write = 42, long = 60, adult = 30 }
+tier = "T2"
+route = "local:small"
+ctx_default = 8192
+params_b = 7.61
+active_b = 7.61
+ctx_max = 131_072
+run_mb = 5514   # 4466 weights + 448 KV (28 layers x 4 KV x hd128 = 56 KiB/tok) + 600
+needs_avx2 = true
+min_budget = { gpu = 6144, unified = 6144, cpu = 6144 }
+tok_s = { gpu = 70, unified = 32, cpu = 12 }
+tok_s_tier = { T1 = 24, T2 = 38, T3 = 81, T4 = 126 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["code", "tools"]
+avoid_for = ["chat_quick", "vision", "adult"]
+speed_tier = "fast"
+cost_efficiency = 80
+tool_reliability = 84
+why = "Official small local coder for 8 GB laptops and mid-range PCs."
 
 [[model]]
 id = "gemma-4-e2b-it-abliterated-q4_k"
@@ -567,42 +635,6 @@ tool_reliability = 75
 why = "Smallest everyday local; keep warm for instant light asks."
 
 [[model]]
-id = "ibm-granite4.2-3b-heretic-q4_k_m"
-name = "IBM Granite 4.2 3B"
-vocab = "granite4"
-repo = "mradermacher/granite-4.2-3b-Heretic-GGUF"
-file = "granite-4.2-3b-Heretic.Q4_K_M.gguf"
-sha256 = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be"
-download_mb = 2140
-quant = "Q4_K_M"
-license = "Apache-2.0"
-kind = "chat"
-use_case = "general-chat"
-optional = true
-abliterated = { by = "mradermacher", method = "heretic" }
-badges = ["tools", "reasoning"]
-skills = { quality = 38, chat = 40, code = 38, reason = 40, write = 36, long = 34, adult = 26 }
-tier = "T1"
-route = "local:tiny"
-ctx_default = 8192
-params_b = 3
-active_b = 3
-ctx_max = 131_072
-run_mb = 3380   # 2140 weights + 640 KV (assumed 40 layers x 8 KV x hd64 = 80 KiB/tok; approx) + 600
-needs_avx2 = true
-min_budget = { gpu = 3584, unified = 3584, cpu = 3584 }
-tok_s = { gpu = 130, unified = 55, cpu = 28 }
-tok_s_tier = { T1 = 51, T2 = 79, T3 = 168, T4 = 263 }
-gaming_safe = true
-estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
-best_for = ["chat_quick", "classification"]
-avoid_for = ["hardest", "hard_code", "long_reasoning"]
-speed_tier = "instant"
-cost_efficiency = 97
-tool_reliability = 72
-why = "Tiny gaming-safe local; warm resident for light offline turns."
-
-[[model]]
 id = "mistral-ministral3-3b-heretic-drafter-q4_k_m"
 name = "Mistral Ministral 3 3B (drafter)"
 vocab = "mistral-tekken"
@@ -614,7 +646,7 @@ quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "drafter"
 use_case = "reasoning"
-pairs_with = "devstral-small2-24b-abliterated-q4_k_m"
+pairs_with = "devstral-small2-24b-q4_k_m"
 abliterated = { by = "coder3101", method = "heretic" }
 badges = []
 tier = "T3"
@@ -649,6 +681,89 @@ ctx_default = 8_192
 run_mb = 2_100   # 1796 weights + shared KV/overhead
 needs_avx2 = true
 min_llama_build = 13_368
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "devstral-small2-24b-mmproj"
+name = "Mistral Devstral Small 2 24B vision projector"
+repo = "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF"
+revision = "6e458b8add42681bfd023de5eab93637694aaf82"
+uploader = "unsloth"
+evidence = "published"
+# Repo ships `mmproj-BF16.gguf`; land it under a name of its own so two
+# projectors never share a models-folder file, led by `mmproj-`.
+file = "mmproj-Devstral-Small-2-24B-Instruct-2512-BF16.gguf"
+remote_file = "mmproj-BF16.gguf"
+sha256 = "7fbd63a14ed6642370f7a8c276fdb3c1061f3349468dc7bb3a0a9e803e70926b"
+download_mb = 839
+quant = "BF16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "devstral-small2-24b-q4_k_m"
+badges = []
+tier = "T3"
+route = "local:small"
+ctx_default = 12_288
+# Its file plus 15% for the picture encoder's compute buffer (`projector_mb`).
+run_mb = 964
+needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "mistral-ministral3-14b-reasoning-mmproj"
+name = "Mistral Ministral 3 14B Reasoning vision projector"
+repo = "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
+revision = "fe3b038f30334729263d860d5dadbaa34e0f2a18"
+uploader = "mistralai"
+evidence = "published"
+file = "mmproj-Ministral-3-14B-Reasoning-2512-BF16.gguf"
+remote_file = "Ministral-3-14B-Reasoning-2512-BF16-mmproj.gguf"
+sha256 = "d2be75b7f374b964656ca69e7f5b0e8a99729c0a3a9e4c163b6de01551558adb"
+download_mb = 839
+quant = "BF16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "mistral-ministral3-14b-reasoning-q4_k_m"
+badges = []
+tier = "T3"
+route = "local:small"
+ctx_default = 8_192
+# Its file plus 15% for the picture encoder's compute buffer (`projector_mb`).
+run_mb = 964
+needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "mistral-ministral3-8b-reasoning-mmproj"
+name = "Mistral Ministral 3 8B Reasoning vision projector"
+repo = "mistralai/Ministral-3-8B-Reasoning-2512-GGUF"
+revision = "4413bc9b7b091ddad28101650d1395f5e045a328"
+uploader = "mistralai"
+evidence = "published"
+file = "mmproj-Ministral-3-8B-Reasoning-2512-BF16.gguf"
+remote_file = "Ministral-3-8B-Reasoning-2512-BF16-mmproj.gguf"
+sha256 = "0191ab23bd3904c9d689823c0c5238a86ff4d701ba47404515f0cfba30f419ba"
+download_mb = 819
+quant = "BF16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "mistral-ministral3-8b-reasoning-q4_k_m"
+badges = []
+tier = "T2"
+route = "local:small"
+ctx_default = 8_192
+# Its file plus 15% for the picture encoder's compute buffer (`projector_mb`).
+run_mb = 941
+needs_avx2 = true
 min_budget = {}
 tok_s = { gpu = 0, unified = 0, cpu = 0 }
 
@@ -817,7 +932,7 @@ quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "drafter"
 use_case = "coding"
-pairs_with = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+pairs_with = "qwen3-coder-30b-a3b-q4_k_m"
 abliterated = { by = "bruhmoment4242", method = "heretic" }
 badges = []
 tier = "T1"

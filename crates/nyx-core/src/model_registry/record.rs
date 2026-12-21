@@ -23,6 +23,8 @@ pub enum SourceKind {
     OpenAiCompatible,
     /// Anthropic's `/v1/models` with a key you added (Router R3b).
     Anthropic,
+    /// ChatGPT plan models from Sign in with ChatGPT. Included, zero per-token cost.
+    ChatGptPlan,
 }
 
 impl SourceKind {
@@ -34,6 +36,7 @@ impl SourceKind {
             Self::Local => "local",
             Self::OpenAiCompatible => "openai_compatible",
             Self::Anthropic => "anthropic",
+            Self::ChatGptPlan => "chatgpt_plan",
         }
     }
 
@@ -205,6 +208,8 @@ pub enum Route {
     Anthropic,
     /// The on-device model.
     Local,
+    /// A ChatGPT plan model from Sign in with ChatGPT. Included, zero per-token cost.
+    ChatGptPlan,
 }
 
 impl Route {
@@ -215,6 +220,7 @@ impl Route {
             Self::OpenRouterPaid => "openrouter-paid",
             Self::Anthropic => "anthropic",
             Self::Local => "local",
+            Self::ChatGptPlan => "chatgpt",
         }
     }
 }
@@ -234,6 +240,8 @@ pub fn route_for(id: &str, sources: &[SourceKind]) -> Route {
         }
     } else if sources.contains(&SourceKind::Local) {
         Route::Local
+    } else if sources.contains(&SourceKind::ChatGptPlan) {
+        Route::ChatGptPlan
     } else {
         Route::Xai
     }
@@ -377,6 +385,9 @@ pub struct ModelCard {
     /// The profile's tier: `frontier`, `flagship`, `workhorse`, `fast`, `paid`, `free`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// The date (`YYYY-MM-DD`) the provider stopped listing this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_since: Option<String>,
 }
 
 impl ModelCard {
@@ -399,6 +410,7 @@ impl ModelCard {
             && self.ttft_ms.is_none()
             && self.intelligence.is_none()
             && self.tier.is_none()
+            && self.gone_since.is_none()
     }
 
     /// Fill each unknown field from `other` (a bundled prior). Known
@@ -458,6 +470,9 @@ impl ModelCard {
         }
         if self.tier.is_none() {
             self.tier.clone_from(&other.tier);
+        }
+        if self.gone_since.is_none() {
+            self.gone_since.clone_from(&other.gone_since);
         }
     }
 
@@ -806,6 +821,10 @@ mod tests {
         assert_eq!(
             rec("local:tier", &[SourceKind::Local]).route(),
             Route::Local
+        );
+        assert_eq!(
+            rec("chatgpt/gpt-plan", &[SourceKind::ChatGptPlan]).route(),
+            Route::ChatGptPlan
         );
         // A stamped card route wins over the derivation.
         let mut stamped = rec("openrouter/vendor/x", &[SourceKind::OpenAiCompatible]);

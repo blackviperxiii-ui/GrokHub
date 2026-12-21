@@ -955,6 +955,8 @@ pub struct Steer<'a> {
     pub guard: Option<&'static str>,
     /// The R1 holdout runs this turn at its fixed rung: logged, never steered.
     pub hold: bool,
+    /// Disable Thompson sampling and exploration (casual or low-difficulty chat).
+    pub no_sample: bool,
 }
 
 /// C9 on a typed chat turn's first call: maybe move `route` to a learned or
@@ -1010,7 +1012,11 @@ pub fn steer(
     );
     turn.guard = s.guard;
     wait.est_cost = turn.arms.get(turn.base).map_or(0.0, |a| a.cost_usd);
-    if turn.arms.len() < 2 || s.guard == Some(ATTENTION_GUARD) {
+    if s.no_sample
+        || super::is_multi_agent(&model)
+        || turn.arms.len() < 2
+        || s.guard == Some(ATTENTION_GUARD)
+    {
         put(s.key, wait);
         return route;
     }

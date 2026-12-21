@@ -558,7 +558,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     section: "aiModels",
     label: "AI providers & OpenRouter",
     help: "Add provider saves the key to your keyring. Manage providers, benched models, and routing.",
-    keywords: ["provider", "providers", "openrouter", "benched", "routing"],
+    keywords: ["provider", "providers", "openrouter", "chatgpt", "benched", "routing"],
     targetText: "Providers",
     requires: (c) => c.localAi,
   },

@@ -376,7 +376,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+key = "qwen3-coder-30b-a3b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -397,7 +397,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "devstral-small2-24b-abliterated-q4_k_m"
+key = "devstral-small2-24b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -411,14 +411,14 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
+key = "mistral-ministral3-14b-reasoning-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl"
+key = "mistral-ministral3-8b-reasoning-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -439,7 +439,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "ibm-granite4.2-3b-heretic-q4_k_m"
+key = "qwen2.5-coder-7b-instruct-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"

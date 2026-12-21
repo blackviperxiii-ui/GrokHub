@@ -183,7 +183,8 @@ fn model_name(what: &str) -> Option<String> {
 /// True when model `id` carries the asked `name`.
 pub fn names(id: &str, name: &str) -> bool {
     let id = id.to_ascii_lowercase().replace(['_', ' '], "-");
-    !name.is_empty() && id.contains(name)
+    let needle = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    !needle.is_empty() && id.contains(&needle)
 }
 
 /// The chat a conversation belongs to: a helper's id (`chat/child`) and a

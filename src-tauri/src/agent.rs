@@ -3120,12 +3120,12 @@ mod tests {
             })
         );
         nyx_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-heretic-q4_k_m".into());
+        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-q4_k_m".into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
                 text: "Qwen3-Coder 30B-A3B".into(),
-                model: Some("qwen3-coder-30b-a3b-heretic-q4_k_m".into()),
+                model: Some("qwen3-coder-30b-a3b-q4_k_m".into()),
                 under_bar: false,
                 warning: None,
             })

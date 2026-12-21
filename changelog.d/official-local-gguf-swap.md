@@ -1,0 +1,1 @@
+- Local catalog: replace the heretic/abliterated Qwen3-Coder 30B, Devstral Small 2 24B and Ministral 3 14B Reasoning rows with official publisher GGUFs; dedicated uncensored models stay for refusal routing.

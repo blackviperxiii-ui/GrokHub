@@ -310,9 +310,10 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .collect();
     // Curated non-Gemma pairs: Simple same-vocab drafters, Qwen4 MTP, and
     // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
-    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row.
-    assert_eq!(others.len(), 7, "{others:?}");
-    assert_eq!(simple.len(), 5, "{others:?}");
+    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row,
+    // and again when Ministral 3 8B Reasoning joined the curated set.
+    assert_eq!(others.len(), 8, "{others:?}");
+    assert_eq!(simple.len(), 6, "{others:?}");
     assert!(
         others
             .iter()
@@ -776,7 +777,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "qwen3-coder-30b-a3b-heretic-q4_k_m",
+        "qwen3-coder-30b-a3b-q4_k_m",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
@@ -791,7 +792,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("muse-glimmer-1.5-30b-dflash"),
     ),
     (
-        "devstral-small2-24b-abliterated-q4_k_m",
+        "devstral-small2-24b-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
@@ -801,14 +802,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+        "mistral-ministral3-14b-reasoning-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
-        "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
-        "nemotron3.5-bolt",
-        Err("no draft model shares its vocabulary"),
+        "mistral-ministral3-8b-reasoning-q4_k_m",
+        "mistral-tekken",
+        Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
         "gemma-4-e4b-it-abliterated-q4_k",
@@ -816,14 +817,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("gemma-4-e4b-it-abliterated-mtp"),
     ),
     (
+        "qwen2.5-coder-7b-instruct-q4_k_m",
+        "qwen2",
+        Err("no draft model shares its vocabulary"),
+    ),
+    (
         "gemma-4-e2b-it-abliterated-q4_k",
         "gemma4",
         Ok("gemma-4-e2b-it-abliterated-mtp"),
-    ),
-    (
-        "ibm-granite4.2-3b-heretic-q4_k_m",
-        "granite4",
-        Err("no draft model shares its vocabulary"),
     ),
 ];
 
@@ -853,13 +854,13 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 10);
+    assert_eq!(pairs().len(), 11);
 }
 
 #[test]
 fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason() {
     let m = |id| local_setup::model_by_id(id).unwrap();
-    let coder = m("qwen3-coder-30b-a3b-heretic-q4_k_m");
+    let coder = m("qwen3-coder-30b-a3b-q4_k_m");
     let qwen3_06 = m("qwen3-0.6b-heretic-drafter-q4_k_m");
     assert_eq!(compatible(coder, qwen3_06), Ok(()));
     assert_eq!(Mismatch::OtherVocab.reason(), "it uses another vocabulary");
@@ -875,7 +876,7 @@ fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason()
     };
     assert_eq!(compatible(&as_chat, tiny_draft), Err(Mismatch::NotSmaller));
     assert_eq!(
-        compatible(m("devstral-small2-24b-abliterated-q4_k_m"), tiny_draft),
+        compatible(m("devstral-small2-24b-q4_k_m"), tiny_draft),
         Ok(())
     );
     // MTP heads only fit the weights they were trained on.

@@ -178,6 +178,7 @@ import {
   foldOf,
   onlyFoldsChanged,
   startsCollapsed,
+  thoughtsShown,
   THOUGHT_LABEL,
   THOUGHT_ROW_LABEL,
   type Fold,
@@ -3115,7 +3116,7 @@ function ChatInner({
   // Thoughts start collapsed in every chat, matching Used N tools.
   const thoughtsFolded = startsCollapsed();
   const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
-  const showThinking = settings?.showThinking !== false;
+  const showThinking = thoughtsShown(settings, embedded);
   const {
     rows: virtualRows,
     itemToRow,

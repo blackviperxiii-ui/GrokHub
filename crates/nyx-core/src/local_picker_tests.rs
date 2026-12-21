@@ -452,7 +452,15 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
         let official = crate::local_setup::is_official_build(m);
         if official {
             assert!(m.abliterated.is_none(), "{}", m.id);
-            assert!(m.repo.starts_with("meta-models/"), "{}", m.id);
+            let owner = m.repo.split('/').next().unwrap_or("");
+            assert!(
+                matches!(
+                    owner,
+                    "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
+                ),
+                "{}",
+                m.id
+            );
         } else {
             assert!(
                 m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
@@ -1000,16 +1008,16 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
-        "qwen3-coder-30b-a3b-heretic-q4_k_m",
+        "qwen3-coder-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "muse-glimmer-1.5-30b-q4_k",
-        "devstral-small2-24b-abliterated-q4_k_m",
+        "devstral-small2-24b-q4_k_m",
         "nous-hermes4-14b-abliterated-q4_k_m",
-        "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
-        "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+        "mistral-ministral3-14b-reasoning-q4_k_m",
+        "mistral-ministral3-8b-reasoning-q4_k_m",
         "gemma-4-e4b-it-abliterated-q4_k",
+        "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
     ];
     let mut got: Vec<&str> = local_models()
         .iter()

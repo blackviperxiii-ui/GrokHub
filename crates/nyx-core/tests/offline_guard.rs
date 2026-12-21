@@ -92,6 +92,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("src-tauri/src/voice_live.rs", 1, "voice mode text to speech: guard_quiet (chat data) before the POST; the test override is plain-http loopback only"),
     ("src-tauri/src/stt_stream.rs", 2, "voice mode speech stream (TCP connect, then the WebSocket upgrade): guard_quiet (chat data) before the socket, and Offline only is checked again before each audio block; the test override is plain-ws loopback only"),
     ("crates/nyx-agent/src/xai_keychain.rs", 1, "Sign in with Grok (desktop app and grokhub-hub --oauth) to xAI's auth host: guard_quiet (codes and tokens only); the test override is loopback only"),
+    ("crates/nyx-agent/src/chatgpt_plan.rs", 1, "Sign in with ChatGPT and plan calls to auth.openai.com and api.openai.com: guard_quiet for tokens, guard_egress for chats; plan inference requires the OpenAI destination grant"),
     ("crates/nyx-agent/src/channels_email.rs", 1, "the email channel: one TCP connect for IMAP (993) and SMTP (465), both TLS from the first byte; guard_quiet on imaps:// or smtps:// and the host before each connect, public addresses only, and an answer goes only to an allowed sender"),
     ("crates/nyx-agent/src/channels_net.rs", 8, "messaging channels: Telegram's agent, Discord's REST agent and Slack's Web API agent (guard_quiet before every poll and send; the guard target leaves the token out), the Discord Gateway and Slack Socket Mode sockets (TCP connect, then the TLS WebSocket upgrade; guard_quiet before each connect, only Discord's and Slack's own hosts), and SignalLink's three agents for the signal-cli daemon (guard_quiet before every call; loopback-only resolver, so nothing leaves this computer)"),
     ("crates/nyx-agent/src/outbound_hooks.rs", 1, "outbound signed lifecycle webhooks: offline::refuse + guard_quiet + public_only before each POST"),
@@ -124,6 +125,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/route/local_image.rs", 1, "picture guard against its own loopback llama-server"),
     ("crates/nyx-agent/src/route/local_spec.rs", 2, "speed test and refusal check against the loopback sidecar"),
     ("crates/nyx-agent/src/route/local_bench.rs", 1, "first-load speed bench against the loopback llama-server sidecar"),
+    ("crates/nyx-agent/src/route/hybrid/summary.rs", 1, "hybrid summary worker: loopback-only chat/completions to the local llama-server"),
     // The app's own desktop, CDP, hub and LAN features.
     ("crates/nyx-hub/src/doctor.rs", 1, "--doctor reads its own hub's /v1/health on 127.0.0.1 only"),
     ("crates/nyx-hub/src/node_client.rs", 1, "`node` companion dials only the app's companion host at a private number address (host_address refuses public ones), so Offline only never blocks it and it never leaves the LAN"),

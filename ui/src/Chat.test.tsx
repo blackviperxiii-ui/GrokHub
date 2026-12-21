@@ -1071,6 +1071,63 @@ describe("Chat", () => {
     finishOn();
   });
 
+  it("a live thought stays after the async settings load when Show thinking is on", async () => {
+    const line = "Need a snapshot.";
+    let release!: (value: Settings) => void;
+    api.getSettings.mockImplementation(
+      () =>
+        new Promise<Settings>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("snap it");
+    emit(id, { kind: "thought", text: line });
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    await act(async () => {
+      release({ ...SETTINGS, showThinking: true });
+    });
+    await waitFor(() => expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1));
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    emit(id, { kind: "text", text: "Saved." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
+  });
+
+  it("Show thinking off never flashes a live thought while settings are still loading", async () => {
+    const line = "Need a snapshot.";
+    let release!: (value: Settings) => void;
+    api.getSettings.mockImplementation(
+      () =>
+        new Promise<Settings>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("snap it");
+    emit(id, { kind: "thought", text: line });
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.queryByText("Thought")).toBeNull();
+    await act(async () => {
+      release({ ...SETTINGS, showThinking: false });
+    });
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.queryByText("Thought")).toBeNull();
+    emit(id, { kind: "text", text: "Saved." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.getByText("Saved.")).toBeVisible();
+  });
+
   it("find searches thoughts, and folding them keeps the match the person is on", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
@@ -1293,6 +1350,24 @@ describe("Chat", () => {
     expect(within(thought).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Patched.")).toBeVisible();
+  });
+
+  it("Code keeps a streamed thought even when Show thinking is off", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} embedded />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    await userEvent.type(screen.getByLabelText("Message the agent"), "code run{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+    const id = api.sendChat.mock.calls[api.sendChat.mock.calls.length - 1][0];
+    emit(id, { kind: "thought", text: "I will read the file." });
+    emit(id, { kind: "text", text: "Patched." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
+    expect(screen.queryByText("I will read the file.")).toBeNull();
   });
 
   it("a secret typed on a form card is scrubbed from the reply already on the page", async () => {
@@ -2348,7 +2423,7 @@ describe("Chat", () => {
   });
 
   describe("model badge on the page", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     /** What the page shows: replies and badges, in document order. */
@@ -2512,7 +2587,7 @@ describe("applyEvent", () => {
   });
 
   describe("model badge: the first reply, then only a change of model", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
@@ -3003,6 +3078,56 @@ describe("Chat history", () => {
     expect(screen.getByText("Blue suits a small room.")).toBeVisible();
     fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
+  });
+
+  it("a saved thought stays collapsed after settings load when Show thinking is on", async () => {
+    const thought: Transcript = {
+      ...SAVED,
+      lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
+    };
+    let release!: (value: Settings) => void;
+    api.getSettings.mockImplementation(
+      () =>
+        new Promise<Settings>((resolve) => {
+          release = resolve;
+        }),
+    );
+    api.getStartChat.mockResolvedValue(thought);
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("pick a paint colour")).toBeVisible();
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    await act(async () => {
+      release({ ...SETTINGS, showThinking: true });
+    });
+    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]') as HTMLElement;
+    expect(within(card).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Blue suits a small room.")).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("Blue suits a small room.")).toBeVisible();
+  });
+
+  it("a saved thought never flashes while settings load with Show thinking off", async () => {
+    const thought: Transcript = {
+      ...SAVED,
+      lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
+    };
+    let release!: (value: Settings) => void;
+    api.getSettings.mockImplementation(
+      () =>
+        new Promise<Settings>((resolve) => {
+          release = resolve;
+        }),
+    );
+    api.getStartChat.mockResolvedValue(thought);
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("pick a paint colour")).toBeVisible();
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    await act(async () => {
+      release({ ...SETTINGS, showThinking: false });
+    });
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(screen.queryByText("Thought")).toBeNull();
+    expect(screen.getByText("blue")).toBeVisible();
   });
 
   it("reopens the last chat on mount, and the next message carries it on", async () => {

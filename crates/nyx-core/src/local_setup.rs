@@ -682,18 +682,8 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
                 tok_s_tier: r.tok_s_tier,
                 gaming_safe: r.gaming_safe,
             },
-            best_for: r
-                .best_for
-                .into_iter()
-                .map(leak)
-                .collect::<Vec<_>>()
-                .leak(),
-            avoid_for: r
-                .avoid_for
-                .into_iter()
-                .map(leak)
-                .collect::<Vec<_>>()
-                .leak(),
+            best_for: r.best_for.into_iter().map(leak).collect::<Vec<_>>().leak(),
+            avoid_for: r.avoid_for.into_iter().map(leak).collect::<Vec<_>>().leak(),
             speed_tier: r.speed_tier.filter(|s| !s.trim().is_empty()).map(leak),
             cost_efficiency: r.cost_efficiency,
             tool_reliability: r.tool_reliability,
@@ -846,6 +836,7 @@ const OFFICIAL_PUBLISHERS: &[&str] = &[
     "meta-llama",
     "meta-models",
     "mistralai",
+    "unsloth",
     "nvidia",
     "microsoft",
     "ibm-granite",
@@ -1015,6 +1006,7 @@ pub const TRUSTED_UPLOADERS: &[&str] = &[
     "ggml-org",
     "IsValorum",
     "meta-models",
+    "mistralai",
 ];
 
 /// Validate that every new row (`kind == Big`, `added_after >= 8`, or in a
@@ -1246,14 +1238,88 @@ mod tests {
 
     #[test]
     fn every_catalog_chat_model_counts_as_uncensored() {
-        // Official publisher stock (Meta Muse Glimmer 1.5) keeps safety
-        // training; every other standard chat row is an uncensored build.
+        // Official publisher stock keeps safety training; every other
+        // standard chat row is an uncensored build.
         for m in standard_models().filter(|m| !is_official_build(m)) {
             assert!(file_is_uncensored(m.file), "{}", m.id);
         }
         assert!(is_official_build(
             model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap()
         ));
+        for id in [
+            "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
+            "devstral-small2-24b-q4_k_m",
+            "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
+        ] {
+            let m = model_by_id(id).unwrap();
+            assert!(is_official_build(m), "{id}");
+            assert!(!m.uncensored(), "{id}");
+            assert!(!m.uncensored, "{id}");
+            assert!(!file_is_uncensored(m.file), "{id}");
+        }
+    }
+
+    #[test]
+    fn refusal_routing_keeps_dedicated_uncensored_rows_and_skips_official_stock() {
+        const KEPT: &[&str] = &[
+            "gemma-4-e2b-it-abliterated-q4_k",
+            "gemma-4-e4b-it-abliterated-q4_k",
+            "nous-hermes4-14b-abliterated-q4_k_m",
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+        ];
+        const DEDICATED: &[&str] = &[
+            "gemma-4-e4b-it-abliterated-q4_k",
+            "nous-hermes4-14b-abliterated-q4_k_m",
+            "gemma-4-26b-a4b-it-abliterated-q4_k",
+            "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "qwen4-35b-a3b-uncensored-q4_k_m",
+        ];
+        const OFFICIAL: &[&str] = &[
+            "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
+            "devstral-small2-24b-q4_k_m",
+            "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
+        ];
+        for id in KEPT {
+            let m = model_by_id(id).unwrap_or_else(|| panic!("missing kept {id}"));
+            assert!(m.abliterated.is_some(), "{id}");
+            assert!(file_is_uncensored(m.file), "{id}");
+        }
+        // E2B stays the gaming-safe abliterated fallback, not a dedicated tag.
+        let e2b = model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+        assert!(!e2b.uncensored);
+        for id in DEDICATED {
+            let m = model_by_id(id).unwrap();
+            assert!(
+                m.uncensored,
+                "{id} stays a dedicated uncensored route target"
+            );
+        }
+        for id in OFFICIAL {
+            let m = model_by_id(id).unwrap_or_else(|| panic!("missing official {id}"));
+            assert!(!m.uncensored, "{id} must not be an uncensored route target");
+            assert!(m.abliterated.is_none(), "{id}");
+            assert!(!file_is_uncensored(m.file), "{id}");
+            assert!(is_official_build(m), "{id}");
+        }
+        let tagged: Vec<_> = local_models()
+            .iter()
+            .filter(|m| m.is_chat() && m.uncensored)
+            .map(|m| m.id)
+            .collect();
+        for id in OFFICIAL {
+            assert!(!tagged.contains(id), "{id} leaked into uncensored fallback");
+        }
+        for id in DEDICATED {
+            assert!(tagged.contains(id), "{id} missing from uncensored fallback");
+        }
     }
 
     #[test]
@@ -1300,10 +1366,7 @@ mod tests {
                 m.id
             );
             assert!(
-                matches!(
-                    m.speed_tier,
-                    Some("instant" | "fast" | "standard" | "slow")
-                ),
+                matches!(m.speed_tier, Some("instant" | "fast" | "standard" | "slow")),
                 "{}: speed_tier {:?}",
                 m.id,
                 m.speed_tier
@@ -1341,7 +1404,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 30, "catalog parsed");
+        assert_eq!(all.len(), 33, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1351,16 +1414,20 @@ mod tests {
             STANDARD_MODEL_CAP,
             "the big, drafter, speech, picture and guard models don't count"
         );
-        // Every model that writes replies (`chat`, `big`, `drafter`) is
-        // uncensored (abliterated, or Heretic's refusal-direction removal); a
-        // speech or image model only reads or draws, so it has no refusals to
-        // remove. Exceptions: the publisher's own Qwen4 draft heads kept for
-        // the AtomicChat Uncensored chat row, and Meta's official Muse
-        // Glimmer 1.5 chat + DFlash rows.
+        // Every uncensored model that writes replies (`chat`, `big`,
+        // `drafter`) is abliterated or Heretic; a speech or image model only
+        // reads or draws. Exceptions: publisher stock (Qwen4 draft heads,
+        // Meta Muse Glimmer 1.5, official coding rows, official Ministral
+        // 3 8B and 14B Reasoning).
         const OFFICIAL_STOCK: &[&str] = &[
             "qwen4-35b-a3b-mtp",
             "muse-glimmer-1.5-30b-q4_k",
             "muse-glimmer-1.5-30b-dflash",
+            "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
+            "devstral-small2-24b-q4_k_m",
+            "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
         ];
         for m in all.iter().filter(|m| {
             matches!(
@@ -1373,10 +1440,14 @@ mod tests {
             assert!(!m.badges.contains(&"vision"), "{}", m.id);
             if OFFICIAL_STOCK.contains(&m.id) {
                 assert!(m.abliterated.is_none(), "{}", m.id);
-                let want = if m.id.starts_with("muse-glimmer") {
-                    "meta-models"
-                } else {
-                    "ggml-org"
+                let want = match m.id {
+                    "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
+                    "qwen3-coder-30b-a3b-q4_k_m" | "qwen4-35b-a3b-mtp" => "ggml-org",
+                    "qwen2.5-coder-7b-instruct-q4_k_m" => "Qwen",
+                    "devstral-small2-24b-q4_k_m" => "unsloth",
+                    "mistral-ministral3-14b-reasoning-q4_k_m"
+                    | "mistral-ministral3-8b-reasoning-q4_k_m" => "mistralai",
+                    other => panic!("unexpected official stock id {other}"),
                 };
                 assert_eq!(m.uploader, Some(want), "{}", m.id);
                 continue;
@@ -1435,13 +1506,30 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 4);
+        assert_eq!(projectors.len(), 7);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
-            // Gemma repos share `mmproj-model-bf16.gguf`; Muse ships its own name.
+            // Gemma repos share `mmproj-model-bf16.gguf`; Unsloth ships
+            // `mmproj-BF16.gguf`. Muse and Ministral ship their own names.
             if v.id.starts_with("gemma-") {
                 assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
+            } else if v.id == "devstral-small2-24b-mmproj" {
+                assert_eq!(v.remote_name(), "mmproj-BF16.gguf", "{}", v.id);
+            } else if v.id == "mistral-ministral3-14b-reasoning-mmproj" {
+                assert_eq!(
+                    v.remote_name(),
+                    "Ministral-3-14B-Reasoning-2512-BF16-mmproj.gguf",
+                    "{}",
+                    v.id
+                );
+            } else if v.id == "mistral-ministral3-8b-reasoning-mmproj" {
+                assert_eq!(
+                    v.remote_name(),
+                    "Ministral-3-8B-Reasoning-2512-BF16-mmproj.gguf",
+                    "{}",
+                    v.id
+                );
             } else {
                 assert_eq!(v.remote_name(), v.file, "{}", v.id);
             }
@@ -1487,27 +1575,54 @@ mod tests {
         assert!(model_by_id("allenai-olmo3-7b-instruct-heretic-q4_k_s").is_none());
         assert!(model_by_id("hf-smollm3-3b-heretic-q4_k_m").is_none());
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
-                .map(|m| { (m.tier, m.optional, m.sha256, use_case(m.id)) }),
+            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| {
+                (
+                    m.tier,
+                    m.optional,
+                    m.sha256,
+                    use_case(m.id),
+                    m.abliterated.is_none(),
+                )
+            }),
             Some((
                 "T4",
                 true,
-                "02badbb766b2999da480c2ef9dd60b7124b7426985129b95b74319bdc1de0149",
+                "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
                 UseCase::Coding,
+                true,
             ))
         );
         assert_eq!(
-            model_by_id("devstral-small2-24b-abliterated-q4_k_m")
-                .map(|m| { (m.tier, m.sha256, m.ctx_default, use_case(m.id)) }),
+            model_by_id("devstral-small2-24b-q4_k_m").map(|m| {
+                (
+                    m.tier,
+                    m.sha256,
+                    m.ctx_default,
+                    use_case(m.id),
+                    m.abliterated.is_none(),
+                )
+            }),
             Some((
                 "T3",
-                "de276bac9b034db8695c802537aa6aa5bc35c133db83764d7a2217e66ce443c4",
+                "d14ba9edee1bb4c4996a726deb81e49ae81800a3216f0774634238c380aee496",
                 12_288,
                 UseCase::Coding,
+                true,
             ))
         );
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").map(|m| m.ctx_default),
+            model_by_id("devstral-small2-24b-q4_k_m").and_then(|m| m.projector),
+            Some("devstral-small2-24b-mmproj")
+        );
+        assert_eq!(
+            model_by_id("devstral-small2-24b-mmproj").map(|m| (m.sha256, m.remote_name())),
+            Some((
+                "7fbd63a14ed6642370f7a8c276fdb3c1061f3349468dc7bb3a0a9e803e70926b",
+                "mmproj-BF16.gguf",
+            ))
+        );
+        assert_eq!(
+            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| m.ctx_default),
             Some(32_768)
         );
         // AC-3: Muse 1.5 (official Meta GGUF) and Hermes stay in the catalog.
@@ -1551,13 +1666,37 @@ mod tests {
             Some(heads.id)
         );
         assert_eq!(
-            model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").map(|m| (
+            model_by_id("mistral-ministral3-8b-reasoning-q4_k_m").map(|m| (
                 m.tier,
+                m.sha256,
                 use_case(m.id),
-                m.abliterated.map(|a| a.method)
+                m.abliterated.is_none(),
+                m.projector,
             )),
-            Some(("T2", UseCase::GeneralChat, Some("heretic")))
+            Some((
+                "T2",
+                "894aa3645ef8708a81dbe201c26105ce37c4c741252c89c5a78f81b49ac438c6",
+                UseCase::Reasoning,
+                true,
+                Some("mistral-ministral3-8b-reasoning-mmproj"),
+            ))
         );
+        assert_eq!(
+            model_by_id("qwen2.5-coder-7b-instruct-q4_k_m").map(|m| (
+                m.tier,
+                m.sha256,
+                use_case(m.id),
+                m.abliterated.is_none(),
+            )),
+            Some((
+                "T2",
+                "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
+                UseCase::Coding,
+                true,
+            ))
+        );
+        assert!(model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").is_none());
+        assert!(model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").is_none());
         let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();
         assert_eq!(video.kind, ModelKind::Image);
         assert!(!video.optional);
@@ -1586,9 +1725,30 @@ mod tests {
         assert_eq!(use_case("z-image-turbo-q4_k"), UseCase::ImageGen);
         assert_eq!(use_case("parakeet-tdt-0.6b-v3-int8"), UseCase::Voice);
         assert_eq!(
-            use_case("mistral-ministral3-14b-reasoning-heretic-q4_k_m"),
+            use_case("mistral-ministral3-14b-reasoning-q4_k_m"),
             UseCase::Reasoning
         );
+        let reasoner = model_by_id("mistral-ministral3-14b-reasoning-q4_k_m").unwrap();
+        assert_eq!(
+            reasoner.sha256,
+            "fe08ca2158cd7438211ec6a4e5256d31bc980f016e3f5b635fe91fe6848d461c"
+        );
+        assert!(reasoner.abliterated.is_none());
+        assert_eq!(
+            reasoner.projector,
+            Some("mistral-ministral3-14b-reasoning-mmproj")
+        );
+        assert_eq!(
+            model_by_id("mistral-ministral3-14b-reasoning-mmproj")
+                .map(|m| (m.sha256, m.remote_name())),
+            Some((
+                "d2be75b7f374b964656ca69e7f5b0e8a99729c0a3a9e4c163b6de01551558adb",
+                "Ministral-3-14B-Reasoning-2512-BF16-mmproj.gguf",
+            ))
+        );
+        assert!(model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").is_none());
+        assert!(model_by_id("devstral-small2-24b-abliterated-q4_k_m").is_none());
+        assert!(model_by_id("mistral-ministral3-14b-reasoning-heretic-q4_k_m").is_none());
         // CUT rows stay out of the curated catalog.
         assert!(model_by_id("gpt-oss-120b-heretic-v2-mxfp4").is_none());
         assert!(model_by_id("qwen4-35b-a3b-q4_k_m").is_none());
@@ -1846,7 +2006,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 18);
+        assert_eq!(v_base, 20);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -1921,8 +2081,7 @@ bytes = 3221225472
     fn new_rows_must_use_trusted_uploaders() {
         const GRANDFATHERED: &[&str] = &[
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
-            "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
-            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "mistral-ministral3-14b-reasoning-q4_k_m",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
             "kokoro-82m-multi-lang-v1_0",
@@ -2121,16 +2280,16 @@ place = "disk"
             "qwen4-35b-a3b-uncensored-q4_k_m",
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "qwen3-coder-30b-a3b-heretic-q4_k_m",
+            "qwen3-coder-30b-a3b-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",
-            "devstral-small2-24b-abliterated-q4_k_m",
+            "devstral-small2-24b-q4_k_m",
             "nous-hermes4-14b-abliterated-q4_k_m",
-            "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
-            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
             "gemma-4-e4b-it-abliterated-q4_k",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
             "gemma-4-e2b-it-abliterated-q4_k",
-            "ibm-granite4.2-3b-heretic-q4_k_m",
         ];
         let got: Vec<&str> = local_models()
             .iter()

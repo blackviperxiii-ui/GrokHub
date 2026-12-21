@@ -517,7 +517,7 @@ mod tests {
         assert!(
             row_line(by_id(&rows, "muse-glimmer-1.5-30b-q4_k")).contains(" · General chat")
         );
-        assert!(row_line(by_id(&rows, "qwen3-coder-30b-a3b-heretic-q4_k_m")).contains(" · Coding"));
+        assert!(row_line(by_id(&rows, "qwen3-coder-30b-a3b-q4_k_m")).contains(" · Coding"));
         assert!(empty_tab_line(ModelTab::Image).starts_with("No image models yet"));
     }
 
@@ -574,10 +574,19 @@ mod tests {
             ids.contains(&BIG),
             "the 26B's projector comes only with the 26B: {ids:?}"
         );
-        let first_tight = ids.iter().position(|i| by_id(&rows, i).fit == Fit::Tight);
+        // A shared drafter rides behind the chat model that queued it. Its
+        // own row fit can follow a heavier pair, so chat and other rows
+        // are the ones that stay best-fits-first.
+        let rides_with_chat = |id: &str| {
+            ls::model_by_id(id)
+                .is_some_and(|m| matches!(m.kind, ModelKind::Drafter | ModelKind::VisionProjector))
+        };
+        let first_tight = ids
+            .iter()
+            .position(|i| by_id(&rows, i).fit == Fit::Tight && !rides_with_chat(i));
         let last_yes = ids
             .iter()
-            .rposition(|i| by_id(&rows, i).fit == Fit::Yes && !i.ends_with("-mtp"));
+            .rposition(|i| by_id(&rows, i).fit == Fit::Yes && !rides_with_chat(i));
         assert!(first_tight > last_yes, "best fits first: {ids:?}");
         let tiny = super::rows(&pc(2_048, 500_000), &BenchCache::new(), |_| false);
         assert!(queue(&tiny, None, None)

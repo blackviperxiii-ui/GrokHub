@@ -1,0 +1,1 @@
+- Chat waits for settings before drawing Hangout thoughts, so a live thought no longer flashes and then vanishes. When Show thinking is on, the muted collapsed Thought row stays after the turn and after reload.

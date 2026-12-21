@@ -127,19 +127,19 @@ const RETIRED: &[(&str, &str)] = &[
     // be removed. `replaced_by` must be a live catalog id so dir_of resolves.
     (
         "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-8b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "Phi-4-mini-instruct-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-3b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         // Old drafter-folder copy of the same filename; point at a live
@@ -1626,7 +1626,7 @@ mod tests {
     fn a_device_reply_offers_one_better_model_per_task_and_reads_this_pc_only_when_needed() {
         // Qwen3 Coder 30B codes at 90, ahead of Qwen 3.6 at 85, and this
         // 12 GB GPU still has room for it.
-        const CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
         let dir = config("offer");
         let read = std::cell::Cell::new(0);
         let pc_rows = || {

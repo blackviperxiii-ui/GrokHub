@@ -12,6 +12,7 @@ pub mod cache_watch;
 pub mod channels_email;
 pub mod channels_net;
 pub mod chat_skills;
+pub mod chatgpt_plan;
 pub mod check_decide;
 mod checkpoint;
 pub mod circuit_breaker;
