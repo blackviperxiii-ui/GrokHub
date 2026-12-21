@@ -1298,4 +1298,148 @@ describe("Skills", () => {
     await userEvent.click(within(loadedRegion).getByRole("button", { name: "Clear filters" }));
     expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
   });
+
+  it("searching an uninstalled Store skill offers a jump to filtered Store results", async () => {
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 2048,
+      categories: ["Developer"],
+      tiers: ["T0"],
+      items: [
+        {
+          id: "night-desk-notes",
+          kind: "skill",
+          name: "Night Desk Notes",
+          description: "Capture late notes.",
+          version: "1.0.0",
+          license: "MIT",
+          sizeBytes: 1024,
+          sizeLabel: "1 KB",
+          minTier: "T0",
+          category: "Developer",
+          tags: [],
+          author: "Nyx Agent",
+          skills: [],
+          safetyStatus: "verified",
+          safetyNote: "Verified safe",
+          installed: false,
+          updateAvailable: false,
+          canRollback: false,
+          diskBlocked: false,
+        },
+      ],
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await screen.findByRole("region", { name: "Skill & pack store" });
+
+    const skillSearch = screen.getByRole("searchbox", { name: "Search skills" });
+    await userEvent.type(skillSearch, "Night Desk");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "1 matching in Store" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "1 matching in Store" }));
+    const store = screen.getByRole("region", { name: "Skill & pack store" });
+    expect(within(store).getByRole("searchbox", { name: "Search store" })).toHaveValue(
+      "Night Desk",
+    );
+    expect(within(store).getByRole("article", { name: "Night Desk Notes" })).toBeInTheDocument();
+    expect(scrollIntoView).toHaveBeenCalled();
+
+    await userEvent.clear(skillSearch);
+    await userEvent.type(skillSearch, "no-such-skill");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /matching in Store/ })).toBeNull();
+  });
+
+  it("Library hides Use for an off or quarantined installed skill", async () => {
+    const onUse = vi.fn<(text: string) => void>();
+    api.getSkills.mockResolvedValue({
+      rows: [
+        ...ROWS,
+        row({
+          name: "weekly-meal-plan",
+          description: "Plan meals.",
+          trigger: "plan meals for the week",
+          on: true,
+        }),
+        row({
+          name: "monthly-budget-check",
+          description: "Review spending.",
+          trigger: "review my monthly budget and spending",
+          on: false,
+        }),
+        row({
+          name: "unsafe-notes",
+          description: "Blocked notes skill.",
+          trigger: "take unsafe notes",
+          on: false,
+          quarantined: "Quarantined: prompt override text detected.",
+        }),
+      ],
+    });
+    api.getSkillLibrary.mockResolvedValue({
+      packs: [],
+      categories: ["Home & Meals", "Finance & Shopping"],
+      items: [
+        {
+          id: "weekly-meal-plan",
+          name: "Weekly Meal Plan",
+          description: "Plan meals.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "plan meals for the week",
+          instructions: "1. Plan.",
+          pitfalls: "",
+          installed: true,
+        },
+        {
+          id: "monthly-budget-check",
+          name: "Monthly Budget Check",
+          description: "Review spending.",
+          category: "Finance & Shopping",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "review my monthly budget and spending",
+          instructions: "1. Review.",
+          pitfalls: "",
+          installed: true,
+        },
+        {
+          id: "unsafe-notes",
+          name: "Unsafe Notes",
+          description: "Blocked notes skill.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "take unsafe notes",
+          instructions: "1. Note.",
+          pitfalls: "",
+          installed: true,
+        },
+      ],
+    });
+
+    render(<Skills onUse={onUse} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
+    const lib = await screen.findByRole("region", { name: "Skills Library" });
+
+    const meal = within(lib).getByRole("article", { name: "Weekly Meal Plan" });
+    await userEvent.click(within(meal).getByRole("button", { name: "Use" }));
+    expect(onUse).toHaveBeenCalledWith("plan meals for the week");
+
+    const budget = within(lib).getByRole("article", { name: "Monthly Budget Check" });
+    expect(within(budget).queryByRole("button", { name: "Use" })).toBeNull();
+    expect(within(budget).getByText("Turned off")).toBeInTheDocument();
+
+    const blocked = within(lib).getByRole("article", { name: "Unsafe Notes" });
+    expect(within(blocked).queryByRole("button", { name: "Use" })).toBeNull();
+    expect(within(blocked).getByText("Blocked")).toBeInTheDocument();
+  });
 });

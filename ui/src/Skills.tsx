@@ -68,6 +68,8 @@ export const SKILL_GROUPS: { source: SkillSource; label: string }[] = [
 export const SKILLS_EMPTY = "No skills found yet.";
 export const SKILLS_NONE_MATCHED = "No skills match that search.";
 export const SKILL_OFF_NOTE = "Off, chat won't use it.";
+export const SKILL_LIBRARY_TURNED_OFF = "Turned off";
+export const SKILL_LIBRARY_BLOCKED = "Blocked";
 export const SKILL_CURATOR_NOTE =
   "The skill curator tracks views, uses and patches for self-made skills. Unused skills go stale, then archive — never delete. Pin or lock to keep one active.";
 
@@ -138,6 +140,29 @@ export function filterStoreItems(
       ...item.tags,
       ...item.skills,
     ].some((text) => text.toLowerCase().includes(q));
+  });
+}
+
+function skillNameKey(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** The installed skill row that belongs to a Library item, if one is listed. */
+function libraryInstalledRow(
+  item: SkillLibraryItem,
+  rows: SkillRow[] | null,
+): SkillRow | undefined {
+  if (!rows) return undefined;
+  const idKey = skillNameKey(item.id);
+  const nameKey = skillNameKey(item.name);
+  return rows.find((row) => {
+    if (row.archived || row.removed) return false;
+    const rowKey = skillNameKey(row.name);
+    return rowKey === idKey || rowKey === nameKey;
   });
 }
 
@@ -245,6 +270,7 @@ export function Skills({
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const editFirstRef = useRef<HTMLTextAreaElement>(null);
+  const storeSectionRef = useRef<HTMLElement>(null);
   const editingName = edit?.name ?? null;
 
   useEffect(() => {
@@ -586,6 +612,10 @@ export function Skills({
   const storeItems = store
     ? filterStoreItems(store.items, storeCategory, storeTier, storeKind, storeQuery)
     : [];
+  const storeSearchMatches =
+    store && query.trim()
+      ? filterStoreItems(store.items, "", "", "", query)
+      : [];
   const curatorOn = page?.curatorEnabled ?? true;
   const archivedShown = shown.filter((r) => r.source === "cabin" && r.archived);
   const removedChatShown = shown.filter((r) => r.source === "chat" && r.removed);
@@ -693,6 +723,24 @@ export function Skills({
         {rows && rows.length > 0 && shown.length === 0 && (
           <div className="skills-empty-state">
             <p className="empty">{SKILLS_NONE_MATCHED}</p>
+            {storeSearchMatches.length > 0 && (
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  setStoreQuery(query);
+                  setStoreCategory("");
+                  setStoreTier("");
+                  setStoreKind("");
+                  storeSectionRef.current?.scrollIntoView({
+                    behavior: "smooth",
+                    block: "start",
+                  });
+                }}
+              >
+                {storeSearchMatches.length} matching in Store
+              </button>
+            )}
             <button type="button" className="quiet" onClick={() => setQuery("")}>
               Clear search
             </button>
@@ -945,7 +993,11 @@ export function Skills({
         </section>
       )}
       {!remote && store && store.items.length > 0 && (
-        <section className="skill-group store-section" aria-label="Skill & pack store">
+        <section
+          ref={storeSectionRef}
+          className="skill-group store-section"
+          aria-label="Skill & pack store"
+        >
           <div className="skill-row-head">
             <h3>Skill & pack store</h3>
             {store.freeDiskMb !== undefined && (
@@ -1252,6 +1304,9 @@ export function Skills({
                     <div className="rows" aria-label="Skills Library items">
                       {libraryItems.map((item) => {
                         const open = previewId === item.id;
+                        const installedRow = item.installed
+                          ? libraryInstalledRow(item, rows)
+                          : undefined;
                         return (
                           <article
                             key={item.id}
@@ -1266,9 +1321,15 @@ export function Skills({
                             <div className="card-detail-line">{item.trigger}</div>
                             <div className="card-buttons">
                               {item.installed ? (
-                                <button type="button" onClick={() => onUse(item.trigger)}>
-                                  Use
-                                </button>
+                                installedRow?.quarantined ? (
+                                  <span className="card-status">{SKILL_LIBRARY_BLOCKED}</span>
+                                ) : installedRow && !installedRow.on ? (
+                                  <span className="card-status">{SKILL_LIBRARY_TURNED_OFF}</span>
+                                ) : (
+                                  <button type="button" onClick={() => onUse(item.trigger)}>
+                                    Use
+                                  </button>
+                                )
                               ) : (
                                 <button
                                   type="button"
