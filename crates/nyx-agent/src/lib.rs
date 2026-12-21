@@ -28,6 +28,7 @@ mod config_file;
 pub mod credit_guard;
 mod denials;
 pub mod device;
+pub mod dialogue_reflect;
 mod diet;
 pub mod dream_gate;
 mod dream_model;

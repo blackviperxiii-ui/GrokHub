@@ -27,11 +27,11 @@ use crate::session::{transcript_pairs, SessionInfo};
 
 /// Characters of chat text one model call may carry. Chats past it fall back
 /// to deterministic synthesis / uninspected reporting.
-const CHAT_BUDGET: usize = 24_000;
+pub(crate) const CHAT_BUDGET: usize = 24_000;
 /// Learned lines shown to the model so it can say which one a card replaces.
 const KNOWN_LINES: usize = 40;
 /// Max characters kept from one user or assistant message in the model prompt.
-const TURN_CHAR_CAP: usize = 480;
+pub(crate) const TURN_CHAR_CAP: usize = 480;
 /// The router class Reflect's call goes out on: the memory pass's own row.
 const CLASS: &str = "background:dream";
 
@@ -113,12 +113,12 @@ pub struct ReflectModel<'a> {
 }
 
 /// One user/assistant exchange inside a chat, numbered by user turn.
-struct Exchange {
-    turn: u32,
-    user: String,
-    assistant: String,
-    outcomes: Vec<String>,
-    safe: bool,
+pub(crate) struct Exchange {
+    pub(crate) turn: u32,
+    pub(crate) user: String,
+    pub(crate) assistant: String,
+    pub(crate) outcomes: Vec<String>,
+    pub(crate) safe: bool,
 }
 
 /// One chat as Reflect reads it: multi-turn exchanges plus skipped-unsafe count.
@@ -191,7 +191,7 @@ pub fn reflect_sessions(
 
 /// Extract sanitized multi-turn exchanges (user + assistant + tool outcomes)
 /// from `info`, keeping secrets, credentials, and `don't remember this` out.
-fn build_chat(info: &SessionInfo) -> Chat<'_> {
+pub(crate) fn extract_redacted_exchanges(info: &SessionInfo) -> (Vec<Exchange>, usize) {
     let pairs = transcript_pairs(info);
     let mut exchanges: Vec<Exchange> = Vec::new();
     let mut current: Option<Exchange> = None;
@@ -230,6 +230,11 @@ fn build_chat(info: &SessionInfo) -> Chat<'_> {
         exchanges.push(last);
     }
 
+    (exchanges, unsafe_turns)
+}
+
+fn build_chat(info: &SessionInfo) -> Chat<'_> {
+    let (exchanges, unsafe_turns) = extract_redacted_exchanges(info);
     Chat {
         info,
         exchanges,
@@ -237,7 +242,7 @@ fn build_chat(info: &SessionInfo) -> Chat<'_> {
     }
 }
 
-fn sanitize_user_turn(trimmed: &str) -> (bool, String) {
+pub(crate) fn sanitize_user_turn(trimmed: &str) -> (bool, String) {
     if trimmed.is_empty()
         || trimmed.starts_with('/')
         || trimmed.starts_with("$ ")
@@ -298,7 +303,7 @@ fn record_assistant_cue(ex: &mut Exchange, raw: &str) {
     }
 }
 
-fn collapse_clip(text: &str, max_chars: usize) -> String {
+pub(crate) fn collapse_clip(text: &str, max_chars: usize) -> String {
     let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if squashed.chars().count() <= max_chars {
         return squashed;
@@ -669,7 +674,7 @@ fn has_url_or_path(text: &str) -> bool {
     })
 }
 
-fn is_qa_or_shell_command(text: &str) -> bool {
+pub(crate) fn is_qa_or_shell_command(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     lower.starts_with("qa check")
         || lower.starts_with("smoke check")
@@ -812,7 +817,7 @@ fn clean_synthesized_summary(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn sanitize_meta_field(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_meta_field(raw: &str) -> Option<String> {
     let squashed = raw
         .replace("SOUL/MEMORY/USER", "SOUL, MEMORY, and USER")
         .split_whitespace()
