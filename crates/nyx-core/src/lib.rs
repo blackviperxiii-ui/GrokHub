@@ -43,6 +43,7 @@ pub mod channel;
 pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
+pub mod chat_signals;
 pub mod chat_view;
 pub mod chatgpt_siwc;
 pub mod chip_health;
@@ -406,6 +407,12 @@ pub use chat_job::{
     job_error_goes_to_chat, job_is_scratch, kick_messages_for_job, last_user_for_job,
     persist_user_turn, push_bound_message, upsert_assistant_turn, worker_gone_status, ChatRunPhase,
     ChatSendKind,
+};
+pub use chat_signals::{
+    already_recorded, append_signal as append_chat_signal, classify_user_message,
+    detect_correction_kind, is_accept, is_reask, read_signals as read_chat_signals, record_cue,
+    record_ui_action, ChatCue, ChatSignal, CorrectionKind, RegenDirection, UiAction, REASK_JACCARD,
+    REASK_WINDOW_MS, SIGNAL_CAP as CHAT_SIGNAL_CAP,
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,

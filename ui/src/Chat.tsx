@@ -59,12 +59,14 @@ import {
   steerChat,
   tellMain,
   toggleMessageReaction,
+  recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
   type ElicitAction,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
+  type RegenDirection,
   type ReplyRef,
   type SavedFile,
   type SessionMode,
@@ -77,6 +79,7 @@ import {
   type Transcript,
   type TurnRead,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
@@ -877,6 +880,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu,
   onReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
 }: {
   text: string;
@@ -889,6 +894,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
@@ -935,6 +942,12 @@ const AssistantBubble = memo(function AssistantBubble({
               activeEmojis={activeEmojis}
               onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+              onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
+              onRegenerate={
+                onRegenerate
+                  ? (direction) => onRegenerate(msgId, shown, direction)
+                  : undefined
+              }
             />
           </Suspense>
         )}
@@ -1340,6 +1353,8 @@ function LogItem({
   onReply,
   onJumpReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
   onAnswerCard,
   onConfirm,
@@ -1366,6 +1381,8 @@ function LogItem({
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
@@ -1421,6 +1438,8 @@ function LogItem({
               onMenu={menu}
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
+              onCopy={busy || item.streaming ? undefined : onCopy}
+              onRegenerate={busy || item.streaming ? undefined : onRegenerate}
               onSpeak={item.streaming ? undefined : onSpeak}
             />
           </div>
@@ -1437,6 +1456,8 @@ function LogItem({
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
+          onCopy={busy || item.streaming ? undefined : onCopy}
+          onRegenerate={busy || item.streaming ? undefined : onRegenerate}
           onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
@@ -1742,6 +1763,8 @@ type VirtualRowHandlers = {
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
+  copyReply: (msgId: string, text: string) => void;
+  regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
   speakRemote: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
@@ -1876,6 +1899,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        onCopy={canAct ? handlers.copyReply : undefined}
+        onRegenerate={canAct ? handlers.regenerateReply : undefined}
         onSpeak={remote ? handlers.speakRemote : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
@@ -3747,10 +3772,56 @@ function ChatInner({
   }
 
   /** Stop: the reply ends, and any line held for after it comes back to the
-   * box instead of sending. */
+   * box instead of sending. When some assistant text already landed, record
+   * stop-after-output against that turn. */
   function stopReply() {
+    const streaming = [...items]
+      .reverse()
+      .find((it) => it.kind === "assistant" && it.streaming);
+    const msgIds = computeRowMsgIds(items);
+    if (streaming?.kind === "assistant") {
+      const idx = items.lastIndexOf(streaming);
+      const msgId = idx >= 0 ? msgIds[idx] : undefined;
+      if (msgId && streaming.text.trim()) {
+        void recordChatFeedback(conversationId, msgId, "stop", {
+          replyText: streaming.text,
+        }).catch(() => {});
+      }
+    }
     heldBackToBox();
     void cancelChat(conversationId);
+  }
+
+  const REGEN_HINT: Record<RegenDirection, string> = {
+    shorter: "Make it shorter.",
+    more_direct: "Be more direct.",
+    deeper: "Go deeper.",
+    different_angle: "Try a different angle.",
+  };
+
+  async function copyReply(msgId: string, text: string) {
+    if (!(await copyText(text))) return;
+    void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
+  }
+
+  async function regenerateReply(msgId: string, text: string, direction?: RegenDirection) {
+    if (busyRef.current) return;
+    void recordChatFeedback(conversationId, msgId, "regenerate", {
+      replyText: text,
+      direction,
+    }).catch(() => {});
+    const last = [...items].reverse().find((it) => it.kind === "user");
+    if (!last || last.kind !== "user") return;
+    const base = last.sent ?? last.text;
+    const ask = direction ? `${base}\n\n(${REGEN_HINT[direction]})` : base;
+    await deliver(
+      ask,
+      [],
+      false,
+      undefined,
+      false,
+      direction ? `${base} · ${REGEN_HINT[direction]}` : undefined,
+    );
   }
 
   /** Sets fields on the ask `id`. */
@@ -4399,6 +4470,12 @@ function ChatInner({
     toggleReaction: (msgId, emoji) => {
       void handleToggleReaction(msgId, emoji);
     },
+    copyReply: (msgId, text) => {
+      void copyReply(msgId, text);
+    },
+    regenerateReply: (msgId, text, direction) => {
+      void regenerateReply(msgId, text, direction);
+    },
     speakRemote: (id, text) => {
       void speakRemoteMsg(id, text);
     },
@@ -4429,6 +4506,12 @@ function ChatInner({
       jumpReply: jumpToMessage,
       toggleReaction: (msgId, emoji) => {
         void handleToggleReaction(msgId, emoji);
+      },
+      copyReply: (msgId, text) => {
+        void copyReply(msgId, text);
+      },
+      regenerateReply: (msgId, text, direction) => {
+        void regenerateReply(msgId, text, direction);
       },
       speakRemote: (id, text) => {
         void speakRemoteMsg(id, text);
@@ -4470,6 +4553,15 @@ function ChatInner({
   const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
     rawRowHandlersRef.current.toggleReaction(msgId, emoji);
   }, []);
+  const stableCopyReply = useCallback((msgId: string, text: string) => {
+    rawRowHandlersRef.current.copyReply(msgId, text);
+  }, []);
+  const stableRegenerateReply = useCallback(
+    (msgId: string, text: string, direction?: RegenDirection) => {
+      rawRowHandlersRef.current.regenerateReply(msgId, text, direction);
+    },
+    [],
+  );
   const stableSpeakRemote = useCallback((id: string, text: string) => {
     rawRowHandlersRef.current.speakRemote(id, text);
   }, []);
@@ -4520,6 +4612,8 @@ function ChatInner({
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
+      copyReply: stableCopyReply,
+      regenerateReply: stableRegenerateReply,
       speakRemote: stableSpeakRemote,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
@@ -4538,6 +4632,8 @@ function ChatInner({
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
+      stableCopyReply,
+      stableRegenerateReply,
       stableSpeakRemote,
       stableAnswerCard,
       stableSettleConfirm,

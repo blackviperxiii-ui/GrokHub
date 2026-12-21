@@ -2145,6 +2145,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "toggle_message_reaction",
+            "record_chat_feedback",
         ] {
             assert!(!web_command(name), "{name}");
         }

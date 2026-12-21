@@ -829,8 +829,75 @@ pub(crate) fn run_loop_from(
         crate::memory::note_recall_used(history);
     }
     out.kept = kept;
+    // Post-turn lesson staging is off the live reply path: spawn after the
+    // turn's kept record is ready so the caller returns immediately.
+    if input.depth == 0
+        && out.cause.is_finish()
+        && !crate::scratch::is_scratch(input.conversation_id)
+    {
+        stage_post_turn_in_background(input.conversation_id, &out);
+    }
     crate::client::pair_orphan_calls(history);
     out
+}
+
+/// Count failed tool calls that were later followed by a success in the same turn.
+fn recovered_errors(ran: &[crate::post_check::Ran]) -> usize {
+    let mut recovered = 0usize;
+    for (i, step) in ran.iter().enumerate() {
+        if step.ok {
+            continue;
+        }
+        if ran[i + 1..].iter().any(|later| later.ok) {
+            recovered = recovered.saturating_add(1);
+        }
+    }
+    recovered
+}
+
+/// Build a short reversible lesson from the turn's tool record (no LLM).
+fn lesson_from_ran(conversation_id: &str, ran: &[crate::post_check::Ran]) -> (String, String) {
+    let names: Vec<&str> = ran.iter().map(|r| r.name.as_str()).collect();
+    let mut unique: Vec<&str> = Vec::new();
+    for name in &names {
+        if !unique.contains(name) {
+            unique.push(name);
+        }
+    }
+    let sequence = unique.join(" → ");
+    let digest = crate::harness::content_hash(conversation_id.as_bytes());
+    let lesson_name = format!("post-turn-{}", &digest[..12]);
+    let lesson_markdown = format!(
+        "For similar multi-tool work in this chat, prefer this successful tool order: {sequence}."
+    );
+    (lesson_name, lesson_markdown)
+}
+
+fn stage_post_turn_in_background(conversation_id: &str, out: &LoopOut) {
+    let tool_steps = out.kept.ran.len();
+    let recovered = recovered_errors(&out.kept.ran);
+    if tool_steps < crate::harness::post_turn::POST_TURN_MIN_STEPS && recovered == 0 {
+        return;
+    }
+    if out.kept.ran.is_empty() {
+        return;
+    }
+    let (lesson_name, lesson_markdown) = lesson_from_ran(conversation_id, &out.kept.ran);
+    let input = crate::harness::post_turn::TurnReviewInput {
+        conversation_id: conversation_id.to_string(),
+        lesson_name,
+        tool_steps,
+        recovered_errors: recovered,
+        warm_prefix_tokens: out.usage.cached_tokens,
+        lesson_markdown,
+        reason: String::new(),
+    };
+    let config_dir = crate::perm::config_dir();
+    let _ = std::thread::Builder::new()
+        .name("post-turn-lesson".into())
+        .spawn(move || {
+            let _ = crate::harness::post_turn::stage_post_turn_lesson(&config_dir, &input);
+        });
 }
 
 /// Recalled notes count as used only when a root run in a real chat
