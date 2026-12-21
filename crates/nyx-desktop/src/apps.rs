@@ -914,7 +914,7 @@ mod win {
         } else {
             format!("{} {}", class_of(fg), text_of(fg))
         };
-        let mut windows = Vec::new();
+        let mut window_list = Vec::new();
         for (z, hwnd) in windows().into_iter().enumerate() {
             if unsafe { IsIconic(hwnd) } != 0 || cloaked(hwnd) {
                 continue;
@@ -928,7 +928,7 @@ mod win {
             if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
                 continue;
             }
-            windows.push(WindowRow {
+            window_list.push(WindowRow {
                 id: format!("{:p}", hwnd),
                 title: text_of(hwnd),
                 class: class_of(hwnd),
@@ -939,7 +939,10 @@ mod win {
                 z: z as i32,
             });
         }
-        Ok(WindowPrint { focused, windows })
+        Ok(WindowPrint {
+            focused,
+            windows: window_list,
+        })
     }
 
     /// The window whose title holds `title`, with its full title.

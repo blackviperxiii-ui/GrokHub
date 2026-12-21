@@ -59,11 +59,14 @@ const DIFF_ARGS: &[&str] = &[
 /// hashes only the files that changed since it.
 pub fn working_tree(dir: &Path) -> Result<String, String> {
     let scratch = private_temp_index("loadout-index")?;
+    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    let mut copied = false;
     if let Ok((0, real)) = git_env(dir, &["rev-parse", "--git-path", "index"], &[]) {
         let real = dir.join(real.trim());
         // The copy keeps the real index's time, so git still rehashes a file
         // changed in the same second the index was written ("racy git").
         if real.is_file() && std::fs::copy(&real, &scratch).is_ok() {
+            copied = true;
             if let Ok(when) = std::fs::metadata(&real).and_then(|m| m.modified()) {
                 let _ = std::fs::File::options()
                     .write(true)
@@ -72,7 +75,18 @@ pub fn working_tree(dir: &Path) -> Result<String, String> {
             }
         }
     }
-    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    // A newly initialized repo has no `.git/index` yet. The private scratch
+    // file starts empty, and git rejects that as "index file smaller than
+    // expected". Seed a valid empty index when the copy is skipped or fails.
+    if !copied {
+        match git_env(dir, &["read-tree", "--empty"], &env) {
+            Ok((0, _)) => {}
+            _ => {
+                let _ = std::fs::remove_file(&scratch);
+                return Err(NO_TREE.to_string());
+            }
+        }
+    }
     let tree = git_env(dir, &["add", "-A", "--", "."], &env).and_then(|(code, _)| {
         if code != 0 {
             return Err(NO_TREE.to_string());

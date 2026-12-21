@@ -588,6 +588,8 @@ export function Devices({
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
+  const shareMutRef = useRef(0);
+  const shareInFlightRef = useRef(false);
   const mountedRef = useRef(false);
 
   const readDevices = useCallback(() => {
@@ -671,15 +673,20 @@ export function Devices({
   }
 
   async function shareStep(step: () => Promise<Share>) {
-    const gen = ++shareGenRef.current;
+    ++shareGenRef.current;
+    const mut = ++shareMutRef.current;
+    shareInFlightRef.current = true;
     setBusy(true);
     try {
       const next = await step();
-      if (mountedRef.current && gen === shareGenRef.current) setShare(next);
+      if (mountedRef.current && mut === shareMutRef.current) setShare(next);
     } catch (err) {
-      if (mountedRef.current && gen === shareGenRef.current) fail(err);
+      if (mountedRef.current && mut === shareMutRef.current) fail(err);
     } finally {
-      if (mountedRef.current && gen === shareGenRef.current) setBusy(false);
+      if (mountedRef.current && mut === shareMutRef.current) {
+        shareInFlightRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -885,10 +892,16 @@ export function Devices({
         <RemoteFleetCard
           onChanged={() => {
             setScanKey((k) => k + 1);
-            const gen = ++shareGenRef.current;
+            const gen = shareGenRef.current;
             void getShare().then(
               (next) => {
-                if (mountedRef.current && gen === shareGenRef.current) setShare(next);
+                if (
+                  mountedRef.current &&
+                  gen === shareGenRef.current &&
+                  !shareInFlightRef.current
+                ) {
+                  setShare(next);
+                }
               },
               () => {},
             );

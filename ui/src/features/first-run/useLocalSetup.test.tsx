@@ -291,4 +291,36 @@ describe("useLocalSetup", () => {
     });
     expect(result.current.phase).toEqual({ kind: "stopped" });
   });
+
+  it("dismissing an in-progress setup still pauses downloads", async () => {
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() =>
+      expect(api.startLocalEngineDownload).toHaveBeenCalled(),
+    );
+    api.pauseModelDownloads.mockClear();
+    api.cancelLocalEngineDownload.mockClear();
+    act(() => result.current.dismiss());
+    expect(result.current.phase).toEqual({ kind: "idle" });
+    expect(api.cancelLocalEngineDownload).toHaveBeenCalled();
+    expect(api.pauseModelDownloads).toHaveBeenCalled();
+  });
+
+  it("dismissing the ready note does not pause a later model download", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...view("ready"),
+      status: { state: "Ready" },
+    });
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() =>
+      expect(result.current.phase).toEqual({ kind: "ready" }),
+    );
+    api.pauseModelDownloads.mockClear();
+    api.cancelLocalEngineDownload.mockClear();
+    act(() => result.current.dismiss());
+    expect(result.current.phase).toEqual({ kind: "idle" });
+    expect(api.pauseModelDownloads).not.toHaveBeenCalled();
+    expect(api.cancelLocalEngineDownload).not.toHaveBeenCalled();
+  });
 });

@@ -298,13 +298,14 @@ export function useLocalSetup({
   }, [run]);
 
   const dismiss = useCallback(() => {
+    const haltSetup = running.current || retryTimer.current !== undefined;
     dismissed.current = true;
     stopRequested.current = true;
     resumeQueued.current = false;
     window.clearTimeout(retryTimer.current);
     clearSaved();
     setPhase({ kind: "idle" });
-    halt();
+    if (haltSetup) halt();
     wake();
   }, [wake]);
 
