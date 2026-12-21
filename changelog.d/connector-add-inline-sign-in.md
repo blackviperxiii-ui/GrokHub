@@ -1,0 +1,1 @@
+- Connectors: after you add a browser sign-in connector from the Add sheet, a Sign in button shows on its catalog card until it is signed in, so you can finish setup without leaving the sheet.
