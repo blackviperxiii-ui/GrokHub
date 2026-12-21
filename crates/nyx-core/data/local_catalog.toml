@@ -605,6 +605,7 @@ quant = "Q4_K"
 license = "Apache-2.0"
 kind = "chat"
 use_case = "general-chat"
+uncensored = true
 abliterated = { by = "huihui-ai", method = "abliteration" }
 badges = ["tools"]
 skills = { quality = 42, chat = 48, code = 38, reason = 40, write = 48, long = 34, adult = 48 }

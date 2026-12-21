@@ -1273,6 +1273,7 @@ mod tests {
             "qwen4-35b-a3b-uncensored-q4_k_m",
         ];
         const DEDICATED: &[&str] = &[
+            "gemma-4-e2b-it-abliterated-q4_k",
             "gemma-4-e4b-it-abliterated-q4_k",
             "nous-hermes4-14b-abliterated-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
@@ -1292,9 +1293,6 @@ mod tests {
             assert!(m.abliterated.is_some(), "{id}");
             assert!(file_is_uncensored(m.file), "{id}");
         }
-        // E2B stays the gaming-safe abliterated fallback, not a dedicated tag.
-        let e2b = model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
-        assert!(!e2b.uncensored);
         for id in DEDICATED {
             let m = model_by_id(id).unwrap();
             assert!(
