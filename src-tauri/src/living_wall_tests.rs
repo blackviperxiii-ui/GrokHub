@@ -82,6 +82,7 @@ fn painter<'a>(
             path_a: a.display().to_string(),
             path_b: b.display().to_string(),
             tall: seed.tall,
+            saved: false,
         })
     }
 }
@@ -99,14 +100,17 @@ fn seed_wall(config: &Path, last_ms: u64, gifs: Vec<WallGif>) {
 fn cover(i: u64, wall: &Path) -> WallGif {
     let a = wall.join(format!("gen-{i}_a.png"));
     std::fs::write(&a, b"old").unwrap();
+    // A cover is titled after a seed; any other title reads as a saved row.
+    let seed = &WALL_SEEDS[i as usize % WALL_SEEDS.len()];
     WallGif {
         id: format!("gen-{i}"),
-        title: format!("Old {i}"),
+        title: seed.title.into(),
         prompt: "old".into(),
         created_ms: i,
         path_a: a.display().to_string(),
         path_b: a.display().to_string(),
         tall: false,
+        saved: false,
     }
 }
 

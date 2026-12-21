@@ -1913,6 +1913,8 @@ mod tests {
             assert!(web_command(name), "{name}");
         }
         for name in [
+            // Creations are the computer's gallery, not one chat's: desktop only.
+            "remove_creation",
             // The game companion's switches and its note dialog: desktop only.
             "companion_note",
             "get_game_companion",

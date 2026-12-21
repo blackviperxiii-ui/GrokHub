@@ -19,6 +19,7 @@ import {
   listChatArtifacts,
   onWallNews,
   openChatArtifact,
+  removeCreation,
   revealChatArtifact,
   saveChatMediaToLibrary,
   type BattlenetGame,
@@ -37,6 +38,7 @@ import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
 import { safeExternalUrl } from "./external";
+import { inShell } from "./transport";
 
 export type LibraryTab =
   | "all"
@@ -297,7 +299,15 @@ function companionTarget(tile: LibraryTile): CompanionTarget {
     : { kind: "battlenet", seed: tile.game.seed };
 }
 
-function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void }) {
+function CreationThumb({
+  tile,
+  onOpen,
+  onRemove,
+}: {
+  tile: ImagineTile;
+  onOpen: () => void;
+  onRemove?: () => void;
+}) {
   const ref = useRef<HTMLButtonElement>(null);
   const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
@@ -335,7 +345,19 @@ function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void
           <span className="imagine-video" aria-hidden="true" />
         )}
       </button>
-      <span className="imagine-caption">{label}</span>
+      <div className="imagine-tile-foot">
+        <span className="imagine-caption">{label}</span>
+        {onRemove && (
+          <button
+            type="button"
+            className="quiet"
+            aria-label={`Remove ${label} from Creations`}
+            onClick={onRemove}
+          >
+            Remove
+          </button>
+        )}
+      </div>
     </li>
   );
 }
@@ -786,6 +808,15 @@ function CreationsGallery({ query }: { query: string }) {
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
   const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
+  const canRemove = inShell() && typeof removeCreation === "function";
+
+  function removeTile(tile: ImagineTile) {
+    removeCreation(tile.id).then(
+      (page) => setTiles(page?.tiles ?? []),
+      (err) =>
+        setOpenError(`Couldn't remove ${tile.title || "that creation"}: ${errorText(err)}`),
+    );
+  }
 
   function openTile(tile: ImagineTile) {
     setOpenError(null);
@@ -894,7 +925,12 @@ function CreationsGallery({ query }: { query: string }) {
         <>
           <ul className="imagine-gallery" aria-label="Creations">
             {shown.map((item) => (
-              <CreationThumb key={item.id} tile={item} onOpen={() => openTile(item)} />
+              <CreationThumb
+                key={item.id}
+                tile={item}
+                onOpen={() => openTile(item)}
+                onRemove={canRemove ? () => removeTile(item) : undefined}
+              />
             ))}
           </ul>
           <GalleryMore
