@@ -1,0 +1,1 @@
+- Findings Run selected and Do all send the chosen fix prompts as the next chat turn.

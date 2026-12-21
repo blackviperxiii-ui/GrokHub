@@ -261,7 +261,7 @@ export type ChatEvent =
         toolResult: unknown;
       };
     }
-  /** A report_findings card: one toggle per fix; Run selected fills the composer. */
+  /** A report_findings card: one toggle per fix; Run selected sends the chosen prompts. */
   | {
       kind: "findings";
       items: { severity: string; text: string }[];
@@ -510,8 +510,8 @@ export interface ReactionEntry {
 
 /** Sends one message. With no `mode` the app reads the message and picks:
  * a big multi-step job plans first, anything else is answered. `untyped`:
- * texts the window put in its box for the app, a card or a model (a fix
- * button's prompt, a Pulse card's offer), which the person didn't type, so
+ * texts the window put in for the app, a card or a model (a findings
+ * fix prompt, a Pulse card's offer), which the person didn't type, so
  * their `@` references stay text. */
 export function sendChat(
   conversationId: string,

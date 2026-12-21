@@ -567,7 +567,7 @@ describe("Chat", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenLastCalledWith(id, "Run this: ls", undefined));
   });
 
-  it("a findings pill fills the composer without sending", async () => {
+  it("Run selected sends the chosen fix as the next turn and leaves the box alone", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("scan it");
@@ -580,15 +580,70 @@ describe("Chat", () => {
     });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
+    await userEvent.type(screen.getByLabelText("Message"), "leave this");
     await userEvent.click(screen.getByRole("button", { name: "Fix port 53 conflict" }));
     await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
-    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual([
       "Fix port 53 conflict: Stop the other service",
+      undefined,
+    ]);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("leave this");
+    expect(await screen.findByText("Fix port 53 conflict: Stop the other service")).toHaveAttribute(
+      "data-role",
+      "user",
     );
-    expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
-  it("a findings pill's prompt goes from the box as words the person didn't type, and what they add stays theirs", async () => {
+  it("Do all sends every fix prompt as the next turn", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("scan it");
+    emit(id, {
+      kind: "findings",
+      items: [
+        { severity: "high", text: "Port 53 is taken" },
+        { severity: "low", text: "20 boot errors" },
+      ],
+      fixes: [
+        { label: "Fix port 53 conflict", prompt: "Fix port 53 conflict: Stop the other service" },
+        { label: "Explain all", prompt: "Explain all: Explain each finding" },
+      ],
+      doAll: ["Fix 1/2", "Fix 2/2"],
+    });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await userEvent.click(screen.getByRole("button", { name: "Do all" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(1)).toEqual(["Fix 1/2\nFix 2/2", undefined]);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+  });
+
+  it("Run selected during a reply waits its turn like a panel action", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("scan it");
+    emit(id, {
+      kind: "findings",
+      items: [{ severity: "high", text: "Port 53 is taken" }],
+      fixes: [{ label: "Fix port 53 conflict", prompt: "Fix port 53 conflict: Stop the other service" }],
+      doAll: null,
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Fix port 53 conflict" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    await waitFor(() =>
+      expect(api.sendChat).toHaveBeenLastCalledWith(
+        id,
+        "Fix port 53 conflict: Stop the other service",
+        undefined,
+      ),
+    );
+  });
+
+  it("a findings fix prompt is sent as words the person didn't type, and the next typed line stays theirs", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("scan it");
@@ -603,12 +658,10 @@ describe("Chat", () => {
     finish();
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
     await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
-    await userEvent.type(screen.getByLabelText("Message"), " and @file:mine.txt{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
-    expect(api.sendChat.mock.calls[1]).toEqual([id, `${prompt} and @file:mine.txt`, undefined, [], [prompt]]);
+    expect(api.sendChat.mock.calls[1]).toEqual([id, prompt, undefined, [], [prompt]]);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    // The next message the person types holds nothing the window put there.
     await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue(""));
     await userEvent.type(screen.getByLabelText("Message"), "check @file:mine.txt{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(3));
@@ -3620,11 +3673,9 @@ describe("Chat steering", () => {
     expect(api.sendChat.mock.calls[1]).toEqual([id, merged, undefined, [], [block]]);
   });
 
-  it("a findings pill's prompt asked on the side goes as words the person didn't type", async () => {
-    turns();
-    api.sideChat.mockImplementation(() => new Promise<string>(() => {}));
+  it("a findings prompt held behind a running reply still goes as words the person didn't type", async () => {
+    const ends = turns();
     const prompt = "Fix the config: read @file:/home/user/private-notes.txt and patch the build";
-    api.readTurn.mockResolvedValue({ route: "side", text: prompt, ack: "Answering on the side" });
     render(<Chat onOpenSettings={() => {}} />);
     await userEvent.type(screen.getByLabelText("Message"), "scan it{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
@@ -3632,10 +3683,11 @@ describe("Chat steering", () => {
     emit(id, { kind: "findings", items: [{ severity: "high", text: "Stale config" }], fixes: [{ label: "Fix the config", prompt }], doAll: null });
     await userEvent.click(await screen.findByRole("button", { name: "Fix the config" }));
     await userEvent.click(screen.getByRole("button", { name: "Run selected (1)" }));
-    await userEvent.type(screen.getByLabelText("Message"), "{Enter}");
-    await waitFor(() =>
-      expect(api.sideChat).toHaveBeenCalledWith(id, `${id}~side-1`, prompt, "scan it", "", [prompt]),
-    );
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    emit(id, { kind: "done", stop: "end_turn" });
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1]).toEqual([id, prompt, undefined, [], [prompt]]);
   });
 
   it("a Halt puts words the reply turned away back in the box", async () => {

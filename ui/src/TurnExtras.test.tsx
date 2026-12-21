@@ -135,7 +135,7 @@ describe("FindingsCard", () => {
     expect(onFix).not.toHaveBeenCalled();
   });
 
-  it("toggles several chips and runs the selected prompts in card order", async () => {
+  it("toggles several chips and hands the selected prompts to onFix in card order", async () => {
     const onFix = vi.fn();
     render(<FindingsCard event={FINDINGS} onFix={onFix} />);
     await userEvent.click(screen.getByRole("button", { name: "Explain all" }));
@@ -151,7 +151,7 @@ describe("FindingsCard", () => {
     );
   });
 
-  it("offers Do all from the event batch or every fix, and Dismiss sets the card aside", async () => {
+  it("hands Do all from the event batch or every fix to onFix, and Dismiss sets the card aside", async () => {
     const onFix = vi.fn();
     const { unmount } = render(
       <FindingsCard event={{ ...FINDINGS, doAll: ["Fix 1/2", "Fix 2/2"] }} onFix={onFix} />,

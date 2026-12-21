@@ -5,16 +5,16 @@ type FindingsEvent = Extract<ChatEvent, { kind: "findings" }>;
 type RecapEvent = Extract<ChatEvent, { kind: "recap" }>;
 
 /** A `report_findings` card (Order 733): what the run found, with a
- * toggle per fix. Run selected puts the chosen prompts in the composer
- * in card order. Do all uses `event.doAll` when that batch exists,
- * otherwise every fix prompt. Nothing runs until the composer is sent,
- * so approvals still apply. Dismiss sets the card aside. */
+ * toggle per fix. Run selected sends the chosen prompts as the next
+ * chat turn in card order. Do all uses `event.doAll` when that batch
+ * exists, otherwise every fix prompt. Tool-call approvals still apply
+ * during the run. Dismiss sets the card aside. */
 export function FindingsCard({
   event,
   onFix,
 }: {
   event: FindingsEvent;
-  /** Puts a fix's prompt in the composer. */
+  /** Sends the chosen fix prompts as the next chat turn. */
   onFix: (text: string) => void;
 }) {
   const [dismissed, setDismissed] = useState(false);
