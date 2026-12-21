@@ -37,7 +37,15 @@ pub fn suggested(config_dir: &Path) -> Vec<SuggestedTile> {
         let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
         load_suggestions(config_dir).autos
     };
-    merge_suggested_autos(&learned, &running)
+    let base = merge_suggested_autos(&learned, &running);
+    let store = nyx_core::anticipation::load(config_dir);
+    let routines = nyx_core::anticipation::routine_tiles(&store);
+    let running_seeds: Vec<String> = running
+        .iter()
+        .map(|a| a.instructions.clone())
+        .chain(running.iter().map(|a| a.name.clone()))
+        .collect();
+    nyx_core::anticipation::merge_routine_tiles(&routines, base, &running_seeds)
 }
 
 /// Take a learned tile with this seed off the list. The job is what
