@@ -8,6 +8,8 @@ import {
   awaitReview,
   chatActionOf,
   failingTests,
+  fixFailingTestsAsk,
+  fixReviewBlockersAsk,
   NO_TEST_COMMAND,
   REVIEW_POLL_MS,
   REVIEW_STOPPED,
@@ -108,6 +110,25 @@ describe("failingTests", () => {
       "tests/test_app.py::test_greets",
       "TestGreets",
     ]);
+  });
+});
+
+describe("fix prompts", () => {
+  it("names the failed tests and the command that exited", () => {
+    expect(fixFailingTestsAsk("cargo test", ["app::greets"], 101)).toBe(
+      "Fix the failing tests. Failing: app::greets. cargo test exited 101.",
+    );
+    expect(fixFailingTestsAsk("npm test", [], 1)).toBe("Fix the failing tests. npm test exited 1.");
+  });
+
+  it("names the review blockers", () => {
+    expect(
+      fixReviewBlockersAsk([
+        { severity: "high", text: "The greeting is wrong." },
+        { severity: "low", text: "A note." },
+      ]),
+    ).toBe("Fix the review blockers. The greeting is wrong.");
+    expect(fixReviewBlockersAsk([{ severity: "medium", text: "Maybe later." }])).toBe("Fix the review blockers.");
   });
 });
 
@@ -216,6 +237,70 @@ describe("Test", () => {
     expect(await screen.findByText("All tests passed.")).toBeInTheDocument();
     expect(appApi.codeTestPlan).toHaveBeenCalledTimes(2);
   });
+
+  it("sends a fix prompt when tests failed and hides it when they passed", async () => {
+    vi.mocked(appApi.codeTestPlan).mockResolvedValue({ command: "cargo test", remembered: null });
+    vi.mocked(appApi.codeTestRun).mockResolvedValue({
+      command: "cargo test",
+      exit: 101,
+      output: "test app::greets ... FAILED\n",
+      cut: false,
+      changedFiles: false,
+    });
+    const onSend = vi.fn();
+    const { rerender } = render(<ChatActionCard item={card("test")} onSend={onSend} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Fix failing tests" }));
+    expect(onSend).toHaveBeenCalledWith("Fix the failing tests. Failing: app::greets. cargo test exited 101.");
+
+    vi.mocked(appApi.codeTestRun).mockResolvedValue({
+      command: "cargo test",
+      exit: 0,
+      output: "",
+      cut: false,
+      changedFiles: false,
+    });
+    rerender(<ChatActionCard item={card("test")} onSend={onSend} />);
+    expect(await screen.findByText("All tests passed.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Fix failing tests" })).toBeNull();
+  });
+
+  it("disables Fix failing tests while a turn runs", async () => {
+    vi.mocked(appApi.codeTestPlan).mockResolvedValue({ command: "cargo test", remembered: null });
+    vi.mocked(appApi.codeTestRun).mockResolvedValue({
+      command: "cargo test",
+      exit: 101,
+      output: "test app::greets ... FAILED\n",
+      cut: false,
+      changedFiles: false,
+    });
+    render(<ChatActionCard item={card("test")} busy onSend={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Fix failing tests" })).toBeDisabled();
+  });
+
+  it("runs the tests again on the same card", async () => {
+    vi.mocked(appApi.codeTestPlan).mockResolvedValue({ command: "cargo test", remembered: null });
+    vi.mocked(appApi.codeTestRun)
+      .mockResolvedValueOnce({
+        command: "cargo test",
+        exit: 101,
+        output: "test app::greets ... FAILED\n",
+        cut: false,
+        changedFiles: false,
+      })
+      .mockResolvedValueOnce({
+        command: "cargo test",
+        exit: 0,
+        output: "",
+        cut: false,
+        changedFiles: false,
+      });
+    render(<ChatActionCard item={card("test")} />);
+    expect(await screen.findByText("Tests failed (exit code 101).")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Run again" }));
+    expect(await screen.findByText("All tests passed.")).toBeInTheDocument();
+    expect(screen.getAllByRole("group", { name: "Test" })).toHaveLength(1);
+    expect(appApi.codeTestRun).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("Review", () => {
@@ -300,6 +385,27 @@ describe("Review", () => {
     expect(screen.getByText("Blocker")).toBeInTheDocument();
     expect(screen.getByText(/The greeting is wrong\./)).toBeInTheDocument();
   });
+
+  it("sends a fix prompt when the review has blockers and hides it otherwise", async () => {
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue({ review: REVIEW }));
+    const onSend = vi.fn();
+    const { rerender } = render(<ChatActionCard item={card("review", 1000)} onSend={onSend} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Fix blockers" }));
+    expect(onSend).toHaveBeenCalledWith("Fix the review blockers. The greeting is wrong.");
+
+    vi.mocked(appApi.getQueue).mockResolvedValue(
+      queue({ review: { findings: [], blockers: 0, atMs: 2000, planGiven: false, tree: "t1" } }),
+    );
+    rerender(<ChatActionCard item={card("review", 1000)} onSend={onSend} />);
+    expect(await screen.findByText("The review found nothing to fix.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Fix blockers" })).toBeNull();
+  });
+
+  it("disables Fix blockers while a turn runs", async () => {
+    vi.mocked(appApi.getQueue).mockResolvedValue(queue({ review: REVIEW }));
+    render(<ChatActionCard item={card("review", 1000)} busy onSend={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Fix blockers" })).toBeDisabled();
+  });
 });
 
 describe("Ship", () => {
@@ -359,5 +465,17 @@ describe("Ship", () => {
       expect(appApi.codeShipRun).toHaveBeenCalledWith("push", "git push origin abcdef0123:refs/heads/work/one", CHAT),
     );
     expect(await screen.findByText("Pushed work/one.")).toBeInTheDocument();
+  });
+
+  it("checks the ship status again on the same card", async () => {
+    vi.mocked(appApi.shipStatus)
+      .mockResolvedValueOnce(shipBase)
+      .mockResolvedValueOnce({ ...shipBase, commit: null });
+    render(<ChatActionCard item={card("ship")} />);
+    expect(await screen.findByRole("button", { name: "Commit" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByText("Nothing to commit.")).toBeInTheDocument();
+    expect(screen.getAllByRole("group", { name: "Ship" })).toHaveLength(1);
+    expect(appApi.shipStatus).toHaveBeenCalledTimes(2);
   });
 });
