@@ -1,0 +1,1 @@
+- Skills: Store and Library pack cards list what's included, and Store Remove asks once before uninstalling.
