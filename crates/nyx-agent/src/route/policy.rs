@@ -861,5 +861,13 @@ mod tests {
                 "anthropic/claude-sonnet-5-3".to_string(),
             ]
         );
+        // Claude 5.6 heads its family's chain.
+        assert_eq!(
+            fallback_chain(
+                "anthropic/claude-opus-5-6",
+                &["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-6"]
+            ),
+            vec!["anthropic/claude-opus-5-5".to_string()]
+        );
     }
 }

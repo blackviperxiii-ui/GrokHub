@@ -103,6 +103,9 @@ pub struct Profile {
     /// Reference only: efforts are applied from a provider's own listing.
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
+    /// Whether a request may turn thinking off. `false`: adaptive thinking
+    /// is always on, and a request that disables it is an API error.
+    pub thinking_off: Option<bool>,
     /// Training data cutoff, `YYYY-MM`.
     pub cutoff: Option<String>,
     pub trains: Option<bool>,
@@ -494,6 +497,7 @@ impl Profile {
             reasoning,
             efforts,
             default_effort,
+            thinking_off,
             cutoff,
             trains,
             retains,
@@ -551,6 +555,7 @@ impl Profile {
             reasoning,
             efforts,
             default_effort,
+            thinking_off,
             cutoff,
             trains,
             retains,
@@ -660,6 +665,7 @@ mod tests {
         "reasoning",
         "efforts",
         "default_effort",
+        "thinking_off",
         "cutoff",
         "trains",
         "retains",
@@ -806,6 +812,31 @@ mod tests {
                 assert_eq!((p.prompt, p.completion), (Some(0), Some(0)), "{}", p.key);
             }
         }
+    }
+
+    #[test]
+    fn claude_5_6_rows_carry_the_card_figures_and_the_api_guards() {
+        // (key, $/1M in, $/1M out, tier) from the Command Center card.
+        for (id, key, prompt, completion, tier) in [
+            ("anthropic/claude-opus-5-6", "claude-opus-5.6", 40_000, 200_000, "frontier"),
+            ("claude-sonnet-5-6", "claude-sonnet-5.6", 20_000, 100_000, "flagship"),
+        ] {
+            let p = get(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(p.key, key);
+            assert_eq!((p.prompt, p.completion), (Some(prompt), Some(completion)), "{id}");
+            assert_eq!(
+                (p.context, p.max_output, p.cutoff.as_deref()),
+                (Some(1_000_000), Some(128_000), Some("2026-10")),
+                "{id}"
+            );
+            assert_eq!(p.tier.as_deref(), Some(tier), "{id}");
+            // (a) thinking can't be turned off; (c) no strict schema
+            // match, pinned over a listing that claims one.
+            assert_eq!((p.thinking_off, p.structured), (Some(false), Some(false)), "{id}");
+            assert!(p.pins("structured"), "{id}");
+        }
+        assert_eq!(get("claude-opus-5-5").unwrap().thinking_off, None);
+        assert_eq!(get("claude-fable-5-2").unwrap().thinking_off, Some(false));
     }
 
     #[test]
