@@ -297,11 +297,84 @@ output = ["text"]
 tools = true
 reasoning = true
 default_effort = "high"
+thinking_off = false
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Adaptive thinking is always on."
+
+[[model]]
+key = "claude-opus-5.6"
+name = "Claude Opus 5.6"
+provider = "anthropic"
+mirror = "anthropic/claude-opus-5.6"
+aliases = ["claude-opus-5-6"]
+tier = "frontier"
+intelligence = 60
+roles = ["hardest", "escalation", "never_default"]
+caps = { chat = 96, code = 99, tools = 96, reasoning = 99, long_context = 100, vision = 95 }
+best_for = ["hardest", "reasoning", "hard_code"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 12
+tool_reliability = 96
+why = "Escalation-only Claude; never default."
+prompt = 40_000
+cached = 2_000
+cache_write = 50_000
+completion = 200_000
+context = 1_000_000
+max_output = 128_000
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = false
+reasoning = true
+default_effort = "medium"
+thinking_off = false
+cutoff = "2026-10"
+source = "platform.claude.com (models, pricing)"
+verified = "2026-12-21"
+estimate = ["intelligence", "caps", "cached", "cache_write", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+pin = ["structured"]
+note = "Adaptive thinking is always on; Low effort for low latency. Structured outputs are not a strict schema match. Fast mode ($8/$40) coming soon on Claude Platform."
+
+[[model]]
+key = "claude-sonnet-5.6"
+name = "Claude Sonnet 5.6"
+provider = "anthropic"
+mirror = "anthropic/claude-sonnet-5.6"
+aliases = ["claude-sonnet-5-6"]
+tier = "flagship"
+intelligence = 55
+roles = ["hard_code", "long"]
+caps = { chat = 95, code = 98, tools = 95, reasoning = 95, long_context = 100, vision = 95 }
+best_for = ["code", "long_context", "tools", "design", "plan", "reasoning"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 96
+why = "Strong coding/long workhorse; skip for tiny chat."
+prompt = 20_000
+cached = 1_000
+cache_write = 25_000
+completion = 100_000
+context = 1_000_000
+max_output = 128_000
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = false
+reasoning = true
+default_effort = "high"
+thinking_off = false
+cutoff = "2026-10"
+source = "platform.claude.com (models, pricing)"
+verified = "2026-12-21"
+estimate = ["intelligence", "caps", "cached", "cache_write", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+pin = ["structured"]
+note = "Adaptive thinking is always on; Low effort for low latency. Structured outputs are not a strict schema match."
 
 [[model]]
 key = "claude-opus-5.5"
