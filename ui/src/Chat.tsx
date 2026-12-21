@@ -1356,7 +1356,7 @@ function LogItem({
   highlighted?: boolean;
   speaking?: boolean;
   busy: boolean;
-  /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
+  /** Thoughts start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
   /** Collapse or Expand on this item's thought. */
   onFold: (fold: Fold) => void;
@@ -1981,9 +1981,6 @@ function ChatInner({
   const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
   const needsYou = collectNeedsYou(items);
-  /** The chat whose thoughts were collapsed: its new thoughts start folded.
-   * Another chat starts open again; nothing of this is saved. */
-  const [foldedChat, setFoldedChat] = useState<string | null>(null);
   /** Fold for each "Used N tools" group, keyed by the first tool id (or a
    * saved summary key). Default collapsed; a hand choice wins until remount. */
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
@@ -3115,12 +3112,8 @@ function ChatInner({
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
   const hidden = useMemo(() => hiddenRows(items, density), [items, density]);
-  // Code's agent window (embedded) starts thoughts collapsed so a finished
-  // run shows the Thought row, not thought text as a chat message.
-  const thoughtsFolded = startsCollapsed(
-    Boolean(settings?.alwaysCollapseThoughts) || embedded,
-    foldedChat === conversationId,
-  );
+  // Thoughts start collapsed in every chat, matching Used N tools.
+  const thoughtsFolded = startsCollapsed();
   const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
   const showThinking = settings?.showThinking !== false;
   const {
@@ -4350,11 +4343,9 @@ function ChatInner({
     }
   }
 
-  /** Collapse folds every thought in this chat and keeps new ones folded;
-   * Expand opens only this one. */
+  /** Collapse folds every thought in this chat; Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
     if (fold === "minimized") {
-      setFoldedChat(conversationId);
       setItems(collapseAll);
     } else {
       setItems((now) => expandOne(now, at));

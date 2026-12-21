@@ -1750,7 +1750,7 @@ span.profile-avatar {
   display: inline-block;
   width: 6px;
   height: 6px;
-  margin-left: 6px;
+  margin-left: 8px;
   border-radius: 50%;
   background: var(--muted);
   vertical-align: middle;
@@ -6950,33 +6950,30 @@ button.primary:not(.quick-chip) {
   box-shadow: var(--ring);
 }
 
-/* The model's thinking above its reply: quieter than the reply, with a rule
-   on the left. Folded, it is one "Thought" row with Expand. */
+/* The model's thinking above its reply: muted internal text, never a chat
+   bubble. Folded, it is one indented "Thought" line with Expand. Expanded,
+   a thin quiet left rule marks the trace. */
 .thought {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
   max-width: min(80%, clamp(60ch, 70cqi, 90ch));
-  padding: 4px 12px;
-  border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
+  padding: 0 0 0 12px;
+  border: none;
+  border-left: 2px solid color-mix(in srgb, var(--muted) 45%, transparent);
+  border-radius: 0;
+  background: none;
   color: var(--muted);
-  font-size: var(--font-body);
-  line-height: var(--lh-body);
-  transition:
-    border-color var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .thought:hover {
-    border-left-color: var(--muted);
-  }
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  box-shadow: none;
 }
 
 .thought.minimized {
   display: flex;
   align-items: center;
   gap: 8px;
+  border-left: none;
 }
 
 .thought-head {
@@ -6986,7 +6983,13 @@ button.primary:not(.quick-chip) {
 }
 
 .thought-label {
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.thought-body,
+.thought-body * {
+  color: var(--muted);
 }
 
 .thought-body {
@@ -13598,13 +13601,9 @@ fieldset.channel label {
 }
 
 .thought {
-  border-left-color: color-mix(in srgb, var(--red-dim) 65%, var(--border));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .thought:hover {
-    border-left-color: var(--red);
-  }
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
 }
 
 .card.turn-extra {

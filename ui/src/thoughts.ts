@@ -1,8 +1,8 @@
 // How the model's thinking folds in a chat, as the cabin drew it
-// (nyx_core::chat_view). A thought starts open unless a stored legacy
-// alwaysCollapseThoughts value (no Settings toggle any more) is on or this
-// chat already folded its thoughts. Collapse folds every thought
-// in the chat and keeps new ones folded; Expand opens just the one.
+// (nyx_core::chat_view). A thought starts folded in every chat, the same
+// way a Used N tools row does. Expand opens just the one; Collapse folds
+// every thought in the chat. The legacy alwaysCollapseThoughts value is
+// ignored: it no longer decides the start.
 import type { Item } from "./Chat";
 
 /** A thought's fold, once the person chose one. No fold follows the chat's start. */
@@ -15,12 +15,12 @@ export const THOUGHT_ROW_LABEL = "Thought";
 export const COLLAPSE = "Collapse";
 export const EXPAND = "Expand";
 
-/** Thoughts start folded when the legacy stored value is on or this chat folded them. */
-export function startsCollapsed(always: boolean, chatFolded: boolean): boolean {
-  return always || chatFolded;
+/** Thoughts start folded in every chat. */
+export function startsCollapsed(): boolean {
+  return true;
 }
 
-/** A fold chosen by hand wins; otherwise the chat's start decides. */
+/** A fold chosen by hand wins; otherwise thoughts start collapsed. */
 export function foldOf(stored: Fold | undefined, startCollapsed: boolean): Fold {
   return stored ?? (startCollapsed ? "minimized" : "expanded");
 }

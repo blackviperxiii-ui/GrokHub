@@ -52,12 +52,14 @@ function isDone(status: string): boolean {
 const ZEN_HIDDEN = new Set(["thought", "tool", "tools", "modelLine"]);
 
 /** Indexes of the rows the log should not draw in `mode`. A running or
- * failed tool call is kept by Hide successful; the rest hide every call. */
+ * failed tool call is kept by Hide successful; Hide all hides every call
+ * and every thought; Zen hides those plus intermediate replies. */
 export function hiddenRows(items: readonly Row[], mode: ActivityDensity): Set<number> {
   const hidden = new Set<number>();
   if (mode === "all") return hidden;
   items.forEach((item, i) => {
     if (item.kind === "tools") hidden.add(i);
+    else if (item.kind === "thought" && mode === "hide-all") hidden.add(i);
     else if (item.kind === "tool" && (mode !== "hide-successful" || isDone(item.status ?? ""))) hidden.add(i);
   });
   if (mode !== "zen") return hidden;

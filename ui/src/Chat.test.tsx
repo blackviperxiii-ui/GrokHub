@@ -979,9 +979,9 @@ describe("Chat", () => {
     const scroll = vi.fn();
     Element.prototype.scrollIntoView = scroll;
     try {
-      await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
       await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-      expect(screen.getByText("Need a snapshot.")).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+      expect(screen.getByText("Thought")).toBeVisible();
       expect(scroll).not.toHaveBeenCalled();
     } finally {
       delete (Element.prototype as Partial<Element>).scrollIntoView;
@@ -1062,9 +1062,12 @@ describe("Chat", () => {
     const onId = await startTurn("hey, what's up");
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     emit(onId, { kind: "thought", text: line });
-    expect(screen.getAllByText("Thought process")).toHaveLength(1);
-    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.getAllByText("Thought")).toHaveLength(1);
+    expect(screen.queryByText(line)).toBeNull();
     expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("Thought process")).toBeVisible();
+    expect(screen.getByText(line)).toBeInTheDocument();
     finishOn();
   });
 
@@ -1085,8 +1088,11 @@ describe("Chat", () => {
     expect(bar).toHaveTextContent("3 of 3");
     await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
     expect(bar).toHaveTextContent("2 of 3");
-    expect(document.querySelector('[data-find="current"]')?.textContent).toContain("Write the snapshot.");
-    await userEvent.click(screen.getAllByRole("button", { name: "Collapse" })[1]);
+    const current = document.querySelector('[data-find="current"]') as HTMLElement;
+    expect(current.getAttribute("data-role")).toBe("thought");
+    await userEvent.click(within(current).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("Write the snapshot.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("Write the snapshot.")).toBeNull();
     expect(bar).toHaveTextContent("2 of 3");
   });
@@ -1103,22 +1109,17 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
-    expect(screen.getAllByText("Thought process")).toHaveLength(2);
-    expect(screen.getByText("Need a snapshot.")).toBeVisible();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
-    const [first] = screen.getAllByRole("button", { name: "Collapse" });
-    expect(first).toHaveAttribute("aria-expanded", "true");
-    await userEvent.click(first);
-
+    expect(screen.queryByText("Thought process")).toBeNull();
     expect(screen.queryByText("Need a snapshot.")).toBeNull();
     expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.queryByText("Thought process")).toBeNull();
     expect(screen.getAllByText("Thought")).toHaveLength(2);
+    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
     // Two thought rows + one tools row, all collapsed.
     expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
     const thoughtExpand = screen.getAllByText("Thought")[0].closest('[data-role="thought"]')!
       .querySelector("button")!;
+    expect(thoughtExpand).toHaveAttribute("aria-expanded", "false");
     await userEvent.click(thoughtExpand);
     expect(screen.getByText("Need a snapshot.")).toBeVisible();
     expect(screen.queryByText("Now write.")).toBeNull();
@@ -1130,18 +1131,21 @@ describe("Chat", () => {
     expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
   });
 
-  it("after Collapse a new thought in that chat starts folded, and a fresh chat starts open", async () => {
+  it("a new thought starts folded, including in a fresh chat", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("first");
     emit(id, { kind: "thought", text: "Plan one." });
-    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    expect(screen.queryByText("Plan one.")).toBeNull();
+    expect(screen.getByText("Thought")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
     emit(id, { kind: "thought", text: "Plan two." });
+    expect(screen.getByText("Plan one.")).toBeVisible();
     expect(screen.queryByText("Plan two.")).toBeNull();
-    // Two thoughts + one tools row.
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
+    // One open thought, one folded thought, and one tools row.
+    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
@@ -1152,12 +1156,13 @@ describe("Chat", () => {
     const next = await startTurn("second");
     expect(next).not.toBe(id);
     emit(next, { kind: "thought", text: "Plan three." });
-    expect(screen.getByText("Plan three.")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Collapse" })).toBeVisible();
+    expect(screen.queryByText("Plan three.")).toBeNull();
+    expect(screen.getByText("Thought")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
   });
 
-  it("with Always collapse on, a thought starts as one Thought row and the reply still shows", async () => {
-    api.getSettings.mockResolvedValue({ ...SETTINGS, alwaysCollapseThoughts: true });
+  it("a thought starts as one Thought row even when the legacy Always collapse value is off", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, alwaysCollapseThoughts: false });
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
@@ -2977,7 +2982,7 @@ describe("Chat history", () => {
     expect(JSON.stringify(items)).not.toContain("Blocked after 5 recovery attempts");
   });
 
-  it("turns a saved thought into a thought above the reply, open or folded as the chat starts", async () => {
+  it("turns a saved thought into a folded thought above the reply", async () => {
     const thought: Transcript = {
       ...SAVED,
       lines: [SAVED.lines[0], SAVED.lines[1], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
@@ -2990,9 +2995,12 @@ describe("Chat history", () => {
     ]);
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
-    const card = (await screen.findByText("Blue suits a small room.")).closest('[data-role="thought"]');
+    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]');
     const reply = screen.getByText("blue").closest('[data-role="assistant"]');
     expect(card && reply && card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText("Blue suits a small room.")).toBeNull();
+    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Expand" }));
+    expect(screen.getByText("Blue suits a small room.")).toBeVisible();
     fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Collapse" }));
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
   });
@@ -3951,12 +3959,15 @@ describe("Chat activity density", () => {
     finish();
   });
 
-  it("Hide all drops every tool card, shows Thinking while the turn runs and clears it at the end", async () => {
+  it("Hide all drops every tool card and thought, shows Thinking while the turn runs and clears it at the end", async () => {
     const { id, finish } = await turnWithTools();
+    emit(id, { kind: "thought", text: "Checking the rest." });
     emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
     await setDensity("hide-all");
     expect(document.querySelector('[data-role="tools"]')).toBeNull();
     expect(document.querySelector(".card.tool")).toBeNull();
+    expect(document.querySelector('[data-role="thought"]')).toBeNull();
+    expect(screen.queryByText("Thought")).toBeNull();
     expect(
       screen.getAllByRole("status").some((el) => (el.textContent || "").includes("Thinking…")),
     ).toBe(true);
