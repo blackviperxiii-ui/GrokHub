@@ -162,8 +162,8 @@ impl SourceSettings {
 /// When the app opens, a check runs if the last one is at least this old.
 pub const OPEN_DEBOUNCE_MS: u64 = 10 * 60 * 1000;
 /// Fast-model calls a day for post summaries. One call covers a whole run, so the
-/// fastest system cadence (90 minutes, 16 runs a day) never runs out.
-pub const SUMMARY_CALLS_PER_DAY: u32 = 16;
+/// fastest system cadence (30 minutes, 48 runs a day) never runs out.
+pub const SUMMARY_CALLS_PER_DAY: u32 = 48;
 /// What a model summary may hold: two or three short sentences.
 pub const MODEL_SUMMARY_CHARS: usize = 300;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -3563,10 +3563,10 @@ mod tests {
 
     #[test]
     fn the_clock_runs_every_interval_and_once_on_open() {
-        let every = 90 * 60_000;
+        let every = 30 * 60_000;
         assert!(check_due(0, NOW, every, false));
-        assert!(!check_due(NOW - 89 * 60_000, NOW, every, false));
-        assert!(check_due(NOW - 90 * 60_000, NOW, every, false));
+        assert!(!check_due(NOW - 29 * 60_000, NOW, every, false));
+        assert!(check_due(NOW - 30 * 60_000, NOW, every, false));
         // Opening the app runs a check unless one ran in the last ten minutes.
         assert!(check_due(NOW - 11 * 60_000, NOW, every, true));
         assert!(!check_due(NOW - 9 * 60_000, NOW, every, true));
@@ -3582,9 +3582,9 @@ mod tests {
         for _ in 0..SUMMARY_CALLS_PER_DAY {
             assert!(cache.take_summary_call(NOW));
         }
-        assert_eq!(cache.calls_today(NOW), 16);
+        assert_eq!(cache.calls_today(NOW), 48);
         assert!(!cache.take_summary_call(NOW));
-        assert_eq!(cache.calls_today(NOW), 16);
+        assert_eq!(cache.calls_today(NOW), 48);
         let tomorrow = NOW + DAY_MS;
         assert_eq!(cache.calls_today(tomorrow), 0);
         assert!(cache.take_summary_call(tomorrow));
