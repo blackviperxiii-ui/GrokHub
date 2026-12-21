@@ -29,6 +29,7 @@ import {
   type LibraryPage,
   type Mission,
 } from "./api";
+import { errorText } from "./errorText";
 import { Lightbox } from "./features/chat/Lightbox";
 import { copyText } from "./features/clipboard/copyText";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
@@ -497,6 +498,25 @@ function OpenErrorBanner({
   );
 }
 
+function LoadErrorBanner({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="library-creations-status">
+      <p className="error" role="alert">
+        {message}
+      </p>
+      <button type="button" className="quiet" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
 function GalleryMore({
   shown,
   total,
@@ -532,6 +552,7 @@ function ArtifactsGallery({
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
 
   useEffect(() => {
@@ -539,16 +560,25 @@ function ArtifactsGallery({
     let live = true;
     listChatArtifacts().then(
       (list) => {
-        if (live) setItems(list);
+        if (live) {
+          setItems(list);
+          setError(null);
+        }
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
       live = false;
     };
-  }, []);
+  }, [loadTry]);
+
+  function retryLoad() {
+    setItems(null);
+    setError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   const visible = filterArtifacts(items ?? [], query);
   const extra = more.query === query ? more.extra : 0;
@@ -565,7 +595,7 @@ function ArtifactsGallery({
     try {
       await step();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -575,11 +605,7 @@ function ArtifactsGallery({
 
   return (
     <div className="library-creations library-artifacts">
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {note && (
         <p className="note" role="status">
@@ -728,6 +754,7 @@ function CreationsGallery({ query }: { query: string }) {
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
   const canRemove = inShell() && typeof removeCreation === "function";
 
@@ -749,16 +776,25 @@ function CreationsGallery({ query }: { query: string }) {
     let live = true;
     getImagine().then(
       (page) => {
-        if (live) setTiles(page?.tiles ?? []);
+        if (live) {
+          setTiles(page?.tiles ?? []);
+          setError(null);
+        }
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
       live = false;
     };
-  }, []);
+  }, [loadTry]);
+
+  function retryLoad() {
+    setTiles(null);
+    setError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   useEffect(() => {
     if (typeof onWallNews !== "function") return;
@@ -820,11 +856,7 @@ function CreationsGallery({ query }: { query: string }) {
           )}
         </div>
       )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {tiles === null && !error && <p className="empty">Loading saved creations…</p>}
       {tiles !== null && tiles.length === 0 && (
@@ -880,20 +912,49 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
   const [picked, setPicked] = useState<LibraryPick | null>(null);
   const [covers, setCovers] = useState<Record<string, string | null>>({});
   const [note, setNote] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadTry, setLoadTry] = useState(0);
   const [busy, setBusy] = useState(false);
   const asked = useRef(new Set<string>());
 
   useEffect(() => {
-    getLibrary().then(setPage, (err) => setNote(String(err)));
+    let live = true;
+    getLibrary().then(
+      (next) => {
+        if (!live) return;
+        setPage(next);
+        setLoadError(null);
+      },
+      (err) => {
+        if (live) setLoadError(errorText(err));
+      },
+    );
     getBattlenet().then(
-      (p) => setBnet(p.games),
-      () => setBnet([]),
+      (p) => {
+        if (live) setBnet(p.games);
+      },
+      () => {
+        if (live) setBnet([]);
+      },
     );
     getMission().then(
-      (p) => setMission(p.mission),
-      () => setMission(null),
+      (p) => {
+        if (live) setMission(p.mission);
+      },
+      () => {
+        if (live) setMission(null);
+      },
     );
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [loadTry]);
+
+  function retryLoad() {
+    setPage(null);
+    setLoadError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   function wantSteam(appId: number, shape: CoverShape) {
     const key = coverKey(appId, shape);
@@ -936,7 +997,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     try {
       setNote(await libraryPlay(g.appId));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -947,7 +1008,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     try {
       setNote(await battlenetPlay(g.product));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -958,7 +1019,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     try {
       setNote(await battlenetOpenFolder(g.product));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -1013,12 +1074,15 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
         <ArtifactsGallery query={query} onOpenChat={onOpenChat} />
       ) : (
         <>
+          {loadError && <LoadErrorBanner message={loadError} onRetry={retryLoad} />}
           {note && (
             <p className="note" role="status">
               {note}
             </p>
           )}
-          {page === null && bnet.length === 0 && !note && <p className="empty">Loading your games…</p>}
+          {page === null && bnet.length === 0 && !note && !loadError && (
+            <p className="empty">Loading your games…</p>
+          )}
           {emptyLibrary && <p className="empty">{emptyLibrary}</p>}
           {emptyFilter && !emptyLibrary && (
             <div className="empty">
