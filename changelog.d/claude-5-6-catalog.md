@@ -1,0 +1,1 @@
+- Nyx Agent knows Claude Opus 5.6 and Sonnet 5.6 (prices, 1M context, 128K output) and routes them through Auto. Their thinking stays on, so a no-reasoning turn goes as Low effort with more room, a thinking summary that arrives whole still shows, and no strict JSON schema is sent to them.

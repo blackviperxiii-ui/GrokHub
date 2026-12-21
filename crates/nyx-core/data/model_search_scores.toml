@@ -68,6 +68,20 @@ verified = "2026-12-17"
 estimate = false
 
 [[model]]
+key = "claude-opus-5.6"
+search = 95
+source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "claude-sonnet-5.6"
+search = 93
+source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
 key = "claude-opus-5.5"
 search = 95
 source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"

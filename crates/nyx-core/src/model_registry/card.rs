@@ -228,6 +228,31 @@ mod tests {
     }
 
     #[test]
+    fn fill_gives_claude_5_6_its_prices_and_beats_a_strict_schema_claim() {
+        for (id, prompt, completion) in [
+            ("anthropic/claude-opus-5-6", 40_000, 200_000),
+            ("anthropic/claude-sonnet-5-6", 20_000, 100_000),
+        ] {
+            let mut meta = ModelMeta::bare(id);
+            // The listing claims structured outputs; the pinned profile wins.
+            meta.structured_output = Some(true);
+            fill(&mut meta, &[SourceKind::Anthropic]);
+            assert_eq!(meta.card.route, Some(Route::Anthropic), "{id}");
+            assert_eq!(
+                (meta.prices.prompt, meta.prices.completion),
+                (Some(prompt), Some(completion)),
+                "{id}"
+            );
+            assert_eq!(
+                (meta.context_length, meta.max_output),
+                (Some(1_000_000), Some(128_000)),
+                "{id}"
+            );
+            assert_eq!(meta.structured_output, Some(false), "{id}");
+        }
+    }
+
+    #[test]
     fn fill_gives_an_anthropic_row_prices_a_window_and_the_anthropic_route() {
         let mut meta = ModelMeta::bare("anthropic/claude-sonnet-5.5");
         fill(&mut meta, &[SourceKind::Anthropic]);
