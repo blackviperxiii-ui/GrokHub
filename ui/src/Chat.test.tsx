@@ -2348,7 +2348,7 @@ describe("Chat", () => {
   });
 
   describe("model badge on the page", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     /** What the page shows: replies and badges, in document order. */
@@ -2512,7 +2512,7 @@ describe("applyEvent", () => {
   });
 
   describe("model badge: the first reply, then only a change of model", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-heretic-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {

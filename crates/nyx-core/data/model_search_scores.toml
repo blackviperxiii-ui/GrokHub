@@ -376,7 +376,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+key = "qwen3-coder-30b-a3b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -397,7 +397,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "devstral-small2-24b-abliterated-q4_k_m"
+key = "devstral-small2-24b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -411,7 +411,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
+key = "mistral-ministral3-14b-reasoning-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"

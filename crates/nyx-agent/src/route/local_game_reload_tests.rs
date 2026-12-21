@@ -50,8 +50,8 @@ const CHAT_MODELS: [&str; 4] = [
     "gemma-4-26b-a4b-it-abliterated-q4_k",
 ];
 const CODE_MODELS: [&str; 3] = [
-    "qwen3-coder-30b-a3b-heretic-q4_k_m",
-    "devstral-small2-24b-abliterated-q4_k_m",
+    "qwen3-coder-30b-a3b-q4_k_m",
+    "devstral-small2-24b-q4_k_m",
     "ibm-granite4.2-3b-heretic-q4_k_m",
 ];
 
@@ -232,7 +232,7 @@ fn a_code_reload_picks_the_lightest_coding_model_that_fits() {
     assert_eq!(
         decide(&plenty),
         Decision::Load {
-            model: path("devstral-small2-24b-abliterated-q4_k_m"),
+            model: path("devstral-small2-24b-q4_k_m"),
             mode: SidecarHolder::Code,
         }
     );

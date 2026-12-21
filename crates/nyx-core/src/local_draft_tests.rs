@@ -776,7 +776,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "qwen3-coder-30b-a3b-heretic-q4_k_m",
+        "qwen3-coder-30b-a3b-q4_k_m",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
@@ -791,7 +791,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("muse-glimmer-1.5-30b-dflash"),
     ),
     (
-        "devstral-small2-24b-abliterated-q4_k_m",
+        "devstral-small2-24b-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
@@ -801,7 +801,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
+        "mistral-ministral3-14b-reasoning-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
@@ -859,7 +859,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
 #[test]
 fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason() {
     let m = |id| local_setup::model_by_id(id).unwrap();
-    let coder = m("qwen3-coder-30b-a3b-heretic-q4_k_m");
+    let coder = m("qwen3-coder-30b-a3b-q4_k_m");
     let qwen3_06 = m("qwen3-0.6b-heretic-drafter-q4_k_m");
     assert_eq!(compatible(coder, qwen3_06), Ok(()));
     assert_eq!(Mismatch::OtherVocab.reason(), "it uses another vocabulary");
@@ -875,7 +875,7 @@ fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason()
     };
     assert_eq!(compatible(&as_chat, tiny_draft), Err(Mismatch::NotSmaller));
     assert_eq!(
-        compatible(m("devstral-small2-24b-abliterated-q4_k_m"), tiny_draft),
+        compatible(m("devstral-small2-24b-q4_k_m"), tiny_draft),
         Ok(())
     );
     // MTP heads only fit the weights they were trained on.

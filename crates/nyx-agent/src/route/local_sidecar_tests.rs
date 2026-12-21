@@ -810,7 +810,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        4
+        6
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -2496,7 +2496,7 @@ fn unified_ladder_selection_and_loading_note_share_one_path() {
 
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
     let standard = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
-    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
+    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-q4_k_m").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let standard_path = nyx_core::model_download::final_path(&models, standard);
     let coding_path = nyx_core::model_download::final_path(&models, coding);
