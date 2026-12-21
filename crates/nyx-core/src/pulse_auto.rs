@@ -724,6 +724,26 @@ mod tests {
     }
 
     #[test]
+    fn muting_an_area_label_blocks_pulse_from_readding_that_pack() {
+        let (mut s, mut st) = fresh();
+        run(&mut s, &mut st, "", &[], &[], "", &[]);
+        assert!(s.subreddits.iter().any(|r| r == "rust"));
+        run(&mut s, &mut st, "", &[], &["Programming"], "", &[]);
+        assert!(!s.subreddits.iter().any(|r| r == "rust"));
+        assert!(!s
+            .feeds
+            .contains(&"https://blog.rust-lang.org/feed.xml".to_string()));
+        run(&mut s, &mut st, "", &[], &["Programming"], "", &[]);
+        assert!(
+            !s.subreddits.iter().any(|r| r == "rust"),
+            "a later pass does not put the muted pack back"
+        );
+        assert!(!s
+            .feeds
+            .contains(&"https://blog.rust-lang.org/feed.xml".to_string()));
+    }
+
+    #[test]
     fn sources_the_person_added_are_never_dropped() {
         let (mut s, mut st) = fresh();
         s.feeds.push("https://example.com/my-feed.xml".into());

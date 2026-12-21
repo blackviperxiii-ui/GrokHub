@@ -311,7 +311,12 @@ describe("Pulse", () => {
     const card = await screen.findByRole("listitem", { name: TITLE });
     await userEvent.click(within(card).getByRole("button", { name: "More" }));
     const items = within(card).getAllByRole("menuitem").map((b) => b.textContent);
-    expect(items).toEqual(["Why I created this", "Not interested"]);
+    expect(items).toEqual([
+      "Why I created this",
+      "Not interested",
+      "Less of this",
+      "Mute this",
+    ]);
     await userEvent.click(within(card).getByRole("menuitem", { name: "Why I created this" }));
     expect(api.pulseWhy).toHaveBeenCalledWith("post-1");
     expect(await within(card).findByRole("note")).toHaveTextContent("You follow Rust.");
@@ -365,6 +370,38 @@ describe("Pulse", () => {
     expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "dislike");
     expect(within(card).queryByRole("group", { name: "Dismiss this post?" })).not.toBeInTheDocument();
     expect(await screen.findByRole("status")).toHaveTextContent("Got it. A few less like that.");
+  });
+
+  it("Less and Mute name the card topic, hide the card, and Undo restores it", async () => {
+    const rust = post({ topic: "Rust" });
+    api.getPulse.mockResolvedValue({ ...PAGE, feed: [rust] });
+    api.pulseAct.mockImplementation(async (_id, act) => {
+      if (act === "less" || act === "mute") return { ...PAGE, feed: [] };
+      return { ...PAGE, feed: [rust] };
+    });
+    render(<Pulse onRun={() => {}} />);
+
+    const card = await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    expect(within(card).getByRole("menuitem", { name: "Less of Rust" })).toBeInTheDocument();
+    expect(within(card).getByRole("menuitem", { name: "Mute Rust" })).toBeInTheDocument();
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Less of Rust" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "less");
+    expect(await screen.findByRole("status")).toHaveTextContent("Got it. Less of that topic.");
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "undoLess");
+    expect(await screen.findByRole("listitem", { name: TITLE })).toBeInTheDocument();
+
+    const restored = await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(within(restored).getByRole("button", { name: "More" }));
+    await userEvent.click(within(restored).getByRole("menuitem", { name: "Mute Rust" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "mute");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Muted. Pulse will stop following that area.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("post-1", "undoMute");
+    expect(await screen.findByRole("listitem", { name: TITLE })).toBeInTheDocument();
   });
 
   it("a plain digest card keeps minimal actions (Like only in the row)", async () => {

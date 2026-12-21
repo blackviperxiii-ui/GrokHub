@@ -788,8 +788,20 @@ pub fn merge_context_topics(
     out
 }
 
-/// Which interest topics this check searches. Keeps the strongest first, then
-/// rotates the remaining slots so weaker interests still get turns.
+/// Area key for a search topic: starter pack, else Pulse category.
+pub fn topic_area(topic: &str) -> String {
+    crate::pulse::topic_area(topic)
+}
+
+fn push_distinct_area(out: &mut Vec<String>, topic: &str) {
+    if out.iter().any(|have| have.eq_ignore_ascii_case(topic)) {
+        return;
+    }
+    out.push(topic.to_string());
+}
+
+/// Which interest topics this check searches. Distinct areas first, then the
+/// strongest remaining topic, then rotation so weaker interests still get turns.
 pub fn topic_queries(topics: &[String], run_index: u64) -> Vec<String> {
     let topics = filter_clean_topics(topics);
     if topics.is_empty() {
@@ -798,17 +810,35 @@ pub fn topic_queries(topics: &[String], run_index: u64) -> Vec<String> {
     if topics.len() <= TOPIC_QUERIES {
         return topics;
     }
-    let mut out = vec![topics[0].clone()];
-    let rest = &topics[1..];
+    let mut out = Vec::new();
+    let mut seen_areas = Vec::new();
+    for topic in &topics {
+        if out.len() >= TOPIC_QUERIES {
+            break;
+        }
+        let area = topic_area(topic);
+        if seen_areas.iter().any(|have| have == &area) {
+            continue;
+        }
+        seen_areas.push(area);
+        push_distinct_area(&mut out, topic);
+    }
+    if out.len() >= TOPIC_QUERIES {
+        return out;
+    }
+    let rest: Vec<&String> = topics
+        .iter()
+        .filter(|topic| !out.iter().any(|have| have.eq_ignore_ascii_case(topic)))
+        .collect();
+    if rest.is_empty() {
+        return out;
+    }
     let start = (run_index as usize) % rest.len();
     for i in 0..rest.len() {
         if out.len() >= TOPIC_QUERIES {
             break;
         }
-        let topic = &rest[(start + i) % rest.len()];
-        if !out.iter().any(|have| have.eq_ignore_ascii_case(topic)) {
-            out.push(topic.clone());
-        }
+        push_distinct_area(&mut out, rest[(start + i) % rest.len()]);
     }
     out
 }
@@ -1021,22 +1051,49 @@ pub fn fresh_requests(
         return Vec::new();
     }
     let mut planned: Vec<String> = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    let push_candidate = |candidates: &mut Vec<String>, raw: &str| {
+        let Some(q) = crate::pulse::clean_pulse_topic(raw) else {
+            return;
+        };
+        if !candidates
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&q))
+        {
+            candidates.push(q);
+        }
+    };
     for topic in topics.iter().take(2) {
-        push_fresh_query(&mut planned, topic);
+        push_candidate(&mut candidates, topic);
     }
     for game in games {
-        push_fresh_query(&mut planned, game);
+        push_candidate(&mut candidates, game);
     }
     if !taste.trim().is_empty() {
         for piece in taste.split(['.', ';', '\n', ',']) {
             let phrase = piece.trim();
             if !phrase.is_empty() {
-                push_fresh_query(&mut planned, phrase);
+                push_candidate(&mut candidates, phrase);
             }
         }
     }
     for topic in topics.iter().skip(2) {
-        push_fresh_query(&mut planned, topic);
+        push_candidate(&mut candidates, topic);
+    }
+    let mut seen_areas = Vec::new();
+    for topic in &candidates {
+        if planned.len() >= TOPIC_QUERIES {
+            break;
+        }
+        let area = topic_area(topic);
+        if seen_areas.iter().any(|have| have == &area) {
+            continue;
+        }
+        seen_areas.push(area);
+        planned.push(topic.clone());
+    }
+    for topic in candidates {
+        push_fresh_query(&mut planned, &topic);
     }
     let since = now_ms.saturating_sub(SEARCH_WINDOW_MS) / 1000;
     planned
@@ -2302,10 +2359,44 @@ pub fn title_similarity(a: &str, b: &str) -> u32 {
     u32::try_from(shared * 100 / union).unwrap_or(0)
 }
 
-/// What posts from a run: best score first, not already posted (by canonical URL),
-/// not the same story as a post already up or picked, at most [`POSTS_PER_RUN`],
-/// and at most [`PER_SOURCE_MAX`] from one `source_name`.
-pub fn pick_new(
+/// Area of a fetched item: because / topic / title pack, else the source's pack,
+/// else the Pulse category.
+pub fn item_area(item: &SourceItem, because: Option<&str>) -> String {
+    let mut text = String::new();
+    if let Some(because) = because {
+        text.push_str(because);
+        text.push(' ');
+    }
+    if let Some(topic) = item.topic.as_deref() {
+        text.push_str(topic);
+        text.push(' ');
+    }
+    text.push_str(&item.title);
+    text.push(' ');
+    text.push_str(&item.summary);
+    if let Some(pack) = crate::pulse_starter::PACKS
+        .iter()
+        .find(|pack| pack.named_in(&text))
+    {
+        return pack.id.to_string();
+    }
+    if let Ok(entry) = canonical_entry(item.kind, &item.url) {
+        if let Some(pack) = crate::pulse_starter::pack_of(item.kind, &entry) {
+            return pack.id.to_string();
+        }
+    }
+    if let Some(sub) = item.source_name.strip_prefix("r/") {
+        if let Some(pack) = crate::pulse_starter::pack_of(SourceKind::Reddit, sub) {
+            return pack.id.to_string();
+        }
+    }
+    crate::pulse::categorize(&text).key().to_string()
+}
+
+/// About 25–30% of a run's [`POSTS_PER_RUN`] slots, for areas not shown lately.
+pub const EXPLORE_SLOTS: usize = 2;
+
+fn eligible_ranked(
     ranked: &[Ranked],
     cache: &SourceCache,
     posted_urls: &[String],
@@ -2317,9 +2408,6 @@ pub fn pick_new(
     let mut per_source: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::new();
     for r in ranked {
-        if out.len() >= POSTS_PER_RUN {
-            break;
-        }
         if seen.contains(&canonical_url(&r.item.url)) {
             continue;
         }
@@ -2338,6 +2426,63 @@ pub fn pick_new(
         titles.push(r.item.title.clone());
         *per_source.entry(name).or_insert(0) += 1;
         out.push(r.clone());
+    }
+    out
+}
+
+/// What posts from a run: mixed across areas, not already posted (by canonical
+/// URL), not the same story as a post already up or picked, at most
+/// [`POSTS_PER_RUN`], and at most [`PER_SOURCE_MAX`] from one `source_name`.
+/// Extra high-score items from one area still fill leftover slots.
+pub fn pick_new(
+    ranked: &[Ranked],
+    cache: &SourceCache,
+    posted_urls: &[String],
+    posted_titles: &[String],
+) -> Vec<Ranked> {
+    pick_new_mixed(ranked, cache, posted_urls, posted_titles, &[], &[])
+}
+
+/// Like [`pick_new`], and keep 1–2 of the five slots for areas missing from
+/// `shown_areas` or listed in `explore_areas` when those items exist.
+pub fn pick_new_mixed(
+    ranked: &[Ranked],
+    cache: &SourceCache,
+    posted_urls: &[String],
+    posted_titles: &[String],
+    shown_areas: &[String],
+    explore_areas: &[String],
+) -> Vec<Ranked> {
+    let eligible = eligible_ranked(ranked, cache, posted_urls, posted_titles);
+    let mixed = crate::pulse::mix_by_area(eligible, |r| item_area(&r.item, r.because.as_deref()));
+    let wants_explore = |r: &Ranked| {
+        let area = item_area(&r.item, r.because.as_deref());
+        (!shown_areas.is_empty() && !shown_areas.iter().any(|a| a == &area))
+            || explore_areas.iter().any(|a| a == &area)
+    };
+    let explore: Vec<Ranked> = mixed.iter().filter(|r| wants_explore(r)).cloned().collect();
+    let reserve = if explore.is_empty() {
+        0
+    } else if explore.len() == 1 {
+        1
+    } else {
+        EXPLORE_SLOTS.min(POSTS_PER_RUN)
+    };
+    let mut out = Vec::new();
+    for r in explore.into_iter().take(reserve) {
+        out.push(r);
+    }
+    for r in mixed {
+        if out.len() >= POSTS_PER_RUN {
+            break;
+        }
+        if out
+            .iter()
+            .any(|have| canonical_url(&have.item.url) == canonical_url(&r.item.url))
+        {
+            continue;
+        }
+        out.push(r);
     }
     out
 }
@@ -3020,14 +3165,14 @@ mod tests {
             vec![
                 format!("https://hn.algolia.com/api/v1/search?query=air%20compressors&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
                 format!("https://hn.algolia.com/api/v1/search?query=Rust&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
-                format!("https://hn.algolia.com/api/v1/search?query=xAI&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
+                format!("https://hn.algolia.com/api/v1/search?query=F1&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
                 "https://www.reddit.com/r/rust/hot.json?limit=15&raw_json=1".to_string(),
                 "https://www.reddit.com/search.json?q=air%20compressors&sort=top&t=week&limit=10&raw_json=1".to_string(),
                 "https://www.reddit.com/search.json?q=Rust&sort=top&t=week&limit=10&raw_json=1".to_string(),
-                "https://www.reddit.com/search.json?q=xAI&sort=top&t=week&limit=10&raw_json=1".to_string(),
+                "https://www.reddit.com/search.json?q=F1&sort=top&t=week&limit=10&raw_json=1".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=air%20compressors".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=Rust".to_string(),
-                "https://lite.duckduckgo.com/lite/?q=xAI".to_string(),
+                "https://lite.duckduckgo.com/lite/?q=F1".to_string(),
                 "https://github.com/emilk/egui/releases.atom".to_string(),
                 "https://www.youtube.com/feeds/videos.xml?channel_id=UCxxxxxxxxxxxxxxxxxxxxxx".to_string(),
                 "https://this-week-in-rust.org/rss.xml".to_string(),
@@ -3805,11 +3950,12 @@ mod tests {
         );
         assert_eq!(
             topic_queries(&topics, 1),
-            vec!["Rust".to_string(), "F1".into(), "compressors".into()]
+            vec!["Rust".to_string(), "xAI".into(), "F1".into()],
+            "distinct areas fill the three searches before a fourth topic"
         );
         assert_eq!(
             topic_queries(&topics, 2),
-            vec!["Rust".to_string(), "compressors".into(), "xAI".into()]
+            vec!["Rust".to_string(), "xAI".into(), "F1".into()]
         );
         assert_eq!(
             topic_queries(&topics[..2], 9),
@@ -3879,20 +4025,130 @@ mod tests {
         let mut feed_b = item("Shop lighting", "https://c.test/b", NOW - 21);
         feed_b.source_name = "blog.test".into();
         list.push(ranked(feed_b));
-        let got: Vec<(String, String)> = pick_new(&list, &cache, &[], &[])
-            .into_iter()
-            .map(|r| (r.item.source_name, r.item.title))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("Hacker News".into(), "Alpha ships".into()),
-                ("Hacker News".into(), "Bravo lands".into()),
-                ("r/rust".into(), "Kernel notes".into()),
-                ("r/rust".into(), "Editor release".into()),
-                ("blog.test".into(), "Quiet compressors".into()),
-            ]
+        let picks = pick_new(&list, &cache, &[], &[]);
+        assert_eq!(picks.len(), 5);
+        let mut per: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for r in &picks {
+            *per.entry(r.item.source_name.clone()).or_insert(0) += 1;
+        }
+        assert!(per.values().all(|n| *n <= PER_SOURCE_MAX), "{per:?}");
+        assert_eq!(per.get("Hacker News").copied(), Some(2));
+        assert_eq!(per.get("r/rust").copied(), Some(2));
+        assert_eq!(per.get("blog.test").copied(), Some(1));
+    }
+
+    #[test]
+    fn pick_new_interleaves_areas_and_keeps_extra_high_score_posts() {
+        let cache = SourceCache::default();
+        let mut list = Vec::new();
+        for (i, title) in [
+            "Borrow checker rewrite lands",
+            "Tokio runtime notes",
+            "Cargo feature flags explained",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut it = item(title, &format!("https://rust.test/{i}"), NOW - i as u64);
+            it.source_name = format!("rust-feed-{i}");
+            it.topic = Some("Rust".into());
+            it.engagement = 400;
+            list.push(ranked(it));
+        }
+        let mut f1 = item("F1 qualifying weather", "https://f1.test/a", NOW - 4);
+        f1.source_name = "f1-feed".into();
+        f1.topic = Some("F1".into());
+        list.push(ranked(f1));
+        let mut food = item(
+            "Quiet compressors for pasta dough",
+            "https://food.test/a",
+            NOW - 5,
         );
+        food.source_name = "food-feed".into();
+        food.topic = Some("pasta".into());
+        list.push(ranked(food));
+        let picks = pick_new(&list, &cache, &[], &[]);
+        let titles: Vec<&str> = picks.iter().map(|r| r.item.title.as_str()).collect();
+        assert_eq!(picks.len(), 5, "{titles:?}");
+        assert_eq!(
+            picks
+                .iter()
+                .filter(|r| r.item.topic.as_deref() == Some("Rust"))
+                .count(),
+            3,
+            "extra Rust stories stay in the run: {titles:?}"
+        );
+        let first_areas: Vec<String> = picks
+            .iter()
+            .take(3)
+            .map(|r| item_area(&r.item, r.because.as_deref()))
+            .collect();
+        let mut uniq = first_areas.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 3, "run starts mixed: {first_areas:?}");
+    }
+
+    #[test]
+    fn pick_new_mixed_reserves_slots_for_unshown_areas() {
+        let cache = SourceCache::default();
+        let mut list = Vec::new();
+        for (i, title) in [
+            "Borrow checker rewrite lands",
+            "Tokio runtime notes",
+            "Cargo feature flags explained",
+            "Clippy lint for async drop",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut it = item(title, &format!("https://rust.test/{i}"), NOW - i as u64);
+            it.source_name = format!("rust-{i}");
+            it.topic = Some("Rust".into());
+            list.push(ranked(it));
+        }
+        let mut game = item("Steam game patch notes", "https://game.test/a", NOW - 8);
+        game.source_name = "game-feed".into();
+        game.topic = Some("gaming".into());
+        list.push(ranked(game));
+        let picks = pick_new_mixed(
+            &list,
+            &cache,
+            &[],
+            &[],
+            &["programming".into()],
+            &["gaming".into()],
+        );
+        assert_eq!(picks.len(), 5);
+        assert!(
+            picks.iter().any(|r| r.item.title.contains("Steam")),
+            "an unshown starter area still gets a slot"
+        );
+        assert!(
+            picks
+                .iter()
+                .filter(|r| r.item.topic.as_deref() == Some("Rust"))
+                .count()
+                >= 3,
+            "programming extras are not hard-dropped"
+        );
+    }
+
+    #[test]
+    fn topic_queries_search_distinct_areas_before_repeating_one() {
+        let topics: Vec<String> = ["Rust", "Tokio", "F1", "pasta"]
+            .iter()
+            .map(|t| (*t).into())
+            .collect();
+        let got = topic_queries(&topics, 0);
+        assert_eq!(got.len(), 3);
+        let areas: Vec<String> = got.iter().map(|t| topic_area(t)).collect();
+        let mut uniq = areas.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 3, "{got:?} {areas:?}");
+        assert!(got.iter().any(|t| t == "Rust"));
+        assert!(got.iter().any(|t| t == "F1"));
     }
 
     #[test]

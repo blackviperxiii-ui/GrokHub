@@ -159,6 +159,8 @@ pub struct Post {
     pub issue: bool,
     /// A Done for you card: its Undo and Stop doing this show until answered.
     pub done: Option<DoneView>,
+    /// Less / Mute label: the because-topic, else the area name.
+    pub topic: String,
 }
 
 /// A Done for you card's state, as the page needs it.
@@ -377,6 +379,14 @@ pub enum Act {
     /// The card stayed on screen long enough to count as a look. Once per
     /// card per day, and skipped if the card already got a reaction that day.
     Dwell,
+    /// Less of this topic: hide the card and ease matching interests down.
+    Less,
+    /// Mute this topic and its area, so Pulse stops following that pack.
+    Mute,
+    /// Take back Less: restore the card and the interest weights.
+    UndoLess,
+    /// Take back Mute: restore the card and unmute the topic and area.
+    UndoMute,
 }
 
 /// The local wall clock from the page: today's date for the ledger line and
@@ -645,6 +655,7 @@ fn post(
         done: card.done_for_you.as_ref().map(|d| DoneView {
             answered: d.answered,
         }),
+        topic: pc::preference_label(card),
     }
 }
 
@@ -765,10 +776,11 @@ fn build(
     );
     // Rank before Today quotas so an eligible, relevant post can win a slot
     // rather than being left under Earlier by the pre-ranking time sort.
+    let muted_areas = muted_pack_ids(&profile);
     let (today, older) = pc::feed_day_ranked(
         cards,
         &inputs,
-        |c| signals.allows_card(c),
+        |c| signals.allows_card(c) && !muted_areas.iter().any(|area| area == &pc::pulse_area(c)),
         |posts| card_taste::rank_live_with_signals(posts, &signals, now_ms),
     );
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
@@ -887,7 +899,8 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     let (outcome, shift) = match act {
         // Dismiss absorbs Delete: no category outcome (Delete taste is below).
         // Not interested trains card taste only, so one or two clicks stay small.
-        Act::Dismiss | Act::Delete | Act::Dislike => (None, None),
+        Act::Dismiss | Act::Delete | Act::Dislike | Act::Less | Act::Mute => (None, None),
+        Act::UndoLess | Act::UndoMute => (None, None),
         Act::NotThis | Act::NotInterested => (Some(Outcome::Dismissed), Some(false)),
         // Like and Save share one positive reaction. A retry or a Save
         // on a post already Liked must not teach it twice.
@@ -1062,6 +1075,10 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 false
             }
         }
+        Act::Less => apply_less(config_dir, &mut cards, &card, now_ms)?,
+        Act::Mute => apply_mute(config_dir, &mut cards, &card, now_ms)?,
+        Act::UndoLess => undo_less(config_dir, &mut cards, &card, now_ms)?,
+        Act::UndoMute => undo_mute(config_dir, &mut cards, &card, now_ms)?,
     };
     // After the ledger note: a refused note must leave taste learning alone
     // too, so "Nothing was changed" stays true.
@@ -1077,7 +1094,7 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     // click that failed left the card up, and its retry must not count twice.
     let feedback = match act {
         Act::Delete | Act::Ignore => Some(crate::proactive::Feedback::Dismiss),
-        Act::NotThis | Act::Dislike | Act::NotInterested => {
+        Act::NotThis | Act::Dislike | Act::NotInterested | Act::Less | Act::Mute => {
             Some(crate::proactive::Feedback::NotThis)
         }
         Act::Snooze => Some(crate::proactive::Feedback::Later(pc::snooze_until(
@@ -1085,7 +1102,14 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
         ))),
         Act::Love if !changed => None,
         Act::Accept | Act::AddSkill | Act::Love => Some(crate::proactive::Feedback::Used),
-        Act::Dismiss | Act::Unlove | Act::Opened | Act::MoreLike | Act::Save | Act::Dwell => None,
+        Act::Dismiss
+        | Act::Unlove
+        | Act::Opened
+        | Act::MoreLike
+        | Act::Save
+        | Act::Dwell
+        | Act::UndoLess
+        | Act::UndoMute => None,
     };
     if let Some(feedback) = feedback {
         crate::proactive::card_acted(config_dir, &card, feedback, now_ms);
@@ -1121,8 +1145,148 @@ fn skill_to_add(config_dir: &Path, card: &UpdateCard) -> Result<(nyx_core::Skill
     }
 }
 
+fn muted_pack_ids(profile: &nyx_core::interests::InterestProfile) -> Vec<String> {
+    let mut out = Vec::new();
+    for topic in &profile.topics {
+        if !topic.muted {
+            continue;
+        }
+        if let Some(pack) = nyx_core::pulse_starter::PACKS
+            .iter()
+            .find(|pack| pack.named_in(&topic.topic))
+        {
+            if !out.iter().any(|id| id == pack.id) {
+                out.push(pack.id.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn is_feed_post(card: &UpdateCard) -> bool {
     ps::is_source_post(card) || card.source_id.starts_with("pulse:writer:")
+}
+
+fn hide_for_preference(cards: &mut [UpdateCard], id: &str, now_ms: u64) -> bool {
+    let Some(card) = cards.iter_mut().find(|c| c.id == id) else {
+        return false;
+    };
+    if card.status == UpdateStatus::Dismissed {
+        return false;
+    }
+    card.status = UpdateStatus::Dismissed;
+    card.dismissed_at = now_ms;
+    true
+}
+
+fn restore_preference(cards: &mut [UpdateCard], id: &str) -> bool {
+    let Some(card) = cards.iter_mut().find(|c| c.id == id) else {
+        return false;
+    };
+    if card.status != UpdateStatus::Dismissed {
+        return false;
+    }
+    card.status = UpdateStatus::Unread;
+    card.dismissed_at = 0;
+    true
+}
+
+fn preference_text(card: &UpdateCard) -> String {
+    let mut text = format!(
+        "{} {}",
+        card.title,
+        card.pulse.because.as_deref().unwrap_or("")
+    );
+    for word in pc::preference_words(card) {
+        text.push(' ');
+        text.push_str(&word);
+    }
+    text
+}
+
+fn apply_less(
+    config_dir: &Path,
+    cards: &mut [UpdateCard],
+    card: &UpdateCard,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if card.kind != UpdateKind::Idea {
+        learn_taste(config_dir, card, Some(Reaction::Dislike), None, now_ms)?;
+        if is_feed_post(card) {
+            source_less_like(config_dir, card, InterestSignal::NotInterested, now_ms)?;
+        }
+        let text = preference_text(card);
+        crate::interests::feedback(config_dir, &text, InterestSignal::NotInterested, now_ms)?;
+    }
+    note_less(config_dir, card, now_ms)?;
+    Ok(hide_for_preference(cards, &card.id, now_ms))
+}
+
+fn apply_mute(
+    config_dir: &Path,
+    cards: &mut [UpdateCard],
+    card: &UpdateCard,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let words = pc::preference_words(card);
+    crate::interests::update(config_dir, |profile| {
+        let mut changed = false;
+        for word in &words {
+            if profile.find(word).is_none() {
+                changed |= profile.add(word, nyx_core::interests::InterestSource::Explicit, now_ms);
+            }
+            changed |= profile.set_muted(word, true);
+        }
+        changed
+    })?;
+    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
+    if let Err(why) = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias) {
+        eprintln!("pulse: sources not updated after mute: {why}");
+    }
+    Ok(hide_for_preference(cards, &card.id, now_ms))
+}
+
+fn undo_less(
+    config_dir: &Path,
+    cards: &mut [UpdateCard],
+    card: &UpdateCard,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if card.kind != UpdateKind::Idea {
+        learn_taste(config_dir, card, None, Some(Reaction::Dislike), now_ms)?;
+        let text = preference_text(card);
+        crate::interests::retract_feedback(
+            config_dir,
+            &text,
+            InterestSignal::NotInterested,
+            now_ms,
+        )?;
+    }
+    Ok(restore_preference(cards, &card.id))
+}
+
+fn undo_mute(
+    config_dir: &Path,
+    cards: &mut [UpdateCard],
+    card: &UpdateCard,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let words = pc::preference_words(card);
+    crate::interests::update(config_dir, |profile| {
+        let mut changed = false;
+        for word in &words {
+            changed |= profile.set_muted(word, false);
+        }
+        changed
+    })?;
+    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
+    if let Err(why) = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias) {
+        eprintln!("pulse: sources not updated after unmute: {why}");
+    }
+    let _ = now_ms;
+    Ok(restore_preference(cards, &card.id))
 }
 
 /// More like this on a source or written Pulse post: topic weight, anchor edge,
@@ -2992,5 +3156,53 @@ mod tests {
             .flat_map(|g| g.ideas.iter().map(|i| i.id.as_str()))
             .collect();
         assert_eq!(top_ids.first().copied(), Some("idea-match"), "{top_ids:?}");
+    }
+
+    #[test]
+    fn less_and_mute_hide_a_card_map_to_its_area_and_undo_restores_it() {
+        let mut card = automation_done_card(
+            "src",
+            "Async closures in Rust",
+            "Faster builds.",
+            NOW - 60_000,
+        );
+        card.id = "post-1".into();
+        card.source_id = "pulse:writer:1".into();
+        card.kind = UpdateKind::Digest;
+        card.pulse.because = Some("Rust".into());
+        card.pulse.source_name = Some("Rust Blog".into());
+        let d = dirs("less-mute", &[card]);
+        let mut profile = nyx_core::interests::InterestProfile::default();
+        profile.add("Rust", nyx_core::interests::InterestSource::Memory, NOW);
+        nyx_core::interests::save(&d.config.join(nyx_core::interests::FILE_NAME), &profile)
+            .expect("interests");
+
+        let page = load(&d.config, None, NOW).expect("load");
+        assert_eq!(page.feed[0].topic, "Rust");
+
+        let after_less = act(&d.config, "post-1", Act::Less, &day(), NOW).expect("less");
+        assert!(after_less.feed.is_empty(), "Less hides the card");
+        let rust = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert!(rust.find("Rust").unwrap().weight < 60);
+        assert!(!rust.find("Rust").unwrap().muted);
+
+        let restored = act(&d.config, "post-1", Act::UndoLess, &day(), NOW + 1).expect("undo less");
+        assert_eq!(restored.feed.len(), 1);
+        assert_eq!(restored.feed[0].id, "post-1");
+
+        let after_mute = act(&d.config, "post-1", Act::Mute, &day(), NOW + 2).expect("mute");
+        assert!(after_mute.feed.is_empty(), "Mute hides the card");
+        let muted = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert!(muted.find("Rust").unwrap().muted);
+        assert!(
+            muted.find("Programming").is_some_and(|t| t.muted),
+            "Mute maps the card to its area label"
+        );
+
+        let back = act(&d.config, "post-1", Act::UndoMute, &day(), NOW + 3).expect("undo mute");
+        assert_eq!(back.feed.len(), 1);
+        let open = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert!(!open.find("Rust").unwrap().muted);
+        assert!(!open.find("Programming").unwrap().muted);
     }
 }

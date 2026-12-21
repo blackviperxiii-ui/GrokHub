@@ -1,0 +1,1 @@
+- Pulse mixes Today and each run across areas, keeps extra high-signal stories from the same area further down, searches more than one area, decays idle Memory interests, and adds card Less / Mute with Undo.

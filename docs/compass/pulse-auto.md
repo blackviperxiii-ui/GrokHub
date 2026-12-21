@@ -29,6 +29,7 @@
 ## Non-obvious
 - The first pass follows every area when the setup answers name none, else the named areas plus one lead each; later passes add at most `ADD_PER_RUN` sources.
 - Long lists are read in turns of `LIST_PER_RUN`, and seeding interleaves areas so the first turn already mixes them.
+- Card Mute writes the pack label (for example Programming). `named_in` then treats that pack as blocked, so a later pass does not add those sources back.
 
 ## See also
 - [nyx-core](nyx-core.md), [nudge-watchers](nudge-watchers.md)

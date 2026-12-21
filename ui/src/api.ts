@@ -2006,6 +2006,8 @@ export interface PulsePost {
   issue?: boolean;
   /** A Done for you card: Undo and Stop doing this show until it is answered. */
   done?: { answered: boolean } | null;
+  /** Less / Mute label: the because-topic, else the area name. */
+  topic?: string;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -2193,7 +2195,11 @@ export type PulseAct =
   | "notInterested"
   | "ignore"
   | "save"
-  | "dwell";
+  | "dwell"
+  | "less"
+  | "mute"
+  | "undoLess"
+  | "undoMute";
 
 /** Today's local date for the ledger line, and the time Snooze counts from. */
 export function localDay(now: Date = new Date()) {

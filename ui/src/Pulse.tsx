@@ -46,6 +46,9 @@ export const SAVED_NOTE = "Saved. A new post is on its way.";
 export const MORE_LIKE_NOTE = "Got it. More ideas like this next time.";
 export const NOT_INTERESTED_NOTE = "Got it. Fewer ideas like this.";
 export const DISLIKE_NOTE = "Got it. A few less like that.";
+export const LESS_NOTE = "Got it. Less of that topic.";
+export const MUTE_NOTE = "Muted. Pulse will stop following that area.";
+export const UNDO_NOTE = "Restored.";
 export const SKILL_ADDED = "Skill added. It is on the Skills page.";
 export const FOR_YOU_LABEL = "For You";
 export const DAY_END = "That's all for today";
@@ -284,6 +287,9 @@ export function Pulse({
   const [tab, setTab] = useState<Tab>("feed");
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
+  const [undoPref, setUndoPref] = useState<{ id: string; act: "undoLess" | "undoMute" } | null>(
+    null,
+  );
   const [editing, setEditing] = useState(false);
   const [instructionsDraft, setInstructionsDraft] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -805,6 +811,22 @@ export function Pulse({
         />
       )}
       <StatusLine note={note} />
+      {undoPref && (
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() => {
+              const next = undoPref;
+              setUndoPref(null);
+              void act(next.id, next.act, UNDO_NOTE);
+            }}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       {loadFailed && page === null && (
         <div className="card-buttons">
           <button type="button" className="quiet" disabled={retrying} onClick={retryLoad}>
@@ -845,6 +867,16 @@ export function Pulse({
                   })
                 }
                 onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
+                onLess={() => {
+                  void act(post.id, "less", LESS_NOTE).then((okAct) => {
+                    if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+                  });
+                }}
+                onMute={() => {
+                  void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+                    if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+                  });
+                }}
                 onWhy={() => pulseWhy(post.id)}
                 onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
                 onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
