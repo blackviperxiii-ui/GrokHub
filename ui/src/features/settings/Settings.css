@@ -2248,6 +2248,25 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
   border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
 }
 
+.skills .pack-contents {
+  margin-top: var(--space-4);
+}
+
+.skills .pack-contents summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.skills .pack-contents ul {
+  margin: var(--space-4) 0 0;
+  padding-inline-start: 1.2em;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
 .skills .store-block-reason,
 .skills .store-disk-note {
   color: var(--danger-text);

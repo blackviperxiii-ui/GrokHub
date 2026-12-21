@@ -1178,7 +1178,7 @@ describe("Skills", () => {
     expect(api.rollbackStoreItem).toHaveBeenCalledWith("offline-rust-docs");
     expect(await screen.findByText("Rolled back Rust Handbook Pack to 1.9.0.")).toBeInTheDocument();
 
-    // Clear tier filter, install Weekly Meal Plan, then remove it in one click.
+    // Clear tier filter, install Weekly Meal Plan, then remove it after confirm.
     await userEvent.click(within(storeSection).getByRole("button", { name: "All tiers" }));
     await userEvent.click(
       within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Install" }),
@@ -1189,8 +1189,153 @@ describe("Skills", () => {
     await userEvent.click(
       within(within(storeSection).getByRole("article", { name: "Weekly Meal Plan" })).getByRole("button", { name: "Remove" }),
     );
+    expect(api.removeStoreItem).not.toHaveBeenCalled();
+    const ask = within(
+      within(storeSection).getByRole("article", { name: "Weekly Meal Plan" }),
+    ).getByRole("group", { name: "Remove Weekly Meal Plan?" });
+    await userEvent.click(within(ask).getByRole("button", { name: "Remove" }));
     expect(api.removeStoreItem).toHaveBeenCalledWith("weekly-meal-plan");
     expect(await screen.findByText("Removed Weekly Meal Plan.")).toBeInTheDocument();
+  });
+
+  it("lists pack contents before install in Store and Library", async () => {
+    const storePack: StoreCatalogItem = {
+      id: "everyday-life",
+      kind: "skill_pack",
+      name: "Everyday Life Pack",
+      description: "Practical everyday workflows.",
+      version: "1.1.0",
+      license: "Apache-2.0",
+      sizeBytes: 8192,
+      sizeLabel: "8 KB",
+      minTier: "T0",
+      category: "Everyday Life",
+      tags: ["meals"],
+      author: "Nyx Agent",
+      skills: ["weekly-meal-plan", "pantry-recipe-finder"],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: false,
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 4096,
+      categories: ["Everyday Life"],
+      tiers: ["T0"],
+      items: [storePack],
+    });
+    api.getSkillLibrary.mockResolvedValue({
+      packs: [
+        {
+          id: "everyday-life",
+          name: "Everyday Life Pack",
+          description: "Twelve practical workflows.",
+          category: "Everyday Life",
+          total: 2,
+          installed: 0,
+        },
+      ],
+      categories: ["Home & Meals"],
+      items: [
+        {
+          id: "weekly-meal-plan",
+          name: "Weekly Meal Plan",
+          description: "Build a 7-day meal plan and grouped grocery list.",
+          category: "Home & Meals",
+          tags: ["meals"],
+          pack: "everyday-life",
+          trigger: "plan meals for the week",
+          instructions: "1. Gather dietary needs.",
+          pitfalls: "Stick to everyday staples.",
+          installed: false,
+        },
+        {
+          id: "monthly-budget-check",
+          name: "Monthly Budget Check",
+          description: "Group expenses into fixed needs and savings targets.",
+          category: "Finance & Shopping",
+          tags: ["budget"],
+          pack: "everyday-life",
+          trigger: "review my monthly budget",
+          instructions: "1. Summarize numbers.",
+          pitfalls: "No investment advice.",
+          installed: false,
+        },
+      ],
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+    const storeCard = within(storeSection).getByRole("article", { name: "Everyday Life Pack" });
+    expect(within(storeCard).getByRole("button", { name: "Install" })).toBeInTheDocument();
+    const storeContents = within(storeCard).getByText("What's included (2)").closest("details");
+    expect(storeContents).not.toHaveAttribute("open");
+    await userEvent.click(within(storeCard).getByText("What's included (2)"));
+    expect(storeContents).toHaveAttribute("open");
+    expect(within(storeCard).getByText("weekly-meal-plan")).toBeInTheDocument();
+    expect(within(storeCard).getByText("pantry-recipe-finder")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
+    const lib = await screen.findByRole("region", { name: "Skills Library" });
+    const packCard = lib.querySelector('[aria-label="Everyday Life Pack"]');
+    expect(packCard).toBeTruthy();
+    const pack = packCard as HTMLElement;
+    expect(within(pack).getByRole("button", { name: "Install pack" })).toBeInTheDocument();
+    const libContents = within(pack).getByText("What's included (2)").closest("details");
+    expect(libContents).not.toHaveAttribute("open");
+    await userEvent.click(within(pack).getByText("What's included (2)"));
+    expect(libContents).toHaveAttribute("open");
+    expect(within(pack).getByText("Weekly Meal Plan")).toBeInTheDocument();
+    expect(within(pack).getByText("Monthly Budget Check")).toBeInTheDocument();
+  });
+
+  it("asks before Store Remove, and Cancel keeps the item", async () => {
+    const mealStore: StoreCatalogItem = {
+      id: "weekly-meal-plan",
+      kind: "skill",
+      name: "Weekly Meal Plan",
+      description: "Build a 7-day meal plan and grouped grocery list.",
+      version: "1.1.0",
+      license: "MIT",
+      sizeBytes: 4096,
+      sizeLabel: "4 KB",
+      minTier: "T0",
+      category: "Home & Meals",
+      tags: ["meals"],
+      author: "Nyx Agent",
+      skills: [],
+      safetyStatus: "verified",
+      safetyNote: "Verified safe",
+      installed: true,
+      installedVersion: "1.1.0",
+      updateAvailable: false,
+      canRollback: false,
+      diskBlocked: false,
+    };
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 4096,
+      categories: ["Home & Meals"],
+      tiers: ["T0"],
+      items: [mealStore],
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    const storeSection = await screen.findByRole("region", { name: "Skill & pack store" });
+    const mealCard = within(storeSection).getByRole("article", { name: "Weekly Meal Plan" });
+    await userEvent.click(within(mealCard).getByRole("button", { name: "Remove" }));
+    expect(api.removeStoreItem).not.toHaveBeenCalled();
+    const ask = within(mealCard).getByRole("group", { name: "Remove Weekly Meal Plan?" });
+    await userEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
+    expect(api.removeStoreItem).not.toHaveBeenCalled();
+    expect(within(mealCard).queryByRole("group", { name: "Remove Weekly Meal Plan?" })).toBeNull();
+    expect(within(mealCard).getByRole("button", { name: "Remove" })).toBeEnabled();
+    expect(within(mealCard).getByText("Installed v1.1.0")).toBeInTheDocument();
   });
 
   it("disables store install when disk headroom guard triggers and hides store in remote mode", async () => {
@@ -1297,5 +1442,149 @@ describe("Skills", () => {
     expect(within(loadedRegion).getByText("No store items matched that filter.")).toBeInTheDocument();
     await userEvent.click(within(loadedRegion).getByRole("button", { name: "Clear filters" }));
     expect(within(loadedRegion).getByRole("article", { name: "Dev Helper" })).toBeInTheDocument();
+  });
+
+  it("searching an uninstalled Store skill offers a jump to filtered Store results", async () => {
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    api.getSkills.mockResolvedValue({ rows: ROWS });
+    api.getStoreCatalog.mockResolvedValue({
+      catalogVersion: 2,
+      freeDiskMb: 2048,
+      categories: ["Developer"],
+      tiers: ["T0"],
+      items: [
+        {
+          id: "night-desk-notes",
+          kind: "skill",
+          name: "Night Desk Notes",
+          description: "Capture late notes.",
+          version: "1.0.0",
+          license: "MIT",
+          sizeBytes: 1024,
+          sizeLabel: "1 KB",
+          minTier: "T0",
+          category: "Developer",
+          tags: [],
+          author: "Nyx Agent",
+          skills: [],
+          safetyStatus: "verified",
+          safetyNote: "Verified safe",
+          installed: false,
+          updateAvailable: false,
+          canRollback: false,
+          diskBlocked: false,
+        },
+      ],
+    });
+
+    render(<Skills onUse={() => {}} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await screen.findByRole("region", { name: "Skill & pack store" });
+
+    const skillSearch = screen.getByRole("searchbox", { name: "Search skills" });
+    await userEvent.type(skillSearch, "Night Desk");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "1 matching in Store" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "1 matching in Store" }));
+    const store = screen.getByRole("region", { name: "Skill & pack store" });
+    expect(within(store).getByRole("searchbox", { name: "Search store" })).toHaveValue(
+      "Night Desk",
+    );
+    expect(within(store).getByRole("article", { name: "Night Desk Notes" })).toBeInTheDocument();
+    expect(scrollIntoView).toHaveBeenCalled();
+
+    await userEvent.clear(skillSearch);
+    await userEvent.type(skillSearch, "no-such-skill");
+    expect(screen.getByText(SKILLS_NONE_MATCHED)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /matching in Store/ })).toBeNull();
+  });
+
+  it("Library hides Use for an off or quarantined installed skill", async () => {
+    const onUse = vi.fn<(text: string) => void>();
+    api.getSkills.mockResolvedValue({
+      rows: [
+        ...ROWS,
+        row({
+          name: "weekly-meal-plan",
+          description: "Plan meals.",
+          trigger: "plan meals for the week",
+          on: true,
+        }),
+        row({
+          name: "monthly-budget-check",
+          description: "Review spending.",
+          trigger: "review my monthly budget and spending",
+          on: false,
+        }),
+        row({
+          name: "unsafe-notes",
+          description: "Blocked notes skill.",
+          trigger: "take unsafe notes",
+          on: false,
+          quarantined: "Quarantined: prompt override text detected.",
+        }),
+      ],
+    });
+    api.getSkillLibrary.mockResolvedValue({
+      packs: [],
+      categories: ["Home & Meals", "Finance & Shopping"],
+      items: [
+        {
+          id: "weekly-meal-plan",
+          name: "Weekly Meal Plan",
+          description: "Plan meals.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "plan meals for the week",
+          instructions: "1. Plan.",
+          pitfalls: "",
+          installed: true,
+        },
+        {
+          id: "monthly-budget-check",
+          name: "Monthly Budget Check",
+          description: "Review spending.",
+          category: "Finance & Shopping",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "review my monthly budget and spending",
+          instructions: "1. Review.",
+          pitfalls: "",
+          installed: true,
+        },
+        {
+          id: "unsafe-notes",
+          name: "Unsafe Notes",
+          description: "Blocked notes skill.",
+          category: "Home & Meals",
+          tags: [],
+          pack: "everyday-life",
+          trigger: "take unsafe notes",
+          instructions: "1. Note.",
+          pitfalls: "",
+          installed: true,
+        },
+      ],
+    });
+
+    render(<Skills onUse={onUse} onOpenConnectors={() => {}} />);
+    await screen.findByRole("listitem", { name: "deploy-site" });
+    await userEvent.click(screen.getByRole("button", { name: "Add skills" }));
+    const lib = await screen.findByRole("region", { name: "Skills Library" });
+
+    const meal = within(lib).getByRole("article", { name: "Weekly Meal Plan" });
+    await userEvent.click(within(meal).getByRole("button", { name: "Use" }));
+    expect(onUse).toHaveBeenCalledWith("plan meals for the week");
+
+    const budget = within(lib).getByRole("article", { name: "Monthly Budget Check" });
+    expect(within(budget).queryByRole("button", { name: "Use" })).toBeNull();
+    expect(within(budget).getByText("Turned off")).toBeInTheDocument();
+
+    const blocked = within(lib).getByRole("article", { name: "Unsafe Notes" });
+    expect(within(blocked).queryByRole("button", { name: "Use" })).toBeNull();
+    expect(within(blocked).getByText("Blocked")).toBeInTheDocument();
   });
 });

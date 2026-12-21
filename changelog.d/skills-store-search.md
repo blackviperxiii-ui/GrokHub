@@ -1,0 +1,1 @@
+- Skills search offers a jump to matching Store results, and Skills Library hides Use for skills that are off or blocked.

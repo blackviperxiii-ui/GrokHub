@@ -47,6 +47,11 @@ import { inShell } from "./transport";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 const TABS: MemoryTab[] = ["SOUL.md", "USER.md", "MEMORY.md"];
+const FILE_LABELS: Record<MemoryTab, string> = {
+  "SOUL.md": "How Nyx responds",
+  "USER.md": "About you",
+  "MEMORY.md": "Manual notes",
+};
 
 function tabBody(files: MemoryFiles, tab: MemoryTab): string {
   if (tab === "SOUL.md") return files.soul;
@@ -1331,13 +1336,13 @@ export function Memory({
                 className={tab === name ? "chip on" : "chip"}
                 onClick={() => openTab(name)}
               >
-                {name}
+                {FILE_LABELS[name]} ({name})
               </button>
             ))}
           </div>
           <div className="memory-tab-actions">
             <button type="button" className="quiet" disabled={busy} onClick={() => void runReflect()}>
-              Reflect
+              Review chats for memories
             </button>
             {restoreAsk === tab ? (
               <ConfirmRow
@@ -1358,7 +1363,7 @@ export function Memory({
                   tabFile.draft === tabFile.base ? void restoreTab() : setRestoreAsk(tab)
                 }
               >
-                Restore
+                Restore previous copy
               </button>
             )}
             <button
@@ -1462,7 +1467,7 @@ export function Memory({
               <code>{tabPath(memFiles, tab)}</code>
               {tab === "MEMORY.md" && (
                 <button type="button" className="quiet" disabled={busy} onClick={() => void runTidyLedger()}>
-                  Tidy Pulse ledger
+                  Move Pulse history out of notes
                 </button>
               )}
             </div>
@@ -1479,7 +1484,7 @@ export function Memory({
         )}
         {notes.amr && (
           <p className="note">
-            Memory is kept in the AMR store, so chat recall does not read these files.
+            Nyx recalls saved details from your Personal cards. These files are separate from those cards.
           </p>
         )}
         <details open>
