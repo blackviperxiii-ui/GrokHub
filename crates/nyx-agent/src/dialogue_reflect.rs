@@ -436,6 +436,10 @@ pub struct PlaybookStore {
     pub active_rules: Vec<PlaybookRule>,
     #[serde(default)]
     pub retired_rules: Vec<RetiredRule>,
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
+    #[serde(default)]
+    pub rejected_ids: Vec<String>,
 }
 
 /// Summary of applying playbook candidates or negative feedback.
@@ -962,12 +966,30 @@ pub fn apply_candidates(
             }
         };
         let id = slug(&rule_text);
+        if store.rejected_ids.contains(&id) {
+            continue;
+        }
         let topic = if draft.topic.trim().is_empty() {
             String::new()
         } else {
             slug(&draft.topic)
         };
         let rationale = sanitize_meta_field(&draft.rationale).unwrap_or_default();
+        if find_contradicted_ids(
+            &store.active_rules,
+            &id,
+            &topic,
+            &rule_text,
+            draft.contradicts.as_deref(),
+        )
+        .iter()
+        .any(|old| store.pinned_ids.contains(old))
+        {
+            result
+                .rejected
+                .push((id, "Conflicts with a rule you pinned.".into()));
+            continue;
+        }
 
         match draft.source_kind {
             CandidateSourceKind::ExplicitCorrection => {
@@ -1096,7 +1118,7 @@ pub fn apply_candidates(
     }
 
     while store.active_rules.len() > PLAYBOOK_MAX_RULES {
-        let evict_idx = pick_eviction_index(&store.active_rules);
+        let evict_idx = pick_eviction_index(&store.active_rules, &store.pinned_ids);
         let evicted = store.active_rules.remove(evict_idx);
         store.retired_rules.push(RetiredRule {
             id: evicted.id.clone(),
@@ -1146,13 +1168,15 @@ pub fn record_negative_reaction(
         return Ok(result);
     }
     for rule in &mut store.active_rules {
-        if rule_id.is_none_or(|target| rule.id == target) {
+        if !store.pinned_ids.contains(&rule.id) && rule_id.is_none_or(|target| rule.id == target) {
             rule.negative_reactions = rule.negative_reactions.saturating_add(1);
         }
     }
     let mut kept = Vec::with_capacity(store.active_rules.len());
     for rule in store.active_rules.drain(..) {
-        if rule.negative_reactions >= NEGATIVE_REACTIONS_TO_RETIRE {
+        if !store.pinned_ids.contains(&rule.id)
+            && rule.negative_reactions >= NEGATIVE_REACTIONS_TO_RETIRE
+        {
             store.retired_rules.push(RetiredRule {
                 id: rule.id.clone(),
                 rule: rule.rule,
@@ -1228,6 +1252,70 @@ pub fn undo_playbook_change(config_dir: &Path, ask: UndoAsk) -> Result<Reverted,
     store.active_rules = restored_rules;
     save_store(config_dir, &store)?;
     Ok(reverted)
+}
+
+/// A manual Growth-page correction acts on the exact rule currently shown.
+pub fn growth_rule_action(config_dir: &Path, id: &str, action: &str) -> Result<(), String> {
+    let _held = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_store(config_dir);
+    let index = store
+        .active_rules
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or("That Playbook rule has changed. Refresh Growth.")?;
+    let target = SnippetTarget {
+        config_dir,
+        name: PLAYBOOK_SNIPPET_ID,
+    };
+    let recorded = target.read()?.unwrap_or_default();
+    let active = parse_playbook_markdown(&String::from_utf8_lossy(&recorded));
+    if !active.iter().any(|r| r == &store.active_rules[index].rule) {
+        return Err("The Playbook has changed. Refresh Growth.".into());
+    }
+    match action {
+        "pin" => {
+            validate_playbook_rule(&store.active_rules[index].rule)?;
+            if !store.pinned_ids.iter().any(|p| p == id) {
+                store.pinned_ids.push(id.to_owned());
+            }
+            return save_store(config_dir, &store);
+        }
+        "forget" | "wrong" => {}
+        _ => return Err("This action does not apply to a Playbook rule.".into()),
+    }
+    let old_rule = store.active_rules.remove(index);
+    store.candidates.retain(|r| r.id != id);
+    store.pinned_ids.retain(|r| r != id);
+    if action == "wrong" && !store.rejected_ids.iter().any(|r| r == id) {
+        // Keep the most recent explicit corrections without storing their text.
+        if store.rejected_ids.len() >= 256 {
+            store.rejected_ids.remove(0);
+        }
+        store.rejected_ids.push(id.to_owned());
+    }
+    let original = String::from_utf8(recorded).map_err(|e| e.to_string())?;
+    let next: String = original
+        .split_inclusive('\n')
+        .filter(|line| {
+            let line = line.trim();
+            line.strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .is_none_or(|r| r.trim() != old_rule.rule)
+        })
+        .collect();
+    record_change(
+        config_dir,
+        &target,
+        Origin::User,
+        "Growth: corrected a Playbook rule",
+        || {
+            if target.read()?.as_deref() != Some(original.as_bytes()) {
+                return Err("The Playbook has changed. Refresh Growth.".into());
+            }
+            target.put(Some(next.as_bytes()))
+        },
+    )?;
+    save_store(config_dir, &store)
 }
 
 fn sync_playbook_file(
@@ -1328,12 +1416,13 @@ fn opposes_style_axis(old_rule: &str, new_rule: &str) -> bool {
     })
 }
 
-fn pick_eviction_index(rules: &[PlaybookRule]) -> usize {
+fn pick_eviction_index(rules: &[PlaybookRule], pinned: &[String]) -> usize {
     rules
         .iter()
         .enumerate()
         .min_by_key(|(_, r)| {
             (
+                pinned.contains(&r.id),
                 std::cmp::Reverse(r.negative_reactions),
                 match r.source_kind {
                     CandidateSourceKind::ObservedPattern => 0u8,

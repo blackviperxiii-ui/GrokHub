@@ -209,6 +209,20 @@ describe("Memory", () => {
     resetEditorDirtyForTests();
   });
 
+  it("links from desktop Personal to the Growth timeline", async () => {
+    const desktop = window as Window & { __TAURI_INTERNALS__?: object };
+    desktop.__TAURI_INTERNALS__ = {};
+    const onOpenGrowth = vi.fn();
+    api.getMemory.mockResolvedValue(notes());
+    try {
+      render(<Memory onOpenGrowth={onOpenGrowth} />);
+      await userEvent.click(await screen.findByRole("button", { name: "What Nyx Learned & Growth" }));
+      expect(onOpenGrowth).toHaveBeenCalledOnce();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+    }
+  });
+
   it("rowMeta leaves the date out when a row has none", () => {
     expect(rowMeta({ ...DOG, updated: undefined } as unknown as MemoryRow)).toBe("you wrote it");
     expect(rowMeta(DOG as MemoryRow)).toBe("you wrote it · 2026-11-01");

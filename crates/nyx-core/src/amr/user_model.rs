@@ -473,6 +473,9 @@ pub fn upsert_personal_slot(
     }
     let tag = slot_tag(slot_key);
     let id = personal_slot_id(slot_key);
+    if store.is_forgotten(&id) || store.is_paused(&id) {
+        return Ok(SlotUpsert::SkippedProtected { id });
+    }
     let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
     let confidence = confidence.clamp(0.0, 1.0);
 
@@ -484,7 +487,7 @@ pub fn upsert_personal_slot(
             && n.node_type.is_user_model()
             && n.tags.iter().any(|t| t == &tag)
     }) {
-        if node_is_protected(other) {
+        if node_is_protected(other) || store.is_paused(&other.id) {
             return Ok(SlotUpsert::SkippedProtected {
                 id: other.id.clone(),
             });
@@ -528,30 +531,9 @@ pub fn upsert_personal_slot(
     };
     match store.remember(&draft) {
         Ok(_) => {}
-        Err(AmrError::DuplicateId(_)) => {
-            store.revive(&id)?;
-            store.set_paused(&id, false)?;
-            let mut node = store
-                .live_node(&id)
-                .ok_or_else(|| AmrError::MissingNode(id.clone()))?;
-            if node_is_protected(&node) {
-                return Ok(SlotUpsert::SkippedProtected { id });
-            }
-            node.body = format!("{summary}\n");
-            node.node_type = group.node_type();
-            node.updated = stamp.clone();
-            node.source = source.to_string();
-            node.confidence = confidence.max(node.confidence);
-            if !node.tags.iter().any(|t| t == "dialogue_reflect") {
-                node.tags.push("dialogue_reflect".into());
-            }
-            if !node.tags.iter().any(|t| t.starts_with(SLOT_TAG_PREFIX)) {
-                node.tags.push(slot_tag(slot_key));
-            }
-            node.add_evidence(1);
-            node.profile.last_seen = stamp;
-            store.rewrite(&node)?;
-        }
+        // A concurrent write or a tombstone won the slot. Do not revive or
+        // unpause it; a later reflection can inspect the current card again.
+        Err(AmrError::DuplicateId(_)) => return Ok(SlotUpsert::SkippedProtected { id }),
         Err(err) => return Err(err),
     }
     // Supersede any unprotected same-slot or same-topic leftovers.

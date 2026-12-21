@@ -5726,6 +5726,8 @@ pub fn run() {
             commands::skills::preview_skill_install,
             commands::skills::confirm_skill_install,
             commands::skills::take_skill_install_offer,
+            commands::pulse::get_growth,
+            commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
             commands::pulse::learned_say,

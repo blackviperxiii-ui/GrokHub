@@ -266,8 +266,10 @@ function applySavedScope(
 export function Memory({
   onForget,
   restored,
+  onOpenGrowth,
 }: {
   onForget?: (id: string, text: string) => void;
+  onOpenGrowth?: () => void;
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
@@ -1105,6 +1107,7 @@ export function Memory({
       </PageHead>
       {inShell() && (
         <div className="memory-hero-actions">
+          {onOpenGrowth && <button type="button" className="quiet" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
           <button type="button" className="quiet" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
             Get to know you
           </button>
