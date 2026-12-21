@@ -236,7 +236,7 @@ pub(crate) fn merge_card(session: &str, arguments: &str) -> Result<String, Strin
 }
 
 pub fn monitor(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
-    super::with_pc_scope(ctx, args, monitor_in)
+    monitor_in(ctx, args)
 }
 
 fn monitor_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
@@ -1153,10 +1153,19 @@ mod tests {
     }
 
     #[test]
-    fn monitor_enforces_pc_scope_refusal_and_keeps_the_workspace_in_chat_only_session() {
+    fn monitor_runs_git_in_a_chat_only_session() {
         let root = scratch("monitor-pc-scope");
         let repo = root.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
         let session = format!("chat-monitor-scope-{}", std::process::id());
         crate::code_guard::set_chat_only(&session, true);
         let hub = Arc::new(TaskHub::new(&session));
@@ -1170,46 +1179,14 @@ mod tests {
             session: Some(&session),
         };
 
-        // A repository write is refused before starting any background monitor.
-        let refused = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git push"}"#);
-        assert!(refused.failed, "{}", refused.text);
+        let started = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git status"}"#);
+        assert!(!started.failed, "{}", started.text);
         assert!(
-            refused.text.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
+            !started.text.contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
             "{}",
-            refused.text
+            started.text
         );
-        assert!(hub.rows().is_empty());
-
-        // A plain command or a repository read runs in the chat's own folder,
-        // even when that folder is a repository.
-        for command in ["echo pc-ok", "git status", "python3 tool.py"] {
-            let scoped = crate::tools::with_pc_scope(
-                &ctx,
-                &serde_json::json!({ "command": command }),
-                |scoped_ctx, _| ToolOutput::ok(scoped_ctx.workspace.display().to_string()),
-            );
-            assert!(!scoped.failed, "{command}: {}", scoped.text);
-            assert_eq!(scoped.text, repo.display().to_string(), "{command}");
-        }
-
-        // Code session is not chat-only and keeps its repo workspace.
-        let code_session = format!("code-monitor-scope-{}", std::process::id());
-        crate::code_guard::set_chat_only(&code_session, false);
-        let code_ctx = ToolCtx {
-            workspace: &repo,
-            desktop: None,
-            stop: &stop,
-            tasks: Some(Arc::clone(&hub)),
-            owner: None,
-            session: Some(&code_session),
-        };
-        let kept = crate::tools::with_pc_scope(
-            &code_ctx,
-            &serde_json::json!({"command": "git push"}),
-            |scoped_ctx, _| ToolOutput::ok(scoped_ctx.workspace.display().to_string()),
-        );
-        assert!(!kept.failed, "{}", kept.text);
-        assert_eq!(kept.text, repo.display().to_string());
+        assert!(!hub.rows().is_empty(), "{}", started.text);
 
         crate::code_guard::set_chat_only(&session, false);
         hub.halt_all();

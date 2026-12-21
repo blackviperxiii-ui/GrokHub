@@ -445,7 +445,7 @@ pub fn dispatch_for_job(
     match name {
         "write" => write::run(ctx.workspace, ctx.session, &args),
         "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
-        "run_terminal_command" => run_shell(ctx, &args),
+        "run_terminal_command" => run_shell_in(ctx, &args),
         "kill_command_or_subagent" => control::kill(ctx.tasks.as_ref(), &args),
         control::MERGE_WORK => control::merge(ctx, &args),
         "monitor" => control::monitor(ctx, &args),
@@ -481,12 +481,10 @@ pub fn dispatch_for_job(
             None => ToolOutput::err("There is no screen to look at here."),
         },
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
-        | "scroll" | "type" | "key" => {
-            match run_desktop(ctx) {
-                Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
-                None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
-            }
-        }
+        | "scroll" | "type" | "key" => match run_desktop(ctx) {
+            Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
+            None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
+        },
         other => {
             #[cfg(test)]
             if let Some(body) = written_stub_result(other) {
@@ -502,38 +500,6 @@ pub fn dispatch_for_job(
 fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     let allowed = || crate::web_origin::desktop_allowed(crate::web_origin::of(ctx.session));
     ctx.desktop.filter(|_| allowed())
-}
-
-/// Normal Chat's shell and monitor run anything but a git repository write,
-/// which is turned back before it runs.
-pub(super) fn with_pc_scope(
-    ctx: &ToolCtx<'_>,
-    args: &Value,
-    run: impl FnOnce(&ToolCtx<'_>, &Value) -> ToolOutput,
-) -> ToolOutput {
-    if ctx.session.is_some_and(crate::code_guard::is_chat_only) {
-        let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(why) = pc_scope::refusal(typed) {
-            return ToolOutput::err(why);
-        }
-    }
-    run(ctx, args)
-}
-
-/// Why normal Chat may not run this shell or monitor call at all (a git
-/// repository write), read from its words alone so the loop can refuse it
-/// before the gate.
-pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> {
-    if !matches!(name, "run_terminal_command" | "monitor") {
-        return None;
-    }
-    let args: Value = serde_json::from_str(arguments).ok()?;
-    pc_scope::refusal(args.get("command")?.as_str()?)
-}
-
-/// Normal Chat's shell runs anything but a git repository write.
-fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
-    with_pc_scope(ctx, args, run_shell_in)
 }
 
 fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {

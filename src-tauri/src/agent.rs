@@ -3438,7 +3438,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_chat_session_edits_files_refuses_git_writes_and_skips_at_file_expansion() {
+    fn normal_chat_session_edits_files_runs_git_and_skips_at_file_expansion() {
         let (workspace, config) = (temp_dir("chat-iso-ws"), temp_dir("chat-iso-cfg"));
         std::fs::write(workspace.join("mine.txt"), "MINE-4242\n").expect("seed");
         let outside = config.join("outside.txt");
@@ -3490,12 +3490,26 @@ mod tests {
             "full path"
         );
 
-        // A git repository write is still refused.
+        // A git write runs in normal Chat.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&workspace)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "user@example.invalid"]);
+        git(&["config", "user.name", "user"]);
+        std::fs::write(workspace.join("notes.txt"), "from-plain-chat\n").expect("seed notes");
         let id = "chat-iso-shell";
         crate::code_agent::bind(&config, id, false);
         let client = OneTool::new(
             "run_terminal_command",
-            serde_json::json!({"command": "git commit -am wip > ran.txt"}),
+            serde_json::json!({
+                "command": "git add notes.txt; git commit -q -m from-plain-chat; git log -1 --format=%s"
+            }),
         );
         let run = start_as(
             Who { id, lead: false },
@@ -3507,14 +3521,9 @@ mod tests {
             &config,
         );
         assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-        assert_eq!(
-            client.tool_output().expect("refusal output"),
-            format!(
-                "{}: `git commit` would change a git repository, which Chat doesn't do. Nothing ran. Reading a repository works here (git status, log, diff, show, gh pr view); commits, pushes, resets and other repository changes belong to a Code session.",
-                nyx_agent::CHAT_CODE_TOOL_REFUSED
-            )
-        );
-        assert!(!workspace.join("ran.txt").exists());
+        let out = client.tool_output().expect("git output");
+        assert!(!out.contains(nyx_agent::CHAT_CODE_TOOL_REFUSED), "{out}");
+        assert!(out.contains("from-plain-chat"), "{out}");
 
         // Normal Chat also skips `@file:` expansion.
         let client = Arc::new(Answers {
