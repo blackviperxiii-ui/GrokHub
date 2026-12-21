@@ -23,7 +23,7 @@ fn push(out: &mut Vec<Signal>, at_ms: u64, kind: Kind, area: &str, id: &str) {
 
 /// A chat reaction or a quoted reply on an answer, as tone signals for the
 /// answer's shape tags ([`crate::chat_meta::tone_features`]): praise likes
-/// each tag (`tone:short`), a thumbs-down dislikes it, a laugh likes
+/// each tag (`tone:terse`), a thumbs-down dislikes it, a laugh likes
 /// `tone:fun` and a puzzled face corrects `tone:clarity`. A strong signal
 /// (`strength`, its rating's size times its source's weight, 2 or more)
 /// counts twice. The tags are ids the app made, so no word of the answer

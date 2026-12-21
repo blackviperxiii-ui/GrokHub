@@ -698,7 +698,8 @@ pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> Stri
     chat_prompt(stable_rules, "", volatile_tail)
 }
 
-/// [`system_prompt_chat_parts`] with `personality` under the rules.
+/// [`system_prompt_chat_parts`] with `personality` under the rules, and the
+/// learned reply style ([`crate::behavior_prompt`]) first in the suffix.
 fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> String {
     let mut prefix = fixed_prompt(false);
     for part in [stable_rules.trim(), personality.trim()] {
@@ -717,7 +718,7 @@ fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> St
         prefix.push_str(&chat_skills);
     }
     let suffix = DynamicTail {
-        volatile: volatile_tail.to_string(),
+        volatile: with_learned_style(&crate::behavior_prompt::live_style_block(), volatile_tail),
         ..DynamicTail::default()
     }
     .render();
@@ -726,6 +727,20 @@ fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> St
         suffix,
     }
     .render()
+}
+
+/// `style` (one `<learned-style>` block) ahead of `volatile`, so the safety
+/// closer that ends `volatile` still comes last. A tail that already carries
+/// a learned-style block keeps only its own.
+fn with_learned_style(style: &str, volatile: &str) -> String {
+    let volatile = volatile.trim();
+    if style.is_empty() || volatile.contains(crate::behavior_prompt::STYLE_OPEN) {
+        return volatile.to_string();
+    }
+    if volatile.is_empty() {
+        return style.to_string();
+    }
+    format!("{style}\n\n{volatile}")
 }
 
 /// Chat prompt from a [`ChatTail`]: the [`system_prompt_chat_parts`] prefix
@@ -1846,6 +1861,36 @@ mod tests {
         }
         assert!(lean_template_body().contains(identity));
         assert!(no_tool_template_body().contains(identity));
+    }
+
+    #[test]
+    fn learned_style_rides_after_the_boundary_and_leaves_the_prefix_alone() {
+        let dir = crate::harness::test_dir("prompt-learned-style");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let tail = ChatTail {
+            voice: "PERSONALITY_MARK".into(),
+            notes: "NOTES_MARK".into(),
+            ..Default::default()
+        };
+        let before = system_prompt_from_chat("Cabin rule.", &tail, &dir);
+        assert!(
+            !before.contains(crate::behavior_prompt::STYLE_OPEN),
+            "{before}"
+        );
+        let playbook = crate::harness::snippet_path(&dir, crate::behavior_prompt::PLAYBOOK);
+        std::fs::create_dir_all(playbook.parent().unwrap()).unwrap();
+        std::fs::write(&playbook, "- Name the file you changed.\n").unwrap();
+        let after = system_prompt_from_chat("Cabin rule.", &tail, &dir);
+        let prefix = |p: &str| p[..p.find(DYNAMIC_BOUNDARY).unwrap()].to_string();
+        assert_eq!(prefix(&before), prefix(&after));
+        let at = |n: &str| after.find(n).unwrap();
+        assert!(at("PERSONALITY_MARK") < at(DYNAMIC_BOUNDARY));
+        assert!(at(DYNAMIC_BOUNDARY) < at(crate::behavior_prompt::STYLE_OPEN));
+        assert!(at("- Name the file you changed.") < at("NOTES_MARK"));
+        assert_eq!(after.matches(crate::behavior_prompt::STYLE_OPEN).count(), 1);
+        // The safety closer still ends the tail.
+        let closer = nyx_core::talk::safety_closer(tail.explicit);
+        assert!(at(crate::behavior_prompt::STYLE_CLOSE) < at(closer));
     }
 
     #[test]
