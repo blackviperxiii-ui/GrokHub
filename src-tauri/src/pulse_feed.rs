@@ -282,6 +282,35 @@ pub(crate) fn retract_love(config_dir: &Path, title: &str, now_ms: u64) -> Resul
     })?
 }
 
+/// Undo Less must not leave the writer's "less of this" note in place.
+pub(crate) fn retract_less(config_dir: &Path, title: &str, now_ms: u64) -> Result<(), String> {
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(pw::TASTE_EVENT_CHARS)
+        .collect();
+    with_state(config_dir, |state| {
+        match std::fs::remove_file(config_dir.join(pw::TASTE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some(at) = state
+            .taste_events
+            .iter()
+            .rposition(|event| event.kind == TasteKind::Less && event.text == title)
+        {
+            state.taste_events.remove(at);
+        }
+        state.taste_event_ms = now_ms
+            .max(state.taste_event_ms)
+            .max(state.taste_built_ms.saturating_add(1));
+        Ok(())
+    })?
+}
+
 pub fn state(config_dir: &Path) -> WriterState {
     let _lock = state_lock();
     pw::load_state(&state_path(config_dir))

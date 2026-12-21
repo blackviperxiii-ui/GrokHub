@@ -1263,6 +1263,7 @@ fn apply_mute(
     card: &UpdateCard,
     now_ms: u64,
 ) -> Result<bool, String> {
+    let before = crate::pulse_auto::snapshot(config_dir)?;
     let words = pc::preference_words(card);
     crate::interests::update(config_dir, |profile| {
         let mut changed = false;
@@ -1279,6 +1280,7 @@ fn apply_mute(
     if let Err(why) = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias) {
         eprintln!("pulse: sources not updated after mute: {why}");
     }
+    remember_mute(config_dir, &card.id, &before)?;
     Ok(hide_for_preference(cards, &card.id, now_ms))
 }
 
@@ -1290,6 +1292,24 @@ fn undo_less(
 ) -> Result<bool, String> {
     if card.kind != UpdateKind::Idea {
         learn_taste(config_dir, card, None, Some(Reaction::Dislike), now_ms)?;
+        if is_feed_post(card) {
+            let text = format!(
+                "{} {}",
+                card.title,
+                card.pulse.because.as_deref().unwrap_or("")
+            );
+            crate::interests::retract_feedback(
+                config_dir,
+                &text,
+                InterestSignal::NotInterested,
+                now_ms,
+            )?;
+            let cache_path = config_dir.join(ps::CACHE_FILE);
+            pulse_feed::update_source_cache(&cache_path, |cache| {
+                cache.nudge_source(card.pulse.source_name.as_deref().unwrap_or(""), 1);
+                ((), true)
+            })?;
+        }
         let text = preference_text(card);
         crate::interests::retract_feedback(
             config_dir,
@@ -1297,6 +1317,7 @@ fn undo_less(
             InterestSignal::NotInterested,
             now_ms,
         )?;
+        pulse_feed::retract_less(config_dir, &card.title, now_ms)?;
     }
     Ok(restore_preference(cards, &card.id))
 }
@@ -1315,6 +1336,10 @@ fn undo_mute(
         }
         changed
     })?;
+    if let Some((settings, auto)) = take_mute(config_dir, &card.id)? {
+        crate::pulse_auto::restore_dropped_since(config_dir, &settings, &auto)?;
+    }
+    crate::pulse_auto::clear_auto_less(config_dir, &words)?;
     let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
     let cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
     if let Err(why) = crate::pulse_auto::run(config_dir, &profile, &cache.source_bias) {
@@ -1322,6 +1347,64 @@ fn undo_mute(
     }
     let _ = now_ms;
     Ok(restore_preference(cards, &card.id))
+}
+
+const MUTE_UNDO_FILE: &str = "pulse-mute-undo.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MuteUndoFile {
+    #[serde(default)]
+    cards: std::collections::BTreeMap<String, MuteUndoSnap>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MuteUndoSnap {
+    settings: ps::SourceSettings,
+    auto: nyx_core::pulse_auto::AutoState,
+}
+
+fn mute_undo_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(MUTE_UNDO_FILE)
+}
+
+fn load_mute_undo(config_dir: &Path) -> MuteUndoFile {
+    std::fs::read_to_string(mute_undo_path(config_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_mute_undo(config_dir: &Path, file: &MuteUndoFile) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    nyx_core::pulse_writer::write_atomic(&mute_undo_path(config_dir), &raw)
+}
+
+fn remember_mute(
+    config_dir: &Path,
+    card_id: &str,
+    before: &(ps::SourceSettings, nyx_core::pulse_auto::AutoState),
+) -> Result<(), String> {
+    let mut file = load_mute_undo(config_dir);
+    file.cards.insert(
+        card_id.to_string(),
+        MuteUndoSnap {
+            settings: before.0.clone(),
+            auto: before.1.clone(),
+        },
+    );
+    save_mute_undo(config_dir, &file)
+}
+
+fn take_mute(
+    config_dir: &Path,
+    card_id: &str,
+) -> Result<Option<(ps::SourceSettings, nyx_core::pulse_auto::AutoState)>, String> {
+    let mut file = load_mute_undo(config_dir);
+    let Some(snap) = file.cards.remove(card_id) else {
+        return Ok(None);
+    };
+    save_mute_undo(config_dir, &file)?;
+    Ok(Some((snap.settings, snap.auto)))
 }
 
 /// More like this on a source or written Pulse post: topic weight, anchor edge,
@@ -3222,9 +3305,47 @@ mod tests {
         assert!(rust.find("Rust").unwrap().weight < 60);
         assert!(!rust.find("Rust").unwrap().muted);
 
+        let rust = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert_eq!(rust.find("Rust").unwrap().weight, 30);
+        assert_eq!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE))
+                .source_bias
+                .get("Rust Blog"),
+            Some(&-1)
+        );
+        assert_eq!(
+            pulse_feed::state(&d.config)
+                .taste_events
+                .iter()
+                .filter(|e| e.kind == TasteKind::Less)
+                .count(),
+            1
+        );
+
         let restored = act(&d.config, "post-1", Act::UndoLess, &day(), NOW + 1).expect("undo less");
         assert_eq!(restored.feed.len(), 1);
         assert_eq!(restored.feed[0].id, "post-1");
+        let rust = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert_eq!(rust.find("Rust").unwrap().weight, 60);
+        assert_eq!(
+            ps::load_cache(&d.config.join(ps::CACHE_FILE))
+                .source_bias
+                .get("Rust Blog"),
+            None
+        );
+        assert!(pulse_feed::state(&d.config).taste_events.is_empty());
+
+        let profile = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        crate::pulse_auto::run(&d.config, &profile, &Default::default()).expect("seed sources");
+        let before = crate::pulse_auto::snapshot(&d.config).expect("sources");
+        assert!(
+            before
+                .0
+                .feeds
+                .iter()
+                .any(|feed| feed == "https://blog.rust-lang.org/feed.xml"),
+            "seed follows the Rust feed"
+        );
 
         let after_mute = act(&d.config, "post-1", Act::Mute, &day(), NOW + 2).expect("mute");
         assert!(after_mute.feed.is_empty(), "Mute hides the card");
@@ -3234,11 +3355,29 @@ mod tests {
             muted.find("Programming").is_some_and(|t| t.muted),
             "Mute maps the card to its area label"
         );
+        let muted_sources = crate::pulse_auto::snapshot(&d.config).expect("muted sources");
+        assert!(
+            !muted_sources
+                .0
+                .feeds
+                .iter()
+                .any(|feed| feed == "https://blog.rust-lang.org/feed.xml"),
+            "Mute drops the Programming feed Pulse added"
+        );
 
         let back = act(&d.config, "post-1", Act::UndoMute, &day(), NOW + 3).expect("undo mute");
         assert_eq!(back.feed.len(), 1);
         let open = nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         assert!(!open.find("Rust").unwrap().muted);
         assert!(!open.find("Programming").unwrap().muted);
+        let restored_sources = crate::pulse_auto::snapshot(&d.config).expect("restored sources");
+        assert!(
+            restored_sources
+                .0
+                .feeds
+                .iter()
+                .any(|feed| feed == "https://blog.rust-lang.org/feed.xml"),
+            "Undo Mute puts the Programming feed back"
+        );
     }
 }

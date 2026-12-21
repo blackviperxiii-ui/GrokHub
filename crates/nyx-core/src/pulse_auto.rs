@@ -108,6 +108,11 @@ fn key(kind: SourceKind, entry: &str) -> String {
     format!("{}:{}", tag(kind), entry.to_lowercase())
 }
 
+/// Stable `kind:entry` key used in [`AutoState::dropped`].
+pub fn source_key(kind: SourceKind, entry: &str) -> String {
+    key(kind, entry)
+}
+
 impl AutoState {
     fn is_dropped(&self, kind: SourceKind, entry: &str) -> bool {
         let k = key(kind, entry);
