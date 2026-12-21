@@ -15,8 +15,10 @@ import {
   getMemory,
   getMemoryFiles,
   pauseMemoryRow,
+  pinMemoryRow,
   reflectMemory,
   restoreMemoryFile,
+  rollbackSoulMemory,
   saveMemory,
   saveMemoryFile,
   searchMemory,
@@ -160,6 +162,8 @@ export function rowMeta(row: MemoryRow): string {
   const bits: string[] = [];
   if (row.paused) bits.push("Paused, not used");
   else if (row.proposed) bits.push("A guess, not used");
+  if (row.pinned) bits.push("Pinned");
+  if (row.userEdited) bits.push("Edited by you");
   bits.push(row.source);
   const day = (row.updated ?? "").slice(0, 10);
   if (day) bits.push(day);
@@ -500,6 +504,20 @@ export function Memory({
       setTabConflicts((now) => ({ ...now, [startedTab]: undefined }));
       showFiles(next, [startedTab]);
       ok(`Restored ${startedTab} to the copy from before its last change.`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rollbackSoul() {
+    setBusy(true);
+    try {
+      const next = await rollbackSoulMemory();
+      setTabConflicts((now) => ({ ...now, "SOUL.md": undefined }));
+      showFiles(next, ["SOUL.md"]);
+      ok("SOUL.md restored to the previous copy.");
     } catch (err) {
       fail(err);
     } finally {
@@ -907,7 +925,13 @@ export function Memory({
     const learned = line.learned?.trim() ?? "";
     const continueLearning = line.continueLearning?.trim() ?? "";
     const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
-    const stateLabel = line.paused ? "Paused" : line.proposed ? "Guess" : "In use";
+    const stateLabel = line.paused
+      ? "Paused"
+      : line.pinned
+        ? "Pinned"
+        : line.proposed
+          ? "Guess"
+          : "In use";
     const editable = notes.writesOn && !busy && Boolean(draft.trim()) && draft.trim() !== line.text;
     const saveEdit = () => {
       if (editable) void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.");
@@ -921,7 +945,7 @@ export function Memory({
     return (
       <li
         key={line.id}
-        className={`card memory-card${line.paused ? " paused" : ""}${line.proposed ? " proposed" : ""}`}
+        className={`card memory-card${line.paused ? " paused" : ""}${line.proposed ? " proposed" : ""}${line.pinned ? " pinned" : ""}`}
       >
         <div className="memory-card-head">
           <div className="memory-card-badges">
@@ -1040,6 +1064,22 @@ export function Memory({
                   }
                 >
                   {line.paused ? "Use again" : "Don't use"}
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-label={`${line.pinned ? "Unpin" : "Pin"} ${line.text}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void apply(
+                      pinMemoryRow(line.id, !line.pinned),
+                      line.pinned
+                        ? "Unpinned. Later reflection may update this card."
+                        : "Pinned. Later reflection will leave this card alone.",
+                    )
+                  }
+                >
+                  {line.pinned ? "Unpin" : "Pin"}
                 </button>
                 <button
                   type="button"
@@ -1382,6 +1422,18 @@ export function Memory({
             Generated from About you, so it can't be edited here. Change a fact above and this file
             follows.
           </p>
+        )}
+        {memFiles?.soulRollback?.canRollback && tab === "SOUL.md" && (
+          <div className="memory-noise-banner" role="group" aria-label="SOUL auto-update rollback">
+            <p className="note">
+              {PRODUCT_NAME} updated SOUL.md from repeated chat signals
+              {memFiles.soulRollback.reason ? ` (${memFiles.soulRollback.reason})` : ""}. Rollback
+              restores the previous bytes.
+            </p>
+            <button type="button" className="quiet" disabled={busy} onClick={() => void rollbackSoul()}>
+              Rollback
+            </button>
+          </div>
         )}
         {memFiles && tab !== "MEMORY.md" && !tabFile.draft.trim() && (
           <p className="note">

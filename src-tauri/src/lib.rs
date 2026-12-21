@@ -3997,6 +3997,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
+        "pin_memory_row" => out(commands::memory::pin_memory_row(
+            state,
+            arg(args, "id")?,
+            arg(args, "pinned")?,
+        )?),
+        "rollback_soul_memory" => out(commands::memory::rollback_soul_memory()?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
@@ -5543,6 +5549,8 @@ pub fn run() {
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
+            commands::memory::pin_memory_row,
+            commands::memory::rollback_soul_memory,
             commands::memory::add_personal_fact,
             commands::memory::export_personal,
             commands::memory::export_memory_wiki,
