@@ -13111,6 +13111,34 @@ fieldset.channel label {
   gap: 1px;
 }
 
+.msg-regen {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.msg-regen-chips {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  min-width: 220px;
+  max-width: 320px;
+  padding: var(--space-8);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-2, var(--elev-1));
+}
+
+.msg-block.user .msg-regen-chips {
+  left: auto;
+  right: 0;
+}
+
 .emoji-picker-popover {
   --r-outer: var(--radius-md);
   --pad: var(--space-8);

@@ -544,6 +544,26 @@ export function toggleMessageReaction(
   });
 }
 
+/** Stop / regenerate / copy feedback for an assistant reply. */
+export type ChatFeedbackKind = "stop" | "copy" | "regenerate";
+
+export type RegenDirection = "shorter" | "more_direct" | "deeper" | "different_angle";
+
+export function recordChatFeedback(
+  conversationId: string,
+  messageId: string,
+  kind: ChatFeedbackKind,
+  opts?: { direction?: RegenDirection; replyText?: string },
+): Promise<boolean> {
+  return invoke<boolean>("record_chat_feedback", {
+    conversationId,
+    messageId,
+    kind,
+    direction: opts?.direction ?? null,
+    replyText: opts?.replyText ?? null,
+  });
+}
+
 export type HeavySkillConfirmChoice = "local_anyway" | "cloud_once" | "pick_model" | "cancel";
 
 export type ReasoningWhereConfirmChoice = "online" | "offline" | "cancel";

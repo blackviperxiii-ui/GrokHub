@@ -1560,6 +1560,9 @@ pub(crate) async fn chat_turn(
     let started = nyx_core::now_ms();
     if !scratch {
         chat_trials::said(&config_dir, &conversation_id, &text, started);
+        // Implicit cues (style/content/agency, re-ask, accept) — never on the
+        // live reply path beyond a cheap local classify + optional learn note.
+        history::observe_user_message(&config_dir, &conversation_id, &text);
     }
     let stop = tauri::async_runtime::spawn_blocking(move || {
         let work = own_folder
@@ -5497,6 +5500,7 @@ pub fn run() {
             commands::chat_history::chat_tab_restore_deleted,
             commands::chat_history::clear_chat,
             commands::chat_history::forget_message,
+            commands::chat_history::record_chat_feedback,
             commands::chat_history::stage_attachment,
             commands::chat_history::stage_attachment_paths,
             commands::chat_history::pick_attachments,
