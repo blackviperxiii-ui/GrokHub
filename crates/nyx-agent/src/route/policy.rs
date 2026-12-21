@@ -394,7 +394,12 @@ pub fn approved(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> bo
         CostClass::NewProvider => {
             split_provider_model(id).is_some_and(|(p, _)| spend.providers.iter().any(|x| x == p))
         }
-        class => allowed(class, &route_key(id, RouteOpts::default()), spend),
+        class => {
+            if crate::chatgpt_plan::is_model(id) && !spend.chatgpt_plan {
+                return false;
+            }
+            allowed(class, &route_key(id, RouteOpts::default()), spend)
+        }
     }
 }
 

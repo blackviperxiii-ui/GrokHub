@@ -985,12 +985,22 @@ pub(crate) fn lane_needs_reasoning(class: &str) -> bool {
 /// reasons when its listing's `supported_parameters` name `reasoning`
 /// (OpenRouter); a listing that doesn't say leaves out only one named
 /// non-reasoning, and the ranking decides.
-fn auto_ok(reg: &Registry, profiles: &BTreeMap<String, ModelProfile>, lane: &str, m: &str) -> bool {
+pub(crate) fn auto_ok(
+    reg: &Registry,
+    profiles: &BTreeMap<String, ModelProfile>,
+    lane: &str,
+    m: &str,
+) -> bool {
     local::is_local(m)
         || !lane_needs_reasoning(lane)
         || if policy::is_new_provider(reg, m) {
             reg.get(m)
                 .is_some_and(|r| providers::takes_reasoning(m, &r.meta))
+        } else if crate::chatgpt_plan::is_model(m) {
+            table::is_reasoning_model(reg, profiles, m)
+                || reg
+                    .get(m)
+                    .is_some_and(|r| providers::takes_reasoning(m, &r.meta))
         } else {
             table::is_reasoning_model(reg, profiles, m)
         }
@@ -1061,7 +1071,7 @@ pub(crate) fn is_heavy_tier(reg: &Registry, id: &str) -> bool {
         || reg.get(id).is_some_and(|r| {
             matches!(
                 r.meta.card.tier.as_deref(),
-                Some("flagship" | "deep_research")
+                Some("flagship" | "deep_research" | "frontier")
             ) || r
                 .meta
                 .card
@@ -3185,6 +3195,9 @@ mod local_detect_tests;
 
 #[cfg(test)]
 mod facts_tests;
+
+#[cfg(test)]
+mod chatgpt_route_tests;
 
 #[cfg(test)]
 mod tests {

@@ -155,6 +155,14 @@ fn listed_models_need_the_openai_grant_and_keep_display_names() {
     assert_eq!(listing.kind, Some(SourceKind::ChatGptPlan));
     assert_eq!(listing.models[0].id, "chatgpt/gpt-plan");
     assert_eq!(listing.models[0].prices.completion, Some(0));
+    assert_eq!(
+        listing.models[0].input_modalities.as_deref(),
+        Some(&["text".to_string(), "image".to_string()][..])
+    );
+    assert_eq!(
+        listing.models[0].output_modalities.as_deref(),
+        Some(&["text".to_string()][..])
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -264,9 +272,34 @@ fn stream_error_maps_a_plan_usage_code() {
         &mut |_| {},
     )
     .unwrap_err();
+    assert!(matches!(err, ClientError::RateLimited { .. }), "{err:?}");
     let text = err.to_string();
     assert!(text.contains("usage limit"), "{text}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn plan_errors_map_to_protocol_auth_and_rate_limit() {
+    let body = |code: &str| format!(r#"{{"error":{{"code":"{code}","message":"no"}}}}"#);
+    assert!(matches!(
+        plan_client_error(400, &body("subscription_sharing_unsupported_capability")),
+        Some(ClientError::Protocol(_))
+    ));
+    assert!(matches!(
+        plan_client_error(403, &body("subscription_sharing_user_not_eligible")),
+        Some(ClientError::Auth { status: 403, .. })
+    ));
+    assert!(matches!(
+        plan_client_error(429, &body("subscription_sharing_usage_limit_exceeded")),
+        Some(ClientError::RateLimited { .. })
+    ));
+    let sse_400 = map_stream_client_error("subscription_sharing_unsupported_capability");
+    assert!(matches!(sse_400, ClientError::Protocol(_)), "{sse_400:?}");
+    let sse_403 = map_stream_client_error("subscription_sharing_user_not_eligible");
+    assert!(
+        matches!(sse_403, ClientError::Auth { status: 403, .. }),
+        "{sse_403:?}"
+    );
 }
 
 #[test]

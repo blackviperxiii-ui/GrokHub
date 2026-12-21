@@ -1335,6 +1335,11 @@ fn decide_inspect_inner(
         latency,
         background: !facing || spend::background_origin(origin),
         providers,
+        chatgpt_plan: call.providers
+            && crate::chatgpt_plan::usable(
+                config_dir,
+                super::providers::call_data(call.sensitive),
+            ),
     };
     let prior_escalated = same_turn_prior_escalated;
     // Failover PR 5: size the turn before it runs (a long task goes to Grok,
@@ -2186,13 +2191,16 @@ pub(crate) fn outage_stand_in(
 ) -> Option<String> {
     let providers =
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive));
-    if providers.is_empty() {
+    let chatgpt_plan = call.providers
+        && crate::chatgpt_plan::usable(config_dir, super::providers::call_data(call.sensitive));
+    if providers.is_empty() && !chatgpt_plan {
         return None;
     }
     let (reg, profiles) = snapshot(config_dir);
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
         providers,
+        chatgpt_plan,
         ..Spend::default()
     };
     let fit = super::policy::Fit {
@@ -2219,9 +2227,11 @@ pub(crate) fn outage_stand_in(
                     .is_none_or(str::is_empty)
                 && !user_bench.matches_model(id)
                 && !cooling(config_dir, id, now_ms)
-                && super::policy::is_new_provider(&reg, id)
+                && (super::policy::is_new_provider(&reg, id)
+                    || (chatgpt_plan && crate::chatgpt_plan::is_model(id)))
                 && super::policy::fits(&reg, &profiles, id, fit, &spend, now_ms)
-                && super::providers::auto_pickable(id, &r.meta, &need)
+                && (crate::chatgpt_plan::is_model(id)
+                    || super::providers::auto_pickable(id, &r.meta, &need))
         })
         .map(|(id, _)| id.as_str())
         .collect();
@@ -3435,21 +3445,23 @@ pub(crate) fn stream_routed_for_turn(
                     }
                 }
                 let shown_empty = reply.shown().trim().is_empty();
+                let active_alt =
+                    active_on_provider || crate::chatgpt_plan::is_model(&active_model);
                 let retryable = attempt < 4
                     && allow_cross_provider_failover
                     && (!streamed || (policy_refused(&err) && shown_empty))
                     && !matches!(err, ClientError::Cancelled)
-                    && if active_on_provider {
+                    && if active_alt {
                         provider_fallible(&err)
                     } else {
                         xai_cant_answer(&err)
                     };
                 let retry_now = nyx_core::now_ms();
-                if (active_on_provider && provider_fallible(&err))
-                    || (!active_on_provider && xai_cant_answer(&err))
+                if (active_alt && provider_fallible(&err))
+                    || (!active_alt && xai_cant_answer(&err))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
-                    if !active_on_provider {
+                    if !active_alt {
                         super::grok_skip::note_failure(
                             &dir,
                             &err,
@@ -3541,7 +3553,9 @@ pub(crate) fn stream_routed_for_turn(
                     && !(super::auto_route::is_active(code_local_only)
                         && super::gaming::is_active())
                     && super::local::available()
-                    && (active_on_provider || xai_falls_to_local(&err))
+                    && (active_on_provider
+                        || crate::chatgpt_plan::is_model(&active_model)
+                        || xai_falls_to_local(&err))
                 {
                     if is_chat_surface(
                         class,
@@ -3578,6 +3592,7 @@ pub(crate) fn stream_routed_for_turn(
                 super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
                 last_fail_rule = Some(super::handoff::stop_rule(&err));
                 let auth_miss = !active_on_provider
+                    && !crate::chatgpt_plan::is_model(&active_model)
                     && next_on_device
                     && matches!(
                         &err,
