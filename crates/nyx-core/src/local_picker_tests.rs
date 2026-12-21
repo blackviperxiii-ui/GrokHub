@@ -981,7 +981,7 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b13368");
+    assert_eq!(pinned, "b13578");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)
