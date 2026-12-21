@@ -1338,7 +1338,7 @@ pub struct ReflectResult {
 
 fn reflect_boundary_note() -> String {
     if nyx_agent::amr_enabled() {
-        "Personal contextual cards stay in local AMR memory, separate from SOUL.md (voice), MEMORY.md (manual notes), and USER.md (generated profile).".into()
+        "Saved details stay in your Personal cards, separate from SOUL.md (how Nyx responds), MEMORY.md (manual notes), and USER.md (your generated profile).".into()
     } else {
         "Reflect updated notes without changing SOUL.md voice rules.".into()
     }
