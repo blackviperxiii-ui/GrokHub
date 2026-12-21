@@ -212,6 +212,8 @@ function contextualLoops(notes: MemoryNotes): MemoryRow[] {
  * prints the same lines. */
 export function Learned() {
   const [view, setView] = useState<LearnedView | null>(null);
+  const [viewReadError, setViewReadError] = useState<string | null>(null);
+  const viewRead = useRef(0);
   const [loops, setLoops] = useState<MemoryRow[]>([]);
   const [personalWritesOn, setPersonalWritesOn] = useState(true);
   const [loopReadError, setLoopReadError] = useState<string | null>(null);
@@ -241,22 +243,35 @@ export function Learned() {
     }
   }, []);
 
+  const cancelViewReads = useCallback(() => { ++viewRead.current; }, []);
   const cancelLoopReads = useCallback(() => { ++loopRead.current; }, []);
+
+  const loadView = useCallback(async () => {
+    const read = ++viewRead.current;
+    setViewReadError(null);
+    try {
+      const next = await getLearned();
+      if (read === viewRead.current) setView(next);
+    } catch (err) {
+      if (read === viewRead.current) setViewReadError(errorText(err));
+    }
+  }, []);
 
   useEffect(() => {
     let live = true;
-    getLearned().then(
-      (next) => { if (live) setView(next); },
-      (err) => { if (live) setNote(errorText(err)); },
-    );
-    queueMicrotask(() => { if (live) void loadLoops(); });
+    queueMicrotask(() => {
+      if (!live) return;
+      void loadView();
+      void loadLoops();
+    });
     const unsubscribe = subscribePersonalChanges(() => void loadLoops());
     return () => {
       live = false;
+      cancelViewReads();
       cancelLoopReads();
       unsubscribe();
     };
-  }, [cancelLoopReads, loadLoops]);
+  }, [cancelLoopReads, cancelViewReads, loadLoops, loadView]);
 
   async function runLoop(work: () => Promise<MemoryNotes>, done: string, after?: () => void) {
     if (loopWriting.current) return;
@@ -352,7 +367,16 @@ export function Learned() {
           </button>
         </div>
       )}
-      {view === null && !note && <p className="empty">Loading…</p>}
+      {view === null && (
+        viewReadError ? (
+          <div className="card-buttons">
+            <p className="note" role="status">{viewReadError}</p>
+            <button type="button" className="quiet" disabled={busy} onClick={() => void loadView()}>
+              Try again
+            </button>
+          </div>
+        ) : <p className="empty">Loading…</p>
+      )}
       {empty && <p className="empty">{LEARNED_EMPTY}</p>}
       {view && view.rows.length > 0 && (
         <ul className="rows" aria-label="Learned">
