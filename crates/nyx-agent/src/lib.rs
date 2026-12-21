@@ -43,6 +43,7 @@ pub mod file_checkpoint;
 pub mod fleet_keys;
 mod gate;
 pub mod grounding;
+pub mod growth;
 pub mod harness;
 mod held;
 mod hooks;

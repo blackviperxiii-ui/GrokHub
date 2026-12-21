@@ -1015,6 +1015,7 @@ export function App() {
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
             <Memory
+              onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
                 notify(
                   "info",

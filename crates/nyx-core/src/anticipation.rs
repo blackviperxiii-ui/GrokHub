@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +127,12 @@ pub struct OpenLoopsStore {
     /// Keys cleared with ×; they stay off until they expire or are forgotten.
     #[serde(default)]
     pub dismissed: Vec<String>,
+    /// Deliberate Growth corrections must survive replay of recent reflections.
+    #[serde(default)]
+    pub growth_rejected: Vec<String>,
+    /// Recent reflected outcomes already folded into anticipation.
+    #[serde(default)]
+    pub seen_outcomes: Vec<String>,
 }
 
 /// Path to `{config}/learn/open_loops.json`.
@@ -148,6 +155,44 @@ pub fn save(config_dir: &Path, store: &OpenLoopsStore) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
     crate::pulse_writer::write_atomic(&open_loops_path(config_dir), &text)
+}
+
+static OPEN_LOOPS_WRITE: Mutex<()> = Mutex::new(());
+
+/// Serialize native read/modify/write operations so a late reflection cannot
+/// overwrite a correction made from Growth.
+pub fn update_store<T>(
+    config_dir: &Path,
+    change: impl FnOnce(&mut OpenLoopsStore) -> Result<T, String>,
+) -> Result<T, String> {
+    let _held = OPEN_LOOPS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load(config_dir);
+    let result = change(&mut store)?;
+    save(config_dir, &store)?;
+    Ok(result)
+}
+
+pub fn workflow_growth_key(trigger: &str, next_step: &str) -> String {
+    format!("workflow:{}", slug_id(&format!("{trigger}\0{next_step}")))
+}
+
+/// Remove a specific observed event and suppress its replay.
+pub fn reject_growth_item(config_dir: &Path, key: &str) -> Result<(), String> {
+    update_store(config_dir, |store| {
+        let before = store.loops.len() + store.workflows.len();
+        store.loops.retain(|l| format!("loop:{}", l.key) != key);
+        store
+            .workflows
+            .retain(|w| workflow_growth_key(&w.trigger, &w.next_step) != key);
+        if store.loops.len() + store.workflows.len() == before {
+            return Err("That anticipation item has changed. Refresh Growth.".into());
+        }
+        if store.growth_rejected.len() >= 256 {
+            store.growth_rejected.remove(0);
+        }
+        store.growth_rejected.push(key.to_string());
+        Ok(())
+    })
 }
 
 /// True when a chip id belongs to anticipation.
@@ -197,7 +242,7 @@ pub fn ingest(
     expire_stale(store, now_ms);
     for draft in loops {
         let key = sanitize_key(&draft.key);
-        if key.is_empty() {
+        if key.is_empty() || store.growth_rejected.contains(&format!("loop:{key}")) {
             continue;
         }
         let status = LoopStatus::parse(&draft.status);
@@ -299,7 +344,12 @@ pub fn note_workflow(
 ) {
     let trigger = trigger.trim();
     let next_step = next_step.trim();
-    if trigger.is_empty() || next_step.is_empty() {
+    if trigger.is_empty()
+        || next_step.is_empty()
+        || store
+            .growth_rejected
+            .contains(&workflow_growth_key(trigger, next_step))
+    {
         return;
     }
     let conf = confidence.clamp(0.0, 1.0);
@@ -543,9 +593,7 @@ pub fn chips(store: &OpenLoopsStore, gate: Gate, hour: u32, now_ms: u64) -> Vec<
             let topic = sanitize_key(&loop_.key);
             let habit_key = format!("{topic}/{}", part.as_str());
             let id = format!("{CHIP_PREFIX}habit:{habit_key}");
-            if !out.iter().any(|c| c.id == id)
-                && !store.dismissed.iter().any(|d| d == &habit_key)
-            {
+            if !out.iter().any(|c| c.id == id) && !store.dismissed.iter().any(|d| d == &habit_key) {
                 out.push(QuickChip {
                     id,
                     label: chip_label(&format!("Continue {}", loop_.summary)),
@@ -673,15 +721,24 @@ pub fn budget_room(budget: &ProactiveBudget, now_ms: u64) -> usize {
 /// Read recent dialogue_reflect outcome lines and ingest open_loops /
 /// workflow_patterns without depending on nyx-agent types.
 pub fn ingest_from_outcomes_jsonl(config_dir: &Path, limit: usize, now_ms: u64) -> OpenLoopsStore {
+    let Some(generation) = crate::learn::hub::recording_generation() else {
+        return load(config_dir);
+    };
+    if crate::learn::store::paused(config_dir) {
+        return load(config_dir);
+    }
+    let _held = OPEN_LOOPS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load(config_dir);
-    let path = config_dir.join("learn").join("dialogue_reflect_outcomes.jsonl");
+    let path = config_dir
+        .join("learn")
+        .join("dialogue_reflect_outcomes.jsonl");
     let Ok(text) = std::fs::read_to_string(path) else {
         expire_stale(&mut store, now_ms);
         return store;
     };
-    let mut loops = Vec::new();
-    let mut workflows = Vec::new();
-    for line in text.lines().rev().take(limit.max(1)) {
+    let recent: Vec<_> = text.lines().rev().take(limit.clamp(1, 128)).collect();
+    let mut changed = false;
+    for line in recent.into_iter().rev() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -692,6 +749,17 @@ pub fn ingest_from_outcomes_jsonl(config_dir: &Path, limit: usize, now_ms: u64) 
         let Some(output) = v.get("output") else {
             continue;
         };
+        let id = slug_id(line);
+        if store.seen_outcomes.contains(&id) {
+            continue;
+        }
+        let at_ms = v
+            .get("at_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(now_ms)
+            .min(now_ms);
+        let mut loops = Vec::new();
+        let mut workflows = Vec::new();
         if let Some(arr) = output.get("open_loops").and_then(|a| a.as_array()) {
             for item in arr {
                 let key = item
@@ -743,10 +811,28 @@ pub fn ingest_from_outcomes_jsonl(config_dir: &Path, limit: usize, now_ms: u64) 
                 }
             }
         }
+        ingest(&mut store, &loops, &workflows, at_ms);
+        store.seen_outcomes.push(id);
+        changed = true;
     }
-    ingest(&mut store, &loops, &workflows, now_ms);
-    let _ = save(config_dir, &store);
-    store
+    if store.seen_outcomes.len() > 256 {
+        store.seen_outcomes.drain(..store.seen_outcomes.len() - 256);
+    }
+    changed |= store
+        .loops
+        .iter()
+        .any(|l| l.status == LoopStatus::Open && now_ms >= l.expires_ms);
+    expire_stale(&mut store, now_ms);
+    if !changed {
+        return store;
+    }
+    if crate::learn::hub::record_if_current(generation, || save(config_dir, &store))
+        .is_some_and(|r| r.is_ok())
+    {
+        store
+    } else {
+        load(config_dir)
+    }
 }
 
 /// Prove dismiss writes no learn signals (caller asserts hub/reactions).
@@ -943,13 +1029,29 @@ mod tests {
         let learn = d.join("learn");
         std::fs::create_dir_all(&learn).unwrap();
         let line = r#"{"session_id":"s1","trigger":"turn_idle","at_ms":100,"output":{"open_loops":[{"key":"ship-pr","summary":"Land the PR","status":"open"}],"workflow_patterns":[{"trigger":"tests green","next_step":"open the PR","confidence":0.8}]}}"#;
-        std::fs::write(learn.join("dialogue_reflect_outcomes.jsonl"), format!("{line}\n")).unwrap();
+        std::fs::write(
+            learn.join("dialogue_reflect_outcomes.jsonl"),
+            format!("{line}\n"),
+        )
+        .unwrap();
         let store = ingest_from_outcomes_jsonl(&d, 10, 200);
         assert_eq!(store.loops.len(), 1);
         assert_eq!(store.loops[0].summary, "Land the PR");
         assert_eq!(store.workflows.len(), 1);
         assert_eq!(store.workflows[0].next_step, "open the PR");
+        assert_eq!(store.loops[0].opened_ms, 100);
         assert!(open_loops_path(&d).exists());
+        let again = ingest_from_outcomes_jsonl(&d, 10, 300);
+        assert_eq!(again.workflows[0].count, 1);
+        assert_eq!(again.workflows[0].last_ms, 100);
+        crate::learn::store::set_paused(&d, true).unwrap();
+        let next = line.replace("s1", "s2").replace("100", "400");
+        std::fs::write(
+            learn.join("dialogue_reflect_outcomes.jsonl"),
+            format!("{line}\n{next}\n"),
+        )
+        .unwrap();
+        assert_eq!(ingest_from_outcomes_jsonl(&d, 10, 500), again);
         let _ = std::fs::remove_dir_all(&d);
     }
 

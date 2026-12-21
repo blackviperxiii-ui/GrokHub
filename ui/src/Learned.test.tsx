@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./features/growth/growthApi", () => ({ getGrowth: async () => [], actGrowth: vi.fn() }));
 
 import { notifyPersonalChange } from "./personalChanges";
 
@@ -417,7 +418,7 @@ describe("Learned", () => {
     const changed = { ...saved, text: "Corrected Personal card" };
     api.getMemory.mockResolvedValue(memNotes([changed, { ...saved, id: "proposed", proposed: true }]));
     await act(async () => { notifyPersonalChange(); });
-    expect(await screen.findByText("Corrected Personal card")).toBeVisible();
+    expect(await within(await screen.findByRole("list", { name: "Recent Growth activity" })).findByText("Corrected Personal card")).toBeVisible();
     await act(async () => { finishOld(memNotes([saved])); });
     expect(screen.queryByText(saved.text)).toBeNull();
     api.getMemory.mockResolvedValue(memNotes());
@@ -434,7 +435,7 @@ describe("Learned", () => {
     expect(await screen.findByText(/Couldn't read Personal learning loops/)).toHaveTextContent("Personal store unavailable");
     expect(line("Suggestion cards").getByText(row().says)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Retry Personal learning loops" }));
-    expect(await screen.findByText(saved.text)).toBeVisible();
+    expect(await within(await screen.findByRole("list", { name: "Contextual learning loops" })).findByText(saved.text)).toBeVisible();
     expect(screen.queryByText(/Couldn't read Personal learning loops/)).toBeNull();
   });
 

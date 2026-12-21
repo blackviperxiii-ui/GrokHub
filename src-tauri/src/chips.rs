@@ -470,14 +470,13 @@ pub fn outcome(
     // Anticipation × is rating-neutral: clear the offer only, never teach
     // chip memory / learn::hub. Accept still raises trust.
     if nyx_core::anticipation::is_chip_id(id) {
-        let mut store = nyx_core::anticipation::load(dir);
         if picked {
             nyx_core::learn::hub::note_all(nyx_core::anticipation::accept_signals(id, now));
-            let _ = nyx_core::anticipation::dismiss_at(&mut store, id, now);
-        } else {
-            let _ = nyx_core::anticipation::dismiss_at(&mut store, id, now);
         }
-        let _ = nyx_core::anticipation::save(dir, &store);
+        let _ = nyx_core::anticipation::update_store(dir, |store| {
+            nyx_core::anticipation::dismiss_at(store, id, now);
+            Ok(())
+        });
         held.shown.remove(&key);
         drop(held);
         return Some(chip);
@@ -583,7 +582,10 @@ mod tests {
         assert!(!dir.join(nyx_core::reactions::FILE_NAME).exists());
         let after = nyx_core::anticipation::load(&dir);
         assert!(after.dismissed.iter().any(|d| d == &store.loops[0].key));
-        assert_eq!(after.loops[0].status, nyx_core::anticipation::LoopStatus::Closed);
+        assert_eq!(
+            after.loops[0].status,
+            nyx_core::anticipation::LoopStatus::Closed
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

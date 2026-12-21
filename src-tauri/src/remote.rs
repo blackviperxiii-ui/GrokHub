@@ -1939,6 +1939,8 @@ mod tests {
             "auto_setup",
             "set_api_key",
             "clear_api_key",
+            "get_growth",
+            "growth_act",
             "get_learned",
             "learned_act",
             "learned_say",
