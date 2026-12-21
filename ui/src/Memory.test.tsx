@@ -1,5 +1,5 @@
 import { notifyPersonalChange } from "./personalChanges";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryFiles, MemoryHit, MemoryNotes, MemoryRow, ReflectResult } from "./api";
@@ -738,6 +738,80 @@ describe("Memory", () => {
     expect(api.editMemoryRow).toHaveBeenCalledWith("mem-dog", "Has two dogs");
     expect(await screen.findByText("Saved in your words.")).toBeInTheDocument();
     expect(screen.getByRole("list", { name: "About you" })).toHaveTextContent("Has two dogs");
+  });
+
+  it("Restore asks before dropping unsaved tab edits and restores a clean tab at once", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.restoreMemoryFile.mockResolvedValue(memFiles({ memory: "- 2026-10-30: old key\n" }));
+    render(<Memory />);
+    const memBox = await screen.findByLabelText("MEMORY.md");
+    await userEvent.type(memBox, "my note");
+
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    const ask = screen.getByRole("group", { name: "Restore and drop your unsaved edits?" });
+    expect(api.restoreMemoryFile).not.toHaveBeenCalled();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep my edits" }));
+    expect(screen.queryByRole("group", { name: "Restore and drop your unsaved edits?" })).toBeNull();
+    expect(api.restoreMemoryFile).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
+
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Restore and drop your unsaved edits?" })).getByRole(
+        "button",
+        { name: "Restore" },
+      ),
+    );
+    expect(api.restoreMemoryFile).toHaveBeenCalledWith("MEMORY.md");
+    expect(
+      await screen.findByText("Restored MEMORY.md to the copy from before its last change."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-10-30: old key\n");
+
+    // A clean tab restores without asking.
+    api.restoreMemoryFile.mockResolvedValue(memFiles({ soul: "Be kind.\n" }));
+    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    await userEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(screen.queryByRole("group", { name: "Restore and drop your unsaved edits?" })).toBeNull();
+    expect(api.restoreMemoryFile).toHaveBeenLastCalledWith("SOUL.md");
+    expect(
+      await screen.findByText("Restored SOUL.md to the copy from before its last change."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be kind.\n");
+  });
+
+  it("Enter during IME composition does not save a Personal card edit", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.editMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, text: "Has two dogs" }] }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    const box = screen.getByLabelText("Edit text for Has a dog called Biscuit");
+    await userEvent.clear(box);
+    await userEvent.type(box, "Has two dogs");
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    expect(api.editMemoryRow).not.toHaveBeenCalled();
+    expect(box).toHaveValue("Has two dogs");
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(api.editMemoryRow).toHaveBeenCalledWith("mem-dog", "Has two dogs");
+  });
+
+  it("an unsaved card edit keeps the other Edit buttons off until it is saved or cancelled", async () => {
+    api.getMemory.mockResolvedValue(
+      notes({ rows: [DOG, { ...DOG, id: "mem-tea", text: "Drinks tea at night" }] }),
+    );
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    const lunchEdit = screen.getByRole("button", { name: "Edit Drinks tea at night" });
+    // Opening an edit without changes leaves the others usable.
+    expect(lunchEdit).toBeEnabled();
+    await userEvent.type(screen.getByLabelText("Edit text for Has a dog called Biscuit"), "!");
+    expect(lunchEdit).toBeDisabled();
+    await userEvent.click(lunchEdit);
+    expect(screen.getByLabelText("Edit text for Has a dog called Biscuit")).toHaveValue(
+      "Has a dog called Biscuit!",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Edit Drinks tea at night" })).toBeEnabled();
   });
 
   it("an old guess says it is not used and takes Use it or Forget, with no waiting list", async () => {
