@@ -119,6 +119,19 @@ describe("Learned", () => {
     expect(screen.queryByRole("button", { name: "Clear activity learning…" })).toBeNull();
   });
 
+  it("retries the initial learned list without reopening the page", async () => {
+    api.getLearned.mockRejectedValueOnce(new Error("Couldn't load learned activity."))
+      .mockResolvedValueOnce({ rows: [row()], singleChips: 0, paused: false, trust: trust() });
+    render(<Learned />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.getByText("Couldn't load learned activity.")).toBeVisible();
+    await userEvent.click(retry);
+    expect(await screen.findByRole("listitem", { name: "Suggestion cards" })).toBeVisible();
+    expect(screen.queryByText("Couldn't load learned activity.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(api.getLearned).toHaveBeenCalledTimes(2);
+  });
+
   it("lists each belief with what it says and how sure it is", async () => {
     api.getLearned.mockResolvedValue({
       rows: [row(), row({ key: "model:grok-code/run-ms", title: "How long grok-code takes", says: "A run takes about 3.0 seconds.", evidence: 1, sure: 27, stage: "measuring" })],
