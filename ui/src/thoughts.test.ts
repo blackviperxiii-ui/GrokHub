@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "./Chat";
-import { collapseAll, expandOne, foldOf, onlyFoldsChanged, startsCollapsed } from "./thoughts";
+import { collapseAll, expandOne, foldOf, onlyFoldsChanged, startsCollapsed, thoughtsShown } from "./thoughts";
 
 const log: Item[] = [
   { kind: "user", text: "why?" },
@@ -17,6 +17,20 @@ describe("startsCollapsed", () => {
   it("a fold chosen by hand still wins over the collapsed start", () => {
     expect(foldOf("expanded", startsCollapsed())).toBe("expanded");
     expect(foldOf("minimized", startsCollapsed())).toBe("minimized");
+  });
+});
+
+describe("thoughtsShown", () => {
+  it("hides Hangout thoughts until settings load, then follows Show thinking", () => {
+    expect(thoughtsShown(null, false)).toBe(false);
+    expect(thoughtsShown({ showThinking: false }, false)).toBe(false);
+    expect(thoughtsShown({ showThinking: true }, false)).toBe(true);
+    expect(thoughtsShown({}, false)).toBe(true);
+  });
+
+  it("Code's agent window shows thoughts even before settings load", () => {
+    expect(thoughtsShown(null, true)).toBe(true);
+    expect(thoughtsShown({ showThinking: false }, true)).toBe(true);
   });
 });
 

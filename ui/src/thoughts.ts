@@ -20,6 +20,16 @@ export function startsCollapsed(): boolean {
   return true;
 }
 
+/** Hangout thoughts wait until settings load. A missing Show thinking value
+ * still reads as on, matching a desktop older than the setting. Code's agent
+ * window always shows thoughts, even when Show thinking is off. */
+export function thoughtsShown(
+  settings: { showThinking?: boolean } | null,
+  embedded: boolean,
+): boolean {
+  return embedded || (settings !== null && settings.showThinking !== false);
+}
+
 /** A fold chosen by hand wins; otherwise thoughts start collapsed. */
 export function foldOf(stored: Fold | undefined, startCollapsed: boolean): Fold {
   return stored ?? (startCollapsed ? "minimized" : "expanded");
