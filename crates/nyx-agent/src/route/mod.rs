@@ -737,6 +737,9 @@ pub struct RouteInput<'a> {
     /// at stake. Not research (it needs the web), code or reasoning. Only
     /// such a turn may take the warm-local default online.
     pub light_chat: bool,
+    /// Preferred provider route for light chat hysteresis in this session,
+    /// kept until it fails, cools, benches, or exhausts quota.
+    pub light_provider: Option<nyx_core::model_registry::Route>,
     /// What the typed chat asks for, when the ask reader read the turn.
     /// Research, debugging, multi-file code, plans and designs stay online.
     pub ask_kind: Option<ask::AskKind>,
@@ -994,6 +997,17 @@ fn auto_ok(reg: &Registry, profiles: &BTreeMap<String, ModelProfile>, lane: &str
 }
 
 pub(crate) fn in_auto_pool(reg: &Registry, m: &str) -> bool {
+    let gone = reg.get(m).is_some_and(|r| {
+        r.meta
+            .card
+            .gone_since
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    });
+    if gone {
+        return false;
+    }
     let non_text = || {
         reg.get(m).is_some_and(|r| {
             r.meta
@@ -1008,13 +1022,106 @@ pub(crate) fn in_auto_pool(reg: &Registry, m: &str) -> bool {
             || providers::is_openrouter_router(split_provider_model(m).map_or("", |(_, id)| id)))
 }
 
-/// grok-4.20-multi-agent and its dated or `-latest` ids.
+/// grok-4.20-multi-agent and its dated, prefixed, or `-latest` ids.
 pub(crate) fn is_multi_agent(model: &str) -> bool {
-    model
-        .trim()
-        .to_ascii_lowercase()
+    let trimmed = model.trim();
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    tail.to_ascii_lowercase()
         .strip_prefix("grok-4.20-multi-agent")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+pub(crate) fn multi_agent_named(input: &RouteInput<'_>, id: &str) -> bool {
+    is_multi_agent(id)
+        && input.named_model.is_some_and(|name| {
+            let norm = name.to_ascii_lowercase().replace([' ', '_'], "-");
+            norm.contains("multi-agent") && task_steer::names(id, name)
+        })
+}
+
+pub(crate) fn multi_agent_allowed_for_turn(input: &RouteInput<'_>) -> bool {
+    !input.needs_tools
+        && !input.light_chat
+        && !input.adult
+        && input.ask_kind == Some(ask::AskKind::Research)
+        && ask::is_deep_research(input.text)
+}
+
+pub(crate) fn multi_agent_eligible(input: &RouteInput<'_>, id: &str) -> bool {
+    !is_multi_agent(id) || multi_agent_named(input, id) || multi_agent_allowed_for_turn(input)
+}
+
+pub(crate) fn is_never_default(reg: &Registry, id: &str) -> bool {
+    reg.get(id)
+        .is_some_and(|r| r.meta.card.roles.iter().any(|x| x == "never_default"))
+}
+
+pub(crate) fn is_heavy_tier(reg: &Registry, id: &str) -> bool {
+    is_multi_agent(id)
+        || reg.get(id).is_some_and(|r| {
+            matches!(
+                r.meta.card.tier.as_deref(),
+                Some("flagship" | "deep_research")
+            ) || r
+                .meta
+                .card
+                .roles
+                .iter()
+                .any(|x| x == "never_default" || x == "deep_research")
+        })
+}
+
+pub(crate) fn sole_current_multi_agent(input: &RouteInput<'_>, ids: &[&str]) -> bool {
+    input.ask_kind.is_none()
+        && is_multi_agent(input.current_model)
+        && !ids.is_empty()
+        && ids.iter().all(|id| is_multi_agent(id))
+}
+
+pub(crate) fn model_lane_for<'a>(
+    light_chat: bool,
+    needs_image: bool,
+    attn: attention::Attention,
+    ask_kind: Option<ask::AskKind>,
+    lane: &'a str,
+    table: &table::RoutingTable,
+) -> &'a str {
+    if light_chat
+        && !needs_image
+        && !matches!(
+            attn,
+            attention::Attention::Escalate | attention::Attention::ForceTop
+        )
+        && matches!(
+            ask_kind,
+            Some(
+                ask::AskKind::Greeting
+                    | ask::AskKind::QuickFact
+                    | ask::AskKind::Chat
+                    | ask::AskKind::Creative
+            )
+        )
+        && (!table.rows("chat:quick").is_empty() || table.rows(lane).is_empty())
+    {
+        "chat:quick"
+    } else {
+        lane
+    }
+}
+
+fn model_lane<'a>(
+    input: &'a RouteInput<'_>,
+    attn: attention::Attention,
+    table: &table::RoutingTable,
+) -> &'a str {
+    model_lane_for(
+        input.light_chat,
+        input.needs_image,
+        attn,
+        input.ask_kind,
+        input.lane(),
+        table,
+    )
 }
 
 /// grok-4.20-multi-agent reads `reasoning.effort` as how many agents run, not
@@ -1180,7 +1287,9 @@ impl Router {
                 }
                 let mut sub_rules = Vec::new();
                 let sub_input = RouteInput {
-                    episode_model: input.episode_model.filter(|ep| filtered.contains(ep)),
+                    episode_model: input
+                        .episode_model
+                        .filter(|ep| filtered.contains(ep) || !multi_agent_eligible(input, ep)),
                     ..input.clone()
                 };
                 let pick = Self::pick_model(
@@ -1235,13 +1344,21 @@ impl Router {
             // Research needs the web: the cloud model with the best known
             // search score takes it. Unknown scores never exclude a model,
             // they only leave the pick to the usual order below.
+            let allow_ma = multi_agent_allowed_for_turn(input);
             let searchers: Vec<&str> = cloud_ids
                 .iter()
                 .copied()
+                .filter(|id| multi_agent_eligible(input, id))
                 .filter(|id| {
-                    reg.get(id).is_none_or(|r| {
-                        r.meta.tool_calling != Some(false) && r.meta.card.caps.tools != Some(0)
-                    })
+                    if is_multi_agent(id) {
+                        allow_ma
+                    } else {
+                        !is_never_default(reg, id)
+                            && reg.get(id).is_none_or(|r| {
+                                r.meta.tool_calling != Some(false)
+                                    && r.meta.card.caps.tools != Some(0)
+                            })
+                    }
                 })
                 .collect();
             let search = |id: &str| reg.scores(id).and_then(|s| s.search);
@@ -1257,12 +1374,30 @@ impl Router {
             }
         }
         if is_light {
-            let picked = if input.quota.openrouter.is_free_tier != Some(false) {
-                try_subset(&openrouter_free, "chat:openrouter_light", rules)
-                    .or_else(|| try_subset(&openrouter_all, "chat:openrouter_light", rules))
-            } else {
-                try_subset(&openrouter_all, "chat:openrouter_light", rules)
-            };
+            let pref = input.light_provider.and_then(|pref_route| {
+                let same_route: Vec<&str> = cloud_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| reg.get(id).is_some_and(|r| r.route() == pref_route))
+                    .collect();
+                let tag = if matches!(
+                    pref_route,
+                    nyx_core::model_registry::Route::OpenRouterFree
+                        | nyx_core::model_registry::Route::OpenRouterPaid
+                ) {
+                    "chat:openrouter_light"
+                } else {
+                    "chat:light_stay"
+                };
+                try_subset(&same_route, tag, rules)
+            });
+            let picked = pref.or_else(|| match input.quota.openrouter.is_free_tier {
+                Some(true) => try_subset(&openrouter_free, "chat:openrouter_light", rules),
+                Some(false) => try_subset(&openrouter_paid, "chat:openrouter_light", rules)
+                    .or_else(|| try_subset(&openrouter_all, "chat:openrouter_light", rules)),
+                None => try_subset(&openrouter_free, "chat:openrouter_light", rules)
+                    .or_else(|| try_subset(&openrouter_all, "chat:openrouter_light", rules)),
+            });
             if let Some(pick) = picked {
                 return pick;
             }
@@ -1309,35 +1444,6 @@ impl Router {
             rules.push("registry:empty".into());
             return keep(current);
         }
-        let auto_ok = |m: &str| auto_ok(reg, profiles, input.lane(), m);
-        let allowed = |m: &str| in_auto_pool(reg, m);
-        // A provider model ranks after xAI and the device unless the routing
-        // table ranks it for this step.
-        let xai_first = |ranked: &mut Vec<String>| {
-            ranked.sort_by_key(|m| {
-                policy::is_new_provider(reg, m) && table.row(input.lane(), m).is_none()
-            });
-        };
-        // Failover PR 6: the scorer's read of this pick — the quota
-        // ledger, the task's size and needs, the turn's goal, and the
-        // hard facts (sensitive, explicit, the governor's level) its
-        // filters run on. It orders every ranked list below in place of
-        // PR 5's placeholder long-task sort: hard filters first, then
-        // the route ladder — tiers by route and size, the weighed score
-        // inside a tier (see score::order).
-        let score_ctx = score::ScoreCtx {
-            lane: input.lane(),
-            size: input.size,
-            goal: input.goal.as_ref().map(|g| g.goal),
-            sensitive: input.local.sensitive,
-            adult: input.adult,
-            level: input.local.capacity.level,
-            quota: &input.quota,
-            ctx_tokens: input.ctx_tokens,
-            now_ms,
-            canary: input.probation_canary,
-            helper: live::in_helper(),
-        };
         let attn = attention::decide(&attention::AttentionInput {
             class: input.lane(),
             text: input.text,
@@ -1349,6 +1455,40 @@ impl Router {
             escalate_bias: input.escalate_bias,
             prior_escalated: input.prior_escalated,
         });
+        let mlane = model_lane(input, attn.kind, table);
+        let auto_ok = |m: &str| auto_ok(reg, profiles, mlane, m);
+        let allowed = |m: &str| in_auto_pool(reg, m);
+        // A provider model ranks after xAI and the device unless the routing
+        // table ranks it for this step.
+        let xai_first = |ranked: &mut Vec<String>| {
+            ranked.sort_by_key(|m| {
+                policy::is_new_provider(reg, m) && table.row(mlane, m).is_none()
+            });
+        };
+        let allow_multi_agent = multi_agent_allowed_for_turn(input)
+            || ids.iter().any(|id| multi_agent_named(input, id))
+            || sole_current_multi_agent(input, ids);
+        // Failover PR 6: the scorer's read of this pick — the quota
+        // ledger, the task's size and needs, the turn's goal, and the
+        // hard facts (sensitive, explicit, the governor's level) its
+        // filters run on. It orders every ranked list below in place of
+        // PR 5's placeholder long-task sort: hard filters first, then
+        // the route ladder — tiers by route and size, the weighed score
+        // inside a tier (see score::order).
+        let score_ctx = score::ScoreCtx {
+            lane: mlane,
+            size: input.size,
+            goal: input.goal.as_ref().map(|g| g.goal),
+            sensitive: input.local.sensitive,
+            adult: input.adult,
+            level: input.local.capacity.level,
+            quota: &input.quota,
+            ctx_tokens: input.ctx_tokens,
+            now_ms,
+            canary: input.probation_canary,
+            helper: live::in_helper(),
+            allow_multi_agent,
+        };
         if !gb && reg.entitlement.credential == Credential::None {
             // No sign-in: nothing native is included, but a provider you set
             // up still answers on its own key and grant. Auto ranks those
@@ -1359,6 +1499,7 @@ impl Router {
                 .filter(|m| {
                     (policy::is_new_provider(reg, m) || crate::chatgpt_plan::is_model(m))
                         && allowed(m)
+                        && (allow_multi_agent || !is_multi_agent(m))
                 })
                 .collect();
             // Mid-episode, the model the episode runs on keeps the next step.
@@ -1377,7 +1518,7 @@ impl Router {
             } else {
                 &fitting
             };
-            let ranked = policy::rank(input.lane(), pool, table, reg, current, input.ctx_tokens);
+            let ranked = policy::rank(mlane, pool, table, reg, current, input.ctx_tokens);
             let mut ranked = score::order(ranked, reg, table, &score_ctx, true, rules);
             if e2 {
                 let away = input.episode_model.unwrap_or(current).trim().to_string();
@@ -1397,12 +1538,14 @@ impl Router {
             .copied()
             .filter(|m| allowed(m))
             .filter(|m| auto_ok(m))
+            .filter(|m| allow_multi_agent || !is_multi_agent(m))
             .collect();
         let preferred: Vec<&str> = ids
             .iter()
             .copied()
-            .filter(|m| allowed(m) || table.row(input.lane(), m).is_some())
-            .filter(|m| auto_ok(m) || table.row(input.lane(), m).is_some())
+            .filter(|m| allowed(m) || table.row(mlane, m).is_some())
+            .filter(|m| auto_ok(m) || table.row(mlane, m).is_some())
+            .filter(|m| allow_multi_agent || !is_multi_agent(m))
             .collect();
         // A degraded model is still eligible, but an episode leaves it when a
         // healthy one can take over.
@@ -1440,7 +1583,9 @@ impl Router {
                 // A provider model with no key or no grant for this data: xAI takes it.
                 rules.push("provider:ungranted".into());
             }
-            if let Some(s) = successor(reg, from, &own).filter(|s| bar_none(s)) {
+            if let Some(s) = successor(reg, from, &own)
+                .filter(|s| bar_none(s) && (allow_multi_agent || !is_multi_agent(s)))
+            {
                 rules.push(format!("{tag}:redirect"));
                 return ModelPick {
                     model: s,
@@ -1448,7 +1593,9 @@ impl Router {
                     replaced: Some(from.to_string()),
                 };
             }
-            if let Some(base) = fast_base(reg, from).filter(|b| own.contains(b) && bar_none(b)) {
+            if let Some(base) = fast_base(reg, from).filter(|b| {
+                own.contains(b) && bar_none(b) && (allow_multi_agent || !is_multi_agent(b))
+            }) {
                 rules.push(format!("{tag}:base"));
                 return ModelPick {
                     model: base.to_string(),
@@ -1456,13 +1603,16 @@ impl Router {
                     replaced: Some(from.to_string()),
                 };
             }
-            let mut ranked =
-                policy::rank(input.lane(), pool, table, reg, current, input.ctx_tokens);
+            let mut ranked = policy::rank(mlane, pool, table, reg, current, input.ctx_tokens);
             xai_first(&mut ranked);
-            let ranked = score::order(ranked, reg, table, &score_ctx, true, rules);
+            let mut ranked = score::order(ranked, reg, table, &score_ctx, true, rules);
+            if !allow_multi_agent {
+                ranked.retain(|m| !is_multi_agent(m));
+            }
             let chain = policy::fallback_chain(from, pool);
             match chain
                 .into_iter()
+                .filter(|m| allow_multi_agent || !is_multi_agent(m))
                 .find(|m| ranked.contains(m))
                 .or_else(|| ranked.first().cloned())
             {
@@ -1492,11 +1642,24 @@ impl Router {
             }
         };
         if let Some(ep) = input.episode_model.map(str::trim).filter(|m| !m.is_empty()) {
-            if sound(ep) && !e2 {
+            let ep_ma_blocked =
+                !multi_agent_eligible(input, ep) && !sole_current_multi_agent(input, ids);
+            let ep_heavy_drop = input.light_chat
+                && !attn.kind.breaks_episode_sticky()
+                && is_heavy_tier(reg, ep)
+                && (input.pin_turns.is_some() || mlane == "chat:quick")
+                && pool.iter().any(|m| !is_heavy_tier(reg, m));
+            if ep_ma_blocked || ep_heavy_drop {
+                rules.push(if input.pin_turns.is_some() {
+                    "pin:drop_heavy".into()
+                } else {
+                    "episode:drop_heavy".into()
+                });
+            } else if sound(ep) && !e2 {
                 // Mid-flow: break sticky when attention says the ask needs a stronger model.
                 let mut ranked = attention::rank_models(
                     attn.kind,
-                    input.lane(),
+                    mlane,
                     preferred_pool,
                     table,
                     reg,
@@ -1533,7 +1696,7 @@ impl Router {
                                     policy::pin_switch(
                                         old,
                                         new,
-                                        input.lane(),
+                                        mlane,
                                         input.ctx_tokens,
                                         turns,
                                     )
@@ -1577,6 +1740,7 @@ impl Router {
                 pool.iter()
                     .copied()
                     .filter(|m| *m != away && policy::is_new_provider(reg, m) == theirs)
+                    .filter(|m| !is_multi_agent(m))
                     .filter(|m| bar_none(m))
                     .filter(|m| {
                         !theirs
@@ -1619,11 +1783,15 @@ impl Router {
         }
         if !gb
             && reg.entitlement.credential == Credential::ApiKey
-            && table.rows(input.lane()).is_empty()
+            && table.rows(mlane).is_empty()
             && ids.contains(&current)
             && !policy::is_new_provider(reg, current)
             && !e2
             && !attn.kind.breaks_episode_sticky()
+            && multi_agent_eligible(input, current)
+            && !(input.light_chat
+                && is_heavy_tier(reg, current)
+                && pool.iter().any(|m| !is_heavy_tier(reg, m)))
         {
             // A key has no evals (they spend only the plan pool), so with no table
             // row the call keeps its own included model instead of the cheapest.
@@ -1632,7 +1800,7 @@ impl Router {
         }
         let mut ranked = attention::rank_models(
             attn.kind,
-            input.lane(),
+            mlane,
             preferred_pool,
             table,
             reg,
@@ -1648,7 +1816,7 @@ impl Router {
             attn.kind == attention::Attention::Stay,
             rules,
         );
-        long_context_first(&mut ranked, reg, input.lane(), input.ctx_tokens, rules);
+        long_context_first(&mut ranked, reg, mlane, input.ctx_tokens, rules);
         if e2 {
             let away = input.episode_model.unwrap_or(current).trim().to_string();
             ranked.retain(|m| *m != away);
@@ -1660,7 +1828,7 @@ impl Router {
         }
         match ranked.first() {
             Some(m) => {
-                let row = table.row(input.lane(), m).is_some();
+                let row = table.row(mlane, m).is_some();
                 rules.push(if row { "table" } else { "model:cheapest" }.into());
                 if !row && policy::is_new_provider(reg, m) {
                     // A provider model you set up, with no xAI model to take the step.
@@ -1924,6 +2092,13 @@ impl Router {
                 }
             }
             None => ids,
+        };
+        let ids: Vec<&str> = if sole_current_multi_agent(input, &ids) {
+            ids
+        } else {
+            ids.into_iter()
+                .filter(|id| multi_agent_eligible(input, id))
+                .collect()
         };
         let row = policy::class_row(input.lane());
         let band = row.map(|r| ladder::Band::tuned(r, input.bump, input.start));

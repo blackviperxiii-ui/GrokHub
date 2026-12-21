@@ -1225,7 +1225,14 @@ pub fn takes_reasoning(id: &str, meta: &ModelMeta) -> bool {
 pub fn auto_pickable(id: &str, meta: &ModelMeta, need: &PickNeed) -> bool {
     let wire = split_provider_model(id).map_or(id, |(_, m)| m);
     !is_openrouter_router(wire)
+        && !super::is_multi_agent(id)
         && meta.deprecated != Some(true)
+        && meta
+            .card
+            .gone_since
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
         && !super::policy::utility_model(id)
         && meta
             .output_modalities

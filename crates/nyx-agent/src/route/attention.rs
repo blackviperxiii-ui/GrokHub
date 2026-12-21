@@ -199,8 +199,10 @@ pub fn read_request(inp: &AttentionInput<'_>) -> RequestRead {
     let blast_radius = has_signal(&t, BLAST);
     let multi_file = has_signal(&t, MULTI_FILE)
         || t.matches(".rs").count() + t.matches(".py").count() + t.matches(".ts").count() >= 3;
-    let ambiguous = has_signal(&t, AMBIGUOUS) || (inp.d > 0.45 && inp.d < 0.7 && t.contains('?'));
-    let unclear_diagnosis = has_signal(&t, DIAGNOSIS) && (ambiguous || inp.d > 0.4);
+    let raw_ambiguous = has_signal(&t, AMBIGUOUS);
+    let has_diagnosis = has_signal(&t, DIAGNOSIS);
+    let ambiguous = raw_ambiguous && has_diagnosis;
+    let unclear_diagnosis = has_diagnosis && (raw_ambiguous || inp.d > 0.4);
     let code_heavy = has_signal(&t, CODE_HEAVY) || (inp.needs_tools && t.contains("```"));
     let light_follow = t.chars().count() < 96 && has_signal(&t, LIGHT_FOLLOW);
     RequestRead {
@@ -283,13 +285,6 @@ pub fn decide(inp: &AttentionInput<'_>) -> AttentionDecision {
             kind: Attention::Escalate,
             rule: "attn:escalate:multi",
             why: "messy multi-file or heavy code work needs a stronger model",
-        };
-    }
-    if read.ambiguous && inp.d > 0.45 {
-        return AttentionDecision {
-            kind: Attention::Escalate,
-            rule: "attn:escalate:ambiguous",
-            why: "ambiguous ask needs more care",
         };
     }
     if inp.d > 0.7 || (inp.d > 0.55 && inp.ctx_tokens > 80_000) {
@@ -402,6 +397,7 @@ pub fn rank_models(
             let need = top_need();
             let mut out: Vec<&str> = candidates.to_vec();
             out.retain(|id| !id.to_ascii_lowercase().contains("non-reasoning"));
+            out.retain(|id| !super::is_multi_agent(id));
             if out.is_empty() {
                 return policy::rank(class, candidates, table, reg, current, ctx_tokens);
             }
@@ -575,5 +571,41 @@ mod tests {
             1_000,
         );
         assert_eq!(de, vec!["grok-non-reasoning".to_string()]);
+    }
+
+    #[test]
+    fn casual_ambiguity_words_and_question_marks_do_not_escalate() {
+        for text in [
+            "maybe we try that in 2026?",
+            "not sure what movie to watch tonight?",
+            "sometimes this week feels weird?",
+            "might be fine, no idea?",
+            "is it unclear?",
+        ] {
+            let d = decide(&inp("chat:default", text, 0.5));
+            assert_eq!(d.kind, Attention::Stay, "{text}: {}", d.rule);
+        }
+    }
+
+    #[test]
+    fn rank_models_excludes_multi_agent_on_escalation() {
+        let mut reg = Registry::default();
+        for id in ["grok-4.20-multi-agent-0309", "grok-4.7"] {
+            let mut r = nyx_core::model_registry::ModelRecord::default();
+            r.meta.id = id.into();
+            r.state = nyx_core::model_registry::ModelState::Live;
+            reg.models.insert(id.into(), r);
+        }
+        let table = super::super::table::RoutingTable::default();
+        let esc = rank_models(
+            Attention::Escalate,
+            "chat:default",
+            &["grok-4.20-multi-agent-0309", "grok-4.7"],
+            &table,
+            &reg,
+            "grok-4.20-multi-agent-0309",
+            1_000,
+        );
+        assert_eq!(esc, vec!["grok-4.7".to_string()]);
     }
 }
