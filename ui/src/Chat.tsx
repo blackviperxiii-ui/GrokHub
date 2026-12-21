@@ -1371,7 +1371,7 @@ function LogItem({
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
   onConfirm: (item: Item, yes: boolean) => void;
-  /** Findings Run selected or Do all: put the prompts in the composer, unsent. */
+  /** Findings Run selected or Do all: send the prompts as the next chat turn. */
   onFix: (text: string) => void;
   /** A panel button: the chat sends its action as the next turn. */
   onPanelAction: (panelId: string, action: string) => void;
@@ -2044,11 +2044,10 @@ function ChatInner({
    * or it runs in another chat. Nothing shows them as waiting; they go as
    * the next message once that reply ends, or back to the box on Stop. */
   const afterReply = useRef<string[]>([]);
-  /** Texts the window put in the box for the app, a card or a model (a fix
-   * button's prompt, a Pulse card's offer, a resume block Stop put back).
-   * Sent from the box they aren't typed, so their `@` references stay text
-   * (`send_chat`'s `untyped`). A stale one only keeps a reference to the
-   * same thing unread. */
+  /** Texts the window put in the box for the app, a card or a model (a
+   * Pulse card's offer, a resume block Stop put back). Sent from the box
+   * they aren't typed, so their `@` references stay text (`send_chat`'s
+   * `untyped`). A stale one only keeps a reference to the same thing unread. */
   const boxUntyped = useRef<string[]>([]);
   /** The box belongs to the chat it was typed in: what was in it when the
    * person left a chat, by chat, back in the box when they return. */
@@ -3738,6 +3737,17 @@ function ChatInner({
     else void deliver(text, [], false);
   }
 
+  /** Findings Run selected or Do all send the prompts as a turn, or steer
+   * them into a running reply, the same way a panel button does. The
+   * prompt is a model's, so `@` references in it stay text. */
+  function applyFix(text: string) {
+    const prompt = text.trim();
+    if (!prompt) return;
+    noteUntyped(prompt, [prompt]);
+    if (busyRef.current) void steerIn(prompt);
+    else void deliver(prompt, [], false);
+  }
+
   function dismissPanel(row: number) {
     setItems((now) => now.map((item, i) => (i === row && item.kind === "panel" ? { ...item, dismissed: true } : item)));
   }
@@ -4402,10 +4412,7 @@ function ChatInner({
     },
     answerCard,
     settleConfirm,
-    applyFix: (text) => {
-      boxUntyped.current = [text];
-      setDraft(text);
-    },
+    applyFix,
     panelAction,
     dismissPanel: dismissPanel,
     chipPick: (key) => {
@@ -4436,11 +4443,7 @@ function ChatInner({
       },
       answerCard,
       settleConfirm,
-      applyFix: (text) => {
-        // A model wrote the fix's prompt: in the box, it isn't typed.
-        boxUntyped.current = [text];
-        setDraft(text);
-      },
+      applyFix,
       panelAction,
       dismissPanel: dismissPanel,
       chipPick: (key) => {

@@ -356,8 +356,8 @@ pub struct WireFinding {
     pub text: String,
 }
 
-/// One fix pill on a findings card. `prompt` is what the pill puts in the
-/// composer (`Fix::prompt`).
+/// One fix pill on a findings card. `prompt` is the text Run selected or
+/// Do all sends as the next chat turn (`Fix::prompt`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireFix {
