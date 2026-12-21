@@ -33,6 +33,15 @@ pub const NEAR_DUP_COSINE: f32 = 0.92;
 /// Set when a person approves a proposed line.
 const APPROVED_TAG: &str = "approved";
 
+/// Personal card the user pinned so dialogue reflection must not overwrite it.
+pub const PINNED_TAG: &str = "pinned";
+
+/// Tag prefix for rolling Personal slot keys (`slot:<key>`).
+pub const SLOT_TAG_PREFIX: &str = "slot:";
+
+/// Source prefix for dialogue-reflect Personal writes.
+pub const DIALOGUE_REFLECT_SOURCE: &str = "reflect:dialogue";
+
 /// One approve or reject, with the confidence the line had.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApprovalSample {
@@ -213,6 +222,12 @@ pub struct MemoryRow {
     pub learned: String,
     /// What to keep watching, validating, or improving going forward.
     pub continue_learning: String,
+    /// User pinned this card so auto-reflection must leave it alone.
+    pub pinned: bool,
+    /// Typed or edited by the user (`source: user` or `added`/`edited` tags).
+    pub user_edited: bool,
+    /// Rolling summary slot key when this row came from dialogue reflection.
+    pub slot_key: Option<String>,
 }
 
 impl MemoryRow {
@@ -236,6 +251,9 @@ impl MemoryRow {
         }
         if self.paused {
             out.push_str(" · paused");
+        }
+        if self.pinned {
+            out.push_str(" · pinned");
         }
         out
     }
@@ -355,6 +373,200 @@ pub fn add_fact(
 /// Pause a row so the agent stops using it, or use it again.
 pub fn pause_node(store: &AmrStore, id: &str, paused: bool) -> Result<(), AmrError> {
     store.set_paused(id, paused)
+}
+
+/// Pin or unpin a Personal card. Pinned cards survive later dialogue reflection.
+pub fn pin_node(store: &AmrStore, id: &str, pinned: bool) -> Result<(), AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    let mut node = store
+        .live_node(id)
+        .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+    let has = node.tags.iter().any(|t| t == PINNED_TAG);
+    if has == pinned {
+        return Ok(());
+    }
+    if pinned {
+        node.tags.push(PINNED_TAG.to_string());
+    } else {
+        node.tags.retain(|t| t != PINNED_TAG);
+    }
+    store.resave(&node)
+}
+
+/// Tag string for a Personal slot key.
+pub fn slot_tag(slot_key: &str) -> String {
+    format!("{SLOT_TAG_PREFIX}{}", slot_key.trim())
+}
+
+/// Stable node id for a Personal rolling slot (`personal-<12 hex>`).
+pub fn personal_slot_id(slot_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("personal-slot\n{}", slot_key.trim()).as_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("personal-{hex}")
+}
+
+/// True when the node was typed or edited by the user.
+pub fn node_is_user_edited(node: &Node) -> bool {
+    node.source == "user"
+        || node
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "explicit" | "added" | "edited"))
+}
+
+/// True when the node carries the Personal pin tag.
+pub fn node_is_pinned(node: &Node) -> bool {
+    node.tags.iter().any(|t| t == PINNED_TAG)
+}
+
+/// True when dialogue reflection must leave this node alone.
+pub fn node_is_protected(node: &Node) -> bool {
+    node_is_user_edited(node) || node_is_pinned(node)
+}
+
+/// Slot key from a `slot:` tag, when present.
+pub fn node_slot_key(node: &Node) -> Option<String> {
+    node.tags.iter().find_map(|t| {
+        t.strip_prefix(SLOT_TAG_PREFIX)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// What [`upsert_personal_slot`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotUpsert {
+    /// Wrote or refreshed the rolling summary for this slot.
+    Applied { id: String },
+    /// An edited or pinned card already owns this slot.
+    SkippedProtected { id: String },
+    /// Nothing to write.
+    SkippedEmpty,
+}
+
+/// Maintain one rolling Personal summary keyed by `slot_key`. Never overwrites
+/// a user-edited or pinned row. Updates evidence, last_seen, and confidence on
+/// the stable slot id; supersedes any older unprotected same-slot duplicates.
+pub fn upsert_personal_slot(
+    store: &AmrStore,
+    group: PersonalGroup,
+    slot_key: &str,
+    summary: &str,
+    confidence: f32,
+    source: &str,
+    now_ms: u64,
+) -> Result<SlotUpsert, AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    let slot_key = slot_key.trim();
+    let summary = summary.trim();
+    if slot_key.is_empty() || summary.is_empty() || summary.contains(['\n', '\r']) {
+        return Ok(SlotUpsert::SkippedEmpty);
+    }
+    if !store.memory_writes() {
+        return Err(AmrError::WritesOff);
+    }
+    let tag = slot_tag(slot_key);
+    let id = personal_slot_id(slot_key);
+    let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let confidence = confidence.clamp(0.0, 1.0);
+
+    let superseded = store.superseded_ids();
+    let loaded = store.load_live();
+    for other in loaded.nodes.iter().filter(|n| {
+        n.id != id
+            && !superseded.contains(&n.id)
+            && n.node_type.is_user_model()
+            && n.tags.iter().any(|t| t == &tag)
+    }) {
+        if node_is_protected(other) {
+            return Ok(SlotUpsert::SkippedProtected {
+                id: other.id.clone(),
+            });
+        }
+    }
+
+    if let Some(existing) = store.live_node(&id) {
+        if node_is_protected(&existing) {
+            return Ok(SlotUpsert::SkippedProtected { id });
+        }
+        let mut node = existing;
+        node.body = format!("{summary}\n");
+        node.node_type = group.node_type();
+        node.updated = stamp.clone();
+        node.source = source.to_string();
+        node.confidence = confidence.max(node.confidence);
+        if !node.tags.iter().any(|t| t == &tag) {
+            node.tags.push(tag);
+        }
+        if !node.tags.iter().any(|t| t == "dialogue_reflect") {
+            node.tags.push("dialogue_reflect".into());
+        }
+        node.add_evidence(1);
+        node.profile.last_seen = stamp;
+        store.rewrite(&node)?;
+        supersede_same_topic(store, &id)?;
+        return Ok(SlotUpsert::Applied { id });
+    }
+
+    let draft = NodeDraft {
+        id: id.clone(),
+        node_type: group.node_type(),
+        created: stamp.clone(),
+        updated: stamp.clone(),
+        source: source.to_string(),
+        confidence,
+        tags: vec![tag, "dialogue_reflect".into()],
+        body: format!("{summary}\n"),
+        sensitivity: super::write::sensitivity_for(summary),
+        consent_ref: String::new(),
+    };
+    match store.remember(&draft) {
+        Ok(_) => {}
+        Err(AmrError::DuplicateId(_)) => {
+            store.revive(&id)?;
+            store.set_paused(&id, false)?;
+            let mut node = store
+                .live_node(&id)
+                .ok_or_else(|| AmrError::MissingNode(id.clone()))?;
+            if node_is_protected(&node) {
+                return Ok(SlotUpsert::SkippedProtected { id });
+            }
+            node.body = format!("{summary}\n");
+            node.node_type = group.node_type();
+            node.updated = stamp.clone();
+            node.source = source.to_string();
+            node.confidence = confidence.max(node.confidence);
+            if !node.tags.iter().any(|t| t == "dialogue_reflect") {
+                node.tags.push("dialogue_reflect".into());
+            }
+            if !node.tags.iter().any(|t| t.starts_with(SLOT_TAG_PREFIX)) {
+                node.tags.push(slot_tag(slot_key));
+            }
+            node.add_evidence(1);
+            node.profile.last_seen = stamp;
+            store.rewrite(&node)?;
+        }
+        Err(err) => return Err(err),
+    }
+    // Supersede any unprotected same-slot or same-topic leftovers.
+    let loaded = store.load_live();
+    let superseded = store.superseded_ids();
+    for other in loaded.nodes.iter().filter(|n| {
+        n.id != id
+            && !superseded.contains(&n.id)
+            && n.tags.iter().any(|t| t == &slot_tag(slot_key))
+            && !node_is_protected(n)
+    }) {
+        let _ = store.link(&id, &other.id, EdgeRel::Supersedes);
+    }
+    supersede_same_topic(store, &id)?;
+    Ok(SlotUpsert::Applied { id })
 }
 
 /// Everything Personal shows, as one readable Markdown file, grouped, with
@@ -638,6 +850,9 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 why_saved: n.why_saved.clone(),
                 learned: n.learned.clone(),
                 continue_learning: n.continue_learning.clone(),
+                pinned: node_is_pinned(n),
+                user_edited: node_is_user_edited(n),
+                slot_key: node_slot_key(n),
             }
         })
         .collect();

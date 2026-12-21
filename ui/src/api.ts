@@ -1452,6 +1452,12 @@ export interface MemoryRow {
   learned?: string;
   /** What to keep watching, validating, or improving going forward. */
   continueLearning?: string;
+  /** Pinned so auto-reflection cannot overwrite this card. */
+  pinned?: boolean;
+  /** Typed or edited by the user. */
+  userEdited?: boolean;
+  /** Rolling summary slot key when present. */
+  slotKey?: string | null;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1669,6 +1675,11 @@ export function pauseMemoryRow(
   return announcePersonalWrite(invoke<MemoryNotes>("pause_memory_row", { id, paused }));
 }
 
+/** Pin or unpin a Personal card so dialogue reflection cannot overwrite it. */
+export function pinMemoryRow(id: string, pinned: boolean): Promise<MemoryNotes> {
+  return announcePersonalWrite(invoke<MemoryNotes>("pin_memory_row", { id, pinned }));
+}
+
 /** The groups a line can be added to: the key sent, and the name shown. */
 export const PERSONAL_ADD_GROUPS = [
   ["about", "About you"],
@@ -1751,6 +1762,13 @@ export function wipePersonal(): Promise<PersonalWiped> {
   return announcePersonalWrite(invoke<PersonalWiped>("wipe_personal"));
 }
 
+/** Pending auto SOUL.md change the Memory page can roll back. */
+export interface SoulRollback {
+  reason: string;
+  seq: number;
+  canRollback: boolean;
+}
+
 /** SOUL / USER / MEMORY tabs in the config memory folder. */
 export interface MemoryFiles {
   soul: string;
@@ -1765,6 +1783,8 @@ export interface MemoryFiles {
   /** Old chat lines still in MEMORY.md, offered once for removal. */
   rawLines: string[];
   rawTidyDone: boolean;
+  /** Auto SOUL.md change waiting for Rollback, when any. */
+  soulRollback?: SoulRollback | null;
 }
 
 export type MemoryTab = "SOUL.md" | "USER.md" | "MEMORY.md";
@@ -1783,6 +1803,11 @@ export function saveMemoryFile(
 
 export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
   return invoke<MemoryFiles>("restore_memory_file", { name });
+}
+
+/** Roll back the latest SelfManage SOUL.md ChangeLedger write. */
+export function rollbackSoulMemory(): Promise<MemoryFiles> {
+  return invoke<MemoryFiles>("rollback_soul_memory");
 }
 
 export interface ReflectResult {
