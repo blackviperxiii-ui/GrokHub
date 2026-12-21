@@ -86,11 +86,18 @@ export function useLocalSetup({
   const library = useRef<LibraryStatus | null>(null);
   const running = useRef(false);
   const stopRequested = useRef(false);
+  const dismissed = useRef(false);
+  const enabledRef = useRef(enabled);
   const resumeQueued = useRef(false);
   const retries = useRef(0);
   const retryTimer = useRef<number | undefined>(undefined);
   const again = useRef<() => void>(() => {});
   const waiters = useRef(new Set<() => void>());
+  useEffect(() => {
+    enabledRef.current = enabled;
+    if (!enabled) window.clearTimeout(retryTimer.current);
+  }, [enabled]);
+  useEffect(() => () => window.clearTimeout(retryTimer.current), []);
   const wake = useCallback(() => {
     for (const fn of [...waiters.current]) fn();
   }, []);
@@ -193,9 +200,10 @@ export function useLocalSetup({
   }, [halted]);
 
   const run = useCallback(async () => {
+    if (!enabledRef.current) return;
     if (running.current) {
       // Continue after Stop, while the stopped attempt is still settling.
-      if (stopRequested.current) {
+      if (stopRequested.current && !dismissed.current) {
         resumeQueued.current = true;
         setPhase({ kind: "working", pct: null });
       }
@@ -207,6 +215,7 @@ export function useLocalSetup({
     let outcome: Outcome;
     try {
       outcome = await attempt();
+      if (stopRequested.current) outcome = "stopped";
     } catch (err) {
       outcome =
         err instanceof Stopped || stopRequested.current
@@ -215,6 +224,7 @@ export function useLocalSetup({
     } finally {
       running.current = false;
     }
+    if (dismissed.current || !enabledRef.current) return;
     if (resumeQueued.current) {
       resumeQueued.current = false;
       retries.current = 0;
@@ -264,6 +274,7 @@ export function useLocalSetup({
 
   const begin = useCallback(() => {
     if (!enabled) return;
+    dismissed.current = false;
     save("pending");
     retries.current = 0;
     void run();
@@ -280,16 +291,23 @@ export function useLocalSetup({
   }, [wake]);
 
   const resume = useCallback(() => {
+    dismissed.current = false;
     save("pending");
     retries.current = 0;
     void run();
   }, [run]);
 
   const dismiss = useCallback(() => {
+    const haltSetup = running.current || retryTimer.current !== undefined;
+    dismissed.current = true;
+    stopRequested.current = true;
+    resumeQueued.current = false;
     window.clearTimeout(retryTimer.current);
     clearSaved();
     setPhase({ kind: "idle" });
-  }, []);
+    if (haltSetup) halt();
+    wake();
+  }, [wake]);
 
   return { phase, size, begin, stop, resume, dismiss };
 }

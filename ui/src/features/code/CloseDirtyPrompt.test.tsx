@@ -200,4 +200,31 @@ describe("CloseDirtyPrompt", () => {
     expect(isEditorDirty()).toBe(false);
     await waitFor(() => expect(win.close).toHaveBeenCalledTimes(1));
   });
+
+  it("shows an error inside the prompt when Save rejects instead of failing silently", async () => {
+    save.mockRejectedValueOnce(new Error("disk full"));
+    setEditorDirty(true, "README.md");
+    render(<CloseDirtyPrompt />);
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    await act(async () => {
+      await closeHandler?.({ preventDefault: vi.fn() });
+    });
+    await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+    expect(win.close).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen the prompt unexpectedly when another source becomes dirty after cleaning", async () => {
+    setEditorDirty(true, "A.md");
+    render(<CloseDirtyPrompt />);
+    await waitFor(() => expect(closeHandler).not.toBeNull());
+    await act(async () => {
+      await closeHandler?.({ preventDefault: vi.fn() });
+    });
+    expect(screen.getByRole("alertdialog", { name: EDITOR_CLOSE_ASK })).toBeInTheDocument();
+    act(() => setEditorDirty(false, null));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    act(() => setEditorDirty(true, "B.md"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
 });

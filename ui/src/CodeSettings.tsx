@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { getCodeShip, saveCodeShip, type CodeShipSettings } from "./api";
 import { BoardWatchPanel } from "./BoardWatchPanel";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
@@ -24,6 +24,10 @@ export function ShipSettings() {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const seqRef = useRef(0);
+
   // Runs each time this page shows. A field typed in and not saved keeps the
   // edit; untouched, it takes the fresh value.
   const refresh = useEffectEvent((next: CodeShipSettings) => {
@@ -33,21 +37,34 @@ export function ShipSettings() {
     if (!was || typedExtra.join(",") === was.extraProtected.join(",")) setExtra(next.extraProtected.join(", "));
   });
   useEffect(() => {
+    const seq = ++seqRef.current;
     getCodeShip().then(
-      (next) => refresh(next),
-      (err) => setNote(errorText(err)),
+      (next) => {
+        if (seqRef.current === seq) refresh(next);
+      },
+      (err) => {
+        if (seqRef.current === seq) setNote(errorText(err));
+      },
     );
   }, []);
 
   async function save(next: CodeShipSettings) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const seq = ++seqRef.current;
+    setSaving(true);
     setNote(null);
     try {
       const saved = await saveCodeShip(next);
+      if (seqRef.current !== seq) return;
       setShip(saved);
       setBase(saved.autoBase);
       setExtra(saved.extraProtected.join(", "));
     } catch (err) {
-      setNote(errorText(err));
+      if (seqRef.current === seq) setNote(errorText(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
@@ -61,13 +78,13 @@ export function ShipSettings() {
         className="code-test-row"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!changed) return;
+          if (!changed || savingRef.current) return;
           void save({ ...ship, autoBase: base.trim(), extraProtected: typedExtra });
         }}
       >
         <label>
           PR base
-          <input value={base} spellCheck={false} autoComplete="off" onChange={(e) => setBase(e.target.value)} />
+          <input value={base} spellCheck={false} autoComplete="off" disabled={saving} onChange={(e) => setBase(e.target.value)} />
         </label>
         <label>
           Also protected
@@ -76,14 +93,19 @@ export function ShipSettings() {
             spellCheck={false}
             autoComplete="off"
             placeholder="main, release"
+            disabled={saving}
             onChange={(e) => setExtra(e.target.value)}
           />
         </label>
-        <button type="submit" disabled={!changed}>
+        <button type="submit" disabled={!changed || saving}>
           Save
         </button>
       </form>
-      <Toggle checked={ship.hosts.other} onChange={(on) => void save({ ...ship, hosts: { ...ship.hosts, other: on } })}>
+      <Toggle
+        checked={ship.hosts.other}
+        disabled={saving}
+        onChange={(on) => void save({ ...ship, hosts: { ...ship.hosts, other: on } })}
+      >
         Push to git hosts other than GitHub
       </Toggle>
       {note && (

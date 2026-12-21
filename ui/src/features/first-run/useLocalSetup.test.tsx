@@ -271,4 +271,56 @@ describe("useLocalSetup", () => {
     );
     expect(api.downloadModels).not.toHaveBeenCalled();
   });
+
+  it("stays stopped if Stop is pressed while startLocalEngineDownload resolves with an error", async () => {
+    let finish!: (value: { state: "missing"; progress: number; error: string | null }) => void;
+    api.getLocalAi.mockResolvedValue(view("missing"));
+    api.startLocalEngineDownload.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() => expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1));
+    act(() => result.current.stop());
+    expect(result.current.phase).toEqual({ kind: "stopped" });
+    await act(async () => {
+      finish({ state: "missing", progress: 0, error: "network" });
+      await Promise.resolve();
+    });
+    expect(result.current.phase).toEqual({ kind: "stopped" });
+  });
+
+  it("dismissing an in-progress setup still pauses downloads", async () => {
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() =>
+      expect(api.startLocalEngineDownload).toHaveBeenCalled(),
+    );
+    api.pauseModelDownloads.mockClear();
+    api.cancelLocalEngineDownload.mockClear();
+    act(() => result.current.dismiss());
+    expect(result.current.phase).toEqual({ kind: "idle" });
+    expect(api.cancelLocalEngineDownload).toHaveBeenCalled();
+    expect(api.pauseModelDownloads).toHaveBeenCalled();
+  });
+
+  it("dismissing the ready note does not pause a later model download", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...view("ready"),
+      status: { state: "Ready" },
+    });
+    const { result } = start();
+    act(() => result.current.begin());
+    await waitFor(() =>
+      expect(result.current.phase).toEqual({ kind: "ready" }),
+    );
+    api.pauseModelDownloads.mockClear();
+    api.cancelLocalEngineDownload.mockClear();
+    act(() => result.current.dismiss());
+    expect(result.current.phase).toEqual({ kind: "idle" });
+    expect(api.pauseModelDownloads).not.toHaveBeenCalled();
+    expect(api.cancelLocalEngineDownload).not.toHaveBeenCalled();
+  });
 });

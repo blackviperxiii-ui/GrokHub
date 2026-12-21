@@ -16,14 +16,20 @@ pub(crate) fn bgrx_to_rgba(
     if bpp != 3 && bpp != 4 {
         return Err(format!("unsupported screenshot depth {bits_per_pixel}"));
     }
-    let need = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(bpp);
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "screenshot geometry overflows buffer size".to_string())?;
+    let need = pixels
+        .checked_mul(bpp)
+        .ok_or_else(|| "screenshot geometry overflows buffer size".to_string())?;
+    let out_len = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "screenshot geometry overflows buffer size".to_string())?;
     if src.len() < need {
         return Err("screenshot is shorter than its geometry".into());
     }
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-    for i in 0..(width as usize) * (height as usize) {
+    let mut out = vec![0u8; out_len];
+    for i in 0..pixels {
         let px = &src[i * bpp..i * bpp + bpp];
         let mut word = 0u32;
         if msb_first {
@@ -73,12 +79,17 @@ pub(crate) fn crop_rgba(
     h: u32,
 ) -> Result<Vec<u8>, String> {
     let need = (src_w as usize)
-        .saturating_mul(src_h as usize)
-        .saturating_mul(4);
+        .checked_mul(src_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "crop source geometry overflows buffer size".to_string())?;
     if src.len() < need {
         return Err("crop source is shorter than its geometry".into());
     }
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let out_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "crop geometry overflows buffer size".to_string())?;
+    let mut out = vec![0u8; out_len];
     for row in 0..h {
         let sy = y.saturating_add(row as i32);
         if sy < 0 || sy >= src_h as i32 {
@@ -137,5 +148,7 @@ mod tests {
         let w = 2usize;
         assert_eq!(edge[(y * w + x) * 4], 9);
         assert!(crop_rgba(&[1, 2, 3], 2, 2, 0, 0, 1, 1).is_err());
+        assert!(bgrx_to_rgba(&[], u32::MAX, u32::MAX, 32, false, 1, 1, 1).is_err());
+        assert!(crop_rgba(&[], 1, 1, 0, 0, u32::MAX, u32::MAX).is_err());
     }
 }

@@ -662,9 +662,24 @@ mod linux {
                 .unique_name()
                 .map(|n| n.to_string())
                 .ok_or("KWin: no D-Bus name")?;
-            let name = format!("grokhub-{what}-{}", std::process::id());
+            static KWIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = KWIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("grokhub-{what}-{}-{seq}", std::process::id());
             let file = std::env::temp_dir().join(format!("{name}.js"));
-            std::fs::write(&file, build(&me)).map_err(|e| format!("KWin script: {e}"))?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut handle = opts.open(&file).map_err(|e| format!("KWin script: {e}"))?;
+            if let Err(e) = std::io::Write::write_all(&mut handle, build(&me).as_bytes()) {
+                drop(handle);
+                let _ = std::fs::remove_file(&file);
+                return Err(format!("KWin script: {e}"));
+            }
+            drop(handle);
             let reply = kwin_listen(&conn);
             let out = kwin_run(&conn, &file, &name).await;
             let _ = std::fs::remove_file(&file);
@@ -899,7 +914,7 @@ mod win {
         } else {
             format!("{} {}", class_of(fg), text_of(fg))
         };
-        let mut windows = Vec::new();
+        let mut window_list = Vec::new();
         for (z, hwnd) in windows().into_iter().enumerate() {
             if unsafe { IsIconic(hwnd) } != 0 || cloaked(hwnd) {
                 continue;
@@ -913,7 +928,7 @@ mod win {
             if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
                 continue;
             }
-            windows.push(WindowRow {
+            window_list.push(WindowRow {
                 id: format!("{:p}", hwnd),
                 title: text_of(hwnd),
                 class: class_of(hwnd),
@@ -924,7 +939,10 @@ mod win {
                 z: z as i32,
             });
         }
-        Ok(WindowPrint { focused, windows })
+        Ok(WindowPrint {
+            focused,
+            windows: window_list,
+        })
     }
 
     /// The window whose title holds `title`, with its full title.

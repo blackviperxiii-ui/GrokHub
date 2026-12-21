@@ -263,10 +263,21 @@ fn served_name(config_dir: &Path, path: &str) -> Option<String> {
     let path = Path::new(path.trim());
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?.to_string();
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_path = path.canonicalize().ok()?;
     let inside = [wall_dir(config_dir), media_dir(config_dir)]
         .iter()
-        .any(|dir| same_dir(parent, dir));
-    (inside && path.is_file()).then_some(name)
+        .any(|dir| {
+            same_dir(parent, dir)
+                && dir
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|canon_dir| canon_path.parent() == Some(canon_dir.as_path()))
+        });
+    inside.then_some(name)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -642,8 +653,16 @@ fn resolve_image_file(
     .ok_or(NOT_OURS)?;
     let path = [wall_dir(config_dir), media_dir(config_dir)]
         .into_iter()
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+        .find_map(|dir| {
+            let candidate = dir.join(name);
+            let meta = std::fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let canon_dir = dir.canonicalize().ok()?;
+            let canon_file = candidate.canonicalize().ok()?;
+            (canon_file.parent() == Some(canon_dir.as_path())).then_some(canon_file)
+        })
         .ok_or_else(|| "That file is gone.".to_string())?;
     Ok((path, mime))
 }
@@ -671,11 +690,15 @@ fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
 
 /// `path` as a data URL, up to the media file cap.
 fn data_url(path: &Path, mime: &str) -> Result<String, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > nyx_core::MEDIA_FILE_CAP {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|_| "That file is gone.".to_string())?;
+    let mut bytes = Vec::new();
+    file.take(nyx_core::MEDIA_FILE_CAP.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "That file is gone.".to_string())?;
+    if bytes.len() as u64 > nyx_core::MEDIA_FILE_CAP {
         return Err("That file is too big to show.".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| "That file is gone.".to_string())?;
     Ok(encode_data_url(mime, &bytes))
 }
 
@@ -1882,5 +1905,20 @@ mod tests {
                 .unwrap_err(),
             "Not a picture this app made."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_refused() {
+        let d = dirs("sym-escape");
+        let outside = d.config.join("outside.png");
+        std::fs::write(&outside, png()).unwrap();
+        let wall = wall_dir(&d.config);
+        std::fs::create_dir_all(&wall).unwrap();
+        let link = wall.join("evil.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(served_name(&d.config, &link.display().to_string()).is_none());
+        assert!(image(&d.config, "evil.png").is_err());
     }
 }

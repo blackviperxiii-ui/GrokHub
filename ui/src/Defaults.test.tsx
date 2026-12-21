@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings } from "./api";
@@ -168,5 +168,62 @@ describe("Defaults", () => {
     await userEvent.tab();
     expect(api.saveDefaults).not.toHaveBeenCalled();
     expect(await screen.findByRole("alert")).toHaveTextContent("C:bad isn't a full folder path.");
+  });
+
+  it("reverts approvals and thinking on save failure and sends saved workspace instead of invalid draft", async () => {
+    api.saveDefaults.mockRejectedValueOnce("disk full").mockRejectedValueOnce("disk full");
+    render(<Defaults settings={shape({ workspace: "/safe/work", approvals: "auto", showThinking: false })} />);
+    const input = screen.getByLabelText("Work folder");
+    await userEvent.clear(input);
+    await userEvent.type(input, "relative/bad");
+
+    const select = screen.getByRole("combobox");
+    await userEvent.selectOptions(select, "always");
+    expect(api.saveDefaults).toHaveBeenLastCalledWith("/safe/work", "always", false, false);
+    expect(await screen.findByText("disk full")).toHaveAttribute("role", "alert");
+    expect(select).toHaveValue("auto");
+
+    const toggle = screen.getByRole("switch", { name: /Show thinking/i });
+    await userEvent.click(toggle);
+    expect(api.saveDefaults).toHaveBeenLastCalledWith("/safe/work", "auto", false, true);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("keeps a pending work folder when Show thinking saves before the blur save resolves", async () => {
+    let resolveWork: (next: Settings) => void = () => {};
+    const savedWork = shape({ workspace: "/work", workspacePath: "/work" });
+    const savedBoth = shape({
+      workspace: "/work",
+      workspacePath: "/work",
+      showThinking: true,
+    });
+    api.saveDefaults
+      .mockImplementationOnce(
+        () =>
+          new Promise<Settings>((resolve) => {
+            resolveWork = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(savedBoth);
+    const onSaved = vi.fn();
+    render(<Defaults settings={shape()} onSaved={onSaved} />);
+
+    await userEvent.type(screen.getByLabelText("Work folder"), "/work");
+    await userEvent.tab();
+    expect(api.saveDefaults).toHaveBeenCalledTimes(1);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
+
+    await userEvent.click(screen.getByRole("switch", { name: "Show thinking" }));
+    await act(async () => {
+      resolveWork(savedWork);
+    });
+    await waitFor(() => expect(api.saveDefaults).toHaveBeenCalledTimes(2));
+    expect(api.saveDefaults).toHaveBeenLastCalledWith("/work", "always", false, true);
+    expect(onSaved).toHaveBeenLastCalledWith(savedBoth);
+    expect(screen.getByLabelText("Work folder")).toHaveValue("/work");
+    expect(screen.getByRole("switch", { name: "Show thinking" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
   });
 });

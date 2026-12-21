@@ -81,20 +81,32 @@ fn from_chat(config_dir: &Path, chat: &ChatRow) -> Vec<Artifact> {
 }
 
 fn scan_dir(dir: &Path, chat: &ChatRow, media_only: bool) -> Vec<Artifact> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        // Never follow a link out of the chat folder.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        // Never follow a link out of the chat folder.
-        if std::fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-        {
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_path.starts_with(&canon_dir) {
             continue;
         }
         let name = path
@@ -267,6 +279,7 @@ pub fn open_with(
     may_read: &dyn Fn(Option<&str>) -> bool,
 ) -> Result<(), String> {
     if opener::url_ok(path) {
+        crate::capabilities::needs(cfg!(desktop), "Opening a chat artifact")?;
         return opener::open(path);
     }
     let (file, chat) = resolve_file(config_dir, path)?;
@@ -532,5 +545,24 @@ mod tests {
         }
         let items = list(&d.config);
         assert_eq!(items.len(), ARTIFACTS_CAP);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dir_is_skipped() {
+        let d = dirs("symlink");
+        write_session(&d.config, "shell-sym", "Sym", "hello");
+        let outside = d.config.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), png_bytes()).unwrap();
+        let session = d.config.join("sessions").join("shell-sym");
+        std::fs::create_dir_all(&session).unwrap();
+        std::os::unix::fs::symlink(&outside, session.join("media")).unwrap();
+
+        let items = list(&d.config);
+        assert!(
+            items.iter().all(|a| a.name != "secret.png"),
+            "symlinked dir leaked artifact: {items:?}"
+        );
     }
 }

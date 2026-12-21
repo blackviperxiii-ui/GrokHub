@@ -62,29 +62,40 @@ export type Step =
 export function useInstall() {
   const [step, setStep] = useState<Step | null>(null);
   const [generation, setGeneration] = useState(0);
+  const seqRef = useRef(0);
   const working = step?.kind === "working";
   const onLine = useEffectEvent((line: string) => {
     if (working) setStep({ kind: "working", text: line });
   });
   useEffect(() => listenAll([onModsJob((line) => onLine(line))]), []);
   function plan(first: string, asking: Promise<ModSheet>) {
+    const seq = ++seqRef.current;
     setStep({ kind: "working", text: first });
     asking.then(
-      (sheet) => setStep({ kind: "ready", sheet }),
-      (err) => setStep({ kind: "failed", text: String(err) }),
+      (sheet) => {
+        if (seq === seqRef.current) setStep({ kind: "ready", sheet });
+      },
+      (err) => {
+        if (seq === seqRef.current) setStep({ kind: "failed", text: String(err) });
+      },
     );
   }
   function confirm(sheet: ModSheet) {
+    const seq = ++seqRef.current;
     setStep({ kind: "working", text: "Working…" });
     modsConfirm(sheet.token).then(
       (text) => {
+        if (seq !== seqRef.current) return;
         setStep({ kind: "done", text });
         setGeneration((g) => g + 1);
       },
-      (err) => setStep({ kind: "failed", text: String(err) }),
+      (err) => {
+        if (seq === seqRef.current) setStep({ kind: "failed", text: String(err) });
+      },
     );
   }
   function cancel(sheet: ModSheet) {
+    seqRef.current += 1;
     setStep(null);
     void modsCancel(sheet.token).catch(() => {});
   }

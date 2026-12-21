@@ -282,28 +282,15 @@ pub fn consented(config_dir: &Path) -> bool {
 /// doesn't parse is left alone.
 pub fn allow(config_dir: &Path) -> Result<(), String> {
     let path = app_json(config_dir);
-    let mut app = match std::fs::read_to_string(&path) {
-        Ok(raw) if raw.len() as u64 > APP_JSON_CAP => {
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > APP_JSON_CAP {
             return Err("The settings file is too big to change here.".into());
         }
-        Ok(raw) if raw.trim().is_empty() => json!({}),
-        Ok(raw) => serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or("The settings file can't be read, so it was left as it is.")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
-    let keys = app
-        .as_object_mut()
-        .ok_or("The settings file isn't an object.")?;
-    keys.insert(CONSENT_KEY.into(), json!(true));
-    keys.insert(SEND_KEY.into(), json!(true));
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join("app.json.tmp");
-    let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+    nyx_core::app_json::patch(
+        config_dir,
+        &[(CONSENT_KEY, json!(true)), (SEND_KEY, json!(true))],
+    )
 }
 
 fn now_ms() -> u64 {
@@ -569,6 +556,13 @@ fn report(
     }
     let stills = sr::sample_keyframes(done.frames.len(), sr::KEYFRAMES).len();
     let id = begin_call(&cancel, stills, "Looking at");
+    struct CallGuard(u64);
+    impl Drop for CallGuard {
+        fn drop(&mut self) {
+            end_call(self.0);
+        }
+    }
+    let _call_guard = CallGuard(id);
     let title = sr::recording_title(done.secs, note);
     let found = crate::screen_report::diagnose(
         &title,
@@ -611,7 +605,7 @@ fn report(
         };
         (reporter.deliver)(chat, &text);
     }
-    end_call(id);
+    drop(_call_guard);
     Event {
         kind: "record",
         ok: true,

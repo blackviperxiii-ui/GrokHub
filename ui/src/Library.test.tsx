@@ -851,4 +851,53 @@ describe("Library", () => {
       "art-0.png",
     );
   });
+
+  it("blocks javascript: URLs in the link fallback and opens https: with noopener,noreferrer", async () => {
+    const savedOpen = api.openChatArtifact;
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    (api as { openChatArtifact?: typeof savedOpen }).openChatArtifact = undefined;
+    try {
+      api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+      api.listChatArtifacts.mockResolvedValue([
+        {
+          id: "shell-1:link:bad",
+          kind: "link",
+          name: "Bad link",
+          path: "javascript:alert(1)",
+          chatId: "shell-1",
+          chatTitle: "Links",
+          created: 1_700_000_000_000,
+        },
+        {
+          id: "shell-1:link:good",
+          kind: "link",
+          name: "Good link",
+          path: "https://example.com/docs",
+          chatId: "shell-1",
+          chatTitle: "Links",
+          created: 1_700_000_000_001,
+        },
+      ]);
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+      await screen.findByRole("list", { name: "Artifacts" });
+
+      await userEvent.click(screen.getByRole("button", { name: "Open Bad link" }));
+      const badDialog = await screen.findByRole("dialog", { name: "Artifact" });
+      expect(badDialog).toHaveTextContent("Bad link");
+      await userEvent.click(within(badDialog).getByRole("button", { name: /^Open$/ }));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(await screen.findByRole("status")).toHaveTextContent(/Only web links/i);
+      await userEvent.click(within(badDialog).getByRole("button", { name: "Close" }));
+
+      await userEvent.click(screen.getByRole("button", { name: "Open Good link" }));
+      const goodDialog = await screen.findByRole("dialog", { name: "Artifact" });
+      expect(goodDialog).toHaveTextContent("Good link");
+      await userEvent.click(within(goodDialog).getByRole("button", { name: /^Open$/ }));
+      expect(openSpy).toHaveBeenCalledWith("https://example.com/docs", "_blank", "noopener,noreferrer");
+    } finally {
+      api.openChatArtifact = savedOpen;
+      openSpy.mockRestore();
+    }
+  });
 });

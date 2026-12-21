@@ -391,6 +391,18 @@ fn only_a_secret_flags_own_value_is_hidden() {
             "notify --token --verbose now",
             "notify --token --verbose now",
         ),
+        (
+            "notify --custom-opt=value nextarg",
+            "notify --custom-opt=value nextarg",
+        ),
+        (
+            "curl -H \"Authorization: Bearer  tok123456\" https://api.example.com",
+            "curl -H \"Authorization: Bearer  [redacted]\" https://api.example.com",
+        ),
+        (
+            "curl -H \"Authorization: Bearer\ttok123456\" https://api.example.com",
+            "curl -H \"Authorization: Bearer\t[redacted]\" https://api.example.com",
+        ),
     ];
     let wrong: Vec<(&str, String)> = cases
         .iter()

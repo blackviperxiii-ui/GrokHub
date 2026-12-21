@@ -77,42 +77,46 @@ pub(crate) async fn set_lan_listeners(app: AppHandle, allow: bool) -> Result<boo
 /// (loopback `127.0.0.1` by default, or `0.0.0.0` when `allowLanListeners` is on).
 /// Off: every paired browser is dropped.
 #[tauri::command]
-pub(crate) fn set_web_access(
+pub(crate) async fn set_web_access(
     app: AppHandle,
     web: State<'_, Arc<remote::WebAccess>>,
     on: bool,
 ) -> Result<remote::WebAccessView, String> {
     capabilities::needs(capabilities::current().web_access, "Web access")?;
+    let web = Arc::clone(&web);
     let config_dir = app.state::<ShellState>().config_dir.clone();
-    if !on {
-        web.stop();
+    off_main(move || {
+        if !on {
+            web.stop();
+            #[cfg(desktop)]
+            if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
+                companions.set_web_origin(None);
+            }
+            let mut view = web.view();
+            view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
+            return Ok(view);
+        }
+        let dispatch_app = app.clone();
+        let dispatch: remote::Dispatch =
+            Arc::new(move |command, args| remote_call(&dispatch_app, command, &args));
+        let assets_app = app.clone();
+        let assets: remote::Assets = Arc::new(move |path| {
+            assets_app
+                .asset_resolver()
+                .get(path.to_string())
+                .map(|asset| (asset.bytes, asset.mime_type))
+        });
+        let bind = nyx_core::fleet_lan::bind_ip_for(&config_dir);
+        let mut view = web.start(bind, remote::PORT, Some(&config_dir), dispatch, assets)?;
+        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
         #[cfg(desktop)]
         if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
-            companions.set_web_origin(None);
+            companions.set_web_origin(web.primary_origin());
+            web.set_companion_port(companions.active_port());
         }
-        let mut view = web.view();
-        view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-        return Ok(view);
-    }
-    let dispatch_app = app.clone();
-    let dispatch: remote::Dispatch =
-        Arc::new(move |command, args| remote_call(&dispatch_app, command, &args));
-    let assets_app = app.clone();
-    let assets: remote::Assets = Arc::new(move |path| {
-        assets_app
-            .asset_resolver()
-            .get(path.to_string())
-            .map(|asset| (asset.bytes, asset.mime_type))
-    });
-    let bind = nyx_core::fleet_lan::bind_ip_for(&config_dir);
-    let mut view = web.start(bind, remote::PORT, Some(&config_dir), dispatch, assets)?;
-    view.lan_allowed = nyx_core::fleet_lan::lan_bind_allowed(&config_dir);
-    #[cfg(desktop)]
-    if let Some(companions) = app.try_state::<Arc<companions::Companions>>() {
-        companions.set_web_origin(web.primary_origin());
-        web.set_companion_port(companions.active_port());
-    }
-    Ok(view)
+        Ok(view)
+    })
+    .await?
 }
 
 /// The Devices page (desktop only; not a web command): this computer, web

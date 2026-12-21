@@ -510,4 +510,16 @@ describe("ChatTabs deduplication", () => {
     expect(within(menu).getByRole("menuitem", { name: /Hangout deleted/ })).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: /Project deleted/ })).toBeInTheDocument();
   });
+
+  it("ignores archive and delete context actions while a reply is busy", async () => {
+    render(
+      <ChatTabs activeId="shell-a" busy draftEmpty={false} onSwitch={() => {}} onNew={() => {}} onClear={async () => {}} onError={() => {}} />,
+    );
+    const tabBtn = await screen.findByRole("tab", { name: /Alpha/i });
+    fireEvent.contextMenu(tabBtn);
+    const menu = await screen.findByRole("menu");
+    const archiveItem = within(menu).queryByRole("menuitem", { name: /Archive/i });
+    if (archiveItem) await userEvent.click(archiveItem);
+    expect(api.chatTabArchive).not.toHaveBeenCalled();
+  });
 });

@@ -670,10 +670,14 @@ impl<'a> Node<'a> {
                 let Some(skill) = self.skills().into_iter().find(|s| s.name == want) else {
                     return failed(format!("{} has no skill named `{want}`.", self.file.name));
                 };
-                let mut body = String::new();
+                let mut buf = Vec::new();
                 match std::fs::File::open(&skill.path) {
                     Ok(file) => {
-                        let _ = file.take(MAX_SKILL).read_to_string(&mut body);
+                        let _ = file.take(MAX_SKILL).read_to_end(&mut buf);
+                        let end = std::str::from_utf8(&buf)
+                            .map(|_| buf.len())
+                            .unwrap_or_else(|e| e.valid_up_to());
+                        let body = String::from_utf8_lossy(&buf[..end]).into_owned();
                         text_result(body)
                     }
                     Err(e) => failed(e.to_string()),

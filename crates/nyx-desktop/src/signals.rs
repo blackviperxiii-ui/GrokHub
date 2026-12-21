@@ -263,13 +263,16 @@ impl Pdh {
             buf.set_len(count as usize);
             let rows: Vec<(String, f64)> = buf
                 .iter()
-                .map(|it| {
+                .filter_map(|it| {
+                    if it.szName.is_null() {
+                        return None;
+                    }
                     let mut n = 0;
                     while *it.szName.add(n) != 0 {
                         n += 1;
                     }
                     let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n));
-                    (name, it.FmtValue.Anonymous.doubleValue)
+                    Some((name, it.FmtValue.Anonymous.doubleValue))
                 })
                 .collect();
             nyx_core::wind_down::external_gpu_from_pdh(&rows, own)

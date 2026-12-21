@@ -449,6 +449,13 @@ pub fn refresh_pools(config_dir: PathBuf, client: Arc<ModClient>, r: &Rail, now_
     for (game, source) in jobs {
         let (dir, c) = (config_dir.clone(), client.clone());
         std::thread::spawn(move || {
+            struct FetchGuard(String);
+            impl Drop for FetchGuard {
+                fn drop(&mut self) {
+                    state().fetching.remove(&self.0);
+                }
+            }
+            let _guard = FetchGuard(game.clone());
             for (browse, _) in POOLS {
                 // A source that needs a key for Trending just has no Trending pool.
                 let _ = c.search(&game, source, &Query::browse(browse), now_ms);
@@ -456,7 +463,6 @@ pub fn refresh_pools(config_dir: PathBuf, client: Arc<ModClient>, r: &Rail, now_
             let _ = change_prefs(&dir, |p| {
                 p.refreshed.insert(game.clone(), now_ms / 1000);
             });
-            state().fetching.remove(&game);
         });
     }
 }
@@ -480,6 +486,13 @@ pub fn sweep_if_due(config_dir: PathBuf, client: Arc<ModClient>, r: &Rail, now_m
         return;
     }
     std::thread::spawn(move || {
+        struct SweepGuard;
+        impl Drop for SweepGuard {
+            fn drop(&mut self) {
+                SWEEPING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = SweepGuard;
         discover::sweep(&client, &mut store, &games, now_ms);
         // What the user opened while the sweep ran stays opened.
         for (game, at) in Store::load(&config_dir).viewed {
@@ -487,7 +500,6 @@ pub fn sweep_if_due(config_dir: PathBuf, client: Arc<ModClient>, r: &Rail, now_m
             *kept = (*kept).max(at);
         }
         let _ = store.save(&config_dir);
-        SWEEPING.store(false, Ordering::SeqCst);
     });
 }
 

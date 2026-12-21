@@ -50,7 +50,7 @@ def _split_array_body(body: str) -> list[str]:
     while i < len(body):
         ch = body[i]
         if quote:
-            if ch == "\\" and i + 1 < len(body):
+            if quote == '"' and ch == "\\" and i + 1 < len(body):
                 token.append(body[i + 1])
                 i += 2
                 continue
@@ -93,7 +93,7 @@ def _array_body(text: str, key: str) -> str:
     while i < len(text):
         ch = text[i]
         if quote:
-            if ch == "\\" and i + 1 < len(text):
+            if quote == '"' and ch == "\\" and i + 1 < len(text):
                 i += 2
                 continue
             if ch == quote:
@@ -103,6 +103,10 @@ def _array_body(text: str, key: str) -> str:
         if ch in "'\"":
             quote = ch
             i += 1
+            continue
+        if ch == "#":
+            while i < len(text) and text[i] != "\n":
+                i += 1
             continue
         if ch == "(":
             depth += 1

@@ -122,6 +122,14 @@ fn learn(config_dir: &Path, chat: &str, reporter: Reporter) -> Result<String, St
     let call = crate::screen_record::begin_call(&cancel, stills, "Reading the steps from");
     let config_dir = config_dir.to_path_buf();
     std::thread::spawn(move || {
+        struct ReadGuard(u64);
+        impl Drop for ReadGuard {
+            fn drop(&mut self) {
+                crate::screen_record::end_call(self.0);
+                drafts().reading = false;
+            }
+        }
+        let _read_guard = ReadGuard(call);
         let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
         let steps = crate::screen_report::read_steps(
             &rec.note,
@@ -147,8 +155,6 @@ fn learn(config_dir: &Path, chat: &str, reporter: Reporter) -> Result<String, St
                 &format!("{title}\n\nCould not turn this recording into a skill: {why}. Nothing was saved."),
             ),
         }
-        crate::screen_record::end_call(call);
-        drafts().reading = false;
     });
     Ok(match stills {
         1 => "Reading the steps from 1 still…".into(),

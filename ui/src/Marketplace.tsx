@@ -210,6 +210,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   const autoTried = useRef(sessionCatalog !== null);
   /** Counts catalog loads, so only the newest one fills the list. */
   const catalogSeq = useRef(0);
+  const busyRef = useRef(false);
   /** The plugin whose Remove waits for a yes. */
   const [confirming, setConfirming] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -293,6 +294,8 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
   }
 
   async function run(work: () => Promise<PluginPage>, doing: string) {
+    if (busyRef.current) return null;
+    busyRef.current = true;
     setBusy(true);
     setWorking(doing);
     try {
@@ -307,6 +310,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       fail(err);
       return null;
     } finally {
+      busyRef.current = false;
       setBusy(false);
       setWorking("");
     }
@@ -314,7 +318,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
 
   async function install(event: { preventDefault(): void }, from: string, sha?: string, name?: string) {
     event.preventDefault();
-    if (!from.trim() || busy) return;
+    if (!from.trim() || busy || busyRef.current) return;
     const done = await run(
       () => (sha ? installPlugin(from, sha) : installPlugin(from)),
       `Installing ${name ?? "plugin"}…`,
@@ -325,7 +329,7 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
 
   async function fetchList(event: FormEvent, url = marketUrl) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || busyRef.current) return;
     const mine = ++catalogSeq.current;
     setCatalogLoading(false);
     setCatalogError("");
@@ -341,16 +345,17 @@ export function PluginsTab({ onOpenConnectors }: { onOpenConnectors?: () => void
       }
       return market.page;
     }, "Loading catalog…");
+    if (mine !== catalogSeq.current) return;
     // A fetch that fails reads nothing, so it never keeps an earlier
     // "empty" or that list's entries. The list stays up while one runs.
-    if (done === null && mine === catalogSeq.current) dropCatalog();
+    if (done === null) dropCatalog();
     setCategory("");
   }
 
   /** Swap in the catalog's newer version: remove, then install it fresh, so it
    * comes back untrusted and off like any new install. */
   async function update(entry: PluginEntry) {
-    if (busy) return;
+    if (busy || busyRef.current) return;
     setConfirming(null);
     await run(async () => {
       const removed = await pluginAct(entry.name, "remove");

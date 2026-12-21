@@ -4,7 +4,7 @@ import { Diagnostics } from "./Diagnostics";
 import { Toggle } from "./Toggle";
 import { inShell } from "./transport";
 import { useDesktopNyx } from "./useDesktopNyx";
-import { useNote } from "./ui";
+import { StatusLine, useNote } from "./ui";
 
 export const LABS_NOTE = "Early features. They work, but they may change.";
 export const DESKTOP_NYX_TIP = `Puts a pop-out on ${COMPANION_NAME}'s dock. Popped out, she stands on a holo pedestal in a small see-through window over your desktop.`;
@@ -25,10 +25,10 @@ export function Labs() {
 
 /** Settings → Labs → Desktop companion. Off by default. */
 function DesktopCompanion() {
-  const { fail } = useNote();
+  const { note, fail } = useNote();
   // The tray and the desk page change it too; their events land here.
   const [desk, setDesk] = useDesktopNyx(true, fail);
-  if (!desk) return null;
+  if (!desk) return note ? <StatusLine note={note} /> : null;
   const effectsOk = desk.effects.transparent && desk.effects.onTop;
   return (
     <div className="labs-desktop-nyx" role="group" aria-label={`Desktop ${desk.companion}`}>
@@ -38,6 +38,7 @@ function DesktopCompanion() {
           Preview
         </span>
       </h3>
+      <StatusLine note={note} />
       <Toggle
         checked={desk.enabled}
         onChange={(on) => void desktopNyxSet({ enabled: on }).then(setDesk, fail)}

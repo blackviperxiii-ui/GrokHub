@@ -1265,7 +1265,10 @@ pub fn make_recurring(
     let added = list.last().ok_or("The automation was not saved.")?;
     let (auto_id, name) = (added.id.clone(), added.name.clone());
     let owned = change(config_dir, |cards| {
-        find(cards, id)?;
+        let idx = find(cards, id)?;
+        if cards[idx].automation.is_some() {
+            return Err("An automation already owns this card.".into());
+        }
         wt::own_by_automation(cards, id, &auto_id, &name);
         Ok(())
     });

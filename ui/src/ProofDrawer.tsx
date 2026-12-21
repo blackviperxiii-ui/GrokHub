@@ -117,49 +117,63 @@ export function WorkflowDetail({
     setAskingState(step === null ? null : { cardId: card.id, step });
   const [redoing, setRedoing] = useState<number | null>(null);
   const redoingRef = useRef(false);
+  const checkingRef = useRef(false);
+  const pipeSeqRef = useRef(0);
 
   useEffect(() => {
-    let live = true;
-    workflowPipeline(card.id).then(
-      (p) => live && setPipeState({ cardId: card.id, pipe: p }),
-      (err) => live && onError(err),
+    const seq = ++pipeSeqRef.current;
+    const cardId = card.id;
+    workflowPipeline(cardId).then(
+      (p) => {
+        if (pipeSeqRef.current === seq) setPipeState({ cardId, pipe: p });
+      },
+      (err) => {
+        if (pipeSeqRef.current === seq) onError(err);
+      },
     );
-    return () => {
-      live = false;
-    };
     // A landed check moves the card's updatedMs; reread then.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [card.id, card.updatedMs]);
 
   async function check(step: number, answer?: boolean) {
+    if (checkingRef.current || redoingRef.current) return;
+    checkingRef.current = true;
+    const seq = ++pipeSeqRef.current;
+    const cardId = card.id;
     onChecking(step);
     setRefreshErrorState(null);
     try {
-      const out = await workflowRunGate(card.id, answer);
-      setPipeState({ cardId: card.id, pipe: out.pipeline });
-      setSaidState(out.message ? { cardId: card.id, text: out.message } : null);
+      const out = await workflowRunGate(cardId, answer);
+      if (pipeSeqRef.current === seq) {
+        setPipeState({ cardId, pipe: out.pipeline });
+        setSaidState(out.message ? { cardId, text: out.message } : null);
+      }
       setAsking(null);
       try {
         onPage(await getWorkboard());
       } catch (refreshErr) {
         setRefreshErrorState({
-          cardId: card.id,
+          cardId,
           text: `Step checked, but the board couldn't refresh: ${errorText(refreshErr)}`,
         });
       }
     } catch (err) {
       onError(err);
     } finally {
+      checkingRef.current = false;
       onChecking(null);
     }
   }
 
   async function runAgain(step: number) {
-    if (busy || checking !== null || redoingRef.current) return;
+    if (busy || checking !== null || checkingRef.current || redoingRef.current) return;
     redoingRef.current = true;
+    const seq = ++pipeSeqRef.current;
+    const cardId = card.id;
     setRedoing(step);
     try {
-      setPipeState({ cardId: card.id, pipe: await workflowRedo(card.id, step) });
+      const nextPipe = await workflowRedo(cardId, step);
+      if (pipeSeqRef.current === seq) setPipeState({ cardId, pipe: nextPipe });
       onPage(await getWorkboard());
     } catch (err) {
       onError(err);

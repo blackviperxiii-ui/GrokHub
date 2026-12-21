@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
 import { Goals, TRY_AGAIN } from "./Goals";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
@@ -50,26 +50,58 @@ export function Objectives({
   onAsk?: (text: string) => void;
 }) {
   const [page, setPage] = useState<MissionPage | null>(null);
+  const [prevChat, setPrevChat] = useState(conversationId);
+  if (prevChat !== conversationId) {
+    setPrevChat(conversationId);
+    setPage(null);
+  }
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
 
   useEffect(() => {
-    getMission(conversationId).then(setPage, fail);
+    const seq = ++seqRef.current;
+    getMission(conversationId).then(
+      (next) => {
+        if (seq === seqRef.current) setPage(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) fail(err);
+      },
+    );
+    return () => {
+      seqRef.current += 1;
+    };
   }, [conversationId, fail]);
 
   function retry() {
     clear();
-    getMission(conversationId).then(setPage, fail);
+    const seq = ++seqRef.current;
+    getMission(conversationId).then(
+      (next) => {
+        if (seq === seqRef.current) setPage(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) fail(err);
+      },
+    );
   }
 
   async function toggle(done: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
-      setPage(await setMissionDone(done, conversationId));
+      const next = await setMissionDone(done, conversationId);
+      if (seq !== seqRef.current) return;
+      setPage(next);
       ok(done ? "Accepted. The steps count as done." : "Undone. The task no longer counts.");
     } catch (err) {
-      fail(err);
+      if (seq === seqRef.current) fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -171,7 +203,15 @@ export function Objectives({
       <Goals
         onAsk={onAsk}
         onChange={() => {
-          getMission(conversationId).then(setPage, fail);
+          const seq = ++seqRef.current;
+          getMission(conversationId).then(
+            (next) => {
+              if (seq === seqRef.current) setPage(next);
+            },
+            (err) => {
+              if (seq === seqRef.current) fail(err);
+            },
+          );
         }}
       />
       <button type="button" className="quiet objectives-back" onClick={onHome}>

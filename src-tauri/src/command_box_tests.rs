@@ -299,5 +299,18 @@ fn push_guard_blocks_git_exe_two_word_flags_and_project_fence_bypasses() {
             "expected OUTSIDE block for {cmd}, got {v:?}"
         );
     }
+    for cmd in [
+        "(git push --force)",
+        "$(git push origin main)",
+        "\\git push --all",
+        "{git push --prune origin}",
+        "git push origin :main",
+        "git push --repo=origin heads/main",
+    ] {
+        assert!(
+            matches!(judge(cmd, ROOT, HOME, &main_repo), Verdict::Blocked { .. }),
+            "expected wrapped/flagged push blocked: {cmd}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

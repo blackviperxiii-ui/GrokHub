@@ -878,4 +878,12 @@ describe("Delete all and the open chat", () => {
     await userEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(await screen.findByRole("listitem", { name: "Hangout" })).toBeVisible();
   });
+
+  it("shows Try again when initial History load fails and recovers on click", async () => {
+    api.listChats.mockRejectedValueOnce("history offline").mockResolvedValueOnce([row("r1", "Recovered chat", 1000)]);
+    render(<History onOpen={() => {}} onDeleted={() => {}} />);
+    expect(await screen.findByText(/history offline/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("listitem", { name: "Recovered chat" })).toBeVisible();
+  });
 });

@@ -202,6 +202,11 @@ export function Dock({
 
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
+  const layoutRef = useRef(layout);
+  useEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
+
   useEffect(() => () => {
     dragCleanupRef.current?.();
   }, []);
@@ -215,9 +220,10 @@ export function Dock({
     const width = Math.max(row.getBoundingClientRect().width, 1);
     const start = layout.panes.map((pane) => pane.share);
     const pair = start[divider] + start[divider + 1];
+    const minShare = Math.min(100, Math.floor(pair / 2));
     const move = (moveEvent: globalThis.PointerEvent) => {
       const delta = ((moveEvent.clientX - startX) / width) * pair * 2;
-      const left = Math.min(Math.max(start[divider] + delta, 100), pair - 100);
+      const left = Math.min(Math.max(start[divider] + delta, minShare), pair - minShare);
       const shares = [...start];
       shares[divider] = Math.round(left);
       shares[divider + 1] = Math.round(pair - left);
@@ -236,10 +242,13 @@ export function Dock({
       cleanup();
       setDragShares(null);
       if (shares) {
-        onLayout({
-          ...layout,
-          panes: layout.panes.map((pane, i) => ({ ...pane, share: shares[i] ?? pane.share })),
-        });
+        const current = layoutRef.current;
+        if (current.panes.length === shares.length) {
+          onLayout({
+            ...current,
+            panes: current.panes.map((pane, i) => ({ ...pane, share: shares[i] ?? pane.share })),
+          });
+        }
       }
     };
     dragCleanupRef.current = cleanup;

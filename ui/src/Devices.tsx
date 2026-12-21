@@ -155,25 +155,29 @@ export function JoinCard({
       clear();
       onChanged?.();
     } catch (err) {
-      fail(err);
+      if (gen === genRef.current) fail(err);
     } finally {
-      setBusy(false);
+      if (gen === genRef.current) setBusy(false);
     }
   }
 
   async function handleSyncNow(hubId: string) {
+    const gen = ++genRef.current;
     setBusy(true);
     try {
       await syncFleetPeer(hubId);
+      if (gen !== genRef.current) return;
       setNow(Date.now());
       clear();
       read();
       onChanged?.();
     } catch (err) {
-      fail(err);
-      onChanged?.();
+      if (gen === genRef.current) {
+        fail(err);
+        onChanged?.();
+      }
     } finally {
-      setBusy(false);
+      if (gen === genRef.current) setBusy(false);
     }
   }
 
@@ -462,9 +466,9 @@ export function CompanionsCard() {
       setNow(Date.now());
       clear();
     } catch (err) {
-      fail(err);
+      if (gen === genRef.current) fail(err);
     } finally {
-      setBusy(false);
+      if (gen === genRef.current) setBusy(false);
     }
   }
 
@@ -584,6 +588,8 @@ export function Devices({
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
+  const shareMutRef = useRef(0);
+  const shareInFlightRef = useRef(false);
   const mountedRef = useRef(false);
 
   const readDevices = useCallback(() => {
@@ -667,15 +673,20 @@ export function Devices({
   }
 
   async function shareStep(step: () => Promise<Share>) {
-    const gen = ++shareGenRef.current;
+    ++shareGenRef.current;
+    const mut = ++shareMutRef.current;
+    shareInFlightRef.current = true;
     setBusy(true);
     try {
       const next = await step();
-      if (gen === shareGenRef.current) setShare(next);
+      if (mountedRef.current && mut === shareMutRef.current) setShare(next);
     } catch (err) {
-      fail(err);
+      if (mountedRef.current && mut === shareMutRef.current) fail(err);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && mut === shareMutRef.current) {
+        shareInFlightRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -691,14 +702,14 @@ export function Devices({
     setBusy(true);
     try {
       const next = await forgetAllDevices();
-      if (gen !== devicesGenRef.current) return;
+      if (!mountedRef.current || gen !== devicesGenRef.current) return;
       setDevices(next);
       setNow(Date.now());
       ok(SIGNED_OUT);
     } catch (err) {
-      fail(err);
+      if (mountedRef.current && gen === devicesGenRef.current) fail(err);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && gen === devicesGenRef.current) setBusy(false);
     }
   }
 
@@ -707,13 +718,13 @@ export function Devices({
     setBusy(true);
     try {
       const next = await forgetDevice(phone.id);
-      if (gen !== devicesGenRef.current) return;
+      if (!mountedRef.current || gen !== devicesGenRef.current) return;
       setDevices(next);
       ok(DEVICE_FORGOTTEN);
     } catch (err) {
-      fail(err);
+      if (mountedRef.current && gen === devicesGenRef.current) fail(err);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && gen === devicesGenRef.current) setBusy(false);
     }
   }
 
@@ -881,7 +892,19 @@ export function Devices({
         <RemoteFleetCard
           onChanged={() => {
             setScanKey((k) => k + 1);
-            void getShare().then(setShare, () => {});
+            const gen = shareGenRef.current;
+            void getShare().then(
+              (next) => {
+                if (
+                  mountedRef.current &&
+                  gen === shareGenRef.current &&
+                  !shareInFlightRef.current
+                ) {
+                  setShare(next);
+                }
+              },
+              () => {},
+            );
           }}
         />
         <JoinCard scanKey={scanKey} onChanged={() => setLinksKey((k) => k + 1)} />

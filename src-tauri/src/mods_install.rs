@@ -240,15 +240,18 @@ fn staging_for(config: &Path, key: &str) -> PathBuf {
 /// Roll back an install or uninstall a crash cut short, once per run.
 /// Returns what it put right.
 pub fn recover_once(config: &Path) -> Vec<String> {
-    {
+    let active = {
         let mut w = work();
         if w.recovered {
             return Vec::new();
         }
         w.recovered = true;
-    }
+        w.busy || w.sheet.is_some()
+    };
     let lines = engine::recover(config);
-    let _ = std::fs::remove_dir_all(nyx_core::mods::cache::mods_dir(config).join("staging"));
+    if !active {
+        let _ = std::fs::remove_dir_all(nyx_core::mods::cache::mods_dir(config).join("staging"));
+    }
     lines
 }
 
@@ -719,14 +722,27 @@ pub fn park(sheet: Sheet) -> SheetView {
 pub fn confirm(config: &Path, token: u64) -> Result<String, String> {
     let sheet = {
         let mut w = work();
+        if w.busy {
+            return Err("Another mod operation is still running.".into());
+        }
         match w.sheet.take() {
-            Some((t, s)) if t == token => s,
+            Some((t, s)) if t == token => {
+                w.busy = true;
+                s
+            }
             other => {
                 w.sheet = other;
                 return Err("That sheet is gone. Start again.".into());
             }
         }
     };
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            work().busy = false;
+        }
+    }
+    let _busy_guard = BusyGuard;
     match sheet {
         Sheet::Install {
             plan,
@@ -935,6 +951,13 @@ fn plan_job(
     from: Option<PathBuf>,
 ) -> Result<SheetView, String> {
     begin_plan(game.entry.id, &mod_key(source, mod_ref.0))?;
+    struct PlanGuard;
+    impl Drop for PlanGuard {
+        fn drop(&mut self) {
+            end_plan();
+        }
+    }
+    let _plan_guard = PlanGuard;
     let say = |line: String| {
         let _ = app.emit(JOB_EVENT, line);
     };
@@ -974,7 +997,7 @@ fn plan_job(
         )
     };
     let out = run();
-    end_plan();
+    drop(_plan_guard);
     match out {
         Ok(sheet) => Ok(park(sheet)),
         Err(e) => {
@@ -1132,10 +1155,17 @@ pub(crate) async fn mods_pickup_download(
                     p.file_name
                 )
             })?;
-        work().pickup = None;
         let g = game_of(&game)?;
         let f = file_of(&dir, &game, src, &id, &file)?;
-        plan_job(&app, &dir, &g, src, (&id, &name), &f, Some(found))
+        let sheet = plan_job(&app, &dir, &g, src, (&id, &name), &f, Some(found))?;
+        if work()
+            .pickup
+            .as_ref()
+            .is_some_and(|cur| cur.is_for(&game, &key))
+        {
+            work().pickup = None;
+        }
+        Ok(sheet)
     })
     .await
     .map_err(|e| e.to_string())?

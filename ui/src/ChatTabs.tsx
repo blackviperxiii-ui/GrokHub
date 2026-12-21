@@ -123,6 +123,7 @@ export function ChatTabs({
   }
 
   async function archive(id: string) {
+    if (runningIds.includes(id) || (id === activeId && busy)) return;
     try {
       await chatTabArchive(id);
       if (id === activeId) onNew();
@@ -133,6 +134,7 @@ export function ChatTabs({
   }
 
   async function softDelete(id: string) {
+    if (runningIds.includes(id) || (id === activeId && busy)) return;
     try {
       await chatTabSoftDelete(id);
       if (id === activeId) onNew();
@@ -382,6 +384,7 @@ export function ChatTabs({
         <ClearChatDialog
           onConfirm={() => {
             const id = askClear;
+            if (runningIds.includes(id) || (id === activeId && busy)) return;
             setAskClear(null);
             void clear(id);
           }}

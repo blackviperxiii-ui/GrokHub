@@ -185,29 +185,40 @@ export function Workboard({
     return () => window.clearInterval(timer);
   }, []);
 
+  const mutationGenRef = useRef(0);
+  const busyRef = useRef(false);
+
   function reloadWorkboard() {
     noteClear();
+    const gen = mutationGenRef.current;
     getWorkboard().then(
       (next) => {
+        if (gen !== mutationGenRef.current) return;
         setPage(next);
         setNow(Date.now());
       },
-      noteFail,
+      (err) => {
+        if (gen === mutationGenRef.current) noteFail(err);
+      },
     );
   }
 
   useEffect(() => {
+    const gen = mutationGenRef.current;
     getWorkboard().then(
       (next) => {
+        if (gen !== mutationGenRef.current) return;
         setPage(next);
         setNow(Date.now());
       },
-      noteFail,
+      (err) => {
+        if (gen === mutationGenRef.current) noteFail(err);
+      },
     );
   }, [noteFail]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || dragging) return;
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
@@ -223,7 +234,7 @@ export function Workboard({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
+  }, [open, dragging]);
 
   useEffect(() => {
     if (page) onCards?.(cardsByChat(page));
@@ -234,7 +245,6 @@ export function Workboard({
   }, [swept, onSwept]);
 
   // The cabin may save meanwhile: check the file's mtime, reload on a change.
-  const mutationGenRef = useRef(0);
   const stamp = page?.stamp;
   useEffect(() => {
     if (stamp === undefined) return;
@@ -289,6 +299,8 @@ export function Workboard({
   }
 
   async function run(work: () => Promise<BoardPage>, done?: string, cardId?: string) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
     mutationGenRef.current += 1;
     setBusy(true);
     try {
@@ -317,13 +329,14 @@ export function Workboard({
       }
       return false;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    if (!title.trim() || busy) return;
+    if (!title.trim() || busy || busyRef.current) return;
     const done = pick ? "Added to Todo with its workflow." : "Added to Todo.";
     setReattach(null);
     const added = () => {
@@ -347,7 +360,7 @@ export function Workboard({
   }
 
   async function attachAgain() {
-    if (!reattach || busy) return;
+    if (!reattach || busy || busyRef.current) return;
     const { id, pick: again } = reattach;
     const attach = async () => (await attachPick(id, again)) ?? getWorkboard();
     if (await run(attach, "Workflow attached.")) setReattach(null);
@@ -362,6 +375,8 @@ export function Workboard({
   }
 
   async function startWork(start: () => Promise<BoardWork>, cardId?: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     mutationGenRef.current += 1;
     setBusy(true);
     try {
@@ -376,11 +391,14 @@ export function Workboard({
       if (cardId) setCardStatus(cardId, latest ?? page, errorText(err), true);
       else noteFail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function resume(card: BoardCard) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     mutationGenRef.current += 1;
     setBusy(true);
     try {
@@ -400,6 +418,7 @@ export function Workboard({
       if (latest) setPage(latest);
       setCardStatus(card.id, latest ?? page, errorText(err), true);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -643,7 +662,10 @@ export function Workboard({
                         )
                       }
                       onNow={() => setNow(Date.now())}
-                      onPage={setPage}
+                      onPage={(next) => {
+                        mutationGenRef.current += 1;
+                        setPage(next);
+                      }}
                       onError={(err) => noteCardFail(card.id, err)}
                     />
                   ))}
@@ -1252,14 +1274,14 @@ function BoardCardRow({
     event.preventDefault();
     if (!editing || !editing.title.trim()) return;
     if (await onAct({ kind: "edit", title: editing.title, detail: editing.detail }, "Saved.")) {
-      setEditing(null);
       try {
         const page = await attachPick(card.id, editPick);
         if (page) onPage(page);
+        setEditPick(null);
+        setEditing(null);
       } catch (err) {
         onError(err);
       }
-      setEditPick(null);
     }
   }
 
@@ -1318,7 +1340,14 @@ function BoardCardRow({
             <button type="submit" disabled={busy || !editing.title.trim()}>
               Save
             </button>
-            <button type="button" className="quiet" onClick={() => setEditing(null)}>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setEditPick(null);
+                setEditing(null);
+              }}
+            >
               Cancel
             </button>
           </div>
@@ -1503,7 +1532,10 @@ function BoardCardRow({
             busy={busy}
             canStop={canStop}
             onNotes={() => setNotes(card.notes)}
-            onEdit={() => setEditing({ title: card.title, detail: card.detail })}
+            onEdit={() => {
+              setEditPick(null);
+              setEditing({ title: card.title, detail: card.detail });
+            }}
             onMove={(to) => void onAct({ kind: "move", to })}
             onUnlink={() => setConfirmAction("unlink")}
             onStop={() => setConfirmAction("stop")}

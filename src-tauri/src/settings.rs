@@ -510,13 +510,32 @@ pub fn load(config_dir: &Path) -> ShellSettings {
     settings
 }
 
-/// Writes through a temp file and a rename, so a crash never leaves half a file.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes through a unique temp file, sync, and rename, so concurrent saves
+/// never collide and a crash never leaves half a file.
 pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
+    use std::io::Write;
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
+    let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -531,6 +550,35 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn concurrent_saves_stay_valid_and_clean() {
+        let dir = temp_dir("concurrent");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let d = &dir;
+                s.spawn(move || {
+                    for j in 0..5 {
+                        let st = ShellSettings {
+                            workspace: format!("/home/user/p-{i}-{j}"),
+                            ..ShellSettings::default()
+                        };
+                        save(d, &st).expect("save ok");
+                    }
+                });
+            }
+        });
+        let raw = std::fs::read_to_string(path(&dir)).expect("shell.json exists");
+        let parsed: ShellSettings = serde_json::from_str(&raw).expect("valid json");
+        assert!(parsed.workspace.starts_with("/home/user/p-"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

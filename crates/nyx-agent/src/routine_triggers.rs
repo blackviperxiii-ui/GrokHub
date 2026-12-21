@@ -108,10 +108,14 @@ pub fn next_slot(timer: Timer, clock: LocalClock) -> u64 {
     }
 }
 
+static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The runs that timers and file triggers start now, with their state
 /// saved. Call it on the scheduler's tick.
 pub fn due(config_dir: &Path, clock: LocalClock) -> Vec<Start> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = load_state(config_dir);
+    let present: Vec<PathBuf> = all(config_dir).into_iter().map(|(dir, _)| dir).collect();
     let list = routines(config_dir);
     let mut starts = Vec::new();
     for (dir, r) in &list {
@@ -184,10 +188,13 @@ pub fn due(config_dir: &Path, clock: LocalClock) -> Vec<Start> {
         }
         row.files = Some(now);
     }
-    // Routines that are gone lose their state.
-    state
-        .routines
-        .retain(|name, _| list.iter().any(|(_, r)| &r.name == name));
+    // Keep state for routines whose folder still exists even if TOML temporarily failed to parse.
+    state.routines.retain(|name, _| {
+        list.iter().any(|(_, r)| &r.name == name)
+            || present
+                .iter()
+                .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
+    });
     let _ = save_state(config_dir, &state);
     starts
 }
@@ -314,6 +321,7 @@ pub fn is_on(config_dir: &Path, name: &str) -> bool {
 /// Switches routine `name` on or off. Turning it back on primes its
 /// triggers again, so it doesn't fire for what happened while it was off.
 pub fn set_on(config_dir: &Path, name: &str, on: bool) -> Result<(), String> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !routines(config_dir).iter().any(|(_, r)| r.name == name) {
         return Err(format!("No routine named {name}"));
     }

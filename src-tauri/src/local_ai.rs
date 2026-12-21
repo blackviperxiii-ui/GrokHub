@@ -397,6 +397,8 @@ fn read_disk_cache(config_dir: &Path) -> Option<CachedHardware> {
     (cached.version == HARDWARE_CACHE_VERSION).then_some(cached)
 }
 
+static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_cache(config_dir: &Path, entry: &CachedHardware) {
     {
         let mut guard = mem_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -405,12 +407,14 @@ fn write_cache(config_dir: &Path, entry: &CachedHardware) {
     let _ = std::fs::create_dir_all(config_dir);
     let path = hardware_cache_path(config_dir);
     if let Ok(json) = serde_json::to_string_pretty(entry) {
-        let tmp = config_dir.join(format!("{HARDWARE_CACHE_FILE}.tmp"));
-        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            return;
+        let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = config_dir.join(format!(
+            "{HARDWARE_CACHE_FILE}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, &json).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(&path, json);
     }
 }
 

@@ -126,8 +126,15 @@ fn start_on(
     let want = want.to_string();
     let (dir, chat): (PathBuf, String) = (config_dir.to_path_buf(), chat.to_string());
     std::thread::spawn(move || {
+        struct LiveGuard;
+        impl Drop for LiveGuard {
+            fn drop(&mut self) {
+                *live() = None;
+            }
+        }
+        let _guard = LiveGuard;
         let done = run_check(&want, list_devices, record_clip);
-        *live() = None;
+        drop(_guard);
         push_event(finish(&dir, &chat, done, nyx_core::now_ms()));
     });
     Ok(format!(
@@ -164,15 +171,8 @@ fn quiet(cmd: &mut std::process::Command) {
 fn pactl_text(args: &[&str]) -> Option<String> {
     let bin = tool_path("pactl")?;
     let mut cmd = nyx_core::proc_util::command(bin);
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    quiet(&mut cmd);
-    let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd.args(args).env("LC_ALL", "C");
+    nyx_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(5), 2 * 1024 * 1024)
 }
 
 /// Outputs and inputs from `pactl`, empty where it isn't available.

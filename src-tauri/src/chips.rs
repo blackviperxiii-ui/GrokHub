@@ -428,11 +428,14 @@ fn leans_coding(c: &QuickChip) -> bool {
             .any(|w| blob.contains(w))
 }
 
+static CHIP_MEM_LOCK: Mutex<()> = Mutex::new(());
+
 /// The person sent a message from the desktop while `surface` was up: the
 /// desktop's row there notes how long it stood (`chip_health`). Rows-locked
 /// like a tap, so the two never write over each other.
 pub fn next_step(dir: &Path, rows: &Mutex<Rows>, surface: &str, now: u64) {
     let held = rows.lock().unwrap_or_else(|e| e.into_inner());
+    let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     if mem.events.is_empty() {
         return;
@@ -464,6 +467,7 @@ pub fn outcome(
         .get(&key)
         .and_then(|row| row.iter().find(|c| c.id == id))
         .cloned()?;
+    let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = held.ranked.clone();
     nyx_core::log_chip_outcome(&mut mem, surface, client(remote), &chip, picked, now);
@@ -493,6 +497,7 @@ pub fn trailer_on(dir: &Path, suggestions: bool, now_ms: u64) -> bool {
 /// After a reply: takes the block out of the rules for a while when its
 /// chips keep losing.
 pub fn review_trailer(dir: &Path, now_ms: u64) {
+    let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     if nyx_core::review_chip_trailer(&mut mem, now_ms) {
         let _ = nyx_core::save_chip_memory(dir, &mem);

@@ -40,15 +40,33 @@ pub fn evidence_image(config_dir: &Path, id: &str, path: &str) -> Result<String,
     if !listed {
         return Err("That file is not proof on this card.".into());
     }
-    let meta =
+    use std::io::Read as _;
+    let sym_meta =
         std::fs::symlink_metadata(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
+    if !sym_meta.file_type().is_file() {
+        return Err("That proof is not a regular file.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("The screenshot won't open: {e}"))?;
     if !meta.file_type().is_file() {
         return Err("That proof is not a regular file.".into());
     }
-    if meta.len() > IMAGE_MAX {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if sym_meta.dev() != meta.dev() || sym_meta.ino() != meta.ino() {
+            return Err("That proof changed while opening.".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(IMAGE_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("The screenshot won't open: {e}"))?;
+    if bytes.len() as u64 > IMAGE_MAX {
         return Err("The screenshot is too big to show here.".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("The screenshot won't open: {e}"))?;
     let mime = mime(&bytes).ok_or_else(|| "That proof is not a PNG or JPEG.".to_string())?;
     Ok(format!(
         "data:{mime};base64,{}",
@@ -164,5 +182,18 @@ mod tests {
             evidence_image(&dir, &id, &shot.display().to_string()),
             Err("That file is not proof on this card.".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_evidence() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("real.png");
+        let link = dir.join("link.png");
+        std::fs::write(&target, PNG).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let id = board(&dir, &link);
+        assert!(evidence_image(&dir, &id, &link.display().to_string()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

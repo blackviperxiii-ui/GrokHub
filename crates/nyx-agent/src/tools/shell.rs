@@ -725,13 +725,10 @@ fn shell_error_kind(status: &str, body: &str) -> Option<(super::ToolErrorKind, &
                 "CommandNotFoundException",
                 "ParserError",
             ];
-            SIGNS
-                .iter()
-                .any(|sign| body.contains(sign))
-                .then_some((
-                    ToolErrorKind::NotFound,
-                    "Install the command or fix its path.",
-                ))
+            SIGNS.iter().any(|sign| body.contains(sign)).then_some((
+                ToolErrorKind::NotFound,
+                "Install the command or fix its path.",
+            ))
         }
     }
 }
@@ -2337,9 +2334,9 @@ mod win {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
     use super::{finish, CapBuf, POLL};
@@ -2603,15 +2600,8 @@ mod win {
                 let env_block = env_wide(env);
                 let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
                 let env_ptr = env_block_ptr(&env_block, &mut flags);
-                let created = create_process(
-                    &app,
-                    &mut cmdline,
-                    flags,
-                    env_ptr,
-                    &dir,
-                    &si,
-                    &mut pi,
-                );
+                let created =
+                    create_process(&app, &mut cmdline, flags, env_ptr, &dir, &si, &mut pi);
                 if created == 0 {
                     return Err(os_err("could not start PowerShell"));
                 }
@@ -2986,15 +2976,7 @@ mod win {
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
             let env_ptr = env_block_ptr(&env_block, &mut flags);
-            let created = create_process(
-                &app,
-                &mut cmdline,
-                flags,
-                env_ptr,
-                &dir,
-                &si,
-                &mut pi,
-            );
+            let created = create_process(&app, &mut cmdline, flags, env_ptr, &dir, &si, &mut pi);
             if created == 0 {
                 return Err(os_err("could not start PowerShell"));
             }

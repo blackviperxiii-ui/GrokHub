@@ -184,8 +184,17 @@ pub fn guard_mcp_registry_url(url: &str) -> Result<(), String> {
         return Err("MCP registry fetch requires https".into());
     }
     let rest = url.get("https://".len()..).unwrap_or("");
+    if rest
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("MCP registry url contains invalid characters".into());
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("MCP registry url must not include userinfo".into());
+    }
+    let hostport = authority;
     let host = if let Some(v6) = hostport.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {

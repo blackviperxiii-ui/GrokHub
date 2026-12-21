@@ -336,4 +336,25 @@ describe("BoardWatchPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("My Repo")).toBeInTheDocument();
   });
+
+  it("clears boardId and loaded boards when switching provider", async () => {
+    api.boardWatchView.mockResolvedValue(view({ boardId: BOARD, providers: ["notion", "github"] }));
+    api.boardWatchBoards.mockResolvedValue([{ id: BOARD, title: "Old Notion board" }]);
+    api.boardWatchSave.mockResolvedValue(
+      view({ provider: "github", boardId: "", providers: ["notion", "github"] }),
+    );
+    render(<BoardWatchPanel />);
+    await screen.findByRole("switch", { name: BOARD_WATCH_TOGGLE });
+    await userEvent.click(screen.getByRole("button", { name: "Load boards" }));
+    await screen.findByRole("option", { name: "Old Notion board" });
+
+    await userEvent.selectOptions(screen.getByLabelText("Board provider"), "github");
+    expect(screen.queryByRole("option", { name: "Old Notion board" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save board" }));
+    await waitFor(() => {
+      expect(api.boardWatchSave).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "github", boardId: "" }),
+      );
+    });
+  });
 });

@@ -1010,4 +1010,78 @@ describe("voice banner removal, full teardown on off, and screen-reader announce
     rerender(<VoiceButton state="off" session={r.session} />);
     expect(screen.getByRole("status")).toHaveTextContent("Voice mode off");
   });
+
+  it("ignores a stale start() rejection after a newer session has started", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    let resolveSecond!: () => void;
+    api.voiceLiveStart
+      .mockImplementationOnce(() => new Promise<void>((_, rej) => (rejectFirst = rej)))
+      .mockImplementationOnce(() => new Promise<void>((res) => (resolveSecond = res)));
+    const closed = vi.fn();
+    const s = new VoiceSession({
+      openMic: async () => closed,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    made.push(s);
+
+    const first = s.start();
+    await flush();
+    await s.stop();
+    const stopsAfterCancel = api.voiceLiveStop.mock.calls.length;
+
+    const second = s.start();
+    await flush();
+    rejectFirst(new Error("old start failed"));
+    await expect(first).rejects.toThrow("old start failed");
+    expect(api.voiceLiveStop).toHaveBeenCalledTimes(stopsAfterCancel);
+
+    resolveSecond();
+    await second;
+    expect(s.state).toBe("listening");
+    expect(closed).not.toHaveBeenCalled();
+  });
+
+  it("does not stop a newer VoiceSession when an older instance start() resolves late", async () => {
+    let resolveFirst!: () => void;
+    let resolveSecond!: () => void;
+    api.voiceLiveStart
+      .mockImplementationOnce(() => new Promise<void>((res) => (resolveFirst = res)))
+      .mockImplementationOnce(() => new Promise<void>((res) => (resolveSecond = res)));
+    const closedA = vi.fn();
+    const closedB = vi.fn();
+    const sessionA = new VoiceSession({
+      openMic: async () => closedA,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    const sessionB = new VoiceSession({
+      openMic: async () => closedB,
+      play: () => ({ done: Promise.resolve(), stop: () => {} }),
+      send: () => {},
+      onState: () => {},
+      onNote: () => {},
+    });
+    made.push(sessionA, sessionB);
+
+    const startA = sessionA.start();
+    await flush();
+    const startB = sessionB.start();
+    await flush();
+    const stopsAfterBStarted = api.voiceLiveStop.mock.calls.length;
+
+    resolveFirst();
+    await startA;
+    expect(api.voiceLiveStop).toHaveBeenCalledTimes(stopsAfterBStarted);
+    expect(closedA).not.toHaveBeenCalled();
+
+    resolveSecond();
+    await startB;
+    expect(sessionB.state).toBe("listening");
+    expect(closedB).not.toHaveBeenCalled();
+  });
 });

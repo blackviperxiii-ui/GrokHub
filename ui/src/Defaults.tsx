@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { pickFolder, saveDefaults, type Approvals, type Settings } from "./api";
 import { APPROVALS, APPROVALS_LABEL } from "./approvals";
 import { PRODUCT_NAME } from "./brand";
@@ -32,6 +32,7 @@ export function Defaults({
   const [workError, setWorkError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const { error, localNotices, notifySaved, runSave } = useSettingSave(onToast);
+  const saveChain = useRef(Promise.resolve());
   // Settings stays mounted while hidden and reads the settings again each time
   // it shows. A field edited here and not saved keeps the edit; an untouched
   // one takes the fresh value (Auto setup can save it too).
@@ -60,38 +61,58 @@ export function Defaults({
     );
   }
 
-  async function persist(
+  function workspaceForSave(): string {
+    try {
+      return checkFolderPath(workspace, { allowEmpty: true });
+    } catch {
+      return settings.workspace;
+    }
+  }
+
+  function persist(
     nextWorkspace: string,
     nextApprovals: Approvals,
     nextThinking: boolean,
     label: string,
     fromWorkspace = false,
   ) {
-    const saveCall = () =>
-      saveDefaults(
-        nextWorkspace.trim(),
-        nextApprovals,
-        Boolean(settings.alwaysCollapseThoughts),
-        nextThinking,
-      );
-    let next: Settings | undefined;
-    if (fromWorkspace) {
-      try {
-        next = await saveCall();
-        setWorkError(null);
-        notifySaved(label);
-      } catch (err) {
-        setWorkError(errorText(err));
-        return;
+    const run = async () => {
+      const saveCall = () =>
+        saveDefaults(
+          nextWorkspace.trim(),
+          nextApprovals,
+          Boolean(settings.alwaysCollapseThoughts),
+          nextThinking,
+        );
+      let next: Settings | undefined;
+      if (fromWorkspace) {
+        try {
+          next = await saveCall();
+          setWorkError(null);
+          notifySaved(label);
+        } catch (err) {
+          setWorkError(errorText(err));
+          return;
+        }
+      } else {
+        next = await runSave(label, saveCall);
+        if (!next) {
+          setApprovals(settings.approvals);
+          setThinking(Boolean(settings.showThinking));
+          return;
+        }
       }
-    } else {
-      next = await runSave(label, saveCall);
-      if (!next) return;
-    }
-    setWorkspace(next.workspace);
-    setApprovals(next.approvals);
-    setThinking(Boolean(next.showThinking));
-    onSaved?.(next);
+      setWorkspace(next.workspace);
+      setApprovals(next.approvals);
+      setThinking(Boolean(next.showThinking));
+      onSaved?.(next);
+    };
+    const queued = saveChain.current.then(run, run);
+    saveChain.current = queued.then(
+      () => undefined,
+      () => undefined,
+    );
+    return queued;
   }
 
   function saveWorkspace(event?: FormEvent) {
@@ -164,7 +185,7 @@ export function Defaults({
           onChange={(e) => {
             const next = e.target.value as Approvals;
             setApprovals(next);
-            void persist(workspace, next, thinking, "Defaults saved");
+            void persist(workspaceForSave(), next, thinking, "Defaults saved");
           }}
         >
           {(Object.keys(APPROVALS) as Approvals[]).map((value) => (
@@ -179,7 +200,7 @@ export function Defaults({
         checked={thinking}
         onChange={(next) => {
           setThinking(next);
-          void persist(workspace, approvals, next, "Show thinking saved");
+          void persist(workspaceForSave(), approvals, next, "Show thinking saved");
         }}
       >
         {SHOW_THINKING}

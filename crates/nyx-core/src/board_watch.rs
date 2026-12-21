@@ -356,9 +356,18 @@ pub fn save_config(config_dir: &Path, config: &WatchConfig) -> Result<(), String
     write_private_atomic(&config_dir.join(CONFIG_FILE), raw.as_bytes())
 }
 
+static CONFIG_WRITER: Mutex<()> = Mutex::new(());
+
+fn hold_config() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Replace one project's board row. The toggle stays as it was (off when the
 /// file is new).
 pub fn upsert_project(config_dir: &Path, project: ProjectBoard) -> Result<WatchConfig, String> {
+    let _guard = hold_config();
     let mut config = load_config(config_dir)?;
     if let Some(slot) = config
         .projects
@@ -375,8 +384,21 @@ pub fn upsert_project(config_dir: &Path, project: ProjectBoard) -> Result<WatchC
 
 /// Persist the watcher toggle. Project rows are left as they are.
 pub fn set_enabled(config_dir: &Path, enabled: bool) -> Result<WatchConfig, String> {
+    let _guard = hold_config();
     let mut config = load_config(config_dir)?;
     config.enabled = enabled;
+    save_config(config_dir, &config)?;
+    Ok(config)
+}
+
+/// Atomically apply an optional project update and the enabled flag under one lock.
+pub fn update_config(
+    config_dir: &Path,
+    edit: impl FnOnce(&mut WatchConfig),
+) -> Result<WatchConfig, String> {
+    let _guard = hold_config();
+    let mut config = load_config(config_dir)?;
+    edit(&mut config);
     save_config(config_dir, &config)?;
     Ok(config)
 }

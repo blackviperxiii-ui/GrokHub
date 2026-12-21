@@ -558,7 +558,14 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     }
     case "tool": {
       const card: Item = { ...event };
-      const at = items.findIndex((item) => item.kind === "tool" && item.id === event.id);
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        const item = items[i];
+        if (item.kind === "tool" && item.id === event.id) {
+          at = i;
+          break;
+        }
+      }
       if (at < 0) return [...items, card];
       return items.map((item, i) => (i === at ? card : item));
     }
@@ -2140,6 +2147,8 @@ function ChatInner({
   const sideN = useRef(0);
   /** Slash lines sent and not yet answered: Enter again starts no second run. */
   const slashing = useRef(new Set<string>());
+  /** Synchronous lock while send() awaits settingAsk before busyRef turns true. */
+  const sendingRef = useRef(false);
   /** The line shown the moment a message typed mid-reply is routed. */
   const [ack, setAck] = useState<string | null>(null);
   /** A reply's follow-ups landed: the chip row is asked for again. */
@@ -2345,9 +2354,10 @@ function ChatInner({
     const key = `${targetConv}:${msgId}`;
     const seq = (reactionSeqRef.current.get(key) ?? 0) + 1;
     reactionSeqRef.current.set(key, seq);
-    const toggleItems = (list: Item[]): Item[] =>
-      list.map((it, rowIdx) => {
-        if (rowMsgIds[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+    const toggleItems = (list: Item[]): Item[] => {
+      const ids = computeRowMsgIds(list);
+      return list.map((it, rowIdx) => {
+        if (ids[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
           return it;
         }
         const prev = it.reactions ?? [];
@@ -2357,6 +2367,7 @@ function ChatInner({
           : [...prev, { messageId: msgId, emoji, tsMs: Date.now() }];
         return { ...it, msgId, reactions: nextReactions };
       });
+    };
     setItems(toggleItems);
     if (remote) return;
     try {
@@ -2387,11 +2398,14 @@ function ChatInner({
   /** The saved chat first: if it refuses, the log keeps the message. */
   async function deleteMessage(cut: Cut) {
     setAskDelete(null);
+    const targetConv = conversationId;
     try {
-      await forgetMessage(conversationId, cut);
-      setItems((now) => withoutCut(now, cut));
+      const removed = await forgetMessage(targetConv, cut);
+      if (openNow.current !== targetConv) return;
+      if (removed) setItems((now) => withoutCut(now, cut));
+      else setError("That message wasn't saved yet, so it couldn't be deleted.");
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === targetConv) setError(String(err));
     }
   }
 
@@ -2558,7 +2572,7 @@ function ChatInner({
       }
       return;
     }
-    if (runningChats.current.has(here)) {
+    if (runningChats.current.has(here) || openNow.current !== here) {
       setHeld(here, [...heldLines(here), text]);
     } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
@@ -2627,6 +2641,9 @@ function ChatInner({
     opening.current += 1;
     openNow.current = nextId;
     parkOpenChat();
+    nextAs.current = undefined;
+    setAskDelete(null);
+    setMsgMenu(null);
     const kept = moveBox(nextId);
     leaveSides();
     if (kept) setAck(keptNote);
@@ -2647,6 +2664,9 @@ function ChatInner({
    * whatever is already in the box. */
   function show(transcript: Transcript, keepBox = false) {
     openNow.current = transcript.id;
+    nextAs.current = undefined;
+    setAskDelete(null);
+    setMsgMenu(null);
     if (keepBox) convNow.current = transcript.id;
     const kept = moveBox(transcript.id);
     leaveSides();
@@ -2788,6 +2808,7 @@ function ChatInner({
     touched.current = true;
     clearChat(id).then(
       (fresh) => {
+        if (openNow.current !== id) return;
         if (fresh) showClearedMain(fresh);
         else {
           const waiting = takeWaiting(id);
@@ -2795,7 +2816,9 @@ function ChatInner({
           putWaitingInBox(waiting);
         }
       },
-      (err) => setError(String(err)),
+      (err) => {
+        if (openNow.current === id) setError(String(err));
+      },
     );
   });
 
@@ -2806,11 +2829,16 @@ function ChatInner({
   /** Reloads the saved chat with more of its start. The log has at least as
    * many items as the saved lines it shows, so nothing shown drops off. */
   async function showEarlier() {
-    if (runningChats.current.has(conversationId)) return;
+    const target = conversationId;
+    const gen = opening.current;
+    if (runningChats.current.has(target)) return;
     try {
-      show(await loadChat(conversationId, items.length + EARLIER_STEP));
+      const loaded = await loadChat(target, items.length + EARLIER_STEP);
+      if (openNow.current !== target || opening.current !== gen || runningChats.current.has(target))
+        return;
+      show(loaded);
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === target) setError(String(err));
     }
   }
 
@@ -2822,6 +2850,7 @@ function ChatInner({
     if (switched) {
       touched.current = true;
       leaveChat(conversationId);
+      opening.current += 1;
       const kept = moveBox(to);
       leaveSides();
       if (kept) setAck(keptNote);
@@ -2890,6 +2919,7 @@ function ChatInner({
     let textScheduled = false;
 
     const flushPendingText = () => {
+      if (dropped) return;
       if (textFrame !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(textFrame);
       }
@@ -2926,6 +2956,7 @@ function ChatInner({
     };
 
     void onChatEvent(({ conversationId: id, event, helper }) => {
+      if (dropped) return;
       const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
       if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
@@ -3011,13 +3042,13 @@ function ChatInner({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     void onEventGap(() => {
-      if (busyRef.current) setError(EVENTS_LOST);
+      if (!dropped && busyRef.current) setError(EVENTS_LOST);
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stopGap = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       flushPendingText();
@@ -3035,6 +3066,7 @@ function ChatInner({
       .catch(() => {});
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
+      if (dropped) return;
       getQueue?.(conversationId)?.then(
         (q) => {
           if (dropped || !q) return;
@@ -3060,14 +3092,18 @@ function ChatInner({
       );
     };
     onTasksChanged?.((changed) => {
-      if (changed === conversationId) loadTodos();
+      if (!dropped && changed === conversationId) loadTodos();
     })?.then(
       (unlisten) => {
         if (dropped) unlisten();
-        else stopTasks = unlisten;
-        loadTodos();
+        else {
+          stopTasks = unlisten;
+          loadTodos();
+        }
       },
-      () => loadTodos(),
+      () => {
+        if (!dropped) loadTodos();
+      },
     );
     return () => {
       dropped = true;
@@ -3656,7 +3692,7 @@ function ChatInner({
     void onModelBack(() => setModelBack((n) => n + 1)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -3922,16 +3958,20 @@ function ChatInner({
     }
     setError(null);
     slashing.current.add(line);
+    const targetConv = conversationId;
     let effect: SlashEffect;
     try {
-      effect = await runSlash(line, conversationId);
+      effect = await runSlash(line, targetConv);
     } catch (err) {
       slashing.current.delete(line);
-      setAck((now) => (now === SLASH_RUNNING ? null : now));
-      setError(String(err));
+      if (openNow.current === targetConv) {
+        setAck((now) => (now === SLASH_RUNNING ? null : now));
+        setError(String(err));
+      }
       return;
     }
     slashing.current.delete(line);
+    if (openNow.current !== targetConv) return;
     onRan?.();
     setAck((now) => (now === SLASH_RUNNING ? null : now));
     // Only the line that was sent leaves the box: words typed while it ran stay.
@@ -4195,15 +4235,23 @@ function ChatInner({
       await routeRunning(text, read);
       return;
     }
-    if (!text && files.length === 0) return;
+    if ((!text && files.length === 0) || sendingRef.current) return;
     touched.current = true;
     if (isSlashCommand(text, remote)) {
       // A line that becomes a message (/deep-research) takes the files.
       await slash(text, text, files);
       return;
     }
-    // "make the text bigger", "undo that": a setting, answered here.
-    const said = files.length === 0 && !remote ? await settingAsk(text) : null;
+    const targetConv = conversationId;
+    sendingRef.current = true;
+    let said: string | null = null;
+    try {
+      // "make the text bigger", "undo that": a setting, answered here.
+      said = files.length === 0 && !remote ? await settingAsk(text) : null;
+    } finally {
+      sendingRef.current = false;
+    }
+    if (openNow.current !== targetConv || busyRef.current) return;
     if (said) {
       // "undo that" may have put back a setting this chat lays out by.
       getSettings().then(setSettings, () => {});
@@ -4532,7 +4580,7 @@ function ChatInner({
           onClear={async (id) => {
             touched.current = true;
             const fresh = await clearChat(id);
-            if (id !== conversationId) return;
+            if (openNow.current !== id) return;
             if (fresh) showClearedMain(fresh);
             else {
               const waiting = takeWaiting(id);

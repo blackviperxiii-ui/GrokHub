@@ -64,8 +64,22 @@ export function CodeShip({
   const [note, setNote] = useState<string | null>(null);
   const [output, setOutput] = useState("");
   const [activity, setActivity] = useState<CodeActivityEntry[]>([]);
+  const [prevConv, setPrevConv] = useState(conversationId);
   const planningRef = useRef(false);
+  const branchRef = useRef(false);
+  const seqRef = useRef(0);
   const session = forSession(conversationId);
+
+  if (prevConv !== conversationId) {
+    setPrevConv(conversationId);
+    setPush(null);
+    setPr(null);
+    setActivity([]);
+    setBranchName("");
+    setNote(null);
+    setOutput("");
+    setLoadError(false);
+  }
 
   const show = useCallback((nextPush: CodeShipPlan, nextPr: CodeShipPlan, log: CodeActivityEntry[]) => {
     setPush(nextPush);
@@ -75,35 +89,36 @@ export function CodeShip({
   }, []);
 
   const refresh = useCallback(async () => {
+    const seq = ++seqRef.current;
     const [nextPush, nextPr, log] = await Promise.all([
       codeShipPlan("push", ...forSession(conversationId)),
       codeShipPlan("pr", ...forSession(conversationId)),
       codeActivity(...forSession(conversationId)),
     ]);
-    show(nextPush, nextPr, log);
+    if (seqRef.current === seq) show(nextPush, nextPr, log);
     return { push: nextPush, pr: nextPr };
   }, [show, conversationId]);
 
   // Runs each time the tab shows, and when something else on the tab (a deploy) added to the
   // activity list.
   useEffect(() => {
-    let live = true;
+    const seq = ++seqRef.current;
     Promise.all([
       codeShipPlan("push", ...forSession(conversationId)),
       codeShipPlan("pr", ...forSession(conversationId)),
       codeActivity(...forSession(conversationId)),
     ]).then(
       ([nextPush, nextPr, log]) => {
-        if (live) show(nextPush, nextPr, log);
+        if (seqRef.current === seq) show(nextPush, nextPr, log);
       },
       (err) => {
-        if (!live) return;
+        if (seqRef.current !== seq) return;
         setLoadError(true);
         setNote(String(err));
       },
     );
     return () => {
-      live = false;
+      seqRef.current += 1;
     };
   }, [show, refreshKey, conversationId]);
 
@@ -150,7 +165,8 @@ export function CodeShip({
 
   async function makeBranch() {
     const name = branchName.trim();
-    if (!name || busy) return;
+    if (!name || busy || branchRef.current || planningRef.current) return;
+    branchRef.current = true;
     setBusy(true);
     setNote(null);
     try {
@@ -161,6 +177,7 @@ export function CodeShip({
     } catch (err) {
       setNote(String(err));
     } finally {
+      branchRef.current = false;
       setBusy(false);
       refresh().catch(() => {});
     }

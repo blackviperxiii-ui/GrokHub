@@ -259,21 +259,38 @@ pub(crate) fn start_card_queue(app: AppHandle) {
                     clock: None,
                 };
                 let settings = current(&state);
-                let _ = chat_turn(app.clone(), &state, start.chat, turn, settings).await;
+                let stop = chat_turn(app.clone(), &state, start.chat.clone(), turn, settings).await;
+                if card_chat::running(&start.chat) {
+                    card_chat::turn_ended(&state.config_dir, &start.chat, &stop);
+                }
             });
         }
     });
 }
 
-/// Sessions board facts from live chats, inbox waits, and transcript PR links.
-/// A tile shows its chat's title and last line, so a paired browser (`web`)
-/// gets only the chats a browser started, never the window's.
+fn busy_chats(state: &ShellState) -> std::collections::HashSet<String> {
+    let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
+    chats
+        .iter()
+        .filter(|(id, s)| s.busy() || helper_asks::in_turn(id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn sessions_board_facts(
     state: &ShellState,
     web: bool,
 ) -> Vec<sessions_board::SessionFact> {
+    sessions_board_facts_from(&state.config_dir, web, &busy_chats(state))
+}
+
+fn sessions_board_facts_from(
+    dir: &Path,
+    web: bool,
+    busy_ids: &std::collections::HashSet<String>,
+) -> Vec<sessions_board::SessionFact> {
     use sessions_board::{RunStatus, SessionFact};
-    let dir = &state.config_dir;
     let mut rows = history::list(dir);
     if web {
         let readable = web_chats::readable(dir);
@@ -292,10 +309,9 @@ pub(crate) fn sessions_board_facts(
         }
         set
     };
-    let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
     let mut facts = Vec::with_capacity(rows.len());
     for row in rows {
-        let busy = chats.get(&row.id).is_some_and(|s| s.busy()) || helper_asks::in_turn(&row.id);
+        let busy = busy_ids.contains(&row.id) || helper_asks::in_turn(&row.id);
         let failed = session_recently_failed(dir, &row.id);
         let run = if waiting.contains(&row.id) {
             RunStatus::Waiting
@@ -381,8 +397,12 @@ pub(crate) async fn sessions_board_get(
     let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
     let query = query.unwrap_or_default();
     let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
-    off_main(move || Ok(sessions_board::page_from(&dir, facts, filter, &query))).await?
+    let busy = busy_chats(state);
+    off_main(move || {
+        let facts = sessions_board_facts_from(&dir, web, &busy);
+        Ok(sessions_board::page_from(&dir, facts, filter, &query))
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -414,11 +434,10 @@ pub(crate) async fn sessions_board_pin_for(
     let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
     let query = query.unwrap_or_default();
     let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
+    let busy = busy_chats(state);
     off_main(move || {
-        let mut spec = sessions_board::load(&dir);
-        sessions_board::set_pin(&mut spec, &id, &column_id)?;
-        sessions_board::save(&dir, &spec)?;
+        sessions_board::update(&dir, |spec| sessions_board::set_pin(spec, &id, &column_id))?;
+        let facts = sessions_board_facts_from(&dir, web, &busy);
         Ok(sessions_board::page_from(&dir, facts, filter, &query))
     })
     .await?
@@ -446,11 +465,11 @@ pub(crate) async fn sessions_board_reshape_for(
     let filter = sessions_board::PersonalFilter::parse(filter.as_deref().unwrap_or("everyone"));
     let query = query.unwrap_or_default();
     let dir = state.config_dir.clone();
-    let facts = sessions_board_facts(state, web);
+    let busy = busy_chats(state);
     off_main(move || {
-        let mut spec = sessions_board::load(&dir);
-        let note = sessions_board::reshape(&mut spec, &instruction)?;
-        sessions_board::save(&dir, &spec)?;
+        let note =
+            sessions_board::update(&dir, |spec| sessions_board::reshape(spec, &instruction))?;
+        let facts = sessions_board_facts_from(&dir, web, &busy);
         Ok(sessions_board::ReshapeResult {
             note,
             page: sessions_board::page_from(&dir, facts, filter, &query),

@@ -367,10 +367,22 @@ fn telegram_loop(
     }
 }
 
+fn kind_lock(kind: ChannelKind) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<BTreeMap<ChannelKind, Arc<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(kind).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 /// Start `kind`'s worker with `token`, after any running one stops. Called
 /// off the main thread: it can wait out a long poll in flight.
 fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String> {
-    stop(kind);
+    let op = kind_lock(kind);
+    let _guard = op.lock().unwrap_or_else(|e| e.into_inner());
+    stop_unlocked(kind);
     let before = stopping().remove(&kind);
     if let Some(before) = before {
         if !wait_out(before, STOP_WAIT) {
@@ -466,6 +478,12 @@ fn start(config_dir: &Path, kind: ChannelKind, token: &str) -> Result<(), String
 /// Ask `kind`'s worker to stop. A long poll in flight ends on its own; the
 /// next [`start`] waits for it.
 fn stop(kind: ChannelKind) {
+    let op = kind_lock(kind);
+    let _guard = op.lock().unwrap_or_else(|e| e.into_inner());
+    stop_unlocked(kind);
+}
+
+fn stop_unlocked(kind: ChannelKind) {
     let Some(worker) = workers().remove(&kind) else {
         return;
     };

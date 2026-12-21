@@ -145,12 +145,15 @@ fn safe_name(raw: &str) -> String {
         out.remove(0);
     }
     if out.len() > 80 {
-        let ext = Path::new(&out)
+        let mut ext = Path::new(&out)
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| format!(".{e}"))
             .unwrap_or_default();
-        out.truncate(80 - ext.len().min(16));
+        if ext.len() > 16 {
+            ext.clear();
+        }
+        out.truncate(80 - ext.len());
         out.push_str(&ext);
     }
     if out.trim().is_empty() {
@@ -866,5 +869,12 @@ mod tests {
         eprintln!(
             "attach offload probe ({len} bytes): sync_caller_block_us={sync_us}, async_caller_dispatch_us={dispatch_us}, async_total_us={total_us}"
         );
+    }
+
+    #[test]
+    fn huge_extension_stays_under_80_bytes() {
+        let name = format!("report.{}", "a".repeat(300));
+        let cleaned = safe_name(&name);
+        assert!(cleaned.len() <= 80, "len={} name={cleaned}", cleaned.len());
     }
 }

@@ -409,6 +409,7 @@ function Importer(props: {
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const inFlight = useRef(false);
+  const fileSeq = useRef(0);
 
   // The file is checked as soon as it is pasted or opened, so its commands show without a button.
   useEffect(() => {
@@ -454,9 +455,11 @@ function Importer(props: {
         className="code"
         rows={6}
         spellCheck={false}
+        disabled={importing}
         placeholder="Paste a shared workflow file here"
         value={text}
         onChange={(e) => {
+          fileSeq.current += 1;
           setText(e.target.value);
           setPreview(null);
           setError(null);
@@ -465,17 +468,22 @@ function Importer(props: {
       <input
         type="file"
         accept=".toml"
+        disabled={importing}
         aria-label="Open a workflow file"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (!file) return;
+          const seq = ++fileSeq.current;
           file.text().then(
             (t) => {
+              if (fileSeq.current !== seq) return;
               setText(t);
               setPreview(null);
               setError(null);
             },
-            () => setError("Couldn't read that file. Try opening it again."),
+            () => {
+              if (fileSeq.current === seq) setError("Couldn't read that file. Try opening it again.");
+            },
           );
         }}
       />
@@ -791,6 +799,7 @@ export function Workflows() {
                     void act(async () => {
                       const snapshot = JSON.parse(JSON.stringify(t)) as WorkflowDef;
                       setPage(await resetWorkflow(t.id));
+                      setDraft((cur) => (cur && cur.def.id === t.id ? null : cur));
                       setConfirmRemove(null);
                       setUndoRemove({ template: snapshot, isNew: source === "yours" });
                       ok(

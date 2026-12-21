@@ -190,6 +190,13 @@ export function LocalAi({
   const pendingRef = useRef<Set<string>>(new Set());
   const [switchingStep, setSwitchingStep] = useState<LocalModelLoadEvent | null>(null);
   const [pendingPreferred, setPendingPreferred] = useState<string | null>(null);
+  const viewRef = useRef(view);
+  const pickBusyRef = useRef(false);
+  const pickSeqRef = useRef(0);
+  const toggleQueueRef = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
   const [liveLoadStep, setLiveLoadStep] = useState<LocalModelLoadEvent | null>(null);
   const [allow, setAllow] = useState(() => cachedLocalAiView?.config.manual.allowApps.join("\n") ?? "");
   const [deny, setDeny] = useState(() => cachedLocalAiView?.config.manual.denyApps.join("\n") ?? "");
@@ -300,7 +307,7 @@ export function LocalAi({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -319,7 +326,7 @@ export function LocalAi({
     })?.then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -342,7 +349,7 @@ export function LocalAi({
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -501,22 +508,28 @@ export function LocalAi({
   }
 
   async function pickModel(preferred: string) {
+    if (pickBusyRef.current) return;
+    pickBusyRef.current = true;
+    const seq = ++pickSeqRef.current;
     if (preferred) {
       const nextName =
-        view?.modelChoices.find((c) => c.id === preferred)?.name ||
+        viewRef.current?.modelChoices.find((c) => c.id === preferred)?.name ||
         preferred.split(/[/\\]/).pop() ||
         preferred;
-      const loadedName = view?.running.loaded ? view.status.model : "";
+      const loadedName = viewRef.current?.running.loaded ? viewRef.current.status.model : "";
       setPendingPreferred(preferred);
       setSwitchingStep(
         loadedName && loadedName !== nextName
           ? { phase: "unloading", model: loadedName, label: `Unloading ${loadedName}` }
           : { phase: "loading", model: nextName, label: `Loading ${nextName}` },
       );
+    } else {
+      setPendingPreferred("");
     }
     try {
       setNote(null);
       const next = await setLocalPreferred(preferred);
+      if (seq !== pickSeqRef.current) return;
       show(next);
       if (!preferred) {
         tell("Auto routing is back on.");
@@ -533,10 +546,13 @@ export function LocalAi({
         fail(`Could not load ${next.forcedLabel || preferred}.`);
       }
     } catch (err) {
-      fail(cleanBlockedText(err));
+      if (seq === pickSeqRef.current) fail(cleanBlockedText(err));
     } finally {
-      setSwitchingStep(null);
-      setPendingPreferred(null);
+      pickBusyRef.current = false;
+      if (seq === pickSeqRef.current) {
+        setSwitchingStep(null);
+        setPendingPreferred(null);
+      }
     }
   }
 
@@ -649,20 +665,27 @@ export function LocalAi({
    * Saves one toggle on top of the saved config, so half-typed Advanced edits
    * are not saved with it and stay pending in the form.
    */
-  async function saveToggle(over: ToggleField, undo: ToggleField, message: string) {
-    if (!view) return;
-    const saved = view.config;
-    const edited = isFormEdited(saved);
+  function saveToggle(over: ToggleField, undo: ToggleField, message: string) {
     setDraft((now) => now && { ...now, ...over });
-    try {
-      const next = await saveLocalAi({ ...saved, ...over });
-      if (edited) keepForm(next);
-      else show(next);
-      tell(message);
-    } catch (err) {
-      setDraft((now) => now && { ...now, ...undo });
-      fail(cleanBlockedText(err));
-    }
+    const job = async () => {
+      const base = viewRef.current;
+      if (!base) return;
+      const saved = base.config;
+      const edited = isFormEdited(saved);
+      try {
+        const next = await saveLocalAi({ ...saved, ...over });
+        viewRef.current = next;
+        if (edited) keepForm(next);
+        else show(next);
+        tell(message);
+      } catch (err) {
+        setDraft((now) => now && { ...now, ...undo });
+        fail(cleanBlockedText(err));
+      }
+    };
+    const run = toggleQueueRef.current.then(job, job);
+    toggleQueueRef.current = run.catch(() => undefined);
+    return run;
   }
 
   const togglePauseForGames = (on: boolean) =>

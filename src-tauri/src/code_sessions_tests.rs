@@ -191,7 +191,7 @@ fn a_config_with_no_sessions_folder_migrates_nothing() {
 #[test]
 fn an_id_that_could_leave_the_folder_has_no_session_dir() {
     let cfg = temp_dir("ids");
-    for id in ["a/b", "a\\b", "..", "", "nul\0"] {
+    for id in ["a/b", "a\\b", ".", "..", "", "nul\0"] {
         assert_eq!(session_dir(&cfg, id), None, "{id:?}");
     }
     let _ = std::fs::remove_dir_all(&cfg);

@@ -67,7 +67,7 @@ pub(crate) fn keysym_of(key: &KeyName) -> u32 {
         KeyName::PageUp => 0xff55,
         KeyName::PageDown => 0xff56,
         KeyName::End => 0xff57,
-        KeyName::F(n) => 0xffbe + (*n as u32 - 1),
+        KeyName::F(n) => 0xffbe + u32::from(n.saturating_sub(1)),
         KeyName::Super => 0xffeb,
         KeyName::Char(c) if (*c as u32) < 0x100 => *c as u32,
         KeyName::Char(c) => 0x0100_0000 + (*c as u32),
@@ -219,5 +219,6 @@ mod tests {
         let combo = parse_key_combo("super+a").unwrap();
         assert_eq!(evdev_mods(&combo), vec![125]);
         assert_eq!(evdev_of(&combo.key), Some(30));
+        assert_eq!(keysym_of(&KeyName::F(0)), 0xffbe);
     }
 }

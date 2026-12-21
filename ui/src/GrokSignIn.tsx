@@ -118,6 +118,9 @@ export function GrokSignIn({
   }
 
   function expire() {
+    round.current += 1;
+    polling.current = false;
+    stop();
     setCode(null);
     fail("The code ran out. Start again.");
   }
@@ -136,21 +139,18 @@ export function GrokSignIn({
     } catch (err) {
       // A check the shell could not make or finish (it holds no code, or xAI
       // said yes and the sign-in could not be kept): asking again can't help.
-      if (asked !== round.current) {
-        // An earlier code's check: it says nothing about the one on screen.
-        wait(interval.current);
-      } else {
-        setCode(null);
-        fail(errorText(err));
-      }
+      if (asked !== round.current) return;
+      setCode(null);
+      fail(errorText(err));
       return;
     } finally {
-      polling.current = false;
+      if (asked === round.current) polling.current = false;
     }
+    if (asked !== round.current) return;
     if (got.status === "noAnswer") {
       // xAI gave no answer this time and the shell still holds the code, so
-      // ask again. A late one for an earlier code says nothing about this one.
-      if (asked === round.current) setTrouble(true);
+      // ask again.
+      setTrouble(true);
       wait(interval.current);
     } else if (got.status === "pending") {
       setTrouble(false);
@@ -162,9 +162,9 @@ export function GrokSignIn({
       setCode(null);
       try {
         await f.done();
-        ok(`Signed in as ${signedInAs(got.signedIn)}.`);
+        if (asked === round.current) ok(`Signed in as ${signedInAs(got.signedIn)}.`);
       } catch (err) {
-        fail(errorText(err));
+        if (asked === round.current) fail(errorText(err));
       }
     }
   }
@@ -195,6 +195,7 @@ export function GrokSignIn({
       interval.current = got.interval;
       deadline.current = Date.now() + got.expiresIn * 1000;
       round.current += 1;
+      polling.current = false;
       setTrouble(false);
       setCode(got);
       void Promise.resolve(openExternal(got.verificationUriComplete ?? got.verificationUri)).catch(
@@ -208,6 +209,8 @@ export function GrokSignIn({
   }
 
   function cancel() {
+    round.current += 1;
+    polling.current = false;
     stop();
     setCode(null);
     clear();

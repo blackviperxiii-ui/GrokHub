@@ -27,19 +27,20 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
         .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut rest = stdout.take(OUT_CAP as u64);
         let _ = rest.read_to_end(&mut buf);
+        let _ = tx.send(buf);
         // Drain the rest so the helper can exit instead of blocking on a full pipe.
         let _ = std::io::copy(&mut rest.into_inner(), &mut std::io::sink());
-        buf
     });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = reader.join().ok()?;
+                let out = rx.recv_timeout(Duration::from_millis(500)).ok()?;
                 return status
                     .success()
                     .then(|| String::from_utf8_lossy(&out).into_owned());

@@ -604,3 +604,13 @@ fn add_skill_again_after_a_save_that_stuck_takes_the_idea_off() {
         "nothing was written again"
     );
 }
+
+#[test]
+fn read_utf8_capped_keeps_prefix_on_split_char() {
+    let d = temp_dir("utf8-cap");
+    let p = d.join("note.md");
+    std::fs::write(&p, "abc€").unwrap();
+    assert_eq!(read_utf8_capped(&p, 4), "abc");
+    assert_eq!(read_utf8_capped(&p, 5), "abc");
+    assert_eq!(read_utf8_capped(&p, 6), "abc€");
+}

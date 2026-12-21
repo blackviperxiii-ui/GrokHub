@@ -1099,7 +1099,7 @@ pub fn topics_in_memory(raw: &str) -> Vec<String> {
         if line.is_empty() || line.starts_with('#') || line.contains("] pulse: ") {
             continue;
         }
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         let Some((at, marker)) = MEMORY_MARKERS
             .iter()
             .filter_map(|m| lower.find(m).map(|at| (at, *m)))
