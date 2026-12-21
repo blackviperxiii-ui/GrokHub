@@ -1914,7 +1914,10 @@ mod tests {
         assert_eq!(vk_note, None);
         assert_eq!(
             vk_m.asset.archive_file_name(),
-            "llama-b13368-bin-win-vulkan-x64.zip"
+            manifest_for_key("windows-x86_64")
+                .expect("default Windows runtime")
+                .asset
+                .archive_file_name()
         );
 
         let (std_m, std_note) =
