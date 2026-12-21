@@ -35,7 +35,7 @@ import {
 } from "./api";
 import { Toggle } from "./Toggle";
 import { PageShell } from "./LayoutPrimitives";
-import { PageHead, StatusLine, useNote } from "./ui";
+import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 import { VstackSyncBar } from "./VstackSync";
 import "./features/settings/Settings.css";
 
@@ -182,6 +182,20 @@ function formatFreeDiskLabel(mb: number): string {
   return `${mb} MB free`;
 }
 
+function PackContents({ names }: { names: string[] }) {
+  if (names.length === 0) return null;
+  return (
+    <details className="pack-contents">
+      <summary>What's included ({names.length})</summary>
+      <ul>
+        {names.map((name) => (
+          <li key={name}>{name}</li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** One form field: a title, a quiet hint, and the words themselves. */
 function Field({
   title,
@@ -266,6 +280,7 @@ export function Skills({
   const [storeBusy, setStoreBusy] = useState(false);
   const [storeFailed, setStoreFailed] = useState(false);
   const [storeActing, setStoreActing] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -1132,6 +1147,7 @@ export function Skills({
                       </span>
                     </div>
                     <div className="card-status">{item.description}</div>
+                    <PackContents names={item.skills} />
                     {blocked ? (
                       <div className="card-status store-block-reason" role="status">
                         {item.safetyNote}
@@ -1144,62 +1160,76 @@ export function Skills({
                         </div>
                       )
                     )}
-                    <div className="card-buttons">
-                      {!blocked && !item.installed && (
-                        <button
-                          type="button"
-                          className="skills-primary-action"
-                          disabled={storeBusy || item.diskBlocked}
-                          title={item.diskReason ?? undefined}
-                          onClick={() => void runStoreInstall(item)}
-                        >
-                          {storeActing === `install:${item.id}`
-                            ? "Installing…"
-                            : "Install"}
-                        </button>
-                      )}
-                      {!blocked && item.installed && item.updateAvailable && (
-                        <button
-                          type="button"
-                          className="skills-primary-action"
-                          disabled={storeBusy || item.diskBlocked}
-                          title={item.diskReason ?? undefined}
-                          onClick={() => void runStoreInstall(item)}
-                        >
-                          {storeActing === `install:${item.id}` ? "Updating…" : "Update"}
-                        </button>
-                      )}
-                      {!blocked && item.installed && !item.updateAvailable && (
-                        <span className="badge store-installed">
-                          Installed
-                          {item.installedVersion ? ` v${item.installedVersion}` : ""}
-                        </span>
-                      )}
-                      {!blocked && item.canRollback && (
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={storeBusy}
-                          onClick={() => void runStoreRollback(item)}
-                        >
-                          {storeActing === `rollback:${item.id}`
-                            ? "Rolling back…"
-                            : "Roll back"}
-                        </button>
-                      )}
-                      {!blocked && item.installed && (
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={storeBusy}
-                          onClick={() => void runStoreRemove(item)}
-                        >
-                          {storeActing === `remove:${item.id}`
-                            ? "Removing…"
-                            : "Remove"}
-                        </button>
-                      )}
-                    </div>
+                    {confirmRemoveId === item.id ? (
+                      <ConfirmRow
+                        question={`Remove ${item.name}?`}
+                        action="Remove"
+                        cancelLabel="Cancel"
+                        busy={storeBusy}
+                        onConfirm={() => {
+                          setConfirmRemoveId(null);
+                          void runStoreRemove(item);
+                        }}
+                        onCancel={() => setConfirmRemoveId(null)}
+                      />
+                    ) : (
+                      <div className="card-buttons">
+                        {!blocked && !item.installed && (
+                          <button
+                            type="button"
+                            className="skills-primary-action"
+                            disabled={storeBusy || item.diskBlocked}
+                            title={item.diskReason ?? undefined}
+                            onClick={() => void runStoreInstall(item)}
+                          >
+                            {storeActing === `install:${item.id}`
+                              ? "Installing…"
+                              : "Install"}
+                          </button>
+                        )}
+                        {!blocked && item.installed && item.updateAvailable && (
+                          <button
+                            type="button"
+                            className="skills-primary-action"
+                            disabled={storeBusy || item.diskBlocked}
+                            title={item.diskReason ?? undefined}
+                            onClick={() => void runStoreInstall(item)}
+                          >
+                            {storeActing === `install:${item.id}` ? "Updating…" : "Update"}
+                          </button>
+                        )}
+                        {!blocked && item.installed && !item.updateAvailable && (
+                          <span className="badge store-installed">
+                            Installed
+                            {item.installedVersion ? ` v${item.installedVersion}` : ""}
+                          </span>
+                        )}
+                        {!blocked && item.canRollback && (
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={storeBusy}
+                            onClick={() => void runStoreRollback(item)}
+                          >
+                            {storeActing === `rollback:${item.id}`
+                              ? "Rolling back…"
+                              : "Roll back"}
+                          </button>
+                        )}
+                        {!blocked && item.installed && (
+                          <button
+                            type="button"
+                            className="quiet"
+                            disabled={storeBusy}
+                            onClick={() => setConfirmRemoveId(item.id)}
+                          >
+                            {storeActing === `remove:${item.id}`
+                              ? "Removing…"
+                              : "Remove"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </article>
                 );
               })}
@@ -1238,6 +1268,9 @@ export function Skills({
                   <p className="note">{SKILLS_LIBRARY_NOTE}</p>
                   {library.packs.map((pack) => {
                     const allInstalled = pack.total > 0 && pack.installed >= pack.total;
+                    const members = library.items
+                      .filter((item) => item.pack === pack.id)
+                      .map((item) => item.name);
                     return (
                       <div
                         key={pack.id}
@@ -1250,6 +1283,7 @@ export function Skills({
                             <div className="card-status">
                               {pack.description} ({pack.installed} of {pack.total} installed)
                             </div>
+                            <PackContents names={members} />
                           </div>
                           <div className="card-buttons">
                             <button
