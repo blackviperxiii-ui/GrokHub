@@ -127,19 +127,19 @@ const RETIRED: &[(&str, &str)] = &[
     // be removed. `replaced_by` must be a live catalog id so dir_of resolves.
     (
         "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-8b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "Phi-4-mini-instruct-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-3b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         // Old drafter-folder copy of the same filename; point at a live

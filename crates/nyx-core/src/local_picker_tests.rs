@@ -454,7 +454,10 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             assert!(m.abliterated.is_none(), "{}", m.id);
             let owner = m.repo.split('/').next().unwrap_or("");
             assert!(
-                matches!(owner, "meta-models" | "ggml-org" | "unsloth" | "mistralai"),
+                matches!(
+                    owner,
+                    "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
+                ),
                 "{}",
                 m.id
             );
@@ -1011,10 +1014,10 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "devstral-small2-24b-q4_k_m",
         "nous-hermes4-14b-abliterated-q4_k_m",
         "mistral-ministral3-14b-reasoning-q4_k_m",
-        "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+        "mistral-ministral3-8b-reasoning-q4_k_m",
         "gemma-4-e4b-it-abliterated-q4_k",
+        "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
     ];
     let mut got: Vec<&str> = local_models()
         .iter()

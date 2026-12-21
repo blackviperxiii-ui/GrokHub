@@ -810,7 +810,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        6
+        7
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -1757,10 +1757,10 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
     // A tiny added file can beat a slower catalog download on merit.
-    // Hermes is capable but slower than Bolt on catalog tok/s estimates.
+    // Hermes is capable but slower than E2B on catalog tok/s estimates.
     let slow = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs")
         .expect("slower catalog model");
-    let fast = nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
+    let fast = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k")
         .expect("fast capable catalog model");
     let slow_path = models.join(slow.file);
     std::fs::write(&slow_path, vec![0u8; 64]).unwrap();

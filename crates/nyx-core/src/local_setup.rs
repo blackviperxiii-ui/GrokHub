@@ -1248,8 +1248,10 @@ mod tests {
         ));
         for id in [
             "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
         ] {
             let m = model_by_id(id).unwrap();
             assert!(is_official_build(m), "{id}");
@@ -1280,8 +1282,10 @@ mod tests {
         ];
         const OFFICIAL: &[&str] = &[
             "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
         ];
         for id in KEPT {
             let m = model_by_id(id).unwrap_or_else(|| panic!("missing kept {id}"));
@@ -1400,7 +1404,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 32, "catalog parsed");
+        assert_eq!(all.len(), 33, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1414,14 +1418,16 @@ mod tests {
         // `drafter`) is abliterated or Heretic; a speech or image model only
         // reads or draws. Exceptions: publisher stock (Qwen4 draft heads,
         // Meta Muse Glimmer 1.5, official coding rows, official Ministral
-        // 3 14B Reasoning).
+        // 3 8B and 14B Reasoning).
         const OFFICIAL_STOCK: &[&str] = &[
             "qwen4-35b-a3b-mtp",
             "muse-glimmer-1.5-30b-q4_k",
             "muse-glimmer-1.5-30b-dflash",
             "qwen3-coder-30b-a3b-q4_k_m",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
         ];
         for m in all.iter().filter(|m| {
             matches!(
@@ -1437,8 +1443,10 @@ mod tests {
                 let want = match m.id {
                     "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
                     "qwen3-coder-30b-a3b-q4_k_m" | "qwen4-35b-a3b-mtp" => "ggml-org",
+                    "qwen2.5-coder-7b-instruct-q4_k_m" => "Qwen",
                     "devstral-small2-24b-q4_k_m" => "unsloth",
-                    "mistral-ministral3-14b-reasoning-q4_k_m" => "mistralai",
+                    "mistral-ministral3-14b-reasoning-q4_k_m"
+                    | "mistral-ministral3-8b-reasoning-q4_k_m" => "mistralai",
                     other => panic!("unexpected official stock id {other}"),
                 };
                 assert_eq!(m.uploader, Some(want), "{}", m.id);
@@ -1498,7 +1506,7 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 6);
+        assert_eq!(projectors.len(), 7);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
@@ -1512,6 +1520,13 @@ mod tests {
                 assert_eq!(
                     v.remote_name(),
                     "Ministral-3-14B-Reasoning-2512-BF16-mmproj.gguf",
+                    "{}",
+                    v.id
+                );
+            } else if v.id == "mistral-ministral3-8b-reasoning-mmproj" {
+                assert_eq!(
+                    v.remote_name(),
+                    "Ministral-3-8B-Reasoning-2512-BF16-mmproj.gguf",
                     "{}",
                     v.id
                 );
@@ -1651,13 +1666,37 @@ mod tests {
             Some(heads.id)
         );
         assert_eq!(
-            model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").map(|m| (
+            model_by_id("mistral-ministral3-8b-reasoning-q4_k_m").map(|m| (
                 m.tier,
+                m.sha256,
                 use_case(m.id),
-                m.abliterated.map(|a| a.method)
+                m.abliterated.is_none(),
+                m.projector,
             )),
-            Some(("T2", UseCase::GeneralChat, Some("heretic")))
+            Some((
+                "T2",
+                "894aa3645ef8708a81dbe201c26105ce37c4c741252c89c5a78f81b49ac438c6",
+                UseCase::Reasoning,
+                true,
+                Some("mistral-ministral3-8b-reasoning-mmproj"),
+            ))
         );
+        assert_eq!(
+            model_by_id("qwen2.5-coder-7b-instruct-q4_k_m").map(|m| (
+                m.tier,
+                m.sha256,
+                use_case(m.id),
+                m.abliterated.is_none(),
+            )),
+            Some((
+                "T2",
+                "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
+                UseCase::Coding,
+                true,
+            ))
+        );
+        assert!(model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").is_none());
+        assert!(model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").is_none());
         let video = model_by_id("wan2.2-ti2v-5b-q4_k_m").unwrap();
         assert_eq!(video.kind, ModelKind::Image);
         assert!(!video.optional);
@@ -1967,7 +2006,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 19);
+        assert_eq!(v_base, 20);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -2043,7 +2082,6 @@ bytes = 3221225472
         const GRANDFATHERED: &[&str] = &[
             "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
-            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
             "kokoro-82m-multi-lang-v1_0",
@@ -2248,10 +2286,10 @@ place = "disk"
             "devstral-small2-24b-q4_k_m",
             "nous-hermes4-14b-abliterated-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
-            "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+            "mistral-ministral3-8b-reasoning-q4_k_m",
             "gemma-4-e4b-it-abliterated-q4_k",
+            "qwen2.5-coder-7b-instruct-q4_k_m",
             "gemma-4-e2b-it-abliterated-q4_k",
-            "ibm-granite4.2-3b-heretic-q4_k_m",
         ];
         let got: Vec<&str> = local_models()
             .iter()

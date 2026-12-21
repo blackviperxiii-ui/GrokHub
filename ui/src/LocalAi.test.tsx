@@ -103,7 +103,6 @@ const IDS: Record<string, string> = {
   "Gemma 4 26B-A4B": "gemma-4-26b-a4b-it-abliterated-q4_k",
   "Gemma 4 E4B": "gemma-4-e4b-it-abliterated-q4_k",
   "Gemma 4 E2B": "gemma-4-e2b-it-abliterated-q4_k",
-  "IBM Granite 4.2 3B": "ibm-granite4.2-3b-heretic-q4_k_m",
 };
 
 /** A Gemma 4 E2B drafter offer for the E4B target, as the backend words it. */
@@ -257,7 +256,6 @@ const PROFILES: Record<string, LocalAiView> = {
       model("Hermes 4.3 36B", "wontFit", "Needs 20.6 GB of memory; this PC has 6 GB."),
       model("Muse Glimmer 1.5 30B", "wontFit", "Needs 16.6 GB of memory; this PC has 6 GB."),
       model("Gemma 4 26B-A4B", "wontFit", "Needs 17 GB of memory; this PC has 6 GB."),
-      model("IBM Granite 4.2 3B", "wontFit", "Needs 8.2 GB of memory; this PC has 6 GB."),
     ],
     { tier: "T1", memory: "4 GB of spare RAM" },
   ),
