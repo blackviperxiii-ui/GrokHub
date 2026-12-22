@@ -9127,7 +9127,7 @@ fn with_the_stable_prompt_the_style_rides_in_the_user_turn() {
     use nyx_core::talk::{TalkStyle, VOLATILE_SAFETY_CLOSER};
     let dir = workspace("talk-stable");
     let conv = format!("talk-stable-{}", std::process::id());
-    let voice = nyx_core::personality::builtin("pirate").prompt_block();
+    let voice = nyx_core::personality::nyx().prompt_block();
     let system = format!("CABIN RULES\n\n{voice}\n\n{VOLATILE_SAFETY_CLOSER}");
     let script = scripted(vec![turn("Ahoy!", Vec::new()), turn("Fixed.", Vec::new())]);
     let mut history = Vec::new();
@@ -9441,11 +9441,7 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
     ];
     // An 18+ voice only ever runs on this computer's model, never this
     // scripted online one, so the others are checked here.
-    let personalities: Vec<_> = nyx_core::personality::builtins()
-        .into_iter()
-        .filter(|p| !p.explicit)
-        .collect();
-    assert!(personalities.len() > 10);
+    let personalities = [nyx_core::personality::nyx()];
     let dir = workspace("talk-approval");
     let conv = format!("talk-approval-{}", std::process::id());
     let mut cards = Vec::new();
@@ -14029,7 +14025,11 @@ fn natural_hybrid_chat_sends_one_reduced_cloud_request_or_the_unmodified_ask() {
         assert_eq!(out.stop, StopReason::EndTurn, "{name}");
         assert_eq!(stub.calls(), 1, "{name}");
         assert_eq!(seen.len(), 1, "{name}");
-        assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()], "{name}");
+        assert_eq!(
+            ToolListRecord::lists(),
+            vec![Vec::<String>::new()],
+            "{name}"
+        );
         let (wire, _) = crate::route::live::last_user_text(&seen[0]);
         if reduced {
             assert!(wire.starts_with("Give the main takeaways as bullets"));
@@ -14057,16 +14057,31 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
                     12 => detail,
                     _ => "Ordinary notes used to contextualize the report",
                 };
-                format!("{marker} row {i}: {evidence}. {}", "The review used the same sampling plan. ".repeat(4))
+                format!(
+                    "{marker} row {i}: {evidence}. {}",
+                    "The review used the same sampling plan. ".repeat(4)
+                )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let a = source("alpha", "Net gain was 21 units", "No change to the follow-up window");
-    let b = source("beta", "Net gain was 34 units", "Follow-up window was doubled");
+    let a = source(
+        "alpha",
+        "Net gain was 21 units",
+        "No change to the follow-up window",
+    );
+    let b = source(
+        "beta",
+        "Net gain was 34 units",
+        "Follow-up window was doubled",
+    );
     let ask = format!("Compare these sources:\nSource A:\n{a}\n\nSource B:\n{b}");
     for (mode, steps, reduced) in [
-        ("hybrid", vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")], true),
+        (
+            "hybrid",
+            vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")],
+            true,
+        ),
         ("cloud", vec![None], false),
         ("mid-failure", vec![Some("[1,8,13,16]"), None], false),
     ] {
@@ -14089,7 +14104,12 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
         assert_eq!(seen.len(), 1, "{mode}");
         assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()]);
         let (wire, _) = crate::route::live::last_user_text(&seen[0]);
-        for fact in ["120 observations", "21 units", "34 units", "window was doubled"] {
+        for fact in [
+            "120 observations",
+            "21 units",
+            "34 units",
+            "window was doubled",
+        ] {
             assert!(wire.contains(fact), "missing comparison evidence: {mode}");
         }
         if reduced {

@@ -1,4 +1,4 @@
-//! Personality presets, heat/adults settings, and Nyx avatar portrait IPC commands.
+//! Nyx's personality page, heat/adults settings, and Nyx avatar portrait IPC commands.
 
 use std::collections::HashMap;
 
@@ -12,26 +12,25 @@ use crate::{current, nyx, off_main, personality, settings, ShellSettings, ShellS
 pub(crate) async fn get_personalities(
     state: State<'_, ShellState>,
 ) -> Result<personality::Page, String> {
-    let (dir, now) = (state.config_dir.clone(), current(&state));
-    off_main(move || personality::load(&dir, &now)).await
+    let now = current(&state);
+    off_main(move || personality::load(&now)).await
 }
 
-/// The default voice for every chat; applies to the next message.
+/// Nyx is every chat's voice; a pick of any other id is refused.
 #[tauri::command]
 pub(crate) fn set_personality(
     state: State<'_, ShellState>,
     id: String,
 ) -> Result<personality::Page, String> {
-    let now = current(&state);
-    let picked = personality::allowed(personality::pick(&state.config_dir, &id)?, now.adults_on())?;
-    let next = ShellSettings {
-        personality: personality::stored_id(&picked.id),
-        ..now
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    if !matches!(id.trim(), "" | nyx_core::personality::DEFAULT_ID) {
+        return Err(ONE_VOICE.into());
+    }
     Ok(personalities(&state))
 }
+
+/// Why a pick, copy, edit or delete of another voice is refused.
+const ONE_VOICE: &str =
+    "Nyx is the only personality now. Shape how she talks in Personal → How Nyx responds.";
 
 /// Settings → Personality → Adults-only personalities. The first time it
 /// turns on, nothing changes and the page comes back with `ageCheck`, so the
@@ -115,65 +114,44 @@ fn save_shell(state: &ShellState, next: ShellSettings) -> Result<personality::Pa
 }
 
 fn personalities(state: &ShellState) -> personality::Page {
-    personality::load(&state.config_dir, &current(state))
+    personality::load(&current(state))
 }
 
-/// Returns the copy's id with the page, so the editor can open it.
+/// Custom voices are gone: Nyx is the only one.
 #[tauri::command]
-pub(crate) fn duplicate_personality(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<(String, personality::Page), String> {
-    let copy = personality::duplicate(&state.config_dir, &id)?;
-    Ok((copy, personalities(&state)))
+pub(crate) fn duplicate_personality() -> Result<(String, personality::Page), String> {
+    Err(ONE_VOICE.into())
 }
 
+/// Custom voices are gone: Nyx is the only one.
 #[tauri::command]
-pub(crate) fn save_personality(
-    state: State<'_, ShellState>,
-    edit: personality::Edit,
-) -> Result<personality::Page, String> {
-    personality::save(&state.config_dir, edit)?;
-    Ok(personalities(&state))
+pub(crate) fn save_personality() -> Result<personality::Page, String> {
+    Err(ONE_VOICE.into())
 }
 
-/// Deleting the default voice's preset puts chats back on the default voice.
+/// Custom voices are gone: Nyx is the only one.
 #[tauri::command]
-pub(crate) fn delete_personality(
-    state: State<'_, ShellState>,
-    id: String,
-) -> Result<personality::Page, String> {
-    personality::delete(&state.config_dir, &id)?;
-    let mut now = current(&state);
-    if personality::shown_id(&now.personality) == id.trim() {
-        now.personality = String::new();
-        settings::save(&state.config_dir, &now)?;
-        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
-    }
-    Ok(personalities(&state))
+pub(crate) fn delete_personality() -> Result<personality::Page, String> {
+    Err(ONE_VOICE.into())
 }
 
-/// The chat's Nyx for the voice in use (or `voice`) and what the chat is
-/// doing: a running tool's title, else `mood`. Explicit art only with
-/// Adults-only personalities on.
+/// The chat's Nyx for what the chat is doing: a running tool's title, else
+/// `mood`. Explicit art only with Adults-only personalities on. Every chat
+/// speaks as Nyx, so a `voice` the page sends is not read.
 #[tauri::command]
 pub(crate) fn nyx_look(
     state: State<'_, ShellState>,
-    voice: Option<String>,
     mood: Option<nyx_core::companion::Mood>,
     tool: Option<String>,
 ) -> Option<nyx::NyxLook> {
-    let now = current(&state);
     nyx::look(
-        &state.config_dir,
-        voice.as_deref().unwrap_or(&now.personality),
-        now.adults_on(),
+        current(&state).adults_on(),
         nyx::activity(mood, tool.as_deref()),
     )
 }
 
-/// Settings → Personality's pictures, by preset id.
+/// Settings → Personality's pictures, by preset id: Nyx's alone.
 #[tauri::command]
-pub(crate) fn nyx_tiles(state: State<'_, ShellState>, ids: Vec<String>) -> HashMap<String, String> {
-    nyx::tiles(&ids, current(&state).adults_on())
+pub(crate) fn nyx_tiles(ids: Vec<String>) -> HashMap<String, String> {
+    nyx::tiles(&ids)
 }

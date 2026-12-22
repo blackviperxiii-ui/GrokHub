@@ -468,6 +468,29 @@ fn sync_soul_file(
     Ok(())
 }
 
+/// Auto Setup's Talk answer (`friendly`, `direct`, `playful`) as Nyx's Tone
+/// line in SOUL.md, written through the ChangeLedger as the person's own
+/// change. `Ok(false)` when the line is already that tone. Refused for a tone
+/// word it doesn't know or a Tone line the person wrote, which stays theirs.
+pub fn set_soul_tone(config_dir: &Path, tone: &str) -> Result<bool, String> {
+    let _held = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let target = SoulTarget { config_dir };
+    let current = target
+        .read()?
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let next = nyx_core::onboard_identity::with_tone(&current, tone)
+        .ok_or("SOUL.md keeps a Tone line of your own.")?;
+    if next == current {
+        return Ok(false);
+    }
+    let reason = format!("auto setup: tone {tone}");
+    record_change(config_dir, &target, Origin::User, &reason, || {
+        target.put(Some(next.as_bytes()))
+    })?;
+    Ok(true)
+}
+
 /// Undo the most recent SelfManage SOUL.md ChangeLedger write (user click).
 pub fn undo_soul_change(config_dir: &Path) -> Result<Reverted, String> {
     let _held = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -736,6 +759,30 @@ mod tests {
         let body = fs::read_to_string(cfg.join("memory").join("SOUL.md")).unwrap();
         assert!(body.contains("brisk") || body.contains("Keeps a brisk"));
         assert!(body.contains("Safety, approval, honesty and no-fabrication"));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn auto_setup_tone_is_one_ledgered_soul_line_and_a_tone_of_your_own_stays() {
+        let cfg = temp_cfg("soul-tone");
+        let soul = cfg.join("memory").join("SOUL.md");
+        fs::write(&soul, "# Soul\n\n- Never use emoji.\n").unwrap();
+        assert!(set_soul_tone(&cfg, "direct").unwrap());
+        assert!(!set_soul_tone(&cfg, "direct").unwrap(), "idempotent");
+        assert!(set_soul_tone(&cfg, "playful").unwrap());
+        let body = fs::read_to_string(&soul).unwrap();
+        assert_eq!(body.matches("Tone:").count(), 1, "{body}");
+        assert!(body.contains("- Tone: playful."), "{body}");
+        assert!(body.contains("- Never use emoji."), "{body}");
+        let ledger = ChangeLedger::load_kind(&cfg, ChangeKind::Snippet);
+        assert_eq!(ledger.all().len(), 2, "two real changes, both ledgered");
+        assert!(set_soul_tone(&cfg, "sarcastic").is_err());
+        fs::write(&soul, "# Soul\n\n- Tone: like a pirate.\n").unwrap();
+        assert!(set_soul_tone(&cfg, "friendly").is_err());
+        assert_eq!(
+            fs::read_to_string(&soul).unwrap(),
+            "# Soul\n\n- Tone: like a pirate.\n"
+        );
         let _ = fs::remove_dir_all(&cfg);
     }
 }

@@ -260,7 +260,7 @@ mod tests {
                 "{model}"
             );
             assert!(
-                first.contains("Stay Nyx across voices and models"),
+                first.contains("Stay Nyx across models; SOUL.md and learned tone"),
                 "{model}"
             );
             if !is_grok(model) {

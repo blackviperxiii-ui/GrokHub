@@ -78,6 +78,7 @@ fn tuner<'a>(
         settings,
         session,
         dir: dir.to_path_buf(),
+        soul_config: dir.to_path_buf(),
         has_chats: &no_chats,
         tray: true,
         device: Some(device),
@@ -140,7 +141,10 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
         ),
         ("23:00", "08:00")
     );
-    assert_eq!(settings.personality, "concise-pro");
+    // The Talk answer is Nyx's Tone line in SOUL.md; no preset is picked.
+    assert_eq!(settings.personality, "");
+    let soul = std::fs::read_to_string(dir.join("memory").join("SOUL.md")).unwrap();
+    assert!(soul.contains("- Tone: direct."), "{soul}");
     // The default asks nobody (Always) and auto setup leaves it there.
     assert_eq!(settings.approvals, Approvals::Always);
     assert_eq!(
@@ -150,25 +154,35 @@ fn the_desktop_settings_read_and_write_and_the_rest_are_not_here() {
 }
 
 #[test]
-fn auto_setup_keeps_a_chosen_voice_and_leaves_approvals_alone() {
+fn auto_setup_keeps_a_tone_the_person_wrote_and_leaves_approvals_alone() {
     let dir = temp_dir("limits");
+    let soul = dir.join("memory").join("SOUL.md");
+    std::fs::create_dir_all(soul.parent().unwrap()).unwrap();
+    std::fs::write(&soul, "# Soul\n\n- Tone: like a pirate.\n").unwrap();
     let mut settings = ShellSettings {
-        personality: "viper".into(),
         approvals: Approvals::Always,
         ..ShellSettings::default()
     };
     let mut session = Session::default();
     let mut t = tuner(&mut settings, &mut session, &dir, beast());
     assert!(!t.set(Key::Personality, &Value::pick("friendly")));
-    assert_eq!(t.get(Key::Personality), Some(Value::pick("viper")));
+    assert_eq!(t.get(Key::Personality), Some(Value::pick("own")));
+    assert_eq!(
+        std::fs::read_to_string(&soul).unwrap(),
+        "# Soul\n\n- Tone: like a pirate.\n"
+    );
     assert_eq!(settings.approvals, Approvals::Always);
-    // The default voice is stored empty, as the Personality page keeps it.
-    let mut fresh = ShellSettings {
-        personality: "concise-pro".into(),
-        ..ShellSettings::default()
-    };
+    // With no Tone line Nyx is friendly; a new answer swaps the line, once.
+    std::fs::write(&soul, "# Soul\n\n- Never use emoji.\n").unwrap();
+    let mut fresh = ShellSettings::default();
     let mut t = tuner(&mut fresh, &mut session, &dir, beast());
-    assert!(t.set(Key::Personality, &Value::pick("friendly")));
+    assert_eq!(t.get(Key::Personality), Some(Value::pick("friendly")));
+    assert!(t.set(Key::Personality, &Value::pick("playful")));
+    assert!(t.set(Key::Personality, &Value::pick("direct")));
+    let text = std::fs::read_to_string(&soul).unwrap();
+    assert_eq!(text.matches("Tone:").count(), 1, "{text}");
+    assert!(text.contains("- Never use emoji."), "{text}");
+    assert_eq!(t.get(Key::Personality), Some(Value::pick("direct")));
     assert_eq!(fresh.personality, "");
 }
 
