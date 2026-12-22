@@ -173,10 +173,13 @@ fn at_most_five_cues_strongest_first() {
     );
 }
 
+/// A belief set's label and its `(word, holds, weight)` cues.
+type BeliefSample<'a> = (&'a str, &'a [(&'a str, bool, u64)]);
+
 /// The cue lists for sample belief sets, printed for the PR's proof.
 #[test]
 fn sample_belief_sets() {
-    let samples: [(&str, &[(&str, bool, u64)]); 4] = [
+    let samples: [BeliefSample<'_>; 4] = [
         (
             "likes terse direct code",
             &[("terse", true, 10), ("direct", true, 10), ("code", true, 6)],

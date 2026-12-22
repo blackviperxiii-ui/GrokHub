@@ -1,0 +1,639 @@
+//! Peer-to-peer mesh sync engine: paged, incremental deltas between any two
+//! paired devices, with no primary hub.
+//!
+//! Every device keeps two local, append-only change logs, each with its own
+//! monotonic revision counter:
+//!
+//! - the AMR memory log (`amr/sync-meta`, owned by [`AmrStore`]), and
+//! - the item log ([`ITEMS_FILE`]) for skills and safe settings, one entry per
+//!   item with the revision of its last change and a tombstone when a skill
+//!   folder is gone.
+//!
+//! A device remembers, per peer, how far it has read that peer's logs
+//! ([`PeerCursors::pulled`]) and how far the peer has read its own
+//! ([`PeerCursors::pushed`]). That pair of [`SyncCursor`]s per peer is the
+//! device's version vector: it names exactly which of each peer's changes it
+//! has seen. Merges are state-based and order-free (last-writer-wins with a
+//! content tie-break, tombstones dominate), and a merged change bumps the
+//! receiver's own log, so it flows on to the receiver's other peers. Any two
+//! paired devices therefore converge directly, and an update reaches a device
+//! through any online relay when its author is offline.
+//!
+//! Pages are bounded by a JSON byte budget, so no reply has a fixed size cap.
+//! Chats and attachments plug in as new [`ItemKind`]s on the item log.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::amr::{AmrError, AmrStore};
+use crate::hub_sync::{AmrDelta, AmrMergeSummary, SkillSyncRecord, SyncPrefEntry};
+
+/// Item-log file in the config directory.
+pub const ITEMS_FILE: &str = "mesh-sync-items.json";
+
+/// Plaintext JSON budget for one page. Matches the order of Syncthing's index
+/// batches (250 KiB) and keeps a sealed, base64 page well under 1 MiB.
+pub const PAGE_BYTES: usize = 256 * 1024;
+
+/// Smallest and largest page a peer may ask for.
+pub const MIN_PAGE_BYTES: usize = 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Page size for a peer that does not send `maxBytes` (an older build that
+/// reads at most 64 KiB of a reply). Sealed and base64'd it stays below that.
+pub const LEGACY_PAGE_BYTES: usize = 32 * 1024;
+
+/// Pages pulled or pushed per direction in one sync run; the rest waits for
+/// the next run, so one large first sync can't hold a peer's lock forever.
+pub const MAX_PAGES_PER_RUN: usize = 64;
+
+/// How far a device has read one log pair: the AMR log and the item log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCursor {
+    #[serde(default)]
+    pub amr: u64,
+    #[serde(default)]
+    pub items: u64,
+}
+
+/// One device's view of one peer: how far it has pulled the peer's logs and
+/// how far the peer has received its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCursors {
+    #[serde(default)]
+    pub pulled: SyncCursor,
+    #[serde(default)]
+    pub pushed: SyncCursor,
+}
+
+/// One page of a device's changes after a [`SyncCursor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPage {
+    /// AMR nodes and edges plus skills and prefs. `next_cursor` is the AMR part
+    /// of [`Self::next`].
+    pub delta: AmrDelta,
+    /// The cursor after this page.
+    pub next: SyncCursor,
+    /// Whether later changes remain after [`Self::next`].
+    pub more: bool,
+}
+
+/// Kinds of non-memory items on the item log. Chats and attachments are added
+/// here, with their exporter in [`refresh_items`] and applier in [`apply_page`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Skill,
+    Pref,
+}
+
+impl ItemKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Skill => "skill:",
+            Self::Pref => "pref:",
+        }
+    }
+
+    fn key(self, name: &str) -> String {
+        format!("{}{name}", self.prefix())
+    }
+
+    fn parse(key: &str) -> Option<(Self, &str)> {
+        [Self::Skill, Self::Pref]
+            .into_iter()
+            .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemMeta {
+    rev: u64,
+    digest: String,
+    /// When a skill folder was found gone (its tombstone), else `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemLog {
+    cursor: u64,
+    items: BTreeMap<String, ItemMeta>,
+}
+
+/// The current body of every live item, keyed like the item log.
+struct LiveItems {
+    skills: BTreeMap<String, SkillSyncRecord>,
+    prefs: BTreeMap<String, SyncPrefEntry>,
+}
+
+static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn items_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(ITEMS_FILE)
+}
+
+fn skills_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("skills")
+}
+
+fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
+    match fs::read_to_string(items_path(config_dir)) {
+        Ok(raw) if raw.trim().is_empty() => Ok(ItemLog::default()),
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{ITEMS_FILE}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ItemLog::default()),
+        Err(e) => Err(format!("{ITEMS_FILE}: {e}")),
+    }
+}
+
+fn digest(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Scan skills and safe prefs, bump the item log for every change, and return
+/// the log with the live bodies.
+fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems), String> {
+    let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut log = read_item_log(config_dir)?;
+    let skills_dir = skills_dir(config_dir);
+    let mut live = LiveItems {
+        skills: BTreeMap::new(),
+        prefs: BTreeMap::new(),
+    };
+    for rec in crate::skill::export_sync_skills(&skills_dir) {
+        live.skills.insert(ItemKind::Skill.key(&rec.name), rec);
+    }
+    for entry in crate::app_json::export_safe_app_prefs(config_dir, now_ms)? {
+        live.prefs.insert(ItemKind::Pref.key(&entry.key), entry);
+    }
+
+    let mut dirty = false;
+    let mut bump = |log: &mut ItemLog, key: &str, digest: String, gone_at_ms: Option<u64>| {
+        let unchanged = log
+            .items
+            .get(key)
+            .is_some_and(|m| m.digest == digest && m.gone_at_ms.is_some() == gone_at_ms.is_some());
+        if unchanged {
+            return;
+        }
+        log.cursor = log.cursor.saturating_add(1);
+        let rev = log.cursor;
+        log.items.insert(
+            key.to_string(),
+            ItemMeta {
+                rev,
+                digest,
+                gone_at_ms,
+            },
+        );
+        dirty = true;
+    };
+    for (key, rec) in &live.skills {
+        let enabled: &[u8] = if rec.enabled { b"on" } else { b"off" };
+        bump(
+            &mut log,
+            key,
+            digest(&[rec.skill_md.as_bytes(), enabled]),
+            None,
+        );
+    }
+    for (key, entry) in &live.prefs {
+        let value = serde_json::to_vec(&entry.value).unwrap_or_default();
+        bump(&mut log, key, digest(&[&value]), None);
+    }
+    // A skill whose folder is gone (deleted, or archived by the curator) gets a
+    // tombstone. One that only stopped exporting (quarantined, unsafe, too big)
+    // keeps its last entry, so a local problem never deletes it on peers.
+    let present = present_skill_keys(&skills_dir);
+    let gone: Vec<String> = log
+        .items
+        .iter()
+        .filter(|(key, meta)| meta.gone_at_ms.is_none() && !live.skills.contains_key(*key))
+        .filter_map(|(key, _)| match ItemKind::parse(key) {
+            Some((ItemKind::Skill, name)) if !present.contains(name) => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    for key in gone {
+        bump(&mut log, &key, String::new(), Some(now_ms));
+    }
+    if dirty {
+        fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec_pretty(&log).map_err(|e| e.to_string())?;
+        crate::work_file::write_private_atomic(&items_path(config_dir), &body)?;
+    }
+    Ok((log, live))
+}
+
+/// Every key a skill folder could export under, whether or not it exports
+/// now: its folder name and its frontmatter `name:`, as
+/// [`crate::skill::export_sync_skills`] derives them.
+fn present_skill_keys(skills_dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return keys;
+    };
+    for entry in entries.flatten() {
+        let Some(raw) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if raw.starts_with('.') || !entry.path().is_dir() {
+            continue;
+        }
+        keys.insert(crate::skill::skill_dir_name(&raw));
+        if let Ok(text) = fs::read_to_string(entry.path().join("SKILL.md")) {
+            let name = crate::skill::parse_skill_md(&text).name;
+            if !name.trim().is_empty() {
+                keys.insert(crate::skill::skill_dir_name(&name));
+            }
+        }
+    }
+    keys
+}
+
+fn amr_err(e: AmrError) -> MeshError {
+    match e {
+        AmrError::Paused(why) => MeshError::Locked(format!("Private memory is locked: {why}")),
+        other => MeshError::Failed(other.to_string()),
+    }
+}
+
+/// Export this device's changes after `since`, at most about `max_bytes` of
+/// JSON. Memory goes first; skills and prefs fill the page once memory is
+/// caught up.
+pub fn export_page(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+) -> Result<SyncPage, MeshError> {
+    export_page_in(
+        store, config_dir, since, device_id, now_ms, max_bytes, false,
+    )
+}
+
+/// A page for an older peer that sends no `maxBytes` (it reads at most 64 KiB
+/// and has no items cursor): [`LEGACY_PAGE_BYTES`], with the newest skill and
+/// pref changes first, so recent edits still reach it.
+pub fn export_legacy_page(
+    store: &AmrStore,
+    config_dir: &Path,
+    since_amr: u64,
+    device_id: &str,
+    now_ms: u64,
+) -> Result<SyncPage, MeshError> {
+    let since = SyncCursor {
+        amr: since_amr,
+        items: 0,
+    };
+    export_page_in(
+        store,
+        config_dir,
+        since,
+        device_id,
+        now_ms,
+        LEGACY_PAGE_BYTES,
+        true,
+    )
+}
+
+fn export_page_in(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+) -> Result<SyncPage, MeshError> {
+    let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
+    let (mut delta, amr_more) = store
+        .export_delta_page_at(since.amr, device_id, now_ms, max_bytes)
+        .map_err(amr_err)?;
+    let mut next = SyncCursor {
+        amr: delta.next_cursor,
+        items: since.items,
+    };
+    if amr_more {
+        return Ok(SyncPage {
+            delta,
+            next,
+            more: true,
+        });
+    }
+    let (log, live) = refresh_items(config_dir, now_ms).map_err(MeshError::Failed)?;
+    let mut changed: Vec<(&String, &ItemMeta)> = log
+        .items
+        .iter()
+        .filter(|(_, meta)| meta.rev > since.items)
+        .collect();
+    changed.sort_by_key(|(_, meta)| meta.rev);
+    if newest_first {
+        changed.reverse();
+    }
+    let mut used = serde_json::to_vec(&delta).map_or(0, |v| v.len());
+    let mut more = false;
+    let mut last_rev = since.items;
+    for (key, meta) in changed {
+        let taken = !delta.skills.is_empty() || !delta.prefs.is_empty();
+        let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
+        match ItemKind::parse(key) {
+            Some((ItemKind::Skill, name)) => {
+                let rec = match (&meta.gone_at_ms, live.skills.get(key)) {
+                    (None, Some(rec)) => rec.clone(),
+                    (Some(at), _) => SkillSyncRecord {
+                        name: name.to_string(),
+                        skill_md: String::new(),
+                        updated_ms: *at,
+                        enabled: false,
+                        archived: true,
+                    },
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                };
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
+                delta.skills.push(rec);
+            }
+            Some((ItemKind::Pref, _)) => {
+                if let Some(entry) = live.prefs.get(key) {
+                    let len = serde_json::to_vec(entry).map_or(0, |v| v.len());
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    delta.prefs.push(entry.clone());
+                }
+            }
+            None => {}
+        }
+        last_rev = meta.rev;
+    }
+    if newest_first {
+        // An older peer keeps no items cursor; it gets the newest that fit.
+        return Ok(SyncPage {
+            delta,
+            next: SyncCursor {
+                amr: next.amr,
+                items: log.cursor,
+            },
+            more: false,
+        });
+    }
+    next.items = if more {
+        last_rev
+    } else {
+        log.cursor.max(since.items)
+    };
+    Ok(SyncPage { delta, next, more })
+}
+
+/// What one applied page changed here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub memory: AmrMergeSummary,
+    pub skills_applied: usize,
+    pub skills_archived: usize,
+    pub quarantined_skills: Vec<String>,
+    pub prefs_applied: usize,
+}
+
+/// Merge one page from a peer: memory through the AMR CRDT, skills through the
+/// mandatory verify-and-quarantine path (a tombstone archives the local copy,
+/// never deletes it), and allowlisted prefs by last-writer-wins.
+pub fn apply_page(
+    store: &AmrStore,
+    config_dir: &Path,
+    delta: &AmrDelta,
+    now_ms: u64,
+) -> Result<ApplyReport, MeshError> {
+    let mut report = ApplyReport::default();
+    if !delta.nodes.is_empty() || !delta.edges.is_empty() {
+        let memory = AmrDelta {
+            version: delta.version,
+            source_device_id: delta.source_device_id.clone(),
+            since_cursor: delta.since_cursor,
+            next_cursor: delta.next_cursor,
+            nodes: delta.nodes.clone(),
+            edges: delta.edges.clone(),
+            skills: Vec::new(),
+            prefs: Vec::new(),
+        };
+        report.memory = store.merge_delta(&memory, now_ms).map_err(amr_err)?;
+    }
+    let skills_dir = skills_dir(config_dir);
+    let (gone, live): (Vec<&SkillSyncRecord>, Vec<&SkillSyncRecord>) =
+        delta.skills.iter().partition(|rec| rec.archived);
+    if !live.is_empty() {
+        let live: Vec<SkillSyncRecord> = live.into_iter().cloned().collect();
+        let merged =
+            crate::skill::merge_sync_skills(&skills_dir, &live).map_err(MeshError::Failed)?;
+        report.skills_applied = merged.applied;
+        report.quarantined_skills = merged.quarantined_names;
+    }
+    for rec in gone {
+        if archive_synced_skill(&skills_dir, &rec.name, rec.updated_ms)
+            .map_err(MeshError::Failed)?
+        {
+            report.skills_archived += 1;
+        }
+    }
+    if !delta.prefs.is_empty() {
+        report.prefs_applied =
+            crate::app_json::merge_safe_app_prefs(config_dir, &delta.prefs, now_ms)
+                .map_err(MeshError::Failed)?;
+    }
+    Ok(report)
+}
+
+/// Move `skills/<name>` into `skills/.archived/` when a peer's tombstone is
+/// newer than the local copy. Returns whether it moved.
+fn archive_synced_skill(skills_dir: &Path, name: &str, gone_at_ms: u64) -> Result<bool, String> {
+    let key = crate::skill::skill_dir_name(name);
+    if key.is_empty()
+        || key.starts_with('.')
+        || key.contains(['/', '\\', '\0'])
+        || key.contains("..")
+    {
+        return Ok(false);
+    }
+    let dir = skills_dir.join(&key);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return Ok(false);
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let local_ms = fs::metadata(dir.join("SKILL.md"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    if local_ms > gone_at_ms {
+        return Ok(false);
+    }
+    let archive = crate::skill_curator::archived_dir(skills_dir);
+    fs::create_dir_all(&archive).map_err(|e| format!("create archive dir: {e}"))?;
+    let mut target = archive.join(&key);
+    if target.exists() {
+        target = archive.join(format!("{key}-{gone_at_ms}"));
+    }
+    fs::rename(&dir, &target).map_err(|e| format!("archive skill `{key}`: {e}"))?;
+    Ok(true)
+}
+
+/// Why a sync run stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshError {
+    /// Private memory is locked on one side; retry once it unlocks.
+    Locked(String),
+    /// The peer has no encrypted sync for this device (not set up, or an
+    /// older pairing); nothing is wrong on this side.
+    Unavailable(String),
+    /// Anything else, in words for the Devices page.
+    Failed(String),
+}
+
+impl std::fmt::Display for MeshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked(why) | Self::Unavailable(why) | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// A page as a peer answered a pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledPage {
+    pub delta: AmrDelta,
+    pub next: SyncCursor,
+    pub more: bool,
+}
+
+/// The wire to one peer. HTTP+E2EE in the app; direct calls in tests.
+pub trait PeerLink {
+    /// The peer's changes after `since`, about `max_bytes` of JSON at most.
+    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError>;
+    /// Deliver one page of this device's changes; `Ok` once the peer merged it.
+    fn push(&mut self, page: &SyncPage) -> Result<(), MeshError>;
+}
+
+/// This device, as one side of a sync.
+pub struct Replica<'a> {
+    pub config_dir: &'a Path,
+    pub store: &'a AmrStore,
+    /// The id this device has on the peer it syncs with.
+    pub device_id: &'a str,
+}
+
+/// What one [`sync_with_peer`] run moved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncRun {
+    pub pages_pulled: usize,
+    pub pages_pushed: usize,
+    pub applied: ApplyReport,
+    /// Pages were left for the next run (see [`MAX_PAGES_PER_RUN`]).
+    pub more_pending: bool,
+}
+
+/// Pull the peer's pages after `cursors.pulled` and merge them, then push this
+/// device's pages after `cursors.pushed`. `save` runs after every page, so a
+/// crash or a dropped link resumes from the last merged page. Either side may
+/// start this: the peer's half is [`export_page`] and [`apply_page`].
+pub fn sync_with_peer(
+    me: &Replica<'_>,
+    link: &mut dyn PeerLink,
+    cursors: &mut PeerCursors,
+    now_ms: u64,
+    page_bytes: usize,
+    save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
+) -> Result<SyncRun, MeshError> {
+    let mut run = SyncRun::default();
+    loop {
+        if run.pages_pulled == MAX_PAGES_PER_RUN {
+            run.more_pending = true;
+            break;
+        }
+        let page = link.pull(cursors.pulled, page_bytes)?;
+        let report = apply_page(me.store, me.config_dir, &page.delta, now_ms)?;
+        run.pages_pulled += 1;
+        cursors.pulled = page.next;
+        save(cursors, &report);
+        merge_report(&mut run.applied, report);
+        if !page.more {
+            break;
+        }
+    }
+    let mut pushed = 0usize;
+    loop {
+        if pushed == MAX_PAGES_PER_RUN {
+            run.more_pending = true;
+            break;
+        }
+        let page = export_page(
+            me.store,
+            me.config_dir,
+            cursors.pushed,
+            me.device_id,
+            now_ms,
+            page_bytes,
+        )?;
+        if page.delta.is_empty() {
+            cursors.pushed = page.next;
+            save(cursors, &ApplyReport::default());
+            break;
+        }
+        link.push(&page)?;
+        pushed += 1;
+        cursors.pushed = page.next;
+        save(cursors, &ApplyReport::default());
+        if !page.more {
+            break;
+        }
+    }
+    run.pages_pushed = pushed;
+    Ok(run)
+}
+
+fn merge_report(total: &mut ApplyReport, page: ApplyReport) {
+    total.memory.added += page.memory.added;
+    total.memory.updated += page.memory.updated;
+    total.memory.tombstoned += page.memory.tombstoned;
+    total.memory.paused_updated += page.memory.paused_updated;
+    total.memory.edges_added += page.memory.edges_added;
+    total.memory.skipped_locked += page.memory.skipped_locked;
+    total.skills_applied += page.skills_applied;
+    total.skills_archived += page.skills_archived;
+    total.prefs_applied += page.prefs_applied;
+    for name in page.quarantined_skills {
+        if !total.quarantined_skills.contains(&name) {
+            total.quarantined_skills.push(name);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "mesh_sync_tests.rs"]
+mod tests;

@@ -24,8 +24,9 @@ const TAILSCALE_PROBE_CAP: u64 = 512 * 1024;
 /// Settings filename in `config_dir` (never holds tokens or secrets).
 pub const REMOTE_FILE: &str = "fleet-remote.json";
 
-/// Maximum online Tailscale peers probed per scan to keep discovery bounded.
-pub const MAX_TAILSCALE_PROBES: usize = 24;
+/// Probes in flight at once when scanning a tailnet. Every online peer is
+/// probed; this only bounds the threads and sockets one scan holds.
+pub const MAX_PARALLEL_PROBES: usize = 8;
 
 /// Official download/setup URLs shown only when neither tool is installed.
 pub const TAILSCALE_DOWNLOAD_URL: &str = "https://tailscale.com/download";
@@ -394,7 +395,7 @@ pub fn tailscale_probe_targets(
     port: u16,
 ) -> Vec<(TailscalePeer, Vec<String>)> {
     let mut out = Vec::new();
-    for peer in peers.iter().filter(|p| p.online).take(MAX_TAILSCALE_PROBES) {
+    for peer in peers.iter().filter(|p| p.online) {
         let mut addrs = Vec::new();
         if let Some(dns) = peer.dns_name.as_deref().filter(|s| !s.is_empty()) {
             addrs.push(format!("{dns}:{port}"));
@@ -412,6 +413,37 @@ pub fn tailscale_probe_targets(
         }
     }
     out
+}
+
+/// Run `probe` over every item with at most `width` in flight, keeping the
+/// input order in the result. Each worker takes the next unclaimed item, so
+/// one slow peer holds one slot, not the whole scan.
+pub fn probe_bounded<T, R, F>(items: &[T], width: usize, probe: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..width.clamp(1, items.len().max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else {
+                    break;
+                };
+                let out = probe(item);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect()
 }
 
 /// Detected Cloudflare Zero Trust WARP client + private network adapter summary.
@@ -970,5 +1002,35 @@ mod tests {
         );
         assert!(!view.away_from_home);
         assert_eq!(view.no_tools_hint.as_deref(), Some(NO_TOOLS_HINT));
+    }
+
+    #[test]
+    fn probe_targets_cover_every_online_peer_and_probes_run_bounded_in_order() {
+        let peers: Vec<TailscalePeer> = (0..40)
+            .map(|i| TailscalePeer {
+                host_name: format!("box{i}"),
+                dns_name: Some(format!("box{i}.tail.ts.net")),
+                ips: vec![format!("100.64.0.{i}")],
+                online: i % 4 != 0,
+            })
+            .collect();
+        let targets = tailscale_probe_targets(&peers, 18766);
+        assert_eq!(targets.len(), 30, "every online peer, no fixed cap");
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let out = probe_bounded(&targets, 4, |(peer, _)| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            live.fetch_sub(1, Ordering::SeqCst);
+            peer.host_name.clone()
+        });
+        let expected: Vec<String> = targets.iter().map(|(p, _)| p.host_name.clone()).collect();
+        assert_eq!(out, expected);
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&peak), "peak in flight: {peak}");
+        assert!(probe_bounded(&[] as &[u8], 4, |_| 1).is_empty());
     }
 }

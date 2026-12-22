@@ -1481,53 +1481,117 @@ impl AmrStore {
         })
     }
 
+    /// One page of [`Self::export_delta_since_at`]: nodes and edges with a rev
+    /// above `since_cursor`, in rev order, until their JSON size reaches
+    /// `max_bytes` (at least one item is always included). Returns the page and
+    /// whether later revs remain; the page's `next_cursor` is the last rev it
+    /// carries, or the store cursor when nothing remains.
+    pub fn export_delta_page_at(
+        &self,
+        since_cursor: u64,
+        source_device_id: &str,
+        now_ms: u64,
+        max_bytes: usize,
+    ) -> Result<(AmrDelta, bool), AmrError> {
+        self.with_root_lock(|| {
+            let meta = self.refresh_sync_meta_locked(now_ms, &BTreeMap::new(), &[])?;
+            self.export_delta_page_with_meta(since_cursor, source_device_id, meta, max_bytes)
+        })
+    }
+
     fn export_delta_since_at_with_meta(
         &self,
         since_cursor: u64,
         source_device_id: &str,
         meta: SyncMeta,
     ) -> Result<AmrDelta, AmrError> {
+        self.export_delta_page_with_meta(since_cursor, source_device_id, meta, usize::MAX)
+            .map(|(delta, _)| delta)
+    }
+
+    fn export_delta_page_with_meta(
+        &self,
+        since_cursor: u64,
+        source_device_id: &str,
+        meta: SyncMeta,
+        max_bytes: usize,
+    ) -> Result<(AmrDelta, bool), AmrError> {
+        enum Change<'a> {
+            Node(&'a str, &'a SyncNodeMeta),
+            Edge(&'a str),
+        }
+        let mut changes: Vec<(u64, Change<'_>)> = meta
+            .nodes
+            .iter()
+            .filter(|(_, m)| m.rev > since_cursor)
+            .map(|(id, m)| (m.rev, Change::Node(id, m)))
+            .chain(
+                meta.edges
+                    .iter()
+                    .filter(|(_, rev)| **rev > since_cursor)
+                    .map(|(key, rev)| (*rev, Change::Edge(key))),
+            )
+            .collect();
+        changes.sort_by_key(|(rev, _)| *rev);
+
         let mut nodes = Vec::new();
-        for (id_str, node_meta) in &meta.nodes {
-            if node_meta.rev <= since_cursor {
-                continue;
+        let mut edges = Vec::new();
+        let mut used = 0usize;
+        let mut last_rev = since_cursor;
+        let mut more = false;
+        for (rev, change) in changes {
+            let taken = !nodes.is_empty() || !edges.is_empty();
+            match change {
+                Change::Node(id_str, node_meta) => {
+                    let Ok(id) = NodeId::parse(id_str) else {
+                        last_rev = rev;
+                        continue;
+                    };
+                    let local = self.read_local_sync_state(&id);
+                    if local.sealed_locked {
+                        last_rev = rev;
+                        continue;
+                    }
+                    let markdown = local
+                        .node
+                        .as_ref()
+                        .map(|n| redact_node(n.clone()).to_markdown())
+                        .unwrap_or_default();
+                    let sealed = local.has_sealed
+                        || local.node.as_ref().is_some_and(|n| n.sensitivity.sealed());
+                    let node = AmrSyncNode {
+                        id: id_str.to_string(),
+                        markdown,
+                        sealed,
+                        updated_ms: node_meta.updated_ms,
+                        paused: local.paused,
+                        paused_at_ms: node_meta.paused_at_ms,
+                        tombstone: local.tombstone,
+                        rev: node_meta.rev,
+                    };
+                    let len = json_len(&node);
+                    if taken && used.saturating_add(len) > max_bytes {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    nodes.push(node);
+                }
+                Change::Edge(key) => {
+                    if let Some(edge) = decode_edge_key(key) {
+                        let len = json_len(&edge);
+                        if taken && used.saturating_add(len) > max_bytes {
+                            more = true;
+                            break;
+                        }
+                        used = used.saturating_add(len);
+                        edges.push(edge);
+                    }
+                }
             }
-            let Ok(id) = NodeId::parse(id_str) else {
-                continue;
-            };
-            let local = self.read_local_sync_state(&id);
-            if local.sealed_locked {
-                continue;
-            }
-            let markdown = local
-                .node
-                .as_ref()
-                .map(|n| redact_node(n.clone()).to_markdown())
-                .unwrap_or_default();
-            let sealed =
-                local.has_sealed || local.node.as_ref().is_some_and(|n| n.sensitivity.sealed());
-            nodes.push(AmrSyncNode {
-                id: id_str.clone(),
-                markdown,
-                sealed,
-                updated_ms: node_meta.updated_ms,
-                paused: local.paused,
-                paused_at_ms: node_meta.paused_at_ms,
-                tombstone: local.tombstone,
-                rev: node_meta.rev,
-            });
+            last_rev = rev;
         }
         nodes.sort_by(|a, b| a.rev.cmp(&b.rev).then_with(|| a.id.cmp(&b.id)));
-
-        let mut edges = Vec::new();
-        for (key, &rev) in &meta.edges {
-            if rev <= since_cursor {
-                continue;
-            }
-            if let Some(edge) = decode_edge_key(key) {
-                edges.push(edge);
-            }
-        }
         edges.sort_by(|a, b| {
             a.from
                 .cmp(&b.from)
@@ -1535,16 +1599,19 @@ impl AmrStore {
                 .then_with(|| a.to.cmp(&b.to))
         });
 
-        Ok(AmrDelta {
-            version: AMR_DELTA_VERSION,
-            source_device_id: source_device_id.trim().to_string(),
-            since_cursor,
-            next_cursor: meta.cursor,
-            nodes,
-            edges,
-            skills: Vec::new(),
-            prefs: Vec::new(),
-        })
+        Ok((
+            AmrDelta {
+                version: AMR_DELTA_VERSION,
+                source_device_id: source_device_id.trim().to_string(),
+                since_cursor,
+                next_cursor: if more { last_rev } else { meta.cursor },
+                nodes,
+                edges,
+                skills: Vec::new(),
+                prefs: Vec::new(),
+            },
+            more,
+        ))
     }
 
     /// Seal an [`AmrDelta`] for E2EE transport using `root_key` at `epoch`.
@@ -2442,6 +2509,10 @@ fn coalesce_remote_node(a: &AmrSyncNode, b: &AmrSyncNode) -> AmrSyncNode {
             }
         }
     }
+}
+
+fn json_len(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).map_or(0, |v| v.len())
 }
 
 fn edge_key(edge: &Edge) -> String {
