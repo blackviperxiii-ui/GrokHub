@@ -1,0 +1,3 @@
+- Devices: paired computers sync as a peer-to-peer mesh. Either side can start a sync, an update reaches a computer through any online peer, and no primary hub has to be on.
+- Devices: memory, skills and safe settings sync in pages instead of one reply capped at 64 KB, so a large first sync no longer fails. Skills and settings send only what changed; a deleted skill is archived on the other computers.
+- Devices: "Sync now" looks the other computer up on the tailnet live, and tailnet discovery probes every online peer, a few at a time, instead of the first 24.

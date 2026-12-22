@@ -166,6 +166,7 @@ pub mod local_starter;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod mesh_sync;
 pub mod mission;
 pub mod model_download;
 pub mod model_drop;

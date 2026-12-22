@@ -296,6 +296,36 @@ impl HubState {
         Ok(peer)
     }
 
+    /// Open this hub to a computer it joined (a mesh link), so that computer
+    /// can start sync too. `token` is derived from the pairing's sync root key.
+    /// A peer already paired by code keeps its own token unless `ours` says
+    /// this hub minted it before (then a stale token is replaced). Returns
+    /// whether the peer list changed.
+    pub fn ensure_link_peer(
+        &mut self,
+        id: &str,
+        name: &str,
+        token: &str,
+        now: u64,
+        ours: bool,
+    ) -> bool {
+        let id = id.trim();
+        if id.is_empty() || token.is_empty() || id == self.device_id {
+            return false;
+        }
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) {
+            if peer.matches_token(token) || !ours {
+                return false;
+            }
+            let fresh = Peer::new(id, name, token, now);
+            peer.token = fresh.token;
+            peer.token_sha256 = fresh.token_sha256;
+            return true;
+        }
+        self.peers.push(Peer::new(id, name, token, now));
+        true
+    }
+
     /// Forget a paired peer on explicit unpair and rotate `sync_epoch` to lock
     /// out the revoked device. Returns true if removed.
     pub fn unpair_peer(&mut self, peer_id: &str) -> bool {
@@ -1159,5 +1189,22 @@ mod tests {
         assert_eq!(reloaded.sync_epoch, 2);
         assert!(reloaded.peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mesh_link_peer_is_added_once_and_never_replaces_a_code_pairing() {
+        let mut st = HubState::empty();
+        st.device_id = "hub-self".into();
+        assert!(!st.ensure_link_peer("hub-self", "Me", "mesh_a", 1, true));
+        assert!(st.ensure_link_peer("hub-x", "X", "mesh_a", 1, false));
+        assert_eq!(st.peer_for_token("mesh_a").unwrap().id, "hub-x");
+        assert!(!st.ensure_link_peer("hub-x", "X", "mesh_a", 2, true));
+        // A stale minted token is replaced only when this hub minted it.
+        assert!(!st.ensure_link_peer("hub-x", "X", "mesh_b", 3, false));
+        assert!(st.peer_for_token("mesh_b").is_none());
+        assert!(st.ensure_link_peer("hub-x", "X", "mesh_b", 3, true));
+        assert!(st.peer_for_token("mesh_a").is_none());
+        assert_eq!(st.peer_for_token("mesh_b").unwrap().id, "hub-x");
+        assert_eq!(st.peers.len(), 1);
     }
 }

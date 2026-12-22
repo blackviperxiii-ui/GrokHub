@@ -25,8 +25,8 @@ use nyx_core::fleet_reconnect::{
     PeerReconnectState, TailscalePeer, TransportPath,
 };
 use nyx_core::fleet_remote::{
-    cloudflare_access_headers, is_cloudflare_access_challenge, load_remote_settings,
-    tailscale_probe_targets,
+    cloudflare_access_headers, is_cloudflare_access_challenge, load_remote_settings, probe_bounded,
+    tailscale_probe_targets, MAX_PARALLEL_PROBES,
 };
 use nyx_core::{http, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,9 @@ pub struct FleetLinkView {
     /// `"idle"`, `"synced"`, `"offline_queued"`, `"paused"`, or `"error"`.
     pub sync_state: String,
     pub quarantined_skills: Vec<String>,
+    /// This row is the other computer's hub opened back to this one after it
+    /// joined here (a mesh link), not a join made on this computer.
+    pub mesh_link: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -126,6 +129,12 @@ struct PeerSyncMeta {
     remote_cursor: u64,
     #[serde(default)]
     local_pushed_cursor: u64,
+    /// How far this computer has read the peer's skills/prefs item log.
+    #[serde(default)]
+    remote_items_cursor: u64,
+    /// How far the peer has received this computer's item log.
+    #[serde(default)]
+    local_pushed_items_cursor: u64,
     #[serde(default)]
     sync_epoch: u64,
     #[serde(default)]
@@ -136,6 +145,12 @@ struct PeerSyncMeta {
     quarantined_skills: Vec<String>,
     #[serde(default)]
     sync_state: String,
+    /// Port, certificate and addresses last offered to this peer as a mesh
+    /// link, and when, so the offer is only repeated when one changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh_advert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh_advert_at: Option<u64>,
 }
 
 fn sync_cursors_path(config_dir: &Path) -> PathBuf {
@@ -262,10 +277,8 @@ fn reply_json(resp: http::Response) -> Value {
 }
 
 fn check_cf_challenge(status: u16, ct: Option<&str>, raw: &str) -> Option<String> {
-    is_cloudflare_access_challenge(status, ct, raw).then(|| {
-        "Cloudflare Access blocked this request. Enter your Access Service Token (Client ID and Secret) or check your Access policy."
-            .to_string()
-    })
+    is_cloudflare_access_challenge(status, ct, raw)
+        .then(|| nyx_hub::mesh_link::CF_BLOCKED.to_string())
 }
 
 fn apply_cf_headers(
@@ -412,6 +425,7 @@ fn load_all_records(config_dir: &Path) -> Vec<PeerIdentityRecord> {
                 tailscale_dns_name: None,
                 cloudflare_url: None,
                 joined_at: joined.joined_at,
+                mesh_link: false,
             };
             let _ = upsert_peer(config_dir, rec.clone());
             records.push(rec);
@@ -615,6 +629,7 @@ pub fn join_with_access(
         tailscale_dns_name: None,
         cloudflare_url: None,
         joined_at: now,
+        mesh_link: false,
     };
     match transport {
         TransportPath::LanMdns | TransportPath::LanDirect => {
@@ -723,7 +738,11 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
     let records = load_all_records(config_dir);
     let target = records.iter().find(|r| r.hub_id == hub_id).cloned();
     if let Some(rec) = &target {
-        if let Some(token) = load_token_for(&rec.hub_id) {
+        let local_id = load_sync_cursors(config_dir)
+            .get(&rec.hub_id)
+            .map(|m| m.local_device_id.clone())
+            .unwrap_or_default();
+        if let Some(token) = peer_token(rec, &local_id) {
             let base = candidate_base_url(&rec.last_address);
             let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
                 == Some(TransportPath::Cloudflare);
@@ -807,6 +826,7 @@ pub fn fleet_links(config_dir: &Path) -> Vec<FleetLinkView> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "idle".to_string());
             FleetLinkView {
+                mesh_link: rec.mesh_link,
                 hub_id: rec.hub_id,
                 hub_name: rec.hub_name,
                 address,
@@ -1113,7 +1133,7 @@ pub fn reconnect_pass_with(
         if !due && !(sync_due && connected) {
             continue;
         }
-        let Some(token) = load_token_for(&rec.hub_id) else {
+        let Some(token) = peer_token(&rec, &card.id) else {
             let mut s = sends();
             if let Some(st) = s.states.get_mut(&rec.hub_id) {
                 st.on_failure(
@@ -1280,19 +1300,35 @@ enum SyncOutcome {
     Locked(String),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_pull_min_epoch(local_epoch: u64, claimed_epoch: Option<u64>) -> Result<u64, String> {
-    let min_epoch = local_epoch.max(1);
-    if let Some(epoch) = claimed_epoch {
-        if epoch < min_epoch {
-            return Err(format!(
-                "Peer sync epoch {epoch} cannot downgrade past {min_epoch}."
-            ));
-        }
+/// The bearer token for `rec`: the one its hub issued at join, or for a mesh
+/// link the token both sides derive from the pairing's sync root key.
+/// `local_id` is this computer's own hub id.
+fn peer_token(rec: &PeerIdentityRecord, local_id: &str) -> Option<String> {
+    if !rec.mesh_link {
+        return load_token_for(&rec.hub_id);
     }
-    Ok(min_epoch)
+    load_sync_root_key(&rec.hub_id)?
+        .derive_link_token(&rec.hub_id, local_id)
+        .ok()
 }
 
+fn cf_header_list(is_cloudflare: bool, cf_access: Option<(&str, &str)>) -> Vec<(String, String)> {
+    match (is_cloudflare, cf_access) {
+        (true, Some((cid, sec))) => cloudflare_access_headers(cid, sec)
+            .map(|headers| {
+                headers
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// One mesh sync with the peer at `base_url`: pull its pages, then push this
+/// computer's, each page E2EE-sealed and its cursors saved as it lands.
+#[allow(clippy::too_many_arguments)]
 fn sync_peer_at_endpoint(
     config_dir: &Path,
     record: &PeerIdentityRecord,
@@ -1303,165 +1339,108 @@ fn sync_peer_at_endpoint(
     cf_access: Option<(&str, &str)>,
     now_ms: u64,
 ) -> Result<SyncOutcome, String> {
+    use nyx_core::mesh_sync::{MeshError, PeerCursors, Replica, SyncCursor};
     let Some(root_key) = load_sync_root_key(&record.hub_id) else {
         return Ok(SyncOutcome::Unavailable);
     };
     require_tls_url(base_url)?;
     let ag = paired_agent(is_cloudflare, &record.hub_id, &record.hub_name)?;
     let store = open_local_sync_store(config_dir)?;
-    let mut meta = load_sync_cursors(config_dir)
+    let meta = load_sync_cursors(config_dir)
         .get(&record.hub_id)
         .cloned()
         .unwrap_or_default();
-    if meta.local_device_id.trim().is_empty() {
-        meta.local_device_id = fallback_device_id.trim().to_string();
-    }
-    if meta.local_device_id.trim().is_empty() {
+    let device_id = Some(meta.local_device_id.trim())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(fallback_device_id.trim())
+        .to_string();
+    if device_id.is_empty() {
         return Err("Local device id is missing for encrypted sync.".into());
     }
-    let device_id = meta.local_device_id.clone();
-
-    // 1. Pull remote E2EE delta.
-    let pull_url = format!("{base_url}/v1/sync/delta?since={}", meta.remote_cursor);
-    let pull_resp = apply_cf_headers(
-        ag.get(&pull_url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .any_status(),
-        is_cloudflare,
-        cf_access,
-    )
-    .call()
-    .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
-    let pull_status = pull_resp.status();
-    let (pull_ct, pull_raw) = read_body_text(pull_resp);
-    if let Some(msg) = check_cf_challenge(pull_status, pull_ct.as_deref(), &pull_raw) {
-        return Err(msg);
-    }
-    if pull_status == 503 {
-        return Ok(SyncOutcome::Unavailable);
-    }
-    if pull_status == 423 {
-        let body: Value = serde_json::from_str(&pull_raw).unwrap_or(Value::Null);
-        return Ok(SyncOutcome::Locked(refusal(pull_status, &body)));
-    }
-    let pull_body: Value = serde_json::from_str(&pull_raw).unwrap_or(Value::Null);
-    if pull_status != 200 {
-        return Err(match pull_status {
-            401 => format!(
-                "{} doesn't know this computer any more. Join again.",
-                record.hub_name
-            ),
-            _ => refusal(pull_status, &pull_body),
-        });
-    }
-    let claimed_epoch = pull_body["syncEpoch"].as_u64();
-    let min_epoch = validate_pull_min_epoch(meta.sync_epoch, claimed_epoch)?;
-    let next_cursor = pull_body["nextCursor"]
-        .as_u64()
-        .unwrap_or(meta.remote_cursor);
-    let env: nyx_core::fleet_sync_crypto::SyncEnvelope =
-        serde_json::from_value(pull_body["envelope"].clone())
-            .map_err(|_| "Malformed encrypted sync payload from peer.".to_string())?;
-    let aad = nyx_core::fleet_sync_crypto::SyncChunkAad {
-        hub_id: record.hub_id.clone(),
-        sender_id: record.hub_id.clone(),
-        recipient_id: device_id.clone(),
-        chunk_id: nyx_core::hub_sync::AMR_DELTA_CHUNK_ID.to_string(),
-        seq: env.seq,
+    let headers = cf_header_list(is_cloudflare, cf_access);
+    let mut link = nyx_hub::mesh_link::HttpPeerLink {
+        agent: &ag,
+        base_url,
+        token,
+        hub_id: &record.hub_id,
+        hub_name: &record.hub_name,
+        device_id: &device_id,
+        root_key: &root_key,
+        store: &store,
+        headers: &headers,
+        min_epoch: meta.sync_epoch,
+        epoch: meta.sync_epoch.max(1),
     };
-    let delta = store
-        .open_sealed_delta(&env, &root_key, min_epoch, &aad)
-        .map_err(|e| e.to_string())?;
-    let sync_epoch = claimed_epoch
-        .unwrap_or(min_epoch)
-        .max(env.epoch)
-        .max(min_epoch);
-    match store.merge_delta(&delta, now_ms) {
-        Ok(_) => {}
-        Err(nyx_core::amr::AmrError::Paused(why)) => {
-            return Ok(SyncOutcome::Locked(format!(
-                "Private memory is locked: {why}"
-            )));
-        }
-        Err(e) => return Err(e.to_string()),
-    }
+    let mut cursors = PeerCursors {
+        pulled: SyncCursor {
+            amr: meta.remote_cursor,
+            items: meta.remote_items_cursor,
+        },
+        pushed: SyncCursor {
+            amr: meta.local_pushed_cursor,
+            items: meta.local_pushed_items_cursor,
+        },
+    };
+    let replica = Replica {
+        config_dir,
+        store: &store,
+        device_id: &device_id,
+    };
     let skills_dir = config_dir.join("skills");
-    if !delta.skills.is_empty() {
-        let report = nyx_core::skill::merge_sync_skills(&skills_dir, &delta.skills)?;
-        nyx_agent::invalidate_discover_cache();
-        meta.quarantined_skills
-            .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
-        for name in report.quarantined_names {
-            if !meta.quarantined_skills.contains(&name) {
-                meta.quarantined_skills.push(name);
+    let mut quarantined = meta.quarantined_skills.clone();
+    let mut skills_touched = false;
+    let result = nyx_core::mesh_sync::sync_with_peer(
+        &replica,
+        &mut link,
+        &mut cursors,
+        now_ms,
+        nyx_core::mesh_sync::PAGE_BYTES,
+        &mut |c, report| {
+            skills_touched |= report.skills_applied > 0
+                || report.skills_archived > 0
+                || !report.quarantined_skills.is_empty();
+            for name in &report.quarantined_skills {
+                if !quarantined.contains(name) {
+                    quarantined.push(name.clone());
+                }
             }
-        }
-    } else {
-        meta.quarantined_skills
-            .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
+            update_peer_sync_meta(config_dir, &record.hub_id, |m| {
+                m.remote_cursor = c.pulled.amr;
+                m.remote_items_cursor = c.pulled.items;
+                m.local_pushed_cursor = c.pushed.amr;
+                m.local_pushed_items_cursor = c.pushed.items;
+                m.quarantined_skills = quarantined.clone();
+                if m.local_device_id.is_empty() {
+                    m.local_device_id = device_id.clone();
+                }
+            });
+        },
+    );
+    if skills_touched {
+        nyx_agent::invalidate_discover_cache();
     }
-    if !delta.prefs.is_empty() {
-        nyx_core::app_json::merge_safe_app_prefs(config_dir, &delta.prefs, now_ms)?;
-    }
-    meta.remote_cursor = next_cursor;
-    // Persist pull progress before attempting the push POST so a push failure
-    // never drops remote_cursor, sync_epoch, or quarantine updates on retry.
+    quarantined
+        .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());
+    let epoch = link.epoch;
     update_peer_sync_meta(config_dir, &record.hub_id, |m| {
-        m.remote_cursor = next_cursor;
-        m.sync_epoch = sync_epoch;
-        m.quarantined_skills = meta.quarantined_skills.clone();
-        if m.local_device_id.is_empty() {
-            m.local_device_id = device_id.clone();
-        }
+        m.sync_epoch = m.sync_epoch.max(epoch);
+        m.quarantined_skills = quarantined.clone();
     });
-
-    // 2. Push local AMR + skills + safe prefs if there is anything to share.
-    let mut out_delta = store
-        .export_delta_since_at(meta.local_pushed_cursor, &device_id, now_ms)
-        .map_err(|e| e.to_string())?;
-    out_delta.skills = nyx_core::skill::export_sync_skills(&skills_dir);
-    out_delta.prefs = nyx_core::app_json::export_safe_app_prefs(config_dir, now_ms)?;
-    if !out_delta.is_empty() {
-        let push_env = store
-            .seal_delta(
-                &out_delta,
-                &root_key,
-                sync_epoch,
-                &record.hub_id,
-                &device_id,
-                &record.hub_id,
-            )
-            .map_err(|e| e.to_string())?;
-        let push_resp = apply_cf_headers(
-            ag.post(&format!("{base_url}/v1/sync/delta"))
-                .header("Authorization", &format!("Bearer {token}"))
-                .any_status(),
-            is_cloudflare,
-            cf_access,
-        )
-        .send_json(json!({ "envelope": push_env }))
-        .map_err(|_| format!("Couldn't reach {}.", record.hub_name))?;
-        let push_status = push_resp.status();
-        let (push_ct, push_raw) = read_body_text(push_resp);
-        if let Some(msg) = check_cf_challenge(push_status, push_ct.as_deref(), &push_raw) {
-            return Err(msg);
+    match result {
+        Ok(_) => {
+            let mut meta = load_sync_cursors(config_dir)
+                .get(&record.hub_id)
+                .cloned()
+                .unwrap_or_default();
+            meta.last_sync_at = Some(now_ms);
+            meta.last_sync_error = None;
+            meta.sync_state = "synced".to_string();
+            Ok(SyncOutcome::Synced(meta))
         }
-        if push_status == 423 {
-            let body: Value = serde_json::from_str(&push_raw).unwrap_or(Value::Null);
-            return Ok(SyncOutcome::Locked(refusal(push_status, &body)));
-        }
-        if push_status != 200 {
-            let body: Value = serde_json::from_str(&push_raw).unwrap_or(Value::Null);
-            return Err(refusal(push_status, &body));
-        }
-        meta.local_pushed_cursor = out_delta.next_cursor;
+        Err(MeshError::Unavailable(_)) => Ok(SyncOutcome::Unavailable),
+        Err(MeshError::Locked(why)) => Ok(SyncOutcome::Locked(why)),
+        Err(MeshError::Failed(why)) => Err(why),
     }
-
-    meta.sync_epoch = sync_epoch;
-    meta.last_sync_at = Some(now_ms);
-    meta.last_sync_error = None;
-    meta.sync_state = "synced".to_string();
-    Ok(SyncOutcome::Synced(meta))
 }
 
 /// Trigger an immediate encrypted memory, verified-skill, and safe-pref sync
@@ -1479,9 +1458,17 @@ pub fn sync_now(
         .into_iter()
         .find(|r| r.hub_id == hub_id)
         .ok_or_else(|| "Paired computer not found.".to_string())?;
-    let token = load_token_for(&rec.hub_id)
+    let token = peer_token(&rec, local_device_id)
         .ok_or_else(|| "Join again: this computer's pairing is gone.".to_string())?;
-    let candidates = resolve_candidates(&rec, &[], &[]);
+    // "Sync now" looks the peer up on the tailnet live, as the background
+    // pass does, so a peer whose tailnet address changed is still found.
+    let ts_peers =
+        if load_remote_settings(config_dir).away_from_home && !nyx_core::offline::enabled() {
+            live_tailscale_peers()
+        } else {
+            Vec::new()
+        };
+    let candidates = resolve_candidates(&rec, &[], &ts_peers);
     let mut last_err = format!("Couldn't reach {}.", rec.hub_name);
     let mut outcome_ok: Option<(String, TransportPath, PeerSyncMeta)> = None;
     let mut locked_err: Option<String> = None;
@@ -1627,6 +1614,7 @@ pub fn start_with_stop(
                     crate::fleet::local_card_with_compute(&id, &name, share.compute_status(), now);
                 reconnect_pass_with(&config_dir, &card, now, &mdns_hits, &ts_peers);
             }
+            mesh_links_pass(&config_dir, &share, now);
 
             let wait_ms = {
                 let s = sends();
@@ -1648,6 +1636,175 @@ pub fn start_with_stop(
     });
 }
 
+/// Ids this computer's own hub minted mesh-link peers for, so they can be
+/// told apart from computers paired here by code.
+const MESH_PEERS_FILE: &str = "mesh-link-peers.json";
+
+/// How often an unchanged mesh-link offer is repeated (the other side may
+/// have lost it with a reinstall).
+const MESH_ADVERT_EVERY_MS: u64 = 6 * 60 * 60 * 1000;
+
+fn load_mesh_minted(config_dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(config_dir.join(MESH_PEERS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_mesh_minted(config_dir: &Path, ids: &std::collections::BTreeSet<String>) {
+    let path = config_dir.join(MESH_PEERS_FILE);
+    if ids.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec_pretty(ids) {
+        let _ = nyx_core::work_file::write_private_atomic(&path, &body);
+    }
+}
+
+/// This hub's addresses for an advert: the LAN address Start share shows,
+/// plus the tailnet's when "Connect away from home" is on.
+fn mesh_advert_addresses(
+    config_dir: &Path,
+    share: &crate::hub_share::HubShare,
+    port: u16,
+) -> (Vec<String>, Option<String>) {
+    let mut addrs: Vec<String> = share
+        .lan_ip()
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port).to_string())
+        .collect();
+    let mut dns = None;
+    if load_remote_settings(config_dir).away_from_home && !nyx_core::offline::enabled() {
+        let mut cmd = nyx_core::proc_util::command("tailscale");
+        cmd.args(["status", "--json"]);
+        nyx_core::proc_util::hide_windows_console(&mut cmd);
+        let raw = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024);
+        let status = nyx_core::fleet_remote::parse_tailscale_status(raw.as_deref());
+        for ip in status.self_ips {
+            if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
+                addrs.push(SocketAddr::new(IpAddr::V4(v4), port).to_string());
+            }
+        }
+        dns = status.self_dns_name;
+    }
+    (addrs, dns)
+}
+
+/// Make every pairing two-way: open this computer's hub to each computer it
+/// joined (a peer under a token both sides derive from the pairing) and offer
+/// that hub to it, so either side can start a sync. Links whose pairing is
+/// gone are closed. Does nothing to dial while sharing is off.
+pub fn mesh_links_pass(config_dir: &Path, share: &crate::hub_share::HubShare, now: u64) {
+    let records = load_all_records(config_dir);
+    let mut minted = load_mesh_minted(config_dir);
+    let before = minted.clone();
+    // A link this hub opened for a computer it no longer joins is closed.
+    for id in before.iter() {
+        if !records.iter().any(|r| &r.hub_id == id && !r.mesh_link) {
+            let _ = share.unpair_peer(id);
+            minted.remove(id);
+        }
+    }
+    // A link another computer opened here is dropped once its pairing key is.
+    for rec in records.iter().filter(|r| r.mesh_link) {
+        if load_sync_root_key(&rec.hub_id).is_none() {
+            let _ = remove_peer(config_dir, &rec.hub_id);
+            remove_peer_sync_meta(config_dir, &rec.hub_id);
+            let _ = store_cert_fp_for(&rec.hub_id, None);
+            sends().states.remove(&rec.hub_id);
+        }
+    }
+    let Some((port, fp)) = share.mesh_endpoint() else {
+        if minted != before {
+            save_mesh_minted(config_dir, &minted);
+        }
+        return;
+    };
+    let (my_id, _, _) = share.fleet();
+    let mut addresses: Option<(Vec<String>, Option<String>)> = None;
+    for rec in records.iter().filter(|r| !r.mesh_link) {
+        let Some(root) = load_sync_root_key(&rec.hub_id) else {
+            continue;
+        };
+        let meta = load_sync_cursors(config_dir)
+            .get(&rec.hub_id)
+            .cloned()
+            .unwrap_or_default();
+        // The pairing binds this computer's id on that hub; a link only works
+        // when it is this hub's own id.
+        if meta.local_device_id.trim() != my_id {
+            continue;
+        }
+        let Ok(token) = root.derive_link_token(&my_id, &rec.hub_id) else {
+            continue;
+        };
+        let ours = minted.contains(&rec.hub_id);
+        if !ours && share.has_peer(&rec.hub_id) {
+            // It paired here by code too; that pairing already runs both ways.
+            continue;
+        }
+        share.ensure_mesh_peer(&rec.hub_id, &rec.hub_name, &token, ours);
+        minted.insert(rec.hub_id.clone());
+
+        let connected = sends()
+            .states
+            .get(&rec.hub_id)
+            .is_some_and(|st| st.status == LinkStatus::Connected);
+        if !connected {
+            continue;
+        }
+        let (addrs, dns) = addresses
+            .get_or_insert_with(|| mesh_advert_addresses(config_dir, share, port))
+            .clone();
+        if addrs.is_empty() && dns.is_none() {
+            continue;
+        }
+        let key = format!(
+            "{port}|{fp}|{}|{}",
+            addrs.join(","),
+            dns.as_deref().unwrap_or("")
+        );
+        let fresh = meta.mesh_advert.as_deref() == Some(key.as_str())
+            && meta
+                .mesh_advert_at
+                .is_some_and(|at| now.saturating_sub(at) < MESH_ADVERT_EVERY_MS);
+        if fresh {
+            continue;
+        }
+        let Some(join_token) = load_token_for(&rec.hub_id) else {
+            continue;
+        };
+        let base = candidate_base_url(&rec.last_address);
+        let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
+            == Some(TransportPath::Cloudflare);
+        if require_tls_url(&base).is_err() {
+            continue;
+        }
+        let Ok(ag) = paired_agent(is_cf, &rec.hub_id, &rec.hub_name) else {
+            continue;
+        };
+        let cf = load_cf_access_for(&rec.hub_id);
+        let headers = cf_header_list(is_cf, cf.as_ref().map(|(a, b)| (a.as_str(), b.as_str())));
+        let advert = nyx_hub::mesh_link::MeshLinkAdvert {
+            hub_id: my_id.clone(),
+            port,
+            cert_fingerprint: fp.clone(),
+            addresses: addrs,
+            tailscale_dns_name: dns,
+        };
+        if nyx_hub::mesh_link::advertise(&ag, &base, &join_token, &headers, &advert).is_ok() {
+            update_peer_sync_meta(config_dir, &rec.hub_id, |m| {
+                m.mesh_advert = Some(key.clone());
+                m.mesh_advert_at = Some(now);
+            });
+        }
+    }
+    if minted != before {
+        save_mesh_minted(config_dir, &minted);
+    }
+}
+
 /// This computer's card, sent now.
 pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
     let now = nyx_core::now_ms();
@@ -1665,33 +1822,38 @@ pub fn send_now(config_dir: &Path, share: &crate::hub_share::HubShare) {
 pub fn discover_tailscale_shares_with<F>(
     config_dir: &Path,
     tailscale_peers: &[TailscalePeer],
-    mut probe: F,
+    probe: F,
 ) -> Vec<NearbyShare>
 where
-    F: FnMut(&str) -> bool,
+    F: Fn(&str) -> bool + Sync,
 {
     if !load_remote_settings(config_dir).away_from_home || nyx_core::offline::enabled() {
         return Vec::new();
     }
-    let mut found = Vec::new();
-    for (peer, targets) in tailscale_probe_targets(tailscale_peers, DEFAULT_PORT) {
-        for addr in targets {
-            if probe(&addr) {
-                let name = if peer.host_name.is_empty() {
-                    addr.clone()
-                } else {
-                    peer.host_name.clone()
-                };
-                if !found.iter().any(|s: &NearbyShare| s.address == addr) {
-                    found.push(nearby_remote(
-                        &name,
-                        &format!("https://{addr}"),
-                        "tailscale",
-                    ));
-                }
-                break;
-            }
+    // Every online peer is probed, MagicDNS first, at most
+    // `MAX_PARALLEL_PROBES` at a time.
+    let targets = tailscale_probe_targets(tailscale_peers, DEFAULT_PORT);
+    let hits = probe_bounded(&targets, MAX_PARALLEL_PROBES, |(peer, addrs)| {
+        addrs
+            .iter()
+            .find(|addr| probe(addr))
+            .map(|addr| (peer.host_name.clone(), addr.clone()))
+    });
+    let mut found: Vec<NearbyShare> = Vec::new();
+    for (host_name, addr) in hits.into_iter().flatten() {
+        if found.iter().any(|s| s.address == format!("https://{addr}")) {
+            continue;
         }
+        let name = if host_name.is_empty() {
+            addr.clone()
+        } else {
+            host_name
+        };
+        found.push(nearby_remote(
+            &name,
+            &format!("https://{addr}"),
+            "tailscale",
+        ));
     }
     found
 }
@@ -2848,10 +3010,6 @@ mod tests {
         assert_eq!(fleet_links(&peer_cfg)[0].sync_state, "synced");
         assert!(!hub_store.recall("Offline queued note").is_empty());
 
-        // Downgraded pull syncEpoch below local meta.sync_epoch must be rejected.
-        assert!(validate_pull_min_epoch(2, Some(1)).is_err());
-        assert_eq!(validate_pull_min_epoch(2, Some(3)).unwrap(), 2);
-
         // A backed-off offline_queued peer whose next_due_ms is in the future must not be probed early.
         update_peer_sync_meta(&peer_cfg, &hub_id, |m| {
             m.sync_state = "offline_queued".into();
@@ -2889,6 +3047,127 @@ mod tests {
             std::fs::read_to_string(sync_cursors_path(&dir)).unwrap(),
             "{broken"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mesh_link_record_syncs_both_ways_under_the_derived_token() {
+        let base = temp("mesh-link-sync");
+        let x_cfg = base.join("x");
+        let y_cfg = base.join("y");
+        let x_store = open_local_sync_store(&x_cfg).unwrap();
+        let y_store = open_local_sync_store(&y_cfg).unwrap();
+        let fact = |id: &str, body: &str| nyx_core::amr::NodeDraft {
+            id: id.into(),
+            node_type: nyx_core::amr::NodeType::Fact,
+            created: "2026-12-20T00:00:00Z".into(),
+            updated: "2026-12-20T00:00:00Z".into(),
+            source: "user".into(),
+            confidence: 0.9,
+            tags: vec!["mesh".into()],
+            body: body.into(),
+            sensitivity: nyx_core::amr::Sensitivity::Plain,
+            consent_ref: String::new(),
+        };
+        x_store.remember(&fact("x-fact", "Written on X.")).unwrap();
+        y_store.remember(&fact("y-fact", "Written on Y.")).unwrap();
+
+        // X joined Y earlier; Y opened its hub back to X. Here Y is the app
+        // under test and X's hub holds the peer it minted for Y.
+        let root = nyx_core::fleet_sync_crypto::SyncRootKey::from_bytes([7u8; 32]);
+        let link_token = root.derive_link_token("d-mesh-x", "d-mesh-y").unwrap();
+        let x_keys = Arc::new(HubKeyStore::default());
+        nyx_agent::fleet_keys::store_sync_root_key(&*x_keys, "d-mesh-y", Some(&root)).unwrap();
+        let mut st = HubState::empty();
+        st.sharing = true;
+        st.device_id = "d-mesh-x".into();
+        assert!(st.ensure_link_peer("d-mesh-y", "Y", &link_token, 1, true));
+        let cert = nyx_hub::Cert::ephemeral().unwrap();
+        let fp = cert.fingerprint().unwrap();
+        let (port, _) = nyx_hub::serve_background_tls_with_sync(
+            Arc::new(Mutex::new(st)),
+            0,
+            None,
+            cert,
+            x_keys,
+            Some(x_store.clone()),
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        upsert_peer(
+            &y_cfg,
+            PeerIdentityRecord {
+                hub_id: "d-mesh-x".into(),
+                hub_name: "X".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: addr.clone(),
+                lan_addresses: vec![addr],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                joined_at: 1,
+                mesh_link: true,
+            },
+        )
+        .unwrap();
+        store_sync_root_key_for("d-mesh-x", Some(&root)).unwrap();
+        store_cert_fp_for("d-mesh-x", Some(&fp)).unwrap();
+
+        let mut c = card();
+        c.id = "d-mesh-y".into();
+        reconnect_pass_with(&y_cfg, &c, nyx_core::now_ms(), &[], &[]);
+        let links = fleet_links(&y_cfg);
+        assert_eq!(links.len(), 1);
+        assert!(links[0].mesh_link);
+        assert_eq!(
+            links[0].sync_state, "synced",
+            "{:?}",
+            links[0].last_sync_error
+        );
+        assert!(!y_store.recall("Written on X").is_empty());
+        assert!(!x_store.recall("Written on Y").is_empty());
+        let meta = &load_sync_cursors(&y_cfg)["d-mesh-x"];
+        assert_eq!(meta.local_device_id, "d-mesh-y");
+        assert!(meta.remote_cursor > 0 && meta.local_pushed_cursor > 0);
+
+        let _ = store_sync_root_key_for("d-mesh-x", None);
+        let _ = store_cert_fp_for("d-mesh-x", None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mesh_link_pass_closes_links_whose_pairing_is_gone() {
+        let dir = temp("mesh-link-prune");
+        std::fs::create_dir_all(&dir).unwrap();
+        let share = crate::hub_share::HubShare::on_loopback(&dir);
+        assert!(share.ensure_mesh_peer("d-gone", "Gone", "mesh_token", false));
+        save_mesh_minted(&dir, &["d-gone".to_string()].into_iter().collect());
+        upsert_peer(
+            &dir,
+            PeerIdentityRecord {
+                hub_id: "d-stale-link".into(),
+                hub_name: "Stale".into(),
+                public_key: None,
+                key_fingerprint: None,
+                last_address: "192.168.1.30:18766".into(),
+                lan_addresses: vec!["192.168.1.30:18766".into()],
+                tailscale_addresses: vec![],
+                tailscale_dns_name: None,
+                cloudflare_url: None,
+                joined_at: 1,
+                mesh_link: true,
+            },
+        )
+        .unwrap();
+
+        mesh_links_pass(&dir, &share, nyx_core::now_ms());
+        assert!(!share.has_peer("d-gone"));
+        assert!(load_mesh_minted(&dir).is_empty());
+        assert!(!dir.join(MESH_PEERS_FILE).exists());
+        assert!(load_peers(&dir).is_empty());
+        // Sharing is off on loopback, so nothing new is opened or offered.
+        assert_eq!(share.mesh_endpoint(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

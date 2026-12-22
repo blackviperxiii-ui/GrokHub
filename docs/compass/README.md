@@ -40,6 +40,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [self-manage](self-manage.md) | `crates/nyx-agent/src/self_manage/`: Grok's own skill, connection, and automation tools |
 | [skill-curator](skill-curator.md) | Track use, retire stale self-made skills (archive/restore, never delete), weekly Pulse |
 | [nyx-hub](nyx-hub.md) | `crates/nyx-hub/`: LAN `/v1` hub and pairing |
+| [mesh-sync](mesh-sync.md) | Peer-to-peer mesh sync: paged deltas, item log, mesh links |
 | [install-scripts](install-scripts.md) | `scripts/install.sh` and friends, plus the tests that pin their text |
 | [versions-and-channels](versions-and-channels.md) | version bumps, beta/stable channels, the build label |
 

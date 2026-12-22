@@ -307,9 +307,9 @@ mod tests {
                 .promoted
                 .is_empty()
         );
-        assert_eq!(load_playbook_rules(&config), ["Keep replies concise."]);
+        assert_eq!(load_playbook_rules(config), ["Keep replies concise."]);
         act(config, &id, Action::Wrong, UndoAsk::from_click()).unwrap();
-        assert!(load_playbook_rules(&config).is_empty());
+        assert!(load_playbook_rules(config).is_empty());
         assert!(apply_candidates(config, "session-c", &[draft], now + 2)
             .unwrap()
             .promoted

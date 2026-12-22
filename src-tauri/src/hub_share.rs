@@ -407,6 +407,47 @@ impl HubShare {
         }
     }
 
+    /// This hub's port and TLS certificate fingerprint while it shares on the
+    /// network, for a mesh-link advert. `None` while sharing is off or the hub
+    /// only listens on this computer.
+    pub fn mesh_endpoint(&self) -> Option<(u16, String)> {
+        if !self.persist_tls_in_dir
+            || !lock(&self.hub).sharing
+            || !nyx_core::fleet_lan::lan_bind_allowed(self.config_dir())
+        {
+            return None;
+        }
+        let port = (*lock(&self.bound))?;
+        let fp = lock(&self.server_handle)
+            .as_ref()?
+            .cert_fingerprint()
+            .to_string();
+        Some((port, fp))
+    }
+
+    /// This computer's LAN address, as Start share shows it.
+    pub fn lan_ip(&self) -> Option<IpAddr> {
+        (self.lan)()
+    }
+
+    /// Open this hub to a computer this one joined, under the token both
+    /// derive from the pairing (a mesh link). `ours` says this hub minted the
+    /// peer before, so a stale token may be replaced. Returns whether the
+    /// peer list changed.
+    pub fn ensure_mesh_peer(&self, id: &str, name: &str, token: &str, ours: bool) -> bool {
+        let changed = lock(&self.hub).ensure_link_peer(id, name, token, nyx_core::now_ms(), ours);
+        if changed {
+            self.recheck();
+            self.persist();
+        }
+        changed
+    }
+
+    /// Whether `id` is a paired computer on this hub.
+    pub fn has_peer(&self, id: &str) -> bool {
+        lock(&self.hub).peers.iter().any(|p| p.id == id)
+    }
+
     /// Forget a paired peer on explicit unpair, revoke its bearer token and
     /// E2EE sync key, and rotate `sync_epoch`.
     pub fn unpair_peer(&self, peer_id: &str) -> Result<ShareView, String> {
