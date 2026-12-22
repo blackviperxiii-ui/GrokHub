@@ -973,7 +973,14 @@ describe("Devices", () => {
     const remote: RemoteFleetView = {
       awayFromHome: false,
       offlineBlocked: false,
-      tailscale: { installed: false, running: false, selfDnsName: null, selfIps: [], onlinePeers: 0 },
+      tailscale: {
+        installed: false,
+        running: false,
+        state: "notInstalled",
+        selfDnsName: null,
+        selfIps: [],
+        onlinePeers: 0,
+      },
       cloudflareWarp: {
         installed: false,
         connected: false,
