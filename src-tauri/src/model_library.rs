@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_agent::route::local_sidecar;
-use nyx_core::local_picker::{BenchCache, Bucket, Profile};
+#[cfg(test)]
+use nyx_core::local_picker::BenchCache;
+use nyx_core::local_picker::{Bucket, Profile};
 use nyx_core::local_setup::{self as ls, LocalModel, ModelKind, ModelTab, DISK_HEADROOM_MB};
 use nyx_core::local_skills::{skill, TaskKind};
 use nyx_core::model_download::{self as md, Control, Outcome, Progress, Step};
@@ -125,19 +127,19 @@ const RETIRED: &[(&str, &str)] = &[
     // be removed. `replaced_by` must be a live catalog id so dir_of resolves.
     (
         "DeepSeek-R1-0528-Qwen3-8B-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-8b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "Phi-4-mini-instruct-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         "granite-4.2-3b-heretic-Q4_K_M.gguf",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
+        "gemma-4-e2b-it-abliterated-q4_k",
     ),
     (
         // Old drafter-folder copy of the same filename; point at a live
@@ -284,7 +286,10 @@ pub fn install_offer(config_dir: &Path, kind: TaskKind, now_ms: u64) -> Option<(
     let here = |m: &LocalModel| on_disk(config_dir, m);
     offer_with(config_dir, kind, now_ms, here, || {
         let m = crate::local_ai::read_machine(config_dir);
-        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        let bench = nyx_agent::route::local_bench::verified_cache(
+            config_dir,
+            &crate::local_ai::bench_machine_key(&m),
+        );
         lib::rows(&m.profile(), &bench, here)
     })
 }
@@ -319,7 +324,10 @@ pub fn refusal_install_offer(config_dir: &Path, now_ms: u64) -> Option<(String, 
     let here = |m: &LocalModel| on_disk(config_dir, m);
     refusal_offer_with(config_dir, now_ms, here, || {
         let m = crate::local_ai::read_machine(config_dir);
-        let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&m));
+        let bench = nyx_agent::route::local_bench::verified_cache(
+            config_dir,
+            &crate::local_ai::bench_machine_key(&m),
+        );
         lib::rows(&m.profile(), &bench, here)
     })
 }
@@ -609,7 +617,10 @@ fn in_use_file(config_dir: &Path) -> Option<String> {
 /// The page: reads this PC, so call it off the main thread.
 pub fn view(config_dir: &Path) -> LibraryView {
     let machine = crate::local_ai::read_machine(config_dir);
-    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let bench = nyx_agent::route::local_bench::verified_cache(
+        config_dir,
+        &crate::local_ai::bench_machine_key(&machine),
+    );
     let p = machine.profile();
     let rows = lib::rows(&p, &bench, |m| on_disk(config_dir, m));
     let loaded = in_use_file(config_dir);
@@ -851,7 +862,10 @@ fn suggested_alternative_for_pc(
     extra_skipped: &[&str],
 ) -> Option<lib::SuggestedAlternative> {
     let machine = crate::local_ai::read_machine(config_dir);
-    let bench = BenchCache::load_for(config_dir, &crate::local_ai::bench_machine_key(&machine));
+    let bench = nyx_agent::route::local_bench::verified_cache(
+        config_dir,
+        &crate::local_ai::bench_machine_key(&machine),
+    );
     let rows = lib::rows(&machine.profile(), &bench, |x| on_disk(config_dir, x));
     lib::suggested_alternative_for(m, &rows, extra_skipped)
 }
@@ -868,7 +882,7 @@ fn fetch_one_inner(
     allow_swap: bool,
 ) -> Result<String, Halt> {
     // The draft model offer's own download may hold this file already.
-    let _busy = if m.kind == ModelKind::Drafter {
+    let mut _busy = if m.kind == ModelKind::Drafter {
         match Busy::claim(&DRAFTER_BUSY) {
             Some(b) => Some(b),
             None => return Ok(format!("{} is already downloading.", m.name)),
@@ -958,6 +972,7 @@ fn fetch_one_inner(
                 && !skipped.contains(&verified.id)
                 && !on_disk(config_dir, verified)
             {
+                drop(_busy.take());
                 match fetch_one_inner(app, config_dir, verified, false) {
                     Ok(_) => {
                         return Ok(format!(
@@ -1068,6 +1083,9 @@ pub struct HfFileRow {
     pub fit_kind: &'static str,
 }
 
+const HF_JSON_CAP: u64 = 16 * 1024 * 1024;
+const HF_UNKNOWN_SIZE_CAP: u64 = 64 * 1024 * 1024 * 1024;
+
 fn hf_get_json(url: &str) -> Result<String, String> {
     use std::io::Read;
     use std::time::Duration;
@@ -1087,11 +1105,15 @@ fn hf_get_json(url: &str) -> Result<String, String> {
     if resp.status() >= 400 {
         return Err(format!("Hugging Face returned HTTP {}.", resp.status()));
     }
-    let mut body = String::new();
+    let mut bytes = Vec::new();
     resp.into_reader()
-        .read_to_string(&mut body)
+        .take(HF_JSON_CAP + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    Ok(body)
+    if bytes.len() as u64 > HF_JSON_CAP {
+        return Err("Hugging Face response was too large.".into());
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 fn budget_mb(config_dir: &Path) -> (u64, u64) {
@@ -1158,6 +1180,24 @@ pub fn download_hf(config_dir: &Path, repo: &str, path: &str) -> Result<String, 
     download_hf_into(config_dir, &dest_dir, repo, path, &HfFetch)
 }
 
+fn safe_hf_file_name(path: &str) -> Result<&str, String> {
+    if path.contains("..") || path.contains('\\') || path.contains(':') || path.contains('\0') {
+        return Err("That file path isn't allowed.".into());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return Err("That file path isn't allowed.".into());
+    }
+    Ok(name)
+}
+
 /// The models folder already holds `name` from this repo: a file of the same
 /// name that matches the publisher's checksum, or the one saved under this
 /// repo's name after a clash. `None` when nothing of this repo's is there,
@@ -1169,7 +1209,7 @@ fn hf_dest(
     path: &str,
     fetch: &dyn md::Fetch,
 ) -> Result<(PathBuf, bool), String> {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = safe_hf_file_name(path)?;
     let plain = dest_dir.join(name);
     if !plain.exists() {
         return Ok((plain, false));
@@ -1195,6 +1235,19 @@ fn hf_dest(
     Ok((named, there))
 }
 
+struct PartCleanup<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl Drop for PartCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 fn download_hf_into(
     config_dir: &Path,
     dest_dir: &Path,
@@ -1208,10 +1261,7 @@ fn download_hf_into(
     if !repo.contains('/') || path.is_empty() || !path.to_ascii_lowercase().ends_with(".gguf") {
         return Err("Pick a .gguf file in a Hugging Face repo.".into());
     }
-    if path.contains("..") {
-        return Err("That file path isn't allowed.".into());
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = safe_hf_file_name(path)?;
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let (dest, here) = hf_dest(dest_dir, repo, path, fetch)?;
     let dest_name = dest
@@ -1246,9 +1296,14 @@ fn download_hf_into(
         s.push(".part");
         PathBuf::from(s)
     };
+    let mut cleanup = PartCleanup {
+        path: &part,
+        keep: false,
+    };
     let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1_024];
     let mut done = 0u64;
+    let max_bytes = total.map_or(HF_UNKNOWN_SIZE_CAP, |t| t.saturating_mul(2));
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -1256,25 +1311,30 @@ fn download_hf_into(
         }
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
-        if total.is_some_and(|t| done > t.saturating_mul(2)) {
-            let _ = std::fs::remove_file(&part);
-            return Err("Download grew past the size Hugging Face reported.".into());
+        if done > max_bytes {
+            return Err(if total.is_some() {
+                "Download grew past the size Hugging Face reported.".into()
+            } else {
+                "Download exceeded the maximum allowed size.".into()
+            });
         }
     }
+    out.flush().map_err(|e| e.to_string())?;
     drop(out);
-    // Prefer the Hub LFS oid when the tree lists it.
-    if let Ok(want) = fetch.sha256(repo, path) {
-        let got = md::sha256_file(&part).map_err(|e| e.to_string())?;
-        if !got.eq_ignore_ascii_case(&want) {
-            let _ = std::fs::remove_file(&part);
-            return Err("The downloaded file didn't match Hugging Face's checksum.".into());
-        }
+    let want = fetch
+        .sha256(repo, path)
+        .map_err(|e| format!("Couldn't verify Hugging Face checksum: {e}"))?;
+    let got = md::sha256_file(&part).map_err(|e| e.to_string())?;
+    if !got.eq_ignore_ascii_case(&want) {
+        return Err("The downloaded file didn't match Hugging Face's checksum.".into());
     }
     if let Err(why) = nyx_core::gguf_scan::scan_file(&part) {
+        cleanup.keep = true;
         let _ = nyx_core::gguf_scan::quarantine_named(&part, dest_dir, &dest_name);
         return Err(why);
     }
     std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+    cleanup.keep = true;
     register_own_file(config_dir, &dest)?;
     // Auto may pick it up without a restart once assets refresh.
     local_sidecar::clear_paths_cache();
@@ -1566,7 +1626,7 @@ mod tests {
     fn a_device_reply_offers_one_better_model_per_task_and_reads_this_pc_only_when_needed() {
         // Qwen3 Coder 30B codes at 90, ahead of Qwen 3.6 at 85, and this
         // 12 GB GPU still has room for it.
-        const CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
         let dir = config("offer");
         let read = std::cell::Cell::new(0);
         let pc_rows = || {
@@ -1909,5 +1969,51 @@ mod tests {
         assert_eq!(json["detail"], "Not safe, skipped");
         assert_eq!(json["snippet"], "...[U+200B]...");
         assert_eq!(json["alternative"]["id"], alt.id);
+    }
+
+    struct FailingShaRepo {
+        body: Vec<u8>,
+    }
+
+    impl md::Fetch for FailingShaRepo {
+        fn open(&self, _url: &str, _offset: u64) -> Result<md::Opened, String> {
+            let len = self.body.len() as u64;
+            Ok((
+                Box::new(std::io::Cursor::new(self.body.clone())),
+                0,
+                Some(len),
+            ))
+        }
+        fn sha256(&self, _repo: &str, _file: &str) -> Result<String, String> {
+            Err("network down".into())
+        }
+    }
+
+    #[test]
+    fn sha256_error_fails_closed_and_removes_part() {
+        let dir = std::env::temp_dir().join(format!("gh-hf-sha-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let repo = FailingShaRepo {
+            body: tiny_gguf("llama"),
+        };
+        let err = download_hf_into(&dir, &models, "acme/Model-GGUF", "Model-Q4_K_M.gguf", &repo)
+            .unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert!(!models.join("Model-Q4_K_M.gguf").exists());
+        assert!(!models.join("Model-Q4_K_M.gguf.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsafe_hf_path_rejected() {
+        let dir = std::env::temp_dir().join(format!("gh-hf-bad-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let repo = FailingShaRepo { body: Vec::new() };
+        assert!(download_hf_into(&dir, &models, "acme/M", "C:\\evil.gguf", &repo).is_err());
+        assert!(download_hf_into(&dir, &models, "acme/M", "..\\evil.gguf", &repo).is_err());
+        assert!(download_hf_into(&dir, &models, "acme/M", "a/../evil.gguf", &repo).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

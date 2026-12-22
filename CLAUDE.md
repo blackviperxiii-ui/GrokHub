@@ -105,6 +105,6 @@ This is open-source work meant for anyone to use. Keep every file, commit, PR an
 - **Real tests.** Tests must exercise real behavior (run the script or code against temp dirs or fixtures). Tests that only assert some text exists in a file don't count as proof.
 - **Independent review.** A different agent than the builder reviews every PR. `merge-ok` is added only after that review passes.
 - **No self-merging.** Builders never merge or approve their own PRs.
-- **WIP cap.** At most 3 open PRs per repo. Finish and fix existing PRs before opening new ones.
+- **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
 - **Hold.** Never merge or approve PRs labeled `hold`.

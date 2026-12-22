@@ -171,4 +171,17 @@ describe("WebAccess", () => {
     await userEvent.click(lanCheckbox);
     expect(api.setLanListeners).toHaveBeenLastCalledWith(false);
   });
+
+  it("reconciles web access to off when LAN restart stops the server and fails to restart", async () => {
+    api.getWebAccess.mockResolvedValue({ ...ON, lanAllowed: false });
+    api.setLanListeners.mockResolvedValueOnce(true);
+    api.setWebAccess.mockResolvedValueOnce({ ...OFF, lanAllowed: true }).mockRejectedValueOnce("port 4620 busy");
+    render(<WebAccess />);
+
+    const lanCheckbox = await screen.findByRole("checkbox", { name: /Allow LAN connections/i });
+    await userEvent.click(lanCheckbox);
+    expect(await screen.findByText("port 4620 busy")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: /QR code/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Turn on web access" })).toBeInTheDocument();
+  });
 });

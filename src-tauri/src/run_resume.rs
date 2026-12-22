@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nyx_agent::{CancelToken, ModelClient};
+use nyx_agent::{CancelToken, DesktopOps, ModelClient};
 use nyx_core::work_item::{append_work_log, clip_line, CHECKPOINT_BLOCKER_MAX};
 use nyx_core::work_resume::{self as res, AutoResume, ResumeSession};
 use nyx_core::work_run::{self as wr, RunEnd};
@@ -152,15 +152,20 @@ pub fn prepare(
             return Err("Only a paused or interrupted run can resume.".to_string());
         }
         // The block names the cut, so it is built before the resume clears it.
-        let block = res::resume_block(c);
-        // A card whose words a paired browser wrote resumes as a browser's
-        // run, read with the words the block carries.
-        let gate = gate.with_origin(nyx_agent::web_origin::card_origin(config_dir, id));
         let session = c
             .checkpoint
             .as_ref()
             .map(|cp| cp.session.trim().to_string())
             .unwrap_or_default();
+        let open = nyx_agent::harness::desktop_journal::unresolved(config_dir, &session);
+        let tools: Vec<String> = open.iter().map(|r| r.tool.clone()).collect();
+        let block = res::with_uncertain(res::resume_block(c), &tools);
+        if !tools.is_empty() {
+            nyx_agent::harness::desktop_journal::mark_reconciled(config_dir, &session);
+        }
+        // A card whose words a paired browser wrote resumes as a browser's
+        // run, read with the words the block carries.
+        let gate = gate.with_origin(nyx_agent::web_origin::card_origin(config_dir, id));
         let how = res::resume_session(c, model, !session.is_empty() && intact(&session));
         let mode = res::resume_mode(&c.run_state.mode, gate.wire());
         let (session_id, resume) = match &how {
@@ -248,6 +253,10 @@ pub fn run(
     workspace: std::path::PathBuf,
 ) -> RunResult {
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    if job.gate.desktop {
+        let desk = crate::agent::native_desktop();
+        let _ = DesktopOps::call(desk.as_ref(), "screenshot", &serde_json::json!({}));
+    }
     let done = unattended::run(unattended::Job {
         client,
         model: model.to_string(),

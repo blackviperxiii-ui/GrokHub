@@ -117,6 +117,20 @@ pub(crate) fn pause_memory_row(
 }
 
 #[tauri::command]
+pub(crate) fn pin_memory_row(
+    state: State<'_, ShellState>,
+    id: String,
+    pinned: bool,
+) -> Result<memory::Notes, String> {
+    memory::pin_row(&workspace(&state), &id, pinned)
+}
+
+#[tauri::command]
+pub(crate) fn rollback_soul_memory() -> Result<memory::MemoryFiles, String> {
+    memory::rollback_soul()
+}
+
+#[tauri::command]
 pub(crate) fn add_personal_fact(
     state: State<'_, ShellState>,
     text: String,

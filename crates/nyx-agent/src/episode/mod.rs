@@ -40,8 +40,8 @@ pub use kernel::{
     EPISODE_RULES, FANOUT_CAPPED, MERGE_NOT_HERE, VERIFY_REJECT,
 };
 pub use verify::{
-    parse_verdict, verify_call, verify_call_at, verify_gate, Observation, Verdict,
-    CHECKER_UNAVAILABLE, ESCALATED_CLASS, JUDGE_SYSTEM, OBSERVATION_CAP, VERIFY_FORMAT,
+    goal_with_how_to_check, parse_verdict, verify_call, verify_call_at, verify_gate, Observation,
+    Verdict, CHECKER_UNAVAILABLE, ESCALATED_CLASS, JUDGE_SYSTEM, OBSERVATION_CAP, VERIFY_FORMAT,
 };
 pub use view::{
     clip_bytes, zoom_schema, EpisodeView, FoldDone, Folder, ViewNode, FOLD_CAP_BYTES, FOLD_SYSTEM,
@@ -119,13 +119,15 @@ impl EpisodeEnd {
 }
 
 /// The fixed shape every step records: goal step, tool, decision,
-/// `ui_changed`, result.
+/// outcome, `ui_changed`, observation id, result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepShape {
     pub goal_step: String,
     pub tool: String,
     pub decision: String,
     pub ui_changed: Option<bool>,
+    /// Observation id from the latest screenshot, or a hash prefix.
+    pub observation_id: String,
     pub result: String,
 }
 
@@ -150,11 +152,53 @@ impl StepShape {
             .chars()
             .take(STEP_RESULT_CAP)
             .collect();
+        let outcome = step_outcome(&self.decision, &self.result);
+        let obs = if self.observation_id.is_empty() {
+            "none"
+        } else {
+            self.observation_id.as_str()
+        };
         format!(
-            "#{n} goal={goal:?} tool={} decision={} ui_changed={ui} result={result:?}",
+            "#{n} goal={goal:?} tool={} decision={} outcome={outcome} ui_changed={ui} obs={obs} result={result:?}",
             self.tool, self.decision
         )
     }
+}
+
+/// Short outcome for a step line: `denied`, `failed`, or `ok`.
+pub fn step_outcome(decision: &str, result: &str) -> &'static str {
+    if decision == "deny" {
+        "denied"
+    } else if result.starts_with("failed") {
+        "failed"
+    } else {
+        "ok"
+    }
+}
+
+/// Observation id from screenshot geometry JSON, else the first 12 hex of `hash`.
+pub fn observation_id_from(text: &str, hash: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(id) = value.get("observation_id").and_then(|v| v.as_str()) {
+            let id = id.trim();
+            if !id.is_empty() {
+                return id.to_string();
+            }
+        }
+    }
+    if let Some(at) = text.find("\"observation_id\"") {
+        let rest = &text[at + "\"observation_id\"".len()..];
+        if let Some(start) = rest.find('"') {
+            let rest = &rest[start + 1..];
+            if let Some(end) = rest.find('"') {
+                let id = rest[..end].trim();
+                if !id.is_empty() {
+                    return id.to_string();
+                }
+            }
+        }
+    }
+    hash.chars().take(12).collect()
 }
 
 /// What a non-desktop step returned, redacted, for the worker's next steps.
@@ -341,4 +385,8 @@ impl Episode {
 }
 
 #[cfg(test)]
+mod cite_kernel_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verification_kernel_tests;

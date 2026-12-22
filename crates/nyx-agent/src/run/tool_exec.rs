@@ -60,6 +60,7 @@ pub(super) fn execute_tool_batch(
     }
     // Per-step file checkpoints: one step id for this tool batch.
     let _ = crate::file_checkpoint::begin_step(input.conversation_id);
+    crate::session_tools::begin_step_work(input.conversation_id);
     // Spike-2b: a denied hard step stops the rest of this batch.
     let mut batch_failed = false;
     // The breaker counts replies, not calls: calls in one reply were all
@@ -585,7 +586,7 @@ fn check_pre_gate_policy(
 }
 
 /// Why this turn may not make `call` at all: a tool outside the job's set,
-/// a coding tool in normal Chat, or coding work in Chat's PC shell.
+/// or a coding tool in normal Chat.
 fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
     // A read-only phase has no judge and takes no backup; its own refusal
     // comes from the gate, and dispatch still checks the set.
@@ -602,7 +603,7 @@ fn scope_refusal(input: &LoopIn<'_>, call: &FunctionCall) -> Option<String> {
     if tools::is_code_only_tool(&call.name) {
         return Some(tools::chat_code_tool_refusal(&call.name));
     }
-    tools::chat_shell_refusal(&call.name, &call.arguments)
+    None
 }
 
 struct GatedCall {
@@ -738,6 +739,12 @@ pub(crate) fn push_output(
 ) {
     // E1 on a failure, and the A4 stage signals: the next routed step reads them.
     crate::route::ladder::note_tool_run(&call.name, &call.arguments, output.failed);
+    crate::session_tools::note_tool_on_active_step(
+        conversation_id,
+        &call.name,
+        output.failed,
+        &output.text,
+    );
     push_result(history, conversation_id, call, output);
 }
 
@@ -1172,6 +1179,13 @@ fn note_tool(
         None => None,
     };
     let holds = crate::harness::sends_on_wire(&call.name, &call.arguments);
+    let journal = crate::harness::desktop_journal::begin(
+        &config_dir,
+        input.conversation_id,
+        &call.call_id,
+        &call.name,
+        &call.arguments,
+    );
     let dispatched = if holds {
         send_once(input, gate, call, on_event)
     } else {
@@ -1180,6 +1194,9 @@ fn note_tool(
     let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
         Err(output) => {
+            if let Some(open) = journal {
+                open.settle(&output);
+            }
             emit_tool_with_app(on_event, id, call, "failed", &output.text, None, None);
             return (output, Usage::default());
         }
@@ -1215,6 +1232,9 @@ fn note_tool(
         output,
         usage,
     );
+    if let Some(open) = journal {
+        open.settle(&output);
+    }
     if let Some(action_id) = auto_backup_id {
         if output.failed {
             match crate::harness::rollback_after_failed_verify(&config_dir, &action_id) {
@@ -1829,6 +1849,7 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
     match tool {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
+        "code_explore" => &["query", "path"],
         "write" => &["path", "file_path", "target_file"],
         "search_replace" => &["file_path", "path", "target_file"],
         "run_terminal_command" | "monitor" => &["command"],
@@ -1957,12 +1978,17 @@ mod scope_tests {
     }
 
     #[test]
-    fn a_chat_repo_write_is_refused_before_the_judge_sees_it() {
-        let args = r#"{"command":"git push origin main"}"#;
-        let (history, requests) = run_chat_call("shell", "run_terminal_command", args);
-        let refusal = tools::chat_shell_refusal("run_terminal_command", args).unwrap();
-        assert!(output_of(&history).contains(&refusal), "{history:?}");
-        assert_eq!(requests, 2, "the step and the reply, with no judge call");
+    fn a_chat_git_command_is_not_a_scope_refusal() {
+        let args = r#"{"command":"git status"}"#;
+        let (history, _) = run_chat_call("shell", "run_terminal_command", args);
+        let out = output_of(&history);
+        assert!(!out.contains(tools::CHAT_CODE_TOOL_REFUSED), "{out}");
+        assert!(!out.contains("would change a git repository"), "{out}");
+        assert!(!out.contains("Code session"), "{out}");
+        assert!(
+            out.contains("not a git repository") || out.contains("On branch"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -108,6 +108,11 @@ fn key(kind: SourceKind, entry: &str) -> String {
     format!("{}:{}", tag(kind), entry.to_lowercase())
 }
 
+/// Stable `kind:entry` key used in [`AutoState::dropped`].
+pub fn source_key(kind: SourceKind, entry: &str) -> String {
+    key(kind, entry)
+}
+
 impl AutoState {
     fn is_dropped(&self, kind: SourceKind, entry: &str) -> bool {
         let k = key(kind, entry);
@@ -721,6 +726,26 @@ mod tests {
             .feeds
             .contains(&"https://www.espn.com/espn/rss/news".to_string()));
         assert!(st.is_dropped(SourceKind::Reddit, "nba"));
+    }
+
+    #[test]
+    fn muting_an_area_label_blocks_pulse_from_readding_that_pack() {
+        let (mut s, mut st) = fresh();
+        run(&mut s, &mut st, "", &[], &[], "", &[]);
+        assert!(s.subreddits.iter().any(|r| r == "rust"));
+        run(&mut s, &mut st, "", &[], &["Programming"], "", &[]);
+        assert!(!s.subreddits.iter().any(|r| r == "rust"));
+        assert!(!s
+            .feeds
+            .contains(&"https://blog.rust-lang.org/feed.xml".to_string()));
+        run(&mut s, &mut st, "", &[], &["Programming"], "", &[]);
+        assert!(
+            !s.subreddits.iter().any(|r| r == "rust"),
+            "a later pass does not put the muted pack back"
+        );
+        assert!(!s
+            .feeds
+            .contains(&"https://blog.rust-lang.org/feed.xml".to_string()));
     }
 
     #[test]

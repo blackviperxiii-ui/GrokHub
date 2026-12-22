@@ -58,17 +58,15 @@ const DIFF_ARGS: &[&str] = &[
 /// left out. The scratch index starts as a copy of the real one, so git
 /// hashes only the files that changed since it.
 pub fn working_tree(dir: &Path) -> Result<String, String> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "loadout-index-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+    let scratch = private_temp_index("loadout-index")?;
+    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    let mut copied = false;
     if let Ok((0, real)) = git_env(dir, &["rev-parse", "--git-path", "index"], &[]) {
         let real = dir.join(real.trim());
         // The copy keeps the real index's time, so git still rehashes a file
         // changed in the same second the index was written ("racy git").
         if real.is_file() && std::fs::copy(&real, &scratch).is_ok() {
+            copied = true;
             if let Ok(when) = std::fs::metadata(&real).and_then(|m| m.modified()) {
                 let _ = std::fs::File::options()
                     .write(true)
@@ -77,7 +75,18 @@ pub fn working_tree(dir: &Path) -> Result<String, String> {
             }
         }
     }
-    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+    // A newly initialized repo has no `.git/index` yet. The private scratch
+    // file starts empty, and git rejects that as "index file smaller than
+    // expected". Seed a valid empty index when the copy is skipped or fails.
+    if !copied {
+        match git_env(dir, &["read-tree", "--empty"], &env) {
+            Ok((0, _)) => {}
+            _ => {
+                let _ = std::fs::remove_file(&scratch);
+                return Err(NO_TREE.to_string());
+            }
+        }
+    }
     let tree = git_env(dir, &["add", "-A", "--", "."], &env).and_then(|(code, _)| {
         if code != 0 {
             return Err(NO_TREE.to_string());
@@ -91,15 +100,46 @@ pub fn working_tree(dir: &Path) -> Result<String, String> {
     tree
 }
 
+fn private_temp_index(prefix: &str) -> Result<PathBuf, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let now = nyx_core::now_ms();
+    for _ in 0..32 {
+        let seq = N.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{now}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create private scratch index".into())
+}
+
 fn marks_path(config_dir: &Path) -> PathBuf {
     config_dir.join(MARKS)
 }
 
+fn read_marks_checked(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = marks_path(config_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_str(&raw).map_err(|e| format!("corrupt {}: {e}", path.display()))
+}
+
 fn read_marks(config_dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(marks_path(config_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    read_marks_checked(config_dir).unwrap_or_default()
 }
 
 fn key(dir: &Path) -> String {
@@ -114,7 +154,8 @@ pub fn mark_turn(config_dir: &Path, dir: &Path) -> Result<(), String> {
 }
 
 fn save_mark(config_dir: &Path, dir: &Path, tree: String) -> Result<(), String> {
-    let mut marks = read_marks(config_dir);
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut marks = read_marks_checked(config_dir)?;
     marks.remove(&key(dir));
     while marks.len() >= MARKS_KEEP {
         let Some(first) = marks.keys().next().cloned() else {
@@ -125,9 +166,17 @@ fn save_mark(config_dir: &Path, dir: &Path, tree: String) -> Result<(), String> 
     marks.insert(key(dir), tree);
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let body = serde_json::to_string(&marks).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{MARKS}.tmp"));
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, marks_path(config_dir)).map_err(|e| e.to_string())
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{MARKS}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, marks_path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// The base branch: `origin/HEAD` when set, else the first of [`BASES`].
@@ -314,12 +363,7 @@ pub fn keep(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     let top = top(dir)?;
     let path = file_on_disk(&top, rel)?;
     file_at_mark(dir, &mark, rel)?;
-    static N: AtomicU64 = AtomicU64::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "loadout-keep-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+    let scratch = private_temp_index("loadout-keep")?;
     let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
     let spec = top_spec(rel);
     let tree = git_env(dir, &["read-tree", &mark], &env).and_then(|(code, _)| {

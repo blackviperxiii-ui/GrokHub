@@ -56,7 +56,11 @@ fn every_pull_request_merge_waits_for_the_person() {
 #[test]
 fn a_worker_on_main_still_cannot_merge_unattended() {
     let dir = repo("worker-main", "main");
-    for command in ["gh pr merge 3", "git merge feature-x", "git pull origin feature-x"] {
+    for command in [
+        "gh pr merge 3",
+        "git merge feature-x",
+        "git pull origin feature-x",
+    ] {
         assert!(
             decide(&dir, &cfg(), command).is_some(),
             "{command} must stay hard on main"
@@ -231,5 +235,13 @@ fn a_switch_that_may_fail_keeps_main_guarded() {
     ] {
         assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dash_switch_and_repo_override_are_treated_as_unknown() {
+    let dir = repo("dash-override", "feature-x");
+    assert!(decide(&dir, &cfg(), "git checkout - && git merge beta").is_some());
+    assert!(decide(&dir, &cfg(), "git --git-dir=other/.git merge beta").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

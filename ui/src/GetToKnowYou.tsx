@@ -75,12 +75,16 @@ export function OnboardStage({
   const [added, setAdded] = useState(false);
   // A Save is out: a second press would save the same drafts again.
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const seqRef = useRef(0);
   const box = useRef<HTMLDivElement>(null);
   const shown = after && (importing || reply?.pending === true);
 
   const run = useCallback(async (a: OnboardAct) => {
+    const seq = ++seqRef.current;
     try {
       const next = await onboard(a);
+      if (seq !== seqRef.current) return null;
       setError(null);
       if (!next) return null;
       setReply(next);
@@ -89,7 +93,7 @@ export function OnboardStage({
       if (a.act === "openclaw" && next.drafts) setAdded(true);
       return next;
     } catch (err) {
-      setError(errorText(err));
+      if (seq === seqRef.current) setError(errorText(err));
       return null;
     }
   }, []);
@@ -107,14 +111,30 @@ export function OnboardStage({
 
   useEffect(() => {
     if (!after || !auto) return;
-    onboard({ act: "view" }).then(take, (err) => setError(errorText(err)));
+    const seq = ++seqRef.current;
+    onboard({ act: "view" }).then(
+      (next) => {
+        if (seq === seqRef.current) take(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) setError(errorText(err));
+      },
+    );
   }, [after, auto, take]);
 
   useEffect(() => {
     const onOpen = (e: Event) => {
       const asked = (e as CustomEvent<{ import?: boolean } | undefined>).detail?.import === true;
+      const seq = ++seqRef.current;
       if (!asked) {
-        onboard({ act: "reopen" }).then(take, (err) => setError(errorText(err)));
+        onboard({ act: "reopen" }).then(
+          (next) => {
+            if (seq === seqRef.current) take(next);
+          },
+          (err) => {
+            if (seq === seqRef.current) setError(errorText(err));
+          },
+        );
         return;
       }
       // /import: straight to Review with the OpenClaw notes added, never saved
@@ -128,10 +148,13 @@ export function OnboardStage({
       setError(null);
       onboard({ act: "draft", answers: EMPTY_ANSWERS })
         .then((base) => {
+          if (seq !== seqRef.current) return;
           if (base?.drafts) return run({ act: "openclaw", drafts: base.drafts });
           setImporting(false);
         })
-        .catch((err) => setError(errorText(err)));
+        .catch((err) => {
+          if (seq === seqRef.current) setError(errorText(err));
+        });
     };
     window.addEventListener(OPEN_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_EVENT, onOpen);
@@ -151,6 +174,8 @@ export function OnboardStage({
     else void run({ act: "keep", step: to, answers });
   };
   const skip = () => {
+    if (saving || savingRef.current) return;
+    seqRef.current += 1;
     setStep("welcome");
     if (importing) {
       // Nothing was opened, so there is nothing to skip: only this window closes.
@@ -265,7 +290,10 @@ export function OnboardStage({
         aria-modal="true"
         aria-labelledby="onboard-title"
         onKeyDown={(e) => {
-          if (e.key === "Escape" && step !== "done") skip();
+          if (e.key === "Escape" && !e.defaultPrevented && step !== "done" && !saving && !savingRef.current) {
+            e.preventDefault();
+            skip();
+          }
         }}
       >
         <h2 id="onboard-title">{title}</h2>
@@ -298,6 +326,8 @@ export function OnboardStage({
               type="button"
               disabled={saving}
               onClick={async () => {
+                if (savingRef.current) return;
+                savingRef.current = true;
                 setSaving(true);
                 try {
                   if (await run({ act: "save", drafts })) {
@@ -305,6 +335,7 @@ export function OnboardStage({
                     onSaved?.();
                   }
                 } finally {
+                  savingRef.current = false;
                   setSaving(false);
                 }
               }}

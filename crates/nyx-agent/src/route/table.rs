@@ -555,6 +555,9 @@ pub fn is_reasoning_model(
     if efforts.is_some_and(|e| !e.is_empty()) {
         return true;
     }
+    if reg.get(id).and_then(|r| r.meta.reasoning) == Some(true) {
+        return true;
+    }
     nyx_core::accepts_reasoning_effort(id)
 }
 
@@ -569,6 +572,13 @@ fn table_candidates<'a>(inp: &'a TableInputs<'_>, class: &str, now_ms: u64) -> V
         .iter()
         .filter(|(id, r)| {
             matches!(r.state, ModelState::Live | ModelState::Degraded)
+                && !super::is_multi_agent(id)
+                && r.meta
+                    .card
+                    .gone_since
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
                 && inp.profiles.get(*id).is_some_and(|p| p.usable)
                 && policy::fits_any_cost(inp.reg, inp.profiles, id, class_fit(class), now_ms)
                 // Evals spend only the plan pool: never a key, a Fast variant or a premium route.

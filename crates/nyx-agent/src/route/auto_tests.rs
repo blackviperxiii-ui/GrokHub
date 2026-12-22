@@ -657,3 +657,585 @@ fn catalog_build_covers_every_live_plan_model() {
     }
     assert!(cat.entries["grok-4.3"].caps.code > cat.entries["grok-4.7"].caps.code);
 }
+
+fn ma_fleet() -> (
+    Registry,
+    BTreeMap<String, ModelProfile>,
+    table::RoutingTable,
+) {
+    let ids = [
+        "grok-4.7",
+        "grok-4.3",
+        "grok-4.20-0309-reasoning",
+        "grok-4.20-0309-non-reasoning",
+        "grok-4.20-multi-agent-0309",
+    ];
+    let mut reg = Registry::default();
+    reg.entitlement.credential = Credential::Plan;
+    let metas: Vec<ModelMeta> = ids
+        .iter()
+        .map(|id| {
+            let reasoning = !id.contains("non-reasoning");
+            let mut m = meta(id, reasoning);
+            if super::is_multi_agent(id) {
+                m.tool_calling = Some(false);
+            }
+            nyx_core::model_registry::card::fill(&mut m, &[SourceKind::XaiApi]);
+            m
+        })
+        .collect();
+    let mut listing = Listing::new(SourceKind::XaiApi, metas);
+    listing.tier = Some("SuperGrok Heavy".into());
+    reg.apply_refresh(&[listing], &[], 1);
+    let profiles: BTreeMap<String, ModelProfile> = ids
+        .iter()
+        .map(|id| {
+            let reasoning = !id.contains("non-reasoning");
+            let mut m = meta(id, reasoning);
+            if super::is_multi_agent(id) {
+                m.tool_calling = Some(false);
+            }
+            (id.to_string(), ModelProfile::build(&m, ok_probe(), 1))
+        })
+        .collect();
+    let table = build_table(
+        &TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        },
+        &EvalCache::default(),
+        NOW,
+    );
+    (reg, profiles, table)
+}
+
+#[test]
+fn multi_agent_never_enters_routing_table_or_casual_chat() {
+    let (reg, profiles, table) = ma_fleet();
+    for row in CLASS_TABLE {
+        let models: Vec<&str> = table
+            .rows(row.class)
+            .iter()
+            .map(|r| r.model.as_str())
+            .collect();
+        assert!(
+            !models.iter().any(|m| super::is_multi_agent(m)),
+            "multi-agent leaked into table class {}: {models:?}",
+            row.class
+        );
+    }
+    for text in [
+        "hey!",
+        "what is the capital of France?",
+        "just chatting about weekend hobbies",
+        "write a short poem about rain",
+        "explain how a bicycle stays upright",
+    ] {
+        let read = super::ask::read(text, &super::ask::AskContext::default());
+        let input = RouteInput {
+            lane: Some(read.lane()),
+            ask_kind: Some(read.kind),
+            light_chat: read.light_chat(),
+            chat_online_first: true,
+            d: read.d,
+            text,
+            ..ask("chat:default", "grok-4.3")
+        };
+        let r = Router::choose(&input, &reg, &profiles, &table, NOW);
+        assert!(
+            !super::is_multi_agent(&r.model),
+            "casual prompt {text:?} picked {} ({:?})",
+            r.model,
+            r.rule_ids
+        );
+        if matches!(
+            read.kind,
+            super::ask::AskKind::Greeting
+                | super::ask::AskKind::QuickFact
+                | super::ask::AskKind::Chat
+                | super::ask::AskKind::Creative
+        ) {
+            assert!(
+                !super::is_heavy_tier(&reg, &r.model),
+                "casual prompt {text:?} picked heavy model {} ({:?})",
+                r.model,
+                r.rule_ids
+            );
+        }
+    }
+}
+
+#[test]
+fn casual_prompts_with_time_or_ambiguity_words_never_pick_multi_agent() {
+    let (reg, profiles, table) = ma_fleet();
+    for text in [
+        "hey how is your day going today?",
+        "any fun plans for 2026?",
+        "maybe we should chat right now?",
+        "currently just hanging out?",
+        "this week feels slow, maybe talk about movies?",
+    ] {
+        let read = super::ask::read(text, &super::ask::AskContext::default());
+        assert_ne!(
+            read.kind,
+            super::ask::AskKind::Research,
+            "casual time prompt misclassified as Research: {text:?} ({:?})",
+            read.rules
+        );
+        let input = RouteInput {
+            lane: Some(read.lane()),
+            ask_kind: Some(read.kind),
+            light_chat: read.light_chat(),
+            chat_online_first: true,
+            d: read.d,
+            text,
+            ..ask("chat:default", "grok-4.3")
+        };
+        let r = Router::choose(&input, &reg, &profiles, &table, NOW);
+        assert!(
+            !super::is_multi_agent(&r.model),
+            "prompt {text:?} picked multi-agent: {:?}",
+            r.rule_ids
+        );
+        assert!(
+            !r.rule_ids.iter().any(|x| x.starts_with("attn:escalate")),
+            "casual ambiguity/question escalated on {text:?}: {:?}",
+            r.rule_ids
+        );
+    }
+}
+
+#[test]
+fn single_lookup_research_and_follow_ups_never_pick_multi_agent() {
+    let (mut reg, profiles, table) = ma_fleet();
+    if let Some(ma) = reg.models.get_mut("grok-4.20-multi-agent-0309") {
+        ma.meta.card.caps.search = Some(99);
+    }
+    if let Some(g47) = reg.models.get_mut("grok-4.7") {
+        g47.meta.card.caps.search = Some(96);
+    }
+
+    let lookup = "What are the patch notes for today's update?";
+    let read = super::ask::read(lookup, &super::ask::AskContext::default());
+    assert_eq!(read.kind, super::ask::AskKind::Research);
+    assert!(!super::ask::is_deep_research(lookup));
+    let input = RouteInput {
+        lane: Some(read.lane()),
+        ask_kind: Some(read.kind),
+        light_chat: false,
+        chat_online_first: true,
+        needs_tools: false,
+        d: read.d,
+        text: lookup,
+        ..ask("chat:default", "grok-4.3")
+    };
+    let r = Router::choose(&input, &reg, &profiles, &table, NOW);
+    assert_eq!(r.model, "grok-4.7", "rules: {:?}", r.rule_ids);
+    assert!(!super::is_multi_agent(&r.model));
+
+    for follow in ["oh cool, thanks!", "what about the second one?"] {
+        let fr = super::ask::read(
+            follow,
+            &super::ask::AskContext {
+                prior: Some(super::ask::AskKind::Research),
+                ..Default::default()
+            },
+        );
+        assert_ne!(
+            fr.kind,
+            super::ask::AskKind::Research,
+            "follow-up inherited Research: {follow:?} ({:?})",
+            fr.rules
+        );
+        let fi = RouteInput {
+            lane: Some(fr.lane()),
+            ask_kind: Some(fr.kind),
+            light_chat: fr.light_chat(),
+            chat_online_first: true,
+            needs_tools: false,
+            d: fr.d,
+            text: follow,
+            ..ask("chat:default", "grok-4.3")
+        };
+        let picked = Router::choose(&fi, &reg, &profiles, &table, NOW);
+        assert!(
+            !super::is_multi_agent(&picked.model),
+            "follow-up {follow:?} picked multi-agent: {:?}",
+            picked.rule_ids
+        );
+    }
+}
+
+#[test]
+fn casual_threads_at_16k_drop_back_off_multi_agent_and_heavy_tier() {
+    let (reg, profiles, table) = ma_fleet();
+    let casual = "thanks, sounds good";
+    let read = super::ask::read(casual, &super::ask::AskContext::default());
+
+    for pinned in ["grok-4.20-multi-agent-0309", "grok-4.7"] {
+        let input = RouteInput {
+            lane: Some(read.lane()),
+            ask_kind: Some(read.kind),
+            light_chat: true,
+            chat_online_first: true,
+            ctx_tokens: 20_000,
+            episode_model: Some(pinned),
+            pin_turns: Some(5),
+            d: read.d,
+            text: casual,
+            ..ask("chat:default", pinned)
+        };
+        let r = Router::choose(&input, &reg, &profiles, &table, NOW);
+        assert!(
+            !super::is_multi_agent(&r.model) && !super::is_heavy_tier(&reg, &r.model),
+            "16k pin on {pinned} did not drop back: {} ({:?})",
+            r.model,
+            r.rule_ids
+        );
+        assert!(
+            r.rule_ids.iter().any(|x| x == "pin:drop_heavy"),
+            "missing pin:drop_heavy for {pinned}: {:?}",
+            r.rule_ids
+        );
+    }
+
+    let dir = crate::harness::test_dir("auto-16k-drop");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    nyx_core::model_registry::store::save_registry(&dir, &reg).unwrap();
+    for (ep, pinned) in [
+        ("ep-16k-ma", "grok-4.20-multi-agent-0309"),
+        ("ep-16k-heavy", "grok-4.7"),
+    ] {
+        super::live::keep_session_model(ep, 1, pinned);
+        let call = super::live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: pinned,
+            episode: ep,
+            session: ep,
+            text: "hey, thanks",
+            ctx_tokens: 20_000,
+            needs_tools: true,
+            ..super::live::RouteCall::default()
+        };
+        let d = super::live::decide(&dir, &call, NOW);
+        assert!(
+            !super::is_multi_agent(&d.route.model) && !super::is_heavy_tier(&reg, &d.route.model),
+            "live 16k pin on {pinned} stayed on {} ({:?})",
+            d.route.model,
+            d.route.rule_ids
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ten_similar_casual_turns_pick_the_exact_same_model() {
+    let (mut reg, profiles, _) = ma_fleet();
+    let dir = crate::harness::test_dir("auto-ten-casual");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    nyx_core::model_registry::store::save_registry(&dir, &reg).unwrap();
+    let prompts = [
+        "hey there",
+        "how is it going",
+        "nice weather",
+        "just relaxing today",
+        "good morning",
+        "cool idea",
+        "sounds fun",
+        "tell me a quick joke",
+        "what's a fun fact",
+        "thanks for chatting",
+    ];
+    let mut picked = Vec::new();
+    for (idx, text) in prompts.iter().enumerate() {
+        let call = super::live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.3",
+            episode: "ep-ten-casual",
+            session: "ep-ten-casual",
+            text,
+            needs_tools: true,
+            ..super::live::RouteCall::default()
+        };
+        let d = super::live::decide(&dir, &call, NOW + idx as u64 * 1_000);
+        assert!(
+            !super::is_multi_agent(&d.route.model),
+            "turn {idx} {text:?} picked multi-agent"
+        );
+        picked.push(d.route.model);
+    }
+    assert!(
+        picked.iter().all(|m| m == &picked[0]),
+        "casual turns drifted across models: {picked:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Light-chat provider path stays on its session provider across tier flips
+    // until that provider's quota is exhausted.
+    let or_free_id = "openrouter/vendor/light-free:free";
+    let or_paid_id = "openrouter/vendor/light-paid";
+    let mut or_free = meta(or_free_id, false);
+    or_free.prices = Prices {
+        prompt: Some(0),
+        completion: Some(0),
+        ..Prices::default()
+    };
+    or_free.card.speed_tier = Some("fast".into());
+    or_free.card.cost_efficiency = Some(100);
+    let mut or_paid = meta(or_paid_id, false);
+    or_paid.prices = Prices {
+        prompt: Some(500),
+        completion: Some(1_000),
+        ..Prices::default()
+    };
+    or_paid.card.speed_tier = Some("fast".into());
+    or_paid.card.cost_efficiency = Some(90);
+    let or_listing = Listing::new(SourceKind::OpenAiCompatible, vec![or_free, or_paid]);
+    reg.apply_refresh(&[or_listing], &[], 2);
+    let table = table::RoutingTable::default();
+    let spend = super::spend::Spend {
+        providers: vec!["openrouter".into()],
+        ..Default::default()
+    };
+    let mut quota_flipped = nyx_core::model_registry::quota::QuotaLedger::default();
+    quota_flipped.openrouter.is_free_tier = Some(false);
+    quota_flipped.openrouter.free_daily_remaining = Some(10);
+    let stayed = Router::choose(
+        &RouteInput {
+            lane: Some("chat:quick"),
+            ask_kind: Some(super::ask::AskKind::Chat),
+            light_chat: true,
+            light_provider: Some(nyx_core::model_registry::Route::OpenRouterFree),
+            chat_online_first: true,
+            needs_tools: false,
+            quota: quota_flipped,
+            spend: spend.clone(),
+            text: "just chatting",
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert_eq!(stayed.model, or_free_id, "rules: {:?}", stayed.rule_ids);
+
+    let mut quota_exhausted = nyx_core::model_registry::quota::QuotaLedger::default();
+    quota_exhausted.openrouter.state = nyx_core::model_registry::quota::OpenRouterState::Paid;
+    quota_exhausted.openrouter.is_free_tier = Some(false);
+    quota_exhausted.openrouter.free_daily_remaining = Some(0);
+    let switched = Router::choose(
+        &RouteInput {
+            lane: Some("chat:quick"),
+            ask_kind: Some(super::ask::AskKind::Chat),
+            light_chat: true,
+            light_provider: Some(nyx_core::model_registry::Route::OpenRouterFree),
+            chat_online_first: true,
+            needs_tools: false,
+            quota: quota_exhausted,
+            spend,
+            text: "just chatting",
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert_ne!(switched.model, or_free_id, "rules: {:?}", switched.rule_ids);
+}
+
+#[test]
+fn deep_multi_angle_research_without_tools_may_pick_multi_agent_and_with_tools_blocks_it() {
+    let (mut reg, profiles, table) = ma_fleet();
+    if let Some(ma) = reg.models.get_mut("grok-4.20-multi-agent-0309") {
+        ma.meta.card.caps.search = Some(99);
+    }
+    if let Some(g47) = reg.models.get_mut("grok-4.7") {
+        g47.meta.card.caps.search = Some(96);
+    }
+    let prompt = "Do a deep dive research report comparing PostgreSQL, MySQL, and SQLite across durability, indexing, concurrency, and scaling";
+    assert!(super::ask::is_deep_research(prompt));
+
+    let no_tools = Router::choose(
+        &RouteInput {
+            lane: Some("chat:reason"),
+            ask_kind: Some(super::ask::AskKind::Research),
+            light_chat: false,
+            chat_online_first: true,
+            needs_tools: false,
+            d: 0.75,
+            text: prompt,
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert_eq!(
+        no_tools.model, "grok-4.20-multi-agent-0309",
+        "rules: {:?}",
+        no_tools.rule_ids
+    );
+
+    let with_tools = Router::choose(
+        &RouteInput {
+            lane: Some("chat:reason"),
+            ask_kind: Some(super::ask::AskKind::Research),
+            light_chat: false,
+            chat_online_first: true,
+            needs_tools: true,
+            d: 0.75,
+            text: prompt,
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert!(
+        !super::is_multi_agent(&with_tools.model),
+        "tools enabled must block multi-agent: {:?}",
+        with_tools.rule_ids
+    );
+}
+
+#[test]
+fn explicit_user_pick_of_multi_agent_wins() {
+    let (reg, profiles, table) = ma_fleet();
+    for named in ["grok-4.20-multi-agent-0309", "multi-agent"] {
+        let r = Router::choose(
+            &RouteInput {
+                lane: Some("chat:quick"),
+                ask_kind: Some(super::ask::AskKind::Chat),
+                light_chat: true,
+                chat_online_first: true,
+                named_model: Some(named),
+                text: "hey there",
+                ..ask("chat:default", "grok-4.3")
+            },
+            &reg,
+            &profiles,
+            &table,
+            NOW,
+        );
+        assert_eq!(
+            r.model, "grok-4.20-multi-agent-0309",
+            "explicit pick {named:?} lost: {:?}",
+            r.rule_ids
+        );
+    }
+
+    let sized = Router::choose(
+        &RouteInput {
+            lane: Some("chat:quick"),
+            ask_kind: Some(super::ask::AskKind::Chat),
+            light_chat: true,
+            chat_online_first: true,
+            named_model: Some("grok-4.20-multi-agent-0309"),
+            size: Some(super::sizing::SizeEstimate {
+                size: super::sizing::TaskSize::Short,
+                needs: super::sizing::SizeNeeds {
+                    tools: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            text: "hey there",
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert_eq!(
+        sized.model, "grok-4.20-multi-agent-0309",
+        "explicit pick with size lost: {:?}",
+        sized.rule_ids
+    );
+}
+
+#[test]
+fn gone_since_models_are_skipped_by_auto() {
+    const NOW_2026: u64 = 1_800_000_000_000;
+    let (mut reg, profiles, _) = ma_fleet();
+    let gone_id = "openrouter/vendor/retired-fast";
+    let live_id = "openrouter/vendor/live-fast";
+    let mut gone = meta(gone_id, false);
+    gone.card.gone_since = Some("2026-11-12".into());
+    gone.card.speed_tier = Some("instant".into());
+    gone.card.cost_efficiency = Some(100);
+    gone.prices = Prices {
+        prompt: Some(10),
+        completion: Some(10),
+        ..Prices::default()
+    };
+    let mut live = meta(live_id, false);
+    live.card.speed_tier = Some("fast".into());
+    live.card.cost_efficiency = Some(80);
+    live.prices = Prices {
+        prompt: Some(500),
+        completion: Some(1_000),
+        ..Prices::default()
+    };
+    reg.apply_refresh(
+        &[Listing::new(
+            SourceKind::OpenAiCompatible,
+            vec![gone.clone(), live.clone()],
+        )],
+        &[],
+        2,
+    );
+    assert!(!super::in_auto_pool(&reg, gone_id));
+    assert!(super::in_auto_pool(&reg, live_id));
+    assert!(!super::providers::auto_pickable(
+        gone_id,
+        &gone,
+        &super::providers::PickNeed {
+            tools: false,
+            reasoning: false,
+            ctx_tokens: 0,
+        }
+    ));
+    let table = build_table(
+        &TableInputs {
+            reg: &reg,
+            profiles: &profiles,
+        },
+        &EvalCache::default(),
+        NOW_2026,
+    );
+    for row in CLASS_TABLE {
+        assert!(
+            table.rows(row.class).iter().all(|r| r.model != gone_id),
+            "gone model entered table class {}",
+            row.class
+        );
+    }
+    let spend = super::spend::Spend {
+        providers: vec!["openrouter".into()],
+        ..Default::default()
+    };
+    let r = Router::choose(
+        &RouteInput {
+            lane: Some("chat:quick"),
+            ask_kind: Some(super::ask::AskKind::Chat),
+            light_chat: true,
+            chat_online_first: true,
+            needs_tools: false,
+            spend,
+            text: "hey",
+            ..ask("chat:default", "grok-4.3")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW_2026,
+    );
+    assert_eq!(r.model, live_id, "rules: {:?}", r.rule_ids);
+}

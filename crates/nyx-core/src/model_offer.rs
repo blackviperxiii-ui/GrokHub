@@ -116,8 +116,8 @@ mod tests {
         assert_eq!(
             ids(&w[..2]),
             [
-                "qwen3-coder-30b-a3b-heretic-q4_k_m",
-                "devstral-small2-24b-abliterated-q4_k_m",
+                "qwen3-coder-30b-a3b-q4_k_m",
+                "devstral-small2-24b-q4_k_m",
             ]
         );
         assert!(w
@@ -129,7 +129,7 @@ mod tests {
             w.iter()
                 .find(|x| local_skills::skill(x, TaskKind::Code) == 90)
                 .map(|x| x.id),
-            Some("qwen3-coder-30b-a3b-heretic-q4_k_m")
+            Some("qwen3-coder-30b-a3b-q4_k_m")
         );
     }
 
@@ -145,7 +145,7 @@ mod tests {
     fn nothing_is_offered_when_the_disk_already_has_a_strong_one() {
         // Coder codes at 90; nothing in the catalog reaches 102.
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| {
-            x.id == "qwen3-coder-30b-a3b-heretic-q4_k_m"
+            x.id == "qwen3-coder-30b-a3b-q4_k_m"
         });
         assert!(w.is_empty(), "{:?}", ids(&w));
     }
@@ -154,14 +154,14 @@ mod tests {
     fn the_offer_is_the_best_one_that_fits_this_pc_well() {
         let w = worth_offering(ls::local_models(), TaskKind::Code, |x| x.id == MID);
         let rows = [
-            row("qwen3-coder-30b-a3b-heretic-q4_k_m", Fit::No),
+            row("qwen3-coder-30b-a3b-q4_k_m", Fit::No),
             row("muse-glimmer-1.5-30b-q4_k", Fit::Tight),
-            row("devstral-small2-24b-abliterated-q4_k_m", Fit::Yes),
+            row("devstral-small2-24b-q4_k_m", Fit::Yes),
             row("gemma-4-26b-a4b-it-abliterated-q4_k", Fit::Yes),
         ];
         assert_eq!(
             first_fitting(&w, &rows).map(|x| x.id),
-            Some("devstral-small2-24b-abliterated-q4_k_m")
+            Some("devstral-small2-24b-q4_k_m")
         );
         assert_eq!(first_fitting(&w, &rows[..2]), None);
     }

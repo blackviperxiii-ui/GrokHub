@@ -1,16 +1,11 @@
 // The top bar's pills: "Quiet until 07:00" while quiet hours hold, the
-// default personality, and how much this week left the computer. Each opens
+// and how much this week left the computer. Each opens
 // its Settings section. A pill whose answer is missing (a command this
 // desktop or the web app doesn't have, a locked keyring) says less instead of
 // failing.
 import { useEffect, useState } from "react";
-import { getPersonalities, getPrivacy, quietChip } from "./api";
+import { getPrivacy, quietChip } from "./api";
 import type { Section } from "./sections";
-
-/** The personality pill's value: the default voice's name, or Home's fallback. */
-export function personalityName(page: { current: string; presets: { id: string; name: string }[] }): string {
-  return page.presets.find((preset) => preset.id === page.current)?.name || "Default voice";
-}
 
 /** The local pill's text: calls, never bytes, as Privacy & data counts them. */
 export function localText(
@@ -36,13 +31,12 @@ export function StatusPills({
   refresh,
   onSettings,
 }: {
-  /** The web app may not read the personalities; it shows the local pill only. */
+  /** The web app shows the local pill only. */
   remote: boolean;
   /** Changes when the pills should read again: Settings closed, a turn ended. */
   refresh: string;
   onSettings: (section: Section) => void;
 }) {
-  const [name, setName] = useState<string | null>(null);
   const [local, setLocal] = useState<{ text: string; title: string } | null>(null);
   const [quiet, setQuiet] = useState<string | null>(null);
 
@@ -74,18 +68,6 @@ export function StatusPills({
 
   useEffect(() => {
     let live = true;
-    if (!remote) {
-      Promise.resolve()
-        .then(() => getPersonalities())
-        .then(
-          (page) => {
-            if (live) setName(personalityName(page));
-          },
-          () => {
-            if (live) setName(null);
-          },
-        );
-    }
     Promise.resolve()
       .then(() => getPrivacy())
       .then(
@@ -103,10 +85,9 @@ export function StatusPills({
 
   const localNow = local?.text ?? localText(null);
   const [key, ...rest] = localNow.split(" · ");
-  const voice = name ? `Personality · ${name}` : "Personality";
   return (
     <div className="pills">
-      {quiet && (
+      {!remote && quiet && (
         <button
           type="button"
           className="pill pill-quiet"
@@ -115,26 +96,6 @@ export function StatusPills({
         >
           <span className="pill-dot" aria-hidden="true" />
           <span className="pill-key">{quiet}</span>
-        </button>
-      )}
-      {!remote && (
-        <button
-          type="button"
-          className="pill pill-personality"
-          aria-label={voice}
-          title={`${voice}. Opens Personality.`}
-          onClick={() => onSettings("personality")}
-        >
-          <span className="pill-dot" aria-hidden="true" />
-          <span className="pill-key">Personality</span>
-          {name && (
-            <>
-              <span className="pill-sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="pill-value">{name}</span>
-            </>
-          )}
         </button>
       )}
       <button

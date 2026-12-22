@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use nyx_agent::onboard::{self, Saved};
-use nyx_core::onboard_identity::{tone_for_personality, Answers, Drafts, Stage, Step};
+use nyx_core::onboard_identity::{soul_tone, Answers, Drafts, Stage, Step};
 use serde::{Deserialize, Serialize};
 
 /// What the page asks for.
@@ -74,14 +74,8 @@ pub struct Reply {
 /// file would share its temp file and its `.prev` copy, so acts take turns.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// One act. `personality` is the voice picked now, the soul step's start.
-pub fn act(
-    config_dir: &Path,
-    home: Option<&Path>,
-    personality: &str,
-    act: Act,
-    now_ms: u64,
-) -> Result<Reply, String> {
+/// One act. `SOUL.md`'s tone (Auto Setup's Talk answer) is the soul step's start.
+pub fn act(config_dir: &Path, home: Option<&Path>, act: Act, now_ms: u64) -> Result<Reply, String> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut drafts = None;
     let mut saved = None;
@@ -148,7 +142,9 @@ pub fn act(
     // person cleared it, and it stays cleared.
     let before_soul = matches!(p.step, Step::Welcome | Step::About | Step::Soul);
     if answers.tone.is_empty() && p.stage == Stage::Pending && before_soul {
-        answers.tone = tone_for_personality(personality).to_string();
+        answers.tone = soul_tone(&onboard::existing(config_dir).soul)
+            .unwrap_or_default()
+            .to_string();
     }
     let sources: Vec<ImportSource> = home
         .map(onboard::import_sources)

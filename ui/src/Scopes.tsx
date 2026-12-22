@@ -60,7 +60,7 @@ export function Scopes() {
     void onScopesChanged(() => load(() => {})).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();

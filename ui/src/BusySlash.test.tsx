@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatEnvelope, ChatEvent, SessionMode, Settings, SlashEffect, SlashHit } from "./api";
@@ -158,6 +158,9 @@ describe("slash commands typed while a reply runs", () => {
     emit(id, { kind: "thought", text: "snapshot." });
     const thoughts = container.querySelectorAll('[data-role="thought"]');
     expect(thoughts).toHaveLength(1);
+    expect(thoughts[0]).toHaveTextContent("Thought");
+    expect(thoughts[0]).not.toHaveTextContent("Need a snapshot.");
+    await userEvent.click(within(thoughts[0] as HTMLElement).getByRole("button", { name: "Expand" }));
     expect(thoughts[0]).toHaveTextContent("Need a snapshot.");
     expect(line.compareDocumentPosition(thoughts[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING,

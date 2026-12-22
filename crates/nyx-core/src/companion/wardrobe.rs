@@ -1,19 +1,13 @@
-//! Nyx's wardrobe as plain data: every picture a window can show for a
-//! voice, as a path from the repo root. Nyx changes with what she is doing
-//! (a set of poses per mood); every other built-in voice is Nyx in that
-//! voice's outfit, the same set in every mood. Explicit outfits (Viper's
-//! onesie, the raunchy outfit) show only with adults-only personalities on.
+//! Nyx's wardrobe as plain data: every picture a window can show, as a path
+//! from the repo root. Nyx is the only voice, and she changes with what she
+//! is doing (a set of poses per mood). Explicit art shows only with
+//! adults-only personalities on.
 //!
-//! The cabin embeds the same pictures (`loadout_home/nyx_wardrobe.rs`, kept
-//! in step by a test there); the shell serves them from its bundled UI.
+//! The shell serves the pictures from its bundled UI.
 
 use std::collections::HashMap;
 
 use super::{nyx, Mood};
-use crate::personality::DEFAULT_ID;
-
-/// The explicit built-in voices and the outfit each wears over every mood.
-pub const EXPLICIT_VOICES: &[(&str, Mood)] = &[("viper", Mood::Viper), ("whore", Mood::Raunchy)];
 
 /// `poses!("actions/coding": 2, 3; "actions/working": 1)`: those numbered
 /// pictures under `brand/nyx/`, in that order.
@@ -52,68 +46,10 @@ const MOOD_EXTRAS: &[(Mood, &[&str])] = &[
         Mood::HangingOut,
         poses!("defaults/nyx": 4, 5; "defaults/friendly-neighbor": 1, 2, 3, 4, 5),
     ),
-    (Mood::Viper, poses!("defaults/viper": 2, 3, 4, 5)),
-    (Mood::Raunchy, poses!("defaults/whore": 1, 2, 3, 4, 5)),
-];
-
-/// Every built-in voice but Nyx (who follows her mood) and the explicit
-/// ones (whose outfit is a mood, [`EXPLICIT_VOICES`]), with its poses.
-const OUTFITS: &[(&str, &[&str])] = &[
-    ("bard", poses!("defaults/bard": 1, 2, 3, 4, 5)),
-    ("butler", poses!("defaults/butler": 1, 2, 3, 4, 5)),
-    (
-        "chief-engineer",
-        poses!("defaults/chief-engineer": 1, 2, 3, 4, 5),
-    ),
-    ("concise-pro", poses!("defaults/concise-pro": 1, 2, 3, 4, 5)),
-    (
-        "drill-sergeant",
-        poses!("defaults/drill-sergeant": 1, 2, 3, 4, 5),
-    ),
-    ("genie", poses!("defaults/genie": 1, 2, 3, 4, 5)),
-    (
-        "gentle-listener",
-        poses!("defaults/gentle-listener": 1, 2, 3, 4, 5),
-    ),
-    ("hype-coach", poses!("defaults/hype-coach": 1, 2, 3, 4, 5)),
-    (
-        "mission-control",
-        poses!("defaults/mission-control": 1, 2, 3, 4, 5),
-    ),
-    (
-        "noir-detective",
-        poses!("defaults/noir-detective": 1, 2, 3, 4, 5),
-    ),
-    ("pirate", poses!("defaults/pirate": 1, 2, 3, 4, 5)),
-    ("professor", poses!("defaults/professor": 1, 2, 3, 4, 5)),
-    (
-        "retro-hacker",
-        poses!("defaults/retro-hacker": 1, 2, 3, 4, 5),
-    ),
-    (
-        "sarcastic-sidekick",
-        poses!("defaults/sarcastic-sidekick": 1, 2, 3, 4, 5),
-    ),
-    (
-        "southern-mechanic",
-        poses!("defaults/southern-mechanic": 1, 2, 3, 4, 5),
-    ),
-    ("surfer", poses!("defaults/surfer": 1, 2, 3, 4, 5)),
-    ("zen-mentor", poses!("defaults/zen-mentor": 1, 2, 3, 4, 5)),
-];
-
-/// Built-in voices whose own outfit isn't drawn yet. Until it is they look
-/// like Nyx herself: her mood sets on the dock, her hanging-out picture in
-/// the picker.
-pub const AWAITING_ART: &[&str] = &[
-    "theorycrafter",
-    "gremlin",
-    "dungeon-master",
-    "esports-caster",
 ];
 
 /// A set of poses and what it is called. `set` keys the pose rotation: a
-/// mood's slug for Nyx's sets, the voice id for an outfit.
+/// mood's slug.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
     pub set: &'static str,
@@ -121,7 +57,7 @@ pub struct Look {
     pub poses: Vec<&'static str>,
 }
 
-/// The moods that are outfits for explicit voices.
+/// The moods whose art is explicit: shown only with adults-only on.
 fn is_explicit(mood: Mood) -> bool {
     matches!(mood, Mood::Viper | Mood::Raunchy)
 }
@@ -143,73 +79,16 @@ pub fn mood_look(mood: Mood) -> Look {
     }
 }
 
-/// The outfit a non-explicit built-in voice wears in every mood. Nyx, the
-/// explicit voices and custom voices have none.
-pub fn outfit_look(id: &str) -> Option<Look> {
-    OUTFITS
-        .iter()
-        .find(|(o, _)| *o == id)
-        .map(|(o, poses)| Look {
-            set: o,
-            explicit: false,
-            poses: poses.to_vec(),
-        })
-}
-
-/// The voice is drawn as Nyx in its own outfit.
-pub fn has_outfit(id: &str) -> bool {
-    EXPLICIT_VOICES.iter().any(|(v, _)| *v == id) || OUTFITS.iter().any(|(o, _)| *o == id)
-}
-
-/// The outfit a voice wears over every mood. Only explicit voices have one,
-/// and only while adults-only personalities are on: Viper's snake onesie,
-/// else the raunchy outfit (custom explicit copies included).
-pub fn voice_outfit(id: &str, explicit: bool, adults_only: bool) -> Option<Mood> {
-    if !(explicit && adults_only) {
-        None
-    } else if id == "viper" {
-        Some(Mood::Viper)
-    } else {
-        Some(Mood::Raunchy)
-    }
-}
-
-/// What a dock shows for voice `id` in `mood`: an explicit outfit mood's
-/// set, else the voice's own outfit set, else Nyx's mood set. None for
-/// voices with no art, and for explicit art while `explicit_ok` is off.
-pub fn dock_look(id: &str, mood: Mood, explicit_ok: bool) -> Option<Look> {
-    let look = if is_explicit(mood) {
-        mood_look(mood)
-    } else if id != DEFAULT_ID && !has_outfit(id) && !AWAITING_ART.contains(&id) {
-        return None;
-    } else {
-        outfit_look(id).unwrap_or_else(|| mood_look(mood))
-    };
+/// What a dock shows for Nyx in `mood`. None for explicit art while
+/// `explicit_ok` is off.
+pub fn dock_look(mood: Mood, explicit_ok: bool) -> Option<Look> {
+    let look = mood_look(mood);
     (!look.explicit || explicit_ok).then_some(look)
 }
 
-/// The picker's picture for voice `id`: its `defaults/<id>/1` pose, else
-/// the first pose of its set (Nyx's hanging-out picture, Viper's onesie).
-/// None for voices with no art, and for explicit art while `explicit_ok` is
-/// off.
-pub fn thumbnail(id: &str, explicit_ok: bool) -> Option<&'static str> {
-    let explicit = EXPLICIT_VOICES.iter().find(|(v, _)| *v == id);
-    let look = if id == DEFAULT_ID || AWAITING_ART.contains(&id) {
-        mood_look(Mood::HangingOut)
-    } else if let Some((_, mood)) = explicit {
-        mood_look(*mood)
-    } else {
-        outfit_look(id)?
-    };
-    if look.explicit && !explicit_ok {
-        return None;
-    }
-    let own = format!("brand/nyx/defaults/{id}/1.jpg");
-    look.poses
-        .iter()
-        .find(|p| **p == own)
-        .or(look.poses.first())
-        .copied()
+/// The picker's picture for Nyx: her hanging-out picture.
+pub fn thumbnail() -> &'static str {
+    mood_look(Mood::HangingOut).poses[0]
 }
 
 /// Words in a tool title that mean looking after the PC itself.
@@ -309,13 +188,10 @@ impl PoseCycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::personality;
     use std::path::Path;
 
     fn every_look() -> Vec<Look> {
-        let mut all: Vec<Look> = Mood::ALL.iter().map(|m| mood_look(*m)).collect();
-        all.extend(OUTFITS.iter().filter_map(|(o, _)| outfit_look(o)));
-        all
+        Mood::ALL.iter().map(|m| mood_look(*m)).collect()
     }
 
     fn is_explicit_art(path: &str) -> bool {
@@ -337,12 +213,15 @@ mod tests {
                 paths.push(*path);
             }
         }
-        // 59 mood poses (Viper's and the raunchy set among them) and 85
-        // outfit poses, the cabin's count.
-        assert_eq!(paths.len(), 144);
+        // 50 mood poses; the retired voices' outfits are gone.
+        assert_eq!(paths.len(), 50);
+        assert!(paths
+            .iter()
+            .all(|p| !p.starts_with("brand/nyx/defaults/viper/")
+                && !p.starts_with("brand/nyx/defaults/whore/")));
         paths.sort_unstable();
         paths.dedup();
-        assert_eq!(paths.len(), 144, "every pose is its own picture");
+        assert_eq!(paths.len(), 50, "every pose is its own picture");
     }
 
     #[test]
@@ -359,10 +238,10 @@ mod tests {
                 (Mood::Doctor, 5),
                 (Mood::Reading, 10),
                 (Mood::HangingOut, 8),
-                (Mood::Viper, 5),
+                (Mood::Viper, 1),
                 (Mood::Thinking, 5),
                 (Mood::Writing, 5),
-                (Mood::Raunchy, 6),
+                (Mood::Raunchy, 1),
             ]
         );
         let working = mood_look(Mood::Working);
@@ -408,108 +287,28 @@ mod tests {
     }
 
     #[test]
-    fn nyx_follows_her_mood_and_outfit_voices_keep_their_outfit() {
-        let set = |id, mood| dock_look(id, mood, true).map(|l| l.set);
-        assert_eq!(set("nyx", Mood::Working), Some("working"));
-        assert_eq!(set("nyx", Mood::Thinking), Some("thinking"));
-        assert_eq!(set("nyx", Mood::Reading), Some("reading"));
-        assert_eq!(set("nyx", Mood::HangingOut), Some("hanging-out"));
-        assert_eq!(set("pirate", Mood::Working), Some("pirate"));
-        assert_eq!(set("pirate", Mood::Doctor), Some("pirate"));
-        assert_eq!(set("zen-mentor", Mood::Thinking), Some("zen-mentor"));
-        assert_eq!(set("whore", Mood::Raunchy), Some("raunchy"));
-        assert_eq!(set("whore-copy", Mood::Raunchy), Some("raunchy"));
-        assert_eq!(set("viper", Mood::Viper), Some("viper"));
-        // With no outfit from the gate, an explicit voice shows Nyx's mood.
-        assert_eq!(set("viper", Mood::Working), Some("working"));
-        assert_eq!(set("pirate-copy", Mood::Working), None, "custom voices");
-        assert_eq!(set("", Mood::Working), None);
-    }
-
-    #[test]
-    fn explicit_voices_give_nothing_explicit_without_the_gate() {
-        assert_eq!(voice_outfit("viper", true, false), None);
-        assert_eq!(voice_outfit("whore", true, false), None);
-        assert_eq!(voice_outfit("viper", true, true), Some(Mood::Viper));
-        assert_eq!(voice_outfit("whore", true, true), Some(Mood::Raunchy));
-        assert_eq!(voice_outfit("whore-copy", true, true), Some(Mood::Raunchy));
-        assert_eq!(voice_outfit("pirate", false, true), None);
-
-        assert_eq!(dock_look("whore", Mood::Raunchy, false), None);
-        assert_eq!(dock_look("viper", Mood::Viper, false), None);
-        assert_eq!(dock_look("nyx", Mood::Viper, false), None);
-        assert_eq!(dock_look("pirate", Mood::Raunchy, false), None);
-        assert_eq!(thumbnail("whore", false), None);
-        assert_eq!(thumbnail("viper", false), None);
-
-        let mut ids: Vec<String> = personality::builtins().into_iter().map(|p| p.id).collect();
-        ids.extend(["whore-copy".to_string(), String::new()]);
-        for id in &ids {
-            for mood in Mood::ALL {
-                if let Some(look) = dock_look(id, mood, false) {
-                    assert!(!look.explicit, "{id} {mood:?}");
-                    for path in &look.poses {
-                        assert!(!is_explicit_art(path), "{id} shows {path}");
-                    }
+    fn nyx_follows_her_mood_and_shows_nothing_explicit_without_the_gate() {
+        let set = |mood| dock_look(mood, true).map(|l| l.set);
+        assert_eq!(set(Mood::Working), Some("working"));
+        assert_eq!(set(Mood::Thinking), Some("thinking"));
+        assert_eq!(set(Mood::Reading), Some("reading"));
+        assert_eq!(set(Mood::HangingOut), Some("hanging-out"));
+        for mood in Mood::ALL {
+            if let Some(look) = dock_look(mood, false) {
+                assert!(!look.explicit, "{mood:?}");
+                for path in &look.poses {
+                    assert!(!is_explicit_art(path), "{mood:?} shows {path}");
                 }
             }
-            if let Some(path) = thumbnail(id, false) {
-                assert!(!is_explicit_art(path), "{id} thumbnail {path}");
-            }
         }
-        // With the gate open they do show.
-        assert_eq!(
-            thumbnail("whore", true),
-            Some("brand/nyx/defaults/whore/1.jpg")
-        );
-        assert_eq!(thumbnail("viper", true), Some("brand/nyx-viper.jpg"));
+        assert_eq!(dock_look(Mood::Viper, false), None);
+        assert_eq!(dock_look(Mood::Raunchy, false), None);
     }
 
     #[test]
-    fn every_built_in_voice_but_nyx_has_an_outfit() {
-        let builtins = personality::builtins();
-        assert_eq!(builtins.len(), 24);
-        for id in AWAITING_ART {
-            let p = builtins.iter().find(|p| p.id == *id).expect("a built-in");
-            assert!(!p.explicit && !has_outfit(id), "{id}");
-            assert_eq!(
-                dock_look(id, Mood::Gaming, false).map(|l| l.set),
-                Some("gaming")
-            );
-            assert_eq!(thumbnail(id, false), Some("brand/nyx-hanging-out.jpg"));
-        }
-        for p in &builtins {
-            if p.id == DEFAULT_ID || AWAITING_ART.contains(&p.id.as_str()) {
-                assert!(!has_outfit(&p.id));
-                continue;
-            }
-            assert!(has_outfit(&p.id), "{}", p.id);
-            if p.explicit {
-                assert_eq!(outfit_look(&p.id), None, "{}", p.id);
-                assert!(
-                    EXPLICIT_VOICES.iter().any(|(v, _)| *v == p.id),
-                    "{} is not listed as explicit",
-                    p.id
-                );
-            } else {
-                let look = outfit_look(&p.id).unwrap_or_else(|| panic!("{} has no outfit", p.id));
-                assert_eq!(look.poses.len(), 5, "{}", p.id);
-            }
-        }
-        for (id, _) in OUTFITS {
-            assert!(builtins.iter().any(|p| p.id == *id), "{id} is a preset");
-        }
-    }
-
-    #[test]
-    fn the_picker_shows_each_voices_first_pose() {
-        assert_eq!(
-            thumbnail("pirate", false),
-            Some("brand/nyx/defaults/pirate/1.jpg")
-        );
-        assert_eq!(thumbnail("nyx", false), Some("brand/nyx-hanging-out.jpg"));
-        assert_eq!(thumbnail("pirate-copy", true), None);
-        assert_eq!(thumbnail("", true), None);
+    fn the_picker_shows_nyx_hanging_out() {
+        assert_eq!(thumbnail(), "brand/nyx-hanging-out.jpg");
+        assert!(!is_explicit_art(thumbnail()));
     }
 
     #[test]

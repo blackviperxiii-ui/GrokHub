@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   getBattlenet: vi.fn<() => Promise<BattlenetPage>>(),
   getMission: vi.fn<() => Promise<MissionPage>>(),
   libraryCover: vi.fn<(appId: number, shape: CoverShape) => Promise<string | null>>(),
+  battlenetCover: vi.fn<(product: string, shape: CoverShape) => Promise<string | null>>(),
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
   battlenetPlay: vi.fn<(product: string) => Promise<string>>(),
   battlenetOpenFolder: vi.fn<(product: string) => Promise<string>>(),
@@ -28,6 +29,7 @@ const api = vi.hoisted(() => ({
   imagineImage: vi.fn<(name: string) => Promise<string>>(),
   imagineThumb: vi.fn<(name: string) => Promise<string>>(),
   imagineCancel: vi.fn<() => Promise<boolean>>(),
+  removeCreation: vi.fn<(id: string) => Promise<ImaginePage>>(),
   onWallNews: vi.fn<(handler: (news: WallNews) => void) => Promise<() => void>>(),
   listChatArtifacts: vi.fn<() => Promise<ChatArtifact[]>>(),
   chatPicture: vi.fn<(path: string) => Promise<string>>(),
@@ -35,6 +37,7 @@ const api = vi.hoisted(() => ({
   chatMedia: vi.fn<(path: string) => Promise<string>>(),
   openChatArtifact: vi.fn<(path: string) => Promise<void>>(),
   revealChatArtifact: vi.fn<(path: string) => Promise<void>>(),
+  saveChatMediaToLibrary: vi.fn<(path: string, prompt: string) => Promise<ImagineTile>>(),
   companionFrame: vi.fn<
     (noteId: number, lastPlayed: number, steamAppId?: number | null) => Promise<CompanionFrame>
   >(),
@@ -162,6 +165,7 @@ describe("Library", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
     api.libraryCover.mockResolvedValue(null);
+    api.battlenetCover.mockResolvedValue(null);
     api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     api.getMission.mockResolvedValue({ mission: null, xp: EMPTY_XP });
     api.getImagine.mockResolvedValue({ tiles: [], ready: true, account: null, canSignIn: false });
@@ -175,6 +179,15 @@ describe("Library", () => {
     api.chatMedia.mockResolvedValue("data:video/mp4;base64,AAAA");
     api.openChatArtifact.mockResolvedValue();
     api.revealChatArtifact.mockResolvedValue();
+    api.saveChatMediaToLibrary.mockResolvedValue({
+      id: "lib-saved",
+      name: "saved.png",
+      title: "art-0.png",
+      prompt: "art-0.png",
+      createdMs: 1_700_000_000_000,
+      video: false,
+      tall: false,
+    });
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
     api.companionNote.mockResolvedValue({ game: "", note: "" });
     api.getGameWatch.mockResolvedValue({ on: false, note: "" });
@@ -420,6 +433,25 @@ describe("Library", () => {
     expect(api.libraryCover).toHaveBeenCalledWith(620, "tall");
     expect(api.libraryCover).toHaveBeenCalledWith(1145360, "tall");
     expect(api.libraryCover).toHaveBeenCalledWith(620, "wide");
+  });
+
+  it("asks for Battle.net covers and shows the art it gets", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: [] });
+    api.getBattlenet.mockResolvedValue({ found: true, games: BNET });
+    api.battlenetCover.mockImplementation((product, shape) =>
+      Promise.resolve(product === "wow" && shape === "tall" ? "data:image/jpeg;base64,wowcover" : null),
+    );
+    const { container } = render(<Library />);
+    await waitFor(() => expect(container.querySelector("img.library-art.tall")).not.toBeNull());
+    expect(container.querySelector("img.library-art.tall")).toHaveAttribute(
+      "src",
+      "data:image/jpeg;base64,wowcover",
+    );
+    expect(api.battlenetCover).toHaveBeenCalledWith("wow", "tall");
+    expect(api.battlenetCover).toHaveBeenCalledWith("fenris", "tall");
+    expect(api.battlenetCover).toHaveBeenCalledWith("wow", "wide");
+    const diablo = screen.getByRole("button", { name: "Diablo IV" });
+    expect(diablo.querySelector(".placeholder")).toHaveTextContent("DI");
   });
 
   it("says when Steam isn't on this computer", async () => {
@@ -686,6 +718,64 @@ describe("Library", () => {
     }
   });
 
+  it("shows a saved Creation among the wall covers and lets the user remove it on the desktop", async () => {
+    const saved = {
+      id: "gen-1",
+      name: "gen-1_a.png",
+      title: "my neon fox",
+      prompt: "my neon fox",
+      createdMs: 1_700_000_000_000,
+      video: false,
+      tall: false,
+    };
+    const cover = { ...saved, id: "c-1", name: "c-1_a.png", title: "Ember night", prompt: "embers" };
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({ tiles: [saved, cover], ready: true, account: null, canSignIn: false });
+    api.removeCreation.mockResolvedValue({ tiles: [cover], ready: true, account: null, canSignIn: false });
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+      const list = await screen.findByRole("list", { name: "Creations" });
+      expect(within(list).getByRole("button", { name: "Open my neon fox" })).toBeVisible();
+      expect(within(list).getByRole("button", { name: "Open Ember night" })).toBeVisible();
+
+      await userEvent.click(within(list).getByRole("button", { name: "Remove my neon fox from Creations" }));
+      expect(api.removeCreation).toHaveBeenCalledWith("gen-1");
+      await waitFor(() =>
+        expect(within(list).queryByRole("button", { name: "Open my neon fox" })).toBeNull(),
+      );
+      expect(within(list).getByRole("button", { name: "Open Ember night" })).toBeVisible();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("offers no Remove on Creations in the web app", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine.mockResolvedValue({
+      tiles: [
+        {
+          id: "gen-1",
+          name: "gen-1_a.png",
+          title: "my neon fox",
+          prompt: "my neon fox",
+          createdMs: 1,
+          video: false,
+          tall: false,
+        },
+      ],
+      ready: true,
+      account: null,
+      canSignIn: false,
+    });
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    await screen.findByRole("button", { name: "Open my neon fox" });
+    expect(screen.queryByRole("button", { name: /^Remove / })).toBeNull();
+  });
+
   it("opens Creations Lightbox immediately in loading state, clears with a friendly error, and retries on re-click", async () => {
     let rejectFirst: (err: unknown) => void = () => {};
     let resolveSecond: (url: string) => void = () => {};
@@ -829,5 +919,288 @@ describe("Library", () => {
       "download",
       "art-0.png",
     );
+  });
+
+  it("blocks javascript: URLs in the link fallback and opens https: with noopener,noreferrer", async () => {
+    const savedOpen = api.openChatArtifact;
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    (api as { openChatArtifact?: typeof savedOpen }).openChatArtifact = undefined;
+    try {
+      api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+      api.listChatArtifacts.mockResolvedValue([
+        {
+          id: "shell-1:link:bad",
+          kind: "link",
+          name: "Bad link",
+          path: "javascript:alert(1)",
+          chatId: "shell-1",
+          chatTitle: "Links",
+          created: 1_700_000_000_000,
+        },
+        {
+          id: "shell-1:link:good",
+          kind: "link",
+          name: "Good link",
+          path: "https://example.com/docs",
+          chatId: "shell-1",
+          chatTitle: "Links",
+          created: 1_700_000_000_001,
+        },
+      ]);
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+      await screen.findByRole("list", { name: "Artifacts" });
+
+      await userEvent.click(screen.getByRole("button", { name: "Open Bad link" }));
+      const badDialog = await screen.findByRole("dialog", { name: "Artifact" });
+      expect(badDialog).toHaveTextContent("Bad link");
+      await userEvent.click(within(badDialog).getByRole("button", { name: /^Open$/ }));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(await screen.findByRole("status")).toHaveTextContent(/Only web links/i);
+      await userEvent.click(within(badDialog).getByRole("button", { name: "Close" }));
+
+      await userEvent.click(screen.getByRole("button", { name: "Open Good link" }));
+      const goodDialog = await screen.findByRole("dialog", { name: "Artifact" });
+      expect(goodDialog).toHaveTextContent("Good link");
+      await userEvent.click(within(goodDialog).getByRole("button", { name: /^Open$/ }));
+      expect(openSpy).toHaveBeenCalledWith("https://example.com/docs", "_blank", "noopener,noreferrer");
+    } finally {
+      api.openChatArtifact = savedOpen;
+      openSpy.mockRestore();
+    }
+  });
+
+  it("shows a cleaned Artifacts load error and recovers on Try again", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts
+      .mockRejectedValueOnce({ message: "Error: artifacts store is locked" })
+      .mockResolvedValueOnce([
+        {
+          id: "shell-1:file:notes.txt",
+          kind: "file",
+          name: "notes.txt",
+          path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+          chatId: "shell-1",
+          chatTitle: "Notes",
+          created: 1_700_000_000_000,
+        },
+      ]);
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("artifacts store is locked");
+    expect(alert).not.toHaveTextContent("Error:");
+    expect(alert).not.toHaveTextContent("[object Object]");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Open notes.txt" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("shows a cleaned Creations load error and recovers on Try again", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.getImagine
+      .mockRejectedValueOnce(new Error("creations catalog is offline"))
+      .mockResolvedValueOnce({
+        tiles: [
+          {
+            id: "c-0",
+            name: "creation-0.png",
+            title: "Sunset cabin",
+            prompt: "Sunset cabin",
+            createdMs: 1_700_000_000_000,
+            video: false,
+            tall: false,
+          },
+        ],
+        ready: true,
+        account: null,
+        canSignIn: false,
+      });
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Creations" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("creations catalog is offline");
+    expect(alert).not.toHaveTextContent("Error:");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Open Sunset cabin" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("shows a cleaned Games load error and recovers on Try again", async () => {
+    api.getLibrary
+      .mockRejectedValueOnce({ message: "Error: Steam library folder is missing" })
+      .mockResolvedValueOnce({ steamFound: true, games: GAMES });
+    render(<Library />);
+    expect(await screen.findByText("Steam library folder is missing")).toBeVisible();
+    expect(screen.queryByText(/Error:/)).not.toBeInTheDocument();
+    expect(screen.queryByText("[object Object]")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("list", { name: "Games" })).toBeVisible();
+    expect(gridNames()).toEqual(["Portal 2", "Hades", "Stardew Valley"]);
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("cleans Play and artifact action errors with errorText", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES });
+    api.libraryPlay.mockRejectedValue(new Error("Steam is busy"));
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:file:notes.txt",
+        kind: "file",
+        name: "notes.txt",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+        chatId: "shell-1",
+        chatTitle: "Notes",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.revealChatArtifact.mockRejectedValue({ message: "Error: folder is gone" });
+    render(<Library />);
+    await userEvent.click(await screen.findByRole("button", { name: "Hades" }));
+    const detail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(detail.getByRole("button", { name: "Play" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Steam is busy");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("button", { name: "Open notes.txt" });
+    await userEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("folder is gone");
+    expect(screen.getByRole("status")).not.toHaveTextContent("[object Object]");
+    expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+  });
+
+  it("saves image and video artifacts to Library and hides the button on file and link rows", async () => {
+    const imgPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/cabin.png";
+    const vidPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/waves.mp4";
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:cabin.png",
+        kind: "image",
+        name: "cabin.png",
+        path: imgPath,
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+      {
+        id: "shell-1:waves.mp4",
+        kind: "video",
+        name: "waves.mp4",
+        path: vidPath,
+        chatId: "shell-1",
+        chatTitle: "ocean clip",
+        created: 1_700_000_000_001,
+      },
+      {
+        id: "shell-1:notes.txt",
+        kind: "file",
+        name: "notes.txt",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/notes.txt",
+        chatId: "shell-1",
+        chatTitle: "Notes",
+        created: 1_700_000_000_002,
+      },
+      {
+        id: "shell-1:link:0",
+        kind: "link",
+        name: "example.com/docs",
+        path: "https://example.com/docs",
+        chatId: "shell-1",
+        chatTitle: "docs",
+        created: 1_700_000_000_003,
+      },
+    ]);
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    const list = await screen.findByRole("list", { name: "Artifacts" });
+    const tiles = within(list).getAllByRole("listitem");
+
+    expect(within(tiles[0]).getByRole("button", { name: "Save cabin.png to Library" })).toBeVisible();
+    expect(within(tiles[1]).getByRole("button", { name: "Save waves.mp4 to Library" })).toBeVisible();
+    expect(within(tiles[2]).queryByRole("button", { name: /Save .* to Library/ })).toBeNull();
+    expect(within(tiles[3]).queryByRole("button", { name: /Save .* to Library/ })).toBeNull();
+
+    await userEvent.click(within(tiles[0]).getByRole("button", { name: "Save cabin.png to Library" }));
+    expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(imgPath, "cabin.png");
+    const savedImage = await within(tiles[0]).findByRole("button", { name: "Saved cabin.png" });
+    expect(savedImage).toBeDisabled();
+    expect(savedImage).toHaveTextContent("Saved");
+
+    await userEvent.click(within(tiles[1]).getByRole("button", { name: "Save waves.mp4 to Library" }));
+    expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(vidPath, "waves.mp4");
+    const savedVideo = await within(tiles[1]).findByRole("button", { name: "Saved waves.mp4" });
+    expect(savedVideo).toBeDisabled();
+  });
+
+  it("shows Saving while an artifact save is in flight", async () => {
+    let resolveSave: (tile: ImagineTile) => void = () => {};
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:cabin.png",
+        kind: "image",
+        name: "cabin.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/cabin.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_000,
+      },
+    ]);
+    api.saveChatMediaToLibrary.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByRole("list", { name: "Artifacts" });
+
+    await userEvent.click(screen.getByRole("button", { name: "Save cabin.png to Library" }));
+    const busy = await screen.findByRole("button", { name: "Saving cabin.png" });
+    expect(busy).toBeDisabled();
+    expect(busy).toHaveTextContent("Saving…");
+
+    act(() =>
+      resolveSave({
+        id: "lib-saved",
+        name: "saved.png",
+        title: "cabin.png",
+        prompt: "cabin.png",
+        createdMs: 1_700_000_000_000,
+        video: false,
+        tall: false,
+      }),
+    );
+    expect(await screen.findByRole("button", { name: "Saved cabin.png" })).toBeDisabled();
+  });
+
+  it("shows an errorText note when saving an artifact fails", async () => {
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([
+      {
+        id: "shell-1:fail.png",
+        kind: "image",
+        name: "fail.png",
+        path: "/home/user/.config/NyxAgent/sessions/shell-1/media/fail.png",
+        chatId: "shell-1",
+        chatTitle: "Sketch chat",
+        created: 1_700_000_000_004,
+      },
+    ]);
+    api.saveChatMediaToLibrary.mockRejectedValueOnce(new Error("That picture is gone."));
+
+    render(<Library />);
+    await userEvent.click(screen.getByRole("button", { name: "Artifacts" }));
+    await screen.findByText("fail.png");
+    await userEvent.click(screen.getByRole("button", { name: "Save fail.png to Library" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("That picture is gone.");
+    expect(screen.getByRole("button", { name: "Save fail.png to Library" })).toBeEnabled();
   });
 });

@@ -10,6 +10,7 @@ import {
 const turn = [
   { kind: "user" },
   { kind: "assistant" },
+  { kind: "thought" },
   { kind: "tool", status: "running" },
   { kind: "tool", status: "completed" },
   { kind: "tool", status: "failed" },
@@ -22,19 +23,19 @@ describe("hiddenRows", () => {
   });
 
   it("Hide successful hides only the finished call", () => {
-    expect([...hiddenRows(turn, "hide-successful")]).toEqual([3]);
+    expect([...hiddenRows(turn, "hide-successful")]).toEqual([4]);
   });
 
   it("Hide successful also hides a saved tool-names line", () => {
     expect([...hiddenRows([{ kind: "tools" }], "hide-successful")]).toEqual([0]);
   });
 
-  it("Hide all hides every call and leaves the messages", () => {
-    expect([...hiddenRows(turn, "hide-all")]).toEqual([2, 3, 4]);
+  it("Hide all hides every call and every thought, and leaves the messages", () => {
+    expect([...hiddenRows(turn, "hide-all")]).toEqual([2, 3, 4, 5]);
   });
 
-  it("Zen hides the intermediate message and every call", () => {
-    expect([...hiddenRows(turn, "zen")].sort()).toEqual([1, 2, 3, 4]);
+  it("Zen hides the intermediate message, every thought, and every call", () => {
+    expect([...hiddenRows(turn, "zen")].sort()).toEqual([1, 2, 3, 4, 5]);
   });
 
   it("Zen keeps the last reply before each later prompt", () => {

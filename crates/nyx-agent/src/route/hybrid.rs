@@ -10,6 +10,9 @@
 //!   executor with rule tag [`ESCALATE_RULE`] (`"auto:plan_execute_escalate"`).
 //! - Preserves 0.117 Code sidecar ownership: Chat never takes Code's sidecar.
 
+mod stages;
+pub(crate) mod summary;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

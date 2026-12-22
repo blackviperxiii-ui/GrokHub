@@ -345,12 +345,25 @@ pub async fn side_chat(
         });
         Arc::clone(session)
     };
+    struct SideWorkerGuard<'a> {
+        state: &'a ShellState,
+        id: &'a str,
+    }
+    impl Drop for SideWorkerGuard<'_> {
+        fn drop(&mut self) {
+            crate::drop_worker(self.state, self.id);
+        }
+    }
+    let _worker_guard = SideWorkerGuard {
+        state: &state,
+        id: &side_id,
+    };
     let settings = crate::current(&state);
     let config_dir = state.config_dir.clone();
     let id = side_id.clone();
     // A side answer reads the folder its chat works in.
     let own_folder = crate::own_folder(&state, &conversation_id);
-    let stop = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut route = crate::route(&settings, agent::SessionMode::Btw, &config_dir)?;
         if let Some(dir) = own_folder {
             route.workspace = dir;
@@ -375,9 +388,7 @@ pub async fn side_chat(
         )
     })
     .await
-    .map_err(|e| e.to_string())?;
-    crate::drop_worker(&state, &side_id);
-    stop
+    .map_err(|e| e.to_string())?
 }
 
 /// Runs `question` on a side `session` with a snapshot of the main work:

@@ -274,6 +274,35 @@ fn parse_flavor(folder: &str) -> Option<WowFlavor> {
     WowFlavor::ALL.into_iter().find(|f| f.folder() == folder)
 }
 
+fn check_detected_path(raw: &Path, allowed: &[PathBuf], label: &str) -> Result<PathBuf, String> {
+    let want = std::fs::canonicalize(raw)
+        .map_err(|_| format!("That {label} folder isn't a detected install."))?;
+    allowed
+        .iter()
+        .find(|p| std::fs::canonicalize(p).is_ok_and(|got| got == want))
+        .map(|_| want)
+        .ok_or_else(|| format!("That {label} folder isn't a detected install."))
+}
+
+pub(crate) fn verify_wow_install(raw: &Path) -> Result<PathBuf, String> {
+    let games = bnet::detect();
+    let allowed: Vec<PathBuf> = wow_installs(&games)
+        .into_iter()
+        .map(|g| g.install.clone())
+        .collect();
+    check_detected_path(raw, &allowed, "WoW")
+}
+
+pub(crate) fn verify_eso_dir(raw: &Path) -> Result<PathBuf, String> {
+    let allowed = eso::find_server_dirs(nyx_core::steam::detect_root().as_deref());
+    check_detected_path(raw, &allowed, "ESO")
+}
+
+pub(crate) fn verify_factorio_dir(raw: &Path) -> Result<PathBuf, String> {
+    let allowed: Vec<PathBuf> = fmod::this_user_dir().into_iter().collect();
+    check_detected_path(raw, &allowed, "Factorio")
+}
+
 /// Install, update, remove, or install-all for a WoW flavor.
 pub fn wow_addon_action(
     install: &Path,

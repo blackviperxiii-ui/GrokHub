@@ -12,8 +12,13 @@
 //! session file and `models/route_bandit.json`.
 //!
 //! A reaction on an answer also teaches tone: [`tone_signals`] turns it into
-//! learn-engine signals on the answer's shape tags (short, code, ...), once
-//! per emoji and message. [`lora_candidates`] lists strongly liked and
+//! learn-engine signals on the answer's reply-shape tags, once per emoji and
+//! message: its length (`terse`, `balanced`, `detailed`), structure
+//! (`bullets`, `prose`, `code`, `tables`) and style (`direct`, `warm`,
+//! `playful`, `asked_clarifying_q`, `proactive_next_step`), as
+//! [`nyx_core::chat_meta::tone_features`] reads them.
+//! [`crate::behavior_prompt`] turns the beliefs back into the next chat's
+//! learned-style cues. [`lora_candidates`] lists strongly liked and
 //! disliked answers by id for a future local LoRA; nothing calls it yet.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -511,14 +516,14 @@ mod tests {
         use nyx_core::learn::Kind::{Corrected, Disliked, Liked};
         let (dir, _cfg) = setup("react-tone");
         served("shell-tone", &["m-1", "m-2"]);
-        let tags: &[&str] = &["short", "code"];
+        let tags: &[&str] = &["terse", "code"];
         let fire = entry("m-1", "🔥", 3, T0);
         let info = load_session("shell-tone").unwrap();
         assert_eq!(
             tone(&tone_signals(&info, &fire, false, Some(tags))),
             [
-                (Liked, "tone:short"),
-                (Liked, "tone:short"),
+                (Liked, "tone:terse"),
+                (Liked, "tone:terse"),
                 (Liked, "tone:code"),
                 (Liked, "tone:code"),
             ]
@@ -547,7 +552,7 @@ mod tests {
                 &info,
                 &entry("m-2", "😂", 1, T0),
                 false,
-                Some(&["long"])
+                Some(&["detailed"])
             )),
             [(Liked, "tone:fun")]
         );
@@ -557,9 +562,9 @@ mod tests {
                 &info,
                 &entry("m-2", REPLY_SIGNAL, -2, T0),
                 false,
-                Some(&["long"])
+                Some(&["detailed"])
             )),
-            [(Disliked, "tone:long")]
+            [(Disliked, "tone:detailed")]
         );
     }
 

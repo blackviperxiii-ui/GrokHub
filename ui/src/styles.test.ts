@@ -48,6 +48,23 @@ describe("styles.css chat cards", () => {
     expect(CSS).not.toContain("::view-transition");
   });
 
+  it("a thought row stays muted internal text, never a chat bubble", () => {
+    const thought = rule(CSS, ".thought {\n  display: grid;");
+    expect(thought).toContain("color: var(--muted);");
+    expect(thought).toContain("font-size: var(--font-caption);");
+    expect(thought).toContain("background: none;");
+    expect(thought).toContain("box-shadow: none;");
+    expect(thought).toContain("border-radius: 0;");
+    expect(thought).not.toContain("background: var(--panel)");
+    expect(thought).not.toContain("border-radius: var(--radius-lg);");
+    expect(thought).not.toContain("box-shadow: var(--elev-1);");
+    const folded = rule(CSS, ".thought.minimized {");
+    expect(folded).toContain("border-left: none;");
+    expect(rule(CSS, ".thought-body,\n.thought-body * {")).toContain("color: var(--muted);");
+    expect(CSS).not.toMatch(/\.thought \{[^}]*border-left-color: color-mix\(in srgb, var\(--red-dim\)/);
+    expect(CSS).not.toMatch(/\.thought:hover \{[^}]*border-left-color: var\(--red\);/);
+  });
+
   it("turns motion off for reduced motion", () => {
     const reduced = mediaBlocks(CSS, "(prefers-reduced-motion: reduce)").find((b) =>
       b.includes("animation-duration: 0.01ms !important"),
@@ -179,6 +196,7 @@ describe("styles.css views rail and top bar", () => {
     expect(rule(dock, ".chat-side {")).toContain("width: 180px;");
     const side = mediaBlocks(CSS, `(min-width: ${SIDE_MIN_WIDTH}px)`).find((b) => b.includes(".chat-side {")) ?? "";
     expect(rule(side, ".chat-side {")).toContain("width: 320px;");
+    expect(CSS).not.toMatch(/\.chat-side:empty\s*\{[^}]*display:\s*none/);
   });
 
   it("opens Objectives beside chat's columns at the same widths, hidden below them", () => {

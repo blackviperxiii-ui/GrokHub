@@ -128,7 +128,7 @@ pub struct Signal {
     pub kind: Kind,
     #[serde(rename = "s")]
     pub subject: Subject,
-    /// 1 unless the kind is [`Kind::Measured`].
+    /// Measured number, or a Pulse trait vote weight. Other votes use 1.
     #[serde(rename = "v", default = "one", skip_serializing_if = "is_one")]
     pub value: f32,
 }

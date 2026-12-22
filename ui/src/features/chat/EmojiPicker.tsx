@@ -117,31 +117,49 @@ export function FullEmojiPicker({
   );
 }
 
+export const REGEN_DIRECTIONS = [
+  { id: "shorter", label: "Shorter" },
+  { id: "more_direct", label: "More direct" },
+  { id: "deeper", label: "Deeper" },
+  { id: "different_angle", label: "Different angle" },
+] as const;
+
+export type RegenDirectionId = (typeof REGEN_DIRECTIONS)[number]["id"];
+
 export function MessageActionBar({
   activeEmojis,
   onReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
 }: {
   activeEmojis: string[];
   onReply: () => void;
   onToggleReaction: (emoji: string) => void;
+  onCopy?: () => void;
+  onRegenerate?: (direction?: RegenDirectionId) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [regenOpen, setRegenOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!pickerOpen) return;
+    if (!pickerOpen && !regenOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
         setPickerOpen(false);
+        setRegenOpen(false);
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [pickerOpen]);
+  }, [pickerOpen, regenOpen]);
 
   return (
-    <div ref={rootRef} className={`msg-actions${pickerOpen ? " picker-open" : ""}`}>
+    <div
+      ref={rootRef}
+      className={`msg-actions${pickerOpen || regenOpen ? " picker-open" : ""}`}
+    >
       <button
         type="button"
         className="msg-action-btn msg-reply-btn"
@@ -152,6 +170,61 @@ export function MessageActionBar({
         <Reply size={14} strokeWidth={1.8} aria-hidden />
         Reply
       </button>
+      {onCopy && (
+        <button
+          type="button"
+          className="msg-action-btn"
+          aria-label="Copy reply"
+          title="Copy"
+          onClick={onCopy}
+        >
+          Copy
+        </button>
+      )}
+      {onRegenerate && (
+        <div className="msg-regen" role="group" aria-label="Regenerate">
+          <button
+            type="button"
+            className="msg-action-btn"
+            aria-label="Regenerate reply"
+            title="Regenerate"
+            aria-expanded={regenOpen}
+            onClick={() => {
+              setRegenOpen((open) => !open);
+              setPickerOpen(false);
+            }}
+          >
+            Regenerate
+          </button>
+          {regenOpen && (
+            <div className="msg-regen-chips" role="listbox" aria-label="Regenerate direction">
+              <button
+                type="button"
+                className="chip"
+                onClick={() => {
+                  onRegenerate();
+                  setRegenOpen(false);
+                }}
+              >
+                Try again
+              </button>
+              {REGEN_DIRECTIONS.map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  className="chip"
+                  onClick={() => {
+                    onRegenerate(chip.id);
+                    setRegenOpen(false);
+                  }}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="msg-quick-emojis" role="group" aria-label="Quick reactions">
         {QUICK_REACTIONS.map((emoji) => {
           const active = activeEmojis.includes(emoji);
@@ -174,7 +247,10 @@ export function MessageActionBar({
           aria-label="More emojis"
           aria-expanded={pickerOpen}
           title="More emojis"
-          onClick={() => setPickerOpen((open) => !open)}
+          onClick={() => {
+            setPickerOpen((open) => !open);
+            setRegenOpen(false);
+          }}
         >
           <Plus size={14} strokeWidth={1.8} aria-hidden />
         </button>

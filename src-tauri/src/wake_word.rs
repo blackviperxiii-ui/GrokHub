@@ -233,12 +233,21 @@ fn load_unlocked(config_dir: &Path) -> Result<WakeConfig, String> {
     serde_json::from_str(&raw).map_err(|e| format!("{FILE}: {e}"))
 }
 
+static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn save(config_dir: &Path, cfg: &WakeConfig) -> Result<(), String> {
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.shell-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{FILE}.shell-{}-{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, raw).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    std::fs::rename(&tmp, path(config_dir)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 fn with_listener<F, T>(config_dir: &Path, f: F) -> Result<T, String>
@@ -274,7 +283,7 @@ pub fn load(config_dir: &Path) -> Result<Page, String> {
 }
 
 pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
-    with_listener(config_dir, |listen| {
+    let (page, should_run) = with_listener(config_dir, |listen| {
         listen.config = load_unlocked(config_dir)?;
         match act {
             Act::SetMicConsent { on } => set_mic_consent(&mut listen.config, on),
@@ -321,10 +330,17 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
             vad_gate().clear_audio();
         }
         save(config_dir, &listen.config)?;
-        #[cfg(not(test))]
-        sync_capture_loop(config_dir, listen);
-        Ok(page_of(listen))
-    })
+        let should_run =
+            listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off;
+        Ok((page_of(listen), should_run))
+    })?;
+    // Sync the background capture thread only after releasing STORE and LISTENER,
+    // avoiding an AB-BA deadlock when the capture thread calls push_pcm_16k().
+    #[cfg(not(test))]
+    set_capture_loop(config_dir, should_run);
+    #[cfg(test)]
+    let _ = should_run;
+    Ok(page)
 }
 
 /// Feed one **on-device** transcript. Callers must not pass cloud STT text.
@@ -553,9 +569,7 @@ pub fn push_pcm_resampled(
 }
 
 #[cfg(not(test))]
-fn sync_capture_loop(config_dir: &Path, listen: &WakeListener) {
-    let should_run =
-        listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off;
+fn set_capture_loop(config_dir: &Path, should_run: bool) {
     if should_run {
         start_capture_loop(config_dir.to_path_buf());
     } else {

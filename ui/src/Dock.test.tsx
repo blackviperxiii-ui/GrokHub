@@ -260,4 +260,30 @@ describe("Dock", () => {
     expect(resized.panes[0].share).toBeGreaterThan(600);
     expect(resized.panes[1].share).toBeLessThan(400);
   });
+
+  it("clamps pointer resize proportionally on panes smaller than 100 share units", () => {
+    const onLayout = vi.fn();
+    const narrow: DockLayout = {
+      focused: 0,
+      panes: [
+        { id: "a", tabs: ["pulse"], active: 0, share: 50 },
+        { id: "b", tabs: ["chat"], active: 0, share: 50 },
+        { id: "c", tabs: ["skills"], active: 0, share: 900 },
+      ],
+    };
+    const { container } = render(
+      <Dock layout={narrow} onLayout={onLayout} onFocusPage={vi.fn()} renderPage={(p) => <div>{p}</div>} />,
+    );
+    const row = container.querySelector(".dock") as HTMLElement;
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ width: 1000, height: 600, top: 0, left: 0, right: 1000, bottom: 600, x: 0, y: 0, toJSON: () => {} });
+    const divider = screen.getAllByRole("separator", { name: "Resize panes" })[0];
+    fireEvent.pointerDown(divider, { clientX: 100 });
+    fireEvent.pointerMove(window, { clientX: 120 });
+    fireEvent.pointerUp(window);
+    expect(onLayout).toHaveBeenCalledTimes(1);
+    const next = onLayout.mock.calls[0][0] as DockLayout;
+    expect(next.panes[0].share).toBeGreaterThan(0);
+    expect(next.panes[1].share).toBeGreaterThan(0);
+    expect(next.panes[0].share + next.panes[1].share).toBe(100);
+  });
 });

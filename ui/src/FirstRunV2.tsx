@@ -134,7 +134,7 @@ export function FirstRunV2({
   useEffect(() => {
     if (shown) box.current?.focus();
   }, [shown, progress.step]);
-  useModalFocus(box, shown);
+  useModalFocus(box, shown, undefined, () => takeProgress(finishFirstRunV2(true)));
 
   // Load step data when that step is current.
   useEffect(() => {

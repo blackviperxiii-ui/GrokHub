@@ -3,7 +3,9 @@ import {
   addCatalogConnector,
   addConnectorConfig,
   connectorCatalog,
+  signInConnector,
   type CatalogRow,
+  type ConnectorRow,
   type ConnectorsChanged,
 } from "./api";
 import { ConnectorKey } from "./ConnectorKey";
@@ -31,12 +33,21 @@ export function authLine(row: CatalogRow): string {
   }
 }
 
+/** An added connector that still waits on its browser sign-in. */
+function waitsOnSignIn(live: ConnectorRow | undefined): boolean {
+  return live !== undefined && live.browserSignIn && live.needsSignIn && live.enabled;
+}
+
 /** The Add sheet: the catalog with search, a key field for key connectors,
- * and Paste config. Every change hands the new rows to `onChanged`. */
+ * a Sign in button for added browser sign-in connectors, and Paste config.
+ * Every change hands the new rows to `onChanged`; `installed` is the
+ * parent's current rows. */
 export function ConnectorAdd({
+  installed,
   onChanged,
   onClose,
 }: {
+  installed: ConnectorRow[] | null;
   onChanged: (changed: ConnectorsChanged) => void;
   onClose: () => void;
 }) {
@@ -47,10 +58,11 @@ export function ConnectorAdd({
   const [busy, setBusy] = useState<string | null>(null);
   const [picking, setPicking] = useState<CatalogRow | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
-  const { note, ok, fail } = useNote();
+  const { note, ok, fail, clear } = useNote();
 
   async function load(refresh: boolean) {
-    if (refresh) setBusy("refresh");
+    clear();
+    setBusy(refresh ? "refresh" : "load");
     try {
       const view = await connectorCatalog(refresh);
       setRows(Array.isArray(view?.rows) ? view.rows : []);
@@ -58,7 +70,7 @@ export function ConnectorAdd({
     } catch (err) {
       fail(err);
     } finally {
-      if (refresh) setBusy(null);
+      setBusy(null);
     }
   }
 
@@ -100,6 +112,20 @@ export function ConnectorAdd({
     }
   }
 
+  async function signIn(name: string) {
+    setBusy(name);
+    try {
+      const changed = await signInConnector(name);
+      applied(changed);
+      const mine = changed.rows.find((r) => r.name === name);
+      if (mine?.status === "error") fail(mine.error || changed.status);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   function openPicker(row: CatalogRow) {
     const next: Record<string, boolean> = {};
     for (const tool of row.tools) next[tool] = true;
@@ -114,8 +140,9 @@ export function ConnectorAdd({
       row.tools.length === 0
         ? null
         : row.tools.filter((tool) => picked[tool]);
-    setPicking(null);
-    await run(row.id, () => addCatalogConnector(row.id, include));
+    if (await run(row.id, () => addCatalogConnector(row.id, include))) {
+      setPicking(null);
+    }
   }
 
   const needle = query.trim().toLowerCase();
@@ -172,7 +199,7 @@ export function ConnectorAdd({
             Paste config
           </button>
         </div>
-        <button type="button" className="quiet" onClick={onClose}>
+        <button type="button" className="quiet" disabled={busy !== null} onClick={onClose}>
           Close
         </button>
       </div>
@@ -239,7 +266,17 @@ export function ConnectorAdd({
               {busy === "refresh" ? "Refreshing…" : "Refresh"}
             </button>
           </div>
-          {rows === null && <p className="empty">Loading the catalog…</p>}
+          {rows === null && !note && <p className="empty">Loading the catalog…</p>}
+          {rows === null && note && (
+            <button
+              type="button"
+              className="quiet"
+              disabled={busy !== null}
+              onClick={() => void load(false)}
+            >
+              Try again
+            </button>
+          )}
           <ul className="rows catalog">
             {shown.map((row) => (
               <li key={row.id} className="card connector" aria-label={row.name}>
@@ -259,6 +296,17 @@ export function ConnectorAdd({
                       onClick={() => openPicker(row)}
                     >
                       {busy === row.id ? "Adding…" : "Add"}
+                    </button>
+                  </div>
+                )}
+                {row.installed && waitsOnSignIn(installed?.find((r) => r.name === row.id)) && (
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void signIn(row.id)}
+                    >
+                      {busy === row.id ? "Waiting for the browser…" : "Sign in"}
                     </button>
                   </div>
                 )}

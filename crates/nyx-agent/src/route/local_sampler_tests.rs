@@ -124,7 +124,7 @@ mod game_reload {
     use crate::route::local_sidecar::{note_local_use, SidecarHolder};
     use nyx_core::local_setup;
 
-    const GRANITE: &str = "ibm-granite4.2-3b-heretic-q4_k_m";
+    const LIGHT: &str = "gemma-4-e2b-it-abliterated-q4_k";
     const BASE_MS: u64 = 1_000_000_000;
 
     struct ReloadTestGuard {
@@ -158,7 +158,7 @@ mod game_reload {
         let dir = crate::harness::test_dir(name);
         let models = dir.join("models");
         std::fs::create_dir_all(&models).unwrap();
-        let m = local_setup::model_by_id(GRANITE).unwrap();
+        let m = local_setup::model_by_id(LIGHT).unwrap();
         std::fs::write(nyx_core::model_download::final_path(&models, m), b"x").unwrap();
         dir
     }

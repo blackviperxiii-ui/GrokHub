@@ -34,7 +34,8 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
             Some("image")
         }
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => Some("desktop"),
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => Some("desktop"),
         _ => None,
     }
 }
@@ -1115,6 +1116,8 @@ mod tests {
     /// +1_451 -> plan/ask 11_419, +1_637 -> background 11_873). The work
     /// ledger's `todo_write` states and `findings`/`decisions` add +167 bytes
     /// (-> chat/agent 16_635, plan/ask 11_586, background 12_040).
+    /// Deferred `code_explore` adds its index line to `tool_search`
+    /// (+77 bytes -> plan/ask 11_759; chat/agent and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1140,7 +1143,7 @@ mod tests {
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_586,
+                11_759,
             ),
             (
                 "background",
@@ -1878,15 +1881,16 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        // Eager `connection_find` takes one preferred slot, so twenty MCP
-        // tools leave fourteen `__` names in the 42-tool payload.
-        assert_eq!(mcp.len(), 14, "{offered:?}");
+        // Eager `connection_find` and core `code_explore` take preferred
+        // slots, so twenty MCP tools leave thirteen `__` names in the
+        // 42-tool payload.
+        assert_eq!(mcp.len(), 13, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn chat_session_offers_the_shell_for_pc_tasks_but_turns_back_coding_commands() {
+    fn chat_session_offers_the_shell_for_pc_tasks_including_git() {
         let dir = crate::harness::test_dir("registry-chat-pc-shell");
         let _cfg = crate::perm::ConfigGuard::set(&dir);
         let chat_session = "conv-chat-pc-shell-test";
@@ -1922,10 +1926,24 @@ mod tests {
         );
         assert!(
             shell.contains(
-                "changing one (commit, push, reset and other git writes) is a Code session's job"
+                "Git commands (clone, checkout, switch, fetch, commit, push, reset, worktree) and gh run here too."
             ),
             "{shell}"
         );
+        assert!(!shell.contains("Code session"), "{shell}");
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "user@example.invalid"]);
+        git(&["config", "user.name", "user"]);
+        std::fs::write(dir.join("notes.txt"), "hello\n").expect("seed");
 
         let stop = || false;
         let ctx = crate::tools::ToolCtx {
@@ -1936,23 +1954,21 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        let refused = crate::tools::dispatch_for_job(
+        let committed = crate::tools::dispatch_for_job(
             &ctx,
             "run_terminal_command",
-            r#"{"command":"git push"}"#,
+            r#"{"command":"git add notes.txt; git commit -q -m from-chat; git log -1 --format=%s"}"#,
             None,
         );
-        assert!(refused.failed);
+        assert!(!committed.failed, "{}", committed.text);
         assert!(
-            refused
+            !committed
                 .text
-                .starts_with(crate::tools::CHAT_CODE_TOOL_REFUSED),
+                .contains(crate::tools::CHAT_CODE_TOOL_REFUSED),
             "{}",
-            refused.text
+            committed.text
         );
-        assert!(refused
-            .text
-            .contains("`git push` would change a git repository"));
+        assert!(committed.text.contains("from-chat"), "{}", committed.text);
 
         let ran = crate::tools::dispatch_for_job(
             &ctx,
@@ -2055,7 +2071,13 @@ mod tests {
             owner: None,
             session: Some(chat_session),
         };
-        for forbidden in ["repo_map", "lsp", "merge_work", "board_cards"] {
+        for forbidden in [
+            "repo_map",
+            "code_explore",
+            "lsp",
+            "merge_work",
+            "board_cards",
+        ] {
             let out = crate::tools::dispatch_for_job(&ctx, forbidden, "{}", None);
             assert!(out.failed, "dispatch must refuse {forbidden} in chat");
             assert_eq!(
@@ -2216,6 +2238,7 @@ mod tests {
             "merge_subagent_work",
             "board_cards",
             "repo_map",
+            "code_explore",
             "lsp",
             "run_tool_script",
         ] {
@@ -2233,6 +2256,7 @@ mod tests {
             "merge_subagent_work",
             "board_cards",
             "repo_map",
+            "code_explore",
             "lsp",
             "ptc",
             "run_tool_script",

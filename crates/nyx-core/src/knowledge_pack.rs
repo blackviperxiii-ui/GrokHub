@@ -185,8 +185,46 @@ fn is_fts5_shadow_table(name: &str, fts_tables: &[String]) -> bool {
     })
 }
 
+fn strip_sql_comments(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = sql[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
 fn extract_virtual_table_module(sql: &str) -> Option<String> {
-    let collapsed: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = strip_sql_comments(sql)?;
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = collapsed.to_ascii_lowercase();
     if !lower.starts_with("create virtual table ") {
         return None;
@@ -881,5 +919,17 @@ mod tests {
 
         assert!(rollback_knowledge_pack(&cfg, "rust-core").is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_virtual_table_module_strips_sql_comments() {
+        assert_eq!(
+            extract_virtual_table_module("CREATE /*x*/ VIRTUAL TABLE t USING /*y*/ custom_mod(a)"),
+            Some("custom_mod".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module("CREATE VIRTUAL TABLE t -- hi\nUSING evil_ext(a)"),
+            Some("evil_ext".into())
+        );
     }
 }

@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::{
     code, code_activity, code_keep, code_range, code_runs, code_ship, current, fleet, lead,
     off_main, projects, settings, ship_gate, turns, vstack_sync, workspace, workspace_of,
-    ShellSettings, ShellState,
+    ShellState,
 };
 
 /// Code tab: the project list and which project is open.
@@ -38,12 +38,13 @@ fn open_code_project(state: &ShellState, folder: &str) -> Result<projects::CodeP
         projects::Op::Bind(folder.to_string()),
     )?;
     let path = done.workspace.unwrap_or_else(|| bound.clone());
-    let next = ShellSettings {
-        workspace: path.clone(),
-        ..current(state)
-    };
-    settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    {
+        let mut settings_guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = settings_guard.clone();
+        next.workspace = path.clone();
+        settings::save(&state.config_dir, &next)?;
+        *settings_guard = next;
+    }
     // Local open: pick up origin URL and preferred branch; never check out.
     // Do not overwrite a user branch override (`force: false`).
     let linked = nyx_code::link::inspect_local(Path::new(&path), None);
@@ -446,7 +447,7 @@ pub(crate) async fn code_test_plan(
     command: Option<String>,
     conversation_id: Option<String>,
 ) -> Result<code_runs::Plan, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || code_runs::plan(&config, &dir, command.as_deref())).await?
 }
@@ -461,7 +462,7 @@ pub(crate) async fn code_test_run(
     command: String,
     conversation_id: Option<String>,
 ) -> Result<code_runs::RunResult, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || {
         let result = code_runs::run(&config, &dir, &command, |chunk| {
@@ -508,7 +509,7 @@ pub(crate) async fn code_ship_plan(
     action: code_ship::Action,
     conversation_id: Option<String>,
 ) -> Result<code_ship::Plan, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || match conversation_id {
@@ -529,7 +530,7 @@ pub(crate) async fn code_ship_run(
     command: Option<String>,
     conversation_id: Option<String>,
 ) -> Result<code_ship::Shipped, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || match conversation_id {
@@ -547,7 +548,7 @@ pub(crate) async fn code_new_branch(
     name: String,
     conversation_id: Option<String>,
 ) -> Result<String, String> {
-    let dir = workspace_of(&state, conversation_id.as_deref());
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || code_ship::new_branch(&config, &dir, &cfg, &name)).await?
@@ -577,12 +578,11 @@ pub(crate) fn save_code_ship(
     ship: code_ship::CodeShip,
 ) -> Result<code_ship::CodeShip, String> {
     let ship = code_ship::checked(ship)?;
-    let next = ShellSettings {
-        code_ship: ship.clone(),
-        ..current(&state)
-    };
+    let mut settings_guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = settings_guard.clone();
+    next.code_ship = ship.clone();
     settings::save(&state.config_dir, &next)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    *settings_guard = next;
     Ok(ship)
 }
 

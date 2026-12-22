@@ -1,17 +1,13 @@
 //! Nyx in the shell window: which of her pictures the chat's face and dock
-//! show for the voice in use and what the chat is doing. The pictures are
-//! the cabin's (`nyx_core::companion::wardrobe`), bundled with the UI;
-//! this only names them. Explicit art comes back only while Settings →
-//! Personality → Adults-only personalities is on.
+//! show for what the chat is doing. The pictures are the cabin's
+//! (`nyx_core::companion::wardrobe`), bundled with the UI; this only names
+//! them. Explicit art comes back only while Settings → Personality →
+//! Adults-only personalities is on.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use nyx_core::companion::{wardrobe, Mood};
-use nyx_core::personality as presets;
 use serde::Serialize;
-
-use crate::personality;
 
 /// One set of poses, each a path from the repo root
 /// (`brand/nyx/actions/coding/2.jpg`). `set` names the set, so the UI moves
@@ -42,16 +38,9 @@ pub fn activity(mood: Option<Mood>, tool: Option<&str>) -> Mood {
     }
 }
 
-/// The set for the stored voice doing `activity`. An explicit voice wears
-/// its outfit only with `explicit_on`; with it off the voice reads as the
-/// default one, so Nyx shows in her own mood. None for a voice with no art.
-pub fn look(config_dir: &Path, stored: &str, explicit_on: bool, activity: Mood) -> Option<NyxLook> {
-    let voice = presets::gated(
-        presets::lookup(&personality::dir(config_dir), personality::shown_id(stored)),
-        explicit_on,
-    );
-    let mood = wardrobe::voice_outfit(&voice.id, voice.explicit, explicit_on).unwrap_or(activity);
-    wardrobe::dock_look(&voice.id, mood, explicit_on).map(|l| NyxLook {
+/// Nyx's set for `activity`. None for explicit art with `explicit_on` off.
+pub fn look(explicit_on: bool, activity: Mood) -> Option<NyxLook> {
+    wardrobe::dock_look(activity, explicit_on).map(|l| NyxLook {
         set: l.set.to_string(),
         poses: l.poses.iter().map(|p| p.to_string()).collect(),
         explicit: l.explicit,
@@ -59,35 +48,20 @@ pub fn look(config_dir: &Path, stored: &str, explicit_on: bool, activity: Mood) 
     })
 }
 
-/// Settings → Personality's picture for each of `ids` that has one.
-pub fn tiles(ids: &[String], explicit_on: bool) -> HashMap<String, String> {
+/// Settings → Personality's picture for Nyx, when `ids` asks for her.
+pub fn tiles(ids: &[String]) -> HashMap<String, String> {
     ids.iter()
-        .filter_map(|id| {
-            wardrobe::thumbnail(id, explicit_on).map(|path| (id.clone(), path.to_string()))
-        })
+        .filter(|id| *id == nyx_core::personality::DEFAULT_ID)
+        .map(|id| (id.clone(), wardrobe::thumbnail().to_string()))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "grokhub-shell-nyx-{name}-{}-{}",
-            std::process::id(),
-            nyx_core::now_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
 
     fn is_explicit_art(path: &str) -> bool {
-        path == "brand/nyx-viper.jpg"
-            || path == "brand/nyx-raunchy.jpg"
-            || path.starts_with("brand/nyx/defaults/viper/")
-            || path.starts_with("brand/nyx/defaults/whore/")
+        path == "brand/nyx-viper.jpg" || path == "brand/nyx-raunchy.jpg"
     }
 
     #[test]
@@ -109,72 +83,42 @@ mod tests {
     }
 
     #[test]
-    fn nyx_follows_the_chat_and_outfit_voices_keep_their_outfit() {
-        let dir = temp_dir("follow");
-        let nyx = look(&dir, "", false, Mood::Working).expect("Nyx has art");
+    fn nyx_follows_the_chat() {
+        let nyx = look(false, Mood::Working).expect("Nyx has art");
         assert_eq!(nyx.set, "working");
         assert_eq!(nyx.poses.len(), 10);
         assert_eq!(nyx.poses[0], "brand/nyx-working.jpg");
         assert!(!nyx.explicit);
         assert_eq!(nyx.mood, Mood::Working);
         assert_eq!(
-            look(&dir, "nyx", false, Mood::Thinking).map(|l| l.set),
+            look(false, Mood::Thinking).map(|l| l.set),
             Some("thinking".to_string())
         );
-        let pirate = look(&dir, "pirate", false, Mood::Reading).expect("pirate art");
-        assert_eq!(pirate.set, "pirate");
-        assert_eq!(pirate.poses[0], "brand/nyx/defaults/pirate/1.jpg");
-        // A voice whose file is gone speaks as Nyx, so Nyx shows.
-        assert_eq!(
-            look(&dir, "no-such-voice", true, Mood::Working).map(|l| l.set),
-            Some("working".to_string())
-        );
-        // A voice of the person's own has no art.
-        let copy = personality::duplicate(&dir, "pirate").expect("copy");
-        assert_eq!(copy, "pirate-copy");
-        assert_eq!(look(&dir, &copy, true, Mood::Working), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn nyx_look_hides_explicit_art_with_adults_only_off() {
-        let dir = temp_dir("gate");
-        for voice in ["whore", "viper"] {
-            for mood in Mood::ALL.map(|m| activity(Some(m), None)) {
-                let shown = look(&dir, voice, false, mood).expect("Nyx shows instead");
-                assert!(!shown.explicit, "{voice} {mood:?}");
+        for mood in Mood::ALL {
+            if let Some(shown) = look(false, mood) {
+                assert!(!shown.explicit, "{mood:?}");
                 for path in &shown.poses {
-                    assert!(!is_explicit_art(path), "{voice} shows {path}");
+                    assert!(!is_explicit_art(path), "{mood:?} shows {path}");
                 }
             }
+            assert!(
+                look(false, activity(Some(mood), None)).is_some(),
+                "{mood:?}"
+            );
         }
-        assert_eq!(
-            look(&dir, "whore", false, Mood::HangingOut).map(|l| l.set),
-            Some("hanging-out".to_string())
-        );
-        // With the gate on, the outfit holds whatever the chat does.
-        let on = look(&dir, "whore", true, Mood::Working).expect("explicit art");
-        assert_eq!(on.set, "raunchy");
-        assert!(on.explicit);
-        assert_eq!(on.mood, Mood::Working, "the activity under the outfit");
-        assert_eq!(
-            look(&dir, "viper", true, Mood::Reading).map(|l| l.set),
-            Some("viper".to_string())
-        );
     }
 
     #[test]
-    fn tiles_name_each_voices_picture_and_skip_explicit_ones_with_the_gate_off() {
-        let ids: Vec<String> = ["nyx", "pirate", "whore", "viper", "pirate-copy"]
+    fn tiles_name_nyx_alone() {
+        let ids: Vec<String> = ["nyx", "pirate", "whore", "pirate-copy"]
             .map(String::from)
             .to_vec();
-        let off = tiles(&ids, false);
-        assert_eq!(off.len(), 2);
-        assert_eq!(off["nyx"], "brand/nyx-hanging-out.jpg");
-        assert_eq!(off["pirate"], "brand/nyx/defaults/pirate/1.jpg");
-        let on = tiles(&ids, true);
-        assert_eq!(on.len(), 4);
-        assert_eq!(on["whore"], "brand/nyx/defaults/whore/1.jpg");
-        assert_eq!(on["viper"], "brand/nyx-viper.jpg");
+        let tiles = tiles(&ids);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles["nyx"], "brand/nyx-hanging-out.jpg");
     }
 }

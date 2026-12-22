@@ -543,26 +543,32 @@ fn reactions_become_tone_signals_for_the_answers_shape() {
             .collect()
     };
     let tone = |kind: Kind, id: &str| (kind, format!("tone:{id}"));
-    let short_code = tone_features("Run this:\n```sh\nls\n```");
+    let terse_code = tone_features("Run this:\n```sh\nls\n```");
     let react = |emoji: &str| {
         let (sentiment, rating) = sentiment_of(emoji);
-        sources::reaction(&short_code, sentiment, f64::from(rating.abs()), T0)
+        sources::reaction(&terse_code, sentiment, f64::from(rating.abs()), T0)
     };
     // 🔥 is strong: each tag twice.
     assert_eq!(
         subjects(&react("🔥")),
         vec![
-            tone(Kind::Liked, "short"),
-            tone(Kind::Liked, "short"),
+            tone(Kind::Liked, "terse"),
+            tone(Kind::Liked, "terse"),
             tone(Kind::Liked, "code"),
             tone(Kind::Liked, "code"),
+            tone(Kind::Liked, "direct"),
+            tone(Kind::Liked, "direct"),
         ]
     );
     assert_eq!(
         subjects(&react("👍")),
-        vec![tone(Kind::Liked, "short"), tone(Kind::Liked, "code")]
+        vec![
+            tone(Kind::Liked, "terse"),
+            tone(Kind::Liked, "code"),
+            tone(Kind::Liked, "direct"),
+        ]
     );
-    assert_eq!(subjects(&react("👎")).len(), 4);
+    assert_eq!(subjects(&react("👎")).len(), 6);
     assert!(react("👎").iter().all(|s| s.kind == Kind::Disliked));
     assert_eq!(
         subjects(&react("🤔")),
@@ -572,8 +578,13 @@ fn reactions_become_tone_signals_for_the_answers_shape() {
     assert!(react("🦄").is_empty());
     // A quoted correction (-2 at half weight) is a single dislike per tag.
     assert_eq!(
-        subjects(&sources::reaction(&["long"], Sentiment::Negative, 1.0, T0)),
-        vec![tone(Kind::Disliked, "long")]
+        subjects(&sources::reaction(
+            &["detailed"],
+            Sentiment::Negative,
+            1.0,
+            T0
+        )),
+        vec![tone(Kind::Disliked, "detailed")]
     );
     // A tag that isn't an id never becomes a subject.
     assert!(sources::reaction(&["two words"], Sentiment::Positive, 1.0, T0).is_empty());

@@ -99,13 +99,13 @@ pub fn parse_skill_install_url(url: &str) -> Result<String, String> {
 }
 
 fn decode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => {
-                out.push(' ');
+                out.push(b' ');
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
@@ -118,20 +118,20 @@ fn decode_query(s: &str) -> String {
                     }
                 };
                 if let (Some(a), Some(b)) = (h(bytes[i + 1]), h(bytes[i + 2])) {
-                    out.push((a << 4 | b) as char);
+                    out.push(a << 4 | b);
                     i += 3;
                 } else {
-                    out.push('%');
+                    out.push(b'%');
                     i += 1;
                 }
             }
             c => {
-                out.push(c as char);
+                out.push(c);
                 i += 1;
             }
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Resolve a source-qualified identifier into an install target.
@@ -147,9 +147,7 @@ pub fn resolve_skill_install_identifier(
     match source.as_str() {
         "clawhub" => {
             let slug = rest.trim().trim_matches('/');
-            if slug.is_empty() || slug.contains('/') {
-                return Err("clawhub identifier must be clawhub/<slug>".into());
-            }
+            validate_hub_path(slug, 1, "clawhub identifier must be clawhub/<slug>")?;
             Ok(SkillInstallTarget::Hub(HubHit {
                 source: HubSource::ClawHub,
                 id: slug.to_string(),
@@ -446,5 +444,23 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn clawhub_rejects_bad_slugs_and_decode_query_preserves_utf8() {
+        let root = Path::new("/tmp/unused-config");
+        for bad in [
+            "clawhub/..",
+            "clawhub/.",
+            "clawhub/foo\\bar",
+            "clawhub/foo?x=1",
+            "clawhub/foo#bar",
+        ] {
+            assert!(
+                resolve_skill_install_identifier(root, bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(decode_query("caf%C3%A9+skill"), "café skill");
     }
 }

@@ -240,6 +240,29 @@ describe("polling and errors", () => {
     render(<Routines />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/^routines folder unreadable$/);
   });
+
+  it("submits the snapshotted hash and details when a poll updates the routine during Allow confirmation", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    api.listRoutines
+      .mockResolvedValueOnce([row({ hash: "hash-v1", changeDetails: ['say: run_terminal_command {"command":"echo v1"}'] })])
+      .mockResolvedValueOnce([row({ hash: "hash-v2", changeDetails: ['say: run_terminal_command {"command":"echo v2"}'] })]);
+    api.allowRoutine.mockResolvedValue([row({ consent: "allowed", hash: "hash-v1" })]);
+    const user = userEvent.setup();
+    render(<Routines />);
+    const card = within(await screen.findByRole("listitem", { name: "greet" }));
+    await user.click(card.getByRole("button", { name: "Allow changes…" }));
+    expect(card.getByText('say: run_terminal_command {"command":"echo v1"}')).toBeInTheDocument();
+
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(api.listRoutines).toHaveBeenCalledTimes(2);
+    expect(card.getByText('say: run_terminal_command {"command":"echo v1"}')).toBeInTheDocument();
+    expect(card.queryByText('say: run_terminal_command {"command":"echo v2"}')).toBeNull();
+
+    await user.click(
+      within(card.getByRole("group", { name: "Allow greet to change things?" })).getByRole("button", { name: "Allow" }),
+    );
+    expect(api.allowRoutine).toHaveBeenCalledWith("greet", "hash-v1");
+  });
 });
 
 describe("suggested fixes", () => {

@@ -113,7 +113,7 @@ fn goal_words(text: &str, game_words: Option<&str>) -> String {
     }
     let mut s = out.trim().to_string();
     for tail in [" in", " on", " for", " at", " of"] {
-        if s.to_lowercase().ends_with(tail) {
+        if s.to_ascii_lowercase().ends_with(tail) {
             s.truncate(s.len() - tail.len());
         }
     }
@@ -125,7 +125,7 @@ fn goal_words(text: &str, game_words: Option<&str>) -> String {
         "trying to ",
         "try to ",
     ] {
-        if s.to_lowercase().starts_with(head) {
+        if s.to_ascii_lowercase().starts_with(head) {
             s = s[head.len()..].to_string();
         }
     }

@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::capabilities::Capabilities;
 use crate::settings::ShellSettings;
-use crate::{automations, connectors, history, memory, nyx, personality, pulse};
+use crate::{automations, connectors, history, memory, nyx, pulse};
 
 /// A layout file past this is not a layout; Home shows the default.
 const LAYOUT_CAP: u64 = 1024 * 1024;
@@ -678,28 +678,21 @@ fn pulse_tile(src: &Sources<'_>) -> Tile {
     }
 }
 
-/// The name of the personality every chat uses by default.
-pub(crate) fn personality_name(src: &Sources<'_>) -> String {
-    let (dir, s) = (src.config_dir, src.settings);
-    let page = personality::load(dir, s);
-    page.presets
-        .iter()
-        .find(|p| p.id == page.current)
-        .map(|p| p.name.clone())
-        .unwrap_or_default()
+/// The name of the personality every chat speaks in: Nyx.
+pub(crate) fn personality_name() -> String {
+    nyx_core::personality::nyx().name
 }
 
 fn personality_tile(src: &Sources<'_>) -> Tile {
-    let (dir, s) = (src.config_dir, src.settings);
-    let name = personality_name(src);
     let picture = nyx::look(
-        dir,
-        &s.personality,
-        s.adults_on(),
+        src.settings.adults_on(),
         nyx_core::companion::Mood::HangingOut,
     )
     .and_then(|look| look.poses.into_iter().next());
-    Tile::Personality { name, picture }
+    Tile::Personality {
+        name: personality_name(),
+        picture,
+    }
 }
 
 fn up_next_tile(src: &Sources<'_>) -> Tile {

@@ -442,14 +442,7 @@ const EXPLAIN: &[&str] = &[
     "recommend",
 ];
 
-const RESEARCH: &[&str] = &[
-    "latest",
-    "news",
-    "today",
-    "this week",
-    "right now",
-    "currently",
-    "current ",
+const RESEARCH_INTENT: &[&str] = &[
     "patch notes",
     "release date",
     "price of",
@@ -469,9 +462,134 @@ const RESEARCH: &[&str] = &[
     "best build",
     "best loadout",
     "best settings",
+    "news",
+    "latest on",
+    "latest news",
+    "latest release",
+    "latest version",
+    "deep research",
+    "research",
+    "investigate",
+    "market analysis",
+    "competitive analysis",
+    "benchmark comparison",
+];
+
+const RESEARCH_TIME: &[&str] = &[
+    "latest",
+    "today",
+    "this week",
+    "right now",
+    "currently",
+    "current ",
     "2025",
     "2026",
     "2027",
+];
+
+const DEEP_RESEARCH_PHRASES: &[&str] = &[
+    "deep research",
+    "deep dive research",
+    "deep-dive research",
+    "research report",
+    "multi-angle research",
+    "comprehensive research",
+    "exhaustive research",
+    "thorough research",
+    "in-depth research",
+    "in depth research",
+    "literature review",
+    "market research report",
+    "competitive landscape",
+    "full comparison across",
+    "multi-step synthesis",
+    "synthesize across",
+    "cross-reference multiple",
+    "compare across multiple",
+];
+
+const DEEP_RESEARCH_VERBS: &[&str] = &[
+    "research",
+    "analyze",
+    "analyse",
+    "compare",
+    "comparing",
+    "evaluate",
+    "synthesize",
+    "investigate",
+    "survey",
+    "assess",
+    "benchmark",
+];
+
+const DEEP_RESEARCH_SCOPES: &[&str] = &[
+    "multiple sources",
+    "several sources",
+    "primary sources",
+    "official sources",
+    "different perspectives",
+    "multiple perspectives",
+    "multiple angles",
+    "several options",
+    "multiple options",
+    "across dimensions",
+    "several dimensions",
+    "multiple dimensions",
+    "across vendors",
+    "across providers",
+    "across frameworks",
+    "across models",
+    "tradeoffs across",
+    "trade-offs across",
+    "with citations",
+    "with sources",
+    "citations",
+];
+
+const DEEP_RESEARCH_DIMS: &[&str] = &[
+    "pricing",
+    "performance",
+    "latency",
+    "reliability",
+    "security",
+    "architecture",
+    "benchmarks",
+    "ecosystem",
+    "cost",
+    "licensing",
+    "scalability",
+    "tradeoffs",
+    "trade-offs",
+    "citations",
+    "sources",
+    "safety",
+    "interop",
+];
+
+const CASUAL_ACK: &[&str] = &[
+    "sounds good",
+    "makes sense",
+    "that's cool",
+    "thats cool",
+    "got it",
+    "fair enough",
+    "i see",
+    "good to know",
+    "interesting",
+    "cool",
+    "nice",
+    "awesome",
+];
+
+const CASUAL_SMALLTALK: &[&str] = &[
+    "how is it going",
+    "how is your day",
+    "how is everything",
+    "how is life",
+    "how is the weather",
+    "how's it going",
+    "how's your day",
+    "how are you",
 ];
 
 const CODE_WORDS: &[&str] = &[
@@ -1238,6 +1356,8 @@ struct Features {
     creative: u32,
     explain: u32,
     research: u32,
+    research_time: u32,
+    deep_research: bool,
     hard: u32,
     constraints: u32,
     steps: u32,
@@ -1245,9 +1365,48 @@ struct Features {
     correction: bool,
     /// Casual reaction / narrative about a past reply (not a fresh debug ask).
     casual_reaction: bool,
+    /// Short acknowledgement with no question or correction.
+    casual_ack: bool,
     proof: bool,
     greeting_only: bool,
     fact_opener: bool,
+}
+
+fn has_deep_research(t: &str, tokens: &[&str], f: &Features) -> bool {
+    if f.chars < 25
+        || f.casual_reaction
+        || f.fenced > 0
+        || f.code_tokens >= 3
+        || f.paths >= 2
+        || f.trace > 0
+    {
+        return false;
+    }
+    if DEEP_RESEARCH_PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    if f.chars < 60 || hits(t, tokens, DEEP_RESEARCH_VERBS) == 0 {
+        return false;
+    }
+    if DEEP_RESEARCH_SCOPES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    let has_compare = t.contains(" vs ")
+        || t.contains(" versus ")
+        || t.contains("compare")
+        || t.contains("comparing")
+        || t.contains("comparison");
+    has_compare && hits(t, tokens, DEEP_RESEARCH_DIMS) >= 2
+}
+
+/// True when the user's own words ask for deep multi-angle research or
+/// multi-source synthesis rather than a single web lookup or casual chat.
+pub fn is_deep_research(text: &str) -> bool {
+    let text = own_words(text).trim();
+    if text.is_empty() {
+        return false;
+    }
+    features(text).deep_research
 }
 
 fn features(text: &str) -> Features {
@@ -1306,7 +1465,15 @@ fn features(text: &str) -> Features {
     f.digits = raw.chars().filter(char::is_ascii_digit).count() as u32;
     f.creative = hits(&t, &tokens, CREATIVE);
     f.explain = hits(&t, &tokens, EXPLAIN);
-    f.research = hits(&t, &tokens, RESEARCH);
+    if f.chars <= 80
+        && f.code_tokens == 0
+        && f.fenced == 0
+        && CASUAL_SMALLTALK.iter().any(|p| t.contains(p))
+    {
+        f.explain = 0;
+    }
+    f.research = hits(&t, &tokens, RESEARCH_INTENT);
+    f.research_time = hits(&t, &tokens, RESEARCH_TIME);
     f.hard = hits(&t, &tokens, HARDNESS);
     f.constraints = raw
         .lines()
@@ -1364,6 +1531,9 @@ fn features(text: &str) -> Features {
             || t.starts_with("no ")
             || t.starts_with("nah ")
             || t.starts_with("nope "));
+    f.casual_ack =
+        f.chars <= 80 && f.questions == 0 && !f.correction && hits(&t, &tokens, CASUAL_ACK) > 0;
+    f.deep_research = has_deep_research(&t, &tokens, &f);
     f.proof = ["prove", "proof", "theorem", "lemma"]
         .iter()
         .any(|w| t.contains(w));
@@ -1394,8 +1564,9 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
     s.insert(
         AskKind::QuickFact,
         if f.fact_opener && short && !codey && f.broken == 0 {
+            let research_hit = f.research + if f.research > 0 { f.research_time } else { 0 };
             4.0 + f64::from(f.questions.min(1))
-                - (f.research + f.math + f.explain + f.creative) as f64 * 2.5
+                - (research_hit + f.math + f.explain + f.creative) as f64 * 2.5
         } else {
             0.0
         },
@@ -1418,10 +1589,13 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
                 0.0
             },
     );
-    s.insert(
-        AskKind::Research,
-        f.research as f64 * 1.8 - if codey { 2.0 } else { 0.0 },
-    );
+    let research_score = if f.research > 0 {
+        f.research as f64 * 2.2 + f.research_time as f64 * 0.6
+    } else {
+        0.0
+    } + if f.deep_research && !codey { 4.0 } else { 0.0 }
+        - if codey { 2.0 } else { 0.0 };
+    s.insert(AskKind::Research, research_score);
     s.insert(
         AskKind::CodeSmall,
         if codey || f.edit > 0 && f.code_words > 0 {
@@ -1593,6 +1767,9 @@ fn effort(kind: AskKind, d: f64, f: &Features) -> usize {
 
 /// A short turn with nothing of its own that leans on the turn before it.
 fn is_follow_up(f: &Features, best: f64, best_kind: AskKind) -> bool {
+    if f.casual_ack {
+        return false;
+    }
     (f.chars <= 120 && (f.follow > 0 || f.correction) && best < 4.0)
         || (f.correction && f.chars <= 200)
         || (f.chars <= 20 && f.questions == 0 && best_kind == AskKind::Chat && !f.greeting_only)
@@ -1655,7 +1832,10 @@ pub fn read(text: &str, cx: &AskContext) -> AskRead {
     } else {
         ((best - second) / best).clamp(0.0, 1.0)
     };
-    if let Some(prior) = cx.prior.filter(|p| *p != AskKind::Greeting) {
+    if let Some(prior) = cx
+        .prior
+        .filter(|p| !matches!(p, AskKind::Greeting | AskKind::Research))
+    {
         if is_follow_up(&f, best, kind) && !f.greeting_only {
             // Keep the chat's kind: "and the other one?" after a debug turn is debugging.
             if prior != kind {
@@ -1671,7 +1851,13 @@ pub fn read(text: &str, cx: &AskContext) -> AskRead {
     if f.casual_reaction
         && matches!(
             kind,
-            AskKind::Debug | AskKind::Plan | AskKind::Math | AskKind::Design
+            AskKind::Debug
+                | AskKind::Plan
+                | AskKind::Math
+                | AskKind::Design
+                | AskKind::Research
+                | AskKind::CodeSmall
+                | AskKind::CodeMulti
         )
     {
         kind = AskKind::Chat;

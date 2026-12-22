@@ -227,11 +227,34 @@ struct SpectacleRoute;
 
 impl ShotRoute for SpectacleRoute {
     fn capture(&mut self, monitor: &str, monitors: &[MonitorGeom]) -> Result<CapturedShot, String> {
-        let dest = std::env::temp_dir().join(format!(
-            "grokhub-spectacle-{}-{}.png",
-            std::process::id(),
-            nyx_core::now_ms()
-        ));
+        static SHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dest = {
+            let mut chosen = None;
+            for _ in 0..16 {
+                let seq = SHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "grokhub-spectacle-{}-{}-{seq}.png",
+                    std::process::id(),
+                    nyx_core::now_ms()
+                ));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(_) => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("spectacle temp file: {e}")),
+                }
+            }
+            chosen.ok_or_else(|| "spectacle temp file collision".to_string())?
+        };
         let dest_text = dest.display().to_string();
         let help = command_text("spectacle", &["--help".into()]);
         let screen = if spectacle_help_supports_screen(&help) && monitor != "all" {

@@ -28,7 +28,7 @@ GRIM_GIT_URL="https://gitlab.freedesktop.org/emersion/grim.git"
 GRIM_FALLBACK_URL="https://github.com/emersion/grim/archive/refs/tags/v1.4.0.tar.gz"
 XDTOOL_URL="https://github.com/jordansissel/xdotool/archive/refs/tags/${XDTOOL_TAG}.tar.gz"
 WMCTRL_URL="https://deb.debian.org/debian/pool/main/w/wmctrl/wmctrl_1.07.orig.tar.gz"
-WMCTRL_FALLBACK_URL="https://github.com/Conservatory/wmctrl/archive/refs/heads/master.tar.gz"
+WMCTRL_FALLBACK_URL=""
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
@@ -66,12 +66,12 @@ fetch_tar() {
   mkdir -p "$HANDS_SRC" "$dest"
   tmp="$(mktemp "${HANDS_SRC}/fetch.XXXXXX.tar.gz")"
   if need curl; then
-    if ! curl -fsSL "$url" -o "$tmp"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp"; then
       rm -f "$tmp"
       return 1
     fi
   elif need wget; then
-    if ! wget -qO "$tmp" "$url"; then
+    if ! wget --https-only -qO "$tmp" "$url"; then
       rm -f "$tmp"
       return 1
     fi
@@ -242,10 +242,7 @@ build_wmctrl() {
   local src="$HANDS_SRC/wmctrl-${WMCTRL_TAG}"
   if [[ ! -f "$src/configure" && ! -f "$src/Makefile" && ! -f "$src/Makefile.am" ]]; then
     if ! run_or_continue "wmctrl fetch" fetch_tar "$WMCTRL_URL" "$src"; then
-      echo "hands: wmctrl ${WMCTRL_TAG} tarball failed — trying Conservatory"
-      if ! run_or_continue "wmctrl fallback fetch" fetch_tar "$WMCTRL_FALLBACK_URL" "$src"; then
-        return 1
-      fi
+      return 1
     fi
   fi
   if [[ -x "$src/configure" || -f "$src/configure" ]]; then

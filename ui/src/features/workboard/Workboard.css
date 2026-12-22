@@ -896,6 +896,7 @@
   border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
 }
 
+.wb-filter-bar,
 .wb-archived-bar {
   display: flex;
   flex-wrap: wrap;
@@ -903,6 +904,7 @@
   gap: var(--space-8);
 }
 
+.wb-filter-bar input,
 .wb-archived-bar input {
   flex: 1 1 220px;
   min-width: 0;

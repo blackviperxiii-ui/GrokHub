@@ -544,6 +544,42 @@ fn a_card_a_browser_wrote_resumes_without_the_desktop() {
 }
 
 #[test]
+fn resume_lists_uncertain_desktop_actions_and_does_not_repeat_them() {
+    let dir = temp_dir("uncertain");
+    let job = automation(&dir);
+    let mut c = interrupted("a-1", WorkKind::Automation, PermissionMode::Ask);
+    c.automation = Some(job);
+    seed(&dir, vec![c]);
+    let open = nyx_agent::harness::desktop_journal::begin(
+        &dir,
+        "s-1",
+        "c-lost",
+        "click",
+        r#"{"x":9,"y":9}"#,
+    )
+    .expect("journal");
+    drop(open);
+
+    let p = prepare(&dir, "a-1", "grok-4.7", ALWAYS, false, &intact_s1, 0, NOW).expect("prepared");
+    assert!(
+        p.block
+            .contains("Before the interruption these actions may or may not have run: click."),
+        "{}",
+        p.block
+    );
+    assert!(
+        p.block
+            .contains("do not repeat them unless the screen shows they did not happen"),
+        "{}",
+        p.block
+    );
+    assert!(
+        nyx_agent::harness::desktop_journal::unresolved(&dir, "s-1").is_empty(),
+        "resume marks the listed actions reconciled after the note is in the block"
+    );
+}
+
+#[test]
 fn end_of_treats_verification_exhausted_as_failure_with_reason() {
     let exhausted = RunResult {
         text: "NOT VERIFIED: cargo test still failing after 3 attempts".into(),

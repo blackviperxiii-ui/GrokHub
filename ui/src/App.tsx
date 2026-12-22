@@ -67,6 +67,7 @@ import {
   type Notices,
 } from "./notices";
 import { Chat, newConversationId, type Prefill } from "./Chat";
+import { dialogOpen } from "./chatKeys";
 import { useChipRow } from "./Chips";
 import { MicPrivacyIndicator } from "./MicPrivacyIndicator";
 import { RecordIndicator } from "./RecordIndicator";
@@ -210,6 +211,7 @@ export function App() {
   // A browser is the web app from its first render: it must not run a
   // desktop-only step (the last chat, say) while its capabilities load.
   const [caps, setCaps] = useState<Capabilities>(() => (inShell() ? CORE_ONLY : WEB));
+  const [capsLoaded, setCapsLoaded] = useState(() => !inShell());
   const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), view);
   // The palette (Ctrl+K, Command).
   const [palette, setPalette] = useState<false | "all">(false);
@@ -249,6 +251,7 @@ export function App() {
   const [sheet, setSheet] = useState(false);
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
+  const [memoryFocus, setMemoryFocus] = useState<{ n: number }>();
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
@@ -371,7 +374,10 @@ export function App() {
   useEffect(() => {
     getCapabilities()
       .catch(() => CORE_ONLY)
-      .then(setCaps);
+      .then((next) => {
+        setCaps(next);
+        setCapsLoaded(true);
+      });
     getSettings().then(
       (s) => {
         applyTheme(s.theme);
@@ -412,7 +418,7 @@ export function App() {
     void onHalt(() => setHaltNote(HALT_DONE)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -432,7 +438,7 @@ export function App() {
     void onSkillInstallOffer((preview) => setSkillInstall(preview)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -469,7 +475,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -559,7 +565,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -573,7 +579,7 @@ export function App() {
     void onAutoResumeStopped(({ text }) => notify("info", text, undefined, "Workboard")).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -613,7 +619,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -656,7 +662,7 @@ export function App() {
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -677,9 +683,21 @@ export function App() {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "k") {
+        if (
+          palette !== "all" &&
+          (skillInstall || Boolean(caps.autoSetup && auto.reply?.firstRun) || (dialogOpen() && !sheet))
+        ) {
+          return;
+        }
         event.preventDefault();
+        setSheet(false);
         setPalette((open) => (open === "all" ? false : "all"));
       } else if (key === "n" || key === "," || key === "/") {
+        const blockedByOtherModal =
+          Boolean(skillInstall) ||
+          Boolean(caps.autoSetup && auto.reply?.firstRun) ||
+          (dialogOpen() && palette !== "all" && !sheet);
+        if (blockedByOtherModal || (sheet && key !== "/")) return;
         event.preventDefault();
         setPalette(false);
         if (key === "n") newChat();
@@ -689,7 +707,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canHalt, halt, newChat, setView]);
+  }, [canHalt, halt, newChat, setView, palette, sheet, skillInstall, caps.autoSetup, auto.reply?.firstRun]);
   // The dock switch lives in Settings, so it can only have changed while
   // Settings was open: re-read it on the way out.
   const viewBefore = useRef(view);
@@ -705,8 +723,8 @@ export function App() {
   // The layout is kept in shell.json as it changes, like the cabin kept its.
   const lastSavedDockLayout = useRef<DockLayout | null>(null);
   useEffect(() => {
-    if (!dockOn) {
-      lastSavedDockLayout.current = null;
+    if (!dockOn || !capsLoaded) {
+      if (!dockOn) lastSavedDockLayout.current = null;
       return;
     }
     if (lastSavedDockLayout.current && sameLayout(lastSavedDockLayout.current, syncedDockLayout)) {
@@ -714,7 +732,7 @@ export function App() {
     }
     lastSavedDockLayout.current = syncedDockLayout;
     void saveDockLayout(syncedDockLayout).catch(() => {});
-  }, [dockOn, syncedDockLayout]);
+  }, [dockOn, capsLoaded, syncedDockLayout]);
   // F6 walks pane focus, Shift+F6 back.
   useEffect(() => {
     if (!dockOn) return;
@@ -998,6 +1016,8 @@ export function App() {
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
             <Memory
+              soulFocus={memoryFocus}
+              onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
                 notify(
                   "info",
@@ -1058,6 +1078,8 @@ export function App() {
               onProfile={setProfile}
               onToast={notify}
               onOpenStore={() => setView("skills")}
+              onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
+              onOpenGrowth={() => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
             />
           </Page>
         ) : null;

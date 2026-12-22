@@ -34,7 +34,7 @@ export function TaskDetailWindow({
   const [note, setNote] = useState<string | null>(null);
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  useModalFocus(box);
+  useModalFocus(box, true, undefined, onClose);
 
   useEffect(() => {
     let gone = false;
@@ -120,14 +120,6 @@ export function TaskDetailWindow({
   useEffect(() => {
     close.current?.focus();
   }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   return (
     <div className="fix-backdrop" onClick={onClose}>

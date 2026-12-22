@@ -34,6 +34,8 @@ pub const VERSION: u32 = 1;
 const MAX_BODY: usize = 1024 * 1024;
 /// Calls handled at once; past this a flood gets a 503.
 const MAX_IN_FLIGHT: usize = 32;
+/// Companion `/node/v1/next` long-polls allowed at once without starving API calls.
+const MAX_NODE_POLLS: usize = 64;
 /// Open event streams; one per browser tab is plenty.
 const MAX_STREAMS: usize = 8;
 const PING: Duration = Duration::from_secs(15);
@@ -94,6 +96,12 @@ pub const WEB_COMMANDS: &[&str] = &[
     "answer_elicit",
     "cancel_chat",
     "steer_chat",
+    "load_held_followups",
+    "save_held_followups",
+    "load_busy_mode",
+    "save_busy_mode",
+    "note_task_handoff",
+    "load_task_handoff",
     "close_chat",
     // The decision inbox: a browser sees and answers only its own chats' asks.
     "decision_inbox",
@@ -123,6 +131,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "approve_memory_row",
     "set_memory_writes",
     "pause_memory_row",
+    "pin_memory_row",
+    "rollback_soul_memory",
     "add_personal_fact",
     "get_memory_files",
     "save_memory_file",
@@ -716,6 +726,16 @@ impl WebAccess {
         dispatch: Dispatch,
         assets: Assets,
     ) -> Result<WebAccessView, String> {
+        let pre_ts_cert = match tls {
+            Some(dir) if !bind.is_loopback() => tailscale_dns_name()
+                .map(|s| s.trim().trim_end_matches('.').to_string())
+                .filter(|s| crate::remote_tls::valid_magic_dns(s))
+                .and_then(|dns| {
+                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
+                        .map(|ts_cert| (dns, ts_cert))
+                }),
+            _ => None,
+        };
         {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.is_none() {
@@ -754,13 +774,7 @@ impl WebAccess {
                         let ts_cert = if bind.is_loopback() {
                             None
                         } else {
-                            tailscale_dns_name()
-                                .map(|s| s.trim().trim_end_matches('.').to_string())
-                                .filter(|s| crate::remote_tls::valid_magic_dns(s))
-                                .and_then(|dns| {
-                                    crate::remote_tls::load_or_fetch_tailscale_cert(dir, &dns)
-                                        .map(|ts_cert| (dns, ts_cert))
-                                })
+                            pre_ts_cert
                         };
                         let front = crate::remote_tls::serve_sni(
                             SocketAddr::new(bind, port),
@@ -962,7 +976,9 @@ impl WebAccess {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_deref()
                 {
-                    let _ = rem.save(dir);
+                    if let Err(err) = rem.save(dir) {
+                        eprintln!("remote: failed to save remembered devices after forget: {err}");
+                    }
                 }
             }
             removed
@@ -990,7 +1006,9 @@ impl WebAccess {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_deref()
             {
-                let _ = rem.save(dir);
+                if let Err(err) = rem.save(dir) {
+                    eprintln!("remote: failed to save remembered devices after forget_all: {err}");
+                }
             }
         }
         if let Some(run) = self
@@ -1057,20 +1075,38 @@ impl Job {
 
 fn accept_loop(server: &Server, job: &Job) {
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let node_polls = Arc::new(AtomicUsize::new(0));
+    let busy_503 = Arc::new(AtomicUsize::new(0));
     for req in server.incoming_requests() {
         if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
             in_flight.fetch_sub(1, Ordering::SeqCst);
-            send_json(
-                req,
-                503,
-                &json!({
-                    "ok": false,
-                    "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
-                }),
-            );
+            if busy_503.fetch_add(1, Ordering::SeqCst) < 8 {
+                let busy = Arc::clone(&busy_503);
+                std::thread::spawn(move || {
+                    struct BusyGuard(Arc<AtomicUsize>);
+                    impl Drop for BusyGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _g = BusyGuard(busy);
+                    send_json(
+                        req,
+                        503,
+                        &json!({
+                            "ok": false,
+                            "error": format!("{} is busy. Try again.", nyx_core::brand::product_name())
+                        }),
+                    );
+                });
+            } else {
+                busy_503.fetch_sub(1, Ordering::SeqCst);
+                drop(req);
+            }
             continue;
         }
         let slot = Slot(Arc::clone(&in_flight));
+        let polls = Arc::clone(&node_polls);
         let job = Job {
             pairing: Arc::clone(&job.pairing),
             streams: Arc::clone(&job.streams),
@@ -1082,7 +1118,7 @@ fn accept_loop(server: &Server, job: &Job) {
             remembered: Arc::clone(&job.remembered),
             store_dir: job.store_dir.clone(),
         };
-        std::thread::spawn(move || handle(req, &job, slot));
+        std::thread::spawn(move || handle(req, &job, slot, polls));
     }
 }
 
@@ -1116,7 +1152,7 @@ impl Drop for Slot {
     }
 }
 
-fn handle(mut req: Request, job: &Job, slot: Slot) {
+fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>) {
     let auth = req
         .headers()
         .iter()
@@ -1181,6 +1217,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
             };
             if let Some(dir) = &job.store_dir {
                 if let Err(err) = rem.save(dir) {
+                    rem.forget(&view.id);
                     return send_json(req, 500, &json!({ "ok": false, "error": err }));
                 }
             }
@@ -1291,7 +1328,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot) {
             "text/html; charset=utf-8",
             &[("Content-Security-Policy", crate::mcp_app_frame::CSP)],
         ),
-        Route::Node(subpath) => proxy_node(req, job, slot, &subpath),
+        Route::Node(subpath) => proxy_node(req, job, slot, node_polls, &subpath),
         Route::Wrong(status) => {
             send_json(req, status, &json!({ "ok": false, "error": "Not found." }))
         }
@@ -1332,10 +1369,14 @@ fn forward_node_request(
         .and_then(|()| stream.write_all(body))
         .map_err(|_| "Couldn't reach companions host.".to_string())?;
     let mut raw = Vec::new();
+    let max_resp = MAX_BODY + 8192;
     stream
-        .take(MAX_BODY as u64 + 8192)
+        .take(max_resp as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|_| "Companions host didn't answer.".to_string())?;
+    if raw.len() > max_resp {
+        return Err("Companions host reply is too large.".to_string());
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1365,7 +1406,23 @@ fn forward_node_request(
     Ok((status, resp_body, ctype, allow_origin))
 }
 
-fn proxy_node(mut req: Request, job: &Job, slot: Slot, subpath: &str) {
+fn has_bearer_token(auth: Option<&str>) -> bool {
+    auth.is_some_and(|h| {
+        let t = h.trim();
+        t.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+            && !t[7..].trim().is_empty()
+    })
+}
+
+fn proxy_node(
+    mut req: Request,
+    job: &Job,
+    slot: Slot,
+    node_polls: Arc<AtomicUsize>,
+    subpath: &str,
+) {
+    let mut slot = Some(slot);
     let origin = req
         .headers()
         .iter()
@@ -1422,9 +1479,21 @@ fn proxy_node(mut req: Request, job: &Job, slot: Slot, subpath: &str) {
             &json!({ "ok": false, "error": "That request is too big." }),
         );
     }
-    if subpath == "/next" {
-        drop(slot);
-    }
+    let _poll_slot = if subpath == "/next" && method == "GET" && has_bearer_token(auth.as_deref()) {
+        if node_polls.fetch_add(1, Ordering::SeqCst) >= MAX_NODE_POLLS {
+            node_polls.fetch_sub(1, Ordering::SeqCst);
+            return send_json(
+                req,
+                503,
+                &json!({ "ok": false, "error": "Too many companion polls." }),
+            );
+        }
+        // Release the API slot while the authenticated long-poll waits.
+        slot.take();
+        Some(Slot(node_polls))
+    } else {
+        None
+    };
     match forward_node_request(
         port,
         method,
@@ -1799,6 +1868,8 @@ mod tests {
             "approve_memory_row",
             "set_memory_writes",
             "pause_memory_row",
+            "pin_memory_row",
+            "rollback_soul_memory",
             "add_personal_fact",
             "list_connectors",
             "get_pulse",
@@ -1846,6 +1917,8 @@ mod tests {
             assert!(web_command(name), "{name}");
         }
         for name in [
+            // Creations are the computer's gallery, not one chat's: desktop only.
+            "remove_creation",
             // The game companion's switches and its note dialog: desktop only.
             "companion_note",
             "get_game_companion",
@@ -1866,6 +1939,8 @@ mod tests {
             "auto_setup",
             "set_api_key",
             "clear_api_key",
+            "get_growth",
+            "growth_act",
             "get_learned",
             "learned_act",
             "learned_say",
@@ -1978,6 +2053,7 @@ mod tests {
             "library_cover",
             "library_play",
             "get_battlenet",
+            "battlenet_cover",
             "battlenet_play",
             "battlenet_open_folder",
             "companion_frame",
@@ -2061,6 +2137,13 @@ mod tests {
             "wait_openrouter_sign_in",
             "stop_openrouter_sign_in",
             "openrouter_sign_in_status",
+            "chatgpt_plan_status",
+            "start_chatgpt_sign_in",
+            "wait_chatgpt_sign_in",
+            "chatgpt_sign_in_status",
+            "stop_chatgpt_sign_in",
+            "allow_chatgpt_plan",
+            "sign_out_chatgpt_plan",
             "allow_ai_provider",
             "remove_ai_provider",
             "bench_ai_model",
@@ -2068,6 +2151,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "toggle_message_reaction",
+            "record_chat_feedback",
         ] {
             assert!(!web_command(name), "{name}");
         }
@@ -2113,7 +2197,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 113] = [
+        const REVIEWED: [&str; 121] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2167,8 +2251,13 @@ mod tests {
             "list_chat_artifacts",
             "list_connectors",
             "list_suggested_automations",
+            "load_busy_mode",
+            "load_held_followups",
+            "load_task_handoff",
+            "note_task_handoff",
             "nyx_look",
             "pause_memory_row",
+            "pin_memory_row",
             "pulse_act",
             "pulse_discuss",
             "pulse_fix",
@@ -2193,10 +2282,13 @@ mod tests {
             "reply_pick",
             "restart_connector",
             "restore_memory_file",
+            "rollback_soul_memory",
             "run_automation",
             "run_slash",
+            "save_busy_mode",
             "save_chat_media_to_library",
             "save_feed_prompt",
+            "save_held_followups",
             "save_memory",
             "save_memory_file",
             "search_memory",
@@ -3564,5 +3656,111 @@ mod tests {
         assert_eq!(access.bind_ip(), None);
         assert!(!access.view().on);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_next_slot_handoff_and_cap() {
+        use std::net::TcpListener;
+
+        fn test_job(port: u16) -> Job {
+            Job {
+                pairing: Arc::new(Mutex::new(Pairing::new(Instant::now()))),
+                streams: Streams::default(),
+                chats: Chats::default(),
+                dispatch: Arc::new(|_, _| Ok(json!({}))),
+                assets: Arc::new(|_| None),
+                companion_port: Arc::new(Mutex::new(Some(port))),
+                allowed_origins: Arc::new(Vec::new()),
+                remembered: Arc::new(Mutex::new(crate::remote_devices::RememberedStore::default())),
+                store_dir: None,
+            }
+        }
+
+        // Mock upstream companion that notifies when a request arrives and waits for release.
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock companion");
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (arrived_tx, arrived_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let upstream_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = upstream.accept().expect("accept upstream");
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                arrived_tx.send(()).unwrap();
+                let _ = release_rx.lock().unwrap().recv();
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let server = Arc::new(Server::http("127.0.0.1:0").expect("bind test server"));
+        let server_port = server.server_addr().to_ip().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let node_polls = Arc::new(AtomicUsize::new(0));
+        let server_loop = Arc::clone(&server);
+        let in_flight_loop = Arc::clone(&in_flight);
+        let node_polls_loop = Arc::clone(&node_polls);
+        let worker_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let req = server_loop.recv().expect("recv req");
+                in_flight_loop.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(Arc::clone(&in_flight_loop));
+                let polls = Arc::clone(&node_polls_loop);
+                let job = test_job(upstream_port);
+                std::thread::spawn(move || proxy_node(req, &job, slot, polls, "/next"));
+            }
+        });
+
+        // 1. Authenticated GET /next releases in_flight and holds node_polls.
+        let auth_client = std::thread::spawn(move || {
+            forward_node_request(
+                server_port,
+                "GET",
+                "/next",
+                None,
+                Some("Bearer dev-token"),
+                None,
+                &[],
+            )
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        let (status, _, _, _) = auth_client.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
+
+        // 2. Unauthenticated GET /next keeps in_flight and does not consume node_polls.
+        let unauth_client = std::thread::spawn(move || {
+            forward_node_request(server_port, "GET", "/next", None, None, None, &[])
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(node_polls.load(Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        let (status, _, _, _) = unauth_client.join().unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        // 3. Authenticated GET /next returns 503 when node_polls is at MAX_NODE_POLLS.
+        node_polls.store(MAX_NODE_POLLS, Ordering::SeqCst);
+        let (status, _, _, _) = forward_node_request(
+            server_port,
+            "GET",
+            "/next",
+            None,
+            Some("Bearer dev-token"),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(node_polls.load(Ordering::SeqCst), MAX_NODE_POLLS);
+
+        worker_handle.join().unwrap();
+        upstream_handle.join().unwrap();
     }
 }

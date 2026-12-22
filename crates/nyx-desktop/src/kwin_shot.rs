@@ -110,9 +110,7 @@ async fn session_bus() -> Result<zbus::Connection, String> {
     }
 }
 
-async fn screenshot_proxy<'a>(
-    conn: &'a zbus::Connection,
-) -> Result<ScreenShot2Proxy<'a>, String> {
+async fn screenshot_proxy<'a>(conn: &'a zbus::Connection) -> Result<ScreenShot2Proxy<'a>, String> {
     for dest in DESTINATIONS {
         if name_is_owned(conn, dest).await != Some(true) {
             continue;

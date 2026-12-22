@@ -45,6 +45,12 @@ pub struct RouterPreset {
     pub models: Vec<PresetModel>,
 }
 
+/// These constrained plans require arguments not represented in the router
+/// INI contract. Keep the full single-model launch instead of dropping them.
+pub(super) fn can_preserve_placement(l: &LaunchArgs) -> bool {
+    l.tensor_split.is_none() && l.ple.is_none() && !l.rocm_table
+}
+
 impl RouterPreset {
     /// Build a router preset from a planned chat model, its optional
     /// auto-configured [`LaunchArgs`] (preserving draft pairing, `ngl`, and
@@ -171,6 +177,14 @@ impl RouterPreset {
             if l.cpu_only && has("--device") {
                 put_extra(chat, "device", "none");
             }
+            // The projector may load its own GPU backend even with
+            // `device=none` for the chat weights.
+            if has("--no-mmproj-offload")
+                && l.projector.as_ref().is_some_and(|p| p.off_gpu_flag)
+                && (l.cpu_only || (!l.fit && l.ngl == 0))
+            {
+                put_extra(chat, "no-mmproj-offload", "true");
+            }
             if let Some(draft) = &l.draft {
                 if has("--spec-type") {
                     put_extra(chat, "spec-type", draft.kind.spec_type());
@@ -191,6 +205,45 @@ impl RouterPreset {
             }
             if has("--parallel") {
                 put_extra(chat, "parallel", &l.run.seqs().to_string());
+            }
+            chat.extra.retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
+            if let Some(unified) = l.run.slots.kv_unified {
+                let flag = if unified { "kv-unified" } else { "no-kv-unified" };
+                if has(&format!("--{flag}")) {
+                    put_extra(chat, flag, "true");
+                }
+            }
+            if l.mlock && has("--load-mode") {
+                put_extra(chat, "load-mode", "mmap+mlock");
+            }
+            // The preset child does not receive the single-model argv.
+            // Keep measured tuning knobs and governor sharing settings in
+            // its section, never the embedding child's.
+            for (key, value) in [
+                ("threads", Some(l.threads.to_string())),
+                ("threads-batch", l.threads_batch.map(|v| v.to_string())),
+                ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
+                ("poll", l.run.poll.map(|v| v.to_string())),
+                ("prio", l.run.prio.map(|v| v.to_string())),
+                (
+                    "cache-reuse",
+                    l.run.slots.cache_reuse.map(|v| v.to_string()),
+                ),
+                ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
+                (
+                    "flash-attn",
+                    Some(if l.flash_attn { "on" } else { "off" }.into()),
+                ),
+            ] {
+                if let Some(value) = value.filter(|_| has(&format!("--{key}"))) {
+                    put_extra(chat, key, &value);
+                }
+            }
+            if !l.cpu_only
+                && let Some(device) = &l.device
+                && has("--device")
+            {
+                put_extra(chat, "device", device);
             }
         }
         let chat_ram = model_ram_mb(&chat.model, chat.ctx_size);
@@ -387,6 +440,13 @@ pub fn llama_router_args(
 /// True when the installed `llama-server --help` advertises `--models-preset`.
 pub fn supports_router_mode(help_text: &str) -> bool {
     help_text.contains("--models-preset")
+}
+
+pub(crate) fn models_dir_for(model: &Path) -> Option<&Path> {
+    model
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| model.parent())
 }
 
 /// Discover a resident local embedding GGUF in `models_dir` (one level deep or
@@ -659,6 +719,9 @@ mod tests {
             None,
         );
         l.run.fit_off = true;
+        l.threads = 7;
+        l.threads_batch = Some(12);
+        l.run.ubatch = Some(256);
         let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13368.txt");
         let _perf_guard = super::super::local_perf::test_lock();
         super::super::local_perf::set_ctx_override(Some(65_536));
@@ -687,6 +750,22 @@ mod tests {
         let ini = preset.render_ini();
         let (chat_ini, embed_ini) = ini.split_once("[embed]\n").unwrap();
         assert!(chat_ini.contains("fit = off"));
+        for (flag, value) in [
+            ("threads", "7"),
+            ("threads-batch", "12"),
+            ("ubatch-size", "256"),
+        ] {
+            assert!(chat_ini
+                .lines()
+                .any(|line| line == format!("{flag} = {value}")));
+            assert!(!embed_ini
+                .lines()
+                .any(|line| line.starts_with(&format!("{flag} ="))));
+            assert!(l
+                .to_args()
+                .windows(2)
+                .any(|pair| pair == [format!("--{flag}"), value.into()]));
+        }
         assert!(embed_ini.contains("n-gpu-layers = 0"));
         assert!(embed_ini.contains("device = none"));
         assert!(embed_ini.contains("fit = off"));
@@ -707,6 +786,37 @@ mod tests {
             preset.models_max, 1,
             "older engine cannot pin second safely"
         );
+        l.cpu_only = true;
+        l.ngl = 0;
+        l.projector = Some(Box::new(autoconfig::ProjectorArgs {
+            file: dir.join("mmproj.gguf"),
+            mb: 128,
+            off_gpu_flag: true,
+        }));
+        l.run.slots.kv_unified = Some(false);
+        l.mlock = true;
+        let mut vision = RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
+        vision.configure_coload(Some(&l), free(Some(48_000)), help);
+        let vision_ini = vision.render_ini();
+        let (chat_ini, embed_ini) = vision_ini.split_once("[embed]\n").unwrap();
+        assert!(chat_ini.contains("no-mmproj-offload = true"));
+        assert!(!embed_ini.contains("no-mmproj-offload"));
+        assert!(chat_ini.contains("no-kv-unified = true"));
+        assert!(chat_ini.contains("load-mode = mmap+mlock"));
+        assert!(!embed_ini.contains("load-mode"));
+        l.run.slots.kv_unified = Some(true);
+        vision.configure_coload(Some(&l), free(Some(48_000)), help);
+        assert!(vision.render_ini().lines().any(|line| line == "kv-unified = true"));
+        assert!(l.to_args().iter().any(|flag| flag == "--no-mmproj-offload"));
+
+        l.tensor_split = Some(vec![4, 6]);
+        assert!(!can_preserve_placement(&l));
+        l.tensor_split = None;
+        l.ple = Some(dir.join("tensor-table"));
+        assert!(!can_preserve_placement(&l));
+        l.ple = None;
+        l.rocm_table = true;
+        assert!(!can_preserve_placement(&l));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

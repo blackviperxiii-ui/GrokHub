@@ -555,12 +555,15 @@ export function Agents({
     setCommitAsk(null);
     setCommitSaid(null);
     setBusy(null);
+    setTesting(false);
+    setCommitting(false);
     setStarted([]);
     setSteering(null);
     setSteerText("");
   }
   /** The chat on screen now, for a call that answers after a switch. */
   const onScreen = useRef(conversationId);
+  const queueSeq = useRef(0);
   useEffect(() => {
     onScreen.current = conversationId;
   }, [conversationId]);
@@ -587,17 +590,16 @@ export function Agents({
     if (!conversationId || !active || live) return;
     const id = conversationId;
     let gone = false;
-    let asked = 0;
     function read() {
-      const mine = ++asked;
+      const mine = ++queueSeq.current;
       getQueue(id).then(
         (next) => {
-          if (gone || mine !== asked) return;
+          if (gone || mine !== queueSeq.current) return;
           setQueue(next);
           setNote(null);
         },
         (err) => {
-          if (!gone && mine === asked) setNote(String(err));
+          if (!gone && mine === queueSeq.current) setNote(String(err));
         },
       );
     }
@@ -613,21 +615,20 @@ export function Agents({
     if (!conversationId || !active || !live) return;
     const id = conversationId;
     let dropped = false;
-    let asked = 0;
     let stop: (() => void) | undefined;
     let stopGap: (() => void) | undefined;
     function read() {
       if (dropped) return;
       // Reads can overlap; only the answer to the newest one is shown.
-      const mine = ++asked;
+      const mine = ++queueSeq.current;
       getQueue(id).then(
         (next) => {
-          if (dropped || mine !== asked) return;
+          if (dropped || mine !== queueSeq.current) return;
           setQueue(next);
           setNote(null);
         },
         (err) => {
-          if (!dropped && mine === asked) setNote(String(err));
+          if (!dropped && mine === queueSeq.current) setNote(String(err));
         },
       );
     }
@@ -730,7 +731,7 @@ export function Agents({
     } catch (err) {
       if (onScreen.current === id) setCommitSaid(String(err));
     } finally {
-      setCommitting(false);
+      if (onScreen.current === id) setCommitting(false);
     }
   }
 
@@ -744,7 +745,10 @@ export function Agents({
     setCommitSaid(null);
     try {
       const next = await shipWaive(id, tree, atMs, at);
-      if (onScreen.current === id) setQueue(next);
+      if (onScreen.current === id) {
+        queueSeq.current += 1;
+        setQueue(next);
+      }
     } catch (err) {
       if (onScreen.current === id) setCommitSaid(String(err));
     }
@@ -786,7 +790,7 @@ export function Agents({
     } catch (err) {
       if (onScreen.current === id) setTestSaid(String(err));
     } finally {
-      setTesting(false);
+      if (onScreen.current === id) setTesting(false);
     }
   }
 
@@ -797,6 +801,7 @@ export function Agents({
     try {
       const next = await stopTask(id, taskId);
       if (onScreen.current !== id) return;
+      queueSeq.current += 1;
       setQueue(next);
       setNote(null);
     } catch (err) {
@@ -814,6 +819,7 @@ export function Agents({
     try {
       const next = await steerTask(id, taskId, words);
       if (onScreen.current !== id) return;
+      queueSeq.current += 1;
       setQueue(next);
       setSteering(null);
       setSteerText("");
@@ -839,13 +845,16 @@ export function Agents({
           ? discardTaskWork(id, work.key)
           : resumeTaskWork(id, work.key, action === "finish"));
       if (onScreen.current !== id) return;
+      queueSeq.current += 1;
       setQueue(next);
       setSaid(workOutcome(work, action, next));
     } catch (err) {
       if (onScreen.current === id) setRefused({ key: work.key, text: String(err) });
     } finally {
-      setBusy(null);
-      if (onScreen.current === id) setEnded({ key: work.key, action });
+      if (onScreen.current === id) {
+        setBusy(null);
+        setEnded({ key: work.key, action });
+      }
     }
   }
 

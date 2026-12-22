@@ -11,6 +11,7 @@ pub mod amr;
 pub mod app_json;
 pub mod app_lock;
 pub mod at_context;
+pub mod anticipation;
 pub mod attach;
 pub mod audio_check;
 pub mod auto_fix;
@@ -43,7 +44,9 @@ pub mod channel;
 pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
+pub mod chat_signals;
 pub mod chat_view;
+pub mod chatgpt_siwc;
 pub mod chip_health;
 pub mod chip_rank;
 #[cfg(test)]
@@ -211,6 +214,7 @@ pub mod pulse_auto;
 pub mod pulse_ideas;
 pub mod pulse_sources;
 pub mod pulse_starter;
+pub mod pulse_weather;
 pub mod pulse_writer;
 pub mod quips;
 pub mod reactions;
@@ -405,6 +409,12 @@ pub use chat_job::{
     persist_user_turn, push_bound_message, upsert_assistant_turn, worker_gone_status, ChatRunPhase,
     ChatSendKind,
 };
+pub use chat_signals::{
+    already_recorded, append_signal as append_chat_signal, classify_user_message,
+    detect_correction_kind, is_accept, is_reask, read_signals as read_chat_signals, record_cue,
+    record_ui_action, ChatCue, ChatSignal, CorrectionKind, RegenDirection, UiAction, REASK_JACCARD,
+    REASK_WINDOW_MS, SIGNAL_CAP as CHAT_SIGNAL_CAP,
+};
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,
     chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
@@ -568,7 +578,7 @@ pub use imagine::{
     parse_video_job_status, parse_video_request_id, parse_video_url, pick_fresh_seed,
     retired_imagine_model, try_imagine_video_body, validate_video_keyframes, video_bytes_data_uri,
     video_failure_detail, video_moderation_blocked, video_request_body, video_resolution_for,
-    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, ImageEditReq,
+    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, wall_mark_legacy_saved, ImageEditReq,
     ImageGenerationReq, ImagineKind, ImagineMediaClick, ImagineSpec, ImagineToolboxDock,
     ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio, StorageOptions, VideoBodyReq,
     VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL,

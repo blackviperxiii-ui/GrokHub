@@ -27,12 +27,18 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
   const [text, setText] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const asked = useRef(0);
+  const chatRef = useRef(conversationId);
   const helpers = read.chat === conversationId ? read.helpers : [];
+
+  useEffect(() => {
+    chatRef.current = conversationId;
+  }, [conversationId]);
 
   useEffect(() => {
     let dropped = false;
     let stop: (() => void) | undefined;
     function load() {
+      if (dropped) return;
       const mine = ++asked.current;
       getQueue(conversationId).then(
         // A desktop or test harness that has no queue for this chat answers null.
@@ -48,11 +54,16 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
       if (changed === conversationId) load();
     }).then(
       (unlisten) => {
-        if (dropped) unlisten();
-        else stop = unlisten;
+        if (dropped) {
+          unlisten();
+          return;
+        }
+        stop = unlisten;
         load();
       },
-      () => load(),
+      () => {
+        if (!dropped) load();
+      },
     );
     return () => {
       dropped = true;
@@ -60,8 +71,8 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
     };
   }, [conversationId]);
 
-  function show(queue: Queue) {
-    setRead({ chat: conversationId, helpers: liveHelpers(queue.tasks) });
+  function show(queue: Queue, chat = conversationId) {
+    setRead({ chat, helpers: liveHelpers(queue.tasks) });
   }
 
   if (helpers.length === 0) return null;
@@ -70,21 +81,30 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
     event.preventDefault();
     const words = text.trim();
     if (!words) return;
-    steerTask(conversationId, id, words).then(
+    const chat = conversationId;
+    steerTask(chat, id, words).then(
       (queue) => {
+        if (chatRef.current !== chat) return;
         setText("");
         setOpen(null);
         setNote(null);
-        show(queue);
+        show(queue, chat);
       },
-      (err) => setNote(errorText(err)),
+      (err) => {
+        if (chatRef.current === chat) setNote(errorText(err));
+      },
     );
   }
 
   function halt(id: string) {
-    stopTask(conversationId, id).then(
-      (queue) => show(queue),
-      (err) => setNote(errorText(err)),
+    const chat = conversationId;
+    stopTask(chat, id).then(
+      (queue) => {
+        if (chatRef.current === chat) show(queue, chat);
+      },
+      (err) => {
+        if (chatRef.current === chat) setNote(errorText(err));
+      },
     );
   }
 

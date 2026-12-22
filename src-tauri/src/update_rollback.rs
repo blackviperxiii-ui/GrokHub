@@ -92,11 +92,23 @@ pub fn backup_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+static BACKUP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Before an update replaces `target`: copy it and record the update.
 pub fn prepare(config_dir: &Path, target: &Path, from: &str, to: &str) -> Result<(), String> {
     let backup = backup_path(target);
     let _ = std::fs::remove_file(config_dir.join(ROLLED_BACK_FILE));
-    std::fs::copy(target, &backup).map_err(|e| format!("couldn't keep the old version: {e}"))?;
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = backup.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = backup.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::copy(target, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("couldn't keep the old version: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("couldn't keep the old version: {e}"));
+    }
     save(
         config_dir,
         &Pending {

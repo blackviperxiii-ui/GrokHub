@@ -581,4 +581,29 @@ describe("Sign in with Grok", () => {
     await userEvent.click(screen.getByRole("button", { name: "Open x.ai" }));
     expect(api.openExternal).toHaveBeenCalledTimes(2);
   });
+
+  it("ignores a late poll response that resolves after Cancel", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let finishPoll!: (p: GrokSignInPoll) => void;
+      api.startGrokSignIn.mockResolvedValue({ ...CODE, interval: 1 });
+      api.pollGrokSignIn.mockImplementationOnce(() => new Promise((r) => (finishPoll = r)));
+      const onChange = vi.fn();
+      render(<GrokSignIn signedIn={null} onChange={onChange} />);
+
+      await userEvent.click(screen.getByRole("button", { name: "Sign in with Grok" }));
+      expect(await screen.findByLabelText("Sign-in code")).toHaveTextContent("ABCD-EFGH");
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(api.pollGrokSignIn).toHaveBeenCalledTimes(1);
+
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      finishPoll({ status: "ready", signedIn: { name: "User", email: "user@example.com" } });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onChange).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Signed in as/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

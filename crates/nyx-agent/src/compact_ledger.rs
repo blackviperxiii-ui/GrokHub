@@ -22,6 +22,9 @@ const LEDGER_HEAD: &str =
 const FILES_HEAD: &str = "Files written:";
 const COMMANDS_HEAD: &str = "Commands run, newest last:";
 const TODOS_HEAD: &str = "Work ledger:";
+const SCREENS_HEAD: &str = "Screenshots:";
+/// Newest screenshots whose hash and window line the ledger keeps.
+const LEDGER_SCREENSHOTS: usize = 20;
 /// The head older ledgers used for the same list.
 const OLD_TODOS_HEAD: &str = "Open todos:";
 /// Files listed; the most recently written win.
@@ -36,6 +39,7 @@ struct Ledger {
     files: Vec<String>,
     commands: Vec<String>,
     todos: Vec<String>,
+    screenshots: Vec<String>,
 }
 
 /// One line, no tags that could close the ledger early.
@@ -70,6 +74,7 @@ fn prior_ledger(items: &[InputItem]) -> Ledger {
             FILES_HEAD => list = Some(&mut ledger.files),
             COMMANDS_HEAD => list = Some(&mut ledger.commands),
             TODOS_HEAD | OLD_TODOS_HEAD => list = Some(&mut ledger.todos),
+            SCREENS_HEAD => list = Some(&mut ledger.screenshots),
             _ => {
                 if let (Some(rest), Some(list)) = (line.strip_prefix("- "), list.as_deref_mut()) {
                     list.push(rest.to_string());
@@ -323,6 +328,15 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
     } else if has_todo_calls {
         ledger.todos = open_todos(folded).iter().map(todo_line).collect();
     }
+    for line in super::dropped_screenshot_lines(folded) {
+        if !ledger.screenshots.iter().any(|seen| seen == &line) {
+            ledger.screenshots.push(line);
+        }
+    }
+    if ledger.screenshots.len() > LEDGER_SCREENSHOTS {
+        let drop = ledger.screenshots.len() - LEDGER_SCREENSHOTS;
+        ledger.screenshots.drain(..drop);
+    }
     ledger
 }
 
@@ -341,6 +355,7 @@ pub(super) fn ledger_message(
         (FILES_HEAD, &ledger.files),
         (COMMANDS_HEAD, &ledger.commands),
         (TODOS_HEAD, &ledger.todos),
+        (SCREENS_HEAD, &ledger.screenshots),
     ] {
         if list.is_empty() {
             continue;

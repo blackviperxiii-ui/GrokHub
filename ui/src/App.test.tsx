@@ -201,9 +201,9 @@ vi.mock("./Automations", () => ({
 }));
 const memoryThrows = vi.hoisted(() => ({ current: false }));
 vi.mock("./Memory", () => ({
-  Memory: () => {
+  Memory: ({ soulFocus }: { soulFocus?: { n: number } }) => {
     if (memoryThrows.current) throw new Error("Corrupt vector index");
-    return <p>Memory page</p>;
+    return <><p>Memory page</p>{soulFocus && <p>SOUL.md request {soulFocus.n}</p>}</>;
   },
 }));
 vi.mock("./Agents", () => ({
@@ -278,12 +278,17 @@ vi.mock("./Pulse", () => ({
 vi.mock("./Imagine", () => ({ Imagine: () => <p>Imagine page</p> }));
 vi.mock("./Library", () => ({ Library: () => <p>Library page</p> }));
 vi.mock("./Settings", () => ({
-  Settings: ({ caps, goTo }: { caps: Capabilities; goTo?: { section: string; model?: string } }) => (
-    <p>
-      Settings for {caps.desktopControl ? "a desktop" : "a phone"}
-      {goTo && ` at ${goTo.section}`}
-      {goTo?.model && ` on ${goTo.model}`}
-    </p>
+  Settings: ({ caps, goTo, onOpenSoul, onOpenGrowth }: { caps: Capabilities; goTo?: { section: string; model?: string; targetText?: string }; onOpenSoul?: () => void; onOpenGrowth?: () => void }) => (
+    <>
+      <p>
+        Settings for {caps.desktopControl ? "a desktop" : "a phone"}
+        {goTo && ` at ${goTo.section}`}
+        {goTo?.model && ` on ${goTo.model}`}
+      </p>
+      {goTo?.targetText && <span data-testid="settings-target">{goTo.targetText}</span>}
+      {!caps.remote && <button type="button" onClick={onOpenSoul}>Open SOUL destination</button>}
+      {!caps.remote && <button type="button" onClick={onOpenGrowth}>Open Growth destination</button>}
+    </>
   ),
 }));
 
@@ -486,15 +491,14 @@ describe("App", () => {
     expect(view("Home")).toHaveFocus();
   });
 
-  it("the top bar's pills open Personality and Privacy & data, and the web app has no personality pill", async () => {
+  it("the top bar privacy pill still opens Privacy & data and redundant personality is gone", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     api.getPrivacy.mockResolvedValue({ offlineOnly: false, sent: "0 calls sent off-device this week", sentCalls: 0 } as never);
     api.getPersonalities.mockResolvedValue({ current: "viper", presets: [{ id: "viper", name: "Viper" }] } as never);
     const { unmount } = render(<App />);
     const bar = document.querySelector(".topbar") as HTMLElement;
-    await userEvent.click(await within(bar).findByRole("button", { name: "Personality · Viper" }));
-    expect(await screen.findByText("Settings for a desktop at personality")).toBeInTheDocument();
-    await userEvent.click(within(bar).getByRole("button", { name: "Local · 0 sent" }));
+    expect(within(bar).queryByRole("button", { name: /^Personality/ })).toBeNull();
+    await userEvent.click(await within(bar).findByRole("button", { name: "Local · 0 sent" }));
     expect(await screen.findByText("Settings for a desktop at privacy")).toBeInTheDocument();
     unmount();
 
@@ -506,6 +510,19 @@ describe("App", () => {
     expect(within(webBar).queryByRole("button", { name: /^Personality/ })).toBeNull();
     api.getPrivacy.mockImplementation(() => Promise.reject(new Error("not mocked")));
     api.getPersonalities.mockImplementation(() => Promise.reject(new Error("not mocked")));
+  });
+
+  it("routes the Personality navigation callbacks to the SOUL tab and the Growth heading", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    render(<App />);
+    await openPage("Settings");
+    await userEvent.click(await screen.findByRole("button", { name: "Open SOUL destination" }));
+    expect(await screen.findByText("SOUL.md request 1")).toBeVisible();
+    expect(view("Personal")).toHaveAttribute("aria-current", "page");
+    await openPage("Settings");
+    await userEvent.click(await screen.findByRole("button", { name: "Open Growth destination" }));
+    expect(await screen.findByText("Settings for a desktop at privacy")).toBeVisible();
+    expect(screen.getByTestId("settings-target")).toHaveTextContent("What Nyx Learned & Growth");
   });
 
   it("opens Devices, whose Web access link goes to that Settings section", async () => {

@@ -46,6 +46,9 @@ export const SAVED_NOTE = "Saved. A new post is on its way.";
 export const MORE_LIKE_NOTE = "Got it. More ideas like this next time.";
 export const NOT_INTERESTED_NOTE = "Got it. Fewer ideas like this.";
 export const DISLIKE_NOTE = "Got it. A few less like that.";
+export const LESS_NOTE = "Got it. Less of that topic.";
+export const MUTE_NOTE = "Muted. Pulse will stop following that area.";
+export const UNDO_NOTE = "Restored.";
 export const SKILL_ADDED = "Skill added. It is on the Skills page.";
 export const FOR_YOU_LABEL = "For You";
 export const DAY_END = "That's all for today";
@@ -114,19 +117,10 @@ function Instructions({
   const [saving, setSaving] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  useModalFocus(box);
-  const closeOnEscape = useEffectEvent(onClose);
+  useModalFocus(box, true, undefined, onClose);
 
   useEffect(() => {
     cancel.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeOnEscape();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   function fetchPrompt() {
@@ -293,6 +287,9 @@ export function Pulse({
   const [tab, setTab] = useState<Tab>("feed");
   const { note, ok, fail, clear } = useNote();
   const [busy, setBusy] = useState(false);
+  const [undoPref, setUndoPref] = useState<{ id: string; act: "undoLess" | "undoMute" } | null>(
+    null,
+  );
   const [editing, setEditing] = useState(false);
   const [instructionsDraft, setInstructionsDraft] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -308,6 +305,7 @@ export function Pulse({
     (PulseTidyPreview & { id: string; index: number }) | null
   >(null);
   const [tidyBusy, setTidyBusy] = useState(false);
+  const tidyBox = useRef<HTMLDivElement>(null);
   const end = useRef<HTMLLIElement>(null);
   const feedList = useRef<HTMLUListElement>(null);
   const polls = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -315,11 +313,16 @@ export function Pulse({
   const closed = useRef(false);
   /** A tap in flight: a background look must not overwrite its page. */
   const acting = useRef(false);
+  const loadSeq = useRef(0);
   /** The first look failed and no page has loaded since. */
   const [loadFailed, setLoadFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [retries, setRetries] = useState(0);
   const failedLoad = useRef(false);
+
+  useModalFocus(tidyBox, tidyAsk !== null, undefined, () => {
+    if (!tidyBusy) setTidyAsk(null);
+  });
 
   /** A look that found the page: the first-look error, if any, goes with it. */
   const landed = useCallback(
@@ -335,35 +338,44 @@ export function Pulse({
   );
 
   const retryLoad = useCallback(() => {
+    const seq = ++loadSeq.current;
     setRetrying(true);
     clear();
     getPulse()
       .then(
         (next) => {
-          if (!closed.current) landed(next);
+          if (!closed.current && seq === loadSeq.current) landed(next);
         },
         (err) => {
-          if (closed.current) return;
+          if (closed.current || seq !== loadSeq.current) return;
           fail(err);
           failedLoad.current = true;
           setLoadFailed(true);
         },
       )
       .finally(() => {
-        if (!closed.current) setRetrying(false);
+        if (!closed.current && seq === loadSeq.current) setRetrying(false);
       });
   }, [clear, fail, landed]);
 
   useEffect(() => {
     closed.current = false;
-    getPulse().then(landed, (err) => {
-      fail(err);
-      failedLoad.current = true;
-      setLoadFailed(true);
-    });
+    const seq = ++loadSeq.current;
+    getPulse().then(
+      (next) => {
+        if (!closed.current && seq === loadSeq.current) landed(next);
+      },
+      (err) => {
+        if (closed.current || seq !== loadSeq.current) return;
+        fail(err);
+        failedLoad.current = true;
+        setLoadFailed(true);
+      },
+    );
     const timers = polls.current;
     return () => {
       closed.current = true;
+      loadSeq.current += 1;
       timers.forEach(clearTimeout);
     };
   }, [fail, landed]);
@@ -372,11 +384,14 @@ export function Pulse({
   useEffect(() => {
     if (!loadFailed) return;
     const retry = setTimeout(() => {
+      const seq = ++loadSeq.current;
       getPulse().then(
         (next) => {
-          if (!closed.current) landed(next);
+          if (!closed.current && seq === loadSeq.current) landed(next);
         },
-        () => setRetries((n) => n + 1),
+        () => {
+          if (!closed.current && seq === loadSeq.current) setRetries((n) => n + 1);
+        },
       );
     }, LOAD_RETRY_MS);
     return () => clearTimeout(retry);
@@ -386,9 +401,10 @@ export function Pulse({
   useEffect(() => {
     return startPoll(() => {
       if (acting.current) return;
+      const seq = loadSeq.current;
       getPulse().then(
         (next) => {
-          if (!acting.current) landed(next);
+          if (!closed.current && !acting.current && seq === loadSeq.current) landed(next);
         },
         () => {},
       );
@@ -457,17 +473,27 @@ export function Pulse({
   }
 
   async function act(id: string, what: PulseAct, done?: string) {
+    if (acting.current) return false;
     setBusy(true);
     acting.current = true;
+    const seq = ++loadSeq.current;
     try {
-      setPage(await pulseAct(id, what));
-      ok(done ?? null);
+      const next = await pulseAct(id, what);
+      if (!closed.current && seq === loadSeq.current) {
+        landed(next);
+        ok(done ?? null);
+      }
       return true;
     } catch (err) {
-      fail(err);
+      if (!closed.current && seq === loadSeq.current) fail(err);
       // The card may be gone; show what is left. Wait for it, so a later
       // action can't be overwritten by this older page.
-      await getPulse().then(setPage, () => {});
+      await getPulse().then(
+        (next) => {
+          if (!closed.current && seq === loadSeq.current) landed(next);
+        },
+        () => {},
+      );
       return false;
     } finally {
       acting.current = false;
@@ -479,15 +505,24 @@ export function Pulse({
    * a self-review card's Apply change, Revert or Save idea; Pause it; a
    * Done for you card's Undo and Stop doing this. */
   async function apply(work: () => Promise<PulseReviewDone>) {
+    if (acting.current) return;
     setBusy(true);
     acting.current = true;
+    const seq = ++loadSeq.current;
     try {
       const done = await work();
-      setPage(done.page);
-      ok(done.line);
+      if (!closed.current && seq === loadSeq.current) {
+        landed(done.page);
+        ok(done.line);
+      }
     } catch (err) {
-      fail(err);
-      await getPulse().then(setPage, () => {});
+      if (!closed.current && seq === loadSeq.current) fail(err);
+      await getPulse().then(
+        (next) => {
+          if (!closed.current && seq === loadSeq.current) landed(next);
+        },
+        () => {},
+      );
     } finally {
       acting.current = false;
       setBusy(false);
@@ -515,7 +550,13 @@ export function Pulse({
   function openIdeas() {
     setTab("ideas");
     clear();
-    getPulse().then(setPage, () => {});
+    const seq = ++loadSeq.current;
+    getPulse().then(
+      (next) => {
+        if (!closed.current && seq === loadSeq.current) landed(next);
+      },
+      () => {},
+    );
   }
 
   async function discuss(id: string) {
@@ -541,6 +582,13 @@ export function Pulse({
       await apply(() => pulsePauseAutomation(id));
       return;
     }
+    if (c.act === "remind") {
+      await apply(async () => {
+        const r = await pulseRemind(id);
+        return { page: r.page, line: r.note };
+      });
+      return;
+    }
     try {
       if (c.act === "offer") {
         if (c.mode === "live") {
@@ -554,10 +602,6 @@ export function Pulse({
         }
         const seed = await pulseOffer(id, c.index);
         onRun(seed.text, seed.conversationId);
-      } else if (c.act === "remind") {
-        const r = await pulseRemind(id);
-        setPage(r.page);
-        ok(r.note);
       }
     } catch (err) {
       fail(err);
@@ -565,13 +609,19 @@ export function Pulse({
   }
 
   async function approveTidy() {
-    if (!tidyAsk) return;
+    if (!tidyAsk || tidyBusy) return;
     setTidyBusy(true);
     try {
       const done = await pulseTidyMove(tidyAsk.id, tidyAsk.index);
       setTidyAsk(null);
       ok(done.note);
-      getPulse().then(setPage, () => {});
+      const seq = ++loadSeq.current;
+      getPulse().then(
+        (next) => {
+          if (!closed.current && seq === loadSeq.current) landed(next);
+        },
+        () => {},
+      );
     } catch (err) {
       fail(err);
     } finally {
@@ -588,10 +638,15 @@ export function Pulse({
     const look = (left: number) => {
       polls.current.push(
         setTimeout(() => {
+          if (acting.current) {
+            if (left > 1) look(left - 1);
+            return;
+          }
+          const seq = loadSeq.current;
           getPulse().then(
             (next) => {
-              if (closed.current) return;
-              setPage(next);
+              if (closed.current || acting.current || seq !== loadSeq.current) return;
+              landed(next);
               if (next.feed.some((p) => !before.has(p.id))) clear();
               else if (left > 1) look(left - 1);
             },
@@ -756,6 +811,22 @@ export function Pulse({
         />
       )}
       <StatusLine note={note} />
+      {undoPref && (
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            disabled={busy}
+            onClick={() => {
+              const next = undoPref;
+              setUndoPref(null);
+              void act(next.id, next.act, UNDO_NOTE);
+            }}
+          >
+            Undo
+          </button>
+        </div>
+      )}
       {loadFailed && page === null && (
         <div className="card-buttons">
           <button type="button" className="quiet" disabled={retrying} onClick={retryLoad}>
@@ -764,6 +835,11 @@ export function Pulse({
         </div>
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
+      {page?.weatherNote && tab === "feed" && (
+        <p className="note" role="status">
+          {page.weatherNote}
+        </p>
+      )}
       {tab === "feed" && (
         <ul
           className="rows feed"
@@ -796,6 +872,16 @@ export function Pulse({
                   })
                 }
                 onDislike={() => void act(post.id, "dislike", DISLIKE_NOTE)}
+                onLess={() => {
+                  void act(post.id, "less", LESS_NOTE).then((okAct) => {
+                    if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+                  });
+                }}
+                onMute={() => {
+                  void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+                    if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+                  });
+                }}
                 onWhy={() => pulseWhy(post.id)}
                 onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
                 onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
@@ -886,7 +972,13 @@ export function Pulse({
           initial={live}
           onClose={() => {
             setLive(null);
-            getPulse().then(setPage, () => {});
+            const seq = ++loadSeq.current;
+            getPulse().then(
+              (next) => {
+                if (!closed.current && seq === loadSeq.current) landed(next);
+              },
+              () => {},
+            );
           }}
           onAsk={(seed) => {
             setLive(null);
@@ -897,6 +989,7 @@ export function Pulse({
       {tidyAsk && (
         <div className="fix-backdrop" onClick={() => !tidyBusy && setTidyAsk(null)}>
           <div
+            ref={tidyBox}
             className="card fix-window"
             role="alertdialog"
             aria-modal="true"

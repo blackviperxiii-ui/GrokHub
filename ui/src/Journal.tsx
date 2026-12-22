@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   getJournal,
   journalAct,
@@ -38,35 +38,56 @@ export function Journal({
   const [options, setOptions] = useState<Record<string, string>>({});
   const { note, ok, fail } = useNote();
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
 
   const load = useCallback(() => {
-    getJournal().then((next) => {
-      setPage(normalizeJournal(next));
-      ok(null);
-    }, fail);
+    const seq = ++seqRef.current;
+    getJournal().then(
+      (next) => {
+        if (seq !== seqRef.current) return;
+        setPage(normalizeJournal(next));
+        ok(null);
+      },
+      (err) => {
+        if (seq === seqRef.current) fail(err);
+      },
+    );
   }, [ok, fail]);
 
   useEffect(load, [load]);
 
   async function run(work: () => Promise<JournalPage>, done?: string) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
-      setPage(normalizeJournal(await work()));
-      ok(done ?? null);
+      const next = normalizeJournal(await work());
+      if (seq === seqRef.current) {
+        setPage(next);
+        ok(done ?? null);
+      }
       return true;
     } catch (err) {
-      fail(err);
+      if (seq === seqRef.current) fail(err);
       // The cabin may have changed it; show what the file holds now.
-      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
+      await getJournal().then(
+        (next) => {
+          if (seq === seqRef.current) setPage(normalizeJournal(next));
+        },
+        () => {},
+      );
       return false;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    if (!question.trim() || busy) return;
+    if (!question.trim() || busy || busyRef.current) return;
     if (await run(() => journalAdd(question), "Added.")) setQuestion("");
   }
 
@@ -77,22 +98,31 @@ export function Journal({
   async function addOption(event: FormEvent, q: JournalQuestion) {
     event.preventDefault();
     const label = (options[q.id] ?? "").trim();
-    if (!label || busy) return;
+    if (!label || busy || busyRef.current) return;
     if (await act(q, { kind: "addOption", label })) {
       setOptions((now) => ({ ...now, [q.id]: "" }));
     }
   }
 
   async function mission(q: JournalQuestion) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const started = await journalToMission(q.id, q.mission ?? newConversationId());
       onMission(started);
     } catch (err) {
-      fail(err);
+      if (seq === seqRef.current) fail(err);
     } finally {
+      await getJournal().then(
+        (next) => {
+          if (seq === seqRef.current) setPage(normalizeJournal(next));
+        },
+        () => {},
+      );
+      busyRef.current = false;
       setBusy(false);
-      await getJournal().then((next) => setPage(normalizeJournal(next)), () => {});
     }
   }
 

@@ -65,6 +65,7 @@ export function setDirtySource(
   handlers?: EditorCloseHandlers | null,
 ): void {
   const prevLabel = labels.get(id) ?? null;
+  const prevHandlers = handlersById.get(id) ?? null;
   const labelChanged = prevLabel !== label;
 
   if (handlers === null) {
@@ -73,7 +74,10 @@ export function setDirtySource(
     handlersById.set(id, handlers);
   }
 
-  if (!labelChanged) return;
+  const nextHandlers = handlersById.get(id) ?? null;
+  const handlersChanged = prevHandlers !== nextHandlers;
+
+  if (!labelChanged && !handlersChanged) return;
   if (label === null) {
     labels.delete(id);
   } else {

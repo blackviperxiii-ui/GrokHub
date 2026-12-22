@@ -551,6 +551,8 @@ fn read_cache(config_dir: &Path, id: &str, kind: Kind) -> Vec<CachedTurn> {
         .unwrap_or_default()
 }
 
+static ZOOM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_cache(config_dir: &Path, id: &str, kind: Kind, turns: Vec<CachedTurn>) {
     let path = cache_path(config_dir, id);
     let cache = Cache {
@@ -564,9 +566,18 @@ fn write_cache(config_dir: &Path, id: &str, kind: Kind, turns: Vec<CachedTurn>) 
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = ZOOM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "zoom.json".into());
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     if std::fs::write(&tmp, raw).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

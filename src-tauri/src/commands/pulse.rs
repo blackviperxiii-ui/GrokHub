@@ -3,8 +3,8 @@
 use tauri::State;
 
 use crate::{
-    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_live, review_cards,
-    self_improve, ShellState,
+    capabilities, done_for_you, interests, model_wait, off_main, pulse, pulse_live, pulse_weather,
+    review_cards, self_improve, ShellState,
 };
 
 /// Settings → Privacy & data → What the app learned: the learning engine's
@@ -22,6 +22,29 @@ pub(crate) async fn learned_act(
     act: nyx_core::learn::view::Act,
 ) -> Result<nyx_core::learn::view::View, String> {
     off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?
+}
+
+/// Local-only private learning timeline; not part of paired-web commands.
+#[tauri::command]
+pub(crate) async fn get_growth(
+    state: State<'_, ShellState>,
+) -> Result<Vec<nyx_agent::growth::Entry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_agent::growth::list(&dir, nyx_core::now_ms())).await
+}
+
+#[tauri::command]
+pub(crate) async fn growth_act(
+    state: State<'_, ShellState>,
+    id: String,
+    action: nyx_agent::growth::Action,
+) -> Result<Vec<nyx_agent::growth::Entry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::growth::act(&dir, &id, action, nyx_agent::harness::UndoAsk::from_click())?;
+        Ok(nyx_agent::growth::list(&dir, nyx_core::now_ms()))
+    })
+    .await?
 }
 
 /// The fault report, and backup and move: one of the page's four `/learned`
@@ -382,6 +405,50 @@ pub(crate) async fn pulse_review_issue(
             text: review_cards::issue(&dir, &id, home.as_deref())?,
             copied: self_improve::issue_copied(),
         })
+    })
+    .await?
+}
+
+/// Settings → Pulse → Weather.
+#[tauri::command]
+pub(crate) async fn get_pulse_weather(
+    state: State<'_, ShellState>,
+) -> Result<pulse_weather::WeatherView, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse_weather::view(&dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_pulse_weather_enabled(
+    state: State<'_, ShellState>,
+    enabled: bool,
+) -> Result<pulse_weather::WeatherView, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse_weather::set_enabled(&dir, enabled)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_pulse_weather_units(
+    state: State<'_, ShellState>,
+    units: String,
+) -> Result<pulse_weather::WeatherView, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse_weather::set_units(&dir, &units)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn set_pulse_weather_place(
+    state: State<'_, ShellState>,
+    query: String,
+) -> Result<pulse_weather::WeatherView, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let net = pulse_weather::LiveWeatherNet::new(&dir);
+        pulse_weather::set_place(&dir, &query, &net)
     })
     .await?
 }

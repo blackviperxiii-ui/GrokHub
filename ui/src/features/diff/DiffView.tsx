@@ -89,7 +89,7 @@ export function DiffView({ diff, layout }: { diff: CodeDiff; layout: DiffLayout 
           {note}
         </p>
       ))}
-      {!diff.text && <p className="diff-note">{NO_TEXT_CHANGES}</p>}
+      {parsed.notes.length === 0 && parsed.hunks.length === 0 && <p className="diff-note">{NO_TEXT_CHANGES}</p>}
       {parsed.hunks.length > 0 && (
         <table className="diff-table">
           <colgroup>

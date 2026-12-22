@@ -32,6 +32,7 @@ pub const CODE_ONLY_TOOLS: &[&str] = &[
     "merge_subagent_work",
     "merge_work",
     "repo_map",
+    "code_explore",
     "lsp",
     "ptc",
     "run_tool_script",
@@ -39,8 +40,8 @@ pub const CODE_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// The shell and its background-task controls. Normal Chat keeps them for the
-/// user's own PC (installing and uninstalling apps, settings, local actions),
-/// behind [`super::pc_scope`], which turns back coding and repo commands.
+/// user's own PC (installing and uninstalling apps, settings, local actions,
+/// and git commands).
 pub const PC_TOOLS: &[&str] = &[
     "run_terminal_command",
     "get_command_or_subagent_output",
@@ -346,6 +347,7 @@ mod tests {
                 "merge_subagent_work",
                 "merge_work",
                 "repo_map",
+                "code_explore",
                 "lsp",
                 "ptc",
                 "run_tool_script",

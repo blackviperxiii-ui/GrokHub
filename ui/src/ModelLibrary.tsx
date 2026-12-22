@@ -24,6 +24,7 @@ import { ConfirmRow } from "./ui";
 
 export const HF_NOTE = `Find more models that run on this PC. Each one comes as quantized files (GGUF): smaller files use less memory and lose a little quality. ${PRODUCT_NAME} picks which model to use, so a download joins Auto.`;
 export const HF_NO_FILES = `No model files here that ${PRODUCT_NAME} can run.`;
+export const hfNoHits = (query: string) => `No models found for "${query}". Try another name.`;
 
 function bucketLabel(bucket: LocalBucket): string {
   switch (bucket) {
@@ -119,7 +120,8 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   /** The focus `n` the row was already scrolled to and focused for. */
   const movedFor = useRef<number | null>(null);
   const [hfQuery, setHfQuery] = useState("");
-  const [hfHits, setHfHits] = useState<HfGgufHit[]>([]);
+  /** The last finished search; null until one finishes. */
+  const [hfResults, setHfResults] = useState<{ query: string; hits: HfGgufHit[] } | null>(null);
   const [hfRepo, setHfRepo] = useState<string | null>(null);
   const [hfFiles, setHfFiles] = useState<HfGgufFile[]>([]);
   const [hfNote, setHfNote] = useState<string | null>(null);
@@ -173,6 +175,7 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     return () => cancelAnimationFrame(frame);
   }, [shown]);
 
+  const seqRef = useRef(0);
   const show = (next: LibraryView) => {
     setView(next);
     setStatus(next.status);
@@ -183,14 +186,18 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
   const run = async (act: () => Promise<LibraryView>): Promise<boolean> => {
+    const seq = ++seqRef.current;
     setError(null);
     try {
-      show(await act());
+      const next = await act();
+      if (seq === seqRef.current) show(next);
       return true;
     } catch (err) {
-      setError(errorText(err));
-      setLineupBusy(false);
-      setLineupStarted(false);
+      if (seq === seqRef.current) {
+        setError(errorText(err));
+        setLineupBusy(false);
+        setLineupStarted(false);
+      }
       return false;
     }
   };
@@ -227,22 +234,32 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   };
 
   const reload = () => {
+    const seq = ++seqRef.current;
     setError(null);
-    void getModelLibrary().then(show, (err: unknown) => setError(errorText(err)));
+    void getModelLibrary().then(
+      (next) => {
+        if (seq === seqRef.current) show(next);
+      },
+      (err: unknown) => {
+        if (seq === seqRef.current) setError(errorText(err));
+      },
+    );
   };
 
   useEffect(() => {
     let stop: (() => void) | undefined;
     let dropped = false;
+    const initSeq = ++seqRef.current;
     getModelLibrary().then(
       (next) => {
-        if (!dropped) show(next);
+        if (!dropped && initSeq === seqRef.current) show(next);
       },
       (err: unknown) => {
-        if (!dropped) setError(errorText(err));
+        if (!dropped && initSeq === seqRef.current) setError(errorText(err));
       },
     );
     void onModelLibraryEvent((next) => {
+      if (dropped) return;
       setStatus(next);
       if (!next.running && !next.job) {
         setLineupBusy(false);
@@ -251,17 +268,21 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       }
       // The worker stopped: rows changed on disk, so read them again.
       if (!next.running) {
+        const seq = ++seqRef.current;
         getModelLibrary().then(
           (fresh) => {
-            if (!dropped) show(fresh);
+            if (!dropped && seq === seqRef.current) show(fresh);
           },
           () => undefined,
         );
       }
-    }).then((un) => {
-      if (dropped) un();
-      else stop = un;
-    });
+    }).then(
+      (un) => {
+        if (dropped) un();
+        else stop = un;
+      },
+      () => undefined,
+    );
     return () => {
       dropped = true;
       stop?.();
@@ -295,6 +316,43 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
   const rowShowsActiveJob = Boolean(
     status.job &&
       visibleRows.some((row) => row.state === "downloading" && row.id === status.job?.id),
+  );
+  const lineup = view.lineup;
+  const jobActive = Boolean(status.job) || lineupBusy;
+  /** Where the one progress bar and Cancel go while a download runs: the
+   * active row when this tab shows it, else the lineup card, else a queue
+   * card of its own, so Cancel is always on the page. */
+  const barPlace: "row" | "lineup" | "queue" | null = !jobActive
+    ? null
+    : rowShowsActiveJob
+      ? "row"
+      : lineup
+        ? "lineup"
+        : "queue";
+  const progressLine = status.job
+    ? status.job.line.replace(/^Downloading\s+/i, "Downloading ")
+    : "Starting lineup download…";
+  const queueBar = (place: string, label: string, className?: string) => (
+    <>
+      <DownloadCancelBar
+        line={progressLine}
+        pct={status.job?.pct ?? 0}
+        label={label}
+        className={className}
+        onCancel={() => cancelDownloads(place)}
+        cancelLabel={canceling ? "Canceling…" : "Cancel"}
+      />
+      {status.job && (
+        <p className="note">
+          {status.queued > 0 ? `${status.queued} more after this one.` : "Last one in the queue."}
+        </p>
+      )}
+      {cancelError?.place === place && (
+        <p className="note error" role="status">
+          {cleanErrorText(cancelError.message)}
+        </p>
+      )}
+    </>
   );
 
   const action = (row: LibraryRow) => {
@@ -361,30 +419,9 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
           </button>
         );
       case "downloading":
-        return (
-          status.job && (
-            <>
-              <DownloadCancelBar
-                line={status.job.line}
-                pct={status.job.pct}
-                label={`${row.name} download progress`}
-                className="local-draft-progress"
-                onCancel={() => cancelDownloads(row.id)}
-                cancelLabel={canceling ? "Canceling…" : "Cancel"}
-              />
-              <p className="note">
-                {status.queued > 0
-                  ? `${status.queued} more after this one.`
-                  : "Last one in the queue."}
-              </p>
-              {cancelError?.place === row.id && (
-                <p className="note error" role="status">
-                  {cleanErrorText(cancelError.message)}
-                </p>
-              )}
-            </>
-          )
-        );
+        return barPlace === "row" && status.job?.id === row.id
+          ? queueBar(row.id, `${row.name} download progress`, "local-draft-progress")
+          : null;
       case "queued":
         return <p className="note">Queued.</p>;
       case "inUse":
@@ -394,16 +431,17 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
+  const hfQueryText = hfQuery.trim();
   const searchHf = async () => {
+    if (!hfQueryText || hfBusy) return;
     setHfBusy(true);
-    setHfHits([]);
+    setHfResults(null);
     setHfError(null);
     setHfNote(null);
     setHfRepo(null);
     setHfFiles([]);
     try {
-      setHfHits(await searchHfGguf(hfQuery.trim()));
-      if (!hfQuery.trim()) setHfNote(null);
+      setHfResults({ query: hfQueryText, hits: await searchHfGguf(hfQueryText) });
     } catch (err) {
       setHfError(errorText(err));
     } finally {
@@ -446,12 +484,11 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
-  const lineup = view.lineup;
   const roles = lineup ? lineupRoleLines(lineup) : [];
   const lineupDone = Boolean(lineup && lineup.ids.length === 0);
-  const jobActive = Boolean(status.job) || lineupBusy;
-  const lineupDownloading =
-    jobActive && (lineupBusy || lineupStarted || (Boolean(status.job) && !rowShowsActiveJob));
+  /** The lineup was started here and its queue still runs. */
+  const lineupRunning = jobActive && (lineupBusy || lineupStarted);
+  const lineupDownloading = barPlace === "lineup" || lineupRunning;
   const allRows = view.tabs.flatMap((t) => t.rows);
   const roleLabel = (role: string): { text: string; className: string; retryId?: string } => {
     const name = lineupRoleName(role);
@@ -488,10 +525,6 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
       className: downloaded ? "lineup-role-downloaded" : "lineup-role-needed",
     };
   };
-  const cancelProgressLine = status.job
-    ? status.job.line.replace(/^Downloading\s+/i, "Downloading ")
-    : "Starting lineup download…";
-  const cancelPct = status.job?.pct ?? 0;
 
   return (
     <div className="local-library" aria-label="Download models">
@@ -527,28 +560,12 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
             </ul>
           )}
           <div className="local-library-lineup-actions">
-            {lineupDownloading ? (
-              <>
-                <DownloadCancelBar
-                  line={cancelProgressLine}
-                  pct={cancelPct}
-                  label="Lineup download progress"
-                  onCancel={() => cancelDownloads("lineup")}
-                  cancelLabel={canceling ? "Canceling…" : "Cancel"}
-                />
-                {status.job && (
-                  <p className="note">
-                    {status.queued > 0
-                      ? `${status.queued} more after this one.`
-                      : "Last one in the queue."}
-                  </p>
-                )}
-                {cancelError?.place === "lineup" && (
-                  <p className="note error" role="status">
-                    {cleanErrorText(cancelError.message)}
-                  </p>
-                )}
-              </>
+            {barPlace === "lineup" ? (
+              queueBar("lineup", "Lineup download progress")
+            ) : lineupRunning ? (
+              <button type="button" className="quiet" disabled>
+                Downloading lineup…
+              </button>
             ) : lineup.ids.length > 0 ? (
               <button type="button" onClick={startLineup}>
                 Download lineup
@@ -587,6 +604,14 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
               )}
             </div>
           )}
+        </section>
+      )}
+      {barPlace === "queue" && (
+        <section className="local-library-lineup" aria-label="Download queue">
+          <h4>Downloading</h4>
+          <div className="local-library-lineup-actions">
+            {queueBar("queue", "Download progress")}
+          </div>
         </section>
       )}
       <div
@@ -742,16 +767,22 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
               value={hfQuery}
               onChange={(e) => setHfQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void searchHf();
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) void searchHf();
               }}
             />
-            <button type="button" className="quiet" disabled={hfBusy} onClick={() => void searchHf()}>
+            <button
+              type="button"
+              className="quiet"
+              disabled={hfBusy || !hfQueryText}
+              onClick={() => void searchHf()}
+            >
               Search
             </button>
           </div>
-          {hfHits.length > 0 && (
+          {hfResults?.hits.length === 0 && <p className="note">{hfNoHits(hfResults.query)}</p>}
+          {hfResults && hfResults.hits.length > 0 && (
             <ul aria-label="Hugging Face results">
-              {hfHits.map((hit) => (
+              {hfResults.hits.map((hit) => (
                 <li key={hit.repo} className="local-library-row">
                   <p>{hit.repo}</p>
                   <p className="note">

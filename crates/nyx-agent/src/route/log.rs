@@ -223,6 +223,29 @@ pub struct RouteRecord {
     /// On-device runtime for this call (tok/s, placement, draft accept).
     #[serde(default, skip_serializing_if = "local_none")]
     pub local: Option<RouteLocal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RouteComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<RouteExecution>,
+}
+
+/// Policy-weighted alternatives evaluated with the same live eligibility
+/// snapshot. They were never sent and have no measured answer or cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteComparison {
+    pub cost_weighted: Option<Chosen>,
+    pub quality_weighted: Option<Chosen>,
+    /// The warm-runtime admission signal, not a clearance for every model.
+    pub warm_local_eligible: bool,
+}
+
+/// Transport status is not answer correctness; verification is separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteExecution {
+    Completed,
+    Failed,
+    Unobserved,
 }
 
 /// One model switch inside a call (failover PR 7): the model that stopped,

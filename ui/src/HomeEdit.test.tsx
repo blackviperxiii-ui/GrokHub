@@ -153,10 +153,16 @@ describe("Edit Home", () => {
 
   it("focuses the panel/first control on mount, marks Save primary, and closes on Escape", async () => {
     const onDone = vi.fn();
+    let loadCatalog!: (catalog: HomeCatalog) => void;
+    api.homeCatalog.mockReturnValueOnce(new Promise((resolve) => { loadCatalog = resolve; }));
     render(<HomeEdit onDone={onDone} />);
-    const save = await screen.findByRole("button", { name: "Save" });
-    expect(save).toHaveClass("primary");
-    expect(screen.getByRole("button", { name: "Mission Control" })).toHaveFocus();
+    expect(screen.getByRole("region", { name: "Edit Home" })).toHaveFocus();
+
+    // Save can exist before the focus effect runs. Wait for the user's
+    // actual focus target, not just for a control to be present.
+    loadCatalog(CATALOG);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mission Control" })).toHaveFocus());
+    expect(screen.getByRole("button", { name: "Save" })).toHaveClass("primary");
     await userEvent.keyboard("{Escape}");
     expect(onDone).toHaveBeenCalledWith(false);
   });

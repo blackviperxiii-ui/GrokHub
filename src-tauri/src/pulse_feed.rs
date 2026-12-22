@@ -61,6 +61,8 @@ pub const BUDGET_USED: &str = "Today's post budget is used. The feed picks up to
 static STATE: Mutex<()> = Mutex::new(());
 /// One read-change-write of the idea state at a time.
 static IDEAS: Mutex<()> = Mutex::new(());
+/// Serializes local source-cache writes, never network or model work.
+static SOURCE_CACHE: Mutex<()> = Mutex::new(());
 /// One run at a time.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Wakes the clock early (a saved prompt or explicit feedback owes a check).
@@ -81,6 +83,32 @@ fn state_lock() -> MutexGuard<'static, ()> {
 
 fn state_path(config_dir: &Path) -> PathBuf {
     config_dir.join(pw::STATE_FILE)
+}
+
+/// Change click-owned source state against the latest cache.
+pub(crate) fn update_source_cache<T>(
+    path: &Path,
+    update: impl FnOnce(&mut ps::SourceCache) -> (T, bool),
+) -> Result<T, String> {
+    let _lock = SOURCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = ps::load_cache(path);
+    let (result, changed) = update(&mut cache);
+    if changed {
+        ps::save_cache(path, &cache)?;
+    }
+    Ok(result)
+}
+
+/// A scan owns fetch/run/budget state, not feedback written while it waited
+/// for the network or writer. Publish just its fields under the same lock.
+fn save_scan_cache(path: &Path, mut scanned: ps::SourceCache) -> Result<(), String> {
+    update_source_cache(path, |latest| {
+        std::mem::swap(&mut scanned.source_bias, &mut latest.source_bias);
+        std::mem::swap(&mut scanned.places, &mut latest.places);
+        std::mem::swap(&mut scanned.related, &mut latest.related);
+        *latest = scanned;
+        ((), true)
+    })
 }
 
 pub fn images_dir(config_dir: &Path) -> PathBuf {
@@ -224,6 +252,63 @@ pub fn with_state<T>(
     let out = f(&mut state);
     pw::save_state(&path, &state)?;
     Ok(out)
+}
+
+/// A removed Like must not survive in the model's prior taste summary.
+pub(crate) fn retract_love(config_dir: &Path, title: &str, now_ms: u64) -> Result<(), String> {
+    // Match the same whitespace normalization and character cap used
+    // when the event was stored. Invalidate the old note even if the
+    // corresponding event has already aged out of the bounded list.
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(pw::TASTE_EVENT_CHARS)
+        .collect();
+    with_state(config_dir, |state| {
+        match std::fs::remove_file(config_dir.join(pw::TASTE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        state
+            .taste_events
+            .retain(|event| !(event.kind == TasteKind::Love && event.text == title));
+        state.taste_event_ms = now_ms
+            .max(state.taste_event_ms)
+            .max(state.taste_built_ms.saturating_add(1));
+        Ok(())
+    })?
+}
+
+/// Undo Less must not leave the writer's "less of this" note in place.
+pub(crate) fn retract_less(config_dir: &Path, title: &str, now_ms: u64) -> Result<(), String> {
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(pw::TASTE_EVENT_CHARS)
+        .collect();
+    with_state(config_dir, |state| {
+        match std::fs::remove_file(config_dir.join(pw::TASTE_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some(at) = state
+            .taste_events
+            .iter()
+            .rposition(|event| event.kind == TasteKind::Less && event.text == title)
+        {
+            state.taste_events.remove(at);
+        }
+        state.taste_event_ms = now_ms
+            .max(state.taste_event_ms)
+            .max(state.taste_built_ms.saturating_add(1));
+        Ok(())
+    })?
 }
 
 pub fn state(config_dir: &Path) -> WriterState {
@@ -563,7 +648,8 @@ fn taste_summary(
     now_ms: u64,
 ) -> String {
     let path = config_dir.join(pw::TASTE_FILE);
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let read_note = || std::fs::read_to_string(&path).unwrap_or_default();
+    let current = read_note();
     if !state.taste_stale() {
         return current;
     }
@@ -583,13 +669,73 @@ fn taste_summary(
         .ok()
         .and_then(|r| pw::parse_taste(&r))
     else {
-        return current;
+        return read_note();
     };
-    if pw::write_atomic(&path, &note).is_err() {
-        return current;
+    // Unlike can invalidate the previous note while its rebuild is in
+    // flight. Don't restore a stale draft after that event was removed.
+    let published = with_state(config_dir, |live| {
+        if live.taste_events != state.taste_events
+            || live.taste_event_ms != state.taste_event_ms
+            || pw::write_atomic(&path, &note).is_err()
+        {
+            return false;
+        }
+        live.taste_built_ms = now_ms.max(state.taste_event_ms);
+        true
+    });
+    if matches!(published, Ok(true)) {
+        note
+    } else {
+        read_note()
     }
-    let _ = with_state(config_dir, |s| s.taste_built_ms = now_ms);
-    note
+}
+
+/// Starter packs whose listed sources are not on the person's lists yet.
+fn unfollowed_starter_areas(settings: &ps::SourceSettings) -> Vec<String> {
+    nyx_core::pulse_starter::PACKS
+        .iter()
+        .filter(|pack| {
+            !pack
+                .sources
+                .iter()
+                .any(|(kind, entry)| settings_follows(settings, *kind, entry))
+        })
+        .map(|pack| pack.id.to_string())
+        .collect()
+}
+
+fn settings_follows(settings: &ps::SourceSettings, kind: ps::SourceKind, entry: &str) -> bool {
+    let list = match kind {
+        ps::SourceKind::Reddit => &settings.subreddits,
+        ps::SourceKind::GithubReleases => &settings.repos,
+        ps::SourceKind::YouTube => &settings.channels,
+        ps::SourceKind::Rss => &settings.feeds,
+        ps::SourceKind::HackerNews | ps::SourceKind::WebSearch => return false,
+    };
+    list.iter().any(|have| have.eq_ignore_ascii_case(entry))
+}
+
+fn recent_area_counts(cards: &[nyx_core::UpdateCard], now_ms: u64) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for card in cards {
+        if !pc::pulse_visible(card, now_ms) {
+            continue;
+        }
+        if now_ms >= card.created_at.saturating_add(pc::TODAY_WINDOW_MS) {
+            continue;
+        }
+        let area = pc::pulse_area(card);
+        if let Some((_, n)) = counts.iter_mut().find(|(id, _)| id == &area) {
+            *n += 1;
+        } else {
+            counts.push((area, 1));
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(area, n)| format!("- {area}: {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The source lists and per-kind switches in `app.json` (`pulseSources`),
@@ -601,6 +747,49 @@ fn source_settings(config_dir: &Path) -> ps::SourceSettings {
         .and_then(|v| v.get("pulseSources").cloned())
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+fn permits_related(related: &ps::Related, muted: &impl Fn(&str) -> bool) -> bool {
+    !muted(&related.query) && related.topic.as_deref().is_none_or(|topic| !muted(topic))
+}
+
+/// Claim independently eligible queries. An already-scheduled URL serves
+/// the same search; keep its established attribution, or fill an empty one.
+fn take_related_requests(
+    cache: &mut ps::SourceCache,
+    settings: &ps::SourceSettings,
+    scheduled: &mut Vec<SourceReq>,
+    now_ms: u64,
+    muted: &impl Fn(&str) -> bool,
+) -> bool {
+    let before = cache.related.len();
+    cache.related.retain(|related| {
+        if muted(&related.query) {
+            return true;
+        }
+        // Prefer an allowed anchor over an anonymous contribution.
+        let mut allowed = related
+            .topics()
+            .filter(|topic| topic.is_none_or(|text| !muted(text)));
+        let Some(first) = allowed.next() else {
+            return true;
+        };
+        let topic = first.or_else(|| allowed.flatten().next());
+        let planned = ps::Related::untracked(related.query.clone(), topic.map(str::to_string));
+        let requests = ps::related_requests(settings, std::slice::from_ref(&planned), now_ms);
+        let dispatched = !requests.is_empty();
+        for request in requests {
+            if let Some(existing) = scheduled.iter_mut().find(|item| item.url == request.url) {
+                if existing.topic.is_none() {
+                    existing.topic = request.topic;
+                }
+            } else {
+                scheduled.push(request);
+            }
+        }
+        !dispatched
+    });
+    cache.related.len() != before
 }
 
 fn write_post(
@@ -631,8 +820,9 @@ fn write_post(
         &reactions_store,
         now_ms,
     );
-    let topics =
+    let mut topics =
         ps::merge_context_topics(&signals.search_topics(&profile.search_topics()), &memory);
+    topics.retain(|topic| !signals.topic_is_muted(topic));
     let settings = source_settings(config_dir);
     let mut reqs = ps::requests_for(&settings, &topics, cache.runs, now_ms);
     let taste_hint = std::fs::read_to_string(config_dir.join(pw::TASTE_FILE)).unwrap_or_default();
@@ -641,29 +831,28 @@ fn write_post(
             reqs.push(req);
         }
     }
-    let probes = profile.probe_queries(nyx_core::interests::PROBE_MAX);
-    if !probes.is_empty() {
-        for req in ps::related_requests(&settings, &probes, now_ms) {
-            if !reqs.iter().any(|existing| existing.url == req.url) {
-                reqs.push(req);
-            }
+    let muted = |text: &str| signals.topic_is_muted(text);
+    let mut probes = profile.probe_queries(nyx_core::interests::PROBE_MAX);
+    probes.retain(|related| permits_related(related, &muted));
+    for req in ps::related_requests(&settings, &probes, now_ms) {
+        if !reqs.iter().any(|existing| existing.url == req.url) {
+            reqs.push(req);
         }
     }
-    // Drain More like this / Like related searches when a search kind is on.
-    if !cache.related.is_empty() {
-        let related_reqs = ps::related_requests(&settings, &cache.related, now_ms);
-        if !related_reqs.is_empty() {
-            reqs.extend(related_reqs);
-            cache.related.clear();
-            let _ = ps::save_cache(&cache_path, &cache);
-        }
-    }
-    if reqs.is_empty() {
-        return Ok(Outcome::Nothing(NOTHING_TO_READ.into()));
-    }
+    // Includes searches from taste and game context, not only topic rotation.
+    reqs.retain(|req| req.topic.as_deref().is_none_or(|topic| !muted(topic)));
     let day = ps::local_day(now_ms, state.utc_offset_min);
     if cache.calls_on(day) >= ps::SUMMARY_CALLS_PER_DAY {
         return Ok(Outcome::Nothing(BUDGET_USED.into()));
+    }
+    // Clicks after this claim belong to the next scan, even when they
+    // repeat a query this scan just took.
+    update_source_cache(&cache_path, |latest| {
+        let changed = take_related_requests(latest, &settings, &mut reqs, now_ms, &muted);
+        ((), changed)
+    })?;
+    if reqs.is_empty() {
+        return Ok(Outcome::Nothing(NOTHING_TO_READ.into()));
     }
     let got = ps::gather(&reqs, &mut cache, now_ms, &mut |req, have| {
         net.source(req, have)
@@ -682,9 +871,27 @@ fn write_post(
     let cards = crate::pulse::cards(config_dir)?;
     let posted_urls: Vec<String> = cards.iter().flat_map(|c| c.citations.clone()).collect();
     let posted_titles: Vec<String> = cards.iter().map(|c| c.title.clone()).collect();
-    let picks = ps::pick_new(&ranked, &cache, &posted_urls, &posted_titles);
+    let mut shown_areas: Vec<String> = cards
+        .iter()
+        .filter(|c| {
+            pc::pulse_visible(c, now_ms)
+                && now_ms < c.created_at.saturating_add(pc::TODAY_WINDOW_MS)
+        })
+        .map(pc::pulse_area)
+        .collect();
+    shown_areas.sort();
+    shown_areas.dedup();
+    let explore_areas = unfollowed_starter_areas(&settings);
+    let picks = ps::pick_new_mixed(
+        &ranked,
+        &cache,
+        &posted_urls,
+        &posted_titles,
+        &shown_areas,
+        &explore_areas,
+    );
     if picks.is_empty() {
-        ps::save_cache(&cache_path, &cache)?;
+        save_scan_cache(&cache_path, cache)?;
         return Ok(Outcome::Nothing(nyx_core::update_feed::HONEST_EMPTY.into()));
     }
     let mut taste = taste_summary(config_dir, model, client, state, &mut cache, day, now_ms);
@@ -693,7 +900,7 @@ fn write_post(
         taste = format!("{}\n{liked}", taste.trim()).trim().to_string();
     }
     if !cache.take_call_on(day) {
-        ps::save_cache(&cache_path, &cache)?;
+        save_scan_cache(&cache_path, cache)?;
         return Ok(Outcome::Nothing(BUDGET_USED.into()));
     }
     let mut research = pw::research_from(&picks);
@@ -707,6 +914,14 @@ fn write_post(
         }
         topics_section.push_str(&mem_section);
     }
+    let recent_areas = recent_area_counts(&cards, now_ms);
+    if !recent_areas.is_empty() {
+        if !topics_section.is_empty() {
+            topics_section.push_str("\n\n");
+        }
+        topics_section.push_str("Areas posted in the last day:\n");
+        topics_section.push_str(&recent_areas);
+    }
     let messages = pw::writer_messages(&pw::WriterInput {
         prompt: state.prompt_or_default(),
         taste: &taste,
@@ -717,7 +932,7 @@ fn write_post(
     let reply = match ask(client, model, &messages) {
         Ok(reply) => reply,
         Err(err) => {
-            ps::save_cache(&cache_path, &cache)?;
+            save_scan_cache(&cache_path, cache)?;
             return Err(err);
         }
     };
@@ -728,7 +943,7 @@ fn write_post(
                 // Model explicitly skipped these items: don't repeat them.
                 ps::mark_seen(&mut cache, &picks);
             }
-            ps::save_cache(&cache_path, &cache)?;
+            save_scan_cache(&cache_path, cache)?;
             return Ok(Outcome::Nothing(why));
         }
     };
@@ -747,7 +962,7 @@ fn write_post(
         .collect();
     ps::mark_seen(&mut cache, &used);
     cache.mark_source_posts(&used);
-    ps::save_cache(&cache_path, &cache)?;
+    save_scan_cache(&cache_path, cache)?;
     Ok(Outcome::Posted(id))
 }
 
@@ -959,6 +1174,7 @@ fn tick(
     fill_images(config_dir, net().as_ref(), now);
     let state = state(config_dir);
     let quiet = quiet_now(config_dir, &state, now);
+    crate::pulse_weather::tick(config_dir, now, just_opened, quiet);
     if !pw::writer_due(&state, now, just_opened, quiet) {
         return;
     }
@@ -1409,6 +1625,181 @@ mod tests {
     }
 
     const POST: &str = r#"{"title":"Async closures are stable in Rust 1.99","snippet":"Rust 1.99 makes [async closures stable](https://blog.rust-lang.org/2026/10/20/Rust-1.99.html), per [a rumor](https://made-up.example/x).","icon":"🦀","why":"You follow Rust."}"#;
+
+    #[test]
+    fn related_claims_only_scheduled_queries_and_uses_both_mute_fields() {
+        let mut cache = ps::SourceCache::default();
+        cache.queue_related("paper storage", Some("muted topic"));
+        cache.queue_related("muted topic weekly", None);
+        cache.queue_related("greenhouse design", Some("gardening"));
+        cache.queue_related("bread starter", None);
+        let mut requests = Vec::new();
+        let muted = |text: &str| text.contains("muted topic");
+        let mut settings = ps::SourceSettings {
+            hacker_news: false,
+            reddit: false,
+            web_search: false,
+            ..Default::default()
+        };
+        assert!(!take_related_requests(
+            &mut cache,
+            &settings,
+            &mut requests,
+            NOW,
+            &muted
+        ));
+        assert_eq!(cache.related.len(), 4);
+        settings.hacker_news = true;
+        assert!(take_related_requests(
+            &mut cache,
+            &settings,
+            &mut requests,
+            NOW,
+            &muted
+        ));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            cache
+                .related
+                .iter()
+                .map(|r| r.query.as_str())
+                .collect::<Vec<_>>(),
+            ["paper storage", "muted topic weekly"]
+        );
+    }
+
+    #[test]
+    fn scheduled_duplicate_fulfills_the_queue_without_another_fetch() {
+        let settings = ps::SourceSettings {
+            hacker_news: true,
+            reddit: false,
+            web_search: false,
+            ..Default::default()
+        };
+        let mut cache = ps::SourceCache::default();
+        cache.queue_related_for_card("card-a", "forecast notes", Some("muted"));
+        cache.queue_related_for_card("card-b", "forecast notes", Some("public transit"));
+        let existing = ps::Related::untracked("forecast notes".into(), None);
+        let mut planned = ps::related_requests(&settings, &[existing], NOW);
+        assert_eq!(planned.len(), 1);
+
+        assert!(take_related_requests(
+            &mut cache,
+            &settings,
+            &mut planned,
+            NOW,
+            &|text| text == "muted"
+        ));
+        assert!(cache.related.is_empty());
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].topic.as_deref(), Some("public transit"));
+
+        cache.queue_related_for_card("card-b", "forecast notes", Some("new anchor"));
+        assert!(take_related_requests(
+            &mut cache,
+            &settings,
+            &mut planned,
+            NOW,
+            &|_| false
+        ));
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].topic.as_deref(), Some("public transit"));
+        assert!(cache.related.is_empty());
+    }
+
+    #[test]
+    fn unlike_invalidates_the_taste_note_and_defeats_a_stale_rebuild() {
+        let d = dirs("retract-taste");
+        let title = "An   older favorite";
+        let mut before = with_state(&d.config, |s| {
+            s.note_taste(TasteKind::Love, title, NOW - 2);
+            s.note_taste(TasteKind::Discuss, "Rust release notes", NOW - 1);
+            s.taste_built_ms = NOW;
+            s.clone()
+        })
+        .unwrap();
+        let path = d.config.join(pw::TASTE_FILE);
+        std::fs::write(&path, "The old favorite still appears in the summary.").unwrap();
+
+        retract_love(&d.config, title, NOW + 1).unwrap();
+        assert!(!path.exists());
+        let after = state(&d.config);
+        assert!(after.taste_stale());
+        assert_eq!(after.taste_events.len(), 1);
+        assert_eq!(after.taste_events[0].kind, TasteKind::Discuss);
+
+        // A scan that took its input before Unlike may finish after it.
+        before.taste_built_ms = 0;
+        let old_client = Script::new(&["The old favorite still appears in the summary."]);
+        let mut cache = ps::SourceCache::default();
+        assert!(taste_summary(
+            &d.config,
+            "grok-test",
+            &old_client,
+            &before,
+            &mut cache,
+            1,
+            NOW + 2
+        )
+        .is_empty());
+        assert_eq!(old_client.seen.lock().unwrap().len(), 1);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&d.config);
+    }
+
+    #[test]
+    fn feedback_recorded_during_fetch_survives_the_writer_cache_save() {
+        struct FeedbackDuringFetch {
+            path: PathBuf,
+            wrote_feedback: AtomicBool,
+        }
+
+        impl Net for FeedbackDuringFetch {
+            fn source(&self, req: &SourceReq, have: Option<&CacheEntry>) -> Fetched {
+                if !self.wrote_feedback.swap(true, Ordering::SeqCst) {
+                    update_source_cache(&self.path, |cache| {
+                        cache.nudge_source("Rust Blog", -1);
+                        cache.queue_related("Rust async closures", Some("rust"));
+                        cache.note_place(ps::SourceKind::Reddit, "rust");
+                        ((), true)
+                    })
+                    .expect("click can save while the scan is fetching");
+                }
+                FakeNet.source(req, have)
+            }
+
+            fn page(&self, url: &str) -> Result<String, String> {
+                FakeNet.page(url)
+            }
+
+            fn image(&self, url: &str) -> Result<Vec<u8>, FetchErr> {
+                FakeNet.image(url)
+            }
+        }
+
+        let d = dirs("feedback-during-fetch");
+        let net = FeedbackDuringFetch {
+            path: d.config.join(ps::CACHE_FILE),
+            wrote_feedback: AtomicBool::new(false),
+        };
+        update_source_cache(&net.path, |cache| {
+            cache.nudge_source("Rust Blog", 2);
+            ((), true)
+        })
+        .unwrap();
+        let outcome = run_once(&d.config, "grok-test", &Script::new(&[POST]), &net, NOW).unwrap();
+        assert!(matches!(outcome, Outcome::Posted(_)));
+        let after = ps::load_cache(&net.path);
+        assert_eq!(after.source_bias.get("Rust Blog"), Some(&1));
+        assert_eq!(after.related.len(), 1);
+        assert_eq!(after.related[0].query, "Rust async closures");
+        assert_eq!(after.places.len(), 1);
+        assert_eq!(after.places[0].hits, 1);
+        assert_eq!(after.runs, 1);
+        assert_eq!(after.summary_calls, 1);
+        assert!(!after.seen.is_empty());
+        let _ = std::fs::remove_dir_all(&d.config);
+    }
 
     #[test]
     fn a_run_writes_one_post_with_checked_cites_and_a_cached_image() {

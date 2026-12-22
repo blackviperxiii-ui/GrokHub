@@ -451,7 +451,9 @@ fn a_running_anticheat_blocks_everything_and_names_itself() {
 fn input_window_and_screen_tools_are_guarded_and_file_tools_are_not() {
     for t in [
         "screenshot",
+        "screen_controls",
         "click",
+        "set_control_text",
         "move",
         "drag",
         "scroll",

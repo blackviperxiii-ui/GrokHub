@@ -68,6 +68,20 @@ verified = "2026-12-17"
 estimate = false
 
 [[model]]
+key = "claude-opus-5.6"
+search = 95
+source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "claude-sonnet-5.6"
+search = 93
+source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
 key = "claude-opus-5.5"
 search = 95
 source = "https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool"
@@ -128,6 +142,55 @@ key = "minimax/minimax-m3.1-flash"
 search = 57
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
 verified = "2026-12-17"
+estimate = true
+
+[[model]]
+key = "openai/gpt-6.3-astra"
+search = 94
+source = "https://openrouter.ai/openai/gpt-6.3-astra"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-6.2-astra"
+search = 92
+source = "https://openrouter.ai/openai/gpt-6.2-astra"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-6.2-sol"
+search = 90
+source = "https://openrouter.ai/openai/gpt-6.2-sol"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-5.4"
+search = 88
+source = "https://openrouter.ai/openai/gpt-5.4"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-5.4-mini"
+search = 81
+source = "https://openrouter.ai/openai/gpt-5.4-mini"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-5.4-pro"
+search = 89
+source = "https://openrouter.ai/openai/gpt-5.4-pro"
+verified = "2026-12-21"
+estimate = true
+
+[[model]]
+key = "openai/gpt-chat-latest"
+search = 81
+source = "https://openrouter.ai/openai/gpt-chat-latest"
+verified = "2026-12-21"
 estimate = true
 
 [[model]]
@@ -376,7 +439,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "qwen3-coder-30b-a3b-heretic-q4_k_m"
+key = "qwen3-coder-30b-a3b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -397,7 +460,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "devstral-small2-24b-abliterated-q4_k_m"
+key = "devstral-small2-24b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -411,14 +474,14 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "mistral-ministral3-14b-reasoning-heretic-q4_k_m"
+key = "mistral-ministral3-14b-reasoning-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl"
+key = "mistral-ministral3-8b-reasoning-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"
@@ -439,7 +502,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "ibm-granite4.2-3b-heretic-q4_k_m"
+key = "qwen2.5-coder-7b-instruct-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"

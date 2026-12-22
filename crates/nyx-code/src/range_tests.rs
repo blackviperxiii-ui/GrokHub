@@ -232,3 +232,39 @@ fn undo_and_keep_touch_one_file_never_a_folder_and_delete_nothing_on_a_bad_mark(
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn working_tree_reads_a_fresh_repo_with_no_index_yet() {
+    let root = std::env::temp_dir().join(format!("nyx-code-range-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("ws");
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| git_env(&dir, args, &[]).unwrap().0;
+    if run(&["init", "-q", "-b", "main"]) != 0 {
+        return;
+    }
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    assert!(
+        !dir.join(".git").join("index").is_file(),
+        "a new repo has no index until the first add"
+    );
+    let tree = working_tree(&dir).expect("fresh repo working tree");
+    let (code, listing) = git_env(&dir, &["ls-tree", "-r", "--name-only", &tree], &[]).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(listing.trim(), "a.txt");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corrupt_marks_json_is_preserved_and_refuses_overwrite() {
+    let Some((root, dir)) = fixture("corrupt-marks") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = marks_path(&config);
+    std::fs::write(&file, "{not json").unwrap();
+    assert!(save_mark(&config, &dir, "1".repeat(40)).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+    let _ = std::fs::remove_dir_all(root);
+}

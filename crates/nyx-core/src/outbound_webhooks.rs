@@ -67,18 +67,31 @@ pub fn outbound_path(config_dir: &Path) -> PathBuf {
     config_dir.join("channels").join("outbound.json")
 }
 
+static OUTBOUND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static OUTBOUND_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_outbound_checked(config_dir: &Path) -> Result<Vec<OutboundHook>, String> {
+    let raw = match std::fs::read_to_string(outbound_path(config_dir)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| format!("outbound.json unreadable: {e}"))
+}
+
 pub fn load_outbound(config_dir: &Path) -> Vec<OutboundHook> {
-    std::fs::read_to_string(outbound_path(config_dir))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    load_outbound_checked(config_dir).unwrap_or_default()
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_file_name(format!(".outbound.json.{}.tmp", std::process::id()));
+    let seq = OUTBOUND_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".outbound.json.{}.{seq}.tmp", std::process::id()));
     crate::state::write_private_synced(&tmp, text.as_bytes()).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -174,7 +187,8 @@ pub fn add_outbound(
     if !public_http_url(url) || !url.to_ascii_lowercase().starts_with("https://") {
         return Err("An outbound webhook URL must be a public https address.".into());
     }
-    let mut hooks = load_outbound(config_dir);
+    let _guard = OUTBOUND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hooks = load_outbound_checked(config_dir)?;
     if hooks.iter().any(|h| h.name == name) {
         return Err(format!("There's already an outbound webhook named {name}."));
     }
@@ -219,7 +233,8 @@ pub fn parse_kinds(raw: &str) -> Result<Vec<LifecycleKind>, String> {
 
 /// True when an outbound hook by that name was removed.
 pub fn remove_outbound(config_dir: &Path, name: &str) -> Result<bool, String> {
-    let mut hooks = load_outbound(config_dir);
+    let _guard = OUTBOUND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hooks = load_outbound_checked(config_dir)?;
     let before = hooks.len();
     hooks.retain(|h| h.name != name);
     if hooks.len() == before {

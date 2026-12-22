@@ -65,6 +65,27 @@ function defaultFallbackBounds(): RailBounds {
   return { width, height };
 }
 
+const MIN_USABLE_RAIL_HEIGHT = 40;
+
+function usableRailSize(width: number, height: number): boolean {
+  if (width < RAIL_MIN_WIDTH || height <= 0) return false;
+  const viewportH = typeof window !== "undefined" ? window.innerHeight : 0;
+  if (height < MIN_USABLE_RAIL_HEIGHT && viewportH >= 200) return false;
+  return true;
+}
+
+function measureRail(el: HTMLElement): { width: number; height: number } {
+  const rect = el.getBoundingClientRect();
+  let width = Math.round(rect.width);
+  let height = Math.round(rect.height);
+  if (height <= 0) {
+    const parentH = el.parentElement?.getBoundingClientRect().height ?? 0;
+    if (parentH > 0) height = Math.round(parentH);
+    else if (typeof window !== "undefined" && window.innerHeight > 0) height = window.innerHeight;
+  }
+  return { width, height };
+}
+
 function specsEqual(a: RailCardSpec, b: RailCardSpec): boolean {
   return (
     a.id === b.id &&
@@ -109,27 +130,63 @@ export function RailProvider({
     };
 
     const el = railRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
+    if (!el) {
       return clearHoverTimer;
     }
 
-    const update = (width: number, height: number) => {
-      if (width <= 0 && height <= 0) return;
+    const commit = (width: number, height: number) => {
       setMeasured((prev) => (prev && prev.width === width && prev.height === height ? prev : { width, height }));
     };
 
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        update(Math.round(entry.contentRect.width), Math.round(entry.contentRect.height));
+    const apply = (width: number, height: number) => {
+      if (usableRailSize(width, height)) {
+        commit(width, height);
+        return;
       }
-    });
-    observer.observe(el);
+      const live = measureRail(el);
+      if (usableRailSize(live.width, live.height)) {
+        commit(live.width, live.height);
+        return;
+      }
+      setMeasured((prev) => (prev && usableRailSize(prev.width, prev.height) ? prev : null));
+    };
 
-    const rect = el.getBoundingClientRect();
-    update(Math.round(rect.width), Math.round(rect.height));
+    const remeasure = () => {
+      const live = measureRail(el);
+      apply(live.width, live.height);
+    };
+
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          apply(Math.round(entry.contentRect.width), Math.round(entry.contentRect.height));
+        }
+      });
+      observer.observe(el);
+    }
+    remeasure();
+
+    const onViewport = () => remeasure();
+    window.addEventListener("resize", onViewport);
+
+    let dprQuery: MediaQueryList | null = null;
+    const onDpr = () => {
+      remeasure();
+      armDpr();
+    };
+    const armDpr = () => {
+      if (typeof window.matchMedia !== "function") return;
+      dprQuery?.removeEventListener("change", onDpr);
+      dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprQuery.addEventListener("change", onDpr);
+    };
+    armDpr();
 
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
+      window.removeEventListener("resize", onViewport);
+      dprQuery?.removeEventListener("change", onDpr);
       clearHoverTimer();
     };
   }, []);

@@ -94,6 +94,18 @@ describe("QuickChips", () => {
     expect(screen.queryByRole("button", { name: "One" })).toBeNull();
   });
 
+  it("routes × on anticipate chips through onHide like any other chip", async () => {
+    // Shell chip_outcome treats anticipate:* × as rating-neutral; the strip
+    // still uses the same onHide path.
+    const onHide = vi.fn();
+    const chips = engineStripChips([
+      chip("anticipate:loop:pack", "Pack for the trip"),
+    ]);
+    render(<QuickChips chips={chips} onTap={vi.fn()} onHide={onHide} />);
+    await userEvent.click(screen.getByRole("button", { name: "Hide Pack for the trip" }));
+    expect(onHide).toHaveBeenCalledWith(chips[0]);
+  });
+
   it("centers a lone chip on the strip ±1px", () => {
     expect(stylesCss).toMatch(/\.quick-chips-items\s*\{[^}]*justify-content:\s*center/s);
     const chips: StripChip[] = [{ id: "a", label: "Alone", hideable: false }];
@@ -406,5 +418,32 @@ describe("useChipRow", () => {
     await act(async () => {});
     expect(api.quickChips).not.toHaveBeenCalled();
     expect(screen.queryByRole("group")).toBeNull();
+  });
+
+  it("hides the previous chat's chips immediately when conversationId changes", async () => {
+    api.quickChips
+      .mockResolvedValueOnce([chip("c1", "Old chip", { action: "ask" })])
+      .mockReturnValueOnce(new Promise(() => {}));
+    const Switcher = ({ id }: { id: string }) => {
+      const row = useChipRow({ surface: "composer", conversationId: id, draft: "", busy: false, active: true });
+      return (
+        <QuickChips
+          chips={engineStripChips(row.chips)}
+          busy={false}
+          onTap={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.picked(found);
+          }}
+          onHide={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.hide(found);
+          }}
+        />
+      );
+    };
+    const { rerender } = render(<Switcher id="chat-a" />);
+    expect(await screen.findByRole("button", { name: "Old chip" })).toBeVisible();
+    rerender(<Switcher id="chat-b" />);
+    expect(screen.queryByRole("button", { name: "Old chip" })).toBeNull();
   });
 });

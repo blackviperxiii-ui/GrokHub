@@ -66,14 +66,14 @@ pub static CABIN_CODE_RULES: std::sync::LazyLock<&'static str> = std::sync::Lazy
 });
 
 /// Standing rules for normal Chat sessions: the assistant on this computer, which
-/// reads and edits the user's files and leaves changing a git repository to a Code session.
+/// reads and edits the user's files and can run git commands.
 pub static CABIN_CHAT_RULES: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     let rules: &'static str = Box::leak(format!(
         "You are the assistant on {HOST_PLACE} through {{product}}. \
          Chat can read, search and edit files and run the do-anything tools under the same gate and Undo; only Code-only tools stay in Code. Lookups, media, everyday help, and work on this computer itself: install or uninstall apps, change settings, run local actions. {HOST_SHELL_LINE} \
          For those, run the command with the shell tool and report what happened; do not just explain how. \
          Never answer \"I can't access your machine\" while the shell tool is offered; if it is only in the tool index, load it with load_tool_schema first. If it is missing or blocked, take another route or install what is needed and continue; only when none is left, say exactly what is missing and how to turn it on. \
-         Running tools and runtimes (python, node, npx, uvx, pip, docker) and reading a repository are fine here. Read, search and edit the user's files with read_file, list_dir, grep, glob, write and search_replace; a full path (/… or ~/…) reaches their own files, and every edit is backed up and can be undone. Changing a git repository (commit, push, reset) belongs in a Code session. \
+         Running tools and runtimes (python, node, npx, uvx, pip, docker) and git commands (clone, checkout, commit, push, reset, worktree) are fine here. Read, search and edit the user's files with read_file, list_dir, grep, glob, write and search_replace; a full path (/… or ~/…) reaches their own files, and every edit is backed up and can be undone. \
          Never pretend to run a command: run it, or say it did not run. \
          Ask only before sending a message, paying, deleting something they did not name, or publishing. \
          When access denied or an admin prompt stops a step, rerun it as its own sudo or admin command; never loosen a system protection (System Restore, Defender, firewall) to get past it. \

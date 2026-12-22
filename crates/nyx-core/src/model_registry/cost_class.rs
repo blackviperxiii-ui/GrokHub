@@ -153,6 +153,14 @@ pub fn classify(
             CostClass::NewProvider
         };
     }
+    if rec.sources == [SourceKind::ChatGptPlan] {
+        // Sign in with ChatGPT: the plan covers the tokens.
+        return if grok_build {
+            CostClass::Unknown
+        } else {
+            CostClass::Included
+        };
+    }
     if rec.sources == [SourceKind::Local] {
         // An on-device model costs nothing and needs no sign-in.
         return if grok_build {
@@ -192,6 +200,13 @@ pub fn classify(
 /// premium route.
 pub fn probe_class(reg: &Registry, cred: Credential, id: &str) -> CostClass {
     if cred != Credential::Plan {
+        return CostClass::Unknown;
+    }
+    // ChatGPT plan tokens are included for routing, and they are not the Grok plan pool the probe and evals spend.
+    if reg
+        .get(id)
+        .is_some_and(|r| r.sources == [SourceKind::ChatGptPlan])
+    {
         return CostClass::Unknown;
     }
     let class = classify(
@@ -417,8 +432,23 @@ mod tests {
                 &[SourceKind::OpenAiCompatible],
             ),
             row("anthropic/model-b", None, &[SourceKind::Anthropic]),
+            row("chatgpt/gpt-plan", Some(0), &[SourceKind::ChatGptPlan]),
             row("grok-4.7", Some(150_000), BOTH),
         ]);
+        for cred in [Credential::Plan, Credential::ApiKey, Credential::None] {
+            assert_eq!(
+                classify(
+                    &r,
+                    "chatgpt/gpt-plan",
+                    cred,
+                    false,
+                    RouteOpts::default(),
+                    15.0
+                ),
+                CostClass::Included,
+                "chatgpt {cred:?}"
+            );
+        }
         for cred in [Credential::Plan, Credential::ApiKey, Credential::None] {
             for id in ["openrouter/vendor/model-a", "anthropic/model-b"] {
                 assert_eq!(
@@ -437,6 +467,10 @@ mod tests {
         assert_eq!(
             probe_class(&r, Credential::Plan, "openrouter/vendor/model-a"),
             CostClass::NewProvider
+        );
+        assert_eq!(
+            probe_class(&r, Credential::Plan, "chatgpt/gpt-plan"),
+            CostClass::Unknown
         );
         assert_eq!(CostClass::NewProvider.as_str(), "new_provider");
     }

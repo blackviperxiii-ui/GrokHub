@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { FileStack, Images } from "lucide-react";
 import {
+  battlenetCover,
   battlenetOpenFolder,
   battlenetPlay,
   chatMedia,
@@ -18,7 +19,9 @@ import {
   listChatArtifacts,
   onWallNews,
   openChatArtifact,
+  removeCreation,
   revealChatArtifact,
+  saveChatMediaToLibrary,
   type BattlenetGame,
   type ChatArtifact,
   type CoverShape,
@@ -27,12 +30,15 @@ import {
   type LibraryPage,
   type Mission,
 } from "./api";
+import { errorText } from "./errorText";
 import { Lightbox } from "./features/chat/Lightbox";
 import { copyText } from "./features/clipboard/copyText";
 import { FluidGrid, PageShell, SplitPane } from "./LayoutPrimitives";
 import { useModalFocus } from "./ui";
 import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
+import { safeExternalUrl } from "./external";
+import { inShell } from "./transport";
 
 export type LibraryTab =
   | "all"
@@ -181,6 +187,7 @@ export function playtimeLabel(minutes: number): string {
 }
 
 const coverKey = (appId: number, shape: CoverShape) => `${appId}:${shape}`;
+const bnetCoverKey = (product: string, shape: CoverShape) => `bnet:${product}:${shape}`;
 
 function initials(name: string): string {
   const words = name.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w));
@@ -292,7 +299,15 @@ function companionTarget(tile: LibraryTile): CompanionTarget {
     : { kind: "battlenet", seed: tile.game.seed };
 }
 
-function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void }) {
+function CreationThumb({
+  tile,
+  onOpen,
+  onRemove,
+}: {
+  tile: ImagineTile;
+  onOpen: () => void;
+  onRemove?: () => void;
+}) {
   const ref = useRef<HTMLButtonElement>(null);
   const [near, setNear] = useState(false);
   const [src, setSrc] = useState("");
@@ -330,7 +345,19 @@ function CreationThumb({ tile, onOpen }: { tile: ImagineTile; onOpen: () => void
           <span className="imagine-video" aria-hidden="true" />
         )}
       </button>
-      <span className="imagine-caption">{label}</span>
+      <div className="imagine-tile-foot">
+        <span className="imagine-caption">{label}</span>
+        {onRemove && (
+          <button
+            type="button"
+            className="quiet"
+            aria-label={`Remove ${label} from Creations`}
+            onClick={onRemove}
+          >
+            Remove
+          </button>
+        )}
+      </div>
     </li>
   );
 }
@@ -472,6 +499,25 @@ function OpenErrorBanner({
   );
 }
 
+function LoadErrorBanner({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="library-creations-status">
+      <p className="error" role="alert">
+        {message}
+      </p>
+      <button type="button" className="quiet" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  );
+}
+
 function GalleryMore({
   shown,
   total,
@@ -507,23 +553,42 @@ function ArtifactsGallery({
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const [saves, setSaves] = useState<Record<string, "saving" | "saved">>({});
+  const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
+  const liveRef = useRef(true);
+
+  useEffect(() => {
+    liveRef.current = true;
+    return () => {
+      liveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof listChatArtifacts !== "function") return;
     let live = true;
     listChatArtifacts().then(
       (list) => {
-        if (live) setItems(list);
+        if (live) {
+          setItems(list);
+          setError(null);
+        }
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
       live = false;
     };
-  }, []);
+  }, [loadTry]);
+
+  function retryLoad() {
+    setItems(null);
+    setError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   const visible = filterArtifacts(items ?? [], query);
   const extra = more.query === query ? more.extra : 0;
@@ -540,7 +605,7 @@ function ArtifactsGallery({
     try {
       await step();
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     }
   }
 
@@ -548,13 +613,29 @@ function ArtifactsGallery({
     setNote((await copyText(path)) ? "Copied." : "Couldn't copy.");
   }
 
+  async function saveToLibrary(item: ChatArtifact) {
+    if (item.kind !== "image" && item.kind !== "video") return;
+    if (saves[item.id] || typeof saveChatMediaToLibrary !== "function") return;
+    setNote(null);
+    setSaves((prev) => ({ ...prev, [item.id]: "saving" }));
+    try {
+      await saveChatMediaToLibrary(item.path, item.name);
+      if (!liveRef.current) return;
+      setSaves((prev) => ({ ...prev, [item.id]: "saved" }));
+    } catch (err) {
+      if (!liveRef.current) return;
+      setSaves((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      setNote(errorText(err));
+    }
+  }
+
   return (
     <div className="library-creations library-artifacts">
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {note && (
         <p className="note" role="status">
@@ -603,6 +684,28 @@ function ArtifactsGallery({
                   <button type="button" className="quiet" onClick={() => void copyPath(item.path)}>
                     Copy
                   </button>
+                  {(item.kind === "image" || item.kind === "video") &&
+                    typeof saveChatMediaToLibrary === "function" && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-label={
+                          saves[item.id] === "saved"
+                            ? `Saved ${item.name}`
+                            : saves[item.id] === "saving"
+                              ? `Saving ${item.name}`
+                              : `Save ${item.name} to Library`
+                        }
+                        disabled={saves[item.id] === "saving" || saves[item.id] === "saved"}
+                        onClick={() => void saveToLibrary(item)}
+                      >
+                        {saves[item.id] === "saved"
+                          ? "Saved"
+                          : saves[item.id] === "saving"
+                            ? "Saving…"
+                            : "Save to Library"}
+                      </button>
+                    )}
                 </div>
               </li>
             ))}
@@ -640,7 +743,11 @@ function ArtifactsGallery({
           onOpen={() =>
             void run(async () => {
               if (typeof openChatArtifact === "function") await openChatArtifact(open.item.path);
-              else if (open.item.kind === "link") window.open(open.item.path, "_blank", "noopener");
+              else if (open.item.kind === "link") {
+                const safe = safeExternalUrl(open.item.path);
+                if (!safe) throw new Error("Only web links (http or https) can be opened.");
+                window.open(safe, "_blank", "noopener,noreferrer");
+              }
             })
           }
           onCopy={() => void copyPath(open.item.path)}
@@ -699,7 +806,17 @@ function CreationsGallery({ query }: { query: string }) {
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [more, setMore] = useState<{ query: string; extra: number }>({ query: "", extra: 0 });
+  const [loadTry, setLoadTry] = useState(0);
   const attemptRef = useRef(0);
+  const canRemove = inShell() && typeof removeCreation === "function";
+
+  function removeTile(tile: ImagineTile) {
+    removeCreation(tile.id).then(
+      (page) => setTiles(page?.tiles ?? []),
+      (err) =>
+        setOpenError(`Couldn't remove ${tile.title || "that creation"}: ${errorText(err)}`),
+    );
+  }
 
   function openTile(tile: ImagineTile) {
     setOpenError(null);
@@ -712,16 +829,25 @@ function CreationsGallery({ query }: { query: string }) {
     let live = true;
     getImagine().then(
       (page) => {
-        if (live) setTiles(page?.tiles ?? []);
+        if (live) {
+          setTiles(page?.tiles ?? []);
+          setError(null);
+        }
       },
       (err) => {
-        if (live) setError(String(err));
+        if (live) setError(errorText(err));
       },
     );
     return () => {
       live = false;
     };
-  }, []);
+  }, [loadTry]);
+
+  function retryLoad() {
+    setTiles(null);
+    setError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   useEffect(() => {
     if (typeof onWallNews !== "function") return;
@@ -783,11 +909,7 @@ function CreationsGallery({ query }: { query: string }) {
           )}
         </div>
       )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       <OpenErrorBanner message={openError} onDismiss={() => setOpenError(null)} />
       {tiles === null && !error && <p className="empty">Loading saved creations…</p>}
       {tiles !== null && tiles.length === 0 && (
@@ -803,7 +925,12 @@ function CreationsGallery({ query }: { query: string }) {
         <>
           <ul className="imagine-gallery" aria-label="Creations">
             {shown.map((item) => (
-              <CreationThumb key={item.id} tile={item} onOpen={() => openTile(item)} />
+              <CreationThumb
+                key={item.id}
+                tile={item}
+                onOpen={() => openTile(item)}
+                onRemove={canRemove ? () => removeTile(item) : undefined}
+              />
             ))}
           </ul>
           <GalleryMore
@@ -838,20 +965,49 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
   const [picked, setPicked] = useState<LibraryPick | null>(null);
   const [covers, setCovers] = useState<Record<string, string | null>>({});
   const [note, setNote] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadTry, setLoadTry] = useState(0);
   const [busy, setBusy] = useState(false);
   const asked = useRef(new Set<string>());
 
   useEffect(() => {
-    getLibrary().then(setPage, (err) => setNote(String(err)));
+    let live = true;
+    getLibrary().then(
+      (next) => {
+        if (!live) return;
+        setPage(next);
+        setLoadError(null);
+      },
+      (err) => {
+        if (live) setLoadError(errorText(err));
+      },
+    );
     getBattlenet().then(
-      (p) => setBnet(p.games),
-      () => setBnet([]),
+      (p) => {
+        if (live) setBnet(p.games);
+      },
+      () => {
+        if (live) setBnet([]);
+      },
     );
     getMission().then(
-      (p) => setMission(p.mission),
-      () => setMission(null),
+      (p) => {
+        if (live) setMission(p.mission);
+      },
+      () => {
+        if (live) setMission(null);
+      },
     );
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [loadTry]);
+
+  function retryLoad() {
+    setPage(null);
+    setLoadError(null);
+    setLoadTry((n) => n + 1);
+  }
 
   function wantSteam(appId: number, shape: CoverShape) {
     const key = coverKey(appId, shape);
@@ -863,23 +1019,38 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     );
   }
 
+  function wantBnet(product: string, shape: CoverShape) {
+    const key = bnetCoverKey(product, shape);
+    if (asked.current.has(key)) return;
+    asked.current.add(key);
+    battlenetCover(product, shape).then(
+      (src) => setCovers((now) => ({ ...now, [key]: src })),
+      () => setCovers((now) => ({ ...now, [key]: null })),
+    );
+  }
+
   const objective = objectiveText(mission);
   const shown =
     page || bnet.length > 0 ? filterTiles(page?.games ?? [], bnet, tab, query, objective) : [];
   const tile = shown.find((t) => samePick(picked, pickOf(t))) ?? shown[0];
 
   const steamId = tile?.kind === "steam" ? tile.game.appId : undefined;
+  const bnetProduct = tile?.kind === "battlenet" ? tile.game.product : undefined;
   const wantWide = useEffectEvent((appId: number) => wantSteam(appId, "wide"));
+  const wantBnetWide = useEffectEvent((product: string) => wantBnet(product, "wide"));
   useEffect(() => {
     if (steamId !== undefined) wantWide(steamId);
   }, [steamId]);
+  useEffect(() => {
+    if (bnetProduct !== undefined) wantBnetWide(bnetProduct);
+  }, [bnetProduct]);
 
   async function playSteam(g: LibraryGame) {
     setBusy(true);
     try {
       setNote(await libraryPlay(g.appId));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -890,7 +1061,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     try {
       setNote(await battlenetPlay(g.product));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -901,7 +1072,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
     try {
       setNote(await battlenetOpenFolder(g.product));
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -956,12 +1127,15 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
         <ArtifactsGallery query={query} onOpenChat={onOpenChat} />
       ) : (
         <>
+          {loadError && <LoadErrorBanner message={loadError} onRetry={retryLoad} />}
           {note && (
             <p className="note" role="status">
               {note}
             </p>
           )}
-          {page === null && bnet.length === 0 && !note && <p className="empty">Loading your games…</p>}
+          {page === null && bnet.length === 0 && !note && !loadError && (
+            <p className="empty">Loading your games…</p>
+          )}
           {emptyLibrary && <p className="empty">{emptyLibrary}</p>}
           {emptyFilter && !emptyLibrary && (
             <div className="empty">
@@ -992,7 +1166,9 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     key={tileKey(t)}
                     tile={t}
                     src={
-                      t.kind === "steam" ? covers[coverKey(t.game.appId, "tall")] : undefined
+                      t.kind === "steam"
+                        ? covers[coverKey(t.game.appId, "tall")]
+                        : covers[bnetCoverKey(t.game.product, "tall")]
                     }
                     picked={samePick(picked ?? pickOf(tile), pickOf(t))}
                     onPick={() => {
@@ -1001,6 +1177,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     }}
                     onWant={() => {
                       if (t.kind === "steam") wantSteam(t.game.appId, "tall");
+                      else wantBnet(t.game.product, "tall");
                     }}
                   />
                 ))}
@@ -1010,7 +1187,9 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                   name={tileName(tile)}
                   seed={tileSeed(tile)}
                   src={
-                    tile.kind === "steam" ? covers[coverKey(tile.game.appId, "wide")] : undefined
+                    tile.kind === "steam"
+                      ? covers[coverKey(tile.game.appId, "wide")]
+                      : covers[bnetCoverKey(tile.game.product, "wide")]
                   }
                   shape="wide"
                 />

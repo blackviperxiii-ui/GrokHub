@@ -78,6 +78,7 @@ pub mod replay;
 pub mod safety_events;
 mod self_improve;
 mod self_manage;
+pub mod desktop_journal;
 pub mod side_effects;
 mod span;
 pub mod span_retention;

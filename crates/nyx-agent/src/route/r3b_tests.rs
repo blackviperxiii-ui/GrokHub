@@ -926,6 +926,100 @@ fn effort_maps_per_provider_golden_bodies() {
     );
 }
 
+/// Claude 5.6 always thinks: reasoning off goes as Low effort with room
+/// to think, never as a request that turns thinking off, and a strict
+/// schema never reaches it (its structured outputs are not a strict match).
+#[test]
+fn claude_5_6_never_turns_thinking_off_and_gets_no_strict_schema() {
+    let mut req = turn("none");
+    req.text_format = Some(crate::client::TextFormat {
+        name: "shape",
+        schema: r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+    });
+    for (model, effort) in [
+        ("claude-opus-5-6", "none"),
+        ("claude-sonnet-5-6", "minimal"),
+    ] {
+        let body = request_body(
+            ProviderKind::Anthropic,
+            model,
+            Some(effort),
+            &req,
+            Some(128_000),
+        );
+        assert_eq!(body["output_config"], json!({"effort": "low"}), "{model}");
+        assert_eq!(body["max_tokens"], json!(32_000), "{model}");
+        let wire = body.to_string();
+        for banned in ["\"thinking\"", "\"strict\"", "output_format", "json_schema"] {
+            assert!(!wire.contains(banned), "{model}: {banned} in {wire}");
+        }
+        // A normal effort passes through untouched.
+        let high = request_body(ProviderKind::Anthropic, model, Some("high"), &req, None);
+        assert_eq!(high["output_config"], json!({"effort": "high"}), "{model}");
+        assert_eq!(high["max_tokens"], json!(32_000), "{model}");
+    }
+    // A model that can still think less keeps the old shape.
+    let old = request_body(
+        ProviderKind::Anthropic,
+        "claude-sonnet-5-5",
+        Some("none"),
+        &req,
+        Some(128_000),
+    );
+    assert!(old.get("output_config").is_none());
+    assert_eq!(old["max_tokens"], json!(8192));
+    assert!(providers::always_thinks("anthropic/claude-opus-5.6"));
+    assert!(!providers::always_thinks("claude-opus-5-5"));
+}
+
+/// Claude 5.6 no longer streams thinking summaries: one that comes whole
+/// on its block's start still reaches the chat and the turn.
+#[test]
+fn a_thinking_summary_that_arrives_whole_still_reaches_the_chat() {
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Check the weather first.\",\"signature\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Sunny.\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (dir, _wire) = sse_setup("anthropic-whole-thinking", sse);
+    save_registry(&dir, &fleet()).unwrap();
+    let mut thought: Vec<String> = Vec::new();
+    let out = providers::stream_model(
+        &dir,
+        "chat:default",
+        AN_MODEL,
+        Some("high"),
+        &hello(),
+        CALL_DATA,
+        "conv-1:12",
+        &CancelToken::new(),
+        &mut |ev| {
+            if let StreamEvent::ReasoningDelta(t) = ev {
+                thought.push(t);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(thought, ["Check the weather first."]);
+    assert_eq!(out.reasoning, "Check the weather first.");
+    assert_eq!(out.text, "Sunny.");
+}
+
 #[test]
 fn replies_map_back_to_turns() {
     let t = providers::parse_openai_reply(r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c9","type":"function","function":{"name":"weather","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":1},"prompt_tokens_details":{"cached_tokens":4},"cost":0.001}}"#).unwrap();
@@ -2172,6 +2266,10 @@ fn two_back_to_back_turns_load_the_local_model_once_and_note_it_once() {
 
 struct LocalChat;
 
+/// Same answers as [`LocalChat`], but not already loaded, so light chat
+/// stays online until a cloud hop fails.
+struct ColdLocalChat;
+
 impl super::local::LocalRuntime for LocalChat {
     fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
         Ok(json!({ "label": labels[0], "score": 0.9 }))
@@ -2189,6 +2287,28 @@ impl super::local::LocalRuntime for LocalChat {
     ) -> Result<String, String> {
         on_delta("local here");
         Ok("local here".into())
+    }
+}
+
+impl super::local::LocalRuntime for ColdLocalChat {
+    fn classify(&self, text: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+        LocalChat.classify(text, labels)
+    }
+    fn summarize(&self, text: &str, max: u32) -> Result<serde_json::Value, String> {
+        LocalChat.summarize(text, max)
+    }
+    fn difficulty(&self, text: &str) -> Result<serde_json::Value, String> {
+        LocalChat.difficulty(text)
+    }
+    fn chat_stream(
+        &self,
+        messages: &[super::local::ChatMessage],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        LocalChat.chat_stream(messages, on_delta)
+    }
+    fn warmed(&self) -> bool {
+        false
     }
 }
 
@@ -2327,7 +2447,6 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
 #[test]
 fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
     use nyx_core::adult_guard::{ADULT_VOICE, LOCAL_ONLY_MISSING};
-    use nyx_core::personality::EXPLICIT_SAFETY_LINE;
     let (dir, wire) = setup("adult-unload");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
@@ -2336,8 +2455,10 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
     };
-    let system =
-        format!("RULES\n\nPersonality: Whore mode. Flirty. {ADULT_VOICE}\n{EXPLICIT_SAFETY_LINE}");
+    let system = format!(
+        "RULES\n\nPersonality: Muse. Flirty. {ADULT_VOICE}\n{}",
+        nyx_core::personality::SAFETY_LINE
+    );
     let history = vec![
         say("system", &system),
         say("user", "wanna have some sexy time"),
@@ -5156,5 +5277,275 @@ fn recorded_native_search_error_falls_back_once_to_local_chain() {
         .any(|t| t["function"]["name"] == "web_search"));
     assert_eq!(out.calls.len(), 1);
     assert_eq!(out.calls[0].name, "web_search");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const FREE_A: &str = "openrouter/vendor/free-a:free";
+const FREE_B: &str = "openrouter/vendor/free-b:free";
+const FREE_C: &str = "openrouter/vendor/free-c:free";
+const FREE_D: &str = "openrouter/vendor/free-d:free";
+const FREE_POOL: [&str; 4] = [FREE_A, FREE_B, FREE_C, FREE_D];
+
+const POLICY_404: &str = r#"{"error":{"message":"0 endpoints out of 1 requested are available matching your guardrail restrictions and data policy. ZDR violation (account settings)"}}"#;
+
+fn free_meta(id: &str) -> ModelMeta {
+    ModelMeta {
+        id: id.into(),
+        context_length: Some(128_000),
+        prices: Prices {
+            prompt: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        },
+        efforts: Some(vec!["low".into(), "high".into()]),
+        tool_calling: Some(true),
+        ..ModelMeta::default()
+    }
+}
+
+fn free_fleet(with_xai: bool) -> Registry {
+    let mut reg = Registry::default();
+    if with_xai {
+        reg.entitlement.credential = Credential::Plan;
+    } else {
+        reg.entitlement.credential = Credential::None;
+    }
+    let mut listings = Vec::new();
+    if with_xai {
+        listings.push(Listing::new(
+            SourceKind::XaiApi,
+            vec![xai("grok-4.7", 350_000), xai("grok-4.3", 150_000)],
+        ));
+    }
+    listings.push(Listing::new(
+        SourceKind::OpenAiCompatible,
+        FREE_POOL.iter().map(|id| free_meta(id)).collect(),
+    ));
+    listings.push(Listing::new(
+        SourceKind::Local,
+        super::local::TIERS
+            .iter()
+            .map(|t| super::local::tier_meta(t))
+            .collect(),
+    ));
+    reg.apply_refresh(&listings, &[], 1);
+    reg
+}
+
+/// OpenRouter `:free` posts fail with `status`/`body`; any other OpenRouter
+/// model answers. Counts `:free` chat posts.
+struct FreeFailWire {
+    status: u16,
+    body: String,
+    sent: Mutex<Vec<String>>,
+}
+
+impl FreeFailWire {
+    fn policy() -> Self {
+        Self {
+            status: 404,
+            body: POLICY_404.into(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+    fn limited() -> Self {
+        Self {
+            status: 429,
+            body: r#"{"error":{"message":"Rate limit exceeded"}}"#.into(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+    fn free_posts(&self) -> usize {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.contains(":free"))
+            .count()
+    }
+    fn posts(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+}
+
+impl ProviderTransport for FreeFailWire {
+    fn get(&self, _url: &str, _headers: &[(String, String)]) -> Result<HttpReply, String> {
+        Ok(HttpReply {
+            status: 200,
+            body: OR_LIST.into(),
+            headers: Vec::new(),
+        })
+    }
+    fn post(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        body: &str,
+    ) -> Result<HttpReply, String> {
+        self.sent.lock().unwrap().push(body.into());
+        if body.contains(":free") {
+            Ok(HttpReply {
+                status: self.status,
+                body: self.body.clone(),
+                headers: Vec::new(),
+            })
+        } else {
+            Ok(HttpReply {
+                status: 200,
+                body: OR_REPLY.into(),
+                headers: Vec::new(),
+            })
+        }
+    }
+}
+
+fn grant_openrouter(dir: &Path) {
+    add_provider(dir, OR_URL, KEY, NOW).unwrap();
+    grant_destination(dir, OR_DEST, CALL_DATA, UserClick::from_click()).unwrap();
+}
+
+#[test]
+fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
+    let dir = test_dir("or-free-policy-escape");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let out = live::stream_routed(
+        &grok,
+        &chat("or-free-policy-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("a refused :free pool hands the turn to another cloud model");
+    assert_eq!(out.text, "hello from grok");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "POLICY_REFUSED on one :free model must not burn the rest of the :free pool: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let now = nyx_core::now_ms();
+    assert!(
+        live::cooling(&dir, FREE_B, now),
+        "the rest of the :free pool stays out for this account policy"
+    );
+
+    // Other cloud is down: this computer's model takes the turn.
+    // Cold local so light chat still tries OpenRouter first.
+    let dir_local = test_dir("or-free-policy-local");
+    providers::use_vault_for(&dir_local, Arc::new(MemoryVault::default()));
+    let wire_local = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir_local, wire_local.clone());
+    let _cfg_local = crate::perm::ConfigGuard::set(&dir_local);
+    save_registry(&dir_local, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir_local);
+    let _on = super::local::ForceOn::with(Some(Arc::new(ColdLocalChat)));
+    let local = live::stream_routed(
+        &XaiDown,
+        &chat("or-free-policy-local-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("local answers when the :free pool is refused and the other cloud is down");
+    assert_eq!(local.text, "local here");
+    assert_eq!(wire_local.free_posts(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir_local);
+}
+
+#[test]
+fn repeated_openrouter_free_limits_escape_before_the_retry_cap() {
+    let dir = test_dir("or-free-limit-escape");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::limited());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let out = live::stream_routed(
+        &grok,
+        &chat("or-free-limit-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    )
+    .expect("same-pool :free limits hand off before the attempt cap");
+    assert_eq!(out.text, "hello from grok");
+    let free = wire.free_posts();
+    assert!(
+        (1..=2).contains(&free),
+        "at most two :free tries on handoff:limit, got {free}: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn non_stream_call_model_falls_back_on_provider_policy_refused() {
+    let dir = test_dir("or-free-policy-call-model");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let grok = GrokOk(Mutex::new(String::new()));
+    let call = super::ModelCall::xai(
+        FREE_A,
+        None,
+        "chat:default",
+        "or-free-policy-call-1",
+        vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("hey".into())],
+        }],
+    );
+    let routed = super::call_model(&grok, &call, &CancelToken::new())
+        .expect("non-stream call_model leaves a refused :free provider model");
+    assert_eq!(routed.out.text, "hello from grok");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "non-stream must not walk the :free pool: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn every_route_failing_policy_refused_stops_without_looping() {
+    let dir = test_dir("or-free-policy-exhaust");
+    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
+    let wire = Arc::new(FreeFailWire::policy());
+    providers::use_transport_for(&dir, wire.clone());
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &free_fleet(true)).unwrap();
+    grant_openrouter(&dir);
+    let out = live::stream_routed(
+        &XaiDown,
+        &chat("or-free-policy-exhaust-1", &["hey"]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    assert!(out.is_err(), "every cloud route failed: {out:?}");
+    assert_eq!(
+        wire.free_posts(),
+        1,
+        "a refused :free pool is tried once, not once per model: {:?}",
+        wire.sent.lock().unwrap()
+    );
+    assert!(
+        wire.posts() <= 2,
+        "failover stays bounded: {:?}",
+        wire.sent.lock().unwrap()
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

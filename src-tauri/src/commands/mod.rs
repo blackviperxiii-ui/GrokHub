@@ -2,6 +2,7 @@
 //! Handlers are registered in `lib.rs`'s `tauri::generate_handler![]`.
 
 pub(crate) mod channels;
+pub(crate) mod chat_handoff;
 pub(crate) mod chat_history;
 pub(crate) mod chat_project;
 pub(crate) mod code;
@@ -10,6 +11,7 @@ pub(crate) mod connectors;
 pub(crate) mod desktop_nyx;
 pub(crate) mod fleet;
 pub(crate) mod games;
+pub(crate) mod held_followups;
 pub(crate) mod imagine;
 pub(crate) mod media;
 pub(crate) mod memory;

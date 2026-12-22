@@ -2,6 +2,7 @@
 
 pub(crate) mod batch;
 pub(crate) mod board_cards;
+mod code_explore;
 pub(crate) mod coding;
 pub(crate) mod connections;
 pub(crate) mod control;
@@ -176,11 +177,7 @@ impl ToolOutput {
 
     /// Failed result with a kind and one-line hint. The model-facing text
     /// starts with a stable `[kind] hint` prefix, then the tool's own words.
-    pub fn err_kind(
-        text: impl Into<String>,
-        kind: ToolErrorKind,
-        hint: impl Into<String>,
-    ) -> Self {
+    pub fn err_kind(text: impl Into<String>, kind: ToolErrorKind, hint: impl Into<String>) -> Self {
         let body = text.into();
         let hint = hint.into();
         Self {
@@ -279,10 +276,7 @@ pub(crate) fn retry_transient_once(
     first: ToolOutput,
     redo: impl FnOnce() -> ToolOutput,
 ) -> (ToolOutput, bool) {
-    if !first
-        .error_kind
-        .is_some_and(ToolErrorKind::is_transient)
-    {
+    if !first.error_kind.is_some_and(ToolErrorKind::is_transient) {
         return (first, false);
     }
     std::thread::sleep(TRANSIENT_TOOL_BACKOFF);
@@ -451,7 +445,7 @@ pub fn dispatch_for_job(
     match name {
         "write" => write::run(ctx.workspace, ctx.session, &args),
         "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
-        "run_terminal_command" => run_shell(ctx, &args),
+        "run_terminal_command" => run_shell_in(ctx, &args),
         "kill_command_or_subagent" => control::kill(ctx.tasks.as_ref(), &args),
         control::MERGE_WORK => control::merge(ctx, &args),
         "monitor" => control::monitor(ctx, &args),
@@ -486,12 +480,11 @@ pub fn dispatch_for_job(
             Some(desktop) => fence_desktop("screenshot", desktop.look(&args)),
             None => ToolOutput::err("There is no screen to look at here."),
         },
-        "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" => {
-            match run_desktop(ctx) {
-                Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
-                None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
-            }
-        }
+        "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
+        | "scroll" | "type" | "key" => match run_desktop(ctx) {
+            Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
+            None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
+        },
         other => {
             #[cfg(test)]
             if let Some(body) = written_stub_result(other) {
@@ -507,38 +500,6 @@ pub fn dispatch_for_job(
 fn run_desktop<'a>(ctx: &ToolCtx<'a>) -> Option<&'a dyn DesktopOps> {
     let allowed = || crate::web_origin::desktop_allowed(crate::web_origin::of(ctx.session));
     ctx.desktop.filter(|_| allowed())
-}
-
-/// Normal Chat's shell and monitor run anything but a git repository write,
-/// which is turned back before it runs.
-pub(super) fn with_pc_scope(
-    ctx: &ToolCtx<'_>,
-    args: &Value,
-    run: impl FnOnce(&ToolCtx<'_>, &Value) -> ToolOutput,
-) -> ToolOutput {
-    if ctx.session.is_some_and(crate::code_guard::is_chat_only) {
-        let typed = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(why) = pc_scope::refusal(typed) {
-            return ToolOutput::err(why);
-        }
-    }
-    run(ctx, args)
-}
-
-/// Why normal Chat may not run this shell or monitor call at all (a git
-/// repository write), read from its words alone so the loop can refuse it
-/// before the gate.
-pub(crate) fn chat_shell_refusal(name: &str, arguments: &str) -> Option<String> {
-    if !matches!(name, "run_terminal_command" | "monitor") {
-        return None;
-    }
-    let args: Value = serde_json::from_str(arguments).ok()?;
-    pc_scope::refusal(args.get("command")?.as_str()?)
-}
-
-/// Normal Chat's shell runs anything but a git repository write.
-fn run_shell(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
-    with_pc_scope(ctx, args, run_shell_in)
 }
 
 fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
@@ -604,6 +565,12 @@ pub fn desk_flags(name: &str, gate: &Gate, desktop: Option<&dyn DesktopOps>) -> 
 }
 
 fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
+    if let Some(refused) = ctx
+        .session
+        .and_then(|session| crate::scratch::refuse_tool(session, name, args))
+    {
+        return ToolOutput::err(refused);
+    }
     if ctx.session.is_some_and(crate::code_guard::is_chat_only) && set::is_code_only_tool(name) {
         return ToolOutput::err(set::chat_code_tool_refusal(name));
     }
@@ -622,6 +589,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         "glob" => glob::run(ctx.workspace, args),
         lsp::NAME => lsp::run(ctx.workspace, ctx.session, args),
         repo_map::NAME => repo_map::run(ctx.workspace, args),
+        code_explore::NAME => code_explore::run(ctx.workspace, args),
         "get_command_or_subagent_output" => control::output(ctx.tasks.as_ref(), args),
         "scheduler_list" => control::scheduler_list(),
         // MCP connector search; `tool_search` below is the native deferred index.
@@ -688,6 +656,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "glob"
             | "lsp"
             | "repo_map"
+            | "code_explore"
             | "write"
             | "search_replace"
             | "run_terminal_command"
@@ -1636,6 +1605,31 @@ mod tests {
                 "hardlink to consent store must be refused"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatch_readonly_enforces_scratch_refusal() {
+        let root = crate::harness::test_dir("readonly-scratch");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mem = ws.join("MEMORY.md");
+        std::fs::write(&mem, "secret memory").unwrap();
+        let scratch_id = crate::scratch::shell_id(true, "s1");
+        let ctx = ToolCtx {
+            workspace: &ws,
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner: None,
+            session: Some(&scratch_id),
+        };
+        let out = dispatch_readonly(
+            &ctx,
+            "read_file",
+            &serde_json::json!({ "path": "MEMORY.md" }),
+        );
+        assert!(out.failed, "{}", out.text);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -243,21 +243,61 @@ pub struct ReshapeResult {
     pub page: Page,
 }
 
-pub fn load(config_dir: &Path) -> BoardSpec {
-    let raw = std::fs::read_to_string(path(config_dir)).unwrap_or_default();
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STORE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn load_checked(config_dir: &Path) -> Result<BoardSpec, String> {
+    let raw = match std::fs::read_to_string(path(config_dir)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BoardSpec::default()),
+        Err(e) => return Err(format!("Could not read sessions board: {e}")),
+    };
     if raw.trim().is_empty() {
-        return BoardSpec::default();
+        return Ok(BoardSpec::default());
     }
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).map_err(|e| format!("Sessions board file is unreadable: {e}"))
+}
+
+pub fn load(config_dir: &Path) -> BoardSpec {
+    load_checked(config_dir).unwrap_or_default()
 }
 
 pub fn save(config_dir: &Path, spec: &BoardSpec) -> Result<(), String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_unlocked(config_dir, spec)
+}
+
+fn save_unlocked(config_dir: &Path, spec: &BoardSpec) -> Result<(), String> {
+    use std::io::Write;
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(spec).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())?;
+    let seq = STORE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
+}
+
+pub fn update<T>(
+    config_dir: &Path,
+    edit: impl FnOnce(&mut BoardSpec) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spec = load_checked(config_dir)?;
+    let out = edit(&mut spec)?;
+    save_unlocked(config_dir, &spec)?;
+    Ok(out)
 }
 
 pub fn stamp(config_dir: &Path) -> u64 {
@@ -863,6 +903,39 @@ mod tests {
         let got = load(&dir);
         assert_eq!(got.name, "Ops");
         assert_eq!(got.pins.get("shell-z").map(String::as_str), Some("working"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_refuses_corrupt_file_and_keeps_concurrent_pins() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-sessions-board-update-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(path(&dir), "{broken").unwrap();
+        assert!(update(&dir, |spec| set_pin(spec, "chat-a", "working")).is_err());
+        assert_eq!(std::fs::read_to_string(path(&dir)).unwrap(), "{broken");
+        std::fs::remove_file(path(&dir)).unwrap();
+
+        let dir_a = dir.clone();
+        let dir_b = dir.clone();
+        let a = std::thread::spawn(move || {
+            for i in 0..10 {
+                update(&dir_a, |spec| set_pin(spec, &format!("a-{i}"), "working")).unwrap();
+            }
+        });
+        let b = std::thread::spawn(move || {
+            for i in 0..10 {
+                update(&dir_b, |spec| set_pin(spec, &format!("b-{i}"), "done")).unwrap();
+            }
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+        let got = load_checked(&dir).unwrap();
+        assert_eq!(got.pins.len(), 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

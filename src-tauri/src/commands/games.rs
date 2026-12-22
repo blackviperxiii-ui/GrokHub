@@ -44,6 +44,25 @@ pub(crate) async fn library_play(app_id: u32) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub(crate) async fn battlenet_cover(
+    state: State<'_, ShellState>,
+    product: String,
+    shape: library::Shape,
+) -> Result<Option<String>, String> {
+    capabilities::needs(capabilities::current().library, "Library")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let root = nyx_core::steam::detect_root();
+        let net = battlenet::CoverNet {
+            config_dir: dir.clone(),
+        };
+        let now = nyx_core::now_ms() / 1000;
+        battlenet::cover(&dir, root.as_deref(), &product, shape, &net, now)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn get_battlenet() -> Result<battlenet::Page, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
     off_main(battlenet::page).await
@@ -427,7 +446,11 @@ pub(crate) async fn game_wow_addon(
     action: String,
 ) -> Result<games::WowView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || games::wow_addon_action(Path::new(&install), &flavor, &action)).await?
+    off_main(move || {
+        let verified = games::verify_wow_install(Path::new(&install))?;
+        games::wow_addon_action(&verified, &flavor, &action)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -474,7 +497,11 @@ pub(crate) async fn game_eso() -> Result<games::EsoView, String> {
 #[tauri::command]
 pub(crate) async fn game_eso_addon(dir: String, install: bool) -> Result<games::EsoView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || games::eso_addon_action(Path::new(&dir), install)).await?
+    off_main(move || {
+        let verified = games::verify_eso_dir(Path::new(&dir))?;
+        games::eso_addon_action(&verified, install)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -584,7 +611,11 @@ pub(crate) async fn game_factorio_mod(
     install: bool,
 ) -> Result<games::FactorioView, String> {
     capabilities::needs(capabilities::current().library, "Library")?;
-    off_main(move || games::factorio_mod_action(Path::new(&dir), install)).await?
+    off_main(move || {
+        let verified = games::verify_factorio_dir(Path::new(&dir))?;
+        games::factorio_mod_action(&verified, install)
+    })
+    .await?
 }
 
 #[tauri::command]

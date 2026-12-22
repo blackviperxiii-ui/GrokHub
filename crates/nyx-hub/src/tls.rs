@@ -227,9 +227,15 @@ where
     let mut down = vec![0u8; 16 * 1024];
     let mut sending = true;
     let mut awaiting = false;
+    const AWAITING_CAP: Duration = Duration::from_secs(600);
     let mut head = 0;
     let mut quiet_from = tokio::time::Instant::now();
     loop {
+        let wait_for = if awaiting {
+            idle.max(AWAITING_CAP)
+        } else {
+            idle
+        };
         tokio::select! {
             read = front_in.read(&mut up), if sending => match read {
                 Ok(0) => {
@@ -241,6 +247,7 @@ where
                 Ok(n) => {
                     if !awaiting && ends_head(&mut head, &up[..n]) {
                         awaiting = true;
+                        quiet_from = tokio::time::Instant::now();
                     }
                     if !pass(&mut back_out, &up[..n], idle).await {
                         break;
@@ -259,10 +266,10 @@ where
                 }
                 _ => break,
             },
-            () = tokio::time::sleep_until(quiet_from + idle), if !awaiting => break,
+            () = tokio::time::sleep_until(quiet_from + wait_for) => break,
         }
     }
-    let _ = tokio::time::timeout(idle, front_out.shutdown()).await;
+    let _ = tokio::time::timeout(idle.min(Duration::from_secs(5)), front_out.shutdown()).await;
 }
 
 /// Accepts TLS on `bind` and passes each decrypted connection to `inner`.

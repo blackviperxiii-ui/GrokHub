@@ -19,7 +19,9 @@ export function useDismiss<T extends HTMLElement>(
   useEffect(() => {
     if (!open) return;
     function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") closeRef.current("escape");
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      closeRef.current("escape");
     }
     function onDown(event: PointerEvent | globalThis.MouseEvent) {
       const el = ref.current;

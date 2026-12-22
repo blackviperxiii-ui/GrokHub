@@ -407,3 +407,19 @@ fn rocket_league_how_to_when_port_closed() {
     assert!(view.status.contains("PacketSendRate=30"));
     assert!(view.status.contains(nyx_core::brand::product_name()));
 }
+
+#[test]
+fn check_detected_path_confines_to_allowed_installs() {
+    let root = std::env::temp_dir().join(format!("gh-game-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let allowed_dir = root.join("wow");
+    let other_dir = root.join("other");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+    let allowed = vec![allowed_dir.clone()];
+    assert!(check_detected_path(&other_dir, &allowed, "WoW").is_err());
+    let dot_path = allowed_dir.join(".").join("..").join("wow");
+    let got = check_detected_path(&dot_path, &allowed, "WoW").unwrap();
+    assert_eq!(got, fs::canonicalize(&allowed_dir).unwrap());
+    let _ = fs::remove_dir_all(&root);
+}

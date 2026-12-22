@@ -247,8 +247,8 @@ impl Reactions {
         *self = Self::default();
     }
 
-    /// Cards shown at least [`IGNORED_AFTER_MS`] and never opened or acted
-    /// on, each counted once, after lifting quiets that are due
+    /// Proactive suggestions left unacted on for [`IGNORED_AFTER_MS`], each
+    /// counted once, after lifting quiets that are due
     /// ([`Reactions::lift_quiet`]). Returns the categories this quieted.
     pub fn sweep_ignored(&mut self, cards: &[UpdateCard], now_ms: u64) -> Vec<String> {
         let mut quieted = Vec::new();
@@ -267,6 +267,11 @@ impl Reactions {
             let Some((category, tag)) = card_category_tag(card) else {
                 continue;
             };
+            // Publication time says nothing about whether a person
+            // scrolled far enough to see a Pulse post or idea.
+            if is_page_category(&category) {
+                continue;
+            }
             self.ignored_ids.insert(card.id.clone());
             quieted.extend(self.record(Outcome::Ignored, &category, &tag, now_ms));
         }
@@ -292,6 +297,7 @@ pub fn source_category(source: CandidateSource) -> &'static str {
         CandidateSource::Spans => "unfinished turns",
         CandidateSource::UserModel => "your routines",
         CandidateSource::Objectives => "goal follow-ups",
+        CandidateSource::Anticipation => "chat anticipation",
     }
 }
 
@@ -607,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn an_untouched_card_counts_as_ignored_once_after_a_day() {
+    fn an_unseen_pulse_post_does_not_count_as_negative_feedback() {
         let mut r = Reactions::default();
         let cards = vec![
             feed_post("old", "source:hn:https://example.com/1", "Hacker News", T0),
@@ -619,16 +625,26 @@ mod tests {
             ),
         ];
         assert!(r.sweep_ignored(&cards, T0 + IGNORED_AFTER_MS).is_empty());
-        assert_eq!(r.score("hn posts"), -1);
+        assert_eq!(r.score("hn posts"), 0);
+        assert!(r.log.is_empty());
+        r.sweep_ignored(&cards, T0 + 2 * IGNORED_AFTER_MS);
+        assert_eq!(r.score("hn posts"), 0);
+
+        let mut cand = crate::proactive::Candidate::soft(
+            CandidateSource::Workboard,
+            "Check the next item",
+            "next item",
+            0.8,
+            0.9,
+            "pending card",
+        );
+        cand.reversible = crate::proactive::Reversibility::Ledger;
+        let proactive =
+            crate::proactive::proactive_card(&cand, crate::proactive::ProactiveRoute::ICan, T0);
+        r.sweep_ignored(std::slice::from_ref(&proactive), T0 + IGNORED_AFTER_MS);
+        r.sweep_ignored(std::slice::from_ref(&proactive), T0 + 2 * IGNORED_AFTER_MS);
+        assert_eq!(r.score("coding next step"), -1);
         assert_eq!(r.log.len(), 1);
-        // Swept again: the same card is not counted twice.
-        r.sweep_ignored(&cards, T0 + IGNORED_AFTER_MS + 1);
-        assert_eq!(r.score("hn posts"), -1);
-        // An opened card is never ignored.
-        let mut opened = feed_post("seen", "source:hn:https://example.com/3", "Hacker News", T0);
-        opened.status = UpdateStatus::Opened;
-        r.sweep_ignored(&[opened], T0 + 2 * IGNORED_AFTER_MS);
-        assert_eq!(r.score("hn posts"), -1);
     }
 
     #[test]

@@ -23,8 +23,11 @@ if [[ ! -x "$PREFIX/bin/nyx-agent" ]]; then
   exit 1
 fi
 
-sed -e "s|^Exec=nyx-agent\\( %u\\)\\?\$|Exec=$PREFIX/bin/nyx-agent %u|" \
-    -e "s|^TryExec=nyx-agent\$|TryExec=$PREFIX/bin/nyx-agent|" \
+esc_prefix="${PREFIX//\\/\\\\}"
+esc_prefix="${esc_prefix//&/\\&}"
+esc_prefix="${esc_prefix//|/\\|}"
+sed -e "s|^Exec=nyx-agent\\( %u\\)\\?\$|Exec=${esc_prefix}/bin/nyx-agent %u|" \
+    -e "s|^TryExec=nyx-agent\$|TryExec=${esc_prefix}/bin/nyx-agent|" \
     "$ROOT/packaging/nyx-agent.desktop" \
   | install -Dm644 /dev/stdin "$PREFIX/share/applications/nyx-agent.desktop"
 # Drop retired menu entries if a prior sync left them behind.

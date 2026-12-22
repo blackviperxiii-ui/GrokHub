@@ -343,7 +343,22 @@ fn strip_comments(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut depth = 0u32;
     let mut quoted = false;
+    let mut escaped = false;
     for c in value.chars() {
+        if escaped {
+            escaped = false;
+            if depth == 0 {
+                out.push(c);
+            }
+            continue;
+        }
+        if c == '\\' && (depth > 0 || quoted) {
+            escaped = true;
+            if depth == 0 {
+                out.push(c);
+            }
+            continue;
+        }
         match c {
             '"' if depth == 0 => {
                 quoted = !quoted;
@@ -1138,5 +1153,13 @@ mod tests {
         assert_eq!(base64_decode(body.as_bytes()), b"Noon works.");
         assert_eq!(base64_encode(b"ab"), "YWI=");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn strip_comments_handles_backslash_escapes() {
+        assert_eq!(
+            strip_comments(r"mx.example (note \) dmarc=pass) ok").trim(),
+            "mx.example  ok"
+        );
     }
 }

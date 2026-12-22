@@ -1406,9 +1406,10 @@ fn chain_stays(root: &Path, path: &Path) -> Result<bool, String> {
         acc.push(part);
         match fs::symlink_metadata(&acc) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if !symlink_stays_inside(root, &acc)? {
+                let Some(resolved) = resolve_symlink_inside(root, &acc, 8)? else {
                     return Ok(false);
-                }
+                };
+                acc = resolved;
             }
             Ok(_) => {}
             Err(_) => return Ok(index + 1 == comps.len()),
@@ -1418,41 +1419,53 @@ fn chain_stays(root: &Path, path: &Path) -> Result<bool, String> {
 }
 
 fn symlink_stays_inside(root: &Path, link: &Path) -> Result<bool, String> {
-    let mut current = link.to_path_buf();
-    for _ in 0..8 {
-        let target =
-            fs::read_link(&current).map_err(|err| format!("{}: {err}", current.display()))?;
-        if target.is_absolute() || target.as_os_str().is_empty() {
-            return Ok(false);
-        }
-        let Some(base) = current.parent() else {
-            return Ok(false);
-        };
-        if !base.starts_with(root) && base != root {
-            return Ok(false);
-        }
-        let mut resolved = base.to_path_buf();
-        for comp in target.components() {
-            match comp {
-                Component::Normal(part) => resolved.push(part),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !resolved.pop() || !resolved.starts_with(root) {
-                        return Ok(false);
-                    }
+    Ok(resolve_symlink_inside(root, link, 8)?.is_some())
+}
+
+fn resolve_symlink_inside(
+    root: &Path,
+    link: &Path,
+    remaining: u8,
+) -> Result<Option<PathBuf>, String> {
+    if remaining == 0 {
+        return Ok(None);
+    }
+    let target = fs::read_link(link).map_err(|err| format!("{}: {err}", link.display()))?;
+    if target.is_absolute() || target.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let Some(base) = link.parent() else {
+        return Ok(None);
+    };
+    if !base.starts_with(root) && base != root {
+        return Ok(None);
+    }
+    let mut resolved = base.to_path_buf();
+    for comp in target.components() {
+        match comp {
+            Component::Normal(part) => {
+                resolved.push(part);
+                if matches!(fs::symlink_metadata(&resolved), Ok(meta) if meta.file_type().is_symlink())
+                {
+                    let Some(next) = resolve_symlink_inside(root, &resolved, remaining - 1)? else {
+                        return Ok(None);
+                    };
+                    resolved = next;
                 }
-                _ => return Ok(false),
             }
-        }
-        if !resolved.starts_with(root) {
-            return Ok(false);
-        }
-        match fs::symlink_metadata(&resolved) {
-            Ok(meta) if meta.file_type().is_symlink() => current = resolved,
-            _ => return Ok(true),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() || !resolved.starts_with(root) {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
         }
     }
-    Ok(false)
+    if !resolved.starts_with(root) {
+        return Ok(None);
+    }
+    Ok(Some(resolved))
 }
 
 fn read_text_inside(root: &Path, path: &Path) -> Option<String> {
@@ -3366,6 +3379,22 @@ mod tests {
         assert!(!install_root().join("demo").exists());
         assert_eq!(contributes(&iso), (false, false, false, false));
         assert!(remove_plugin(&iso.workspace, "../demo").is_err());
+        let _ = fs::remove_dir_all(&iso.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_stays_inside_rejects_intermediate_symlink_escape() {
+        let iso = iso("sym-intermediate");
+        let root = iso.root.join("bundle");
+        let outside = iso.root.join("outside.txt");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink("../..", root.join("a/b/sublink")).unwrap();
+        let escape = root.join("escape");
+        std::os::unix::fs::symlink("a/b/sublink/../outside.txt", &escape).unwrap();
+        assert!(!symlink_stays_inside(&root, &escape).unwrap());
+        assert!(!chain_stays(&root, &root.join("a/b/sublink/../outside.txt")).unwrap());
         let _ = fs::remove_dir_all(&iso.root);
     }
 }

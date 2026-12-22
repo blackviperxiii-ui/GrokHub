@@ -772,6 +772,31 @@ pub fn turn_cost(model: &str, usage: &Usage) -> i64 {
         / 1_000_000) as i64
 }
 
+// This guard can only be installed by the synthetic eval runner. The app
+// never reads a flag or user text that can turn a production call into a control.
+type WireControl = (String, Option<String>);
+thread_local! {
+    static FIXED_WIRE: std::cell::RefCell<Option<WireControl>> = const { std::cell::RefCell::new(None) };
+}
+
+struct FixedWireScope(Option<WireControl>);
+
+impl FixedWireScope {
+    fn enter(control: Option<WireControl>) -> Self {
+        Self(FIXED_WIRE.with(|p| p.replace(control)))
+    }
+}
+
+impl Drop for FixedWireScope {
+    fn drop(&mut self) {
+        FIXED_WIRE.with(|p| p.replace(self.0.take()));
+    }
+}
+
+pub(crate) fn fixed_wire_control() -> Option<WireControl> {
+    FIXED_WIRE.with(|p| p.borrow().clone())
+}
+
 /// Wraps the real client: counts every request's spend and refuses a request
 /// the rest of the budget can't cover. Each call reserves its input's price
 /// before it is sent, so parallel subagents see each other's spend and can't
@@ -780,6 +805,7 @@ pub fn turn_cost(model: &str, usage: &Usage) -> i64 {
 pub struct Capped {
     inner: Arc<dyn ModelClient + Send + Sync>,
     provider: Provider,
+    fixed: Option<(String, Option<String>)>,
     budget_ticks: i64,
     spent: AtomicI64,
     over: AtomicBool,
@@ -843,12 +869,22 @@ impl Capped {
         Self {
             inner,
             provider,
+            fixed: None,
             budget_ticks,
             spent: AtomicI64::new(0),
             over: AtomicBool::new(false),
             usage: Mutex::new(TryLog::default()),
             billed_errors: AtomicI64::new(0),
         }
+    }
+
+    /// A fixed control on the same synthetic Grok transport; this is never
+    /// used by the desktop app or by a different provider's configured model.
+    fn with_fixed(mut self, fixed: Option<(String, Option<String>)>) -> Self {
+        if self.provider == Provider::Grok {
+            self.fixed = fixed;
+        }
+        self
     }
 
     /// Calls that failed after they were billed: counted at their input's
@@ -972,6 +1008,13 @@ impl ModelClient for Capped {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
+        let fixed_request = self.fixed.as_ref().map(|(model, effort)| {
+            let mut wire = req.clone();
+            wire.model.clone_from(model);
+            wire.effort.clone_from(effort);
+            wire
+        });
+        let req = fixed_request.as_ref().unwrap_or(req);
         let tokens = crate::route::local_fit::request_tokens(req);
         let reserved = self.input_price(&req.model, tokens);
         if !self.reserve(reserved, cancel) {
@@ -1003,6 +1046,12 @@ impl ModelClient for Capped {
         if !self.inner.compacts_server_side() {
             return None;
         }
+        let fixed_request = self.fixed.as_ref().map(|(model, _)| {
+            let mut wire = req.clone();
+            wire.model.clone_from(model);
+            wire
+        });
+        let req = fixed_request.as_ref().unwrap_or(req);
         let tokens = crate::compact::estimate_input_tokens(&req.input);
         let reserved = self.input_price(&req.model, tokens);
         if !self.reserve(reserved, cancel) {
@@ -1092,6 +1141,19 @@ pub struct LiveOpts {
 }
 
 impl LiveOpts {
+    fn fixed_grok_baseline(&self) -> Option<(String, Option<String>)> {
+        if self.provider != Provider::Grok {
+            return None;
+        }
+        match self.routing_arm {
+            Some(RoutingArm::AlwaysFlagship) => {
+                Some((FLAGSHIP_MODEL.into(), Some(FLAGSHIP_EFFORT.into())))
+            }
+            Some(RoutingArm::Fixed) => Some((self.model.clone(), self.effort.clone())),
+            _ => None,
+        }
+    }
+
     /// Grok's default model, three tries, every task, no A/B.
     pub fn new(model: impl Into<String>) -> Self {
         Self {
@@ -1224,16 +1286,12 @@ pub fn app_system_at(
     adult: Option<nyx_core::personality::Heat>,
 ) -> String {
     let stable = nyx_core::cabin_rules::cabin_static_rules(false);
-    let personality = nyx_core::personality::gated(
-        nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID),
-        false,
-    );
+    let personality = nyx_core::personality::nyx();
     crate::system_prompt_from_chat(
         &stable,
         &crate::ChatTail {
             voice: personality.prompt_block_for(adult),
             identity: crate::identity_blocks(config_dir),
-            explicit: personality.explicit,
             ..Default::default()
         },
         workspace,
@@ -1566,6 +1624,7 @@ pub fn run_live_with(
     progress: &mut dyn FnMut(&LiveReport, &Attempt),
 ) -> LiveReport {
     let _class = crate::route::live::ClassScope::enter(super::EVAL_CLASS);
+    let _fixed = FixedWireScope::enter(opts.fixed_grok_baseline());
     let source = match opts.suite {
         EvalSuite::Default => tasks(),
         EvalSuite::Coding => coding_tasks(),
@@ -1585,7 +1644,9 @@ pub fn run_live_with(
     };
     let k = opts.k.max(1);
     let mut report = LiveReport {
-        model: opts.model.clone(),
+        model: opts
+            .fixed_grok_baseline()
+            .map_or_else(|| opts.model.clone(), |(m, _)| m),
         provider: opts.provider,
         ab: flag.map(|f| f.name.to_string()),
         mde: opts.mde,
@@ -1611,11 +1672,15 @@ pub fn run_live_with(
     }
     let limited: Arc<dyn ModelClient + Send + Sync> =
         Arc::new(CallDeadline::new(client, opts.call_timeout));
-    let capped = Arc::new(Capped::for_provider(
-        limited,
-        opts.provider,
-        budget_ticks.saturating_sub(earlier_ticks),
-    ));
+    let fixed = opts.fixed_grok_baseline();
+    let capped = Arc::new(
+        Capped::for_provider(
+            limited,
+            opts.provider,
+            budget_ticks.saturating_sub(earlier_ticks),
+        )
+        .with_fixed(fixed),
+    );
     let retrying = Arc::new(Retrying::new(capped.clone(), opts.retry));
     let guarded: Arc<dyn ModelClient + Send + Sync> = retrying.clone();
     let made = |report: &LiveReport, task: &str, arm: Option<bool>, n: u32| {
@@ -1868,6 +1933,7 @@ pub const FLAGSHIP_EFFORT: &str = "high";
 pub enum RoutingArm {
     AutoRouter,
     AlwaysFlagship,
+    Fixed,
     LocalFirst,
 }
 
@@ -1876,9 +1942,10 @@ impl RoutingArm {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" | "auto-router" | "auto_router" => Ok(Self::AutoRouter),
             "flagship" | "always-flagship" | "always_flagship" => Ok(Self::AlwaysFlagship),
+            "fixed" => Ok(Self::Fixed),
             "local-first" | "local_first" | "local" => Ok(Self::LocalFirst),
             other => Err(format!(
-                "unknown --routing-arm `{other}`; expected auto, flagship, or local-first"
+                "unknown --routing-arm `{other}`; expected auto, flagship, fixed, or local-first"
             )),
         }
     }
@@ -1887,6 +1954,7 @@ impl RoutingArm {
         match self {
             Self::AutoRouter => "auto_router",
             Self::AlwaysFlagship => "always_flagship",
+            Self::Fixed => "fixed",
             Self::LocalFirst => "local_first",
         }
     }
@@ -1969,6 +2037,9 @@ pub struct RoutingScore {
     /// Tries that passed, and what was spent per one of them.
     pub solved: usize,
     pub per_solved_ticks: Option<i64>,
+    pub per_solved_tokens: Option<u128>,
+    pub wall_p50_ms: Option<u128>,
+    pub wall_p95_ms: Option<u128>,
 }
 
 pub fn routing_score(attempts: &[Attempt]) -> RoutingScore {
@@ -1984,6 +2055,9 @@ pub fn routing_score(attempts: &[Attempt]) -> RoutingScore {
         reasoning_high_est: 0.0,
         solved: attempts.iter().filter(|a| a.pass).count(),
         per_solved_ticks: None,
+        per_solved_tokens: None,
+        wall_p50_ms: None,
+        wall_p95_ms: None,
     };
     let high = crate::route::ladder::high();
     for a in attempts {
@@ -2012,6 +2086,27 @@ pub fn routing_score(attempts: &[Attempt]) -> RoutingScore {
     }
     let spent: i64 = attempts.iter().map(|a| a.usage.cost_in_usd_ticks).sum();
     s.per_solved_ticks = (s.solved > 0).then(|| spent / s.solved as i64);
+    let total_tokens: u128 = attempts
+        .iter()
+        .map(|a| {
+            u128::from(a.usage.input_tokens)
+                + u128::from(a.usage.output_tokens)
+                + u128::from(a.usage.reasoning_tokens)
+        })
+        .sum();
+    s.per_solved_tokens = (s.solved > 0).then(|| total_tokens / s.solved as u128);
+    let mut elapsed: Vec<_> = attempts.iter().map(|a| a.wall_ms).collect();
+    elapsed.sort_unstable();
+    let percentile = |p| {
+        elapsed
+            .len()
+            .checked_mul(p)
+            .and_then(|n| n.div_ceil(100).checked_sub(1))
+            .and_then(|i| elapsed.get(i).copied())
+    };
+    s.wall_p50_ms = percentile(50);
+    // A tail estimate with fewer than 20 attempts is essentially the max.
+    s.wall_p95_ms = (elapsed.len() >= 20).then(|| percentile(95)).flatten();
     s
 }
 
@@ -2030,6 +2125,8 @@ fn render_routing(a: &[Attempt]) -> String {
          | effort in range | {} |\n| under-effort (quality risk) | {} |\n\
          | over-effort (wasted tokens) | {} |\n| calls with no effort sent | {} |\n\
          | cost per solved try | {} |\n\
+         | total tokens per solved try | {} |\n\
+         | end-to-end p50 / p95 ms | {} / {} |\n\
          | cost vs always {FLAGSHIP_MODEL} (same tokens) | {} of {} ({}) |\n\
          | reasoning spend vs always {FLAGSHIP_EFFORT} (est.) | {} |\n\n",
         share(s.in_range, s.scored),
@@ -2037,6 +2134,12 @@ fn render_routing(a: &[Attempt]) -> String {
         share(s.over, s.scored),
         s.unset,
         s.per_solved_ticks.map(usd).unwrap_or_else(|| "n/a".into()),
+        s.per_solved_tokens
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+        s.wall_p50_ms
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+        s.wall_p95_ms
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
         usd(s.cost_ticks),
         usd(s.flagship_ticks),
         ratio(s.cost_ticks as f64, s.flagship_ticks as f64),

@@ -128,12 +128,8 @@ pub(crate) struct Shown {
     session: String,
     text: Stream,
     thought: Stream,
-    calls: std::collections::HashSet<String>,
-    /// Runs of reply text so far, and whether one is open: a thought, a tool
-    /// card or the end of a model step closes it.
-    texts: usize,
-    in_text: bool,
-    pub(crate) thoughts: Vec<crate::session::TurnThought>,
+    /// Where the thoughts go among the turn's calls and runs of reply text.
+    pub(crate) marks: crate::session::ThoughtMarks,
 }
 
 impl Shown {
@@ -142,16 +138,13 @@ impl Shown {
             session: session.to_string(),
             text: Stream::default(),
             thought: Stream::default(),
-            calls: std::collections::HashSet::new(),
-            texts: 0,
-            in_text: false,
-            thoughts: Vec::new(),
+            marks: crate::session::ThoughtMarks::default(),
         }
     }
 
     /// A model step ended: the next reply text is a new run.
     pub(crate) fn end_step(&mut self) {
-        self.in_text = false;
+        self.marks.end_step();
     }
 
     /// What goes to the page for `event`: a text or thought delta waits on
@@ -161,10 +154,7 @@ impl Shown {
         let mut out = Vec::new();
         match event {
             LoopEvent::Text(delta) => {
-                if !self.in_text {
-                    self.texts += 1;
-                    self.in_text = true;
-                }
+                self.marks.text(&delta);
                 self.flush_thought(&held, &mut out);
                 let text = self.text.push(&held, &delta);
                 if !text.is_empty() {
@@ -172,9 +162,8 @@ impl Shown {
                 }
             }
             LoopEvent::Thought(delta) => {
-                self.in_text = false;
                 self.flush_text(&held, &mut out);
-                self.keep_thought(&delta);
+                self.marks.thought(&delta);
                 let text = self.thought.push(&held, &delta);
                 if !text.is_empty() {
                     out.push(LoopEvent::Thought(text));
@@ -187,9 +176,8 @@ impl Shown {
                 detail,
                 image,
             } => {
-                self.in_text = false;
                 self.flush_all(&held, &mut out);
-                self.calls.insert(id.clone());
+                self.marks.tool(&id);
                 out.push(LoopEvent::Tool {
                     id,
                     name: nyx_core::redact_held_secrets(&name, &held),
@@ -200,6 +188,7 @@ impl Shown {
             }
             other => {
                 self.flush_all(&held, &mut out);
+                self.marks.note(&other);
                 out.push(other);
             }
         }
@@ -212,18 +201,6 @@ impl Shown {
         let mut out = Vec::new();
         self.flush_all(&held, &mut out);
         out
-    }
-
-    fn keep_thought(&mut self, delta: &str) {
-        let (calls, texts) = (self.calls.len(), self.texts);
-        match self.thoughts.last_mut() {
-            Some(last) if (last.calls, last.texts) == (calls, texts) => last.text.push_str(delta),
-            _ => self.thoughts.push(crate::session::TurnThought {
-                calls,
-                texts,
-                text: delta.to_string(),
-            }),
-        }
     }
 
     fn flush_all(&mut self, held: &[String], out: &mut Vec<LoopEvent>) {
@@ -373,6 +350,7 @@ mod tests {
             ]
         );
         let kept: Vec<(usize, usize, &str)> = shown
+            .marks
             .thoughts
             .iter()
             .map(|t| (t.calls, t.texts, t.text.as_str()))
@@ -406,6 +384,7 @@ mod tests {
             shown.pass(event);
         }
         let kept: Vec<(usize, usize, &str)> = shown
+            .marks
             .thoughts
             .iter()
             .map(|t| (t.calls, t.texts, t.text.as_str()))

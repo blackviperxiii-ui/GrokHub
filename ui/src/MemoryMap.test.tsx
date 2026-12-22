@@ -195,6 +195,27 @@ describe("MemoryMap", () => {
     expect(facts.getByText("· Replaces Has a 4090")).toBeInTheDocument();
   });
 
+  it("never renders details or destructive controls for a sealed or absent row", async () => {
+    api.getMemoryGraph.mockResolvedValue({
+      ...GRAPH,
+      edges: [edge("secret", "gpu-old", "contradicts")],
+    });
+    const renderRow = vi.fn(() => <li>Sensitive details</li>);
+    render(<MemoryMap rows={[...ROWS, row("secret", "Sensitive details")]} renderRow={renderRow} onKeep={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: /People: Private line/ }));
+    expect(screen.getByText(MAP_PRIVATE_NOTE)).toBeVisible();
+    expect(renderRow).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Keep Private line, forget Has a 4090" })).toBeDisabled();
+    expect(screen.queryByText("Sensitive details")).not.toBeInTheDocument();
+  });
+
+  it("explains an empty map when only locked lines exist", async () => {
+    api.getMemoryGraph.mockResolvedValue({ nodes: [], edges: [], locked: 1, truncated: false });
+    renderMap();
+    expect(await screen.findByText("1 private line is locked, so not on the map.")).toBeVisible();
+    expect(screen.getByText(MAP_EMPTY)).toBeVisible();
+  });
+
   it("reloads when the rows change, and says when there is nothing to map", async () => {
     api.getMemoryGraph.mockResolvedValue({ nodes: [], edges: [], locked: 0, truncated: false });
     const { rerender } = render(<MemoryMap rows={[]} renderRow={() => null} onKeep={vi.fn()} />);
@@ -214,7 +235,7 @@ describe("MemoryMap", () => {
     expect(await screen.findByRole("group", { name: /^Memory map/ })).toBeVisible();
   });
 
-  it("uses one roving tab stop with arrow-key movement, shows full <title> labels, focuses picked cards, and keeps loaded map on reload errors", async () => {
+  it("uses one roving tab stop with arrow-key movement, shows full <title> labels, focuses picked cards, and hides stale labels on reload errors", async () => {
     const longLabel = "Prefers mechanical tactile keyboards with quiet switches in the evening";
     const graphWithLong: MemoryGraph = {
       ...GRAPH,
@@ -245,11 +266,12 @@ describe("MemoryMap", () => {
     fireEvent.keyDown(dotButtons[1], { key: "Enter" });
     expect(screen.getByRole("group", { name: "Picked: Likes coffee only" })).toHaveFocus();
 
-    // A failed reload after rows change preserves the already-loaded map and shows Try again.
+    // A failed reload after rows change must not expose forgotten labels.
     api.getMemoryGraph.mockRejectedValueOnce("Disk busy");
     rerender(<MemoryMap rows={[ROWS[0]]} renderRow={() => null} onKeep={vi.fn()} />);
     expect(await screen.findByRole("status")).toHaveTextContent("The map couldn't refresh: Disk busy");
-    expect(screen.getByRole("group", { name: /^Memory map/ })).toBeVisible();
+    expect(screen.queryByRole("group", { name: /^Memory map/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(longLabel)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });

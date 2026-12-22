@@ -511,6 +511,76 @@ fn measured_machine_key(p: &LocalProfile, backend: Backend) -> String {
     )
 }
 
+/// Snapshot the managed executable being started. A manifest alone does
+/// not verify a running binary, and a PATH/custom executable cannot borrow
+/// the managed installation's measurement rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagedBenchEngine {
+    binary: PathBuf,
+    build: u32,
+    bytes: u64,
+    modified_ns: u128,
+}
+
+impl ManagedBenchEngine {
+    pub(crate) fn capture(binary: &Path) -> Option<Self> {
+        let config_dir = binary.parent()?.parent()?;
+        let managed = nyx_core::runtime_download::server_path(config_dir);
+        if managed != binary
+            || std::fs::symlink_metadata(binary)
+                .ok()?
+                .file_type()
+                .is_symlink()
+        {
+            return None;
+        }
+        let metadata = std::fs::metadata(binary).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some(Self {
+            binary: binary.canonicalize().ok()?,
+            build: nyx_core::runtime_download::marked_build(config_dir)?,
+            bytes: metadata.len(),
+            modified_ns: metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+        })
+    }
+
+    pub(crate) fn current(&self, config_dir: &Path) -> bool {
+        Self::capture(&nyx_core::runtime_download::server_path(config_dir)).as_ref() == Some(self)
+    }
+
+    fn scope(&self, machine: &str) -> String {
+        // Do not inherit old rows whose build came from a manifest guess.
+        format!(
+            "exact-engine-v1:{}:{}|{machine}",
+            self.bytes, self.modified_ns
+        )
+    }
+}
+
+/// Benchmarks consumed by real picker/status/routing. Capture the backend
+/// and executable from the same live sidecar and reject split observations.
+pub fn verified_cache(config_dir: &Path, machine: &str) -> BenchCache {
+    let Some((engine, backend)) = super::local_sidecar::active_bench_engine() else {
+        return BenchCache::new();
+    };
+    let suffix = format!(
+        "{}{}",
+        nyx_core::local_picker::LOADED_BACKEND_SCOPE,
+        backend.label()
+    );
+    if !machine.ends_with(&suffix) || !engine.current(config_dir) {
+        return BenchCache::new();
+    }
+    BenchCache::load(config_dir).for_verified_engine(&engine.scope(machine), engine.build)
+}
+
 /// Parse llama.cpp `timings` JSON (`predicted_per_second` + `prompt_per_second`).
 pub fn parse_llama_timings(body: &str) -> Option<FirstLoadSpeed> {
     let v: Value = serde_json::from_str(body).ok()?;
@@ -688,7 +758,7 @@ where
             speed.decode_tok_s,
             speed.prefill_tok_s,
         );
-        let _ = cache.save(config_dir);
+        cache.save(config_dir)?;
     }
     Ok(Some(speed))
 }
@@ -696,14 +766,18 @@ where
 /// Trigger the automatic first-load bench off the UI thread after a sidecar
 /// finishes loading. Skips immediately when the `(machine, model, build)` key
 /// is already cached.
-pub fn spawn_first_load_bench(
+pub(crate) fn spawn_first_load_bench(
     config_dir: PathBuf,
     base_url: String,
     token: String,
     model: PathBuf,
     routed: bool,
     initial_backend: Option<Backend>,
+    engine: Option<ManagedBenchEngine>,
 ) {
+    let Some(engine) = engine.filter(|engine| engine.current(&config_dir)) else {
+        return;
+    };
     // Only bench a configured hardware profile.
     if super::local_autoconfig::tune_dir().is_none() {
         return;
@@ -715,14 +789,11 @@ pub fn spawn_first_load_bench(
         .map(|m| m.id.to_string())
         .or_else(|| model.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "local".to_string());
-    let engine_build = nyx_core::runtime_download::installed_build(&config_dir);
-    if initial_backend.is_some_and(|b| {
-        BenchCache::load(&config_dir).has_bench(
-            &measured_machine_key(&profile, b),
-            &model_id,
-            engine_build,
-        )
-    }) {
+    let engine_build = Some(engine.build);
+    let key = |backend| engine.scope(&measured_machine_key(&profile, backend));
+    if initial_backend
+        .is_some_and(|b| BenchCache::load(&config_dir).has_bench(&key(b), &model_id, engine_build))
+    {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -732,7 +803,7 @@ pub fn spawn_first_load_bench(
             let measured = measure_first_load_http_checked(&base_url, &token, routed, || {
                 let backend = super::local_sidecar::confirm_loaded_backend(&token)
                     .ok_or("the loaded backend is not verified")?;
-                let machine = measured_machine_key(&profile, backend);
+                let machine = engine.scope(&measured_machine_key(&profile, backend));
                 if BenchCache::load(&config_dir).has_bench(&machine, &model_id, engine_build) {
                     return Err("this actual backend is already measured".into());
                 }
@@ -742,10 +813,12 @@ pub fn spawn_first_load_bench(
             let (Ok(speed), Some(backend)) = (measured, observed) else {
                 return;
             };
-            if super::local_sidecar::confirm_loaded_backend(&token) != Some(backend) {
-                return; // model swapped or backend changed during the measurement
+            if super::local_sidecar::confirm_loaded_backend(&token) != Some(backend)
+                || !engine.current(&config_dir)
+            {
+                return; // model, backend or executable changed during the measurement
             }
-            let machine = measured_machine_key(&profile, backend);
+            let machine = engine.scope(&measured_machine_key(&profile, backend));
             if let Ok(Some(speed)) =
                 run_first_load_once(&config_dir, &machine, &model_id, engine_build, || Ok(speed))
             {
@@ -1015,5 +1088,36 @@ mod tests {
         assert!(!migrated.has_bench(old_key, "model", Some(13368)));
         assert_eq!(migrated.clone().for_machine(&cpu).get("model"), Some(6.1));
         assert_eq!(migrated.for_machine(&rocm).get("model"), Some(40.0));
+    }
+
+    #[test]
+    fn a_failed_benchmark_cache_write_does_not_report_a_new_result() {
+        let dir = crate::harness::test_dir("bench-cache-write-failed");
+        let blocked = dir.join(nyx_core::local_picker::BENCH_CACHE_FILE);
+        std::fs::create_dir_all(&blocked).unwrap();
+        let measure = || Ok(FirstLoadSpeed { decode_tok_s: 8.0, prefill_tok_s: Some(25.0) });
+        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn managed_bench_provenance_rejects_an_unmarked_or_changed_binary() {
+        let dir = crate::harness::test_dir("bench-managed-artifact");
+        let managed = nyx_core::runtime_download::server_path(&dir);
+        let bin = managed.parent().unwrap();
+        std::fs::create_dir_all(bin).unwrap();
+        std::fs::write(&managed, b"test binary").unwrap();
+        assert!(ManagedBenchEngine::capture(&managed).is_none());
+        std::fs::write(bin.join("engine.json"), r#"{"version":"b13368"}"#).unwrap();
+        let stamp = ManagedBenchEngine::capture(&managed).unwrap();
+        assert_eq!(stamp.build, 13_368);
+        assert!(stamp.current(&dir));
+        let custom = bin.join("custom-engine");
+        std::fs::write(&custom, b"test binary").unwrap();
+        assert!(ManagedBenchEngine::capture(&custom).is_none());
+        std::fs::write(&managed, b"replacement with a different file size").unwrap();
+        assert!(!stamp.current(&dir));
     }
 }

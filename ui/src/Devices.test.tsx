@@ -1,7 +1,15 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Companions, Devices as Shape, FleetLink, FleetServiceView, HubJoin, Share } from "./api";
+import type {
+  Companions,
+  Devices as Shape,
+  FleetLink,
+  FleetServiceView,
+  HubJoin,
+  RemoteFleetView,
+  Share,
+} from "./api";
 
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
@@ -21,7 +29,10 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
-  getRemoteFleetStatus: vi.fn<() => Promise<null>>(() => Promise.resolve(null)),
+  getRemoteFleetStatus: vi.fn<() => Promise<RemoteFleetView | null>>(() => Promise.resolve(null)),
+  setAwayFromHome: vi.fn<(on: boolean) => Promise<RemoteFleetView>>(),
+  setCloudflareTunnel: vi.fn<(enabled: boolean, hostname: string | null) => Promise<RemoteFleetView>>(),
+  openUrl: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
   getCompanions: vi.fn<() => Promise<Companions>>(),
   startCompanions: vi.fn<() => Promise<Companions>>(),
   stopCompanions: vi.fn<() => Promise<Companions>>(),
@@ -196,6 +207,10 @@ describe("Devices", () => {
     ])
       fn.mockReset();
     api.getCompanions.mockResolvedValue(COMPANIONS_OFF_VIEW);
+    api.getRemoteFleetStatus.mockReset();
+    api.getRemoteFleetStatus.mockResolvedValue(null);
+    api.setAwayFromHome.mockReset();
+    api.setCloudflareTunnel.mockReset();
   });
 
   it("shows Share and Join first and keeps Companions and Run a task behind closed More until expanded", async () => {
@@ -825,6 +840,49 @@ describe("Devices", () => {
     const rows = within(list).getAllByRole("listitem");
     expect(rows[0]).toHaveTextContent("Online");
     expect(rows[1]).toHaveTextContent("Offline");
+  });
+
+  it("clears sharing busy after a RemoteFleetCard refresh bumps the share generation", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    const remote: RemoteFleetView = {
+      awayFromHome: false,
+      offlineBlocked: false,
+      tailscale: { installed: false, running: false, selfDnsName: null, selfIps: [], onlinePeers: 0 },
+      cloudflareWarp: {
+        installed: false,
+        connected: false,
+        mode: null,
+        organization: null,
+        privateIps: [],
+      },
+      cloudflared: { installed: false, version: null },
+      tunnelEnabled: false,
+      tunnelHostname: null,
+      hubIngressPreview: null,
+      noToolsHint: null,
+      tailscaleUrl: "https://tailscale.com",
+      cloudflareUrl: "https://www.cloudflare.com",
+    };
+    api.getRemoteFleetStatus.mockResolvedValue(remote);
+    api.setAwayFromHome.mockResolvedValue({ ...remote, awayFromHome: true });
+    let finishShare: (next: Share) => void = () => {};
+    api.startShare.mockImplementation(
+      () =>
+        new Promise<Share>((resolve) => {
+          finishShare = resolve;
+        }),
+    );
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Share");
+    const start = await within(card).findByRole("button", { name: "Start share" });
+    await userEvent.click(start);
+    expect(start).toBeDisabled();
+    await userEvent.click(await screen.findByRole("switch", { name: "Connect away from home" }));
+    await waitFor(() => expect(api.setAwayFromHome).toHaveBeenCalledWith(true));
+    await act(async () => {
+      finishShare(SHARE_ON_VIEW);
+    });
+    expect(await within(card).findByRole("button", { name: "Stop share" })).toBeEnabled();
   });
 
   it("handles a null nearbyShares response without crashing Devices", async () => {

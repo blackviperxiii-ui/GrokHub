@@ -371,42 +371,88 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, Str
 /// or compound SPDX `AND` / `OR` expression. Missing, empty, or proprietary
 /// identifiers fail closed.
 pub fn is_allowed_spdx_license(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
-    if trimmed.is_empty() {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '(' | ')' => {
+                if !buf.is_empty() {
+                    tokens.push(std::mem::take(&mut buf));
+                }
+                tokens.push(ch.to_string());
+            }
+            c if c.is_whitespace() => {
+                if !buf.is_empty() {
+                    tokens.push(std::mem::take(&mut buf));
+                }
+            }
+            c => buf.push(c),
+        }
+    }
+    if !buf.is_empty() {
+        tokens.push(buf);
+    }
+    if tokens.is_empty() {
         return false;
     }
-    let upper = trimmed.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "NOASSERTION" | "NONE" | "PROPRIETARY" | "UNLICENSED" | "ALL RIGHTS RESERVED"
-    ) {
-        return false;
-    }
-    if ALLOWED_SPDX_LICENSES
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(trimmed))
-    {
-        return true;
-    }
-    if let Some((left, right)) = split_spdx_op(trimmed, " OR ") {
-        return is_allowed_spdx_license(left) || is_allowed_spdx_license(right);
-    }
-    if let Some((left, right)) = split_spdx_op(trimmed, " AND ") {
-        return is_allowed_spdx_license(left) && is_allowed_spdx_license(right);
-    }
-    false
+    let mut pos = 0usize;
+    let ok = parse_spdx_or(&tokens, &mut pos);
+    pos == tokens.len() && ok.unwrap_or(false)
 }
 
-fn split_spdx_op<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
-    let upper = expr.to_ascii_uppercase();
-    let idx = upper.find(op)?;
-    let left = expr[..idx].trim();
-    let right = expr[idx + op.len()..].trim();
-    if left.is_empty() || right.is_empty() {
-        None
-    } else {
-        Some((left, right))
+fn parse_spdx_or(tokens: &[String], pos: &mut usize) -> Option<bool> {
+    let mut val = parse_spdx_and(tokens, pos)?;
+    while tokens
+        .get(*pos)
+        .is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+    {
+        *pos += 1;
+        let rhs = parse_spdx_and(tokens, pos)?;
+        val = val || rhs;
     }
+    Some(val)
+}
+
+fn parse_spdx_and(tokens: &[String], pos: &mut usize) -> Option<bool> {
+    let mut val = parse_spdx_atom(tokens, pos)?;
+    while tokens
+        .get(*pos)
+        .is_some_and(|t| t.eq_ignore_ascii_case("AND"))
+    {
+        *pos += 1;
+        let rhs = parse_spdx_atom(tokens, pos)?;
+        val = val && rhs;
+    }
+    Some(val)
+}
+
+fn parse_spdx_atom(tokens: &[String], pos: &mut usize) -> Option<bool> {
+    let tok = tokens.get(*pos)?;
+    if tok == "(" {
+        *pos += 1;
+        let val = parse_spdx_or(tokens, pos)?;
+        if tokens.get(*pos).map(String::as_str) != Some(")") {
+            return None;
+        }
+        *pos += 1;
+        return Some(val);
+    }
+    if tok == ")" || tok.eq_ignore_ascii_case("AND") || tok.eq_ignore_ascii_case("OR") {
+        return None;
+    }
+    *pos += 1;
+    let upper = tok.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "NOASSERTION" | "NONE" | "PROPRIETARY" | "UNLICENSED"
+    ) {
+        return Some(false);
+    }
+    Some(
+        ALLOWED_SPDX_LICENSES
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(tok)),
+    )
 }
 
 /// Collapse single-character PowerShell backtick (`` ` ``) or cmd caret (`^`)
@@ -1118,28 +1164,51 @@ pub fn skill_lock_path(skills_dir: &Path) -> PathBuf {
     skills_dir.join(SKILL_LOCK_FILE)
 }
 
-pub fn load_skill_lock(skills_dir: &Path) -> SkillLockfile {
-    let Ok(bytes) = fs::read(skill_lock_path(skills_dir)) else {
-        return SkillLockfile::default();
+static SKILL_LOCK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SKILL_LOCK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_skill_lock_checked(skills_dir: &Path) -> io::Result<SkillLockfile> {
+    let bytes = match fs::read(skill_lock_path(skills_dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SkillLockfile::default()),
+        Err(e) => return Err(e),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(SkillLockfile::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn load_skill_lock(skills_dir: &Path) -> SkillLockfile {
+    load_skill_lock_checked(skills_dir).unwrap_or_default()
 }
 
 pub fn save_skill_lock(skills_dir: &Path, lock: &SkillLockfile) -> io::Result<()> {
     fs::create_dir_all(skills_dir)?;
     let path = skill_lock_path(skills_dir);
-    let tmp = skills_dir.join(format!("{SKILL_LOCK_FILE}.tmp"));
+    let seq = SKILL_LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = skills_dir.join(format!(
+        "{SKILL_LOCK_FILE}.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let body = serde_json::to_vec_pretty(lock)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)
+    fs::write(&tmp, body).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub fn verify_and_record_skill(skills_dir: &Path, name: &str, text: &str) -> SkillScan {
     let key = skill_dir_name(name);
     let scan = scan_skill_md(text);
     if !key.is_empty() {
-        let mut lock = load_skill_lock(skills_dir);
+        let _guard = SKILL_LOCK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut lock) = load_skill_lock_checked(skills_dir) else {
+            return scan;
+        };
         let reason = scan.summary();
         let quarantined = !scan.is_safe();
         let unchanged = lock.entries.get(&key).is_some_and(|e| {
@@ -1370,7 +1439,9 @@ pub fn merge_sync_skills(
             if let Some(reason) = ref_err
                 && scan.is_safe()
             {
-                let mut lock = load_skill_lock(skills_dir);
+                let _guard = SKILL_LOCK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lock = load_skill_lock_checked(skills_dir)
+                    .map_err(|e| format!("read skill lock: {e}"))?;
                 lock.entries.insert(
                     key.clone(),
                     SkillLockEntry {
@@ -2595,5 +2666,20 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn spdx_parser_respects_parens_and_precedence() {
+        assert!(is_allowed_spdx_license("MIT"));
+        assert!(is_allowed_spdx_license("(MIT OR Apache-2.0)"));
+        assert!(is_allowed_spdx_license(
+            "MIT OR (GPL-3.0-only AND Proprietary)"
+        ));
+        assert!(!is_allowed_spdx_license(
+            "(MIT OR GPL-3.0-only) AND Proprietary"
+        ));
+        assert!(!is_allowed_spdx_license("MIT AND Proprietary"));
+        assert!(!is_allowed_spdx_license("((MIT)"));
+        assert!(!is_allowed_spdx_license("MIT OR"));
     }
 }

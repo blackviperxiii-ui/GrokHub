@@ -209,4 +209,25 @@ describe("CardChat", () => {
     expect(liveEl).toHaveAttribute("role", "status");
     expect(liveEl).toHaveAttribute("aria-live", "polite");
   });
+
+  it("clears started chat id, transcript lines, and live text when card unlinks", async () => {
+    api.loadChat.mockResolvedValue({
+      id: "shell-1",
+      title: "",
+      lines: [{ role: "assistant", text: "Old linked reply." }],
+      earlier: 0,
+    });
+    const { rerender } = render(
+      <CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={vi.fn()} />,
+    );
+    expect(await screen.findByText("Old linked reply.")).toBeInTheDocument();
+    await waitFor(() => expect(api.onChatEvent).toHaveBeenCalled());
+    act(() => emit({ conversationId: "shell-1", event: { kind: "text", text: "Stale live chunk" } }));
+    expect(screen.getByText("Stale live chunk")).toBeInTheDocument();
+
+    rerender(<CardChat card={card({ chat: null })} done={false} onPage={vi.fn()} onError={vi.fn()} />);
+    expect(screen.queryByText("Old linked reply.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Stale live chunk")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Work on it" })).toBeInTheDocument();
+  });
 });

@@ -23,7 +23,7 @@ fn push(out: &mut Vec<Signal>, at_ms: u64, kind: Kind, area: &str, id: &str) {
 
 /// A chat reaction or a quoted reply on an answer, as tone signals for the
 /// answer's shape tags ([`crate::chat_meta::tone_features`]): praise likes
-/// each tag (`tone:short`), a thumbs-down dislikes it, a laugh likes
+/// each tag (`tone:terse`), a thumbs-down dislikes it, a laugh likes
 /// `tone:fun` and a puzzled face corrects `tone:clarity`. A strong signal
 /// (`strength`, its rating's size times its source's weight, 2 or more)
 /// counts twice. The tags are ids the app made, so no word of the answer
@@ -68,10 +68,13 @@ pub fn taste<'a>(
         Reaction::Snooze => Kind::Picked,
         Reaction::Delete => Kind::Declined,
     };
+    let (_, weight) = reaction.lean();
     let mut out = Vec::new();
     for key in traits {
-        if let Some(id) = trait_id(key) {
-            push(&mut out, at_ms, kind, "trait", &id);
+        if let Some(subject) = trait_id(key).and_then(|id| Subject::new("trait", &id)) {
+            let mut signal = Signal::new(at_ms, kind, subject);
+            signal.value = weight as f32;
+            out.push(signal);
         }
     }
     out

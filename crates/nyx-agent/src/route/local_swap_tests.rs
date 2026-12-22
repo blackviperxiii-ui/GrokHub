@@ -1647,8 +1647,56 @@ fn keep_loaded_a_forced_file_a_low_battery_and_a_game_keep_their_model_for_a_pic
 }
 
 #[test]
+fn vision_helper_off_still_plans_a_seeing_model() {
+    let dir = tmp("helper-off");
+    std::fs::write(dir.join("vision_helper.toml"), "enabled = false\n").unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let seeing = [MID, SMALL];
+    let running = Now {
+        loaded: Some((&mid, None)),
+        loaded_paired: true,
+        ..now(&home, &disk)
+    };
+    let tight = Now {
+        scale: gpu_room(500),
+        ..running
+    };
+    assert_eq!(
+        vision_plan(&tight, &seeing),
+        Some(Plan::Load {
+            model: file(SMALL),
+            stand_in: Some(StandIn::Vision)
+        })
+    );
+}
+
+#[test]
+fn vision_helper_on_leaves_the_blind_actor_in_place() {
+    let dir = tmp("helper-on");
+    std::fs::write(dir.join("vision_helper.toml"), "enabled = true\n").unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let disk = disk();
+    let home = file(MID);
+    let mid = file(MID);
+    let seeing = [MID, SMALL];
+    let running = Now {
+        loaded: Some((&mid, None)),
+        loaded_paired: true,
+        ..now(&home, &disk)
+    };
+    let tight = Now {
+        scale: gpu_room(500),
+        ..running
+    };
+    assert_eq!(vision_plan(&tight, &seeing), None);
+}
+
+#[test]
 fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
-    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
     const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
     let qwen = file(QWEN_CODER);
     let hermes = file(HERMES_ADULT);
@@ -1846,11 +1894,58 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
 }
 
 #[test]
-fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
+fn an_18_plus_turn_never_falls_back_to_official_coding_or_reasoning_stock() {
+    const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const SMALL_CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+    const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
+    const REASONER: &str = "mistral-ministral3-14b-reasoning-q4_k_m";
+    const SMALL_REASONER: &str = "mistral-ministral3-8b-reasoning-q4_k_m";
+    const DEDICATED: &str = "nous-hermes4-14b-abliterated-q4_k_m";
+    let coder = file(CODER);
+    let dedicated = file(DEDICATED);
+    let on_disk = vec![
+        (m(CODER), coder.clone()),
+        (m(SMALL_CODER), file(SMALL_CODER)),
+        (m(DEVSTRAL), file(DEVSTRAL)),
+        (m(REASONER), file(REASONER)),
+        (m(SMALL_REASONER), file(SMALL_REASONER)),
+        (m(DEDICATED), dedicated.clone()),
+    ];
+    assert!(!uncensored(&coder));
+    assert!(!dedicated_uncensored(&coder));
+    assert!(!uncensored(&file(SMALL_CODER)));
+    assert!(!uncensored(&file(DEVSTRAL)));
+    assert!(!uncensored(&file(REASONER)));
+    assert!(!uncensored(&file(SMALL_REASONER)));
+    assert!(dedicated_uncensored(&dedicated));
+    assert_eq!(
+        plan(Now {
+            loaded: Some((&coder, None)),
+            task: Some(TaskKind::Adult),
+            ..now(&coder, &on_disk)
+        }),
+        Plan::Load {
+            model: dedicated.clone(),
+            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
+        }
+    );
+    // Official stock alone cannot take a refusal-prone turn.
+    let official_only = vec![
+        (m(CODER), coder.clone()),
+        (m(SMALL_CODER), file(SMALL_CODER)),
+        (m(DEVSTRAL), file(DEVSTRAL)),
+        (m(REASONER), file(REASONER)),
+        (m(SMALL_REASONER), file(SMALL_REASONER)),
+    ];
+    assert!(!uncensored_ready(&coder, &official_only));
+}
+
+#[test]
+fn an_18_plus_turn_can_keep_the_dedicated_e2b_loaded() {
     let e2b = file(SMALL);
     let e4b = file(MID);
     let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
-    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e2b));
     assert!(dedicated_uncensored(&e4b));
     assert_eq!(
         plan(Now {
@@ -1858,10 +1953,7 @@ fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
             task: Some(TaskKind::Adult),
             ..now(&e2b, &on_disk)
         }),
-        Plan::Load {
-            model: e4b.clone(),
-            stand_in: Some(StandIn::BestFor(TaskKind::Adult)),
-        }
+        Plan::Keep
     );
     assert_eq!(
         plan(Now {
@@ -1875,11 +1967,11 @@ fn an_18_plus_turn_leaves_e2b_for_the_dedicated_uncensored_e4b() {
 }
 
 #[test]
-fn an_18_plus_turn_keeps_a_fitting_abliterated_model_over_a_dedicated_one_that_does_not_fit() {
+fn an_18_plus_turn_keeps_the_dedicated_e2b_with_limited_vram() {
     let e2b = file(SMALL);
     let e4b = file(MID);
     let on_disk = vec![(m(SMALL), e2b.clone()), (m(MID), e4b.clone())];
-    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e2b));
     assert!(dedicated_uncensored(&e4b));
     // E2B is loaded (3_888 MB) and 1_500 MB of VRAM is free: starting E4B
     // (5_868 MB) would not fit, while E2B still does.
@@ -1896,17 +1988,17 @@ fn an_18_plus_turn_keeps_a_fitting_abliterated_model_over_a_dedicated_one_that_d
             ..now(&e2b, &on_disk)
         }),
         Plan::Keep,
-        "a fitting abliterated model beats a dedicated model that does not fit"
+        "keep the fitting E2B instead of starting the larger E4B"
     );
 }
 
 #[test]
-fn an_18_plus_turn_keeps_a_loaded_abliterated_model_when_no_uncensored_model_fits() {
+fn an_18_plus_turn_keeps_the_loaded_e2b_when_the_larger_model_cannot_fit() {
     let e2b = file(SMALL);
     let e4b = file(MID);
     let on_disk = vec![(m(MID), e4b.clone())];
     assert!(uncensored(&e2b));
-    assert!(!dedicated_uncensored(&e2b));
+    assert!(dedicated_uncensored(&e2b));
     assert!(dedicated_uncensored(&e4b));
     let tight = local_scale::Room {
         free_vram_mb: Some(500),
@@ -1927,8 +2019,8 @@ fn an_18_plus_turn_keeps_a_loaded_abliterated_model_when_no_uncensored_model_fit
 
 #[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
-    const CODING_BIG: &str = "qwen3-coder-30b-a3b-heretic-q4_k_m";
-    const CODING_SMALL: &str = "devstral-small2-24b-abliterated-q4_k_m";
+    const CODING_BIG: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const CODING_SMALL: &str = "devstral-small2-24b-q4_k_m";
     let coding_big = file(CODING_BIG);
     let coding_small = file(CODING_SMALL);
     let chat_big = file(BIG);
@@ -2556,9 +2648,7 @@ fn the_idle_timer_leaves_alone_what_is_already_light_or_fixed() {
 fn removed_flash_next_shards_no_longer_match_catalog_for() {
     let dir = crate::harness::test_dir("swap-flash-next-gone");
     // Former catalog shard names must not map to a row after curation.
-    let orphan = dir.join(
-        "Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf",
-    );
+    let orphan = dir.join("Qwen3.8-Flash-Next-Uncensored-AD-3.86bpw-IQ4_XS-00001-of-00003.gguf");
     std::fs::File::create(&orphan).unwrap().set_len(64).unwrap();
     assert_eq!(catalog_for(&orphan).map(|m| m.id), None);
     assert!(

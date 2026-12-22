@@ -78,7 +78,9 @@ pub struct ShellSettings {
     /// Settings → Bot Desktop: the desktop tools work on a private screen
     /// of their own (Linux). Off until the person turns it on.
     pub bot_desktop: bool,
-    /// Settings → Personality: the preset id. Empty is the default voice.
+    /// Always empty: Nyx is the only voice. A preset id an older build saved
+    /// reads as empty, and the next save writes it that way.
+    #[serde(skip_deserializing)]
     pub personality: String,
     /// Settings → Personality → Adults-only personalities. Off hides the
     /// explicit presets, and a stored pick of one speaks in the default voice.
@@ -474,15 +476,7 @@ pub fn path(config_dir: &Path) -> PathBuf {
 }
 
 /// A missing or unreadable file gives the defaults, so a bad edit never blocks startup.
-/// A new install (no shell.json and no cabin app.json) starts on the companion's voice;
-/// anyone who already has either keeps their pick.
 pub fn load(config_dir: &Path) -> ShellSettings {
-    if !path(config_dir).exists() && !config_dir.join("app.json").exists() {
-        return ShellSettings {
-            personality: nyx_core::personality::DEFAULT_ID.to_string(),
-            ..ShellSettings::default()
-        };
-    }
     // A `model` or `effort` an older build saved is an unknown key now: it is
     // ignored here and gone from the file at the next save.
     let parsed = std::fs::read_to_string(path(config_dir))
@@ -502,21 +496,35 @@ pub fn load(config_dir: &Path) -> ShellSettings {
     if settings.explicit_personalities {
         settings.adult_confirmed = true;
     }
-    // The plain "Default" preset is gone; a shell still on it speaks as Nyx.
-    if settings.personality.trim() == nyx_core::personality::LEGACY_DEFAULT_ID {
-        settings.personality = nyx_core::personality::DEFAULT_ID.to_string();
-        let _ = save(config_dir, &settings);
-    }
     settings
 }
 
-/// Writes through a temp file and a rename, so a crash never leaves half a file.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes through a unique temp file, sync, and rename, so concurrent saves
+/// never collide and a crash never leaves half a file.
 pub fn save(config_dir: &Path, settings: &ShellSettings) -> Result<(), String> {
+    use std::io::Write;
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
+    let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = file
+        .write_all(raw.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -534,6 +542,35 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_saves_stay_valid_and_clean() {
+        let dir = temp_dir("concurrent");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let d = &dir;
+                s.spawn(move || {
+                    for j in 0..5 {
+                        let st = ShellSettings {
+                            workspace: format!("/home/user/p-{i}-{j}"),
+                            ..ShellSettings::default()
+                        };
+                        save(d, &st).expect("save ok");
+                    }
+                });
+            }
+        });
+        let raw = std::fs::read_to_string(path(&dir)).expect("shell.json exists");
+        let parsed: ShellSettings = serde_json::from_str(&raw).expect("valid json");
+        assert!(parsed.workspace.starts_with("/home/user/p-"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let dir = temp_dir("missing");
         assert_eq!(
@@ -547,7 +584,7 @@ mod tests {
                 desktop_control: true,
                 desktop_control_migrated: true,
                 bot_desktop: false,
-                personality: "nyx".into(),
+                personality: String::new(),
                 explicit_personalities: false,
                 adult_confirmed: false,
                 adult_confirmed_at_ms: None,
@@ -578,31 +615,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_new_install_starts_on_nyx() {
+    fn a_legacy_personality_pick_reads_as_nyx_and_saves_empty() {
         let dir = temp_dir("nyx");
-        assert_eq!(load(&dir).personality, "nyx");
-        // A cabin user opening the shell for the first time keeps the default voice.
+        assert_eq!(load(&dir).personality, "");
         std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join("app.json"), "{}").expect("write");
-        assert_eq!(load(&dir).personality, "");
-        std::fs::remove_file(dir.join("app.json")).expect("rm");
-        // A saved pick, including the default voice, is kept.
-        std::fs::write(path(&dir), r#"{"model":"grok-5"}"#).expect("write");
-        assert_eq!(load(&dir).personality, "");
-        std::fs::write(path(&dir), r#"{"personality":"pirate"}"#).expect("write");
-        assert_eq!(load(&dir).personality, "pirate");
-        let fresh = ShellSettings {
-            personality: "nyx".into(),
-            ..ShellSettings::default()
-        };
-        save(&dir, &fresh).expect("save");
-        assert_eq!(load(&dir).personality, "nyx");
-        // A shell still on the retired "default" preset upgrades to Nyx on disk.
-        std::fs::write(path(&dir), r#"{"personality":"default"}"#).expect("write");
-        assert_eq!(load(&dir).personality, "nyx");
-        let raw = std::fs::read_to_string(path(&dir)).expect("read");
-        assert!(raw.contains("\"personality\": \"nyx\""), "{raw}");
-        assert!(!raw.contains("\"default\""), "{raw}");
+        for old in ["pirate", "whore", "default", "nyx", "my-own-copy"] {
+            std::fs::write(path(&dir), format!(r#"{{"personality":"{old}"}}"#)).expect("write");
+            let loaded = load(&dir);
+            assert_eq!(loaded.personality, "", "{old}");
+            save(&dir, &loaded).expect("save");
+            let raw = std::fs::read_to_string(path(&dir)).expect("read");
+            assert!(raw.contains("\"personality\": \"\""), "{raw}");
+            assert!(!raw.contains(old), "{old}: {raw}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -618,7 +643,7 @@ mod tests {
             desktop_control: true,
             desktop_control_migrated: true,
             bot_desktop: true,
-            personality: "pirate".into(),
+            personality: String::new(),
             explicit_personalities: true,
             adult_confirmed: true,
             adult_confirmed_at_ms: Some(1_700_000_000_000),
@@ -678,7 +703,7 @@ mod tests {
         assert!(raw.contains("\"alwaysCollapseThoughts\": true"), "{raw}");
         assert!(raw.contains("\"showThinking\": true"), "{raw}");
         assert!(raw.contains("\"desktopControl\": true"), "{raw}");
-        assert!(raw.contains("\"personality\": \"pirate\""), "{raw}");
+        assert!(raw.contains("\"personality\": \"\""), "{raw}");
         assert!(raw.contains("\"explicitPersonalities\": true"), "{raw}");
         assert!(raw.contains("\"adultConfirmed\": true"), "{raw}");
         assert!(
@@ -787,7 +812,7 @@ mod tests {
         assert!(loaded.desktop_control_migrated);
         assert!(!loaded.close_to_tray);
         assert_eq!(loaded.workspace, "/work/notes");
-        assert_eq!(loaded.personality, "pirate");
+        assert_eq!(loaded.personality, "");
         assert_eq!(loaded.theme, Theme::Light);
         let raw = std::fs::read_to_string(path(&dir)).expect("read");
         assert!(raw.contains("\"desktopControl\": true"), "{raw}");
@@ -848,7 +873,7 @@ mod tests {
                 desktop_control: true,
                 desktop_control_migrated: true,
                 bot_desktop: false,
-                personality: "pirate".into(),
+                personality: String::new(),
                 explicit_personalities: false,
                 adult_confirmed: false,
                 adult_confirmed_at_ms: None,
