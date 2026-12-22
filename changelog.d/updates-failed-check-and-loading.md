@@ -1,0 +1,1 @@
+- Fixed Updates showing "You're up to date." after a failed check, added loading and error/Try again states while update status loads, and guarded Updates & Drivers re-reads against stale or post-unmount responses.
