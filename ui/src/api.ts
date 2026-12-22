@@ -4163,9 +4163,18 @@ export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
 }
 
+export type TailscaleLinkState =
+  | "notInstalled"
+  | "serviceUnreachable"
+  | "stopped"
+  | "needsLogin"
+  | "running"
+  | "checkFailed";
+
 export interface TailscaleClientStatus {
   installed: boolean;
   running: boolean;
+  state: TailscaleLinkState;
   selfDnsName: string | null;
   selfIps: string[];
   onlinePeers: number;

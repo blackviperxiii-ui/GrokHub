@@ -18,11 +18,27 @@ export const AWAY_TOGGLE_HELP =
 
 function tailscaleSummary(view: RemoteFleetView): string {
   const ts = view.tailscale;
-  if (!ts.installed) return "Not installed";
-  if (!ts.running) return "Installed (stopped)";
-  const selfName = ts.selfDnsName || ts.selfIps[0] || "Running";
-  const peers = ts.onlinePeers === 1 ? "1 peer online" : `${ts.onlinePeers} peers online`;
-  return `Running · ${selfName} · ${peers}`;
+  switch (ts.state) {
+    case "notInstalled":
+      return "Not installed";
+    case "serviceUnreachable":
+      return "Installed (service unreachable)";
+    case "stopped":
+      return "Installed (stopped)";
+    case "needsLogin":
+      return "Installed (needs login)";
+    case "running": {
+      const selfName = ts.selfDnsName || ts.selfIps[0] || "Running";
+      const peers = ts.onlinePeers === 1 ? "1 peer online" : `${ts.onlinePeers} peers online`;
+      return `Running · ${selfName} · ${peers}`;
+    }
+    case "checkFailed":
+      return "Check failed or timed out";
+    default: {
+      const exhaustive: never = ts.state;
+      return exhaustive;
+    }
+  }
 }
 
 function warpSummary(view: RemoteFleetView): string {
@@ -123,7 +139,10 @@ export function RemoteFleetCard({ onChanged }: { onChanged?: () => void }) {
       {view.awayFromHome && (
         <ul className="remote-tools-list" aria-label="Detected remote network tools">
           <li>
-            <strong>Tailscale:</strong> {tailscaleSummary(view)}
+            <strong>Tailscale:</strong> {tailscaleSummary(view)}{" "}
+            <button type="button" className="quiet" disabled={busy} onClick={() => refresh()}>
+              Retry
+            </button>
           </li>
           <li>
             <strong>Cloudflare WARP:</strong> {warpSummary(view)}
@@ -138,9 +157,11 @@ export function RemoteFleetCard({ onChanged }: { onChanged?: () => void }) {
         <div className="remote-no-tools" role="note">
           <p className="note">{view.noToolsHint}</p>
           <div className="card-buttons">
-            <button type="button" className="quiet" onClick={() => openLink(view.tailscaleUrl)}>
-              Get Tailscale
-            </button>
+            {view.tailscale.state === "notInstalled" && (
+              <button type="button" className="quiet" onClick={() => openLink(view.tailscaleUrl)}>
+                Get Tailscale
+              </button>
+            )}
             <button type="button" className="quiet" onClick={() => openLink(view.cloudflareUrl)}>
               Cloudflare Zero Trust
             </button>
