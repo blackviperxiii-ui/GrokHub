@@ -57,8 +57,9 @@ export const PAIR_STEP = "Open this address on the other computer and enter the 
 export const PAIRED_NOTE = "Paired. Make a new code after another computer joins.";
 export const CODE_GONE = "That code stopped working. Make a new one.";
 export const JOIN_NOTE =
-  "Join another computer's share to show this one on its Fleet page. Only this computer's CPU, memory and app version are sent, once a minute, on your network.";
+  "Join another computer's share to show this one on its Fleet page. Only this computer's CPU, memory and app version are sent, once a minute, on your network. You can pair more than one computer.";
 export const JOIN_OFF = "Not joined. Type the address and code the other computer shows under Sharing.";
+export const JOIN_MORE = "Type another computer's address and code to pair it too.";
 export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an address.";
 export const OTHER_NETWORKS = "Other networks";
 export const COPY_SHARE = "Copy";
@@ -155,7 +156,7 @@ export function JoinCard({
   }, [read, scan, scanKey, shown]);
 
   usePoll(read, { intervalMs: REFRESH_MS, enabled: shown && Boolean(join?.joined) });
-  usePoll(scan, { intervalMs: REFRESH_MS, enabled: shown && join !== null && !join.joined });
+  usePoll(scan, { intervalMs: REFRESH_MS, enabled: shown && join !== null });
 
   function retry() {
     clear();
@@ -225,7 +226,7 @@ export function JoinCard({
       <div className="card-status">
         {join === null ? (loadFailed ? LOAD_FAILED : "Checking…") : joinLine(join, now)}
       </div>
-      {join !== null && !join.joined ? (
+      {join !== null ? (
         <form
           className="devices-join-form"
           onSubmit={(e) => {
@@ -239,6 +240,7 @@ export function JoinCard({
             }
           }}
         >
+          {join.joined && <p className="note">{JOIN_MORE}</p>}
           {nearby.length > 0 ? (
             <ul className="nearby-shares" aria-label="Nearby shares">
               {nearby.map((share) => (
@@ -298,15 +300,9 @@ export function JoinCard({
           <StatusLine note={note} />
           <div className="card-buttons">
             <button type="submit" className="primary" disabled={busy || !address.trim() || !code.trim()}>
-              {busy ? "Joining…" : "Join"}
+              {busy ? "Joining…" : join.joined ? "Pair" : "Join"}
             </button>
-          </div>
-        </form>
-      ) : (
-        <>
-          <StatusLine note={note} />
-          <div className="card-buttons">
-            {join?.joined ? (
+            {join.joined && (
               <>
                 <button
                   type="button"
@@ -320,7 +316,14 @@ export function JoinCard({
                   Leave
                 </button>
               </>
-            ) : loadFailed ? (
+            )}
+          </div>
+        </form>
+      ) : (
+        <>
+          <StatusLine note={note} />
+          <div className="card-buttons">
+            {loadFailed ? (
               <button type="button" onClick={retry}>
                 {TRY_AGAIN}
               </button>

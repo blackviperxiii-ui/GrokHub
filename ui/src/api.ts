@@ -4131,6 +4131,9 @@ export interface FleetLink {
   lastSyncError?: string | null;
   syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
   quarantinedSkills?: string[];
+  /** True when this row is the other computer's hub opened back after it
+   * joined here (mesh link), not a join made on this computer. */
+  meshLink?: boolean;
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */

@@ -314,7 +314,8 @@ describe("Devices", () => {
     await userEvent.click(join);
     expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "K7M2QX");
     expect(await within(card).findByText(/^Sending to Desk \(192\.168\.1\.20:18766\)\. Last sent/)).toBeInTheDocument();
-    expect(within(card).queryByLabelText("Other computer's code")).toBeNull();
+    expect(within(card).getByLabelText("Other computer's code")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Pair" })).toBeInTheDocument();
 
     await userEvent.click(within(card).getByRole("button", { name: "Leave" }));
     expect(api.leaveHub).toHaveBeenCalledTimes(1);
@@ -781,7 +782,7 @@ describe("Devices", () => {
     expect(api.getHubJoin).toHaveBeenCalledTimes(1);
     expect(api.nearbyShares).toHaveBeenCalledTimes(1);
 
-    // Off-state cards do not poll; JoinCard scans nearbyShares only while not joined.
+    // Off-state cards do not poll; JoinCard still scans nearby shares.
     await act(async () => {
       vi.advanceTimersByTime(REFRESH_MS);
     });
@@ -822,8 +823,8 @@ describe("Devices", () => {
     expect(api.getDevices).toHaveBeenCalledTimes(2);
     expect(api.getShare).toHaveBeenCalledTimes(2);
     expect(api.getHubJoin).toHaveBeenCalledTimes(2);
-    // Already joined: nearbyShares no longer polls.
-    expect(api.nearbyShares).toHaveBeenCalledTimes(1);
+    // Join stays available after pairing, so nearby shares keep scanning.
+    expect(api.nearbyShares).toHaveBeenCalledTimes(2);
 
     // Hidden document pauses pollers; returning visible flushes once.
     act(() => {
@@ -908,7 +909,7 @@ describe("Devices", () => {
     render(<Devices onOpenWebAccess={() => {}} />);
     const joinCard = await screen.findByLabelText("Join");
     expect(within(joinCard).getByText("Using Host GPU")).toBeInTheDocument();
-    const linksList = await screen.findByLabelText("Fleet links");
+    const linksList = await screen.findByLabelText("Paired devices");
     expect(within(linksList).getByText("Using Host GPU")).toBeInTheDocument();
   });
 
@@ -941,15 +942,83 @@ describe("Devices", () => {
 
     const joinCard = await screen.findByLabelText("Join");
     const syncBtn = await within(joinCard).findByRole("button", { name: "Sync now" });
-    const fleetList = await screen.findByRole("list", { name: "Fleet links" });
+    const fleetList = await screen.findByRole("list", { name: "Paired devices" });
     expect(fleetList).toHaveTextContent("Sync: Waiting to sync");
     expect(within(fleetList).getByRole("button", { name: "Revoke" })).toBeInTheDocument();
 
     await userEvent.click(syncBtn);
     expect(api.syncFleetPeer).toHaveBeenCalledWith("d-desk");
-    expect(await screen.findByRole("list", { name: "Fleet links" })).toHaveTextContent(
+    expect(await screen.findByRole("list", { name: "Paired devices" })).toHaveTextContent(
       "Quarantined 1 unverified skill: evil-skill",
     );
+  });
+
+  it("keeps Pair available after the first computer and pairs a second device", async () => {
+    const first: HubJoin = {
+      joined: { address: "192.168.1.20:18766", hubId: "d-desk", hubName: "Desk", joinedAt: NOW },
+      lastSentAt: NOW,
+      lastError: null,
+    };
+    const second: HubJoin = {
+      joined: { address: "100.64.1.5:18766", hubId: "d-studio", hubName: "Studio", joinedAt: NOW },
+      lastSentAt: NOW,
+      lastError: null,
+    };
+    const deskLink: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN",
+      status: "connected",
+      lastSeenAt: NOW,
+      lastError: null,
+      lastSyncAt: NOW,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    const studioLink: FleetLink = {
+      hubId: "d-studio",
+      hubName: "Studio",
+      address: "100.64.1.5:18766",
+      transport: "Tailscale",
+      status: "connected",
+      lastSeenAt: NOW,
+      lastError: null,
+      lastSyncAt: NOW,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    let paired: FleetLink[] = [];
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue(NOT_JOINED);
+    api.getFleetLinks.mockImplementation(async () => paired);
+    api.joinHub.mockImplementation(async (address: string) => {
+      if (address.includes("100.64.1.5")) {
+        paired = [deskLink, studioLink];
+        return second;
+      }
+      paired = [deskLink];
+      return first;
+    });
+
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Join");
+    await userEvent.type(within(card).getByLabelText("Other computer's address"), "https://192.168.1.20:18766");
+    await userEvent.type(within(card).getByLabelText("Other computer's code"), "K7M2QX");
+    await userEvent.click(within(card).getByRole("button", { name: "Join" }));
+    expect(await within(card).findByRole("button", { name: "Pair" })).toBeInTheDocument();
+    expect(within(card).getByLabelText("Other computer's address")).toBeInTheDocument();
+
+    await userEvent.clear(within(card).getByLabelText("Other computer's address"));
+    await userEvent.type(within(card).getByLabelText("Other computer's address"), "https://100.64.1.5:18766");
+    await userEvent.type(within(card).getByLabelText("Other computer's code"), "P9Q2LM");
+    await userEvent.click(within(card).getByRole("button", { name: "Pair" }));
+    expect(api.joinHub).toHaveBeenNthCalledWith(2, "https://100.64.1.5:18766", "P9Q2LM");
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    expect(within(list).getByText("Desk")).toBeInTheDocument();
+    expect(within(list).getByText("Studio")).toBeInTheDocument();
   });
 
   it("shows visible Online/Offline status text on paired computers", async () => {

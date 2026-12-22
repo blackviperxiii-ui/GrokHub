@@ -342,6 +342,34 @@
   margin-top: var(--space-12);
 }
 
+.fleet-links-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.fleet-links-toolbar input[type="search"] {
+  min-width: 0;
+  width: 100%;
+}
+
+.fleet-links-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.fleet-links-list {
+  max-height: 32rem;
+  overflow: auto;
+  contain: content;
+}
+
+.fleet-links-list > li {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 10rem;
+}
+
 .fleet-links-panel .card.device .card-detail-line {
   color: var(--steel);
   line-height: var(--lh-body);

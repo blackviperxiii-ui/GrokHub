@@ -63,7 +63,7 @@ describe("FleetLinksCard", () => {
     const onUnpaired = vi.fn();
     render(<FleetLinksCard onUnpaired={onUnpaired} />);
 
-    const list = await screen.findByRole("list", { name: "Fleet links" });
+    const list = await screen.findByRole("list", { name: "Paired devices" });
     const rows = within(list).getAllByRole("listitem");
     expect(rows).toHaveLength(2);
     expect(within(rows[0]).getByLabelText(`Desk ${LINK_STATUS_LABELS.connected}`)).toHaveTextContent(
@@ -80,7 +80,7 @@ describe("FleetLinksCard", () => {
     await userEvent.click(within(rows[0]).getByRole("button", { name: "Revoke" }));
     expect(api.unpairFleetPeer).toHaveBeenCalledWith("d-desk");
     expect(onUnpaired).toHaveBeenCalledTimes(1);
-    expect(within(screen.getByRole("list", { name: "Fleet links" })).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(1);
   });
 
   it("triggers immediate sync on Sync now, shows quarantined skills, and reports sync failure", async () => {
@@ -107,13 +107,13 @@ describe("FleetLinksCard", () => {
     api.syncFleetPeer.mockResolvedValue([synced]);
 
     render(<FleetLinksCard />);
-    const list = await screen.findByRole("list", { name: "Fleet links" });
+    const list = await screen.findByRole("list", { name: "Paired devices" });
     const row = within(list).getAllByRole("listitem")[0];
     expect(row).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.idle}`);
 
     await userEvent.click(within(row).getByRole("button", { name: "Sync now" }));
     expect(api.syncFleetPeer).toHaveBeenCalledWith("d-desk");
-    const updatedRow = within(screen.getByRole("list", { name: "Fleet links" })).getAllByRole("listitem")[0];
+    const updatedRow = within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")[0];
     expect(updatedRow).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.synced}`);
     expect(updatedRow).toHaveTextContent("Quarantined 1 unverified skill: evil-sync");
 
@@ -153,5 +153,133 @@ describe("FleetLinksCard", () => {
     await userEvent.click(toggle);
     expect(api.setFleetService).toHaveBeenCalledWith(true);
     expect(toggle).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("filters the paired-device list by search and online state", async () => {
+    const links: FleetLink[] = [
+      {
+        hubId: "d-desk",
+        hubName: "Desk",
+        address: "192.168.1.20:18766",
+        transport: "LAN",
+        status: "connected",
+        lastSeenAt: NOW - 10_000,
+        lastError: null,
+        lastSyncAt: NOW - 5_000,
+        lastSyncError: null,
+        syncState: "synced",
+        quarantinedSkills: [],
+      },
+      {
+        hubId: "d-studio",
+        hubName: "Studio",
+        address: "100.64.1.5:18766",
+        transport: "Tailscale",
+        status: "offline",
+        lastSeenAt: NOW - 120_000,
+        lastError: "Couldn't reach Studio.",
+        lastSyncAt: null,
+        lastSyncError: null,
+        syncState: "offline_queued",
+        quarantinedSkills: [],
+        meshLink: true,
+      },
+    ];
+    api.getFleetLinks.mockResolvedValue(links);
+    render(<FleetLinksCard />);
+
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(list).getByText("Paired here")).toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText("Search paired devices"), "studio");
+    expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.getByText("Studio")).toBeInTheDocument();
+    expect(screen.queryByText("Desk")).toBeNull();
+
+    await userEvent.clear(screen.getByLabelText("Search paired devices"));
+    await userEvent.click(screen.getByRole("button", { name: "Online" }));
+    expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.getByText("Desk")).toBeInTheDocument();
+    expect(screen.queryByText("Studio")).toBeNull();
+  });
+
+  it("shows per-peer sync state and Retry when a sync failed", async () => {
+    const desk: FleetLink = {
+      hubId: "d-desk",
+      hubName: "Desk",
+      address: "192.168.1.20:18766",
+      transport: "LAN",
+      status: "connected",
+      lastSeenAt: NOW - 10_000,
+      lastError: null,
+      lastSyncAt: NOW - 5_000,
+      lastSyncError: null,
+      syncState: "synced",
+      quarantinedSkills: [],
+    };
+    const studio: FleetLink = {
+      hubId: "d-studio",
+      hubName: "Studio",
+      address: "100.64.1.5:18766",
+      transport: "Tailscale",
+      status: "connected",
+      lastSeenAt: NOW - 8_000,
+      lastError: null,
+      lastSyncAt: NOW - 60_000,
+      lastSyncError: "Couldn't reach Studio.",
+      syncState: "error",
+      quarantinedSkills: [],
+    };
+    const retried: FleetLink = {
+      ...studio,
+      lastSyncAt: NOW,
+      lastSyncError: null,
+      syncState: "synced",
+    };
+    api.getFleetLinks.mockResolvedValue([desk, studio]);
+    api.syncFleetPeer.mockResolvedValue([desk, retried]);
+    render(<FleetLinksCard />);
+
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    const deskRow = within(list).getByText("Desk").closest("li")!;
+    const studioRow = within(list).getByText("Studio").closest("li")!;
+    expect(deskRow).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.synced}`);
+    expect(studioRow).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.error}`);
+    expect(studioRow).toHaveTextContent("Couldn't reach Studio.");
+    expect(within(deskRow).getByRole("button", { name: "Sync now" })).toBeInTheDocument();
+
+    await userEvent.click(within(studioRow).getByRole("button", { name: "Retry" }));
+    expect(api.syncFleetPeer).toHaveBeenCalledWith("d-studio");
+    const updated = within(screen.getByRole("list", { name: "Paired devices" }))
+      .getByText("Studio")
+      .closest("li")!;
+    expect(updated).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.synced}`);
+    expect(within(updated).getByRole("button", { name: "Sync now" })).toBeInTheDocument();
+  });
+
+  it("pages a large tailnet instead of painting every peer at once", async () => {
+    const links: FleetLink[] = Array.from({ length: 45 }, (_, i) => ({
+      hubId: `d-${i}`,
+      hubName: `Peer ${i}`,
+      address: `100.64.0.${i}:18766`,
+      transport: "Tailscale",
+      status: "connected" as const,
+      lastSeenAt: NOW - 10_000,
+      lastError: null,
+      lastSyncAt: NOW,
+      lastSyncError: null,
+      syncState: "synced" as const,
+      quarantinedSkills: [],
+    }));
+    api.getFleetLinks.mockResolvedValue(links);
+    render(<FleetLinksCard />);
+
+    const list = await screen.findByRole("list", { name: "Paired devices" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(40);
+    expect(screen.queryByText("Peer 44")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(within(screen.getByRole("list", { name: "Paired devices" })).getAllByRole("listitem")).toHaveLength(45);
+    expect(screen.getByText("Peer 44")).toBeInTheDocument();
   });
 });
