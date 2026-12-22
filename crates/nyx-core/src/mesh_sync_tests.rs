@@ -460,3 +460,65 @@ fn item_log_survives_a_restart_and_only_bumps_on_change() {
     );
     assert!(!page.more);
 }
+
+#[test]
+fn a_skill_that_stops_exporting_is_never_tombstoned_while_its_folder_is_there() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    // Folder name and frontmatter name differ; the export key is `my-helper`.
+    let dir = a.dir.join("skills").join("My Helper");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: My Helper\ndescription: helper\n---\nSay hi.\n",
+    )
+    .unwrap();
+    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    assert!(
+        live.skills.contains_key("skill:my-helper"),
+        "{:?}",
+        live.skills.keys()
+    );
+    let rev = log.items["skill:my-helper"].rev;
+    // It grows past the size cap and stops exporting, but its folder is
+    // still there.
+    fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: My Helper\ndescription: helper\n---\n{}\n",
+            "Say hi. ".repeat(200_000)
+        ),
+    )
+    .unwrap();
+    let (log, live) = refresh_items(&a.dir, now).unwrap();
+    assert!(!live.skills.contains_key("skill:my-helper"));
+    let meta = &log.items["skill:my-helper"];
+    assert_eq!(meta.gone_at_ms, None);
+    assert_eq!(meta.rev, rev);
+    // Only a missing folder is a tombstone.
+    fs::remove_dir_all(&dir).unwrap();
+    let (log, _) = refresh_items(&a.dir, now).unwrap();
+    assert_eq!(log.items["skill:my-helper"].gone_at_ms, Some(now));
+}
+
+#[test]
+fn an_older_peer_gets_the_newest_item_changes_that_fit_one_legacy_page() {
+    let now = crate::now_ms();
+    let a = Device::new("a");
+    let body = "Step. ".repeat(1200);
+    for i in 0..12 {
+        a.write_skill(&format!("bulk-{i:02}"), &body);
+        refresh_items(&a.dir, now).unwrap();
+    }
+    a.write_skill("fresh-edit", "Say fresh.");
+    let page = export_legacy_page(&a.store, &a.dir, 0, &a.id, now).unwrap();
+    let names: Vec<&str> = page.delta.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.first(), Some(&"fresh-edit"));
+    assert!(
+        names.len() < 13,
+        "a legacy page is bounded: {}",
+        names.len()
+    );
+    let len = serde_json::to_vec(&page.delta).unwrap().len();
+    assert!(len <= LEGACY_PAGE_BYTES, "legacy page of {len} bytes");
+}

@@ -26,6 +26,21 @@ pub const MAX_SYNC_REPLY: u64 = 4 * 1024 * 1024;
 /// Most addresses one advert may name.
 pub const MAX_ADVERT_ADDRESSES: usize = 8;
 
+/// Whether a mesh-link peer (a hub this computer joined, dialing back) may
+/// use `method path`: sync, heartbeat, unpair and the advert only. Compute,
+/// snapshots, frames, the fleet list and shared agents stay with computers
+/// paired here by code.
+pub fn route_open_to_link(method: &tiny_http::Method, path: &str) -> bool {
+    use tiny_http::Method;
+    matches!(
+        (method, path),
+        (Method::Get | Method::Post, "/v1/sync/delta")
+            | (Method::Post, "/v1/fleet/heartbeat")
+            | (Method::Post, "/v1/fleet/unpair")
+            | (Method::Post, "/v1/fleet/mesh-link")
+    )
+}
+
 /// The words for a Cloudflare Access challenge page.
 pub const CF_BLOCKED: &str = "Cloudflare Access blocked this request. Enter your Access Service Token (Client ID and Secret) or check your Access policy.";
 
@@ -248,7 +263,11 @@ pub fn accept_advert(
         };
         match addr.ip() {
             IpAddr::V4(v4) if is_tailnet_v4(v4) => tailnet.push(addr.to_string()),
-            IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => lan.push(addr.to_string()),
+            // Loopback only in tests: a peer has no business pointing this
+            // hub at its own local ports.
+            IpAddr::V4(v4) if v4.is_private() || (cfg!(test) && v4.is_loopback()) => {
+                lan.push(addr.to_string())
+            }
             _ => {}
         }
     }

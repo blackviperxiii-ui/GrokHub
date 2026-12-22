@@ -1540,18 +1540,16 @@ impl AmrStore {
         let mut last_rev = since_cursor;
         let mut more = false;
         for (rev, change) in changes {
-            if used >= max_bytes && rev != last_rev {
-                more = true;
-                break;
-            }
-            last_rev = rev;
+            let taken = !nodes.is_empty() || !edges.is_empty();
             match change {
                 Change::Node(id_str, node_meta) => {
                     let Ok(id) = NodeId::parse(id_str) else {
+                        last_rev = rev;
                         continue;
                     };
                     let local = self.read_local_sync_state(&id);
                     if local.sealed_locked {
+                        last_rev = rev;
                         continue;
                     }
                     let markdown = local
@@ -1571,16 +1569,27 @@ impl AmrStore {
                         tombstone: local.tombstone,
                         rev: node_meta.rev,
                     };
-                    used = used.saturating_add(json_len(&node));
+                    let len = json_len(&node);
+                    if taken && used.saturating_add(len) > max_bytes {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
                     nodes.push(node);
                 }
                 Change::Edge(key) => {
                     if let Some(edge) = decode_edge_key(key) {
-                        used = used.saturating_add(json_len(&edge));
+                        let len = json_len(&edge);
+                        if taken && used.saturating_add(len) > max_bytes {
+                            more = true;
+                            break;
+                        }
+                        used = used.saturating_add(len);
                         edges.push(edge);
                     }
                 }
             }
+            last_rev = rev;
         }
         nodes.sort_by(|a, b| a.rev.cmp(&b.rev).then_with(|| a.id.cmp(&b.id)));
         edges.sort_by(|a, b| {

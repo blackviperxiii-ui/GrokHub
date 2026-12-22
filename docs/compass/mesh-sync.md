@@ -14,16 +14,16 @@
 - `crates/nyx-hub/src/server.rs`: `/v1/sync/delta` (`itemsSince`, `maxBytes`, `more`, `nextItemsCursor`).
 ## Change recipe
 - New synced kind (chats, attachments): add an `ItemKind`, export it in `refresh_items`, apply it in `apply_page`, test it in `crates/nyx-core/src/mesh_sync_tests.rs`.
-- Wire change: keep old peers working. No `maxBytes` means a 64 KiB reader (`LEGACY_PAGE_BYTES`); a push body has `deny_unknown_fields`, so send only `envelope`.
+- Wire change: keep old peers working. No `maxBytes` means a 64 KiB reader with no items cursor (`export_legacy_page`, newest items first); a push body has `deny_unknown_fields`, so send only `envelope`.
 ## What breaks it
 - A merge that bumps a rev without a content change: pages echo forever.
-- Tombstoning a skill that only stopped exporting (quarantined): it would archive good copies on peers. Only a missing folder is a tombstone.
+- Tombstoning a skill that only stopped exporting (quarantined, unsafe, too big): peers would archive good copies. Only a key no folder maps to (`present_skill_keys`) is a tombstone.
 - Putting a secret into an item body: `api_keys_tokens_paths_and_hardware_settings_never_leave_the_device` guards the wire.
 ## What depends on it
 - The chats/attachments, mesh UI and cleanup cards build on `ItemKind` and `FleetLinkView` `mesh_link`.
 ## Non-obvious
 - Cursors are a version vector: per peer, how far this device read each of the peer's two logs (memory, items). Merges are state-based, so a merged change re-enters the receiver's log and relays on.
-- A mesh link needs the joiner's id on the hub to equal its own hub id (AAD binding), and Start share on; otherwise only the joiner dials.
+- A mesh-link `Peer` may only sync (`route_open_to_link`): no compute, snapshot, frame, fleet list or agents. Pairing by code clears it. It needs the joiner's id on the hub to equal its own hub id (AAD binding), and Start share on.
 - Skill tombstones archive into `skills/.archived/`, never delete.
 ## See also
 - [nyx-hub](nyx-hub.md), [hub-mode](hub-mode.md), [nyx-core](nyx-core.md)

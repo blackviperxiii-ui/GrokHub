@@ -217,12 +217,13 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
     // A skill whose folder is gone (deleted, or archived by the curator) gets a
     // tombstone. One that only stopped exporting (quarantined, unsafe, too big)
     // keeps its last entry, so a local problem never deletes it on peers.
+    let present = present_skill_keys(&skills_dir);
     let gone: Vec<String> = log
         .items
         .iter()
         .filter(|(key, meta)| meta.gone_at_ms.is_none() && !live.skills.contains_key(*key))
         .filter_map(|(key, _)| match ItemKind::parse(key) {
-            Some((ItemKind::Skill, name)) if !skills_dir.join(name).exists() => Some(key.clone()),
+            Some((ItemKind::Skill, name)) if !present.contains(name) => Some(key.clone()),
             _ => None,
         })
         .collect();
@@ -235,6 +236,32 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
         crate::work_file::write_private_atomic(&items_path(config_dir), &body)?;
     }
     Ok((log, live))
+}
+
+/// Every key a skill folder could export under, whether or not it exports
+/// now: its folder name and its frontmatter `name:`, as
+/// [`crate::skill::export_sync_skills`] derives them.
+fn present_skill_keys(skills_dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return keys;
+    };
+    for entry in entries.flatten() {
+        let Some(raw) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if raw.starts_with('.') || !entry.path().is_dir() {
+            continue;
+        }
+        keys.insert(crate::skill::skill_dir_name(&raw));
+        if let Ok(text) = fs::read_to_string(entry.path().join("SKILL.md")) {
+            let name = crate::skill::parse_skill_md(&text).name;
+            if !name.trim().is_empty() {
+                keys.insert(crate::skill::skill_dir_name(&name));
+            }
+        }
+    }
+    keys
 }
 
 fn amr_err(e: AmrError) -> MeshError {
@@ -254,6 +281,45 @@ pub fn export_page(
     device_id: &str,
     now_ms: u64,
     max_bytes: usize,
+) -> Result<SyncPage, MeshError> {
+    export_page_in(
+        store, config_dir, since, device_id, now_ms, max_bytes, false,
+    )
+}
+
+/// A page for an older peer that sends no `maxBytes` (it reads at most 64 KiB
+/// and has no items cursor): [`LEGACY_PAGE_BYTES`], with the newest skill and
+/// pref changes first, so recent edits still reach it.
+pub fn export_legacy_page(
+    store: &AmrStore,
+    config_dir: &Path,
+    since_amr: u64,
+    device_id: &str,
+    now_ms: u64,
+) -> Result<SyncPage, MeshError> {
+    let since = SyncCursor {
+        amr: since_amr,
+        items: 0,
+    };
+    export_page_in(
+        store,
+        config_dir,
+        since,
+        device_id,
+        now_ms,
+        LEGACY_PAGE_BYTES,
+        true,
+    )
+}
+
+fn export_page_in(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
 ) -> Result<SyncPage, MeshError> {
     let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
     let (mut delta, amr_more) = store
@@ -277,15 +343,15 @@ pub fn export_page(
         .filter(|(_, meta)| meta.rev > since.items)
         .collect();
     changed.sort_by_key(|(_, meta)| meta.rev);
+    if newest_first {
+        changed.reverse();
+    }
     let mut used = serde_json::to_vec(&delta).map_or(0, |v| v.len());
     let mut more = false;
     let mut last_rev = since.items;
     for (key, meta) in changed {
-        if used >= max_bytes && last_rev != since.items {
-            more = true;
-            break;
-        }
-        last_rev = meta.rev;
+        let taken = !delta.skills.is_empty() || !delta.prefs.is_empty();
+        let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
         match ItemKind::parse(key) {
             Some((ItemKind::Skill, name)) => {
                 let rec = match (&meta.gone_at_ms, live.skills.get(key)) {
@@ -297,20 +363,44 @@ pub fn export_page(
                         enabled: false,
                         archived: true,
                     },
-                    (None, None) => continue,
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
                 };
-                used = used.saturating_add(serde_json::to_vec(&rec).map_or(0, |v| v.len()));
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
                 delta.skills.push(rec);
             }
             Some((ItemKind::Pref, _)) => {
-                let Some(entry) = live.prefs.get(key) else {
-                    continue;
-                };
-                used = used.saturating_add(serde_json::to_vec(entry).map_or(0, |v| v.len()));
-                delta.prefs.push(entry.clone());
+                if let Some(entry) = live.prefs.get(key) {
+                    let len = serde_json::to_vec(entry).map_or(0, |v| v.len());
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    delta.prefs.push(entry.clone());
+                }
             }
             None => {}
         }
+        last_rev = meta.rev;
+    }
+    if newest_first {
+        // An older peer keeps no items cursor; it gets the newest that fit.
+        return Ok(SyncPage {
+            delta,
+            next: SyncCursor {
+                amr: next.amr,
+                items: log.cursor,
+            },
+            more: false,
+        });
     }
     next.items = if more {
         last_rev

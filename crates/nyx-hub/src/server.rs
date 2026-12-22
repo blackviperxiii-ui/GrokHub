@@ -694,6 +694,14 @@ fn handle(
         p.last_heartbeat_ms = now;
     }
     let peer = st.peer_for_token(&token).cloned().ok_or(())?;
+    if peer.mesh_link && !crate::mesh_link::route_open_to_link(&method, &path) {
+        drop(st);
+        return send_json(
+            req,
+            403,
+            json!({ "ok": false, "error": "A mesh link may only sync." }),
+        );
+    }
 
     if let Some(door) = door.filter(|_| path == a2a_route::A2A_PATH || path.starts_with("/a2a/v1/"))
     {
@@ -1092,12 +1100,10 @@ fn handle(
                 amr: since,
                 items: push.items_since.unwrap_or(0),
             };
-            let page = match export_sync_page(
-                &store,
-                since,
-                &hub_id,
-                nyx_core::mesh_sync::LEGACY_PAGE_BYTES,
-            ) {
+            let bytes = push
+                .items_since
+                .map(|_| nyx_core::mesh_sync::LEGACY_PAGE_BYTES);
+            let page = match export_sync_page(&store, since, &hub_id, bytes) {
                 Ok(page) => page,
                 Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
             };
@@ -1185,12 +1191,14 @@ pub(crate) fn url_path(url: &str) -> String {
     }
 }
 
-/// `since`, `itemsSince` and `maxBytes` from a `/v1/sync/delta` query. A peer
-/// that sends no `maxBytes` is an older build that reads at most 64 KiB of a
-/// reply, so it gets [`nyx_core::mesh_sync::LEGACY_PAGE_BYTES`] pages.
-fn parse_sync_query(url: &str) -> Result<(nyx_core::mesh_sync::SyncCursor, usize), &'static str> {
+/// `since`, `itemsSince` and `maxBytes` from a `/v1/sync/delta` query. No
+/// `maxBytes` (`None`) means an older build that reads at most 64 KiB of a
+/// reply and keeps no items cursor (see `export_legacy_page`).
+fn parse_sync_query(
+    url: &str,
+) -> Result<(nyx_core::mesh_sync::SyncCursor, Option<usize>), &'static str> {
     let mut since = nyx_core::mesh_sync::SyncCursor::default();
-    let mut page_bytes = nyx_core::mesh_sync::LEGACY_PAGE_BYTES;
+    let mut page_bytes = None;
     let raw = url.split('#').next().unwrap_or(url);
     let Some((_, query)) = raw.split_once('?') else {
         return Ok((since, page_bytes));
@@ -1212,10 +1220,10 @@ fn parse_sync_query(url: &str) -> Result<(nyx_core::mesh_sync::SyncCursor, usize
             "since" => since.amr = number(v)?,
             "itemsSince" => since.items = number(v)?,
             "maxBytes" => {
-                page_bytes = usize::try_from(number(v)?).unwrap_or(usize::MAX).clamp(
+                page_bytes = Some(usize::try_from(number(v)?).unwrap_or(usize::MAX).clamp(
                     nyx_core::mesh_sync::MIN_PAGE_BYTES,
                     nyx_core::mesh_sync::MAX_PAGE_BYTES,
-                );
+                ));
             }
             _ => {}
         }
@@ -1223,22 +1231,27 @@ fn parse_sync_query(url: &str) -> Result<(nyx_core::mesh_sync::SyncCursor, usize
     Ok((since, page_bytes))
 }
 
-/// One page of this hub's memory, skills and safe prefs after `since`.
+/// One page of this hub's memory, skills and safe prefs after `since`;
+/// `None` for an older peer's page.
 fn export_sync_page(
     store: &AmrStore,
     since: nyx_core::mesh_sync::SyncCursor,
     hub_id: &str,
-    page_bytes: usize,
+    page_bytes: Option<usize>,
 ) -> Result<nyx_core::mesh_sync::SyncPage, (u16, String)> {
     let Some(cfg) = store.root().parent() else {
         return Err((500, "AMR store has no config dir.".into()));
     };
-    nyx_core::mesh_sync::export_page(store, cfg, since, hub_id, nyx_core::now_ms(), page_bytes)
-        .map_err(|e| match e {
-            nyx_core::mesh_sync::MeshError::Locked(why) => (423, why),
-            nyx_core::mesh_sync::MeshError::Failed(why)
-            | nyx_core::mesh_sync::MeshError::Unavailable(why) => (500, why),
-        })
+    let now = nyx_core::now_ms();
+    match page_bytes {
+        Some(bytes) => nyx_core::mesh_sync::export_page(store, cfg, since, hub_id, now, bytes),
+        None => nyx_core::mesh_sync::export_legacy_page(store, cfg, since.amr, hub_id, now),
+    }
+    .map_err(|e| match e {
+        nyx_core::mesh_sync::MeshError::Locked(why) => (423, why),
+        nyx_core::mesh_sync::MeshError::Failed(why)
+        | nyx_core::mesh_sync::MeshError::Unavailable(why) => (500, why),
+    })
 }
 
 pub(crate) fn bearer(req: &Request) -> String {

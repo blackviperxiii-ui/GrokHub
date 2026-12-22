@@ -255,7 +255,7 @@ fn three_computers_over_https_relay_page_and_sync_from_either_side() {
         .state
         .lock()
         .unwrap()
-        .ensure_link_peer(&a.id, "Computer dev-a", &token, 1, true));
+        .ensure_link_peer(&a.id, "Computer dev-a", &token, 1));
     nyx_agent::fleet_keys::store_sync_root_key(&*b.keys, &a.id, Some(&b_on_a.root)).unwrap();
     let linked = advertise(&a.agent(), &a.base(), &b_on_a.token, &[], &advert_for(&b)).unwrap();
     assert!(linked);
@@ -281,6 +281,34 @@ fn three_computers_over_https_relay_page_and_sync_from_either_side() {
         &a, &b.id, &pinned, &base, &a_token, &a_root, &mut cur, &mut epoch, PAGE_BYTES,
     );
     assert_eq!(a.node_ids().len(), 13, "A got C's note through B");
+
+    // The link may only sync: compute, snapshots, the fleet list and frames
+    // answer 403 to it.
+    for (get, path) in [
+        (true, "/v1/fleet"),
+        (true, "/v1/frame"),
+        (true, "/v1/snapshot"),
+        (true, "/v1/compute/models"),
+        (false, "/v1/fleet"),
+    ] {
+        let ag =
+            nyx_core::http::agent_pinned_tls(nyx_core::http::Opts::default(), &pinned).unwrap();
+        let url = format!("{base}{path}");
+        let auth = format!("Bearer {a_token}");
+        let resp = if get {
+            ag.get(&url)
+                .header("Authorization", &auth)
+                .any_status()
+                .call()
+        } else {
+            ag.post(&url)
+                .header("Authorization", &auth)
+                .any_status()
+                .send_json(json!({ "appVersion": "1.0.0" }))
+        }
+        .unwrap();
+        assert_eq!(resp.status(), 403, "{path}");
+    }
 
     // A wrong token is refused.
     let bad = b

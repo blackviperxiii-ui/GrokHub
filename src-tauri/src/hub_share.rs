@@ -431,16 +431,20 @@ impl HubShare {
     }
 
     /// Open this hub to a computer this one joined, under the token both
-    /// derive from the pairing (a mesh link). `ours` says this hub minted the
-    /// peer before, so a stale token may be replaced. Returns whether the
+    /// derive from the pairing (a mesh link, sync only). Returns whether the
     /// peer list changed.
-    pub fn ensure_mesh_peer(&self, id: &str, name: &str, token: &str, ours: bool) -> bool {
-        let changed = lock(&self.hub).ensure_link_peer(id, name, token, nyx_core::now_ms(), ours);
+    pub fn ensure_mesh_peer(&self, id: &str, name: &str, token: &str) -> bool {
+        let changed = lock(&self.hub).ensure_link_peer(id, name, token, nyx_core::now_ms());
         if changed {
             self.recheck();
             self.persist();
         }
         changed
+    }
+
+    /// Whether `id` is a mesh-link peer this hub opened (not a code pairing).
+    pub fn is_mesh_peer(&self, id: &str) -> bool {
+        lock(&self.hub).is_link_peer(id)
     }
 
     /// Whether `id` is a paired computer on this hub.

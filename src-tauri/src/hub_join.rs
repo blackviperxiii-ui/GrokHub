@@ -732,7 +732,22 @@ pub fn leave(config_dir: &Path) -> Result<JoinView, String> {
 /// Explicitly unpair a specific remote hub by `hub_id`. Notifies the remote
 /// hub best-effort, removes it from `fleet-peers.json` (and `hub-join.json`
 /// when matching), and deletes its secret from the OS keychain.
-pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>, String> {
+/// Whether `hub_id`'s row is a mesh link the other computer opened here.
+pub fn is_mesh_link(config_dir: &Path, hub_id: &str) -> bool {
+    load_peers(config_dir)
+        .iter()
+        .any(|r| r.hub_id == hub_id && r.mesh_link)
+}
+
+/// Forget paired hub `hub_id` here and tell it so. `local_id` is this
+/// computer's own hub id, used for a mesh link that never synced. For a mesh
+/// link the caller also unpairs `hub_id` from this computer's own hub, so the
+/// pairing ends both ways.
+pub fn unpair_peer(
+    config_dir: &Path,
+    hub_id: &str,
+    local_id: &str,
+) -> Result<Vec<FleetLinkView>, String> {
     let op_lock = peer_op_lock(hub_id);
     let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let records = load_all_records(config_dir);
@@ -741,7 +756,8 @@ pub fn unpair_peer(config_dir: &Path, hub_id: &str) -> Result<Vec<FleetLinkView>
         let local_id = load_sync_cursors(config_dir)
             .get(&rec.hub_id)
             .map(|m| m.local_device_id.clone())
-            .unwrap_or_default();
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| local_id.to_string());
         if let Some(token) = peer_token(rec, &local_id) {
             let base = candidate_base_url(&rec.last_address);
             let is_cf = nyx_core::fleet_reconnect::classify_endpoint(&rec.last_address)
@@ -1162,7 +1178,9 @@ pub fn reconnect_pass_with(
             let base = candidate_base_url(&cand.address);
             match heartbeat_endpoint(&base, &token, &rec, is_cf, cf_ref) {
                 Ok(()) => {
-                    if need_card {
+                    // A mesh link only syncs: no card and no shared compute
+                    // over it (its hub answers 403 to both).
+                    if need_card && !rec.mesh_link {
                         let _ = send_to_url(
                             &base,
                             &rec.hub_id,
@@ -1173,7 +1191,9 @@ pub fn reconnect_pass_with(
                             cf_ref,
                         );
                     }
-                    sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
+                    if !rec.mesh_link {
+                        sync_peer_compute(&base, &token, &rec, is_cf, cf_ref, now);
+                    }
                     if sync_due {
                         match sync_peer_at_endpoint(
                             config_dir, &rec, &base, &token, &card.id, is_cf, cf_ref, now,
@@ -1699,9 +1719,12 @@ pub fn mesh_links_pass(config_dir: &Path, share: &crate::hub_share::HubShare, no
     let records = load_all_records(config_dir);
     let mut minted = load_mesh_minted(config_dir);
     let before = minted.clone();
-    // A link this hub opened for a computer it no longer joins is closed.
+    // A link this hub opened for a computer it no longer joins is closed. An
+    // id that is now a code pairing here is no longer ours to manage.
     for id in before.iter() {
-        if !records.iter().any(|r| &r.hub_id == id && !r.mesh_link) {
+        if !share.is_mesh_peer(id) {
+            minted.remove(id);
+        } else if !records.iter().any(|r| &r.hub_id == id && !r.mesh_link) {
             let _ = share.unpair_peer(id);
             minted.remove(id);
         }
@@ -1739,12 +1762,11 @@ pub fn mesh_links_pass(config_dir: &Path, share: &crate::hub_share::HubShare, no
         let Ok(token) = root.derive_link_token(&my_id, &rec.hub_id) else {
             continue;
         };
-        let ours = minted.contains(&rec.hub_id);
-        if !ours && share.has_peer(&rec.hub_id) {
+        if share.has_peer(&rec.hub_id) && !share.is_mesh_peer(&rec.hub_id) {
             // It paired here by code too; that pairing already runs both ways.
             continue;
         }
-        share.ensure_mesh_peer(&rec.hub_id, &rec.hub_name, &token, ours);
+        share.ensure_mesh_peer(&rec.hub_id, &rec.hub_name, &token);
         minted.insert(rec.hub_id.clone());
 
         let connected = sends()
@@ -2484,7 +2506,7 @@ mod tests {
         assert_eq!(state2.lock().unwrap().fleet.len(), 1);
 
         // Unpairing forgets the peer everywhere (both local store + keychain + remote hub).
-        let after = unpair_peer(&dir, &hub_id).unwrap();
+        let after = unpair_peer(&dir, &hub_id, "").unwrap();
         assert!(after.is_empty());
         assert!(load_peers(&dir).is_empty());
         assert!(test_tokens().lock().unwrap().get(&hub_id).is_none());
@@ -2769,7 +2791,7 @@ mod tests {
         assert_eq!(plain.as_slice(), b"hello encrypted fleet");
 
         // Unpairing deletes both sides' sync keys and bumps epoch on the hub.
-        unpair_peer(&dir, &hub_id).unwrap();
+        unpair_peer(&dir, &hub_id, "").unwrap();
         assert!(load_sync_root_key(&hub_id).is_none());
         assert!(
             nyx_agent::fleet_keys::load_sync_root_key(&*hub_keys, "d-laptop")
@@ -2854,7 +2876,7 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert!(links[0].using_host_gpu);
 
-        unpair_peer(&dir, "hub-gpu").unwrap();
+        unpair_peer(&dir, "hub-gpu", "").unwrap();
         assert!(current_host_gpu_badge().is_none());
         nyx_agent::route::fleet_compute::clear_fleet_gpu_peers();
         nyx_agent::route::local::set_device(nyx_agent::route::local::Device::default());
@@ -3029,7 +3051,7 @@ mod tests {
             "backed-off peer must wait for next_due_ms instead of bypassing backoff"
         );
 
-        unpair_peer(&peer_cfg, &hub_id).unwrap();
+        unpair_peer(&peer_cfg, &hub_id, "").unwrap();
         assert!(!sync_cursors_path(&peer_cfg).exists());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -3081,7 +3103,7 @@ mod tests {
         let mut st = HubState::empty();
         st.sharing = true;
         st.device_id = "d-mesh-x".into();
-        assert!(st.ensure_link_peer("d-mesh-y", "Y", &link_token, 1, true));
+        assert!(st.ensure_link_peer("d-mesh-y", "Y", &link_token, 1));
         let cert = nyx_hub::Cert::ephemeral().unwrap();
         let fp = cert.fingerprint().unwrap();
         let (port, _) = nyx_hub::serve_background_tls_with_sync(
@@ -3141,7 +3163,7 @@ mod tests {
         let dir = temp("mesh-link-prune");
         std::fs::create_dir_all(&dir).unwrap();
         let share = crate::hub_share::HubShare::on_loopback(&dir);
-        assert!(share.ensure_mesh_peer("d-gone", "Gone", "mesh_token", false));
+        assert!(share.ensure_mesh_peer("d-gone", "Gone", "mesh_token"));
         save_mesh_minted(&dir, &["d-gone".to_string()].into_iter().collect());
         upsert_peer(
             &dir,
