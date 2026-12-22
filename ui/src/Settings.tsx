@@ -115,6 +115,7 @@ export function Settings({
   onOpenStore,
   onOpenSoul,
   onOpenGrowth,
+  onOpenPersonal,
 }: {
   caps: Capabilities;
   shown?: boolean;
@@ -130,6 +131,7 @@ export function Settings({
   onOpenStore?: () => void;
   onOpenSoul?: () => void;
   onOpenGrowth?: () => void;
+  onOpenPersonal?: () => void;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -641,7 +643,7 @@ export function Settings({
               {section === "pulse" && caps.pulse && <SteamPulseSources />}
               {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
               {section === "pulse" && caps.pulse && <KnowMe />}
-              {section === "pulse" && caps.pulse && <PulseWeather />}
+              {section === "pulse" && caps.pulse && <PulseWeather onOpenPersonal={onOpenPersonal} />}
               {section === "pulse" && caps.pulse && <PulseAuto />}
               {section === "pulse" && caps.pulse && <PcHealth />}
               {section === "localAi" && caps.localAi && refusalRetry()}

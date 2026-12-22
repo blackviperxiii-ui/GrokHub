@@ -1082,15 +1082,15 @@ fn jitter_byte() -> u8 {
 }
 
 fn live_tailscale_peers() -> Vec<TailscalePeer> {
-    let mut cmd = nyx_core::proc_util::command("tailscale");
+    let mut cmd = nyx_core::proc_util::command(nyx_core::fleet_remote::tailscale_cli_or_name());
     cmd.args(["status", "--json"]);
     nyx_core::proc_util::hide_windows_console(&mut cmd);
-    let Some(stdout) =
-        nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024)
+    let Some(captured) =
+        nyx_core::proc_util::capture_within(&mut cmd, Duration::from_secs(2), 512 * 1024)
     else {
         return Vec::new();
     };
-    parse_tailscale_status_json(&stdout)
+    parse_tailscale_status_json(&captured.stdout)
 }
 
 /// Run one reconnect/heartbeat pass across all saved paired peers using the

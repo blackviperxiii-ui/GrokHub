@@ -1,0 +1,1 @@
+- Tailscale: find the CLI on PATH and OS install paths, keep status output on a non-zero exit, and show not installed, service unreachable, stopped, needs login, running, or check failed with Retry.

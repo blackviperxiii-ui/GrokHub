@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   getPulseWeather,
   setPulseWeatherEnabled,
-  setPulseWeatherPlace,
   setPulseWeatherUnits,
   type PulseWeather as View,
 } from "../../api";
@@ -13,14 +12,14 @@ import "./pulse-weather.css";
 export const WEATHER_TITLE = "Pulse Weather";
 export const WEATHER_HELP =
   "Morning forecast from Open-Meteo and US weather alerts from the National Weather Service. No account and no model call.";
-export const WEATHER_PLACE_LABEL = "City or ZIP";
+export const WEATHER_PLACE_LABEL = "Location";
+export const WEATHER_OPEN_PERSONAL = "Change in Personal";
 export const WEATHER_UNSET =
-  "Add a city or ZIP in Settings → Pulse → Weather to get the daily forecast.";
+  "Add a location in Personal → Locations to get the daily forecast.";
 
 /** Settings → Pulse: daily forecast and weather alerts. */
-export function PulseWeather() {
+export function PulseWeather({ onOpenPersonal }: { onOpenPersonal?: () => void }) {
   const [view, setView] = useState<View | null>(null);
-  const [query, setQuery] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -28,7 +27,6 @@ export function PulseWeather() {
     getPulseWeather().then(
       (next) => {
         setView(next);
-        setQuery(next.query);
       },
       (err) => setNote(errorText(err)),
     );
@@ -40,7 +38,6 @@ export function PulseWeather() {
     try {
       const next = await change();
       setView(next);
-      setQuery(next.query);
     } catch (err) {
       setNote(errorText(err));
     } finally {
@@ -60,18 +57,19 @@ export function PulseWeather() {
           >
             Show forecast and alerts on Pulse
           </Toggle>
-          <label className="pulse-weather-place">
-            {WEATHER_PLACE_LABEL}
-            <input
-              value={query}
-              disabled={busy || !view.enabled}
-              onChange={(e) => setQuery(e.target.value)}
-              onBlur={() => {
-                if (query.trim() !== view.query) void save(() => setPulseWeatherPlace(query));
-              }}
-            />
-          </label>
-          {view.place && <p className="note">{view.place.label}</p>}
+          <div className="pulse-weather-place">
+            <span>{WEATHER_PLACE_LABEL}</span>
+            {view.place ? (
+              <p className="note">{view.place.label}</p>
+            ) : (
+              <p className="note">{WEATHER_UNSET}</p>
+            )}
+            {onOpenPersonal && (
+              <button type="button" className="quiet" onClick={onOpenPersonal}>
+                {WEATHER_OPEN_PERSONAL}
+              </button>
+            )}
+          </div>
           <label>
             Units
             <select

@@ -64,9 +64,12 @@ function syncLine(link: FleetLink, now: number): string {
 export function FleetLinksCard({
   refreshKey = 0,
   onUnpaired,
+  shown = true,
 }: {
   refreshKey?: number;
   onUnpaired?: () => void;
+  /** False while the page is off screen: no reads or polls. */
+  shown?: boolean;
 }) {
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
@@ -93,11 +96,11 @@ export function FleetLinksCard({
   }, []);
 
   useEffect(() => {
+    if (!shown) return;
     refresh();
     getFleetService().then(setService, () => setService(null));
-    const stop = startPoll(refresh, { intervalMs: LINK_POLL_MS });
-    return () => stop();
-  }, [refresh, refreshKey]);
+    return startPoll(refresh, { intervalMs: LINK_POLL_MS });
+  }, [refresh, refreshKey, shown]);
 
   async function handleSyncNow(hubId: string) {
     if (busyRef.current) return;
@@ -170,7 +173,7 @@ export function FleetLinksCard({
                   <div className="card-title">{link.hubName}</div>
                   <div className="fleet-card-head">
                     {link.usingHostGpu && <span className="fleet-pill fleet-pill--live">Using Host GPU</span>}
-                    <span className={dotClass(link.status)} aria-label={`${link.hubName} status`}>
+                    <span className={dotClass(link.status)} aria-label={`${link.hubName} ${LINK_STATUS_LABELS[link.status]}`}>
                       <span className="fleet-dot" aria-hidden="true" />
                       {LINK_STATUS_LABELS[link.status]}
                     </span>

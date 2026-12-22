@@ -14,6 +14,7 @@ import type {
 const api = vi.hoisted(() => ({
   getDevices: vi.fn<() => Promise<Shape>>(),
   forgetAllDevices: vi.fn<() => Promise<Shape>>(),
+  forgetDevice: vi.fn<(id: string) => Promise<Shape>>(),
   getShare: vi.fn<() => Promise<Share>>(),
   startShare: vi.fn<() => Promise<Share>>(),
   stopShare: vi.fn<() => Promise<Share>>(),
@@ -61,8 +62,11 @@ import {
   CODE_GONE,
   PAIRED_NOTE,
   COPY_FAILED,
-  COPY_SHARE,
+  COPY_INVITE,
+  COPY_INVITE_LABEL,
   COPIED_SHARE,
+  LOAD_FAILED,
+  TRY_AGAIN,
   NEARBY_EMPTY,
   OTHER_NETWORKS,
   REFRESH_MS,
@@ -177,6 +181,7 @@ describe("Devices", () => {
   beforeEach(() => {
     api.getDevices.mockReset();
     api.forgetAllDevices.mockReset();
+    api.forgetDevice.mockReset();
     api.getShare.mockReset();
     api.startShare.mockReset();
     api.stopShare.mockReset();
@@ -402,7 +407,9 @@ describe("Devices", () => {
       "https://192.168.1.98:18766 NLB-ZKU",
     );
 
-    await userEvent.click(within(card).getByRole("button", { name: COPY_SHARE }));
+    const invite = within(card).getByRole("button", { name: COPY_INVITE_LABEL });
+    expect(invite).toHaveTextContent(COPY_INVITE);
+    await userEvent.click(invite);
     expect(writeText).toHaveBeenCalledWith("https://192.168.1.20:18766 K7M2QX");
     expect(await screen.findByRole("status")).toHaveTextContent(COPIED_SHARE);
 
@@ -568,6 +575,125 @@ describe("Devices", () => {
     await userEvent.type(screen.getByLabelText("Other computer's code"), "123456{Enter}");
     expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "123456");
     expect(await screen.findByRole("button", { name: "Leave" })).toBeInTheDocument();
+  });
+
+  it("shows Couldn't load and Try again on Join and Companions when their first read fails, then recovers", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockReset();
+    api.getHubJoin.mockRejectedValueOnce("Join list is down").mockResolvedValue(NOT_JOINED);
+    api.getCompanions.mockReset();
+    api.getCompanions.mockRejectedValueOnce("Companions are down").mockResolvedValue(COMPANIONS_OFF_VIEW);
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await userEvent.click(screen.getByText("More"));
+
+    const join = await screen.findByLabelText("Join");
+    await waitFor(() => expect(join).toHaveTextContent(LOAD_FAILED));
+    expect(within(join).getByRole("status")).toHaveTextContent("Join list is down");
+    expect(within(join).queryByText("Checking…")).toBeNull();
+    await userEvent.click(within(join).getByRole("button", { name: TRY_AGAIN }));
+    expect(await within(join).findByText(JOIN_OFF)).toBeInTheDocument();
+    expect(within(join).queryByRole("button", { name: TRY_AGAIN })).toBeNull();
+    expect(api.getHubJoin).toHaveBeenCalledTimes(2);
+
+    const companions = screen.getByLabelText("Companions");
+    await waitFor(() => expect(companions).toHaveTextContent(LOAD_FAILED));
+    expect(within(companions).queryByRole("button", { name: "Start companions" })).toBeNull();
+    await userEvent.click(within(companions).getByRole("button", { name: TRY_AGAIN }));
+    expect(await within(companions).findByText(COMPANIONS_OFF)).toBeInTheDocument();
+    expect(within(companions).getByRole("button", { name: "Start companions" })).toBeEnabled();
+    expect(api.getCompanions).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads and polls nothing while the page is hidden, then reads once it shows", async () => {
+    vi.useFakeTimers();
+    api.getDevices.mockResolvedValue(ON);
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    api.getCompanions.mockResolvedValue(COMPANIONS_ON);
+    api.getHubJoin.mockResolvedValue(JOINED);
+    const all = [api.getDevices, api.getShare, api.getCompanions, api.getHubJoin, api.nearbyShares, api.getFleetLinks];
+
+    const view = render(<Devices shown={false} onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS * 3);
+      await Promise.resolve();
+    });
+    for (const fn of all) expect(fn).not.toHaveBeenCalled();
+
+    view.rerender(<Devices shown onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(1);
+    expect(api.getShare).toHaveBeenCalledTimes(1);
+    expect(api.getCompanions).toHaveBeenCalledTimes(1);
+    expect(api.getHubJoin).toHaveBeenCalledTimes(1);
+    expect(api.getFleetLinks).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS);
+    });
+    expect(api.getDevices).toHaveBeenCalledTimes(2);
+    expect(api.getCompanions).toHaveBeenCalledTimes(4);
+
+    view.rerender(<Devices shown={false} onOpenWebAccess={() => {}} />);
+    for (const fn of all) fn.mockClear();
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS * 4);
+      await Promise.resolve();
+    });
+    for (const fn of all) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("says Signing out only while signing out, not while share or Forget runs", async () => {
+    const phone = { id: "ph-1", name: "Safari on iPhone", pairedAt: NOW - 60 * MINUTE, lastUsed: NOW - MINUTE };
+    api.getDevices.mockResolvedValue({ ...ON, remembered: [phone] });
+    api.getShare.mockResolvedValue(SHARE_ON_VIEW);
+    let finishCode: (v: Share) => void = () => {};
+    api.newShareCode.mockReturnValue(new Promise<Share>((resolve) => (finishCode = resolve)));
+    let finishForget: (v: Shape) => void = () => {};
+    api.forgetDevice.mockReturnValue(new Promise<Shape>((resolve) => (finishForget = resolve)));
+    let finishSignOut: (v: Shape) => void = () => {};
+    api.forgetAllDevices.mockReturnValue(new Promise<Shape>((resolve) => (finishSignOut = resolve)));
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const signOut = await screen.findByRole("button", { name: "Sign out all browsers" });
+
+    const share = screen.getByLabelText("Share");
+    await userEvent.click(await within(share).findByRole("button", { name: "New code" }));
+    expect(within(share).getByRole("button", { name: "Stop share" })).toBeDisabled();
+    expect(signOut).toHaveTextContent("Sign out all browsers");
+    expect(signOut).toBeEnabled();
+    await act(async () => finishCode(SHARE_ON_VIEW));
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget" }));
+    expect(signOut).toHaveTextContent("Sign out all browsers");
+    expect(signOut).toBeDisabled();
+    expect(within(share).getByRole("button", { name: "Stop share" })).toBeEnabled();
+    await act(async () => finishForget(ON));
+    expect(signOut).toBeEnabled();
+
+    await userEvent.click(signOut);
+    expect(signOut).toHaveTextContent("Signing out…");
+    expect(within(share).getByRole("button", { name: "New code" })).toBeEnabled();
+    await act(async () => finishSignOut(SIGNED_OUT_VIEW));
+    expect(signOut).toHaveTextContent("Sign out all browsers");
+  });
+
+  it("ages a paired computer's Last used on each share poll while Web access is off", async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({ ...SHARE_ON_VIEW, peers: [{ id: "p1", name: "Studio", lastSeen: start, online: true }] });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const peers = screen.getByRole("list", { name: "Paired computers" });
+    expect(peers).toHaveTextContent("Last used just now");
+
+    await act(async () => {
+      vi.advanceTimersByTime(REFRESH_MS * 8);
+      await Promise.resolve();
+    });
+    expect(peers).toHaveTextContent("Last used 2 min ago");
   });
 
   it("shows Couldn't load and Try again on initial getDevices failure and recovers on click", async () => {
@@ -847,7 +973,14 @@ describe("Devices", () => {
     const remote: RemoteFleetView = {
       awayFromHome: false,
       offlineBlocked: false,
-      tailscale: { installed: false, running: false, selfDnsName: null, selfIps: [], onlinePeers: 0 },
+      tailscale: {
+        installed: false,
+        running: false,
+        state: "notInstalled",
+        selfDnsName: null,
+        selfIps: [],
+        onlinePeers: 0,
+      },
       cloudflareWarp: {
         installed: false,
         connected: false,

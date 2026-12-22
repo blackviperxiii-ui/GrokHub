@@ -957,6 +957,7 @@ export function App() {
             <Pulse
               onRun={ask}
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
+              onOpenPersonal={() => setView("memory")}
               onOpenModel={caps.localAi ? openModel : undefined}
               remote={Boolean(caps.remote)}
             />
@@ -1079,6 +1080,7 @@ export function App() {
               onToast={notify}
               onOpenStore={() => setView("skills")}
               onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
+              onOpenPersonal={() => setView("memory")}
               onOpenGrowth={() => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
             />
           </Page>
@@ -1086,7 +1088,11 @@ export function App() {
       case "devices":
         return opened.has("devices") && caps.webAccess && !caps.remote ? (
           <Page key="devices" shown={shown}>
-            <Devices onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })} onRun={askNow} />
+            <Devices
+              shown={shown}
+              onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
+              onRun={askNow}
+            />
           </Page>
         ) : null;
       case "fleet":

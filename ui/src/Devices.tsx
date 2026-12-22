@@ -62,7 +62,11 @@ export const JOIN_OFF = "Not joined. Type the address and code the other compute
 export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an address.";
 export const OTHER_NETWORKS = "Other networks";
 export const COPY_SHARE = "Copy";
+export const COPY_INVITE = "Copy invite";
+export const COPY_INVITE_LABEL = "Copy invite (address and code)";
 export const COPIED_SHARE = "Copied";
+export const LOAD_FAILED = "Couldn't load";
+export const TRY_AGAIN = "Try again";
 export const COPY_FAILED = "Couldn't copy.";
 
 async function copyWithNote(
@@ -88,11 +92,15 @@ export function joinLine(join: HubJoin, now: number): string {
 export function JoinCard({
   scanKey = 0,
   onChanged,
+  shown = true,
 }: {
   scanKey?: number;
   onChanged?: () => void;
+  /** False while the page is off screen: no reads or polls. */
+  shown?: boolean;
 }) {
   const [join, setJoin] = useState<HubJoin | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
   const [cfAccessId, setCfAccessId] = useState("");
@@ -110,10 +118,14 @@ export function JoinCard({
       (next) => {
         if (!mountedRef.current || gen !== genRef.current) return;
         setJoin(next);
+        setLoadFailed(false);
         setNow(Date.now());
       },
       (err) => {
-        if (mountedRef.current && gen === genRef.current) fail(err);
+        if (mountedRef.current && gen === genRef.current) {
+          setLoadFailed(true);
+          fail(err);
+        }
       },
     );
   }, [fail]);
@@ -131,15 +143,25 @@ export function JoinCard({
 
   useEffect(() => {
     mountedRef.current = true;
-    read();
-    scan();
     return () => {
       mountedRef.current = false;
     };
-  }, [read, scan, scanKey]);
+  }, []);
 
-  usePoll(read, { intervalMs: REFRESH_MS, enabled: Boolean(join?.joined) });
-  usePoll(scan, { intervalMs: REFRESH_MS, enabled: join !== null && !join.joined });
+  useEffect(() => {
+    if (!shown) return;
+    read();
+    scan();
+  }, [read, scan, scanKey, shown]);
+
+  usePoll(read, { intervalMs: REFRESH_MS, enabled: shown && Boolean(join?.joined) });
+  usePoll(scan, { intervalMs: REFRESH_MS, enabled: shown && join !== null && !join.joined });
+
+  function retry() {
+    clear();
+    read();
+    scan();
+  }
 
   async function step(run: () => Promise<HubJoin>) {
     const gen = ++genRef.current;
@@ -200,7 +222,9 @@ export function JoinCard({
           </span>
         )}
       </div>
-      <div className="card-status">{join === null ? "Checking…" : joinLine(join, now)}</div>
+      <div className="card-status">
+        {join === null ? (loadFailed ? LOAD_FAILED : "Checking…") : joinLine(join, now)}
+      </div>
       {join !== null && !join.joined ? (
         <form
           className="devices-join-form"
@@ -296,6 +320,10 @@ export function JoinCard({
                   Leave
                 </button>
               </>
+            ) : loadFailed ? (
+              <button type="button" onClick={retry}>
+                {TRY_AGAIN}
+              </button>
             ) : (
               <button type="button" disabled>
                 Join
@@ -424,8 +452,9 @@ export function CompanionRow({
 }
 
 /** Devices → Companions: start the host, pair with a code, allow and remove. */
-export function CompanionsCard() {
+export function CompanionsCard({ shown = true }: { shown?: boolean }) {
   const [view, setView] = useState<Companions | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, ok, fail, clear } = useNote();
@@ -438,23 +467,30 @@ export function CompanionsCard() {
       (next) => {
         if (!mountedRef.current || gen !== genRef.current) return;
         setView(next);
+        setLoadFailed(false);
         setNow(Date.now());
       },
       (err) => {
-        if (mountedRef.current && gen === genRef.current) fail(err);
+        if (mountedRef.current && gen === genRef.current) {
+          setLoadFailed(true);
+          fail(err);
+        }
       },
     );
   }, [fail]);
 
   useEffect(() => {
     mountedRef.current = true;
-    read();
     return () => {
       mountedRef.current = false;
     };
-  }, [read]);
+  }, []);
 
-  usePoll(read, { intervalMs: COMPANION_REFRESH_MS, enabled: Boolean(view?.on) });
+  useEffect(() => {
+    if (shown) read();
+  }, [read, shown]);
+
+  usePoll(read, { intervalMs: COMPANION_REFRESH_MS, enabled: shown && Boolean(view?.on) });
 
   async function step(run: () => Promise<Companions>) {
     const gen = ++genRef.current;
@@ -477,7 +513,13 @@ export function CompanionsCard() {
       <div className="card device" aria-label="Companions">
         <div className="card-title">Companions</div>
         <div className="card-status">
-          {view === null ? "Checking…" : view.on ? `On, port ${view.port}` : COMPANIONS_OFF}
+          {view === null
+            ? loadFailed
+              ? LOAD_FAILED
+              : "Checking…"
+            : view.on
+              ? `On, port ${view.port}`
+              : COMPANIONS_OFF}
         </div>
         {view?.on && view.code && (
           <>
@@ -521,6 +563,16 @@ export function CompanionsCard() {
                 Stop companions
               </button>
             </>
+          ) : view === null && loadFailed ? (
+            <button
+              type="button"
+              onClick={() => {
+                clear();
+                read();
+              }}
+            >
+              {TRY_AGAIN}
+            </button>
           ) : (
             <button type="button" className="primary" disabled={busy || view === null} onClick={() => void step(startCompanions)}>
               Start companions
@@ -571,9 +623,12 @@ export function browserLine(browser: PairedBrowser, now: number): string {
 export function Devices({
   onOpenWebAccess,
   onRun,
+  shown = true,
 }: {
   onOpenWebAccess?: () => void;
   onRun?: (text: string) => void;
+  /** False while the page is off screen: no reads or polls on any card. */
+  shown?: boolean;
 }) {
   const [share, setShare] = useState<Share | null>(null);
   const [task, setTask] = useState("");
@@ -584,7 +639,8 @@ export function Devices({
   const [devicesError, setDevicesError] = useState(false);
   const [shareError, setShareError] = useState(false);
   const [retrying, setRetrying] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [browserAction, setBrowserAction] = useState<"signOut" | "forget" | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
@@ -617,6 +673,7 @@ export function Devices({
         if (!mountedRef.current || gen !== shareGenRef.current) return;
         setShare(next);
         setShareError(false);
+        setNow(Date.now());
       },
       (err) => {
         if (mountedRef.current && gen === shareGenRef.current) {
@@ -629,15 +686,19 @@ export function Devices({
 
   useEffect(() => {
     mountedRef.current = true;
-    readDevices();
-    readShare();
     return () => {
       mountedRef.current = false;
     };
-  }, [readDevices, readShare]);
+  }, []);
 
-  usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: Boolean(devices?.on) });
-  usePoll(readShare, { intervalMs: REFRESH_MS, enabled: Boolean(share?.on) });
+  useEffect(() => {
+    if (!shown) return;
+    readDevices();
+    readShare();
+  }, [readDevices, readShare, shown]);
+
+  usePoll(readDevices, { intervalMs: REFRESH_MS, enabled: shown && Boolean(devices?.on) });
+  usePoll(readShare, { intervalMs: REFRESH_MS, enabled: shown && Boolean(share?.on) });
 
   async function retryLoad() {
     setRetrying(true);
@@ -661,6 +722,7 @@ export function Devices({
         if (sRes.status === "fulfilled") {
           setShare(sRes.value);
           setShareError(false);
+          setNow(Date.now());
         } else {
           setShareError(true);
           firstErr ??= sRes.reason;
@@ -676,7 +738,7 @@ export function Devices({
     ++shareGenRef.current;
     const mut = ++shareMutRef.current;
     shareInFlightRef.current = true;
-    setBusy(true);
+    setShareBusy(true);
     try {
       const next = await step();
       if (mountedRef.current && mut === shareMutRef.current) setShare(next);
@@ -685,7 +747,7 @@ export function Devices({
     } finally {
       if (mountedRef.current && mut === shareMutRef.current) {
         shareInFlightRef.current = false;
-        setBusy(false);
+        setShareBusy(false);
       }
     }
   }
@@ -699,7 +761,7 @@ export function Devices({
 
   async function signOutAll() {
     const gen = ++devicesGenRef.current;
-    setBusy(true);
+    setBrowserAction("signOut");
     try {
       const next = await forgetAllDevices();
       if (!mountedRef.current || gen !== devicesGenRef.current) return;
@@ -709,13 +771,13 @@ export function Devices({
     } catch (err) {
       if (mountedRef.current && gen === devicesGenRef.current) fail(err);
     } finally {
-      if (mountedRef.current && gen === devicesGenRef.current) setBusy(false);
+      if (mountedRef.current && gen === devicesGenRef.current) setBrowserAction(null);
     }
   }
 
   async function forgetOne(phone: RememberedDevice) {
     const gen = ++devicesGenRef.current;
-    setBusy(true);
+    setBrowserAction("forget");
     try {
       const next = await forgetDevice(phone.id);
       if (!mountedRef.current || gen !== devicesGenRef.current) return;
@@ -724,7 +786,7 @@ export function Devices({
     } catch (err) {
       if (mountedRef.current && gen === devicesGenRef.current) fail(err);
     } finally {
-      if (mountedRef.current && gen === devicesGenRef.current) setBusy(false);
+      if (mountedRef.current && gen === devicesGenRef.current) setBrowserAction(null);
     }
   }
 
@@ -781,7 +843,7 @@ export function Devices({
                       type="button"
                       className="quiet"
                       aria-label="Copy address"
-                      disabled={busy}
+                      disabled={shareBusy}
                       onClick={() => void copyWithNote(share.address, "Copied address.", ok, fail)}
                     >
                       {COPY_SHARE}
@@ -796,7 +858,7 @@ export function Devices({
                     type="button"
                     className="quiet"
                     aria-label="Copy pairing code"
-                    disabled={busy}
+                    disabled={shareBusy}
                     onClick={() => void copyWithNote(share.code, "Copied pairing code.", ok, fail)}
                   >
                     {COPY_SHARE}
@@ -830,23 +892,24 @@ export function Devices({
                   <button
                     type="button"
                     className="quiet"
-                    disabled={busy}
+                    aria-label={COPY_INVITE_LABEL}
+                    disabled={shareBusy}
                     onClick={() =>
                       void copyWithNote(shareCopyText(share.address, share.code), COPIED_SHARE, ok, fail)
                     }
                   >
-                    {COPY_SHARE}
+                    {COPY_INVITE}
                   </button>
                 )}
-                <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(newShareCode)}>
+                <button type="button" className="quiet" disabled={shareBusy} onClick={() => void shareStep(newShareCode)}>
                   New code
                 </button>
-                <button type="button" className="quiet" disabled={busy} onClick={() => void shareStep(stopShare)}>
+                <button type="button" className="quiet" disabled={shareBusy} onClick={() => void shareStep(stopShare)}>
                   Stop share
                 </button>
               </>
             ) : (
-              <button type="button" className="primary" disabled={busy || share === null} onClick={() => void shareStep(startShare)}>
+              <button type="button" className="primary" disabled={shareBusy || share === null} onClick={() => void shareStep(startShare)}>
                 Start share
               </button>
             )}
@@ -873,7 +936,7 @@ export function Devices({
                   <button
                     type="button"
                     className="quiet"
-                    disabled={busy}
+                    disabled={shareBusy}
                     onClick={() => void shareStep(() => unpairSharePeer(peer.id))}
                   >
                     Unpair
@@ -907,8 +970,8 @@ export function Devices({
             );
           }}
         />
-        <JoinCard scanKey={scanKey} onChanged={() => setLinksKey((k) => k + 1)} />
-        <FleetLinksCard refreshKey={scanKey + linksKey} />
+        <JoinCard scanKey={scanKey} shown={shown} onChanged={() => setLinksKey((k) => k + 1)} />
+        <FleetLinksCard refreshKey={scanKey + linksKey} shown={shown} />
       </section>
       <div className="devices-overview">
         <div className="card device" aria-label="This computer">
@@ -961,7 +1024,7 @@ export function Devices({
                   <button
                     type="button"
                     className="quiet"
-                    disabled={busy}
+                    disabled={browserAction !== null}
                     onClick={() => void forgetOne(phone)}
                   >
                     Forget
@@ -985,10 +1048,10 @@ export function Devices({
           <button
             type="button"
             className="danger"
-            disabled={busy || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
+            disabled={browserAction !== null || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
             onClick={() => void signOutAll()}
           >
-            {busy ? "Signing out…" : "Sign out all browsers"}
+            {browserAction === "signOut" ? "Signing out…" : "Sign out all browsers"}
           </button>
         </div>
       </section>
@@ -998,7 +1061,7 @@ export function Devices({
           <section className="devices-section" aria-label="Companions section">
             <h2>Companions</h2>
             <p className="note">{COMPANIONS_NOTE}</p>
-            <CompanionsCard />
+            <CompanionsCard shown={shown} />
           </section>
           <section className="devices-section" aria-label="Run a task on this PC">
             <h2>Run a task on this PC</h2>

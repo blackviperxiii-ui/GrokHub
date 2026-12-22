@@ -12,8 +12,7 @@ pub const STATE_FILE: &str = "pulse-weather.json";
 pub const FORECAST_HOUR: u32 = 5;
 pub const FORECAST_PREFIX: &str = "weather:forecast:";
 pub const ALERT_PREFIX: &str = "weather:nws:";
-pub const UNSET_NOTE: &str =
-    "Add a city or ZIP in Settings → Pulse → Weather to get the daily forecast.";
+pub const UNSET_NOTE: &str = crate::personal_locations::UNSET_NOTE;
 pub const NWS_USER_AGENT: &str =
     "GrokHub Pulse Weather (https://github.com/blackviperxiii-ui/GrokHub)";
 pub const OPEN_METEO: &str = "https://api.open-meteo.com/v1/forecast";
@@ -1032,5 +1031,46 @@ mod tests {
         assert_eq!(location_query_from_profile("Interests: Rust"), None);
         assert!(parse_alerts("not json").is_empty());
         assert!(parse_forecast("{}").is_none());
+        assert_eq!(
+            UNSET_NOTE,
+            "Add a location in Personal → Locations to get the daily forecast."
+        );
+    }
+
+    #[test]
+    fn pulse_weather_search_hits_and_personal_migration() {
+        let hits = crate::personal_locations::parse_hits(
+            r#"{"results":[
+              {"name":"River City","admin1":"Texas","country":"United States","country_code":"US","latitude":30.27,"longitude":-97.74,"timezone":"America/Chicago"},
+              {"name":"Lake Town","admin1":"Texas","country":"United States","country_code":"US","latitude":31.0,"longitude":-97.0,"timezone":"America/Chicago"}
+            ]}"#,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].timezone, "America/Chicago");
+        let mut file = crate::personal_locations::LocationsFile::default();
+        let place = Place {
+            label: "River City, Texas".into(),
+            lat: 30.27,
+            lon: -97.74,
+            country_code: "US".into(),
+        };
+        assert!(crate::personal_locations::migrate_from_place(
+            &mut file,
+            Some(&place)
+        ));
+        assert_eq!(file.active_place().unwrap().lat, 30.27);
+        crate::personal_locations::add_location(&mut file, &hits[1], "Work");
+        crate::personal_locations::set_active(
+            &mut file,
+            &crate::personal_locations::location_id(30.27, -97.74),
+        )
+        .expect("switch");
+        crate::personal_locations::remove_location(
+            &mut file,
+            &crate::personal_locations::location_id(31.0, -97.0),
+        )
+        .expect("remove");
+        assert_eq!(file.locations.len(), 1);
+        assert_eq!(file.locations[0].city, "River City");
     }
 }
