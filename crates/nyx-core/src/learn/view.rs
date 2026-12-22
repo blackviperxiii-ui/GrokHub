@@ -246,6 +246,8 @@ fn title(area: &str, id: &str) -> String {
             _ => format!("Router {id}"),
         },
         "reply" => format!("Plan reply: {}", plan_reply(id)),
+        "tone" => format!("Reply style: {}", words(id)),
+        "chat_habit" => format!("Chat cadence: {}", words(id)),
         "trait" => format!(
             "One Pulse card {}",
             id.split_once('/').map_or(id, |(kind, _)| kind)
@@ -299,6 +301,8 @@ fn says(area: &str, id: &str, belief: &Belief) -> String {
         "chips" | "chip" => format!("You tap one about {n} times in 10 when they show."),
         "card" | "card-group" => format!("You take these about {n} times in 10."),
         "reply" => format!("You pick this about {n} times in 10 when a plan waits."),
+        "tone" => format!("About {n} in 10 reactions favored this reply style."),
+        "chat_habit" => format!("About {n} in 10 tracked asks occurred in this part of the day."),
         "trait" => format!("You like cards with it about {n} times in 10."),
         "model" | "skill" => format!("Runs go well about {n} times in 10."),
         "habit" => format!("About {n} in 10 of its runs happen then."),

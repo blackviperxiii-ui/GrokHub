@@ -2184,6 +2184,9 @@ mod tests {
             why_saved: String::new(),
             learned: String::new(),
             continue_learning: String::new(),
+            pinned: false,
+            user_edited: false,
+            slot_key: None,
         };
         let soul_row = MemoryRow {
             id: "mem-soul".into(),

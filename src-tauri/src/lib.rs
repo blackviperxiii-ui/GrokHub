@@ -2597,9 +2597,31 @@ fn chip_row(
         remote,
         local.now_ms,
     );
+    let gaming = nyx_desktop::game_guard::peek().gaming;
+    let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
+        let budget = crate::proactive::load_budget(dir);
+        let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
+        nyx_core::anticipation::chips(
+            &store,
+            nyx_core::anticipation::Gate {
+                quiet,
+                gaming,
+                budget_room: budget.room(local.now_ms),
+            },
+            local.hour,
+            local.now_ms,
+        )
+    } else {
+        Vec::new()
+    };
     // The Code agent's row gets no game or focus chips.
     let extra: Vec<nyx_core::QuickChip> = match surface {
-        chips::COMPOSER => game_extra.into_iter().chain(focus_extra).collect(),
+        chips::COMPOSER => game_extra
+            .into_iter()
+            .chain(focus_extra)
+            .chain(anticipate_extra)
+            .collect(),
+        chips::HOME => game_extra.into_iter().chain(anticipate_extra).collect(),
         chips::CODE => Vec::new(),
         _ => game_extra,
     };
@@ -3993,6 +4015,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
+        "pin_memory_row" => out(commands::memory::pin_memory_row(
+            state,
+            arg(args, "id")?,
+            arg(args, "pinned")?,
+        )?),
+        "rollback_soul_memory" => out(commands::memory::rollback_soul_memory()?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
@@ -5538,6 +5566,8 @@ pub fn run() {
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
+            commands::memory::pin_memory_row,
+            commands::memory::rollback_soul_memory,
             commands::memory::add_personal_fact,
             commands::memory::export_personal,
             commands::memory::export_memory_wiki,
@@ -5691,6 +5721,8 @@ pub fn run() {
             commands::skills::preview_skill_install,
             commands::skills::confirm_skill_install,
             commands::skills::take_skill_install_offer,
+            commands::pulse::get_growth,
+            commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
             commands::pulse::learned_say,

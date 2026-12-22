@@ -131,6 +131,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "approve_memory_row",
     "set_memory_writes",
     "pause_memory_row",
+    "pin_memory_row",
+    "rollback_soul_memory",
     "add_personal_fact",
     "get_memory_files",
     "save_memory_file",
@@ -1866,6 +1868,8 @@ mod tests {
             "approve_memory_row",
             "set_memory_writes",
             "pause_memory_row",
+            "pin_memory_row",
+            "rollback_soul_memory",
             "add_personal_fact",
             "list_connectors",
             "get_pulse",
@@ -1935,6 +1939,8 @@ mod tests {
             "auto_setup",
             "set_api_key",
             "clear_api_key",
+            "get_growth",
+            "growth_act",
             "get_learned",
             "learned_act",
             "learned_say",
@@ -2191,7 +2197,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 119] = [
+        const REVIEWED: [&str; 121] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2251,6 +2257,7 @@ mod tests {
             "note_task_handoff",
             "nyx_look",
             "pause_memory_row",
+            "pin_memory_row",
             "pulse_act",
             "pulse_discuss",
             "pulse_fix",
@@ -2275,6 +2282,7 @@ mod tests {
             "reply_pick",
             "restart_connector",
             "restore_memory_file",
+            "rollback_soul_memory",
             "run_automation",
             "run_slash",
             "save_busy_mode",

@@ -1,0 +1,1 @@
+- Chat anticipation: open loops, habit cadence, and workflow pairs surface as at most two chips; recurring asks graduate to Routine tiles; Pulse × dismiss stays rating-neutral.
