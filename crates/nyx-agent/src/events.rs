@@ -654,7 +654,7 @@ impl NativeEngine {
                 &model,
                 &self.history,
                 (own, kept.folded),
-                &shown.thoughts,
+                &shown.marks.thoughts,
                 &delta,
                 meter,
             );
@@ -668,9 +668,9 @@ impl NativeEngine {
                     crate::route::cleanup::restore_typed(&mut fresh, sent, typed);
                 }
             }
-            let thoughts = rebase_thoughts(
-                &shown.thoughts,
+            let thoughts = crate::session::thoughts_after(
                 self.history.get(before_len..start).unwrap_or(&[]),
+                &shown.marks.thoughts,
             );
             let _ = crate::session::record_turn_with(
                 &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
@@ -820,7 +820,7 @@ impl NativeEngine {
             &cwd,
             &self.model,
             &turn,
-            &shown.thoughts,
+            &shown.marks.thoughts,
             &out.usage,
             kind.meter(),
             text,
@@ -1317,31 +1317,6 @@ pub(crate) fn runs_as_episode(desktop_on: bool, text: &str) -> bool {
     desktop_on && !crate::research::is_command(text)
 }
 
-/// Shifts `TurnThought` offsets past items flushed mid-turn so
-/// `session::with_thoughts` places post-tool thoughts above their reply.
-fn rebase_thoughts(
-    thoughts: &[crate::session::TurnThought],
-    flushed: &[InputItem],
-) -> Vec<crate::session::TurnThought> {
-    let mut prior_calls = 0usize;
-    let mut prior_texts = 0usize;
-    for item in flushed {
-        match item {
-            InputItem::FunctionCall { .. } => prior_calls += 1,
-            InputItem::Message { role, .. } if role == "assistant" => prior_texts += 1,
-            _ => {}
-        }
-    }
-    thoughts
-        .iter()
-        .map(|t| crate::session::TurnThought {
-            calls: t.calls.saturating_sub(prior_calls),
-            texts: t.texts.saturating_sub(prior_texts),
-            text: t.text.clone(),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1701,6 +1676,79 @@ mod tests {
         assert!(
             thought_pos.is_some() && reply_pos.is_some() && thought_pos < reply_pos,
             "expected thought above assistant reply, got: {saved:?}"
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`ToolThenThink`] with a thought before its call too.
+    struct ThinkToolThink;
+    impl ModelClient for ThinkToolThink {
+        fn stream(
+            &self,
+            req: &crate::ResponsesRequest,
+            cancel: &CancelToken,
+            sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<crate::TurnOutput, crate::ClientError> {
+            let saw_output = req
+                .input
+                .iter()
+                .any(|item| matches!(item, InputItem::FunctionCallOutput { .. }));
+            if !saw_output {
+                sink(crate::StreamEvent::ReasoningDelta(
+                    "look at a.txt first".into(),
+                ));
+            }
+            ToolThenThink.stream(req, cancel, sink)
+        }
+    }
+
+    #[test]
+    fn thoughts_before_and_after_a_mid_turn_save_keep_their_live_order() {
+        let _legacy = crate::tools::registry::LegacyPromptGuard::set();
+        let dir = std::env::temp_dir().join(format!("gh-eng-mid-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let cid = format!("eng-mid-order-{}", std::process::id());
+        let mut engine = NativeEngine::new(EngineParts {
+            client: Arc::new(ThinkToolThink),
+            workspace: dir.clone(),
+            model: "grok-4.7".into(),
+            effort: None,
+            system: "sys".into(),
+            conversation_id: cid.clone(),
+            auth_kind: AuthKind::OAuth,
+            max_turns: 4,
+            cancel: CancelToken::new(),
+            steer: SteerQueue::new(),
+            halt: Box::new(NoHalt),
+            gate: crate::Gate::phase_readonly(),
+            desktop: None,
+            permits: Arc::new(crate::gate::ClosedPermits),
+        });
+        engine.prompt("check a.txt", None, &mut |_ev| {}).unwrap();
+        let saved = crate::session::shown_pairs(&crate::session::load_session(&cid).unwrap());
+        let order: Vec<&str> = saved
+            .iter()
+            .filter_map(|(role, text)| match (role.as_str(), text.as_str()) {
+                ("thought", t) => Some(t),
+                ("assistant", t) if t.starts_with("Tool read_file") => Some("call"),
+                ("assistant", t) if t.starts_with("Tool result") => Some("result"),
+                ("assistant", t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "look at a.txt first",
+                "call",
+                "result",
+                "mid-turn thought",
+                "done"
+            ]
         );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);

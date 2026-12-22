@@ -233,7 +233,9 @@ export type Item =
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
-  | { kind: "thought"; text: string; fold?: Fold }
+  /** `draft` marks a reply draft a repair retry dropped: it is kept as a
+   * thought, and new thinking starts a thought of its own. */
+  | { kind: "thought"; text: string; fold?: Fold; draft?: true }
   | {
       kind: "tool";
       id: string;
@@ -536,15 +538,19 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
-    // A repair retry drops the attempt that made no tool call. A tool card
-    // after that text does not commit it; text that already followed a tool
-    // stays in its own bubble.
+    // A repair retry drops the attempt that made no tool call. Its bubble
+    // folds into a thought where it stood, so the reply never flashes and
+    // vanishes; the turn's save keeps it there too. A tool card after that
+    // text does not commit it; text that already followed a tool stays in
+    // its own bubble.
     case "draftDropped": {
       let end = items.length - 1;
       while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
       const item = end >= 0 ? items[end] : undefined;
       if (item?.kind === "assistant" && item.streaming) {
-        return items.filter((_, i) => i !== end);
+        if (!item.text.trim()) return items.filter((_, i) => i !== end);
+        const thought: Item = { kind: "thought", text: item.text, draft: true };
+        return items.map((it, i) => (i === end ? thought : it));
       }
       return items;
     }
@@ -555,7 +561,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "thought": {
       const at = liveStart(items);
       const above = items[at - 1];
-      if (above?.kind === "thought") {
+      if (above?.kind === "thought" && !above.draft) {
         return [...items.slice(0, at - 1), { ...above, text: above.text + event.text }, ...items.slice(at)];
       }
       return [...items.slice(0, at), { kind: "thought", text: event.text }, ...items.slice(at)];

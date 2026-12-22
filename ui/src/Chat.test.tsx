@@ -1041,6 +1041,50 @@ describe("Chat", () => {
     finish();
   });
 
+  const draftBubble = (text: string) =>
+    Array.from(document.querySelectorAll(".bubble.assistant")).some((b) => b.textContent?.includes(text));
+
+  it("a dropped draft leaves no bubble: hidden with Show thinking off, a Thought row with it on", async () => {
+    const draft = "I'll check the card now.";
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const finishOff = holdTurn();
+    const off = render(<Chat onOpenSettings={() => {}} />);
+    const offId = await startTurn("what is the card?");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(offId, { kind: "text", text: draft });
+    emit(offId, { kind: "draftDropped" });
+    expect(screen.queryByText(draft)).toBeNull();
+    expect(draftBubble(draft)).toBe(false);
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    emit(offId, { kind: "text", text: "The card is 0.09." });
+    emit(offId, { kind: "done", stop: "end_turn" });
+    finishOff();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(document.querySelectorAll(".bubble.assistant")).toHaveLength(1);
+    expect(screen.getByText("The card is 0.09.")).toBeVisible();
+    expect(screen.queryByText(draft)).toBeNull();
+    off.unmount();
+
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: true });
+    const finishOn = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const onId = await startTurn("what is the card?");
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    emit(onId, { kind: "text", text: draft });
+    emit(onId, { kind: "draftDropped" });
+    expect(draftBubble(draft)).toBe(false);
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    expect(screen.queryByText(draft)).toBeNull();
+    emit(onId, { kind: "text", text: "The card is 0.09." });
+    emit(onId, { kind: "done", stop: "end_turn" });
+    finishOn();
+    await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+    expect(document.querySelectorAll(".bubble.assistant")).toHaveLength(1);
+    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(screen.getByText(draft)).toBeInTheDocument();
+  });
+
   it("show thinking off draws no Thought card, and on draws that one line", async () => {
     const line = "I should follow the chip format and the Sarcastic Sidekick rules.";
     api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
@@ -2519,16 +2563,18 @@ describe("applyEvent", () => {
     expect(items).toEqual([{ kind: "assistant", text: "hahahaha", streaming: true }]);
   });
 
-  it("drops a failed draft so one bubble shows only the final attempt", () => {
+  it("folds a failed draft into a thought so one bubble shows only the final attempt", () => {
     let items: Item[] = [{ kind: "user", text: "what is the card?" }];
     items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });
     items = applyEvent(items, { kind: "draftDropped" });
+    items = applyEvent(items, { kind: "thought", text: "Look it up this time." });
     items = applyEvent(items, { kind: "text", text: "Final answer: the card is 0.09." });
-    const bubbles = items.filter((item) => item.kind === "assistant");
-    expect(bubbles).toEqual([
+    expect(items).toEqual([
+      { kind: "user", text: "what is the card?" },
+      { kind: "thought", text: "Draft one: I'll check the card.", draft: true },
+      { kind: "thought", text: "Look it up this time." },
       { kind: "assistant", text: "Final answer: the card is 0.09.", streaming: true },
     ]);
-    expect(JSON.stringify(items)).not.toContain("Draft one");
   });
 
   it("keeps narration that came before a tool, and a drop removes only the attempt after it", () => {
@@ -2561,7 +2607,7 @@ describe("applyEvent", () => {
     expect(dropped.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
       "I'll look that up.",
     ]);
-    expect(JSON.stringify(dropped)).not.toContain("Let me check the card.");
+    expect(dropped[dropped.length - 1]).toEqual({ kind: "thought", text: "Let me check the card.", draft: true });
   });
 
   it("puts the model line right under the reply it names, above the turn's cards", () => {
