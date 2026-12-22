@@ -1086,7 +1086,11 @@ export function App() {
       case "devices":
         return opened.has("devices") && caps.webAccess && !caps.remote ? (
           <Page key="devices" shown={shown}>
-            <Devices onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })} onRun={askNow} />
+            <Devices
+              shown={shown}
+              onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
+              onRun={askNow}
+            />
           </Page>
         ) : null;
       case "fleet":
