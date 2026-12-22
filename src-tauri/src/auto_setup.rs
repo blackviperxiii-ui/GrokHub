@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use nyx_agent::personal_evolve;
 use nyx_core::autotune::chat::{self as auto_chat, SettingAsk};
 use nyx_core::autotune::plan::{self, Change, Moment};
 use nyx_core::autotune::questions::{self, Pace, Qid};
@@ -21,7 +22,7 @@ use nyx_core::autotune::settings::{
 };
 use nyx_core::autotune::store::{self as auto_store, AutoStore, JournalLine};
 use nyx_core::autotune::DeviceProfile;
-use nyx_core::onboard_identity::{soul_tone, with_tone};
+use nyx_core::onboard_identity::soul_tone;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{ShellSettings, Theme};
@@ -175,8 +176,9 @@ pub struct Tuner<'a> {
     pub settings: &'a mut ShellSettings,
     pub session: &'a mut Session,
     pub dir: PathBuf,
-    /// `SOUL.md`, where the Talk answer lives as Nyx's Tone line.
-    pub soul: PathBuf,
+    /// The config dir whose `memory/SOUL.md` holds the Talk answer as Nyx's
+    /// Tone line.
+    pub soul_config: PathBuf,
     /// `history::list` has chats; read once per launch.
     pub has_chats: &'a dyn Fn() -> bool,
     /// The tray icon exists on this platform.
@@ -260,13 +262,9 @@ impl Target for Tuner<'_> {
             }
             (Key::Suggestions, Value::Bool(on)) => s.behavior.suggestions = *on,
             (Key::Personality, Value::Pick(word)) => {
-                // Nyx stays Nyx: the tone goes into SOUL.md, and a Tone line
-                // the person wrote stays theirs.
-                let before = self.soul_text();
-                let Some(next) = with_tone(&before, word) else {
-                    return false;
-                };
-                if next != before && self.write_soul(&next).is_err() {
+                // Nyx stays Nyx: the tone goes into SOUL.md through its
+                // ledger, and a Tone line the person wrote stays theirs.
+                if personal_evolve::set_soul_tone(&self.soul_config, word).is_err() {
                     return false;
                 }
             }
@@ -278,14 +276,7 @@ impl Target for Tuner<'_> {
 
 impl Tuner<'_> {
     fn soul_text(&self) -> String {
-        std::fs::read_to_string(&self.soul).unwrap_or_default()
-    }
-
-    fn write_soul(&self, text: &str) -> Result<(), String> {
-        if let Some(dir) = self.soul.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        nyx_core::pulse_writer::write_atomic(&self.soul, text)
+        std::fs::read_to_string(personal_evolve::soul_path(&self.soul_config)).unwrap_or_default()
     }
 
     fn clock_12h(&self) -> bool {

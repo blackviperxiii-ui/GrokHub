@@ -41,11 +41,6 @@ fn memory_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("memory")
 }
 
-/// `SOUL.md`: how Nyx talks, Auto Setup's Talk answer included.
-pub fn soul_path(config_dir: &Path) -> PathBuf {
-    memory_dir(config_dir).join("SOUL.md")
-}
-
 fn progress_path(config_dir: &Path) -> PathBuf {
     config_dir.join(oi::PROGRESS_FILE)
 }
@@ -158,7 +153,7 @@ pub fn existing(config_dir: &Path) -> Existing {
     let dir = memory_dir(config_dir);
     Existing {
         user: text_of(&dir.join("USER.md")),
-        soul: text_of(&soul_path(config_dir)),
+        soul: text_of(&dir.join("SOUL.md")),
         memory: text_of(&dir.join("MEMORY.md")),
     }
 }

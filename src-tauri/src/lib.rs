@@ -660,7 +660,7 @@ async fn auto_setup(
             settings: &mut settings,
             session: &mut session,
             dir: auto_setup::dir(&state.config_dir),
-            soul: nyx_agent::onboard::soul_path(&nyx_agent::perm::config_dir()),
+            soul_config: nyx_agent::perm::config_dir(),
             has_chats: &has_chats,
             tray: capabilities::current().tray,
             device: nyx_agent::device::current(),

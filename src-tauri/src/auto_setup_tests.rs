@@ -78,7 +78,7 @@ fn tuner<'a>(
         settings,
         session,
         dir: dir.to_path_buf(),
-        soul: dir.join("memory").join("SOUL.md"),
+        soul_config: dir.to_path_buf(),
         has_chats: &no_chats,
         tray: true,
         device: Some(device),
