@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateOffer, UpdatesPage } from "./api";
@@ -128,5 +128,64 @@ describe("Updates & Drivers", () => {
     const own = await screen.findByRole("generic", { name: "Nyx Agent" });
     await userEvent.click(within(own).getByRole("button", { name: "Update" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Signature check failed");
+  });
+
+  it("ignores stale responses from overlapping read calls", async () => {
+    let resolveFirst!: (page: UpdatesPage) => void;
+    let resolveSecond!: (page: UpdatesPage) => void;
+    const stalePage: UpdatesPage = { ...PAGE, headline: "Stale 9 waiting" };
+    const freshPage: UpdatesPage = { ...PAGE, headline: "Fresh 1 waiting" };
+    api.getUpdatesPage
+      .mockResolvedValueOnce(PAGE)
+      .mockReturnValueOnce(new Promise<UpdatesPage>((r) => { resolveFirst = r; }))
+      .mockReturnValueOnce(new Promise<UpdatesPage>((r) => { resolveSecond = r; }));
+
+    render(<UpdatesDrivers />);
+    expect(await screen.findByText("3 waiting")).toBeInTheDocument();
+
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    act(() => {
+      fireEvent.click(checkAgain);
+      fireEvent.click(checkAgain);
+    });
+    expect(api.getUpdatesPage).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveSecond(freshPage);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Fresh 1 waiting")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirst(stalePage);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Fresh 1 waiting")).toBeInTheDocument();
+    expect(screen.queryByText("Stale 9 waiting")).toBeNull();
+  });
+
+  it("ignores a getUpdatesPage response after unmount", async () => {
+    let resolveLate!: (page: UpdatesPage) => void;
+    let rejectLate!: (err: unknown) => void;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    api.getUpdatesPage
+      .mockReturnValueOnce(new Promise<UpdatesPage>((r) => { resolveLate = r; }))
+      .mockReturnValueOnce(new Promise<UpdatesPage>((_r, j) => { rejectLate = j; }));
+
+    const first = render(<UpdatesDrivers />);
+    first.unmount();
+    await act(async () => {
+      resolveLate(PAGE);
+      await Promise.resolve();
+    });
+
+    const second = render(<UpdatesDrivers />);
+    second.unmount();
+    await act(async () => {
+      rejectLate("late failure");
+      await Promise.resolve();
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });

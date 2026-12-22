@@ -153,4 +153,48 @@ describe("Updates", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button")).toBeNull();
   });
+
+  it("does not say up to date when Check now returns checkFailed", async () => {
+    api.getUpdateStatus.mockResolvedValue(BETA);
+    api.checkShellUpdate.mockResolvedValue({
+      ...BETA,
+      available: null,
+      checkFailed: "network timeout",
+    });
+    render(<Updates />);
+    await userEvent.click(await screen.findByRole("button", { name: "Check now" }));
+    expect(
+      await screen.findByText("The last update check didn't work: network timeout."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(UP_TO_DATE)).toBeNull();
+  });
+
+  it("shows the Updates heading and Checking updates while loading, then renders status", async () => {
+    let resolveStatus!: (view: UpdateView) => void;
+    api.getUpdateStatus.mockReturnValue(
+      new Promise<UpdateView>((resolve) => {
+        resolveStatus = resolve;
+      }),
+    );
+    render(<Updates />);
+    expect(screen.getByRole("heading", { name: "Updates" })).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Checking updates…");
+
+    act(() => resolveStatus(BETA));
+    expect(await screen.findByRole("button", { name: "Check now" })).toBeInTheDocument();
+    expect(screen.queryByText("Checking updates…")).toBeNull();
+  });
+
+  it("shows heading, error, and Try again when initial status load fails, then recovers", async () => {
+    api.getUpdateStatus
+      .mockRejectedValueOnce("status endpoint unavailable")
+      .mockResolvedValueOnce(BETA);
+    render(<Updates />);
+    expect(await screen.findByRole("heading", { name: "Updates" })).toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent("status endpoint unavailable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getUpdateStatus).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("button", { name: "Check now" })).toBeInTheDocument();
+    expect(screen.queryByText("status endpoint unavailable")).toBeNull();
+  });
 });
