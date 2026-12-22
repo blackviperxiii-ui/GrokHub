@@ -1134,32 +1134,14 @@ button.pill:focus-visible {
 }
 
 /* A long value gives way first: it ends in an ellipsis (the full text is the
-   pill's name), and a personality name stops at 16 characters. */
+   pill's name). */
 .pill-value {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.pill-personality .pill-value {
-  max-width: 16ch;
-}
 
-/* Narrower windows keep each pill's value; the key stays for screen readers. */
-@media (max-width: 1099px) {
-  .pill-personality .pill-sep {
-    display: none;
-  }
-
-  .pill-personality .pill-key {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
 
 /* The left rail: icons only (each label stays for screen readers and the
    tooltip), More in the scroll stack, Settings at the foot. It is never a
@@ -4332,32 +4314,7 @@ button.danger:not(:disabled)::before {
   gap: 8px;
 }
 
-.persona-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.persona-editor label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.persona-cards {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-}
-
-.card-detail-line.sample {
-  font-style: italic;
-}
-
-/* Settings → Personality: each voice's picture across the top of its card. */
+/* Settings → Personality: Nyx's picture in the overview. */
 .persona-thumb {
   flex-basis: 100%;
   width: 100%;

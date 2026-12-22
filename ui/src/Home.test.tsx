@@ -788,6 +788,8 @@ describe("Home", () => {
     expect(tile("Streak & XP")).toHaveTextContent("Lvl 3 · Rookie");
     // xp_bar off in the layout: no bar over the grid.
     expect(screen.queryByText("1,240 / 1,500 XP")).toBeNull();
+    expect(tile("Personality")).toHaveTextContent("How Nyx responds");
+    expect(tile("Personality")).not.toHaveTextContent("Viper");
     await userEvent.click(screen.getByRole("button", { name: "Open Personality settings" }));
     expect(go.onSettings).toHaveBeenCalledWith("personality");
   });

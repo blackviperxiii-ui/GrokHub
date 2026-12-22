@@ -223,6 +223,21 @@ describe("Memory", () => {
     }
   });
 
+  it("focuses the SOUL tab on each explicit navigation without resetting a selected tab otherwise", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    const { rerender } = render(<Memory soulFocus={{ n: 1 }} />);
+    const soul = await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" });
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
+    const manual = screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" });
+    await userEvent.click(manual);
+    rerender(<Memory soulFocus={{ n: 1 }} />);
+    expect(manual).toHaveAttribute("aria-selected", "true");
+    rerender(<Memory soulFocus={{ n: 2 }} />);
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
+  });
+
   it("rowMeta leaves the date out when a row has none", () => {
     expect(rowMeta({ ...DOG, updated: undefined } as unknown as MemoryRow)).toBe("you wrote it");
     expect(rowMeta(DOG as MemoryRow)).toBe("you wrote it · 2026-11-01");

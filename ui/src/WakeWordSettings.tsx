@@ -3,13 +3,10 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { WAKE_UPDATED_EVENT } from "./MicPrivacyIndicator";
 import {
-  getPersonalities,
   getWakeWord,
   wakeWordAct,
-  type Preset,
   type WakeWordAct,
   type WakeWordPage,
-  type WakeWordRoute,
 } from "./api";
 
 /** Plain words for the listener phase ids the backend sends. */
@@ -26,41 +23,6 @@ function linesOf(text: string): string[] {
     .filter(Boolean);
 }
 
-type RouteRow = { key: number; phrase: string; profileId: string };
-
-function routesOf(rows: RouteRow[]): WakeWordRoute[] {
-  return rows
-    .filter((r) => r.phrase.trim())
-    .map((r) => ({ phrase: r.phrase.trim(), profileId: r.profileId }));
-}
-
-function sameRoutes(a: WakeWordRoute[], b: WakeWordRoute[]): boolean {
-  return (
-    a.length === b.length &&
-    a.every((r, i) => r.phrase === b[i].phrase && r.profileId === b[i].profileId)
-  );
-}
-
-let rowKeys = 0;
-
-/** Rows from saved routes, keeping keys by position so inputs keep focus. */
-function rowsFrom(routes: WakeWordRoute[], prev: RouteRow[]): RouteRow[] {
-  return routes.map((r, i) => ({ key: prev[i]?.key ?? rowKeys++, ...r }));
-}
-
-type Option = { id: string; name: string };
-
-/** Saved ids that no personality has any more stay listed, so they load and
- * save unchanged until the user picks another. */
-function personalityOptions(presets: Preset[], savedIds: string[]): Option[] {
-  const options: Option[] = [{ id: "", name: "Current personality" }];
-  for (const p of presets) options.push({ id: p.id, name: p.name });
-  for (const id of savedIds) {
-    if (id && !options.some((o) => o.id === id)) options.push({ id, name: `${id} (not found)` });
-  }
-  return options;
-}
-
 type TextField = {
   draft: string;
   setDraft: Dispatch<SetStateAction<string>>;
@@ -72,7 +34,6 @@ type TextField = {
 
 export function WakeWordSettings() {
   const [page, setPage] = useState<WakeWordPage | null>(null);
-  const [presets, setPresets] = useState<Preset[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -82,9 +43,7 @@ export function WakeWordSettings() {
   const [saved, setSaved] = useState(false);
   const [phrasesText, setPhrasesText] = useState("");
   const [stopText, setStopText] = useState("");
-  const [profile, setProfile] = useState("");
-  const [rows, setRows] = useState<RouteRow[]>([]);
-  const [addedKey, setAddedKey] = useState<number | null>(null);
+
 
   useEffect(() => {
     let cancelled = false;
@@ -96,17 +55,10 @@ export function WakeWordSettings() {
         setError(null);
         setPhrasesText(next.phrases.join("\n"));
         setStopText(next.stopPhrases.join("\n"));
-        setProfile(next.defaultProfile);
-        setRows((prev) => rowsFrom(next.routes, prev));
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(errorText(err));
       });
-    void getPersonalities()
-      .then((p) => {
-        if (!cancelled) setPresets(p.presets);
-      })
-      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -179,37 +131,6 @@ export function WakeWordSettings() {
     }
   }
 
-  // Same rules for the route rows. Rows still without a phrase stay as drafts.
-  async function saveRoutes(sent: RouteRow[]) {
-    const routes = routesOf(sent);
-    const next = await enqueue(async () => {
-      if (sameRoutes(routes, (latest.current ?? current).routes)) return undefined;
-      return send({ kind: "setRoutes", routes });
-    });
-    if (next === undefined) return;
-    if (!next) {
-      const rollback = (latest.current ?? current).routes;
-      setRows((now) => {
-        if (now !== sent || sameRoutes(rollback, routes)) return now;
-        const drafts = sent.filter((r) => !r.phrase.trim());
-        return [...rowsFrom(rollback, sent), ...drafts];
-      });
-      return;
-    }
-    setRows((now) => {
-      // Saved as sent (the usual case): keep the rows, keys, order and drafts.
-      if (now !== sent || sameRoutes(next.routes, routes)) return now;
-      const drafts = sent.filter((r) => !r.phrase.trim());
-      return [...rowsFrom(next.routes, sent), ...drafts];
-    });
-  }
-
-  function changeRows(next: RouteRow[], save: boolean) {
-    setSaved(false);
-    setRows(next);
-    if (save) void saveRoutes(next);
-  }
-
   function edit(setDraft: Dispatch<SetStateAction<string>>, value: string) {
     setSaved(false);
     setDraft(value);
@@ -229,22 +150,6 @@ export function WakeWordSettings() {
     fromPage: (p) => p.stopPhrases.join("\n"),
     toAct: (t) => ({ kind: "setStopPhrases", phrases: linesOf(t) }),
   };
-  const profileField: TextField = {
-    draft: profile,
-    setDraft: setProfile,
-    normalize: (id) => id,
-    fromPage: (p) => p.defaultProfile,
-    toAct: (id) => ({ kind: "setDefaultProfile", profileId: id }),
-  };
-
-  const optionList = personalityOptions(presets, [profile, ...rows.map((r) => r.profileId)]).map(
-    (o) => (
-      <option key={o.id} value={o.id}>
-        {o.name}
-      </option>
-    ),
-  );
-
   const armed = current.phase === "armed" || current.phase === "in_turn";
   const phraseHint =
     current.phrases.length === 0
@@ -329,76 +234,7 @@ export function WakeWordSettings() {
         />
       </label>
       <p className="note">{stopHint}</p>
-      <h4>Personality per wake phrase</h4>
-      <p className="note">Saying one of these phrases starts with the personality next to it.</p>
-      <ul className="rows" aria-label="Wake phrase personalities">
-        {rows.map((row, i) => (
-          <li key={row.key} className="card-buttons">
-            <input
-              aria-label={`Route ${i + 1} phrase`}
-              value={row.phrase}
-              placeholder="hey cabin"
-              autoFocus={row.key === addedKey}
-              onChange={(e) =>
-                changeRows(
-                  rows.map((r) => (r.key === row.key ? { ...r, phrase: e.target.value } : r)),
-                  false,
-                )
-              }
-              onBlur={() => void saveRoutes(rows)}
-            />
-            <select
-              aria-label={`Route ${i + 1} personality`}
-              value={row.profileId}
-              onChange={(e) =>
-                changeRows(
-                  rows.map((r) => (r.key === row.key ? { ...r, profileId: e.target.value } : r)),
-                  true,
-                )
-              }
-            >
-              {optionList}
-            </select>
-            <button
-              type="button"
-              className="quiet"
-              aria-label={`Remove route ${i + 1}`}
-              onClick={() =>
-                changeRows(
-                  rows.filter((r) => r.key !== row.key),
-                  true,
-                )
-              }
-            >
-              Remove
-            </button>
-          </li>
-        ))}
-      </ul>
-      <button
-        type="button"
-        className="quiet"
-        onClick={() => {
-          const key = rowKeys++;
-          setAddedKey(key);
-          changeRows([...rows, { key, phrase: "", profileId: "" }], false);
-        }}
-      >
-        Add route
-      </button>
-      <label className="note">
-        Other wake phrases start with
-        <select
-          aria-label="Default wake profile"
-          value={profile}
-          onChange={(e) => {
-            edit(setProfile, e.target.value);
-            void saveField(profileField, e.target.value);
-          }}
-        >
-          {optionList}
-        </select>
-      </label>
+      <p className="note">Every configured wake phrase starts a chat with Nyx.</p>
       <p className="note" aria-live="polite">
         {saved ? "Saved" : ""}
       </p>

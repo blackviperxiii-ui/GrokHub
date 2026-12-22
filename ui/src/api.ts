@@ -4437,18 +4437,17 @@ export interface Preset {
 
 export interface PersonalityPage {
   presets: Preset[];
-  /** The default for every chat. */
+  /** Nyx is the single voice for all chats. */
   current: string;
   /** Custom files that could not be used. */
   problems: string[];
-  /** Adults-only personalities: off leaves the explicit presets out. On only
-   * once the 18+ check was answered yes. */
+  /** Adults-only is enabled only once the 18+ check was answered yes. */
   explicit: boolean;
   /** The switch was turned on before the 18+ check: nothing changed; ask it. */
   ageCheck: boolean;
   /** How crude the jokes get while adults-only is on. */
   heat: Heat;
-  /** Another voice can step in while the topic calls for it. */
+  /** Legacy compatibility field; Nyx is the only voice. */
   dynamicChat: boolean;
 }
 

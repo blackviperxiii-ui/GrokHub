@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => api);
 
-import { localText, personalityName, StatusPills } from "./StatusPills";
+import { localText, StatusPills } from "./StatusPills";
 
 const PRIVACY: PrivacyPage = {
   offlineOnly: false,
@@ -35,11 +35,6 @@ const PERSONALITY = {
 } as unknown as PersonalityPage;
 
 describe("pill text", () => {
-  it("names the default voice, or Home's fallback when no preset matches", () => {
-    expect(personalityName({ current: "viper", presets: [{ id: "viper", name: "Viper" }] })).toBe("Viper");
-    expect(personalityName({ current: "gone", presets: [{ id: "viper", name: "Viper" }] })).toBe("Default voice");
-  });
-
   it("counts calls, never bytes, and says less when the count is missing", () => {
     expect(localText({ offlineOnly: false, sentCalls: 0 })).toBe("Local · 0 sent");
     expect(localText({ offlineOnly: false, sentCalls: 3 })).toBe("Local first · 3 sent");
@@ -76,12 +71,12 @@ describe("StatusPills", () => {
 
   it("hides Quiet until outside quiet hours, when the desktop doesn't answer, and on the web app", async () => {
     const view = render(<StatusPills remote={false} refresh="a" onSettings={() => {}} />);
-    await screen.findByRole("button", { name: "Personality · Viper" });
+    await screen.findByRole("button", { name: "Local first · 3 sent" });
     expect(screen.queryByRole("button", { name: /^Quiet until/ })).toBeNull();
     view.unmount();
     api.quietChip.mockRejectedValue(new Error("refused"));
     const failed = render(<StatusPills remote={false} refresh="a" onSettings={() => {}} />);
-    await screen.findByRole("button", { name: "Personality · Viper" });
+    await screen.findByRole("button", { name: "Local first · 3 sent" });
     expect(screen.queryByRole("button", { name: /^Quiet until/ })).toBeNull();
     failed.unmount();
     api.quietChip.mockClear().mockResolvedValue("Quiet until 07:00");
@@ -96,7 +91,7 @@ describe("StatusPills", () => {
     try {
       vi.setSystemTime(new Date(2026, 10, 14, 21, 59, 30));
       render(<StatusPills remote={false} refresh="a" onSettings={() => {}} />);
-      await screen.findByRole("button", { name: "Personality · Viper" });
+      await screen.findByRole("button", { name: "Local first · 3 sent" });
       expect(api.quietChip).toHaveBeenCalledTimes(1);
       api.quietChip.mockResolvedValue("Quiet until 07:00");
       await act(async () => {
@@ -109,14 +104,12 @@ describe("StatusPills", () => {
     }
   });
 
-  it("shows the voice and the week's count, and each opens its Settings section", async () => {
+  it("shows the weekly privacy count without a redundant personality pill", async () => {
     const onSettings = vi.fn();
     render(<StatusPills remote={false} refresh="a" onSettings={onSettings} />);
-    const personality = await screen.findByRole("button", { name: "Personality · Viper" });
-    expect(personality).toHaveAttribute("title", "Personality · Viper. Opens Personality.");
-    await userEvent.click(personality);
-    expect(onSettings).toHaveBeenLastCalledWith("personality");
     const local = await screen.findByRole("button", { name: "Local first · 3 sent" });
+    expect(screen.queryByRole("button", { name: /^Personality/ })).toBeNull();
+    expect(api.getPersonalities).not.toHaveBeenCalled();
     expect(local).toHaveAttribute("title", "3 calls sent off-device this week");
     await userEvent.click(local);
     expect(onSettings).toHaveBeenLastCalledWith("privacy");
@@ -126,7 +119,8 @@ describe("StatusPills", () => {
     api.getPersonalities.mockRejectedValue(new Error("refused"));
     api.getPrivacy.mockRejectedValue(new Error("refused"));
     render(<StatusPills remote={false} refresh="a" onSettings={() => {}} />);
-    expect(await screen.findByRole("button", { name: "Personality" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Local first" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Personality/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Local first" })).toHaveAttribute("title", "Calls sent off-device this week");
   });
 

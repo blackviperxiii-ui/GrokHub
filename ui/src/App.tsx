@@ -251,6 +251,7 @@ export function App() {
   const [sheet, setSheet] = useState(false);
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
+  const [memoryFocus, setMemoryFocus] = useState<{ n: number }>();
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
@@ -1015,6 +1016,7 @@ export function App() {
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
             <Memory
+              soulFocus={memoryFocus}
               onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
                 notify(
@@ -1076,6 +1078,8 @@ export function App() {
               onProfile={setProfile}
               onToast={notify}
               onOpenStore={() => setView("skills")}
+              onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
+              onOpenGrowth={() => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
             />
           </Page>
         ) : null;
