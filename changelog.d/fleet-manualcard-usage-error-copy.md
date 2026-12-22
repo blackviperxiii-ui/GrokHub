@@ -1,0 +1,1 @@
+- Guarded Fleet manual-plan saves against duplicate clicks/Enters and IME composition, showed an inline error with Try again when coding-plan usage fails to load, and aligned the empty machines copy with `Devices → Join another computer`.
