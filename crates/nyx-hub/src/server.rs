@@ -1436,8 +1436,9 @@ fn parse_blob_query(url: &str) -> Result<(String, u64, usize), &'static str> {
     Ok((sha256, offset, max_bytes))
 }
 
-/// One page of this hub's memory, skills and safe prefs after `since`;
-/// `None` for an older peer's page.
+/// One page of this peer's memory, skills, supported settings, chats and
+/// attachment records after `since`. Older peers omit the page-byte budget
+/// and receive legacy pages without chats or attachments.
 fn export_sync_page(
     store: &AmrStore,
     since: nyx_core::mesh_sync::SyncCursor,

@@ -119,10 +119,7 @@ impl HttpPeerLink<'_> {
                 self.hub_name
             )),
             423 => MeshError::Locked(refusal(status, raw)),
-            503 => MeshError::Unavailable(format!(
-                "{} does not have memory sync enabled.",
-                self.hub_name
-            )),
+            503 => MeshError::Unavailable(format!("Sync is unavailable on {}.", self.hub_name)),
             _ => MeshError::Failed(refusal(status, raw)),
         }
     }

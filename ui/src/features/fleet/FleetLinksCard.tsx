@@ -27,13 +27,13 @@ export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, stri
   idle: "Waiting to sync",
   synced: "Synced",
   offline_queued: "Queued offline",
-  paused: "Memory locked",
+  paused: "Sync paused (memory locked)",
   error: "Sync error",
 };
 
-export const BACKGROUND_SERVICE_LABEL = "Keep fleet links running when app is quit";
+export const BACKGROUND_SERVICE_LABEL = "Keep paired links running when app is quit";
 export const BACKGROUND_SERVICE_HELP =
-  "Closing the window keeps links alive in the tray by default. Turn this on to also keep paired links connected after quit or reboot.";
+  "Closing the window keeps paired links alive in the tray by default. Turn this on to also keep the links available for background sync after quit or reboot.";
 export const SEARCH_PEERS = "Search paired devices";
 export const NO_MATCHING_PEERS = "No paired devices match that search.";
 

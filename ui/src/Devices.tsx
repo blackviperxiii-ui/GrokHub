@@ -51,14 +51,14 @@ export const SIGNED_OUT =
 export const DEVICE_FORGOTTEN = "Forgot that phone. It must pair again to connect.";
 
 export const SHARE_NOTE =
-  "Share lets another computer running this app pair with this one on your network. Once paired, connections persist and reconnect automatically.";
+  "Start sharing to pair another computer running Nyx. Paired connections persist and reconnect automatically.";
 export const SHARE_OFF = "Not sharing. Start share to pair another computer.";
 export const PAIR_STEP = "Open this address on the other computer and enter the code.";
 export const PAIRED_NOTE = "Paired. Make a new code after another computer joins.";
 export const CODE_GONE = "That code stopped working. Make a new one.";
 export const JOIN_NOTE =
-  "Join another computer's share to show this one on its Fleet page. Only this computer's CPU, memory and app version are sent, once a minute, on your network. You can pair more than one computer.";
-export const JOIN_OFF = "Not joined. Type the address and code the other computer shows under Sharing.";
+  "Pair with other computers to sync both ways over your local network or Tailscale when remote connections are enabled. Compatible peers can share memory, verified skills, supported settings, chats and eligible attachments. Updates can pass through available paired computers without a permanent hub. API keys and pairing secrets are not synced.";
+export const JOIN_OFF = "Not paired. Type the address and code the other computer shows under Sharing.";
 export const JOIN_MORE = "Type another computer's address and code to pair it too.";
 export const NEARBY_EMPTY = "No nearby shares found yet. You can still type an address.";
 export const OTHER_NETWORKS = "Other networks";
@@ -80,16 +80,16 @@ async function copyWithNote(
   else onFail(COPY_FAILED);
 }
 
-/** "Sending to Desk (192.168.1.20:18766)" and how the last send went. */
+/** Pairing and Fleet heartbeat status, separate from the per-peer sync status. */
 export function joinLine(join: HubJoin, now: number): string {
   if (!join.joined) return JOIN_OFF;
-  const to = `Sending to ${join.joined.hubName} (${join.joined.address})`;
+  const to = `Paired with ${join.joined.hubName} (${join.joined.address})`;
   if (join.lastError) return `${to}. ${join.lastError}`;
-  if (join.lastSentAt !== null) return `${to}. Last sent ${ago(join.lastSentAt, now)}.`;
+  if (join.lastSentAt !== null) return `${to}. Fleet card sent ${ago(join.lastSentAt, now)}.`;
   return `${to}.`;
 }
 
-/** Devices → Join another computer: pair with its share and send this computer's card. */
+/** Devices → Join another computer: pair with a peer and show its Fleet heartbeat. */
 export function JoinCard({
   scanKey = 0,
   onChanged,
