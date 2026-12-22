@@ -120,7 +120,7 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
             let clock = session(guard().gaming.then_some(0), now);
             tiles::session_timer_view(None, clock.started_ms, now)
         }),
-        "hype_line" => tiles::hype_line_view(Some(&crate::home::personality_name(src)), now),
+        "hype_line" => tiles::hype_line_view(Some(&crate::home::personality_name()), now),
         "audio_check" => pc_only(&|| match AUDIO_SNAP.get() {
             Some((a, at_ms)) => with_updated(tiles::audio_view(&a), at_ms),
             None => TileView::warming("Checking audio…"),

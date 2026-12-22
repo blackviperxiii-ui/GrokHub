@@ -412,8 +412,6 @@ pub struct ChatTail {
     pub identity: String,
     /// This session's intentions block.
     pub intentions: String,
-    /// The personality allows explicit talk (picks the safety closer).
-    pub explicit: bool,
 }
 
 /// Max bytes for formatted contextual `<learned-context>` recall in a turn tail.
@@ -605,7 +603,7 @@ pub fn chat_volatile_tail(tail: &ChatTail) -> String {
         }
     }
     if closer {
-        parts.push(nyx_core::talk::safety_closer(tail.explicit).to_string());
+        parts.push(nyx_core::talk::VOLATILE_SAFETY_CLOSER.to_string());
     }
     parts.join("\n\n")
 }
@@ -761,7 +759,6 @@ pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, _workspace: 
                 notes: tail.notes.clone(),
                 identity: tail.identity.clone(),
                 intentions: tail.intentions.clone(),
-                explicit: tail.explicit,
             };
             chat_volatile_tail(&enriched)
         }
@@ -984,9 +981,7 @@ pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1792;
 /// Bytes this charter and the default voice add over [`TEMPLATE_BYTES_BEFORE`].
 pub(crate) fn prompt_prefix_growth() -> usize {
     let template = template_body().len().saturating_sub(TEMPLATE_BYTES_BEFORE);
-    let voice = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID)
-        .prompt_block()
-        .len();
+    let voice = nyx_core::personality::nyx().prompt_block().len();
     template + voice
 }
 
@@ -1267,7 +1262,6 @@ mod tests {
             learned: "LEARNED".into(),
             identity: "IDENTITY".into(),
             intentions: "INTENTIONS".into(),
-            explicit: false,
         });
         let at = |needle: &str| full.find(needle).unwrap();
         assert!(
@@ -1832,33 +1826,32 @@ mod tests {
     }
 
     #[test]
-    fn nyx_identity_stays_in_the_common_prompt_for_every_personality() {
+    fn nyx_identity_stays_in_the_common_prompt() {
         let dir = fixture_workspace("voice-identity");
-        let identity = "Stay Nyx across voices and models. Skip canned face/voice disclaimers;";
-        for voice in nyx_core::personality::builtins() {
-            let tail = ChatTail {
-                voice: voice.prompt_block(),
-                ..Default::default()
-            };
-            let chat = system_prompt_from_chat("", &tail, &dir);
-            assert!(
-                chat.starts_with("You are Nyx inside Nyx Agent."),
-                "{}",
-                voice.id
-            );
-            assert!(chat.contains(identity), "{}", voice.id);
-            let assembled = assemble(
-                "",
-                &tail.voice,
-                &DynamicTail::default(),
-                &dir,
-                None,
-                PromptProfile::Chat,
-                PromptNeed::NO_TOOLS,
-            );
-            assert!(assembled.prefix.contains(identity), "{}", voice.id);
-            assert!(assembled.prefix.contains("name models only if asked"));
-        }
+        let identity = "Stay Nyx across models; SOUL.md and learned tone shape how you talk, never who you are. Skip canned face/voice disclaimers;";
+        let voice = nyx_core::personality::nyx();
+        let tail = ChatTail {
+            voice: voice.prompt_block(),
+            ..Default::default()
+        };
+        let chat = system_prompt_from_chat("", &tail, &dir);
+        assert!(
+            chat.starts_with("You are Nyx inside Nyx Agent."),
+            "{}",
+            voice.id
+        );
+        assert!(chat.contains(identity), "{}", voice.id);
+        let assembled = assemble(
+            "",
+            &tail.voice,
+            &DynamicTail::default(),
+            &dir,
+            None,
+            PromptProfile::Chat,
+            PromptNeed::NO_TOOLS,
+        );
+        assert!(assembled.prefix.contains(identity), "{}", voice.id);
+        assert!(assembled.prefix.contains("name models only if asked"));
         assert!(lean_template_body().contains(identity));
         assert!(no_tool_template_body().contains(identity));
     }
@@ -1889,7 +1882,7 @@ mod tests {
         assert!(at("- Name the file you changed.") < at("NOTES_MARK"));
         assert_eq!(after.matches(crate::behavior_prompt::STYLE_OPEN).count(), 1);
         // The safety closer still ends the tail.
-        let closer = nyx_core::talk::safety_closer(tail.explicit);
+        let closer = nyx_core::talk::VOLATILE_SAFETY_CLOSER;
         assert!(at(crate::behavior_prompt::STYLE_CLOSE) < at(closer));
     }
 

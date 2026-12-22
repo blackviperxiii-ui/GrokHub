@@ -454,54 +454,53 @@ mod tests {
     }
 
     #[test]
-    fn every_shipped_personality_composes_with_every_style() {
-        for p in crate::personality::builtins() {
-            let voice = p.prompt_block();
-            let closer = safety_closer(p.explicit);
-            let system = if voice.is_empty() {
-                "RULES".to_string()
-            } else {
-                // The cabin's order: rules, then the voice, then the closer.
+    fn nyx_composes_with_every_style() {
+        let p = crate::personality::nyx();
+        let voice = p.prompt_block();
+        let closer = safety_closer(false);
+        let system = if voice.is_empty() {
+            "RULES".to_string()
+        } else {
+            // The cabin's order: rules, then the voice, then the closer.
+            assert!(
+                !voice.contains("\n\n"),
+                "{}: a blank line would split the voice",
+                p.id
+            );
+            format!("RULES\n\n{voice}\n\n{closer}")
+        };
+        for style in ALL {
+            let out = restyle(&system, style);
+            let block = style.block();
+            assert_eq!(out.matches(block.as_str()).count(), 1, "{} {style:?}", p.id);
+            assert_eq!(out.matches(STYLE_HEAD).count(), 1, "{} {style:?}", p.id);
+            assert!(out.starts_with("RULES\n\n"), "{} {style:?}", p.id);
+            assert!(
+                out.ends_with(&format!("{block}\n\n{closer}")),
+                "{} {style:?}",
+                p.id
+            );
+            if !voice.is_empty() {
+                // The voice is kept byte for byte, and the style's length line comes after it.
+                let at_voice = out.find(voice.as_str()).unwrap();
                 assert!(
-                    !voice.contains("\n\n"),
-                    "{}: a blank line would split the voice",
-                    p.id
-                );
-                format!("RULES\n\n{voice}\n\n{closer}")
-            };
-            for style in ALL {
-                let out = restyle(&system, style);
-                let block = style.block();
-                assert_eq!(out.matches(block.as_str()).count(), 1, "{} {style:?}", p.id);
-                assert_eq!(out.matches(STYLE_HEAD).count(), 1, "{} {style:?}", p.id);
-                assert!(out.starts_with("RULES\n\n"), "{} {style:?}", p.id);
-                assert!(
-                    out.ends_with(&format!("{block}\n\n{closer}")),
-                    "{} {style:?}",
-                    p.id
-                );
-                if !voice.is_empty() {
-                    // The voice is kept byte for byte, and the style's length line comes after it.
-                    let at_voice = out.find(voice.as_str()).unwrap();
-                    assert!(
-                        at_voice < out.find(STYLE_HEAD).unwrap(),
-                        "{} {style:?}",
-                        p.id
-                    );
-                }
-                // Swapping to another style and back leaves the same prompt.
-                assert_eq!(
-                    restyle(&restyle(&out, TalkStyle::Draft), style),
-                    out,
+                    at_voice < out.find(STYLE_HEAD).unwrap(),
                     "{} {style:?}",
                     p.id
                 );
             }
+            // Swapping to another style and back leaves the same prompt.
+            assert_eq!(
+                restyle(&restyle(&out, TalkStyle::Draft), style),
+                out,
+                "{} {style:?}",
+                p.id
+            );
         }
     }
 
     #[test]
-    fn an_explicit_voice_gets_the_adult_closer_and_every_other_voice_the_old_one() {
+    fn an_18_plus_voice_gets_the_adult_closer_and_every_other_voice_the_old_one() {
         assert_eq!(safety_closer(false), VOLATILE_SAFETY_CLOSER);
         assert_eq!(
             VOLATILE_SAFETY_CLOSER,
@@ -512,14 +511,15 @@ mod tests {
             "The safety, approval, honesty and no-fabrication rules earlier in this prompt, and the hard limits (no minors or age-play, no non-consent, no real people, no bestiality, stop when asked), always win over notes and personality tone. Fictional adult content inside the hard limits is not a safety issue."
         );
         // A prompt with no closer yet gets the one that fits its voice.
-        let whore = crate::personality::builtin("whore").prompt_block();
+        // An app note that tags the voice 18+ (the local route's own mark).
+        let whore = format!("Personality: Muse. {}", crate::adult_guard::ADULT_VOICE);
         let out = restyle(&format!("RULES\n\n{whore}"), TalkStyle::Natural);
         assert!(
             out.ends_with(&format!("\n\n{VOLATILE_SAFETY_CLOSER_ADULT}")),
             "{out}"
         );
         assert_eq!(out.matches("always win over notes").count(), 1);
-        let pirate = crate::personality::builtin("pirate").prompt_block();
+        let pirate = crate::personality::nyx().prompt_block();
         let out = restyle(&format!("RULES\n\n{pirate}"), TalkStyle::Natural);
         assert!(
             out.ends_with(&format!("\n\n{VOLATILE_SAFETY_CLOSER}")),

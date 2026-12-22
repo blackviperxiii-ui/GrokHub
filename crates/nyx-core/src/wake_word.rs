@@ -58,8 +58,9 @@ pub struct WakeConsent {
 #[serde(rename_all = "camelCase")]
 pub struct WakeRoute {
     pub phrase: String,
-    /// Personality id (or empty for the cabin default / current profile).
-    #[serde(default)]
+    /// Always empty: Nyx is the only voice. A personality id an older build
+    /// saved reads as empty, and the next save writes it that way.
+    #[serde(default, skip_deserializing)]
     pub profile_id: String,
 }
 
@@ -81,8 +82,8 @@ pub struct WakeConfig {
     /// Hands-free stop phrases while a wake-started turn is live.
     #[serde(default)]
     pub stop_phrases: Vec<String>,
-    /// Profile used when no route matches. Empty = current / default personality.
-    #[serde(default)]
+    /// Always empty (Nyx), like [`WakeRoute::profile_id`].
+    #[serde(default, skip_deserializing)]
     pub default_profile: String,
     /// Opt-in to keep wake listening active while a game / fullscreen app runs.
     /// Defaults to false (auto-muted in games).
@@ -865,7 +866,8 @@ pub fn set_stop_phrases(cfg: &mut WakeConfig, phrases: &[String]) {
     cfg.stop_phrases = normalize_list(phrases, MAX_STOP);
 }
 
-/// Replace phrase → profile routes (normalized triggers, capped).
+/// Replace phrase routes (normalized triggers, capped). Every route speaks as
+/// Nyx, so a profile id is dropped.
 pub fn set_routes(cfg: &mut WakeConfig, routes: &[WakeRoute]) {
     let mut out = Vec::new();
     let mut seen = Vec::new();
@@ -880,7 +882,7 @@ pub fn set_routes(cfg: &mut WakeConfig, routes: &[WakeRoute]) {
         seen.push(phrase.clone());
         out.push(WakeRoute {
             phrase,
-            profile_id: route.profile_id.trim().to_string(),
+            profile_id: String::new(),
         });
         if out.len() >= MAX_ROUTES {
             break;
@@ -889,9 +891,9 @@ pub fn set_routes(cfg: &mut WakeConfig, routes: &[WakeRoute]) {
     cfg.routes = out;
 }
 
-/// Set the default profile id for unmatched wakes.
-pub fn set_default_profile(cfg: &mut WakeConfig, profile_id: &str) {
-    cfg.default_profile = profile_id.trim().to_string();
+/// Nyx answers every wake, so a default profile pick is cleared.
+pub fn set_default_profile(cfg: &mut WakeConfig, _profile_id: &str) {
+    cfg.default_profile.clear();
 }
 
 /// Phrases used for matching: saved list, or built-in defaults when empty.
@@ -988,6 +990,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_legacy_wake_personality_reads_as_nyx_and_saves_empty() {
+        let old = r#"{"routes":[{"phrase":"hey pirate","profileId":"pirate"}],"defaultProfile":"butler"}"#;
+        let cfg: WakeConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.routes[0].phrase, "hey pirate");
+        assert_eq!(cfg.routes[0].profile_id, "");
+        assert_eq!(cfg.default_profile, "");
+        assert_eq!(route_profile(&cfg, "hey pirate"), "");
+        assert_eq!(route_profile(&cfg, "hey cabin"), "");
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("butler"), "{saved}");
+        assert!(saved.contains("\"profileId\":\"\""), "{saved}");
+    }
+
+    #[test]
     fn mic_consent_required_to_enable_and_arm() {
         let mut cfg = WakeConfig::default();
         assert_eq!(set_enabled(&mut cfg, true), Err(MIC_OFF));
@@ -1036,18 +1052,18 @@ mod tests {
         {
             WakeAction::StartTurn { phrase, profile_id } => {
                 assert_eq!(phrase, "hey cabin");
-                assert_eq!(profile_id, "nyx");
+                assert_eq!(profile_id, "", "every wake speaks as Nyx");
             }
             other => panic!("expected StartTurn, got {other:?}"),
         }
         assert_eq!(listen.phase(), WakePhase::InTurn);
 
-        // Unmatched phrase uses default profile.
+        // An unmatched phrase speaks as Nyx too: the default pick was cleared.
         listen.disarm();
         listen.arm().unwrap();
         match listen.feed_local("ok loadout tell me a joke").unwrap() {
             WakeAction::StartTurn { profile_id, .. } => {
-                assert_eq!(profile_id, "neutral");
+                assert_eq!(profile_id, "");
             }
             other => panic!("expected StartTurn, got {other:?}"),
         }
@@ -1215,7 +1231,7 @@ mod tests {
             action,
             Some(WakeAction::StartTurn {
                 phrase: "hey loadout".into(),
-                profile_id: "nyx".into(),
+                profile_id: String::new(),
             })
         );
     }
@@ -1324,7 +1340,7 @@ mod tests {
                 audio_len,
             } => {
                 assert_eq!(phrase, "hey nyx");
-                assert_eq!(profile_id, "nyx-companion");
+                assert_eq!(profile_id, "");
                 assert!(audio_len >= PRE_ROLL_SAMPLES);
             }
             other => panic!("expected StartTurn under 250 ms, got {other:?}"),

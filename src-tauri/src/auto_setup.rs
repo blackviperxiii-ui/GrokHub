@@ -21,6 +21,7 @@ use nyx_core::autotune::settings::{
 };
 use nyx_core::autotune::store::{self as auto_store, AutoStore, JournalLine};
 use nyx_core::autotune::DeviceProfile;
+use nyx_core::onboard_identity::{soul_tone, with_tone};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{ShellSettings, Theme};
@@ -174,6 +175,8 @@ pub struct Tuner<'a> {
     pub settings: &'a mut ShellSettings,
     pub session: &'a mut Session,
     pub dir: PathBuf,
+    /// `SOUL.md`, where the Talk answer lives as Nyx's Tone line.
+    pub soul: PathBuf,
     /// `history::list` has chats; read once per launch.
     pub has_chats: &'a dyn Fn() -> bool,
     /// The tray icon exists on this platform.
@@ -200,24 +203,9 @@ fn theme_word(theme: Theme) -> &'static str {
     }
 }
 
-/// The three voices auto setup may pick between; any other id is the person's.
-fn talk_word(personality: &str) -> &str {
-    match personality {
-        "" | "nyx" | "default" => "friendly",
-        "concise-pro" => "direct",
-        "sarcastic-sidekick" => "playful",
-        other => other,
-    }
-}
-
-fn talk_id(word: &str) -> Option<&'static str> {
-    match word {
-        "friendly" => Some(""),
-        "direct" => Some("concise-pro"),
-        "playful" => Some("sarcastic-sidekick"),
-        _ => None,
-    }
-}
+/// What the Talk setting reads as while `SOUL.md` holds a Tone line the
+/// person wrote: theirs, so auto setup leaves it alone.
+const OWN_TONE: &str = "own";
 
 impl Target for Tuner<'_> {
     fn get(&self, key: Key) -> Option<Value> {
@@ -236,7 +224,7 @@ impl Target for Tuner<'_> {
                 (true, false) => "all",
             }),
             Key::Suggestions => Value::Bool(b.suggestions),
-            Key::Personality => Value::pick(talk_word(&s.personality)),
+            Key::Personality => Value::pick(soul_tone(&self.soul_text()).unwrap_or(OWN_TONE)),
             _ => return None,
         })
     }
@@ -272,14 +260,15 @@ impl Target for Tuner<'_> {
             }
             (Key::Suggestions, Value::Bool(on)) => s.behavior.suggestions = *on,
             (Key::Personality, Value::Pick(word)) => {
-                // A voice the person picked (an 18+ one included) stays theirs.
-                if talk_id(talk_word(&s.personality)).is_none() {
-                    return false;
-                }
-                let Some(id) = talk_id(word) else {
+                // Nyx stays Nyx: the tone goes into SOUL.md, and a Tone line
+                // the person wrote stays theirs.
+                let before = self.soul_text();
+                let Some(next) = with_tone(&before, word) else {
                     return false;
                 };
-                s.personality = id.to_string();
+                if next != before && self.write_soul(&next).is_err() {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -288,6 +277,17 @@ impl Target for Tuner<'_> {
 }
 
 impl Tuner<'_> {
+    fn soul_text(&self) -> String {
+        std::fs::read_to_string(&self.soul).unwrap_or_default()
+    }
+
+    fn write_soul(&self, text: &str) -> Result<(), String> {
+        if let Some(dir) = self.soul.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        nyx_core::pulse_writer::write_atomic(&self.soul, text)
+    }
+
     fn clock_12h(&self) -> bool {
         self.device.as_ref().is_none_or(|d| d.clock_12h)
     }

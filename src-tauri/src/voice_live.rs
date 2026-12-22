@@ -569,7 +569,7 @@ fn tts_target() -> Option<TtsTarget> {
 
 /// The router's facts for speaking in `chat` (empty: no chat, reads as online).
 fn tts_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv {
-    let need = crate::voice::chat_need(config_dir, chat);
+    let need = crate::voice::chat_need(chat);
     nyx_agent::route::host::sync(config_dir);
     nyx_agent::route::connectivity::sync_from_core();
     VoiceEnv {
@@ -1090,17 +1090,13 @@ pub(crate) async fn voice_live_start(
 /// Voice mode moved to `conversation_id`: later streams follow its need, and
 /// one a chat that runs here may not have goes now.
 #[tauri::command]
-pub(crate) async fn voice_live_chat(
-    state: tauri::State<'_, crate::ShellState>,
-    conversation_id: Option<String>,
-) -> Result<(), String> {
+pub(crate) async fn voice_live_chat(conversation_id: Option<String>) -> Result<(), String> {
     let id = conversation_id.unwrap_or_default();
-    let dir = state.config_dir.clone();
     crate::off_main(move || {
         // Only the chat's own need, no keychain read: a stream it may not
         // have goes before more of the turn reaches xAI. The next listen
         // plans the rest.
-        let stream_ok = crate::voice::chat_may_stream(&dir, &id);
+        let stream_ok = crate::voice::chat_may_stream(&id);
         with(|live| live.set_chat(&id, stream_ok))
     })
     .await?
@@ -1242,7 +1238,7 @@ pub(crate) async fn voice_speak(
 ) -> Result<Spoken, String> {
     crate::capabilities::needs(crate::capabilities::current().voice, "Voice")?;
     let dir = state.config_dir.clone();
-    let voice = crate::personality::speech_voice(&dir, &crate::current(&state));
+    let voice = crate::personality::speech_voice();
     // Taken as the page asks, so a hush that comes later drops this piece.
     let asked = hushes();
     let chat = conversation_id.unwrap_or_default();

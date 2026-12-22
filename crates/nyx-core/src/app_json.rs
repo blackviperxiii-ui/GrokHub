@@ -60,6 +60,27 @@ pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     "amrRetentionDays",
 ];
 
+/// The key older builds kept a personality pick under. Nyx is the only
+/// voice, so it always reads, syncs and saves as empty (Nyx).
+const PERSONALITY_KEY: &str = "personality";
+
+/// `value` as stored under `key`: a personality pick is always empty.
+fn one_voice(key: &str, value: &Value) -> Value {
+    if key == PERSONALITY_KEY {
+        Value::String(String::new())
+    } else {
+        value.clone()
+    }
+}
+
+/// Every legacy personality pick in `map` reads as empty, so the next save
+/// writes it that way.
+fn single_voice(map: &mut Map<String, Value>) {
+    if let Some(v) = map.get_mut(PERSONALITY_KEY) {
+        *v = one_voice(PERSONALITY_KEY, v);
+    }
+}
+
 /// True when `key` belongs to the safe cross-device sync allowlist.
 pub fn is_safe_pref_key(key: &str) -> bool {
     SAFE_APP_PREF_KEYS.contains(&key)
@@ -86,7 +107,10 @@ pub fn read(config_dir: &Path) -> Result<Map<String, Value>, String> {
         Err(e) => return Err(format!("Couldn't read {FILE_NAME}: {e}")),
     };
     match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-        Ok(Value::Object(map)) => Ok(map),
+        Ok(Value::Object(mut map)) => {
+            single_voice(&mut map);
+            Ok(map)
+        }
         _ => Err(format!(
             "{FILE_NAME} isn't readable, so nothing was changed."
         )),
@@ -153,6 +177,7 @@ pub fn edit(config_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> 
     let _file = lock_file(config_dir)?;
     let mut map = read(config_dir)?;
     change(&mut map);
+    single_voice(&mut map);
     let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
     crate::pulse_writer::write_atomic(&path(config_dir), &text)
 }
@@ -272,7 +297,8 @@ pub fn merge_safe_app_prefs(
         if !is_safe_pref_key(&entry.key) || value_contains_secret(&entry.value) {
             continue;
         }
-        let inc_hash_bytes = pref_value_hash(&entry.value);
+        let value = one_voice(&entry.key, &entry.value);
+        let inc_hash_bytes = pref_value_hash(&value);
         let inc_hash = hex::encode(inc_hash_bytes);
 
         if let Some(local_val) = current.get(&entry.key) {
@@ -293,19 +319,14 @@ pub fn merge_safe_app_prefs(
                     ts
                 }
             };
-            if local_val == &entry.value {
+            if local_val == &value {
                 continue;
             }
             if (entry.updated_ms, inc_hash_bytes) <= (local_ms, local_hash_bytes) {
                 continue;
             }
         }
-        to_apply.push((
-            entry.key.clone(),
-            entry.value.clone(),
-            inc_hash,
-            entry.updated_ms,
-        ));
+        to_apply.push((entry.key.clone(), value, inc_hash, entry.updated_ms));
     }
 
     if !to_apply.is_empty() {
@@ -538,7 +559,8 @@ mod tests {
 
         let b_map = read(&d_b).unwrap();
         assert_eq!(b_map["theme"], json!("ops-dark"));
-        assert_eq!(b_map["personality"], json!("concise-pro"));
+        // Nyx is the only voice: a legacy pick syncs as empty.
+        assert_eq!(b_map["personality"], json!(""));
         assert_eq!(b_map["alwaysCollapseThoughts"], json!(true));
         assert_eq!(b_map["focusHelp"], json!(true));
         // Per-device security / hardware / model keys stayed untouched on Device B.
@@ -551,6 +573,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&d_a);
         let _ = std::fs::remove_dir_all(&d_b);
+    }
+
+    #[test]
+    fn a_legacy_personality_pick_reads_syncs_and_saves_as_nyx() {
+        let d = dir("one-voice");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            path(&d),
+            r#"{"theme":"classic","personality":"sarcastic-sidekick"}"#,
+        )
+        .unwrap();
+        assert_eq!(read(&d).unwrap()["personality"], json!(""));
+        let out = export_safe_app_prefs(&d, 1_791_700_000_000).unwrap();
+        let voice = out.iter().find(|e| e.key == "personality").unwrap();
+        assert_eq!(voice.value, json!(""));
+        // The next save writes it empty on disk.
+        patch(&d, &[("theme", json!("ops-dark"))]).unwrap();
+        let raw = std::fs::read_to_string(path(&d)).unwrap();
+        assert!(!raw.contains("sarcastic-sidekick"), "{raw}");
+        // A peer still on an old build can't bring a preset back.
+        merge_safe_app_prefs(
+            &d,
+            &[crate::hub_sync::SyncPrefEntry {
+                key: "personality".into(),
+                value: json!("pirate"),
+                updated_ms: 9_999_999_999_999,
+            }],
+            1_791_700_001_000,
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(path(&d)).unwrap();
+        assert!(!raw.contains("pirate"), "{raw}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -579,7 +634,7 @@ mod tests {
         assert!(t2.join().unwrap().is_ok());
         let final_map = read(&d).unwrap();
         assert_eq!(final_map["theme"], json!("ops-dark"));
-        assert_eq!(final_map["personality"], json!("calm"));
+        assert_eq!(final_map["personality"], json!(""));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

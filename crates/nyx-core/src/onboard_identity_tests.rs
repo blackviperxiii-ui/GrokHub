@@ -212,12 +212,43 @@ fn seeds_and_pending() {
 }
 
 #[test]
-fn the_talk_answer_picks_the_starting_tone() {
-    assert_eq!(tone_for_personality(""), "friendly");
-    assert_eq!(tone_for_personality("nyx"), "friendly");
-    assert_eq!(tone_for_personality("concise-pro"), "direct");
-    assert_eq!(tone_for_personality("sarcastic-sidekick"), "playful");
-    assert_eq!(tone_for_personality("my-own-voice"), "");
+fn the_talk_answer_lives_in_soul_md_as_one_tone_line() {
+    // No Tone line yet: Nyx is friendly.
+    assert_eq!(soul_tone(""), Some("friendly"));
+    assert_eq!(soul_tone("# Soul\n\n- Be brief.\n"), Some("friendly"));
+    // A seed file becomes the tone line alone.
+    let direct = with_tone("", "direct").unwrap();
+    assert_eq!(
+        direct,
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n"
+    );
+    assert_eq!(soul_tone(&direct), Some("direct"));
+    // The same answer again changes nothing: idempotent.
+    assert_eq!(
+        with_tone(&direct, "direct").as_deref(),
+        Some(direct.as_str())
+    );
+    // A new answer swaps the line in place and keeps the person's words.
+    let mine = "# Soul\n\nMy rules.\n\n- Tone: direct. Short answers, the point first, no filler.\n- Never use emoji.\n";
+    let playful = with_tone(mine, "playful").unwrap();
+    assert_eq!(
+        playful,
+        "# Soul\n\nMy rules.\n\n- Tone: playful. Light jokes, still helpful.\n- Never use emoji.\n"
+    );
+    assert_eq!(soul_tone(&playful), Some("playful"));
+    assert_eq!(playful.matches("Tone:").count(), 1);
+    // A file of the person's own with no Tone line gets one added under the heading.
+    let own = "# Soul\n\nNever use emoji.\n";
+    let added = with_tone(own, "friendly").unwrap();
+    assert!(added.starts_with(own.trim_end()), "{added}");
+    assert!(added.ends_with(&format!(
+        "{ADDED_HEADING}\n\n- Tone: friendly. Warm, plain words and a little encouragement.\n"
+    )));
+    // A Tone line the person wrote stays theirs; an unknown word is refused.
+    let theirs = "# Soul\n\n- Tone: like a pirate.\n";
+    assert_eq!(soul_tone(theirs), None);
+    assert_eq!(with_tone(theirs, "direct"), None);
+    assert_eq!(with_tone("", "sarcastic"), None);
 }
 
 #[test]

@@ -3316,7 +3316,8 @@ mod tests {
         assert!(applied_prefs >= 2);
         let peer_app = nyx_core::app_json::read(&peer_cfg).unwrap();
         assert_eq!(peer_app["theme"], "ops-dark");
-        assert_eq!(peer_app["personality"], "direct");
+        // Nyx is the only voice: a personality pick syncs as empty.
+        assert_eq!(peer_app["personality"], "");
         assert_eq!(peer_app["preferred_model"], "peer-local-model");
         assert_eq!(peer_app["AccessMode"], "safe");
         assert_eq!(peer_app["ConsentLedger"], json!([]));

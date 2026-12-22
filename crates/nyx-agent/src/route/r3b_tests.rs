@@ -2447,7 +2447,6 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
 #[test]
 fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
     use nyx_core::adult_guard::{ADULT_VOICE, LOCAL_ONLY_MISSING};
-    use nyx_core::personality::EXPLICIT_SAFETY_LINE;
     let (dir, wire) = setup("adult-unload");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
@@ -2456,8 +2455,10 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
     };
-    let system =
-        format!("RULES\n\nPersonality: Whore mode. Flirty. {ADULT_VOICE}\n{EXPLICIT_SAFETY_LINE}");
+    let system = format!(
+        "RULES\n\nPersonality: Muse. Flirty. {ADULT_VOICE}\n{}",
+        nyx_core::personality::SAFETY_LINE
+    );
     let history = vec![
         say("system", &system),
         say("user", "wanna have some sexy time"),

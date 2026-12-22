@@ -660,6 +660,7 @@ async fn auto_setup(
             settings: &mut settings,
             session: &mut session,
             dir: auto_setup::dir(&state.config_dir),
+            soul: nyx_agent::onboard::soul_path(&nyx_agent::perm::config_dir()),
             has_chats: &has_chats,
             tray: capabilities::current().tray,
             device: nyx_agent::device::current(),
@@ -689,17 +690,12 @@ async fn auto_setup(
 /// Personal → Get to know you. It reads the memory files and an OpenClaw
 /// workspace and Save writes them, so it runs off the main thread.
 #[tauri::command]
-async fn onboard_identity(
-    state: State<'_, ShellState>,
-    act: onboard::Act,
-) -> Result<onboard::Reply, String> {
+async fn onboard_identity(act: onboard::Act) -> Result<onboard::Reply, String> {
     capabilities::needs(capabilities::current().auto_setup, "Get to know you")?;
-    let personality = current(&state).personality;
     off_main(move || {
         onboard::act(
             &nyx_agent::perm::config_dir(),
             nyx_core::paths::user_home().as_deref(),
-            &personality,
             act,
             nyx_core::now_ms(),
         )
@@ -1225,7 +1221,7 @@ pub(crate) fn route(
         mode: settings.approvals.mode(),
         desktop: settings.desktop_control && capabilities::current().desktop_control,
         session,
-        voice: personality::voice(config_dir, settings),
+        voice: personality::voice(settings),
         // A chat turn adds its voice settings (`chat_turn`); automations have none.
         voice_session: None,
         suggestions: settings.behavior.suggestions,
@@ -1610,10 +1606,10 @@ pub(crate) async fn chat_turn(
             route.voice.clear();
             route.voice_session = None;
         } else {
-            // Dynamic chat and quips step per turn from this chat's voice settings,
+            // Quips and heat step per turn from this chat's voice settings,
             // at the page's local hour (UTC when the page sent no clock).
             let offset = clock.map_or(0, |c| c.at(nyx_core::now_ms()).utc_offset_min());
-            route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
+            route.voice_session = Some(personality::voice_config(&settings, offset));
         }
         let id = conversation_id.clone();
         // The episode panel follows the chat's open episode while it runs.
@@ -1902,7 +1898,7 @@ async fn speak_remote(
 ) -> Result<voice_live::Spoken, String> {
     capabilities::needs(capabilities::current().voice, "Voice")?;
     let dir = state.config_dir.clone();
-    let speech_voice = personality::speech_voice(&dir, &current(&state));
+    let speech_voice = personality::speech_voice();
     let asked = voice_live::hushes();
     let chat = conversation_id.unwrap_or_default();
     off_main(move || voice::speak_remote(Some(&app), &dir, &chat, speech_voice, &text, asked))
@@ -4168,7 +4164,6 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         "get_skills" => out(block_on(commands::skills::get_skills(state))?),
         "nyx_look" => out(commands::personalities::nyx_look(
             state,
-            arg(args, "voice")?,
             arg(args, "mood")?,
             arg(args, "tool")?,
         )),
@@ -4356,7 +4351,7 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 web_may_take(&web, &state.config_dir, open_here, &chat)?;
             }
             let text: String = arg(args, "text")?;
-            let speech_voice = personality::speech_voice(&state.config_dir, &current(&state));
+            let speech_voice = personality::speech_voice();
             let asked = voice_live::hushes();
             out(voice::speak_remote(
                 Some(app),

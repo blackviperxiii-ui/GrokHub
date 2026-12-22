@@ -537,11 +537,11 @@ mod tests {
             |note: &str, typed: &str| user(&crate::prefix_cache::user_message_text(note, typed));
         let nyx = format!(
             "{}\n{ADULT_HUMOR}\n{VOLATILE_SAFETY_CLOSER_ADULT}",
-            personality::builtin(personality::DEFAULT_ID).prompt_block()
+            personality::nyx().prompt_block()
         );
         let adult = format!(
-            "{}\n{ADULT_PERMISSION}\n{VOLATILE_SAFETY_CLOSER_ADULT}",
-            personality::builtin("whore").prompt_block()
+            "Personality: Muse. {}\n{ADULT_PERMISSION}\n{VOLATILE_SAFETY_CLOSER_ADULT}",
+            nyx_core::adult_guard::ADULT_VOICE
         );
         let first = turn(&nyx, "wanna have some sexy time");
         let second = turn(&adult, "lets do this");
