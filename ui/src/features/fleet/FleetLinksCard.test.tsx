@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FleetLink, FleetServiceView } from "../../api";
@@ -66,11 +66,11 @@ describe("FleetLinksCard", () => {
     const list = await screen.findByRole("list", { name: "Fleet links" });
     const rows = within(list).getAllByRole("listitem");
     expect(rows).toHaveLength(2);
-    expect(within(rows[0]).getByLabelText("Desk status")).toHaveTextContent(
+    expect(within(rows[0]).getByLabelText(`Desk ${LINK_STATUS_LABELS.connected}`)).toHaveTextContent(
       LINK_STATUS_LABELS.connected,
     );
     expect(rows[0]).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.synced}`);
-    expect(within(rows[1]).getByLabelText("Studio status")).toHaveTextContent(
+    expect(within(rows[1]).getByLabelText(`Studio ${LINK_STATUS_LABELS.reconnecting}`)).toHaveTextContent(
       LINK_STATUS_LABELS.reconnecting,
     );
     expect(rows[1]).toHaveTextContent(`Sync: ${SYNC_STATE_LABELS.offline_queued}`);
@@ -123,6 +123,24 @@ describe("FleetLinksCard", () => {
     ]);
     await userEvent.click(within(updatedRow).getByRole("button", { name: "Sync now" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Couldn't reach Desk.");
+  });
+
+  it("reads nothing while hidden and reads once shown", async () => {
+    api.getFleetLinks.mockResolvedValue([]);
+    const view = render(<FleetLinksCard shown={false} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getFleetLinks).not.toHaveBeenCalled();
+    expect(api.getFleetService).not.toHaveBeenCalled();
+
+    view.rerender(<FleetLinksCard shown />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getFleetLinks).toHaveBeenCalledTimes(1);
+    expect(api.getFleetService).toHaveBeenCalledTimes(1);
+    view.unmount();
   });
 
   it("toggles the optional background login service", async () => {
