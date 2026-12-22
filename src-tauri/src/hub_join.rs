@@ -1,13 +1,14 @@
-//! Devices → Join another computer: pair this computer with another
-//! computer's hub (its Start share address and code) and send it this
-//! computer's machine card every minute, for that computer's Fleet page.
+//! Devices → Join another computer: pair by address and code. The regular
+//! heartbeat sends a machine card (CPU, memory and app version) for Fleet.
+//! Paired compatible computers can also sync both ways over the mesh:
+//! memory, verified skills, supported settings, chats and eligible attachments.
+//! Changes can relay through available paired peers without a permanent hub.
 //!
-//! - Only an address on this network or this computer is dialed, with no
-//!   redirects, so the pairing token never leaves the LAN. The address is
-//!   checked again before every send.
-//! - The token is kept in the OS keychain, never in a file or the page.
-//! - Only the machine card is sent: CPU, memory, app version. No chats,
-//!   memory or files.
+//! - Local network discovery is the default; remote connections use the
+//!   configured Tailscale or Cloudflare path. Validate endpoints and peer
+//!   identity before requests; sync pages and blobs are end-to-end encrypted.
+//! - Pairing tokens and sync root keys are stored in the OS keychain.
+//!   API keys, pairing secrets and machine-local paths are not synced.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -46,7 +47,7 @@ const KEYRING_CERT_ACCOUNT: &str = "hub-join-cert-fingerprint";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Joined {
-    /// `host:port`, checked to be on this network.
+    /// Validated peer address, including configured remote endpoints.
     pub address: String,
     pub hub_id: String,
     pub hub_name: String,
@@ -371,7 +372,7 @@ pub fn view(config_dir: &Path) -> JoinView {
 }
 
 fn join_opts() -> http::Opts {
-    // No redirects: a redirect could carry the token off the LAN.
+    // No redirects: a redirect could send the token to an unvalidated endpoint.
     http::Opts {
         connect: Duration::from_secs(3),
         read: Some(Duration::from_secs(5)),
@@ -1468,8 +1469,8 @@ fn sync_peer_at_endpoint(
     }
 }
 
-/// Trigger an immediate encrypted memory, verified-skill, and safe-pref sync
-/// with paired remote hub `hub_id`.
+/// Trigger immediate encrypted mesh sync with paired peer `hub_id`: memory,
+/// verified skills, supported settings, chats and eligible attachments.
 pub fn sync_now(
     config_dir: &Path,
     hub_id: &str,
@@ -1530,10 +1531,7 @@ pub fn sync_now(
                 break;
             }
             Ok(SyncOutcome::Unavailable) => {
-                locked_err = Some(format!(
-                    "{} does not have memory sync enabled.",
-                    rec.hub_name
-                ));
+                locked_err = Some(format!("Sync is unavailable on {}.", rec.hub_name));
                 break;
             }
             Ok(SyncOutcome::Locked(why)) => {

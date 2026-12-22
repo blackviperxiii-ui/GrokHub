@@ -14,7 +14,7 @@ import "./Fleet.css";
 
 export const AWAY_TOGGLE_LABEL = "Connect away from home";
 export const AWAY_TOGGLE_HELP =
-  "Local network discovery stays the default. Turn this on to auto-detect Tailscale or Cloudflare on this computer without opening router ports.";
+  "Local network discovery stays the default. Turn this on to discover and reconnect to paired computers using Tailscale or configured Cloudflare connections, without opening router ports.";
 
 function tailscaleSummary(view: RemoteFleetView): string {
   const ts = view.tailscale;

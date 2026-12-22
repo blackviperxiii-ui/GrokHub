@@ -146,10 +146,10 @@ describe("companions", () => {
 describe("joinLine", () => {
   it("names the computer, its address and how the last send went", () => {
     expect(joinLine(NOT_JOINED, NOW)).toBe(JOIN_OFF);
-    expect(joinLine(JOINED, NOW)).toBe("Sending to Desk (192.168.1.20:18766). Last sent 2 min ago.");
-    expect(joinLine({ ...JOINED, lastSentAt: null }, NOW)).toBe("Sending to Desk (192.168.1.20:18766).");
+    expect(joinLine(JOINED, NOW)).toBe("Paired with Desk (192.168.1.20:18766). Fleet card sent 2 min ago.");
+    expect(joinLine({ ...JOINED, lastSentAt: null }, NOW)).toBe("Paired with Desk (192.168.1.20:18766).");
     expect(joinLine({ ...JOINED, lastError: "Desk isn't sharing right now." }, NOW)).toBe(
-      "Sending to Desk (192.168.1.20:18766). Desk isn't sharing right now.",
+      "Paired with Desk (192.168.1.20:18766). Desk isn't sharing right now.",
     );
   });
 });
@@ -228,6 +228,10 @@ describe("Devices", () => {
 
     expect(shareSection.compareDocumentPosition(joinSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(joinSection.compareDocumentPosition(moreDetails) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Pairing guidance must describe the data sync, not just Fleet telemetry.
+    expect(joinSection).toHaveTextContent("sync both ways");
+    expect(joinSection).toHaveTextContent("memory, verified skills, supported settings, chats and eligible attachments");
+    expect(joinSection).toHaveTextContent("API keys and pairing secrets are not synced.");
     expect(moreDetails).not.toHaveAttribute("open");
     expect(screen.getByRole("generic", { name: "Companions" })).not.toBeVisible();
     expect(screen.getByLabelText("Task for this PC")).not.toBeVisible();
@@ -313,7 +317,7 @@ describe("Devices", () => {
     await userEvent.type(within(card).getByLabelText("Other computer's code"), "K7M2QX");
     await userEvent.click(join);
     expect(api.joinHub).toHaveBeenCalledWith("https://192.168.1.20:18766", "K7M2QX");
-    expect(await within(card).findByText(/^Sending to Desk \(192\.168\.1\.20:18766\)\. Last sent/)).toBeInTheDocument();
+    expect(await within(card).findByText(/^Paired with Desk \(192\.168\.1\.20:18766\)\. Fleet card sent/)).toBeInTheDocument();
     expect(within(card).getByLabelText("Other computer's code")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "Pair" })).toBeInTheDocument();
 
@@ -337,7 +341,7 @@ describe("Devices", () => {
     await userEvent.clear(within(card).getByLabelText("Other computer's code"));
     await userEvent.type(within(card).getByLabelText("Other computer's code"), "K7M2QX");
     await userEvent.click(within(card).getByRole("button", { name: "Join" }));
-    expect(await within(card).findByText(/^Sending to Desk/)).toBeInTheDocument();
+    expect(await within(card).findByText(/^Paired with Desk/)).toBeInTheDocument();
     expect(within(card).queryByText("Pairing code does not match.")).toBeNull();
   });
 
