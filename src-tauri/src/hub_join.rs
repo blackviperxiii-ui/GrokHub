@@ -1409,6 +1409,7 @@ fn sync_peer_at_endpoint(
     let skills_dir = config_dir.join("skills");
     let mut quarantined = meta.quarantined_skills.clone();
     let mut skills_touched = false;
+    let mut chats_touched = false;
     let result = nyx_core::mesh_sync::sync_with_peer(
         &replica,
         &mut link,
@@ -1419,6 +1420,7 @@ fn sync_peer_at_endpoint(
             skills_touched |= report.skills_applied > 0
                 || report.skills_archived > 0
                 || !report.quarantined_skills.is_empty();
+            chats_touched |= report.chats_applied > 0 || report.chats_deleted > 0;
             for name in &report.quarantined_skills {
                 if !quarantined.contains(name) {
                     quarantined.push(name.clone());
@@ -1438,6 +1440,9 @@ fn sync_peer_at_endpoint(
     );
     if skills_touched {
         nyx_agent::invalidate_discover_cache();
+    }
+    if chats_touched {
+        nyx_agent::notify_history_changed();
     }
     quarantined
         .retain(|name| nyx_core::skill::skill_quarantine_reason(&skills_dir, name).is_some());

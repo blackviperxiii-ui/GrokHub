@@ -5,9 +5,9 @@
 //! monotonic revision counter:
 //!
 //! - the AMR memory log (`amr/sync-meta`, owned by [`AmrStore`]), and
-//! - the item log ([`ITEMS_FILE`]) for skills and safe settings, one entry per
-//!   item with the revision of its last change and a tombstone when a skill
-//!   folder is gone.
+//! - the item log ([`ITEMS_FILE`]) for skills, safe settings, chats, and
+//!   attachments, one entry per item with the revision of its last change and
+//!   a tombstone when deleted or archived.
 //!
 //! A device remembers, per peer, how far it has read that peer's logs
 //! ([`PeerCursors::pulled`]) and how far the peer has read its own
@@ -20,18 +20,22 @@
 //! through any online relay when its author is offline.
 //!
 //! Pages are bounded by a JSON byte budget, so no reply has a fixed size cap.
-//! Chats and attachments plug in as new [`ItemKind`]s on the item log.
+//! Attachment blobs transfer separately in content-addressed chunks.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::amr::{AmrError, AmrStore};
-use crate::hub_sync::{AmrDelta, AmrMergeSummary, SkillSyncRecord, SyncPrefEntry};
+use crate::hub_sync::{
+    AmrDelta, AmrMergeSummary, AttachmentSyncRecord, BlobChunk, ChatSyncMessage, ChatSyncRecord,
+    SkillSyncRecord, SyncPrefEntry,
+};
+use crate::mesh_chat::{self, ParsedChat};
 
 /// Item-log file in the config directory.
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
@@ -76,8 +80,8 @@ pub struct PeerCursors {
 /// One page of a device's changes after a [`SyncCursor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPage {
-    /// AMR nodes and edges plus skills and prefs. `next_cursor` is the AMR part
-    /// of [`Self::next`].
+    /// AMR nodes and edges plus skills, prefs, chats, and attachments.
+    /// `next_cursor` is the AMR part of [`Self::next`].
     pub delta: AmrDelta,
     /// The cursor after this page.
     pub next: SyncCursor,
@@ -85,12 +89,14 @@ pub struct SyncPage {
     pub more: bool,
 }
 
-/// Kinds of non-memory items on the item log. Chats and attachments are added
-/// here, with their exporter in [`refresh_items`] and applier in [`apply_page`].
+/// Kinds of non-memory items on the item log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
     Skill,
     Pref,
+    Chat,
+    ChatMsg,
+    Attachment,
 }
 
 impl ItemKind {
@@ -98,6 +104,9 @@ impl ItemKind {
         match self {
             Self::Skill => "skill:",
             Self::Pref => "pref:",
+            Self::Chat => "chat:",
+            Self::ChatMsg => "chatmsg:",
+            Self::Attachment => "attach:",
         }
     }
 
@@ -106,10 +115,24 @@ impl ItemKind {
     }
 
     fn parse(key: &str) -> Option<(Self, &str)> {
-        [Self::Skill, Self::Pref]
-            .into_iter()
-            .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
+        [
+            Self::Skill,
+            Self::Pref,
+            Self::Chat,
+            Self::ChatMsg,
+            Self::Attachment,
+        ]
+        .into_iter()
+        .find_map(|kind| key.strip_prefix(kind.prefix()).map(|name| (kind, name)))
     }
+}
+
+fn chat_msg_key(session_id: &str, msg_id: &str) -> String {
+    format!("{}{session_id}/{msg_id}", ItemKind::ChatMsg.prefix())
+}
+
+fn attach_key(session_id: &str, name: &str) -> String {
+    format!("{}{session_id}/{name}", ItemKind::Attachment.prefix())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +140,7 @@ impl ItemKind {
 struct ItemMeta {
     rev: u64,
     digest: String,
-    /// When a skill folder was found gone (its tombstone), else `None`.
+    /// When an item was deleted/archived (its tombstone), else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gone_at_ms: Option<u64>,
 }
@@ -133,6 +156,9 @@ struct ItemLog {
 struct LiveItems {
     skills: BTreeMap<String, SkillSyncRecord>,
     prefs: BTreeMap<String, SyncPrefEntry>,
+    chats: BTreeMap<String, ParsedChat>,
+    chat_msgs: BTreeMap<String, (String, ChatSyncMessage)>,
+    attachments: BTreeMap<String, AttachmentSyncRecord>,
 }
 
 static ITEM_LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -154,17 +180,39 @@ fn read_item_log(config_dir: &Path) -> Result<ItemLog, String> {
     }
 }
 
-fn digest(parts: &[&[u8]]) -> String {
-    let mut h = Sha256::new();
-    for part in parts {
-        h.update((part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    hex::encode(h.finalize())
+fn write_item_log(config_dir: &Path, log: &ItemLog) -> Result<(), String> {
+    fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec_pretty(log).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&items_path(config_dir), &body)
 }
 
-/// Scan skills and safe prefs, bump the item log for every change, and return
-/// the log with the live bodies.
+fn digest(parts: &[&[u8]]) -> String {
+    mesh_chat::digest_parts(parts)
+}
+
+fn bump_item(log: &mut ItemLog, key: &str, digest: String, gone_at_ms: Option<u64>) -> bool {
+    let unchanged = log
+        .items
+        .get(key)
+        .is_some_and(|m| m.digest == digest && m.gone_at_ms.is_some() == gone_at_ms.is_some());
+    if unchanged {
+        return false;
+    }
+    log.cursor = log.cursor.saturating_add(1);
+    let rev = log.cursor;
+    log.items.insert(
+        key.to_string(),
+        ItemMeta {
+            rev,
+            digest,
+            gone_at_ms,
+        },
+    );
+    true
+}
+
+/// Scan skills, safe prefs, chats, and safe attachments, bump the item log for
+/// every change, and return the log with the live bodies.
 fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems), String> {
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut log = read_item_log(config_dir)?;
@@ -172,6 +220,9 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
     let mut live = LiveItems {
         skills: BTreeMap::new(),
         prefs: BTreeMap::new(),
+        chats: BTreeMap::new(),
+        chat_msgs: BTreeMap::new(),
+        attachments: BTreeMap::new(),
     };
     for rec in crate::skill::export_sync_skills(&skills_dir) {
         live.skills.insert(ItemKind::Skill.key(&rec.name), rec);
@@ -179,31 +230,20 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
     for entry in crate::app_json::export_safe_app_prefs(config_dir, now_ms)? {
         live.prefs.insert(ItemKind::Pref.key(&entry.key), entry);
     }
+    let (present_chats, parsed_chats) = mesh_chat::scan_live_chats(config_dir);
+    for (id, chat) in parsed_chats {
+        live.chats.insert(ItemKind::Chat.key(&id), chat);
+    }
+    let (present_attaches, safe_attaches) = mesh_chat::scan_live_attachments(config_dir);
+    for (rel, rec) in safe_attaches {
+        live.attachments
+            .insert(format!("{}{rel}", ItemKind::Attachment.prefix()), rec);
+    }
 
     let mut dirty = false;
-    let mut bump = |log: &mut ItemLog, key: &str, digest: String, gone_at_ms: Option<u64>| {
-        let unchanged = log
-            .items
-            .get(key)
-            .is_some_and(|m| m.digest == digest && m.gone_at_ms.is_some() == gone_at_ms.is_some());
-        if unchanged {
-            return;
-        }
-        log.cursor = log.cursor.saturating_add(1);
-        let rev = log.cursor;
-        log.items.insert(
-            key.to_string(),
-            ItemMeta {
-                rev,
-                digest,
-                gone_at_ms,
-            },
-        );
-        dirty = true;
-    };
     for (key, rec) in &live.skills {
         let enabled: &[u8] = if rec.enabled { b"on" } else { b"off" };
-        bump(
+        dirty |= bump_item(
             &mut log,
             key,
             digest(&[rec.skill_md.as_bytes(), enabled]),
@@ -212,13 +252,30 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
     }
     for (key, entry) in &live.prefs {
         let value = serde_json::to_vec(&entry.value).unwrap_or_default();
-        bump(&mut log, key, digest(&[&value]), None);
+        dirty |= bump_item(&mut log, key, digest(&[&value]), None);
+    }
+    for (key, chat) in &live.chats {
+        dirty |= bump_item(&mut log, key, mesh_chat::header_digest(&chat.header), None);
+        for msg in &chat.messages {
+            let mkey = chat_msg_key(&chat.header.id, &msg.id);
+            dirty |= bump_item(&mut log, &mkey, mesh_chat::message_digest(msg), None);
+            live.chat_msgs
+                .insert(mkey, (chat.header.id.clone(), msg.clone()));
+        }
+    }
+    for (key, rec) in &live.attachments {
+        dirty |= bump_item(
+            &mut log,
+            key,
+            mesh_chat::attachment_digest(&rec.sha256, rec.size),
+            None,
+        );
     }
     // A skill whose folder is gone (deleted, or archived by the curator) gets a
     // tombstone. One that only stopped exporting (quarantined, unsafe, too big)
     // keeps its last entry, so a local problem never deletes it on peers.
     let present = present_skill_keys(&skills_dir);
-    let gone: Vec<String> = log
+    let gone_skills: Vec<String> = log
         .items
         .iter()
         .filter(|(key, meta)| meta.gone_at_ms.is_none() && !live.skills.contains_key(*key))
@@ -227,13 +284,63 @@ fn refresh_items(config_dir: &Path, now_ms: u64) -> Result<(ItemLog, LiveItems),
             _ => None,
         })
         .collect();
-    for key in gone {
-        bump(&mut log, &key, String::new(), Some(now_ms));
+    for key in gone_skills {
+        dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
+    }
+    // A chat whose `.jsonl` file is gone gets a tombstone; unreadable files stay
+    // in `present_chats` so they are never falsely deleted.
+    let gone_chats: Vec<String> = log
+        .items
+        .iter()
+        .filter(|(_, meta)| meta.gone_at_ms.is_none())
+        .filter_map(|(key, _)| match ItemKind::parse(key) {
+            Some((ItemKind::Chat, id)) if !present_chats.contains(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    for id in gone_chats {
+        dirty |= bump_item(
+            &mut log,
+            &ItemKind::Chat.key(&id),
+            String::new(),
+            Some(now_ms),
+        );
+        let msg_prefix = format!("{}{id}/", ItemKind::ChatMsg.prefix());
+        let old_len = log.items.len();
+        log.items.retain(|k, _| !k.starts_with(&msg_prefix));
+        dirty |= log.items.len() != old_len;
+        let _ = mesh_chat::remove_pending_for_session(config_dir, &id);
+        let attach_prefix = format!("{}{id}/", ItemKind::Attachment.prefix());
+        let live_attaches: Vec<String> = log
+            .items
+            .iter()
+            .filter(|(k, m)| k.starts_with(&attach_prefix) && m.gone_at_ms.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for akey in live_attaches {
+            dirty |= bump_item(&mut log, &akey, String::new(), Some(now_ms));
+        }
+    }
+    // An attachment whose file is gone gets a tombstone; skipped secret/oversized
+    // files stay in `present_attaches` so they are never falsely deleted.
+    let gone_attaches: Vec<(String, String, String)> = log
+        .items
+        .iter()
+        .filter(|(_, meta)| meta.gone_at_ms.is_none())
+        .filter_map(|(key, _)| match ItemKind::parse(key) {
+            Some((ItemKind::Attachment, rel)) if !present_attaches.contains(rel) => {
+                let (sid, name) = rel.split_once('/')?;
+                Some((key.clone(), sid.to_string(), name.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    for (key, sid, name) in gone_attaches {
+        dirty |= bump_item(&mut log, &key, String::new(), Some(now_ms));
+        let _ = mesh_chat::remove_pending_attachment(config_dir, &sid, &name);
     }
     if dirty {
-        fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-        let body = serde_json::to_vec_pretty(&log).map_err(|e| e.to_string())?;
-        crate::work_file::write_private_atomic(&items_path(config_dir), &body)?;
+        write_item_log(config_dir, &log)?;
     }
     Ok((log, live))
 }
@@ -350,7 +457,10 @@ fn export_page_in(
     let mut more = false;
     let mut last_rev = since.items;
     for (key, meta) in changed {
-        let taken = !delta.skills.is_empty() || !delta.prefs.is_empty();
+        let taken = !delta.skills.is_empty()
+            || !delta.prefs.is_empty()
+            || !delta.chats.is_empty()
+            || !delta.attachments.is_empty();
         let fits = |len: usize| !taken || used.saturating_add(len) <= max_bytes;
         match ItemKind::parse(key) {
             Some((ItemKind::Skill, name)) => {
@@ -387,6 +497,156 @@ fn export_page_in(
                     delta.prefs.push(entry.clone());
                 }
             }
+            Some((ItemKind::Chat, id)) => {
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if let Some(at) = meta.gone_at_ms {
+                    let rec = ChatSyncRecord {
+                        id: id.to_string(),
+                        header: None,
+                        messages: Vec::new(),
+                        updated_ms: at,
+                        deleted: true,
+                        deleted_at_ms: at,
+                    };
+                    let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    if let Some(existing) = delta.chats.iter_mut().find(|c| c.id == id) {
+                        *existing = rec;
+                    } else {
+                        delta.chats.push(rec);
+                    }
+                } else if let Some(chat) = live.chats.get(key) {
+                    let existing_idx = delta.chats.iter().position(|c| c.id == id && !c.deleted);
+                    let len = if let Some(idx) = existing_idx {
+                        if delta.chats[idx].header.is_some() {
+                            0
+                        } else {
+                            serde_json::to_vec(&chat.header).map_or(0, |v| v.len())
+                        }
+                    } else {
+                        let rec = ChatSyncRecord {
+                            id: id.to_string(),
+                            header: Some(chat.header.clone()),
+                            messages: Vec::new(),
+                            updated_ms: chat.updated_ms,
+                            deleted: false,
+                            deleted_at_ms: 0,
+                        };
+                        serde_json::to_vec(&rec).map_or(0, |v| v.len())
+                    };
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    if let Some(idx) = existing_idx {
+                        delta.chats[idx].header = Some(chat.header.clone());
+                        delta.chats[idx].updated_ms =
+                            delta.chats[idx].updated_ms.max(chat.updated_ms);
+                    } else {
+                        delta.chats.push(ChatSyncRecord {
+                            id: id.to_string(),
+                            header: Some(chat.header.clone()),
+                            messages: Vec::new(),
+                            updated_ms: chat.updated_ms,
+                            deleted: false,
+                            deleted_at_ms: 0,
+                        });
+                    }
+                }
+            }
+            Some((ItemKind::ChatMsg, _)) => {
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                if meta.gone_at_ms.is_none()
+                    && let Some((sid, msg)) = live.chat_msgs.get(key)
+                {
+                    let existing_idx = delta.chats.iter().position(|c| c.id == *sid && !c.deleted);
+                    let chat_meta = live.chats.get(&ItemKind::Chat.key(sid));
+                    let len = if existing_idx.is_some() {
+                        serde_json::to_vec(msg).map_or(0, |v| v.len())
+                    } else {
+                        let rec = ChatSyncRecord {
+                            id: sid.clone(),
+                            header: chat_meta.map(|c| c.header.clone()),
+                            messages: vec![msg.clone()],
+                            updated_ms: chat_meta.map_or(msg.ts_ms, |c| c.updated_ms),
+                            deleted: false,
+                            deleted_at_ms: 0,
+                        };
+                        serde_json::to_vec(&rec).map_or(0, |v| v.len())
+                    };
+                    if !fits(len) {
+                        more = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    if let Some(idx) = existing_idx {
+                        if delta.chats[idx].header.is_none()
+                            && let Some(c) = chat_meta
+                        {
+                            delta.chats[idx].header = Some(c.header.clone());
+                        }
+                        delta.chats[idx].updated_ms = delta.chats[idx]
+                            .updated_ms
+                            .max(chat_meta.map_or(msg.ts_ms, |c| c.updated_ms));
+                        delta.chats[idx].messages.push(msg.clone());
+                    } else {
+                        delta.chats.push(ChatSyncRecord {
+                            id: sid.clone(),
+                            header: chat_meta.map(|c| c.header.clone()),
+                            messages: vec![msg.clone()],
+                            updated_ms: chat_meta.map_or(msg.ts_ms, |c| c.updated_ms),
+                            deleted: false,
+                            deleted_at_ms: 0,
+                        });
+                    }
+                }
+            }
+            Some((ItemKind::Attachment, rel)) => {
+                if newest_first {
+                    last_rev = meta.rev;
+                    continue;
+                }
+                let rec = match (&meta.gone_at_ms, live.attachments.get(key)) {
+                    (None, Some(rec)) => rec.clone(),
+                    (Some(at), _) => {
+                        let Some((sid, name)) = rel.split_once('/') else {
+                            last_rev = meta.rev;
+                            continue;
+                        };
+                        AttachmentSyncRecord {
+                            session_id: sid.to_string(),
+                            name: name.to_string(),
+                            sha256: String::new(),
+                            size: 0,
+                            updated_ms: *at,
+                            deleted: true,
+                            deleted_at_ms: *at,
+                        }
+                    }
+                    (None, None) => {
+                        last_rev = meta.rev;
+                        continue;
+                    }
+                };
+                let len = serde_json::to_vec(&rec).map_or(0, |v| v.len());
+                if !fits(len) {
+                    more = true;
+                    break;
+                }
+                used = used.saturating_add(len);
+                delta.attachments.push(rec);
+            }
             None => {}
         }
         last_rev = meta.rev;
@@ -418,11 +678,60 @@ pub struct ApplyReport {
     pub skills_archived: usize,
     pub quarantined_skills: Vec<String>,
     pub prefs_applied: usize,
+    pub chats_applied: usize,
+    pub chats_deleted: usize,
+    pub attachments_applied: usize,
+    pub attachments_deleted: usize,
+    pub missing_blobs: Vec<String>,
+}
+
+fn push_unique(list: &mut Vec<String>, val: String) {
+    if !list.contains(&val) {
+        list.push(val);
+    }
+}
+
+fn bump_tombstone(log: &mut ItemLog, key: &str, deleted_at_ms: u64) -> bool {
+    if let Some(meta) = log.items.get(key)
+        && meta.gone_at_ms.is_some_and(|at| at >= deleted_at_ms)
+    {
+        return false;
+    }
+    log.cursor = log.cursor.saturating_add(1);
+    let rev = log.cursor;
+    log.items.insert(
+        key.to_string(),
+        ItemMeta {
+            rev,
+            digest: String::new(),
+            gone_at_ms: Some(deleted_at_ms),
+        },
+    );
+    true
+}
+
+fn target_has_hash(config_dir: &Path, session_id: &str, name: &str, sha256: &str) -> bool {
+    let target = mesh_chat::attach_file_path(config_dir, session_id, name);
+    fs::symlink_metadata(&target)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .filter(|m| m.len() <= mesh_chat::MAX_ATTACHMENT_BYTES)
+        .and_then(|_| fs::read(&target).ok())
+        .is_some_and(|bytes| mesh_chat::sha256_bytes(&bytes) == sha256)
+}
+
+fn file_mtime_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Merge one page from a peer: memory through the AMR CRDT, skills through the
 /// mandatory verify-and-quarantine path (a tombstone archives the local copy,
-/// never deletes it), and allowlisted prefs by last-writer-wins.
+/// never deletes it), allowlisted prefs by last-writer-wins, chats by
+/// append-only message merge with tombstones, and content-addressed attachments.
 pub fn apply_page(
     store: &AmrStore,
     config_dir: &Path,
@@ -440,6 +749,8 @@ pub fn apply_page(
             edges: delta.edges.clone(),
             skills: Vec::new(),
             prefs: Vec::new(),
+            chats: Vec::new(),
+            attachments: Vec::new(),
         };
         report.memory = store.merge_delta(&memory, now_ms).map_err(amr_err)?;
     }
@@ -465,7 +776,202 @@ pub fn apply_page(
             crate::app_json::merge_safe_app_prefs(config_dir, &delta.prefs, now_ms)
                 .map_err(MeshError::Failed)?;
     }
+    if !delta.chats.is_empty() || !delta.attachments.is_empty() {
+        let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+        let mut log_dirty = false;
+        for rec in &delta.chats {
+            if !mesh_chat::safe_session_id(&rec.id) {
+                continue;
+            }
+            let ckey = ItemKind::Chat.key(&rec.id);
+            if rec.deleted {
+                let existing_tomb = log.items.get(&ckey).and_then(|m| m.gone_at_ms);
+                if existing_tomb.is_some_and(|at| at >= rec.deleted_at_ms) {
+                    continue;
+                }
+                let local = mesh_chat::parse_local_session(
+                    &mesh_chat::session_path(config_dir, &rec.id),
+                    &rec.id,
+                    config_dir,
+                );
+                if local
+                    .as_ref()
+                    .is_some_and(|c| c.updated_ms > rec.deleted_at_ms)
+                {
+                    continue;
+                }
+                let removed = mesh_chat::remove_session_files(config_dir, &rec.id)
+                    .map_err(MeshError::Failed)?;
+                let _ = mesh_chat::remove_pending_for_session(config_dir, &rec.id);
+                log_dirty |= bump_tombstone(&mut log, &ckey, rec.deleted_at_ms);
+                let msg_prefix = format!("{}{}/", ItemKind::ChatMsg.prefix(), rec.id);
+                let old_len = log.items.len();
+                log.items.retain(|k, _| !k.starts_with(&msg_prefix));
+                log_dirty |= log.items.len() != old_len;
+                let attach_prefix = format!("{}{}/", ItemKind::Attachment.prefix(), rec.id);
+                let live_attaches: Vec<String> = log
+                    .items
+                    .iter()
+                    .filter(|(k, m)| k.starts_with(&attach_prefix) && m.gone_at_ms.is_none())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for akey in live_attaches {
+                    log_dirty |= bump_tombstone(&mut log, &akey, rec.deleted_at_ms);
+                }
+                if removed || existing_tomb.is_none() {
+                    report.chats_deleted += 1;
+                }
+                continue;
+            }
+            let incoming_ts = rec
+                .updated_ms
+                .max(
+                    rec.header
+                        .as_ref()
+                        .map_or(0, |h| h.created.max(h.title_updated_ms)),
+                )
+                .max(rec.messages.iter().map(|m| m.ts_ms).max().unwrap_or(0));
+            if log
+                .items
+                .get(&ckey)
+                .and_then(|m| m.gone_at_ms)
+                .is_some_and(|at| at >= incoming_ts)
+            {
+                continue;
+            }
+            let local = mesh_chat::parse_local_session(
+                &mesh_chat::session_path(config_dir, &rec.id),
+                &rec.id,
+                config_dir,
+            );
+            let (merged, changed) = mesh_chat::merge_chat(local, rec);
+            if changed {
+                mesh_chat::write_merged_session(config_dir, &merged).map_err(MeshError::Failed)?;
+                log_dirty |= bump_item(
+                    &mut log,
+                    &ckey,
+                    mesh_chat::header_digest(&merged.header),
+                    None,
+                );
+                for msg in &merged.messages {
+                    let mkey = chat_msg_key(&merged.header.id, &msg.id);
+                    log_dirty |= bump_item(&mut log, &mkey, mesh_chat::message_digest(msg), None);
+                }
+                report.chats_applied += 1;
+            }
+        }
+        for rec in &delta.attachments {
+            if !mesh_chat::safe_session_id(&rec.session_id)
+                || !mesh_chat::safe_attach_name(&rec.name)
+            {
+                continue;
+            }
+            let akey = attach_key(&rec.session_id, &rec.name);
+            let ckey = ItemKind::Chat.key(&rec.session_id);
+            if rec.deleted {
+                let existing_tomb = log.items.get(&akey).and_then(|m| m.gone_at_ms);
+                if existing_tomb.is_some_and(|at| at >= rec.deleted_at_ms) {
+                    continue;
+                }
+                let local_file =
+                    mesh_chat::attach_file_path(config_dir, &rec.session_id, &rec.name);
+                if local_file.is_file() && file_mtime_ms(&local_file) > rec.deleted_at_ms {
+                    continue;
+                }
+                let removed =
+                    mesh_chat::remove_attachment_file(config_dir, &rec.session_id, &rec.name)
+                        .map_err(MeshError::Failed)?;
+                let _ =
+                    mesh_chat::remove_pending_attachment(config_dir, &rec.session_id, &rec.name);
+                log_dirty |= bump_tombstone(&mut log, &akey, rec.deleted_at_ms);
+                if removed || existing_tomb.is_none() {
+                    report.attachments_deleted += 1;
+                }
+                continue;
+            }
+            if !mesh_chat::valid_sha256_hex(&rec.sha256)
+                || rec.size > mesh_chat::MAX_ATTACHMENT_BYTES
+            {
+                continue;
+            }
+            if log
+                .items
+                .get(&ckey)
+                .and_then(|m| m.gone_at_ms)
+                .is_some_and(|at| at >= rec.updated_ms)
+            {
+                continue;
+            }
+            if log
+                .items
+                .get(&akey)
+                .and_then(|m| m.gone_at_ms)
+                .is_some_and(|at| at >= rec.updated_ms)
+            {
+                continue;
+            }
+            let already_present =
+                target_has_hash(config_dir, &rec.session_id, &rec.name, &rec.sha256);
+            if mesh_chat::copy_existing_blob_to_target(
+                config_dir,
+                &rec.sha256,
+                &rec.session_id,
+                &rec.name,
+            )
+            .map_err(MeshError::Failed)?
+            {
+                log_dirty |= bump_item(
+                    &mut log,
+                    &akey,
+                    mesh_chat::attachment_digest(&rec.sha256, rec.size),
+                    None,
+                );
+                let _ =
+                    mesh_chat::remove_pending_attachment(config_dir, &rec.session_id, &rec.name);
+                if !already_present {
+                    report.attachments_applied += 1;
+                }
+            } else {
+                mesh_chat::add_pending_attachment(config_dir, rec).map_err(MeshError::Failed)?;
+                push_unique(&mut report.missing_blobs, rec.sha256.clone());
+            }
+        }
+        if log_dirty {
+            write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+        }
+    }
+    if report.chats_applied > 0 || report.chats_deleted > 0 {
+        mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
+    }
     Ok(report)
+}
+
+/// Apply one incoming attachment blob chunk and record newly materialized
+/// targets in the item log so they relay on and track future local deletes.
+/// Returns `(complete, written_targets_count)`.
+pub fn apply_blob_chunk(config_dir: &Path, chunk: &BlobChunk) -> Result<(bool, usize), MeshError> {
+    let outcome = mesh_chat::receive_blob_chunk(config_dir, chunk).map_err(MeshError::Failed)?;
+    if !outcome.complete {
+        return Ok((false, 0));
+    }
+    if !outcome.written_targets.is_empty() {
+        let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
+        let mut dirty = false;
+        for (sid, name, sha256, size) in &outcome.written_targets {
+            dirty |= bump_item(
+                &mut log,
+                &attach_key(sid, name),
+                mesh_chat::attachment_digest(sha256, *size),
+                None,
+            );
+        }
+        if dirty {
+            write_item_log(config_dir, &log).map_err(MeshError::Failed)?;
+        }
+    }
+    Ok((true, outcome.written_targets.len()))
 }
 
 /// Move `skills/<name>` into `skills/.archived/` when a peer's tombstone is
@@ -532,12 +1038,37 @@ pub struct PulledPage {
     pub more: bool,
 }
 
+/// Receipt returned by a peer after accepting a pushed page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushReceipt {
+    /// Content-addressed attachment hashes referenced in the page that the
+    /// peer does not yet have locally and expects via [`PeerLink::push_blob_chunk`].
+    pub missing_blobs: Vec<String>,
+}
+
 /// The wire to one peer. HTTP+E2EE in the app; direct calls in tests.
 pub trait PeerLink {
     /// The peer's changes after `since`, about `max_bytes` of JSON at most.
     fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError>;
     /// Deliver one page of this device's changes; `Ok` once the peer merged it.
-    fn push(&mut self, page: &SyncPage) -> Result<(), MeshError>;
+    fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError>;
+    /// Fetch one chunk of an attachment blob starting at `offset`.
+    fn pull_blob_chunk(
+        &mut self,
+        _sha256: &str,
+        _offset: u64,
+        _max_bytes: usize,
+    ) -> Result<BlobChunk, MeshError> {
+        Err(MeshError::Unavailable(
+            "Peer does not support attachment blob sync.".into(),
+        ))
+    }
+    /// Deliver one chunk of an attachment blob the peer requested.
+    fn push_blob_chunk(&mut self, _chunk: &BlobChunk) -> Result<(), MeshError> {
+        Err(MeshError::Unavailable(
+            "Peer does not support attachment blob sync.".into(),
+        ))
+    }
 }
 
 /// This device, as one side of a sync.
@@ -558,10 +1089,12 @@ pub struct SyncRun {
     pub more_pending: bool,
 }
 
-/// Pull the peer's pages after `cursors.pulled` and merge them, then push this
-/// device's pages after `cursors.pushed`. `save` runs after every page, so a
-/// crash or a dropped link resumes from the last merged page. Either side may
-/// start this: the peer's half is [`export_page`] and [`apply_page`].
+/// Pull the peer's pages after `cursors.pulled` and merge them, fetch any
+/// pending content-addressed attachment blobs, then push this device's pages
+/// after `cursors.pushed` (uploading any missing blobs before advancing the
+/// cursor). `save` runs after every page, so a crash or a dropped link resumes
+/// from the last merged page. Either side may start this: the peer's half is
+/// [`export_page`], [`apply_page`], and [`apply_blob_chunk`].
 pub fn sync_with_peer(
     me: &Replica<'_>,
     link: &mut dyn PeerLink,
@@ -571,6 +1104,8 @@ pub fn sync_with_peer(
     save: &mut dyn FnMut(&PeerCursors, &ApplyReport),
 ) -> Result<SyncRun, MeshError> {
     let mut run = SyncRun::default();
+    let chunk_bytes =
+        page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
     loop {
         if run.pages_pulled == MAX_PAGES_PER_RUN {
             run.more_pending = true;
@@ -584,6 +1119,32 @@ pub fn sync_with_peer(
         merge_report(&mut run.applied, report);
         if !page.more {
             break;
+        }
+    }
+    for sha256 in mesh_chat::pending_blob_hashes(me.config_dir) {
+        let mut offset = mesh_chat::partial_blob_len(me.config_dir, &sha256);
+        loop {
+            match link.pull_blob_chunk(&sha256, offset, chunk_bytes) {
+                Ok(chunk) => {
+                    let raw_len = base64::engine::general_purpose::STANDARD
+                        .decode(chunk.data_b64.trim())
+                        .map_err(|_| MeshError::Failed("invalid blob chunk base64".into()))?
+                        .len() as u64;
+                    let (complete, written) = apply_blob_chunk(me.config_dir, &chunk)?;
+                    if complete {
+                        run.applied.attachments_applied += written;
+                        break;
+                    }
+                    if raw_len == 0 {
+                        return Err(MeshError::Failed(
+                            "peer returned empty incomplete blob chunk".into(),
+                        ));
+                    }
+                    offset = chunk.offset.saturating_add(raw_len);
+                }
+                Err(MeshError::Unavailable(_)) => break,
+                Err(e) => return Err(e),
+            }
         }
     }
     let mut pushed = 0usize;
@@ -605,7 +1166,37 @@ pub fn sync_with_peer(
             save(cursors, &ApplyReport::default());
             break;
         }
-        link.push(&page)?;
+        let receipt = link.push(&page)?;
+        for sha256 in receipt.missing_blobs {
+            let mut offset = 0u64;
+            let mut unavailable = false;
+            while let Some(chunk) =
+                mesh_chat::read_local_blob_chunk(me.config_dir, &sha256, offset, chunk_bytes)
+                    .map_err(MeshError::Failed)?
+            {
+                let raw_len = base64::engine::general_purpose::STANDARD
+                    .decode(chunk.data_b64.trim())
+                    .map_err(|_| MeshError::Failed("invalid local blob chunk".into()))?
+                    .len() as u64;
+                let total = chunk.total_size;
+                match link.push_blob_chunk(&chunk) {
+                    Ok(()) => {
+                        offset = offset.saturating_add(raw_len);
+                        if offset >= total || raw_len == 0 {
+                            break;
+                        }
+                    }
+                    Err(MeshError::Unavailable(_)) => {
+                        unavailable = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if unavailable {
+                break;
+            }
+        }
         pushed += 1;
         cursors.pushed = page.next;
         save(cursors, &ApplyReport::default());
@@ -627,10 +1218,15 @@ fn merge_report(total: &mut ApplyReport, page: ApplyReport) {
     total.skills_applied += page.skills_applied;
     total.skills_archived += page.skills_archived;
     total.prefs_applied += page.prefs_applied;
+    total.chats_applied += page.chats_applied;
+    total.chats_deleted += page.chats_deleted;
+    total.attachments_applied += page.attachments_applied;
+    total.attachments_deleted += page.attachments_deleted;
     for name in page.quarantined_skills {
-        if !total.quarantined_skills.contains(&name) {
-            total.quarantined_skills.push(name);
-        }
+        push_unique(&mut total.quarantined_skills, name);
+    }
+    for sha in page.missing_blobs {
+        push_unique(&mut total.missing_blobs, sha);
     }
 }
 
