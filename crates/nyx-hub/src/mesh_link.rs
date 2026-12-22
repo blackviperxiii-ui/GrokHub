@@ -13,8 +13,9 @@ use std::path::Path;
 use nyx_core::amr::AmrStore;
 use nyx_core::fleet_reconnect::{key_fingerprint, load_peers, upsert_peer, PeerIdentityRecord};
 use nyx_core::fleet_sync_crypto::{SyncChunkAad, SyncEnvelope, SyncRootKey};
-use nyx_core::hub_sync::AMR_DELTA_CHUNK_ID;
-use nyx_core::mesh_sync::{MeshError, PeerLink, PulledPage, SyncCursor, SyncPage};
+use nyx_core::hub_sync::{BlobChunk, AMR_DELTA_CHUNK_ID};
+use nyx_core::mesh_chat::{blob_chunk_id, open_sealed_blob_chunk, seal_blob_chunk};
+use nyx_core::mesh_sync::{MeshError, PeerLink, PulledPage, PushReceipt, SyncCursor, SyncPage};
 use nyx_core::state::Peer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ pub fn route_open_to_link(method: &tiny_http::Method, path: &str) -> bool {
     matches!(
         (method, path),
         (Method::Get | Method::Post, "/v1/sync/delta")
+            | (Method::Get | Method::Post, "/v1/sync/blob")
             | (Method::Post, "/v1/fleet/heartbeat")
             | (Method::Post, "/v1/fleet/unpair")
             | (Method::Post, "/v1/fleet/mesh-link")
@@ -177,7 +179,7 @@ impl PeerLink for HttpPeerLink<'_> {
         })
     }
 
-    fn push(&mut self, page: &SyncPage) -> Result<(), MeshError> {
+    fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
         let env = self
             .store
             .seal_delta(
@@ -195,6 +197,93 @@ impl PeerLink for HttpPeerLink<'_> {
             .send_json(json!({ "envelope": env }))
             .map_err(|_| self.unreachable())?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status != 200 {
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
+        let missing_blobs = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("missingBlobs").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        Ok(PushReceipt { missing_blobs })
+    }
+
+    fn pull_blob_chunk(
+        &mut self,
+        sha256: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<BlobChunk, MeshError> {
+        let url = format!(
+            "{}/v1/sync/blob?sha256={sha256}&offset={offset}&maxBytes={max_bytes}",
+            self.base_url
+        );
+        let resp = self
+            .request(self.agent.get(&url))
+            .call()
+            .map_err(|_| self.unreachable())?;
+        let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 404 {
+            return Err(MeshError::Unavailable(
+                "Blob or blob sync route unavailable on peer.".into(),
+            ));
+        }
+        if status != 200 {
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
+        let body: Value = serde_json::from_str(&raw)
+            .map_err(|_| MeshError::Failed("Malformed blob reply from peer.".into()))?;
+        let min_epoch = self.min_epoch.max(1);
+        let claimed = body["syncEpoch"].as_u64();
+        if let Some(epoch) = claimed
+            && epoch < min_epoch
+        {
+            return Err(MeshError::Failed(format!(
+                "Peer sync epoch {epoch} cannot downgrade past {min_epoch}."
+            )));
+        }
+        let env: SyncEnvelope = serde_json::from_value(body["envelope"].clone())
+            .map_err(|_| MeshError::Failed("Malformed encrypted blob payload from peer.".into()))?;
+        let aad = SyncChunkAad {
+            hub_id: self.hub_id.to_string(),
+            sender_id: self.hub_id.to_string(),
+            recipient_id: self.device_id.to_string(),
+            chunk_id: blob_chunk_id(sha256, offset),
+            seq: offset,
+        };
+        let chunk = open_sealed_blob_chunk(&env, self.root_key, min_epoch, &aad)
+            .map_err(MeshError::Failed)?;
+        self.epoch = claimed.unwrap_or(min_epoch).max(env.epoch).max(min_epoch);
+        Ok(chunk)
+    }
+
+    fn push_blob_chunk(&mut self, chunk: &BlobChunk) -> Result<(), MeshError> {
+        let env = seal_blob_chunk(
+            chunk,
+            self.root_key,
+            self.epoch.max(1),
+            self.hub_id,
+            self.device_id,
+            self.hub_id,
+        )
+        .map_err(MeshError::Failed)?;
+        let url = format!("{}/v1/sync/blob", self.base_url);
+        let resp = self
+            .request(self.agent.post(&url))
+            .send_json(json!({ "envelope": env }))
+            .map_err(|_| self.unreachable())?;
+        let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 404 {
+            return Err(MeshError::Unavailable(
+                "Peer does not support attachment blob sync.".into(),
+            ));
+        }
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }

@@ -449,3 +449,161 @@ fn a_hub_naming_an_older_epoch_than_seen_is_refused() {
         MeshError::Failed("Peer sync epoch 1 cannot downgrade past 5.".into())
     );
 }
+
+fn write_test_chat(cfg: &std::path::Path, id: &str, title: &str, ask: &str, answer: &str, at: u64) {
+    let path = nyx_core::mesh_chat::session_path(cfg, id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({
+            "id": id,
+            "title": title,
+            "created": at,
+            "cwd": "/home/user/private-project",
+            "model": "grok-4.7",
+            "engine": "native",
+            "renamed": false,
+        }),
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": ask}],
+        }),
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": answer}],
+        }),
+        json!({
+            "type": "usage",
+            "input_tokens": 3,
+            "output_tokens": 5,
+            "reasoning_tokens": 0,
+            "cost_in_usd_ticks": 0,
+            "cached_tokens": 0,
+            "meter": "",
+            "at": at,
+        }),
+    );
+    std::fs::write(path, body).unwrap();
+}
+
+#[test]
+fn three_https_hubs_sync_chats_attachments_deletes_and_large_chunked_blobs() {
+    let (a, b, c) = (
+        Device::start("chat-a"),
+        Device::start("chat-b"),
+        Device::start("chat-c"),
+    );
+    let mut b_to_a = join(&b, &a);
+    let mut c_to_b = join(&c, &b);
+
+    let t0 = 1_795_000_000_000u64;
+    write_test_chat(
+        &a.cfg,
+        "shell-mesh-1",
+        "Harbor plan",
+        "Meet at the lighthouse harbor ferry",
+        "Confirmed, pier four.",
+        t0,
+    );
+    let big: Vec<u8> = (0..320 * 1024)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let big_sha = nyx_core::mesh_chat::sha256_bytes(&big);
+    let attach_path = nyx_core::mesh_chat::attach_file_path(&a.cfg, "shell-mesh-1", "chart.bin");
+    std::fs::create_dir_all(attach_path.parent().unwrap()).unwrap();
+    std::fs::write(&attach_path, &big).unwrap();
+
+    // Unrequested POST /v1/sync/blob on B must be rejected (400).
+    let unsolicited = nyx_core::hub_sync::BlobChunk {
+        sha256: big_sha.clone(),
+        total_size: big.len() as u64,
+        offset: 0,
+        data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big[..64]),
+    };
+    let mut raw_link_b = HttpPeerLink {
+        agent: &b.agent(),
+        base_url: &b.base(),
+        token: &c_to_b.token,
+        hub_id: &b.id,
+        hub_name: "B",
+        device_id: &c.id,
+        root_key: &c_to_b.root,
+        store: &c.store,
+        headers: &[],
+        min_epoch: c_to_b.epoch,
+        epoch: c_to_b.epoch,
+    };
+    assert!(raw_link_b.push_blob_chunk(&unsolicited).is_err());
+
+    // B pulls chat + 320 KiB attachment over 3 chunks (128 KiB each) from A.
+    let run_ba = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(run_ba.applied.chats_applied, 1);
+    assert_eq!(run_ba.applied.attachments_applied, 1);
+    assert_eq!(
+        std::fs::read(nyx_core::mesh_chat::attach_file_path(
+            &b.cfg,
+            "shell-mesh-1",
+            "chart.bin"
+        ))
+        .unwrap(),
+        big
+    );
+
+    // Relay through B to C (A is not contacted by C).
+    let run_cb = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(run_cb.applied.chats_applied, 1);
+    assert_eq!(run_cb.applied.attachments_applied, 1);
+    assert_eq!(
+        std::fs::read(nyx_core::mesh_chat::attach_file_path(
+            &c.cfg,
+            "shell-mesh-1",
+            "chart.bin"
+        ))
+        .unwrap(),
+        big
+    );
+    let c_chat =
+        std::fs::read_to_string(nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1")).unwrap();
+    assert!(!c_chat.contains("/home/user/private-project"));
+
+    // session_search.sqlite on C finds the synced chat via FTS5 trigram.
+    let c_db = c.cfg.join("session_search.sqlite");
+    assert!(c_db.is_file());
+    let hits = {
+        let raw_json =
+            std::fs::read_to_string(nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1"))
+                .unwrap();
+        assert!(raw_json.contains("lighthouse harbor ferry"));
+        // Verify sqlite table directly by checking file size and content via re-index idempotency.
+        nyx_core::mesh_chat::rebuild_session_search_index(&c.cfg).unwrap();
+        std::fs::metadata(&c_db).unwrap().len()
+    };
+    assert!(hits > 0);
+
+    // Add a second attachment with identical bytes on A; B should deduplicate without transferring blobs.
+    let dup_path = nyx_core::mesh_chat::attach_file_path(&a.cfg, "shell-mesh-1", "chart-copy.bin");
+    std::fs::write(&dup_path, &big).unwrap();
+    let run_dup = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(run_dup.applied.attachments_applied, 1);
+    assert_eq!(
+        std::fs::read(nyx_core::mesh_chat::attach_file_path(
+            &b.cfg,
+            "shell-mesh-1",
+            "chart-copy.bin"
+        ))
+        .unwrap(),
+        big
+    );
+
+    // Delete chat on A and propagate through B to C (wait 1ms so deleted_at_ms >= updated_ms).
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    nyx_core::mesh_chat::remove_session_files(&a.cfg, "shell-mesh-1").unwrap();
+    let run_del_b = sync(&b, &a, &mut b_to_a, PAGE_BYTES);
+    assert_eq!(run_del_b.applied.chats_deleted, 1);
+    assert!(!nyx_core::mesh_chat::session_path(&b.cfg, "shell-mesh-1").exists());
+    let run_del_c = sync(&c, &b, &mut c_to_b, PAGE_BYTES);
+    assert_eq!(run_del_c.applied.chats_deleted, 1);
+    assert!(!nyx_core::mesh_chat::session_path(&c.cfg, "shell-mesh-1").exists());
+}

@@ -1609,6 +1609,8 @@ impl AmrStore {
                 edges,
                 skills: Vec::new(),
                 prefs: Vec::new(),
+                chats: Vec::new(),
+                attachments: Vec::new(),
             },
             more,
         ))

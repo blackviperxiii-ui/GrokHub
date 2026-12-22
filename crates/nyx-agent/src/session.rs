@@ -398,6 +398,11 @@ pub fn history_generation() -> u64 {
     history_gen().load(Ordering::Relaxed)
 }
 
+/// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
+pub fn notify_history_changed() {
+    bump_history();
+}
+
 fn bump_history() {
     history_gen().fetch_add(1, Ordering::Relaxed);
 }
