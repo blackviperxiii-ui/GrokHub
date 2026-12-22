@@ -1,0 +1,3 @@
+- A reply draft that a repair retry drops no longer flashes and vanishes: it folds into a collapsed Thought row where it streamed, hidden when Show thinking is off, and stays there after reload.
+- Thoughts that streamed before a mid-turn save now reload in the order they streamed, above the tool calls that came after them.
+- Claude Plan chats keep their thoughts and tool cards when you switch chats or reopen one.

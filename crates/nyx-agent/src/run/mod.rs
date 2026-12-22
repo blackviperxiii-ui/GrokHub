@@ -705,9 +705,22 @@ fn finish(
     }
 }
 
-/// Append history since the last mid-turn save. `open` writes the in-progress
-/// marker (ask start only).
-fn flush_turn_disk(input: &LoopIn<'_>, history: &[InputItem], state: &mut TurnState, open: bool) {
+/// A turn's thoughts as they streamed, and the history index the turn's
+/// items start at.
+struct TurnThoughts<'a> {
+    marks: &'a std::cell::RefCell<crate::session::ThoughtMarks>,
+    from: usize,
+}
+
+/// Append history since the last mid-turn save, with the thoughts that
+/// streamed among it. `open` writes the in-progress marker (ask start only).
+fn flush_turn_disk(
+    input: &LoopIn<'_>,
+    history: &[InputItem],
+    state: &mut TurnState,
+    thoughts: &TurnThoughts<'_>,
+    open: bool,
+) {
     let Some(at) = state.disk_at else {
         return;
     };
@@ -720,13 +733,19 @@ fn flush_turn_disk(input: &LoopIn<'_>, history: &[InputItem], state: &mut TurnSt
     } else {
         slice.to_vec()
     };
+    let turn = &history[thoughts.from.min(history.len())..];
+    let saved = crate::session::thoughts_between(
+        turn,
+        at.saturating_sub(thoughts.from),
+        &thoughts.marks.borrow().thoughts,
+    );
     let cwd = input.workspace.display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,
         input.model,
         &items,
-        &[],
+        &saved,
         open,
     );
     state.disk_at = Some(history.len());
@@ -794,6 +813,17 @@ pub(crate) fn run_loop_from(
     // saved like that, and on the way out, so no provider ever sees a call
     // without its output.
     crate::client::pair_orphan_calls(history);
+    // The turn's thoughts as they stream, so each mid-turn save writes the
+    // thoughts that streamed among its items, in their live order.
+    let marks = std::cell::RefCell::new(crate::session::ThoughtMarks::default());
+    let thoughts = TurnThoughts {
+        marks: &marks,
+        from: history.len(),
+    };
+    let on_event = &mut |ev: LoopEvent| {
+        marks.borrow_mut().note(&ev);
+        on_event(ev);
+    };
     for line in crate::mcp::take_orphans(input.conversation_id) {
         on_event(LoopEvent::Tool {
             id: "mcp-task".into(),
@@ -818,6 +848,7 @@ pub(crate) fn run_loop_from(
         images,
         &mut kept,
         &mut skill_track,
+        &thoughts,
         on_event,
     );
     skill_track.flush(&crate::perm::config_dir(), &out);
@@ -913,6 +944,7 @@ fn run_turn(
     images: &[&str],
     kept: &mut Kept,
     skill_track: &mut prepare::SkillTurnTracker,
+    thoughts: &TurnThoughts<'_>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let (mut state, _trace, _recall) =
@@ -934,7 +966,7 @@ fn run_turn(
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
         state.disk_at = Some(state.ask_at);
-        flush_turn_disk(input, history, &mut state, true);
+        flush_turn_disk(input, history, &mut state, thoughts, true);
     }
     let ask_at = state.ask_at;
     loop {
@@ -1116,7 +1148,7 @@ fn run_turn(
                     step_ran_start,
                 ),
                 tool_exec::BatchStepResult::Stop(stop) => {
-                    flush_turn_disk(input, history, &mut state, false);
+                    flush_turn_disk(input, history, &mut state, thoughts, false);
                     return finish(
                         input,
                         stop,
@@ -1149,7 +1181,7 @@ fn run_turn(
             &mut state,
             on_event,
         ) {
-            flush_turn_disk(input, history, &mut state, false);
+            flush_turn_disk(input, history, &mut state, thoughts, false);
             return finish(
                 input,
                 stop,
@@ -1162,7 +1194,7 @@ fn run_turn(
         }
         // Safe point: the batch's calls, results, and any cabin notes are in
         // history. One append + sync; never per-token.
-        flush_turn_disk(input, history, &mut state, false);
+        flush_turn_disk(input, history, &mut state, thoughts, false);
     }
 }
 
