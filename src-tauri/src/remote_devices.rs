@@ -151,7 +151,11 @@ impl RememberedStore {
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
         let path = Self::path(config_dir);
         if self.devices.is_empty() {
-            let _ = std::fs::remove_file(&path);
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.to_string());
+                }
+            }
             return Ok(());
         }
         if let Some(dir) = path.parent() {

@@ -103,6 +103,9 @@ pub struct Profile {
     /// Reference only: efforts are applied from a provider's own listing.
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
+    /// Whether a request may turn thinking off. `false`: adaptive thinking
+    /// is always on, and a request that disables it is an API error.
+    pub thinking_off: Option<bool>,
     /// Training data cutoff, `YYYY-MM`.
     pub cutoff: Option<String>,
     pub trains: Option<bool>,
@@ -250,11 +253,91 @@ fn dotted_version(id: &str) -> Option<String> {
     (digits(major) && digits(minor)).then(|| format!("{stem}-{major}.{minor}"))
 }
 
+/// ChatGPT plan ids reuse the OpenAI profile rows (`chatgpt/gpt-6.1-sol` →
+/// `openai/gpt-6.1-sol`). Other ids stay as written.
+pub(crate) fn profile_lookup_id(id: &str) -> String {
+    let id = id.trim();
+    if let Some(slug) = id
+        .get(.."chatgpt/".len())
+        .filter(|p| p.eq_ignore_ascii_case("chatgpt/"))
+        .and_then(|_| id.get("chatgpt/".len()..))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("openai/{slug}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Bundled OpenAI family rows for `gpt-6.*-astra/sol/terra/luna`. Picks the
+/// newest key already in the profile table; never invents a slug.
+pub(crate) fn openai_family_key(id: &str) -> Option<String> {
+    let mapped = profile_lookup_id(id);
+    let slug = mapped
+        .rsplit('/')
+        .next()
+        .unwrap_or(mapped.as_str())
+        .to_ascii_lowercase();
+    let rest = slug.strip_prefix("gpt-6")?;
+    let rest = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let family = rest.strip_prefix('-').unwrap_or(rest);
+    let family = family.split('-').next().unwrap_or(family);
+    if !matches!(family, "luna" | "terra" | "sol" | "astra") {
+        return None;
+    }
+    let suffix = format!("-{family}");
+    all()
+        .into_iter()
+        .filter(|p| {
+            p.key
+                .strip_prefix("openai/")
+                .is_some_and(|s| s.starts_with("gpt-6") && s.ends_with(&suffix))
+        })
+        .max_by_key(|p| gpt6_rank(&p.key))
+        .map(|p| p.key)
+}
+
+/// Rank `openai/gpt-6-luna` as 6.0 and `openai/gpt-6.3-astra` as 6.3.
+fn gpt6_rank(key: &str) -> (u32, u32) {
+    let slug = key.rsplit('/').next().unwrap_or(key);
+    let Some(rest) = slug.strip_prefix("gpt-6") else {
+        return (0, 0);
+    };
+    if rest.starts_with('-') {
+        return (6, 0);
+    }
+    let Some(ver) = rest.strip_prefix('.') else {
+        return (6, 0);
+    };
+    let minor = ver
+        .split('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (6, minor)
+}
+
 /// The names a registry id may go by, most specific first.
 fn candidates(id: &str) -> Vec<String> {
-    let wire = super::discover::split_provider_model(id).map_or(id, |(_, m)| m);
+    let mapped = profile_lookup_id(id);
+    let mapped_l = mapped.to_ascii_lowercase();
+    let mut out = Vec::new();
+    // Keep the vendor/model form so `openai/*` and `google/*` keys can match.
+    if mapped_l.contains('/') {
+        out.push(mapped_l.clone());
+        let trimmed = trim_suffixes(&mapped_l);
+        if trimmed != mapped_l {
+            out.push(trimmed);
+        }
+    }
+    let wire = super::discover::split_provider_model(&mapped).map_or(mapped.as_str(), |(_, m)| m);
     let wire = wire.to_ascii_lowercase();
-    let mut out = vec![wire.clone()];
+    if !out.contains(&wire) {
+        out.push(wire.clone());
+    }
     let last = wire.rsplit('/').next().unwrap_or(&wire).to_string();
     for base in [wire.clone(), last] {
         let trimmed = trim_suffixes(&base);
@@ -286,6 +369,9 @@ fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
         if hit.is_some() {
             return hit;
         }
+    }
+    if let Some(fam) = openai_family_key(id) {
+        return rows.iter().find(|p| p.key.eq_ignore_ascii_case(&fam));
     }
     None
 }
@@ -366,6 +452,7 @@ impl Profile {
             ttft_ms: None,
             intelligence: self.intelligence,
             tier: self.tier.clone(),
+            gone_since: self.gone_since.clone(),
         }
     }
 
@@ -410,6 +497,7 @@ impl Profile {
             reasoning,
             efforts,
             default_effort,
+            thinking_off,
             cutoff,
             trains,
             retains,
@@ -467,6 +555,7 @@ impl Profile {
             reasoning,
             efforts,
             default_effort,
+            thinking_off,
             cutoff,
             trains,
             retains,
@@ -576,6 +665,7 @@ mod tests {
         "reasoning",
         "efforts",
         "default_effort",
+        "thinking_off",
         "cutoff",
         "trains",
         "retains",
@@ -589,6 +679,40 @@ mod tests {
         "gone_since",
         "note",
     ];
+
+    #[test]
+    fn openrouter_openai_catalog_priors_enrich_discovered_models() {
+        use crate::model_registry::{card, search_scores, ModelMeta};
+
+        for key in [
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-5.4",
+            "openai/gpt-5.4-mini",
+            "openai/gpt-5.4-pro",
+            "openai/gpt-chat-latest",
+        ] {
+            let mut meta = ModelMeta {
+                id: format!("openrouter/{key}"),
+                ..ModelMeta::default()
+            };
+            card::fill(&mut meta, &[]);
+            assert!(meta.context_length.is_some(), "{key}");
+            assert_eq!(meta.tool_calling, Some(true), "{key}");
+            assert!(
+                meta.input_modalities
+                    .as_ref()
+                    .is_some_and(|modes| modes.iter().any(|m| m == "image")),
+                "{key}"
+            );
+            assert!(
+                search_scores::get(key).is_some_and(|row| row.estimate),
+                "{key}"
+            );
+            assert_eq!(meta.card.caps.search, search_scores::for_id(key), "{key}");
+        }
+    }
 
     #[test]
     fn the_bundled_file_parses_and_every_row_is_sound() {
@@ -631,17 +755,25 @@ mod tests {
             for v in [p.intelligence].into_iter().flatten() {
                 assert!(v <= 100, "{}", p.key);
             }
+            if p.gone_since.is_none() {
+                assert!(
+                    p.context.is_some_and(|n| n > 0),
+                    "{}: context required",
+                    p.key
+                );
+                assert!(
+                    p.input.as_ref().is_some_and(|modes| !modes.is_empty()),
+                    "{}: explicit input modalities required",
+                    p.key
+                );
+            }
             // Selection metadata is required: no sparse routing priors.
             assert!(
                 p.caps.is_some() && p.roles.as_ref().is_some_and(|r| !r.is_empty()),
                 "{}: caps and roles required",
                 p.key
             );
-            assert!(
-                p.intelligence.is_some(),
-                "{}: intelligence required",
-                p.key
-            );
+            assert!(p.intelligence.is_some(), "{}: intelligence required", p.key);
             assert!(
                 p.best_for.as_ref().is_some_and(|v| !v.is_empty()),
                 "{}: best_for required",
@@ -683,6 +815,31 @@ mod tests {
     }
 
     #[test]
+    fn claude_5_6_rows_carry_the_card_figures_and_the_api_guards() {
+        // (key, $/1M in, $/1M out, tier) from the Command Center card.
+        for (id, key, prompt, completion, tier) in [
+            ("anthropic/claude-opus-5-6", "claude-opus-5.6", 40_000, 200_000, "frontier"),
+            ("claude-sonnet-5-6", "claude-sonnet-5.6", 20_000, 100_000, "flagship"),
+        ] {
+            let p = get(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(p.key, key);
+            assert_eq!((p.prompt, p.completion), (Some(prompt), Some(completion)), "{id}");
+            assert_eq!(
+                (p.context, p.max_output, p.cutoff.as_deref()),
+                (Some(1_000_000), Some(128_000), Some("2026-10")),
+                "{id}"
+            );
+            assert_eq!(p.tier.as_deref(), Some(tier), "{id}");
+            // (a) thinking can't be turned off; (c) no strict schema
+            // match, pinned over a listing that claims one.
+            assert_eq!((p.thinking_off, p.structured), (Some(false), Some(false)), "{id}");
+            assert!(p.pins("structured"), "{id}");
+        }
+        assert_eq!(get("claude-opus-5-5").unwrap().thinking_off, None);
+        assert_eq!(get("claude-fable-5-2").unwrap().thinking_off, Some(false));
+    }
+
+    #[test]
     fn selection_metadata_reaches_the_model_card() {
         let card = get("claude-haiku-5.5").expect("haiku").card();
         assert!(card.best_for.iter().any(|t| t == "chat_quick"));
@@ -721,6 +878,27 @@ mod tests {
         assert_eq!(get("openrouter/openrouter/auto"), None);
         assert_eq!(get("anthropic/claude-sonnet-4"), None);
         assert_eq!(get("openrouter/other/claude-sonnet-5.5-distill"), None);
+    }
+
+    #[test]
+    fn chatgpt_openai_and_google_ids_hit_vendor_profile_keys() {
+        let key = |id: &str| get(id).map(|p| p.key).unwrap_or_default();
+        assert_eq!(key("openai/gpt-6.1-sol"), "openai/gpt-6.1-sol");
+        assert_eq!(key("chatgpt/gpt-6.1-sol"), "openai/gpt-6.1-sol");
+        assert_eq!(key("google/gemini-4-argon"), "google/gemini-4-argon");
+        assert_eq!(key("openai/gpt-6-luna"), "openai/gpt-6-luna");
+        assert_eq!(key("openai/gpt-6.1-terra"), "openai/gpt-6.1-terra");
+        assert_eq!(key("openai/gpt-6-astra"), "openai/gpt-6-astra");
+        assert_eq!(key("chatgpt/gpt-6-astra"), "openai/gpt-6-astra");
+        assert_eq!(key("openai/gpt-6.3-astra"), "openai/gpt-6.3-astra");
+        assert_eq!(key("chatgpt/gpt-6.3-astra"), "openai/gpt-6.3-astra");
+        assert_eq!(key("openai/gpt-6.2-sol"), "openai/gpt-6.2-sol");
+        // Family fallback uses the newest shipped row in that family.
+        assert_eq!(
+            openai_family_key("chatgpt/gpt-6-astra").as_deref(),
+            Some("openai/gpt-6.3-astra")
+        );
+        assert_eq!(get("chatgpt/not-a-real-model"), None);
     }
 
     #[test]

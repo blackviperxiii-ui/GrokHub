@@ -282,6 +282,50 @@ pub fn backups_root(config_dir: &Path) -> PathBuf {
     config_dir.join(BACKUPS_DIR)
 }
 
+/// Returns true only when `id` is a safe single backup folder name.
+pub fn valid_action_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false;
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Resolves `{config_dir}/backups/{action_id}` after rejecting traversal and
+/// symlink escapes outside the backups root.
+fn backup_dir(config_dir: &Path, action_id: &str) -> Result<PathBuf, String> {
+    if !valid_action_id(action_id) {
+        return Err(format!("invalid backup action_id `{action_id}`"));
+    }
+    let root = backups_root(config_dir);
+    let dir = root.join(action_id);
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked backup dir `{action_id}`"));
+        }
+    }
+    if root.exists() && dir.exists() {
+        let canon_root =
+            fs::canonicalize(&root).map_err(|e| format!("canonicalize backups root: {e}"))?;
+        let canon_dir =
+            fs::canonicalize(&dir).map_err(|e| format!("canonicalize backup dir: {e}"))?;
+        if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+            return Err(format!("backup dir escapes backups root: `{action_id}`"));
+        }
+        return Ok(canon_dir);
+    }
+    Ok(dir)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1488,10 +1532,18 @@ pub fn list_backups(config_dir: &Path) -> Vec<BackupManifest> {
     };
     let mut manifests = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path().join(MANIFEST_FILE);
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(dir) = backup_dir(config_dir, &name) else {
+            continue;
+        };
+        let path = dir.join(MANIFEST_FILE);
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(m) = serde_json::from_slice::<BackupManifest>(&bytes) {
-                manifests.push(m);
+                if m.action_id == name {
+                    manifests.push(m);
+                }
             }
         }
     }
@@ -1505,11 +1557,17 @@ pub fn list_backups(config_dir: &Path) -> Vec<BackupManifest> {
 
 /// Loads one manifest by `action_id`.
 pub fn load_backup(config_dir: &Path, action_id: &str) -> Result<BackupManifest, String> {
-    let path = backups_root(config_dir).join(action_id).join(MANIFEST_FILE);
+    let path = backup_dir(config_dir, action_id)?.join(MANIFEST_FILE);
     let bytes = fs::read(&path)
         .map_err(|e| format!("backup `{action_id}` not found ({}): {e}", path.display()))?;
-    serde_json::from_slice::<BackupManifest>(&bytes)
-        .map_err(|e| format!("corrupt backup manifest `{action_id}`: {e}"))
+    let manifest = serde_json::from_slice::<BackupManifest>(&bytes)
+        .map_err(|e| format!("corrupt backup manifest `{action_id}`: {e}"))?;
+    if manifest.action_id != action_id {
+        return Err(format!(
+            "backup manifest action_id mismatch for `{action_id}`"
+        ));
+    }
+    Ok(manifest)
 }
 
 /// Restores a backup on explicit user action ([`UndoAsk`]).
@@ -1550,8 +1608,7 @@ fn restore_manifest_registry(config_dir: &Path, manifest: &BackupManifest) -> Re
     let Some(reg) = &manifest.registry_backup else {
         return Ok(());
     };
-    let reg_path = backups_root(config_dir)
-        .join(&manifest.action_id)
+    let reg_path = backup_dir(config_dir, &manifest.action_id)?
         .join(PAYLOAD_DIR)
         .join(&reg.reg_rel);
     import_registry_key(reg, &reg_path)
@@ -1631,9 +1688,7 @@ fn restore_manifest_files(
     config_dir: &Path,
     manifest: &BackupManifest,
 ) -> Result<(usize, usize), String> {
-    let payload_root = backups_root(config_dir)
-        .join(&manifest.action_id)
-        .join(PAYLOAD_DIR);
+    let payload_root = backup_dir(config_dir, &manifest.action_id)?.join(PAYLOAD_DIR);
     let mut restored_paths = 0usize;
     let mut removed_created = 0usize;
 
@@ -1713,8 +1768,7 @@ fn restore_manifest_git(
         ));
     }
     if let Some(rel) = &git.patch_rel {
-        let patch_path = backups_root(config_dir)
-            .join(&manifest.action_id)
+        let patch_path = backup_dir(config_dir, &manifest.action_id)?
             .join(PAYLOAD_DIR)
             .join(rel);
         if patch_path.is_file() && fs::metadata(&patch_path).is_ok_and(|m| m.len() > 0) {
@@ -1770,7 +1824,7 @@ fn git_within(
 }
 
 fn mark_restored(config_dir: &Path, action_id: &str) -> Result<(), String> {
-    let dir = backups_root(config_dir).join(action_id);
+    let dir = backup_dir(config_dir, action_id)?;
     let mut manifest = load_backup(config_dir, action_id)?;
     manifest.restored_ms = Some(now_ms());
     write_manifest(&dir, &manifest)
@@ -2498,5 +2552,58 @@ SERVICE_NAME: Spooler
             );
             assert!(targets.is_empty(), "{cmd}: {targets:?}");
         }
+    }
+
+    #[test]
+    fn action_id_rejects_traversal_and_mismatch() {
+        assert!(valid_action_id("bak-123-456-1"));
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a b", "a.b"] {
+            assert!(!valid_action_id(bad), "expected reject for {bad:?}");
+        }
+        let cfg = std::env::temp_dir().join(format!(
+            "grokhub-backup-traversal-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&cfg);
+        let root = backups_root(&cfg);
+        let evil = root.join("bak-good-1");
+        fs::create_dir_all(&evil).unwrap();
+        let fake = BackupManifest {
+            action_id: "bak-other-2".into(),
+            created_ms: now_ms(),
+            class: "delete".into(),
+            strategy: BackupStrategy::FileSnapshot,
+            tool: "t".into(),
+            summary: "s".into(),
+            workspace: None,
+            target_key: "k".into(),
+            entries: Vec::new(),
+            git_backup: None,
+            registry_backup: None,
+            service_backup: None,
+            driver_backup: None,
+            restore_point: None,
+            command_meta: None,
+            total_bytes: 0,
+            verified: true,
+            restored_ms: None,
+        };
+        write_manifest(&evil, &fake).unwrap();
+
+        assert!(load_backup(&cfg, "../outside").is_err());
+        assert!(load_backup(&cfg, "bak-good-1").is_err());
+        assert!(list_backups(&cfg).is_empty());
+
+        #[cfg(unix)]
+        {
+            let outside = cfg.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let link = root.join("bak-link-3");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(load_backup(&cfg, "bak-link-3").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

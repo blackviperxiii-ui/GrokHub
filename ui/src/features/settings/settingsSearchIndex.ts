@@ -284,20 +284,28 @@ const RAW_ENTRIES: readonly RawEntry[] = [
 
   // Personality
   {
-    id: "personality-presets",
+    id: "personality-nyx",
     section: "personality",
-    label: "Personalities",
-    help: "How replies sound in chat. Tone only: warnings and facts stay plain in every personality.",
-    keywords: ["voice", "tone", "heat", "personality", "presets"],
-    targetText: "Personalities",
+    label: "How Nyx responds",
+    help: "Nyx is the single personality. Change how she responds in Personal.",
+    keywords: ["voice", "tone", "personality", "soul.md", "style"],
+    targetText: "How Nyx responds",
   },
   {
-    id: "personality-adults-dynamic",
+    id: "personality-growth",
     section: "personality",
-    label: "18+ / Dynamic chat",
-    help: "Age check and dynamic chat personality adjustments.",
-    keywords: ["adults", "18+", "dynamic chat", "explicit"],
-    targetText: "Age check",
+    label: "What Nyx Learned & Growth",
+    help: "Review the patterns Nyx has learned and correct them.",
+    keywords: ["learn", "growth", "style", "patterns"],
+    targetText: "What Nyx Learned & Growth",
+  },
+  {
+    id: "personality-adults-heat",
+    section: "personality",
+    label: "Adults-only and Heat",
+    help: "Age confirmation and the humor Heat dial. Nyx remains one personality.",
+    keywords: ["adults", "18+", "explicit", "heat", "humor"],
+    targetText: "Adults-only",
   },
 
   // Playbooks
@@ -496,6 +504,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.pulse,
   },
   {
+    id: "pulse-weather",
+    section: "pulse",
+    label: "Pulse Weather",
+    help: "Morning forecast and US weather alerts on Pulse.",
+    keywords: ["weather", "forecast", "alerts", "nws"],
+    targetText: "Pulse Weather",
+    requires: (c) => c.pulse,
+  },
+  {
     id: "pulse-auto-fixes",
     section: "pulse",
     label: "Fixes that run on their own",
@@ -549,7 +566,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     section: "aiModels",
     label: "AI providers & OpenRouter",
     help: "Add provider saves the key to your keyring. Manage providers, benched models, and routing.",
-    keywords: ["provider", "providers", "openrouter", "benched", "routing"],
+    keywords: ["provider", "providers", "openrouter", "chatgpt", "benched", "routing"],
     targetText: "Providers",
     requires: (c) => c.localAi,
   },

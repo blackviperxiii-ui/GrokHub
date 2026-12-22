@@ -52,30 +52,43 @@ export function useChatProject(conversationId: string, busy: boolean, enabled = 
   });
   const [failed, setFailed] = useState({ chat: "", error: "" });
   const [reads, setReads] = useState(0);
+  const seqRef = useRef(0);
+  const activeChatRef = useRef(conversationId);
+  useEffect(() => {
+    activeChatRef.current = conversationId;
+  }, [conversationId]);
   useEffect(() => {
     if (busy || !enabled) return;
-    let cancelled = false;
-    chatProjectGet(conversationId).then(
+    const seq = ++seqRef.current;
+    const chat = conversationId;
+    chatProjectGet(chat).then(
       (project) => {
-        if (!cancelled) setHeld({ chat: conversationId, project, readFailed: false });
+        if (seqRef.current === seq && activeChatRef.current === chat) {
+          setHeld({ chat, project, readFailed: false });
+        }
       },
       () => {
-        if (!cancelled) setHeld({ chat: conversationId, project: null, readFailed: true });
+        if (seqRef.current === seq && activeChatRef.current === chat) {
+          setHeld({ chat, project: null, readFailed: true });
+        }
       },
     );
-    return () => {
-      cancelled = true;
-    };
   }, [conversationId, busy, enabled, reads]);
   const run = (job: Promise<ChatProject | null | void>, keep: boolean) => {
     const chat = conversationId;
+    const seq = ++seqRef.current;
     setFailed({ chat: "", error: "" });
     job.then(
       (p) => {
+        if (seqRef.current !== seq || activeChatRef.current !== chat) return;
         if (p) setHeld({ chat, project: p, readFailed: false });
         else if (!keep) setHeld({ chat, project: null, readFailed: false });
       },
-      (err) => setFailed({ chat, error: errorText(err) }),
+      (err) => {
+        if (seqRef.current === seq && activeChatRef.current === chat) {
+          setFailed({ chat, error: errorText(err) });
+        }
+      },
     );
   };
   const mine = enabled && held.chat === conversationId;
@@ -222,7 +235,15 @@ export function ProjectChip({ state, busy }: { state: ChatProjectState; busy: bo
         </button>
       )}
       {open && (
-        <Menu ref={menuRef} className="card chat-project-menu" aria-label="Attach a project">
+        <Menu
+          ref={menuRef}
+          className="card chat-project-menu"
+          aria-label="Attach a project"
+          onClose={() => {
+            close();
+            toggleRef.current?.focus();
+          }}
+        >
           {recent.state === "ok" &&
             recent.rows.map((row) => (
               <MenuItem key={row.id} className="quiet" onClick={() => choose(row.path)}>

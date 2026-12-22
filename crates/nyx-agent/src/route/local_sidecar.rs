@@ -71,6 +71,8 @@ pub struct Sidecar {
     // An independent handle to this launch's log, never a newer server's.
     launch_log: Option<LaunchLog>,
     loaded_backend: Mutex<Option<Backend>>,
+    failed_chat_allocation: AtomicBool,
+    bench_engine: Option<super::local_bench::ManagedBenchEngine>,
     restarts: AtomicU64,
     /// Unix seconds of the last successful use (idle unload).
     last_used_secs: AtomicU64,
@@ -492,7 +494,11 @@ impl Sidecar {
     }
 
     fn backend_from_log(&self) -> Option<Backend> {
-        loaded_backend(&self.log_text(), self.routed)
+        let log = self.log_text();
+        if self.routed && chat_allocation_failed(&log, true) {
+            return None;
+        }
+        loaded_backend(&log, self.routed)
     }
 
     fn verify_backend(&self) -> Option<Backend> {
@@ -507,7 +513,7 @@ impl Sidecar {
             if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
                 autoconfig::note_started_loaded(l, b);
                 if let (Some(tag), Some(dir)) = (
-                    autoconfig::observed_tune_tag(l, &self.model, b),
+                    autoconfig::observed_tune_tag(l, b, self.routed),
                     autoconfig::tune_dir(),
                 ) {
                     let headroom = (b != Backend::Cpu)
@@ -776,15 +782,13 @@ fn select_launch_args(
     // A vision projector rides in the launch (`launch.projector`), planned
     // and counted for a picture turn: it is never picked up from the folder,
     // where another model's projector may sit.
-    let models_dir = model
-        .parent()
-        .and_then(Path::parent)
-        .or_else(|| model.parent());
+    let models_dir = super::local_preset::models_dir_for(model);
     let mut preset =
         super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
     let use_router = router_ok
         && !bare_cpu
         && super::local_preset::supports_router_mode(help)
+        && launch.is_none_or(super::local_preset::can_preserve_placement)
         && preset.models.len() > 1;
     if use_router {
         preset.configure_coload(launch, autoconfig::free_now(), help);
@@ -1078,11 +1082,46 @@ pub(crate) fn confirm_loaded_backend(token: &str) -> Option<Backend> {
     side.verify_backend()
 }
 
+/// A managed parent can be healthy before it first loads its chat child.
+/// A definitive allocation failure from that child retires the trial even
+/// when the failure happened during the first serving request rather than
+/// parent startup. A later safe-boundary restart reuses the prior profile.
+pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
+    let Ok(slot) = global_slot().lock() else {
+        return;
+    };
+    let Some(side) = slot.as_ref().filter(|s| s.routed && s.token == token) else {
+        return;
+    };
+    let Some(tag) = side.launch.as_ref().and_then(|l| l.run.tune.as_deref()).filter(|t| t.routed) else {
+        return;
+    };
+    if !chat_allocation_failed(&side.log_text(), true) {
+        return;
+    }
+    if let Some(dir) = autoconfig::tune_dir()
+        && super::local_tune::failed_allocation(&dir, tag)
+    {
+        side.failed_chat_allocation.store(true, Ordering::SeqCst);
+        super::local_tune::clear_for(token);
+        drop(slot);
+        local_gov::request_restart();
+    }
+}
+
 /// Reads already-confirmed attribution without causing a hardware/log probe.
 pub(crate) fn active_loaded_backend() -> Option<Backend> {
     let s = global_slot().try_lock().ok()?;
     let side = s.as_ref()?;
     *side.loaded_backend.lock().ok()?
+}
+
+/// Verified build/backend snapshot for the current process, with no probe.
+pub(crate) fn active_bench_engine() -> Option<(super::local_bench::ManagedBenchEngine, Backend)> {
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref().filter(|side| side.alive())?;
+    let backend = (*side.loaded_backend.lock().ok()?)?;
+    Some((side.bench_engine.clone()?, backend))
 }
 
 /// Why the engine died while loading, from its log and exit, in words a
@@ -1277,6 +1316,35 @@ pub(crate) fn set_test_start_hook(hook: TestStartHook) -> TestStartGuard {
     TestStartGuard
 }
 
+/// For preset mode, an embedding child may fail independently. Only the
+/// latest chat child's own log can reject its tuning arm.
+fn chat_allocation_failed(log: &str, routed: bool) -> bool {
+    if !routed {
+        return autoconfig::oom_in_log(log);
+    }
+    let mut chat_port = None;
+    let mut failed = false;
+    for line in log.lines() {
+        if let Some(port) = line
+            .split("spawning server instance with name=chat on port ")
+            .nth(1)
+            .and_then(|p| p.split_whitespace().next())
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            chat_port = Some(port.to_string());
+            failed = false;
+        } else if chat_port.as_deref().is_some_and(|port| {
+            line.split('[')
+                .skip(1)
+                .any(|entry| entry.split_once(']').is_some_and(|(p, _)| p.trim() == port))
+        }) && autoconfig::oom_in_log(line)
+        {
+            failed = true;
+        }
+    }
+    failed
+}
+
 /// [`start`] with the launch already planned (a warm relaunch plans it as a
 /// fresh start would, while the old server still holds its memory).
 fn start_planned(
@@ -1333,9 +1401,17 @@ fn start_planned(
     let mut blame = ProjectorBlame::default();
     // Router mode is tried first; a start it stops runs as one model.
     let mut router_ok = true;
+    let mut retry = false;
     loop {
+        // A fallback may change the engine mode, the drafter, memory layout
+        // or placement. It is a safety recovery, not a trial of the arm.
+        if retry && let Some(l) = launch.as_mut() {
+            l.run.tune = None;
+        }
+        retry = true;
         let port = free_loopback_port()?;
         let token = random_token();
+        let bench_engine = super::local_bench::ManagedBenchEngine::capture(&paths.binary);
         let (child, routed, embedding_model, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
@@ -1357,6 +1433,8 @@ fn start_planned(
             routed,
             launch_log,
             loaded_backend: Mutex::new(None),
+            failed_chat_allocation: AtomicBool::new(false),
+            bench_engine,
             restarts: AtomicU64::new(0),
             last_used_secs: AtomicU64::new(unix_secs()),
             idle_unload_secs: idle,
@@ -1418,7 +1496,12 @@ fn start_planned(
                 if blame.ran() {
                     super::local_vision::note_refused(&paths.binary, &paths.model);
                 }
-                if let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref()) {
+                // A healthy router parent alone says nothing about
+                // whether its lazily loaded chat child fits, either as the
+                // original plan or as a safety fallback.
+                if !routed
+                    && let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref())
+                {
                     if attempt > 0 || gpu_err.is_some() {
                         let tuned = autoconfig::Tuned {
                             ngl: l.ngl,
@@ -1440,6 +1523,13 @@ fn start_planned(
         let status = side.exit_status();
         side.stop();
         let log = side.log_text();
+        if chat_allocation_failed(&log, routed)
+            && let Some(tag) = launch.as_ref().and_then(|l| l.run.tune.as_deref())
+            && tag.routed == routed
+            && let Some(dir) = autoconfig::tune_dir()
+        {
+            super::local_tune::failed_allocation(&dir, tag);
+        }
         // Say why it died, from its log and exit, not only that it did.
         let err = match death_reason(&log, status).filter(|_| err == DIED) {
             Some(why) => format!("{DIED}: {why}"),
@@ -2433,6 +2523,9 @@ fn load_for(
     requested_model: Option<&str>,
     allow_loaded_reuse: bool,
 ) -> Result<(Busy, bool), String> {
+    if matches!(want, Want::Request) {
+        super::local_prewarm::cancel();
+    }
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
@@ -2467,6 +2560,9 @@ fn load_for(
         }
         if local_gov::restart_due() && in_flight() == 0 {
             restart_locked(&mut slot, false);
+        }
+        if slot.as_ref().is_some_and(|s| s.failed_chat_allocation.load(Ordering::SeqCst)) {
+            return Err("The on-device model ran out of memory and is waiting for a safe restart.".into());
         }
         // A dead sidecar starts again as it was (the crash breaker counts it).
         let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
@@ -2687,6 +2783,7 @@ fn load_for(
                     side.model.clone(),
                     side.routed,
                     side.verify_backend(),
+                    side.bench_engine.clone(),
                 );
                 set_last_error(None);
                 note_chat_request(want);
@@ -3005,17 +3102,23 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
     if RELAUNCHING.load(Ordering::SeqCst) {
         return;
     }
-    // A launch that carries its projector keeps it while it still fits.
-    let next = side
-        .sees_pictures()
-        .then(|| autoconfig::replan_vision_for(&side.binary, &side.model))
-        .flatten()
-        .or_else(|| autoconfig::replan_for(&side.binary, &side.model));
-    let kind = relaunch_kind(
-        side.launch.as_ref(),
-        next.as_ref().map(|(l, _, _)| l),
-        |n| autoconfig::warm_fits(&side.model, n),
-    );
+    let kind = if side.failed_chat_allocation.load(Ordering::SeqCst) {
+        // Never keep or warm-overlap a router already known to fail this
+        // placement. The cold path waits for all current requests to finish.
+        Relaunch::Cold
+    } else {
+        // A launch that carries its projector keeps it while it still fits.
+        let next = side
+            .sees_pictures()
+            .then(|| autoconfig::replan_vision_for(&side.binary, &side.model))
+            .flatten()
+            .or_else(|| autoconfig::replan_for(&side.binary, &side.model));
+        relaunch_kind(
+            side.launch.as_ref(),
+            next.as_ref().map(|(l, _, _)| l),
+            |n| autoconfig::warm_fits(&side.model, n),
+        )
+    };
     match kind {
         Relaunch::Skip => {
             local_gov::clear_restart();
@@ -3722,17 +3825,19 @@ const PREWARM_LOOK_SECS: u64 = 60;
 /// usual chat time (see `local_habit`) it looks at them all again, unless a
 /// game is running.
 pub fn tick_prewarm(config_dir: &Path) {
-    if super::gaming::is_active() {
+    let admission = super::local_prewarm::admission_epoch();
+    if !super::local_prewarm::allowed(
+        super::local::switched_on(),
+        quiet_hours(),
+        in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
+        super::gaming::is_active(),
+        local_gov::level(),
+    ) {
         super::local_prewarm::cancel();
         return;
     }
     let now = unix_secs();
-    if !super::local::switched_on()
-        || quiet_hours()
-        || super::local_prewarm::busy()
-        || local_gov::paused()
-        || super::local_resident::held()
-        || STARTING.load(Ordering::SeqCst)
+    if super::local_prewarm::busy()
         || now.saturating_sub(LAST_PREWARM_LOOK.load(Ordering::SeqCst)) < PREWARM_LOOK_SECS
     {
         return;
@@ -3784,7 +3889,13 @@ pub fn tick_prewarm(config_dir: &Path) {
         files.extend(drafter);
     }
     let habit = !gaming && super::local_habit::tick(now);
-    if super::local_prewarm::start(files, gaming, habit) && habit {
+    if super::local_prewarm::allowed(
+        super::local::switched_on(),
+        quiet_hours(),
+        in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
+        super::gaming::is_active(),
+        local_gov::level(),
+    ) && super::local_prewarm::start(files, gaming, habit, admission) && habit {
         let why = Some("a usual chat time is near");
         health::log_to(config_dir, "habit_warm", why, None);
     }
@@ -4295,6 +4406,39 @@ pub fn tick_idle_unload() {
             health::log("stop", Some("idle"));
         }
     }
+}
+
+/// A bounded helper may borrow an already-warm chat child. The lease is
+/// acquired under the slot lock so a normal unload cannot race its request.
+pub(crate) fn try_hybrid_background(
+    admits: impl FnOnce(&Arc<AtomicUsize>) -> bool,
+) -> Option<Busy> {
+    let ready = || {
+        super::local::toggle_on()
+            && !quiet_hours()
+            && !code_holds_sidecar()
+            && !super::gaming::is_active()
+            && matches!(
+                local_gov::level(),
+                nyx_core::local_governor::Level::Normal | nyx_core::local_governor::Level::RampUp
+            )
+            && !STARTING.load(Ordering::SeqCst)
+            && !STOP_PENDING.load(Ordering::SeqCst)
+            && in_flight() == 0
+    };
+    if !ready() {
+        return None;
+    }
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref()?;
+    // A live router parent does not prove its chat child is resident;
+    // an optional summary must not cause a child load or eviction.
+    (ready()
+        && !side.routed
+        && side.alive()
+        && !idle_would_unload(side)
+        && admits(&side.in_flight))
+    .then(|| side.busy())
 }
 
 /// A warm server nothing is using, for a one-word side question: its URL,

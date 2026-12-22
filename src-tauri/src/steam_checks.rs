@@ -55,15 +55,28 @@ pub fn open_steam_id(dir: &Path) -> Option<u64> {
         .ok()
 }
 
+static ID_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn seal_steam_id(dir: &Path, id: u64) -> Result<(), String> {
     let sealed = LearnedVault::new(dir).seal(sw::ID_AAD, &id.to_string())?;
     let path = dir.join(sw::ID_FILE);
-    let tmp = dir.join(format!("{}.shell-{}.tmp", sw::ID_FILE, std::process::id()));
-    std::fs::write(&tmp, sealed.as_bytes()).map_err(|e| e.to_string())?;
+    let seq = ID_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{}.shell-{}-{seq}.tmp",
+        sw::ID_FILE,
+        std::process::id()
+    ));
+    std::fs::write(&tmp, sealed.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
-    })
+    })?;
+    ID_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// One keyless GET through the Pulse fetcher (public pages only).
@@ -136,8 +149,12 @@ fn wishlist(
     let Some(id) = open_steam_id(dir) else {
         return;
     };
+    let id_gen = ID_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let allowed = sw::alerts_allowed(bias(dir, sw::SOURCE_NAME));
     let run = sw::run_check(list, id, allowed, now, get);
+    if ID_GEN.load(std::sync::atomic::Ordering::SeqCst) != id_gen {
+        return;
+    }
     if let (Some(_), Ok(mut t)) = (&run.error, WISH_FAILED_MS.lock()) {
         *t = now;
     }
@@ -188,12 +205,16 @@ fn achievements(
     let Some(id) = open_steam_id(dir) else {
         return;
     };
+    let id_gen = ID_GEN.load(std::sync::atomic::Ordering::SeqCst);
     // Counted as a check either way; a failure shortens the wait.
     tracker.last_check_ms = now;
     let _ = sa::save(dir, &tracker);
     let root = nyx_core::steam::detect_root();
     let games = sa::games_to_check(dir, root.as_deref());
     let run = sa::run_check(&games, id, get);
+    if ID_GEN.load(std::sync::atomic::Ordering::SeqCst) != id_gen {
+        return;
+    }
     set_note("achievements", finish_achievements(dir, run, now, post));
 }
 

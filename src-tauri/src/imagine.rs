@@ -246,7 +246,10 @@ fn read_wall(config_dir: &Path) -> Result<ImagineWall, String> {
     if raw.trim().is_empty() {
         return Ok(ImagineWall::default());
     }
-    serde_json::from_str(&raw).map_err(|e| format!("{WALL_FILE}: {e}"))
+    let mut wall: ImagineWall =
+        serde_json::from_str(&raw).map_err(|e| format!("{WALL_FILE}: {e}"))?;
+    nyx_core::wall_mark_legacy_saved(&mut wall.gifs);
+    Ok(wall)
 }
 
 fn write_wall(config_dir: &Path, wall: &ImagineWall) -> Result<(), String> {
@@ -263,10 +266,21 @@ fn served_name(config_dir: &Path, path: &str) -> Option<String> {
     let path = Path::new(path.trim());
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?.to_string();
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_path = path.canonicalize().ok()?;
     let inside = [wall_dir(config_dir), media_dir(config_dir)]
         .iter()
-        .any(|dir| same_dir(parent, dir));
-    (inside && path.is_file()).then_some(name)
+        .any(|dir| {
+            same_dir(parent, dir)
+                && dir
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|canon_dir| canon_path.parent() == Some(canon_dir.as_path()))
+        });
+    inside.then_some(name)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -494,15 +508,36 @@ fn keep(config_dir: &Path, mut wall: ImagineWall, now_ms: u64) -> Result<(), Str
     wall.gifs = kept;
     wall.last_ms = now_ms;
     write_wall(config_dir, &wall)?;
-    for old in evicted {
-        for file in [&old.path_a, &old.path_b] {
-            let file = Path::new(file);
-            if file.parent().is_some_and(|p| same_dir(p, &wdir)) {
-                let _ = std::fs::remove_file(file);
-            }
-        }
+    for old in &evicted {
+        drop_wall_copies(&wdir, old);
     }
     Ok(())
+}
+
+/// Deletes a row's files that sit in the wall folder. A file elsewhere (the
+/// original in `media/` or a chat) is never touched.
+fn drop_wall_copies(wdir: &Path, gif: &WallGif) {
+    for file in [&gif.path_a, &gif.path_b] {
+        let file = Path::new(file);
+        if file.parent().is_some_and(|p| same_dir(p, wdir)) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Library → Creations: takes one row off with its wall copy. The original
+/// stays where it was made. Removing a row that is already gone is a no-op.
+pub fn remove_creation(config_dir: &Path, id: &str) -> Result<Page, String> {
+    {
+        let _store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wall = read_wall(config_dir)?;
+        if let Some(at) = wall.gifs.iter().position(|g| g.id == id) {
+            let gone = wall.gifs.remove(at);
+            write_wall(config_dir, &wall)?;
+            drop_wall_copies(&wall_dir(config_dir), &gone);
+        }
+    }
+    load(config_dir, ready())
 }
 
 /// The living wall's last paint (or Make) and the titles on it now.
@@ -591,6 +626,7 @@ pub fn paint_cover(
         path_a,
         path_b,
         tall: seed.tall,
+        saved: false,
     })
 }
 
@@ -642,8 +678,16 @@ fn resolve_image_file(
     .ok_or(NOT_OURS)?;
     let path = [wall_dir(config_dir), media_dir(config_dir)]
         .into_iter()
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+        .find_map(|dir| {
+            let candidate = dir.join(name);
+            let meta = std::fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let canon_dir = dir.canonicalize().ok()?;
+            let canon_file = candidate.canonicalize().ok()?;
+            (canon_file.parent() == Some(canon_dir.as_path())).then_some(canon_file)
+        })
         .ok_or_else(|| "That file is gone.".to_string())?;
     Ok((path, mime))
 }
@@ -671,11 +715,15 @@ fn encode_data_url(mime: &str, bytes: &[u8]) -> String {
 
 /// `path` as a data URL, up to the media file cap.
 fn data_url(path: &Path, mime: &str) -> Result<String, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > nyx_core::MEDIA_FILE_CAP {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|_| "That file is gone.".to_string())?;
+    let mut bytes = Vec::new();
+    file.take(nyx_core::MEDIA_FILE_CAP.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "That file is gone.".to_string())?;
+    if bytes.len() as u64 > nyx_core::MEDIA_FILE_CAP {
         return Err("That file is too big to show.".into());
     }
-    let bytes = std::fs::read(path).map_err(|_| "That file is gone.".to_string())?;
     Ok(encode_data_url(mime, &bytes))
 }
 
@@ -1352,35 +1400,70 @@ mod tests {
         assert_eq!(files(&wall_dir(&d.config)), 0);
     }
 
+    fn wall_cover(wdir: &Path, i: u64) -> WallGif {
+        let file = wdir.join(format!("c{i}_a.png"));
+        std::fs::write(&file, png()).unwrap();
+        let path = file.display().to_string();
+        let seed = &nyx_core::WALL_SEEDS[i as usize % nyx_core::WALL_SEEDS.len()];
+        WallGif {
+            id: format!("c{i}"),
+            title: seed.title.into(),
+            prompt: seed.prompt.into(),
+            created_ms: i + 1,
+            path_a: path.clone(),
+            path_b: path,
+            tall: false,
+            saved: false,
+        }
+    }
+
     #[test]
-    fn a_full_wall_drops_the_oldest_wall_copy_only() {
+    fn a_saved_creation_outlives_the_cover_rotation_until_removed() {
         let d = dirs("evict");
         let wdir = wall_dir(&d.config);
         std::fs::create_dir_all(&wdir).unwrap();
         let mut wall = ImagineWall::default();
         for i in 0..nyx_core::WALL_GIF_MAX as u64 {
-            let file = wdir.join(format!("gen-{i}_a.png"));
-            std::fs::write(&file, png()).unwrap();
-            let path = file.display().to_string();
-            wall.gifs.push(WallGif {
-                id: format!("gen-{i}"),
-                title: "old".into(),
-                prompt: "old".into(),
-                created_ms: i + 1,
-                path_a: path.clone(),
-                path_b: path,
-                tall: false,
-            });
+            wall.gifs.push(wall_cover(&wdir, i));
         }
         write_wall(&d.config, &wall).unwrap();
+
+        // A Make on a full wall pushes no cover out.
         let api = FakeImagine::default();
         generate(&d.config, &req("new", 1, Kind::Image), &api, &|| false, NOW).unwrap();
         let wall = read_wall(&d.config).unwrap();
-        assert_eq!(wall.gifs.len(), 20);
-        assert_eq!(wall.gifs[0].id, "gen-1");
-        assert!(!wdir.join("gen-0_a.png").exists());
-        assert!(wdir.join("gen-1_a.png").exists());
+        assert_eq!(wall.gifs.len(), 21);
+        let mine = wall.gifs.iter().find(|g| g.saved).unwrap().clone();
+        assert_eq!(mine.title, "new");
+        assert!(wdir.join("c0_a.png").exists());
+
+        // Five more covers: the five oldest covers leave, the Make stays.
+        for i in 0..5u64 {
+            let mut gif = wall_cover(&wdir, 100 + i);
+            gif.created_ms = NOW + 1 + i;
+            pin_cover(&d.config, gif, NOW + 1 + i).unwrap();
+        }
+        let wall = read_wall(&d.config).unwrap();
+        assert_eq!(wall.gifs.len(), 21);
+        assert_eq!(wall.gifs.iter().filter(|g| !g.saved).count(), 20);
+        assert!(wall.gifs.iter().any(|g| g.id == mine.id));
+        assert!(Path::new(&mine.path_a).exists());
+        assert!(!wdir.join("c4_a.png").exists());
+        assert!(wdir.join("c5_a.png").exists());
+        let page = load(&d.config, true).unwrap();
+        assert!(page.tiles.iter().any(|t| t.id == mine.id));
+
+        // The user can still take it off: its wall copy goes, the original stays.
+        let page = remove_creation(&d.config, &mine.id).unwrap();
+        assert!(page.tiles.iter().all(|t| t.id != mine.id));
+        assert_eq!(page.tiles.len(), 20);
+        assert!(!Path::new(&mine.path_a).exists());
         assert_eq!(files(&media_dir(&d.config)), 1);
+        // Again: nothing left to take, nothing breaks.
+        assert_eq!(
+            remove_creation(&d.config, &mine.id).unwrap().tiles.len(),
+            20
+        );
     }
 
     #[test]
@@ -1882,5 +1965,20 @@ mod tests {
                 .unwrap_err(),
             "Not a picture this app made."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_refused() {
+        let d = dirs("sym-escape");
+        let outside = d.config.join("outside.png");
+        std::fs::write(&outside, png()).unwrap();
+        let wall = wall_dir(&d.config);
+        std::fs::create_dir_all(&wall).unwrap();
+        let link = wall.join("evil.png");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(served_name(&d.config, &link.display().to_string()).is_none());
+        assert!(image(&d.config, "evil.png").is_err());
     }
 }

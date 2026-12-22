@@ -59,6 +59,8 @@ pub enum CandidateSource {
     UserModel,
     /// A goal on Objectives left for a few days.
     Objectives,
+    /// Chat anticipation: open loops and repeated workflow pairs.
+    Anticipation,
 }
 
 impl CandidateSource {

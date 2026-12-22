@@ -86,152 +86,6 @@ pub(crate) fn names_a_tool(command: &str) -> Option<String> {
     ))
 }
 
-/// Each program a command runs, as its name (lowercase, no folder or
-/// `.exe`) and the words after it: every simple command, `bash -c '…'`
-/// scripts opened up, and the program behind a launcher. `sudo -u user git`,
-/// `timeout -s KILL 5 git`, `env -i git`, `nice git`, `xargs git`,
-/// `find . -exec git … ;` and `eval 'git …'` all name `git` too. Leading
-/// `NAME=value` words and shell keywords (`do`, `then`, a subshell's `(`) are
-/// skipped.
-pub(crate) fn program_heads(command: &str) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
-    for cmd in simple_commands(command) {
-        resolve_heads(&cmd.words, 0, &mut out);
-    }
-    out
-}
-
-/// Words a shell puts in front of a command without being it.
-const COMMAND_PREFIXES: [&str; 12] = [
-    "if", "then", "else", "elif", "do", "while", "until", "!", "(", "{", "builtin", "command",
-];
-
-/// Launchers and the options of theirs that take a value in the next word.
-const LAUNCHERS: [(&str, &[&str]); 14] = [
-    (
-        "sudo",
-        &[
-            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
-        ],
-    ),
-    ("doas", &["-u", "-C"]),
-    ("env", &["-u", "-C", "--unset", "--chdir"]),
-    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
-    ("nice", &["-n", "--adjustment"]),
-    ("ionice", &["-c", "-n", "-p", "-P", "-u"]),
-    ("nohup", &[]),
-    ("time", &["-f", "-o", "--format", "--output"]),
-    ("exec", &["-a"]),
-    ("setsid", &[]),
-    ("stdbuf", &["-i", "-o", "-e"]),
-    (
-        "xargs",
-        &["-I", "-i", "-n", "-P", "-d", "-L", "-s", "-E", "-a", "-l"],
-    ),
-    ("watch", &["-n", "-d"]),
-    ("chronic", &[]),
-];
-
-fn resolve_heads(words: &[String], depth: u8, out: &mut Vec<(String, Vec<String>)>) {
-    let mut i = 0;
-    while let Some(word) = words.get(i) {
-        let bare = word.trim_start_matches(['(', '{']);
-        if is_assignment(word) || COMMAND_PREFIXES.contains(&bare) || bare.is_empty() {
-            i += 1;
-            continue;
-        }
-        let name = program_name(bare);
-        let rest = &words[i + 1..];
-        if depth >= 4 {
-            out.push((name, rest.to_vec()));
-            return;
-        }
-        match name.as_str() {
-            "eval" | "invoke-expression" | "iex" => {
-                for cmd in simple_commands(&rest.join(" ")) {
-                    resolve_heads(&cmd.words, depth + 1, out);
-                }
-                out.push((name, rest.to_vec()));
-                return;
-            }
-            "find" => {
-                let mut k = 0;
-                while let Some(flag) = rest.get(k) {
-                    k += 1;
-                    if matches!(flag.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                        let end = rest[k..]
-                            .iter()
-                            .position(|w| matches!(w.as_str(), ";" | "+"))
-                            .map_or(rest.len(), |p| k + p);
-                        resolve_heads(&rest[k..end], depth + 1, out);
-                        k = end;
-                    }
-                }
-                out.push((name, rest.to_vec()));
-                return;
-            }
-            _ if is_shell(&name) => {
-                for script in shell_run(rest).scripts {
-                    for cmd in simple_commands(script) {
-                        resolve_heads(&cmd.words, depth + 1, out);
-                    }
-                }
-                out.push((name, rest.to_vec()));
-                return;
-            }
-            _ => {}
-        }
-        let Some((_, valued)) = LAUNCHERS.iter().find(|(l, _)| *l == name) else {
-            out.push((name, rest.to_vec()));
-            return;
-        };
-        i += 1;
-        let mut positional_left = usize::from(name == "timeout");
-        while let Some(arg) = words.get(i) {
-            if arg == "--" {
-                i += 1;
-                break;
-            }
-            if name == "env" {
-                if let Some((payload, next)) = env_split_string(words, i) {
-                    // `env -S 'git status'` runs the words of its payload.
-                    let mut opened = vec![name.clone()];
-                    for cmd in split_commands(payload) {
-                        opened.extend(cmd.words);
-                    }
-                    opened.extend_from_slice(&words[next.min(words.len())..]);
-                    resolve_heads(&opened, depth + 1, out);
-                    return;
-                }
-            }
-            if arg.starts_with('-') && arg.len() > 1 {
-                i += 1 + usize::from(valued.contains(&arg.as_str()));
-            } else if is_assignment(arg) && name == "env" {
-                i += 1;
-            } else if positional_left > 0
-                || (arg.chars().all(|c| c.is_ascii_digit()) && name != "xargs")
-            {
-                positional_left = positional_left.saturating_sub(1);
-                i += 1;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-/// `env`'s `-S` / `--split-string` payload at `words[i]`, and the index of
-/// the word after it.
-fn env_split_string(words: &[String], i: usize) -> Option<(&str, usize)> {
-    let arg = words.get(i)?;
-    if arg == "-S" || arg == "--split-string" {
-        return words.get(i + 1).map(|p| (p.as_str(), i + 2));
-    }
-    arg.strip_prefix("--split-string=")
-        .or_else(|| arg.strip_prefix("-S").filter(|p| !p.is_empty()))
-        .map(|p| (p, i + 1))
-}
-
 /// A program word as its lowercase name without folder or `.exe`/`.cmd`/`.bat`.
 fn program_name(word: &str) -> String {
     let leaf = word
@@ -288,28 +142,23 @@ const SHELLS: [&str; 12] = [
     "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "yash", "posh",
 ];
 
-/// True when `name` (as [`program_heads`] gives it) is a POSIX-style shell.
-pub(crate) fn is_shell(name: &str) -> bool {
+/// True when `name` is a POSIX-style shell.
+fn is_shell(name: &str) -> bool {
     SHELLS.contains(&name)
 }
 
 /// What a shell runs, read from the words after its name.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ShellRun<'a> {
+struct ShellRun<'a> {
     /// Scripts given on the line: `-c '…'` (after any other flags, as in
     /// `bash -e -c`), fish's `-C` / `--init-command`, and a `<<<` here-string.
     pub scripts: Vec<&'a str>,
-    /// The shell reads its commands from a pipe (`… | bash`, `bash -s`):
-    /// no `-c`, no script file and no input redirect.
-    pub stdin: bool,
 }
 
 /// [`ShellRun`] for a shell given `args`.
-pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
+fn shell_run(args: &[String]) -> ShellRun<'_> {
     let mut run = ShellRun::default();
     let mut command = false;
-    let mut from_s = false;
-    let mut redirected = false;
     let mut positional: Option<&str> = None;
     let mut options = true;
     let mut i = 0;
@@ -325,9 +174,6 @@ pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
             };
             if arg.starts_with("<<<") {
                 run.scripts.extend(operand);
-            }
-            if arg.starts_with('<') {
-                redirected = true;
             }
             continue;
         }
@@ -357,7 +203,6 @@ pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
         if !flags.is_empty() && flags.chars().all(|c| c.is_ascii_alphabetic()) {
             if arg.starts_with('-') {
                 command |= flags.contains('c');
-                from_s |= flags.contains('s');
             }
             // fish's `-C` takes a script; bash's (noclobber) takes nothing.
             let fish_init = args.get(i).filter(|v| !v.starts_with('-'));
@@ -375,8 +220,6 @@ pub(crate) fn shell_run(args: &[String]) -> ShellRun<'_> {
     }
     if command {
         run.scripts.extend(positional);
-    } else {
-        run.stdin = from_s || (positional.is_none() && !redirected);
     }
     run
 }
@@ -387,14 +230,6 @@ fn simple_commands(command: &str) -> Vec<SimpleCommand> {
     let mut out = Vec::new();
     open_scripts(command, 0, &mut out);
     out
-}
-
-/// Every word of every simple command in `command`, quotes taken off.
-pub(crate) fn line_words(command: &str) -> Vec<String> {
-    simple_commands(command)
-        .into_iter()
-        .flat_map(|cmd| cmd.words)
-        .collect()
 }
 
 fn open_scripts(command: &str, depth: u8, out: &mut Vec<SimpleCommand>) {
@@ -725,13 +560,10 @@ fn shell_error_kind(status: &str, body: &str) -> Option<(super::ToolErrorKind, &
                 "CommandNotFoundException",
                 "ParserError",
             ];
-            SIGNS
-                .iter()
-                .any(|sign| body.contains(sign))
-                .then_some((
-                    ToolErrorKind::NotFound,
-                    "Install the command or fix its path.",
-                ))
+            SIGNS.iter().any(|sign| body.contains(sign)).then_some((
+                ToolErrorKind::NotFound,
+                "Install the command or fix its path.",
+            ))
         }
     }
 }
@@ -1587,14 +1419,6 @@ mod tests {
                 "{typed}: {why}"
             );
         }
-        assert_eq!(
-            super::program_heads("bash.exe -c \"git status\""),
-            vec![("git".to_string(), vec!["status".to_string()])]
-        );
-        assert_eq!(
-            super::program_heads(r#"C:/Git/bin/BASH.EXE -c "cargo test""#),
-            vec![("cargo".to_string(), vec!["test".to_string()])]
-        );
         // A real program whose name only contains a tool's name still runs.
         for real in [
             "./web_search.sh best ssd",
@@ -2337,9 +2161,9 @@ mod win {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
     use super::{finish, CapBuf, POLL};
@@ -2603,15 +2427,8 @@ mod win {
                 let env_block = env_wide(env);
                 let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
                 let env_ptr = env_block_ptr(&env_block, &mut flags);
-                let created = create_process(
-                    &app,
-                    &mut cmdline,
-                    flags,
-                    env_ptr,
-                    &dir,
-                    &si,
-                    &mut pi,
-                );
+                let created =
+                    create_process(&app, &mut cmdline, flags, env_ptr, &dir, &si, &mut pi);
                 if created == 0 {
                     return Err(os_err("could not start PowerShell"));
                 }
@@ -2986,15 +2803,7 @@ mod win {
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
             let env_ptr = env_block_ptr(&env_block, &mut flags);
-            let created = create_process(
-                &app,
-                &mut cmdline,
-                flags,
-                env_ptr,
-                &dir,
-                &si,
-                &mut pi,
-            );
+            let created = create_process(&app, &mut cmdline, flags, env_ptr, &dir, &si, &mut pi);
             if created == 0 {
                 return Err(os_err("could not start PowerShell"));
             }

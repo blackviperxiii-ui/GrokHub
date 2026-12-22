@@ -579,6 +579,7 @@ pub fn run_now_preflight(
     gate: RunGate,
     route_ready: bool,
 ) -> Result<RunResult, String> {
+    let _running = Running::claim(id)?;
     let job = load(config_dir)?
         .into_iter()
         .find(|a| a.id == id)
@@ -595,7 +596,6 @@ pub fn run_now_preflight(
             delivery: nyx_core::Delivery::NoDestination,
         });
     }
-    let _running = Running::claim(id)?;
     let started = nyx_core::now_ms();
     let asked = &job.instructions;
     let result = run_on_board(
@@ -644,6 +644,40 @@ fn run_now_preflight_line(
         home: &home,
     };
     nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
+}
+
+/// Marks one due job as run (by exact `id`, never falling through to another
+/// job added while checks were running).
+pub fn claim_by_id(
+    config_dir: &Path,
+    clock: LocalClock,
+    id: &str,
+) -> Result<Option<Automation>, String> {
+    let _store = store();
+    let mut list = load_unlocked(config_dir)?;
+    let before = list.clone();
+    let mut claimed = None;
+    if !Running::holds(id) {
+        let is_due = nyx_core::due_automations(&list, clock.now_ms)
+            .into_iter()
+            .any(|a| a.id == id);
+        if is_due {
+            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                let ran = nyx_core::mark_automation_ran(a.clone(), clock.now_ms);
+                *a = nyx_core::ensure_automation_schedule(ran, clock);
+                claimed = Some(a.clone());
+            }
+        }
+    }
+    for a in &mut list {
+        if a.enabled && a.next_run.is_none() {
+            *a = nyx_core::ensure_automation_schedule(a.clone(), clock);
+        }
+    }
+    if list != before {
+        save(config_dir, &list)?;
+    }
+    Ok(claimed)
 }
 
 /// The scheduler's claim: takes the first due job the shell may fire and
@@ -845,8 +879,9 @@ pub(crate) fn board_run_end(
     let job = ran.job;
     let now = nyx_core::now_ms();
     let failed = done.failed();
+    let reason = done.failure_reason().unwrap_or_default().to_string();
     let end = if failed {
-        RunEnd::Failed(done.error.clone())
+        RunEnd::Failed(reason.clone())
     } else {
         RunEnd::Done
     };
@@ -902,7 +937,7 @@ pub(crate) fn board_run_end(
         let _ = card_saved_here(config_dir, &id, CardPart::Report, seen);
     }
     let line = if cut {
-        format!("interrupted: {}", done.error.trim())
+        format!("interrupted: {}", reason.trim())
     } else {
         end.log_text()
     };
@@ -1892,5 +1927,30 @@ mod tests {
             health.contains("Verification failed after 3 attempts (`cargo test`)."),
             "{health}"
         );
+    }
+
+    #[test]
+    fn claim_by_id_only_claims_requested_due_job() {
+        let dir = temp_dir("claim-by-id");
+        let list = add(&dir, "every day at 7am first job", tuesday_8am()).expect("first");
+        let first_id = list[0].id.clone();
+        let list = add(&dir, "every day at 7am second job", tuesday_8am()).expect("second");
+        let second_id = list[1].id.clone();
+        let mut due_clock = tuesday_8am();
+        due_clock.now_ms += 24 * 3_600_000;
+        assert!(claim_by_id(&dir, due_clock, "missing-id")
+            .unwrap()
+            .is_none());
+        let claimed = claim_by_id(&dir, due_clock, &second_id)
+            .unwrap()
+            .expect("second claimed");
+        assert_eq!(claimed.id, second_id);
+        let jobs = load(&dir).unwrap();
+        assert_eq!(jobs.iter().find(|a| a.id == first_id).unwrap().run_count, 0);
+        assert_eq!(
+            jobs.iter().find(|a| a.id == second_id).unwrap().run_count,
+            1
+        );
+        assert!(claim_by_id(&dir, due_clock, &second_id).unwrap().is_none());
     }
 }

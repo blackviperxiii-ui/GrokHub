@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { setTheme, type Theme } from "./api";
 import { LookRows } from "./AutoSetup";
 import { PRODUCT_NAME } from "./brand";
@@ -34,14 +35,22 @@ export function Appearance({
 }) {
   const shown = displayTheme(theme);
   const { error, localNotices, runSave } = useSettingSave(onToast);
+  const seqRef = useRef(0);
+  const committedRef = useRef(theme);
+  useEffect(() => {
+    committedRef.current = theme;
+  }, [theme]);
 
   async function choose(next: Theme) {
+    const seq = ++seqRef.current;
     applyTheme(next);
     const saved = await runSave("Theme saved", () => setTheme(next));
+    if (seq !== seqRef.current) return;
     if (saved) {
+      committedRef.current = saved.theme;
       onSaved(saved.theme);
     } else {
-      applyTheme(theme);
+      applyTheme(committedRef.current);
     }
   }
 

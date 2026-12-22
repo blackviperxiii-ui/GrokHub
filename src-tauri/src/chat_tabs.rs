@@ -370,6 +370,7 @@ fn purged_store(config_dir: &Path) -> Store {
 /// session files. Returns the purged ids.
 fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Vec<String>, String> {
     let mut purged = Vec::new();
+    let mut cleared_main = false;
     let stale: Vec<String> = store
         .tabs
         .iter()
@@ -384,12 +385,19 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
         })
         .collect();
     for id in stale {
-        let _ = history::delete(config_dir, &id);
+        if store.main_id.as_deref() == Some(id.as_str()) {
+            store.tabs.remove(&id);
+            cleared_main = true;
+            continue;
+        }
+        if history::delete(config_dir, &id).is_err() {
+            continue;
+        }
         crate::code_sessions::remove_session_dir(config_dir, &id);
         store.tabs.remove(&id);
         purged.push(id);
     }
-    if !purged.is_empty() {
+    if !purged.is_empty() || cleared_main {
         save_store(config_dir, store)?;
     }
     Ok(purged)
@@ -765,5 +773,25 @@ mod tests {
         assert_eq!(purged, vec!["shell-code".to_string()]);
         assert!(!config.join("sessions").join("shell-code.jsonl").is_file());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn purge_expired_never_drops_main() {
+        let config = temp_dir("purge-main");
+        write_session(&config, "shell-main", "Main", 1_000);
+        let mut store = Store {
+            main_id: Some("shell-main".into()),
+            tabs: HashMap::from([(
+                "shell-main".into(),
+                TabMeta {
+                    archived_at: None,
+                    deleted_at: Some(1_000),
+                },
+            )]),
+        };
+        let purged = purge_expired(&config, &mut store, 1_000 + TRASH_RETAIN_MS).expect("purge");
+        assert!(purged.is_empty());
+        assert!(config.join("sessions").join("shell-main.jsonl").is_file());
+        assert!(!store.tabs.contains_key("shell-main"));
     }
 }

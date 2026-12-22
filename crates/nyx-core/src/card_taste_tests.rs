@@ -398,6 +398,21 @@ fn recency_decay_weights_recent_reactions_more_than_stale_ones() {
 }
 
 #[test]
+fn very_old_reactions_keep_the_decay_floor() {
+    let mut t = Taste::default();
+    let old_ms = 1_000_000_000u64;
+    t.record("ancient", vec!["topic:rust".into()], Reaction::Like, old_ms);
+    let now_ms = old_ms + 400 * 86_400_000;
+    let w = t
+        .weights_at(now_ms)
+        .get("topic:rust")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(w > 0.02, "floor keeps a sliver of the old like: {w}");
+    assert!(w < 0.08, "the floor stays near 0.05, not the old 0.15: {w}");
+}
+
+#[test]
 fn unified_signals_search_topics_promotes_liked_and_suppresses_avoided_and_muted() {
     use crate::interests::{InterestProfile, InterestSource};
     use std::collections::BTreeMap;
@@ -548,4 +563,110 @@ fn legacy_stores_load_cleanly_into_unified_signals() {
     assert_eq!(loaded.quiet_categories, vec!["game news".to_string()]);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_mute_beats_strong_taste_and_source_and_never_reappears_in_search() {
+    let now = 3_000_000_000;
+    let mut card = tagged("liked-but-muted", now, &["topic:compilers"]);
+    card.title = "Compilers release notes".into();
+    card.pulse.source_name = Some("trusted feed".into());
+    let tastes = PulseSignals {
+        muted_topics: vec!["compilers".into()],
+        taste_weights: std::collections::BTreeMap::from([("topic:compilers".into(), 5.0)]),
+        source_bias: std::collections::BTreeMap::from([("trusted feed".into(), 4)]),
+        ..Default::default()
+    };
+    assert!(!tastes.allows_card(&card));
+    assert!(rank_from_signals(vec![card], None, &tastes, now).is_empty());
+    assert!(tastes
+        .search_topics(&["latest compilers".into()])
+        .is_empty());
+    assert_eq!(
+        tastes.search_topics(&["latest compilers".into(), "gardening".into()]),
+        ["gardening"],
+    );
+}
+
+#[test]
+fn a_forgotten_or_wrong_trait_does_not_resurrect_from_legacy_taste() {
+    let now = 3_000_000_000;
+    let card = tagged("a", now, &["topic:espresso"]);
+    let trait_key = "topic:espresso";
+    let subject = crate::learn::Subject::new(
+        "trait",
+        &crate::learn::sources::trait_id(trait_key).unwrap(),
+    )
+    .unwrap();
+    let mut signals = PulseSignals {
+        taste_weights: std::collections::BTreeMap::from([(trait_key.into(), 2.0)]),
+        ..Default::default()
+    };
+    let mut beliefs = crate::learn::Beliefs::default();
+    assert_eq!(
+        score_with_signals(&card, Some(&beliefs), &signals, now),
+        2.0
+    );
+    beliefs.vote(&subject, true, now, "test");
+    assert!(beliefs.forget(&subject, now + 1));
+    assert_eq!(
+        score_with_signals(&card, Some(&beliefs), &signals, now + 2),
+        0.0
+    );
+    beliefs.mark_wrong(&subject, now + 3);
+    assert_eq!(
+        score_with_signals(&card, Some(&beliefs), &signals, now + 4),
+        0.0
+    );
+    suppress_corrected(&mut signals.taste_weights, &beliefs);
+    assert!(signals.taste_weights.is_empty());
+}
+
+#[test]
+fn a_dwell_is_weak_and_reopening_one_card_does_not_outvote_explicit_feedback() {
+    let now = 3_000_000_000;
+    let tags = vec!["topic:espresso".to_string()];
+    let explicit = crate::learn::sources::taste(&tags, Reaction::Dislike, now);
+    let weak = crate::learn::sources::taste(&tags, Reaction::Dwell, now);
+    assert_eq!(explicit[0].value, 1.0);
+    assert_eq!(weak[0].value, 0.25);
+    let on_disk = serde_json::to_string(&weak[0]).unwrap();
+    let replayed: crate::learn::Signal = serde_json::from_str(&on_disk).unwrap();
+    assert_eq!(replayed, weak[0]);
+    let mut beliefs = crate::learn::Beliefs::default();
+    assert!(beliefs.apply(&explicit[0]));
+    for _ in 0..3 {
+        assert!(beliefs.apply(&weak[0]));
+    }
+    let belief = beliefs.get(&weak[0].subject).unwrap();
+    assert_eq!(belief.evidence(now), 1.75);
+    assert!(belief_weight(belief, now) < 0.0);
+
+    let mut settled = crate::learn::Beliefs::default();
+    for _ in 0..16 {
+        assert!(settled.apply(&explicit[0]));
+    }
+    for _ in 0..6 {
+        assert!(settled.apply(&weak[0]));
+    }
+    let learned = settled.get(&weak[0].subject).unwrap();
+    assert_eq!(
+        learned.against, 0,
+        "passive views do not trigger a reversal"
+    );
+    assert_eq!(learned.evidence(now), 17.5);
+
+    let mut taste = Taste::default();
+    for retry in 0..4 {
+        taste.record("same-card", tags.clone(), Reaction::Engage, now + retry);
+    }
+    taste.record("other-card", tags.clone(), Reaction::Engage, now + 5);
+    taste.record("same-card", tags.clone(), Reaction::Like, now + 6);
+    taste.record(
+        "same-card",
+        tags,
+        Reaction::Engage,
+        now + IMPLICIT_REPEAT_MS,
+    );
+    assert_eq!(taste.events.len(), 4);
 }

@@ -147,11 +147,19 @@ pub fn migrate_profile(store: &AmrStore, now_ms: u64) -> Result<MigrateOutcome, 
     if !store.is_initialized() {
         return Ok(MigrateOutcome::NotNeeded);
     }
-    let record = read_record(store);
-    if record.as_ref().is_some_and(|r| r.done_ms.is_some()) {
+    let finished = |record: &Option<Record>| {
+        record
+            .as_ref()
+            .is_some_and(|r| r.done_ms.is_some() || r.migration_undone.is_some())
+            || (record.is_none() && store.schema_version().unwrap_or(1) >= AMR_SCHEMA)
+    };
+    if finished(&read_record(store)) {
         return Ok(MigrateOutcome::NotNeeded);
     }
-    if record.is_none() && store.schema_version().unwrap_or(1) >= AMR_SCHEMA {
+    // Re-read rollback state and snapshot under the same lock as Wipe.
+    let _held = store.hold_reports()?;
+    let record = read_record(store);
+    if finished(&record) {
         return Ok(MigrateOutcome::NotNeeded);
     }
     let live = store.load_live();
@@ -171,8 +179,6 @@ pub fn migrate_profile(store: &AmrStore, now_ms: u64) -> Result<MigrateOutcome, 
         None if doomed.is_empty() => String::new(),
         None => format!("{BACKUP_PREFIX}{now_ms}"),
     };
-    // A dream that read these lines first writes its report first.
-    let _held = store.hold_reports()?;
     if !backup.is_empty() {
         let dir = backups_dir(store)
             .ok_or_else(|| AmrError::Io("no folder for the backup".into()))?
@@ -241,6 +247,17 @@ pub fn migration_notice(store: &AmrStore, now_ms: u64) -> Option<CleanupNotice> 
     })
 }
 
+/// Close app-managed migration undo without deleting the mixed backup.
+pub(super) fn invalidate_undo(store: &AmrStore, now_ms: u64) -> Result<(), AmrError> {
+    if let Some(mut record) = read_record(store)
+        && record.migration_undone.is_none()
+    {
+        record.migration_undone = Some(now_ms);
+        write_record(store, &record)?;
+    }
+    Ok(())
+}
+
 /// Undo the cleanup: delete its rollups, put every backed-up node file back
 /// byte for byte, rebuild the index, and record `migration_undone` so the
 /// cleanup never runs again on its own. False when there is nothing to undo
@@ -252,13 +269,16 @@ pub fn undo_profile_migration(store: &AmrStore, now_ms: u64) -> Result<bool, Amr
     if migration_notice(store, now_ms).is_none() {
         return Ok(false);
     }
+    let _held = store.hold_reports()?;
+    if migration_notice(store, now_ms).is_none() {
+        return Ok(false);
+    }
     let Some(mut record) = read_record(store) else {
         return Ok(false);
     };
     let Some(dir) = backups_dir(store).map(|d| d.join(&record.backup)) else {
         return Ok(false);
     };
-    let _held = store.hold_reports()?;
     for id in &record.rollups {
         store.purge(id)?;
     }

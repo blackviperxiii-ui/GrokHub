@@ -229,16 +229,8 @@ pub fn tick_as(
             });
             continue;
         }
-        // Claim only the job whose wait and check just ran: a Run now that
-        // took it meanwhile must not hand the claim to another job, which
-        // would then run without its own check.
-        let others: HashSet<String> = automations::load(config_dir)?
-            .into_iter()
-            .map(|a| a.id)
-            .filter(|id| *id != pending.id)
-            .chain(seen.iter().cloned())
-            .collect();
-        let Some(job) = automations::claim_due(config_dir, now, &others)? else {
+        // Claim only the job whose wait and check just ran, with a fresh clock.
+        let Some(job) = automations::claim_by_id(config_dir, clock(), &pending.id)? else {
             seen.insert(pending.id);
             continue;
         };
@@ -340,14 +332,25 @@ pub fn start(
 ) {
     // KB-03: runs this shell left in Doing when it last quit are Interrupted.
     automations::interrupt_board_orphans(&config_dir);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(TICK);
-        let Some(offset) = utc_offset() else {
-            continue;
-        };
-        if let Ok(fired) = tick_live(LeaseOwner::Shell, &config_dir, offset, &route) {
-            for f in &fired {
-                emit(f);
+    std::thread::spawn(move || {
+        let mut last_err: Option<String> = None;
+        loop {
+            std::thread::sleep(TICK);
+            let Some(offset) = utc_offset() else {
+                continue;
+            };
+            match tick_live(LeaseOwner::Shell, &config_dir, offset, &route) {
+                Ok(fired) => {
+                    last_err = None;
+                    for f in &fired {
+                        emit(f);
+                    }
+                }
+                Err(err) if last_err.as_deref() != Some(err.as_str()) => {
+                    eprintln!("scheduler tick failed: {err}");
+                    last_err = Some(err);
+                }
+                Err(_) => {}
             }
         }
     });
@@ -362,12 +365,21 @@ pub fn run_headless(
     route: impl Fn() -> Result<Route, String>,
     report: impl Fn(&Fired),
 ) -> ! {
+    let mut last_err: Option<String> = None;
     loop {
         let offset = chrono::Local::now().offset().local_minus_utc() / 60;
-        if let Ok(fired) = tick_live(LeaseOwner::Headless, config_dir, offset, &route) {
-            for f in &fired {
-                report(f);
+        match tick_live(LeaseOwner::Headless, config_dir, offset, &route) {
+            Ok(fired) => {
+                last_err = None;
+                for f in &fired {
+                    report(f);
+                }
             }
+            Err(err) if last_err.as_deref() != Some(err.as_str()) => {
+                eprintln!("scheduler tick failed: {err}");
+                last_err = Some(err);
+            }
+            Err(_) => {}
         }
         std::thread::sleep(TICK);
     }

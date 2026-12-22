@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { getGoals, goalAct, type FollowUp, type GoalAct, type GoalBoard, type GoalCard, type YourWeek } from "./api";
 import { StatusLine, useNote } from "./ui";
 
@@ -99,22 +99,52 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
   const { note, ok, fail, clear } = useNote();
   const [undo, setUndo] = useState<{ goal: GoalCard; kind: "done" | "drop" } | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+
+  function applyBoard(next: GoalBoard) {
+    setBoard(next);
+    setEditing((cur) => (cur && !next.mine.some((g) => g.id === cur.id) ? null : cur));
+  }
 
   function load() {
     clear();
-    getGoals().then(setBoard, fail);
+    const seq = ++seqRef.current;
+    getGoals().then(
+      (next) => {
+        if (seq === seqRef.current) applyBoard(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) fail(err);
+      },
+    );
   }
 
   useEffect(() => {
-    getGoals().then(setBoard, fail);
+    const seq = ++seqRef.current;
+    getGoals().then(
+      (next) => {
+        if (seq === seqRef.current) applyBoard(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) fail(err);
+      },
+    );
+    return () => {
+      seqRef.current += 1;
+    };
   }, [fail]);
 
   async function press(acts: GoalAct[], undoing?: { goal: GoalCard; kind: "done" | "drop" }) {
+    if (busyRef.current) return false;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const saved = await goalAct(acts);
-      setBoard(saved.board);
+      if (seq !== seqRef.current) return false;
+      applyBoard(saved.board);
       if (saved.note) fail(saved.note);
       else ok(null);
       setUndo(undoing && !saved.note ? undoing : null);
@@ -122,15 +152,17 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
       onChange?.();
       return !saved.note;
     } catch (err) {
-      fail(err);
+      if (seq === seqRef.current) fail(err);
       return false;
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   function add(e: FormEvent) {
     e.preventDefault();
+    if (busy || busyRef.current) return;
     void press([{ act: "add", text: draft }]);
   }
 

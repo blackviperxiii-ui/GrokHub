@@ -278,7 +278,7 @@ fn prefix_latency() -> (f64, f64) {
     const TURN_BODY: usize = 16 * 1024;
     let template = prompt::template_body();
     let old = template.floor_char_boundary(prompt::TEMPLATE_BYTES_BEFORE);
-    let voice = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID).prompt_block();
+    let voice = nyx_core::personality::nyx().prompt_block();
     let pad = "x".repeat(TURN_BODY);
     let base = format!("{}{pad}", &template[..old]);
     let grown = format!("{template}{voice}{pad}");

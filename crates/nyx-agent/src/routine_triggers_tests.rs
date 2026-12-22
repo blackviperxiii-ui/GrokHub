@@ -349,3 +349,24 @@ fn an_older_state_file_keeps_its_missed_slot() {
     );
     let _ = std::fs::remove_dir_all(&config);
 }
+
+#[test]
+fn broken_toml_keeps_off_state_across_due() {
+    let config = temp("broken-off");
+    save(
+        &config,
+        json!({ "version": 1, "name": "report", "triggers": [{ "timer": "daily 09:00" }], "steps": echo() }),
+    );
+    set_on(&config, "report", false).unwrap();
+    let toml_path = routine::routines_dir(&config)
+        .join("report")
+        .join(routine::FILE);
+    let original = std::fs::read_to_string(&toml_path).unwrap();
+    std::fs::write(&toml_path, "not valid toml [[[").unwrap();
+    assert!(due(&config, at(10 * HOUR)).is_empty());
+    assert!(!is_on(&config, "report"));
+    std::fs::write(&toml_path, original).unwrap();
+    assert!(due(&config, at(10 * HOUR)).is_empty());
+    assert!(!is_on(&config, "report"));
+    let _ = std::fs::remove_dir_all(&config);
+}

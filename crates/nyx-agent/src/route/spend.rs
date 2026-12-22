@@ -68,6 +68,9 @@ pub struct Spend {
     /// and a destination grant covering the call's data. Empty for a call
     /// site that can't send to them (cabin calls, Grok Build turns).
     pub providers: Vec<String>,
+    /// Sign in with ChatGPT is usable for this call's data (sign-in plus the
+    /// OpenAI destination grant). False keeps `chatgpt/*` out of Auto.
+    pub chatgpt_plan: bool,
 }
 
 /// Every connected native route (`included`, `premium`, `extra_spend`) is allowed

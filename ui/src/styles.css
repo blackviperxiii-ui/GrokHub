@@ -1134,32 +1134,14 @@ button.pill:focus-visible {
 }
 
 /* A long value gives way first: it ends in an ellipsis (the full text is the
-   pill's name), and a personality name stops at 16 characters. */
+   pill's name). */
 .pill-value {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.pill-personality .pill-value {
-  max-width: 16ch;
-}
 
-/* Narrower windows keep each pill's value; the key stays for screen readers. */
-@media (max-width: 1099px) {
-  .pill-personality .pill-sep {
-    display: none;
-  }
-
-  .pill-personality .pill-key {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
 
 /* The left rail: icons only (each label stays for screen readers and the
    tooltip), More in the scroll stack, Settings at the foot. It is never a
@@ -1746,6 +1728,16 @@ span.profile-avatar {
   color: var(--muted);
 }
 
+.chat-tab-running {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  vertical-align: middle;
+}
+
 /* Main: always first, never closed. A small house mark in the primary red. */
 .chat-tab.main {
   flex: 0 0 auto;
@@ -2028,10 +2020,6 @@ span.profile-avatar {
     overflow-y: auto;
     scrollbar-width: thin;
     mask-image: linear-gradient(to bottom, black calc(100% - 12px), transparent);
-  }
-
-  .chat-side:empty {
-    display: none;
   }
 
   .chat-side > .nyx-dock {
@@ -3181,7 +3169,8 @@ button.md-copy {
   gap: 8px;
 }
 
-.chat-media-result {
+.chat-media-result,
+.chat-tool-media {
   flex-basis: 100%;
   display: flex;
   flex-direction: column;
@@ -3270,7 +3259,7 @@ button.danger:not(:disabled)::before {
   }
 }
 
-/* Turn extras (Order 733): the findings, recap and evidence cards under a
+/* Turn extras (Order 733): the findings and recap cards under a
    finished reply, the reply chips on cards that wait, and the inbox. */
 .card.turn-extra {
   flex-direction: column;
@@ -3474,41 +3463,6 @@ button.danger:not(:disabled)::before {
 
 .recap-fold {
   align-self: flex-start;
-}
-
-.evidence-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  min-height: 28px;
-  gap: 8px;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  text-align: left;
-  color: inherit;
-  font: inherit;
-}
-
-.evidence-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.evidence-title {
-  font-weight: 600;
-}
-
-.evidence-section ul {
-  margin: 0;
-  padding-left: 16px;
-}
-
-.evidence-note {
-  color: var(--muted);
-  margin: 0;
 }
 
 /* The decision inbox: one line over the log, opening into a row per
@@ -4360,32 +4314,7 @@ button.danger:not(:disabled)::before {
   gap: 8px;
 }
 
-.persona-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.persona-editor label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.persona-cards {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
-}
-
-.card-detail-line.sample {
-  font-style: italic;
-}
-
-/* Settings → Personality: each voice's picture across the top of its card. */
+/* Settings → Personality: Nyx's picture in the overview. */
 .persona-thumb {
   flex-basis: 100%;
   width: 100%;
@@ -4621,7 +4550,7 @@ textarea.code {
 }
 
 .choices .choice .quiet {
-  padding-inline: 6px;
+  padding-inline: 8px;
 }
 
 .card.question.done {
@@ -6620,6 +6549,18 @@ th,
   aspect-ratio: 2 / 3;
 }
 
+.imagine-tile-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.imagine-tile-foot .imagine-caption {
+  flex: 1;
+  min-width: 0;
+}
+
 .imagine-caption {
   font-size: var(--font-body);
   color: var(--muted);
@@ -6974,33 +6915,30 @@ button.primary:not(.quick-chip) {
   box-shadow: var(--ring);
 }
 
-/* The model's thinking above its reply: quieter than the reply, with a rule
-   on the left. Folded, it is one "Thought" row with Expand. */
+/* The model's thinking above its reply: muted internal text, never a chat
+   bubble. Folded, it is one indented "Thought" line with Expand. Expanded,
+   a thin quiet left rule marks the trace. */
 .thought {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
   max-width: min(80%, clamp(60ch, 70cqi, 90ch));
-  padding: 4px 12px;
-  border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
+  padding: 0 0 0 12px;
+  border: none;
+  border-left: 2px solid color-mix(in srgb, var(--muted) 45%, transparent);
+  border-radius: 0;
+  background: none;
   color: var(--muted);
-  font-size: var(--font-body);
-  line-height: var(--lh-body);
-  transition:
-    border-color var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .thought:hover {
-    border-left-color: var(--muted);
-  }
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  box-shadow: none;
 }
 
 .thought.minimized {
   display: flex;
   align-items: center;
   gap: 8px;
+  border-left: none;
 }
 
 .thought-head {
@@ -7010,7 +6948,13 @@ button.primary:not(.quick-chip) {
 }
 
 .thought-label {
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.thought-body,
+.thought-body * {
+  color: var(--muted);
 }
 
 .thought-body {
@@ -12747,6 +12691,41 @@ fieldset.channel label {
   cursor: pointer;
 }
 
+.todo-plan-open {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.todo-plan-detail-window ul {
+  margin: 4px 0 0;
+  padding-left: 1.2em;
+}
+
+.todo-plan-detail-close {
+  min-width: 2rem;
+}
+
+.todo-plan-detail-comment {
+  display: flex;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.todo-plan-done-actions {
+  justify-content: center;
+}
+
 .todo-plan-row.is-done .todo-plan-text {
   color: var(--muted);
   text-decoration: line-through;
@@ -13087,6 +13066,34 @@ fieldset.channel label {
   display: inline-flex;
   align-items: center;
   gap: 1px;
+}
+
+.msg-regen {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.msg-regen-chips {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  min-width: 220px;
+  max-width: 320px;
+  padding: var(--space-8);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-2, var(--elev-1));
+}
+
+.msg-block.user .msg-regen-chips {
+  left: auto;
+  right: 0;
 }
 
 .emoji-picker-popover {
@@ -13587,38 +13594,14 @@ fieldset.channel label {
 }
 
 .thought {
-  border-left-color: color-mix(in srgb, var(--red-dim) 65%, var(--border));
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .thought:hover {
-    border-left-color: var(--red);
-  }
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
 }
 
 .card.turn-extra {
   border-width: 1px;
   border-color: color-mix(in srgb, var(--border) 85%, transparent);
-}
-
-.evidence-head {
-  width: 100%;
-  padding: 4px 0;
-  border-radius: var(--radius-xs);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .evidence-head:hover {
-    color: var(--text);
-  }
-}
-
-.evidence-title {
-  font-size: var(--font-caption);
-  line-height: var(--lh-caption);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
 }
 
 .chip.reply-chip {

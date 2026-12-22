@@ -33,6 +33,15 @@ pub const NEAR_DUP_COSINE: f32 = 0.92;
 /// Set when a person approves a proposed line.
 const APPROVED_TAG: &str = "approved";
 
+/// Personal card the user pinned so dialogue reflection must not overwrite it.
+pub const PINNED_TAG: &str = "pinned";
+
+/// Tag prefix for rolling Personal slot keys (`slot:<key>`).
+pub const SLOT_TAG_PREFIX: &str = "slot:";
+
+/// Source prefix for dialogue-reflect Personal writes.
+pub const DIALOGUE_REFLECT_SOURCE: &str = "reflect:dialogue";
+
 /// One approve or reject, with the confidence the line had.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApprovalSample {
@@ -213,6 +222,12 @@ pub struct MemoryRow {
     pub learned: String,
     /// What to keep watching, validating, or improving going forward.
     pub continue_learning: String,
+    /// User pinned this card so auto-reflection must leave it alone.
+    pub pinned: bool,
+    /// Typed or edited by the user (`source: user` or `added`/`edited` tags).
+    pub user_edited: bool,
+    /// Rolling summary slot key when this row came from dialogue reflection.
+    pub slot_key: Option<String>,
 }
 
 impl MemoryRow {
@@ -236,6 +251,9 @@ impl MemoryRow {
         }
         if self.paused {
             out.push_str(" · paused");
+        }
+        if self.pinned {
+            out.push_str(" · pinned");
         }
         out
     }
@@ -357,6 +375,182 @@ pub fn pause_node(store: &AmrStore, id: &str, paused: bool) -> Result<(), AmrErr
     store.set_paused(id, paused)
 }
 
+/// Pin or unpin a Personal card. Pinned cards survive later dialogue reflection.
+pub fn pin_node(store: &AmrStore, id: &str, pinned: bool) -> Result<(), AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    let mut node = store
+        .live_node(id)
+        .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+    let has = node.tags.iter().any(|t| t == PINNED_TAG);
+    if has == pinned {
+        return Ok(());
+    }
+    if pinned {
+        node.tags.push(PINNED_TAG.to_string());
+    } else {
+        node.tags.retain(|t| t != PINNED_TAG);
+    }
+    store.resave(&node)
+}
+
+/// Tag string for a Personal slot key.
+pub fn slot_tag(slot_key: &str) -> String {
+    format!("{SLOT_TAG_PREFIX}{}", slot_key.trim())
+}
+
+/// Stable node id for a Personal rolling slot (`personal-<12 hex>`).
+pub fn personal_slot_id(slot_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("personal-slot\n{}", slot_key.trim()).as_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("personal-{hex}")
+}
+
+/// True when the node was typed or edited by the user.
+pub fn node_is_user_edited(node: &Node) -> bool {
+    node.source == "user"
+        || node
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "explicit" | "added" | "edited"))
+}
+
+/// True when the node carries the Personal pin tag.
+pub fn node_is_pinned(node: &Node) -> bool {
+    node.tags.iter().any(|t| t == PINNED_TAG)
+}
+
+/// True when dialogue reflection must leave this node alone.
+pub fn node_is_protected(node: &Node) -> bool {
+    node_is_user_edited(node) || node_is_pinned(node)
+}
+
+/// Slot key from a `slot:` tag, when present.
+pub fn node_slot_key(node: &Node) -> Option<String> {
+    node.tags.iter().find_map(|t| {
+        t.strip_prefix(SLOT_TAG_PREFIX)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// What [`upsert_personal_slot`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotUpsert {
+    /// Wrote or refreshed the rolling summary for this slot.
+    Applied { id: String },
+    /// An edited or pinned card already owns this slot.
+    SkippedProtected { id: String },
+    /// Nothing to write.
+    SkippedEmpty,
+}
+
+/// Maintain one rolling Personal summary keyed by `slot_key`. Never overwrites
+/// a user-edited or pinned row. Updates evidence, last_seen, and confidence on
+/// the stable slot id; supersedes any older unprotected same-slot duplicates.
+pub fn upsert_personal_slot(
+    store: &AmrStore,
+    group: PersonalGroup,
+    slot_key: &str,
+    summary: &str,
+    confidence: f32,
+    source: &str,
+    now_ms: u64,
+) -> Result<SlotUpsert, AmrError> {
+    if store.is_scratch() {
+        return Err(AmrError::Scratch);
+    }
+    let slot_key = slot_key.trim();
+    let summary = summary.trim();
+    if slot_key.is_empty() || summary.is_empty() || summary.contains(['\n', '\r']) {
+        return Ok(SlotUpsert::SkippedEmpty);
+    }
+    if !store.memory_writes() {
+        return Err(AmrError::WritesOff);
+    }
+    let tag = slot_tag(slot_key);
+    let id = personal_slot_id(slot_key);
+    if store.is_forgotten(&id) || store.is_paused(&id) {
+        return Ok(SlotUpsert::SkippedProtected { id });
+    }
+    let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+    let confidence = confidence.clamp(0.0, 1.0);
+
+    let superseded = store.superseded_ids();
+    let loaded = store.load_live();
+    for other in loaded.nodes.iter().filter(|n| {
+        n.id != id
+            && !superseded.contains(&n.id)
+            && n.node_type.is_user_model()
+            && n.tags.iter().any(|t| t == &tag)
+    }) {
+        if node_is_protected(other) || store.is_paused(&other.id) {
+            return Ok(SlotUpsert::SkippedProtected {
+                id: other.id.clone(),
+            });
+        }
+    }
+
+    if let Some(existing) = store.live_node(&id) {
+        if node_is_protected(&existing) {
+            return Ok(SlotUpsert::SkippedProtected { id });
+        }
+        let mut node = existing;
+        node.body = format!("{summary}\n");
+        node.node_type = group.node_type();
+        node.updated = stamp.clone();
+        node.source = source.to_string();
+        node.confidence = confidence.max(node.confidence);
+        if !node.tags.iter().any(|t| t == &tag) {
+            node.tags.push(tag);
+        }
+        if !node.tags.iter().any(|t| t == "dialogue_reflect") {
+            node.tags.push("dialogue_reflect".into());
+        }
+        node.add_evidence(1);
+        node.profile.last_seen = stamp;
+        store.rewrite(&node)?;
+        supersede_same_topic(store, &id)?;
+        return Ok(SlotUpsert::Applied { id });
+    }
+
+    let draft = NodeDraft {
+        id: id.clone(),
+        node_type: group.node_type(),
+        created: stamp.clone(),
+        updated: stamp.clone(),
+        source: source.to_string(),
+        confidence,
+        tags: vec![tag, "dialogue_reflect".into()],
+        body: format!("{summary}\n"),
+        sensitivity: super::write::sensitivity_for(summary),
+        consent_ref: String::new(),
+    };
+    match store.remember(&draft) {
+        Ok(_) => {}
+        // A concurrent write or a tombstone won the slot. Do not revive or
+        // unpause it; a later reflection can inspect the current card again.
+        Err(AmrError::DuplicateId(_)) => return Ok(SlotUpsert::SkippedProtected { id }),
+        Err(err) => return Err(err),
+    }
+    // Supersede any unprotected same-slot or same-topic leftovers.
+    let loaded = store.load_live();
+    let superseded = store.superseded_ids();
+    for other in loaded.nodes.iter().filter(|n| {
+        n.id != id
+            && !superseded.contains(&n.id)
+            && n.tags.iter().any(|t| t == &slot_tag(slot_key))
+            && !node_is_protected(n)
+    }) {
+        let _ = store.link(&id, &other.id, EdgeRel::Supersedes);
+    }
+    supersede_same_topic(store, &id)?;
+    Ok(SlotUpsert::Applied { id })
+}
+
 /// Everything Personal shows, as one readable Markdown file, grouped, with
 /// where each line came from and when. Nothing is sent anywhere.
 pub fn personal_export(store: &AmrStore, now_ms: u64) -> String {
@@ -475,7 +669,7 @@ pub struct WipeReport {
     pub locked: usize,
 }
 
-/// Delete every learned line about the user for good: facts, likes,
+/// Delete readable learned lines about the user from active memory: facts, likes,
 /// routines, needs and how they like things done, forgotten ones too. Other
 /// memory (projects, game scans, lessons) stays, and `index.sqlite` starts
 /// over from it, so no wiped line's text is left in the index's file. The
@@ -484,7 +678,8 @@ pub struct WipeReport {
 /// longer on disk, and every proposed USER.md line (each one quoted a
 /// preference, and those all go), so a second Wipe after one that stopped
 /// part way, or after an older Wipe, finishes the job. Only the user's
-/// confirmed click or typing can wipe.
+/// confirmed click or typing can wipe. Close automatic cleanup restore
+/// paths; this is not a secure erase of independently retained backups.
 pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport, AmrError> {
     if store.is_scratch() {
         return Err(AmrError::Scratch);
@@ -492,6 +687,15 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
     // A dream that read the lines first writes its report first.
     let _held = store.hold_reports()?;
     let (ids, locked) = store.user_model_ids_on_disk();
+    let now = crate::now_ms();
+    super::migrate::invalidate_undo(store, now)?;
+    if let Some(mut record) = read_noise_record(store)
+        && record.undone_ms.is_none()
+    {
+        record.undone_ms = Some(now);
+        write_noise_record(store, &record)?;
+    }
+    purge_cleanup_backup_nodes(store, &ids)?;
     for id in &ids {
         store.purge(id)?;
     }
@@ -502,6 +706,62 @@ pub fn wipe_user_model(store: &AmrStore, _ask: UserForget) -> Result<WipeReport,
         removed: ids.len(),
         locked,
     })
+}
+
+// A cleanup backup may include projects and locked nodes. Remove only the
+// exact user-model IDs selected by Wipe. The backup directory and its index
+// snapshots are not a secure-erase target; their app restore has been closed.
+fn purge_cleanup_backup_nodes(store: &AmrStore, ids: &[String]) -> Result<(), AmrError> {
+    let Some(folder) = super::migrate::backups_dir(store) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(&folder) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AmrError::Io(err.to_string())),
+    }
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AmrError::Io(err.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| AmrError::Io(err.to_string()))?;
+        let name = entry.file_name();
+        let own = name.to_str().is_some_and(|name| {
+            let name = name.strip_suffix(".partial").unwrap_or(name);
+            name.strip_prefix("amr-")
+                .or_else(|| name.strip_prefix(NOISE_BACKUP_PREFIX))
+                .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !own
+            || !entry
+                .file_type()
+                .map_err(|err| AmrError::Io(err.to_string()))?
+                .is_dir()
+        {
+            continue;
+        }
+        let nodes = entry.path().join("nodes");
+        let Ok(metadata) = fs::symlink_metadata(&nodes) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        for id in ids {
+            let id = super::schema::NodeId::parse(id)?;
+            for ext in ["md", "sealed", "tombstone", "paused"] {
+                match fs::remove_file(nodes.join(format!("{}.{ext}", id.as_str()))) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(AmrError::Io(err.to_string())),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Learned user-model rows (fact, preference, routine, need, mind prior),
@@ -572,6 +832,9 @@ fn rows_where(store: &AmrStore, keep: &dyn Fn(&Node) -> bool) -> (Vec<MemoryRow>
                 why_saved: n.why_saved.clone(),
                 learned: n.learned.clone(),
                 continue_learning: n.continue_learning.clone(),
+                pinned: node_is_pinned(n),
+                user_edited: node_is_user_edited(n),
+                slot_key: node_slot_key(n),
             }
         })
         .collect();
@@ -625,6 +888,17 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         .into_iter()
         .find(|n| n.id == id && !superseded.contains(&n.id))
         .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+    // A no-op neither approves a guess nor changes a paused/locked row.
+    if old.body.trim() == text {
+        return Ok(id.to_string());
+    }
+    // Pause is a sidecar tied to the row ID. A new replacement ID would
+    // otherwise become recallable before the existing pause was transferred.
+    if store.is_paused(id) {
+        return Err(AmrError::Paused(
+            "this note is paused; resume it before editing".into(),
+        ));
+    }
     let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
     let draft = NodeDraft {
         id: line_id(text),
@@ -642,14 +916,41 @@ pub fn edit_node(store: &AmrStore, id: &str, text: &str, now_ms: u64) -> Result<
         },
         consent_ref: String::new(),
     };
-    let new_id = match store.remember(&draft) {
-        Ok(new_id) => new_id.as_str().to_string(),
-        Err(AmrError::DuplicateId(new_id)) => {
-            store.revive(&new_id)?;
-            new_id
+    if draft.id == id {
+        // Case/space corrections share an ID with the current row. Only
+        // rewrite this row in its existing storage tier; don't touch a
+        // different duplicate or change storage tiers in place.
+        if draft.sensitivity != old.sensitivity {
+            return Err(AmrError::DuplicateId(id.to_string()));
         }
-        Err(err) => return Err(err),
+        super::admit::admit(&draft.source, &draft.tags, &draft.body).map_err(AmrError::Refused)?;
+        let mut node = old;
+        node.body = crate::redact::redact_secrets(&draft.body);
+        node.updated = draft.updated;
+        node.source = draft.source;
+        node.confidence = draft.confidence;
+        node.tags = draft.tags;
+        node.why_saved.clear();
+        node.learned.clear();
+        node.continue_learning.clear();
+        store.rewrite(&node)?;
+        return Ok(id.to_string());
+    }
+    let profile = super::schema::Profile {
+        category: old.profile.category,
+        ..Default::default()
     };
+    let meta = super::store::ContextMeta {
+        category: old.category,
+        ..Default::default()
+    };
+    // Identical text may already belong to a different source, visibility
+    // tier, paused row, or tombstone. An edit is not authorization to revive
+    // that other node or replace this row's privacy with its stored tier.
+    let new_id = store
+        .remember_with_meta(&draft, &profile, &meta)?
+        .as_str()
+        .to_string();
     if new_id != id {
         store.link(&new_id, id, EdgeRel::Supersedes)?;
     }
@@ -1295,6 +1596,10 @@ pub fn undo_raw_chat_noise_cleanup(store: &AmrStore, now_ms: u64) -> Result<bool
     if store.is_scratch() {
         return Err(AmrError::Scratch);
     }
+    if read_noise_record(store).is_none() {
+        return Ok(false);
+    }
+    let _held = store.hold_reports()?;
     let Some(mut record) = read_noise_record(store) else {
         return Ok(false);
     };
@@ -1307,7 +1612,6 @@ pub fn undo_raw_chat_noise_cleanup(store: &AmrStore, now_ms: u64) -> Result<bool
     {
         return Ok(false);
     }
-    let _held = store.hold_reports()?;
     if let Some(backup_dir) = super::migrate::backups_dir(store).map(|d| d.join(&record.backup)) {
         if backup_dir.join("nodes").is_dir() {
             for id in &record.archived_ids {

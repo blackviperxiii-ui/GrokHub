@@ -1,12 +1,38 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "./Chat";
-import { collapseAll, expandOne, onlyFoldsChanged } from "./thoughts";
+import { collapseAll, expandOne, foldOf, onlyFoldsChanged, startsCollapsed, thoughtsShown } from "./thoughts";
 
 const log: Item[] = [
   { kind: "user", text: "why?" },
   { kind: "thought", text: "hmm" },
   { kind: "assistant", text: "because", streaming: false },
 ];
+
+describe("startsCollapsed", () => {
+  it("starts every thought folded, with or without the legacy stored value", () => {
+    expect(startsCollapsed()).toBe(true);
+    expect(foldOf(undefined, startsCollapsed())).toBe("minimized");
+  });
+
+  it("a fold chosen by hand still wins over the collapsed start", () => {
+    expect(foldOf("expanded", startsCollapsed())).toBe("expanded");
+    expect(foldOf("minimized", startsCollapsed())).toBe("minimized");
+  });
+});
+
+describe("thoughtsShown", () => {
+  it("hides Hangout thoughts until settings load, then follows Show thinking", () => {
+    expect(thoughtsShown(null, false)).toBe(false);
+    expect(thoughtsShown({ showThinking: false }, false)).toBe(false);
+    expect(thoughtsShown({ showThinking: true }, false)).toBe(true);
+    expect(thoughtsShown({}, false)).toBe(true);
+  });
+
+  it("Code's agent window shows thoughts even before settings load", () => {
+    expect(thoughtsShown(null, true)).toBe(true);
+    expect(thoughtsShown({ showThinking: false }, true)).toBe(true);
+  });
+});
 
 describe("onlyFoldsChanged", () => {
   it("is true when a fold is the only change", () => {

@@ -424,6 +424,12 @@ fn installed_version(config_dir: &Path) -> Option<String> {
     Some(serde_json::from_str::<EngineMark>(&text).ok()?.version)
 }
 
+/// Build provenance from a real managed install marker, never the build
+/// offered by the manifest when the executable's build is unknown.
+pub fn marked_build(config_dir: &Path) -> Option<u32> {
+    installed_version(config_dir).and_then(|v| engine_build(&v))
+}
+
 /// Build number of the installed engine under `config_dir` (from its mark
 /// file, falling back to the host manifest's pinned build).
 pub fn installed_build(config_dir: &Path) -> Option<u32> {

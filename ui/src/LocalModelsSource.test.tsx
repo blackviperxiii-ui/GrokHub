@@ -63,4 +63,24 @@ describe("LocalModelsSource", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Check now" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Turn local model suggestions on first.");
   });
+
+  it("clears stuck checking state when a status poll fails", async () => {
+    api.getLocalModelNews.mockResolvedValue(ON);
+    api.localModelNewsCheckNow.mockResolvedValue({ on: true, note: CHECKING });
+    render(<LocalModelsSource />);
+    const check = await screen.findByRole("button", { name: "Check now" });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.getLocalModelNews.mockRejectedValueOnce("network down");
+      await userEvent.click(check);
+      expect(screen.getByRole("button", { name: "Check now" })).toBeDisabled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent("network down");
+      expect(screen.getByRole("button", { name: "Check now" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

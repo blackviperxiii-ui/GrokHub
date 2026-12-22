@@ -23,6 +23,7 @@ import { VerdictLine } from "./PulseFix";
 import { reducedMotion } from "./rubberBand";
 import { Menu, MenuItem } from "./Menu";
 import { ConfirmRow, ExternalLink, useDismiss } from "./ui";
+import "./features/pulse-weather/pulse-weather.css";
 
 export {
   Lightbox,
@@ -403,6 +404,10 @@ export interface FeedCardProps {
   onOpenModel?: () => void;
   /** Not interested: off the page immediately, and fewer posts like it. */
   onDislike: () => void;
+  /** Less of this card's topic: hide it and ease matching interests down. */
+  onLess?: () => void;
+  /** Mute this card's topic and area. */
+  onMute?: () => void;
   /** The ⋯ menu's only item: why this card was made. */
   onWhy?: () => Promise<string>;
   /** Hidden until the next 9 AM. Shown when the card says it suits. */
@@ -456,6 +461,8 @@ export function FeedCard({
   onOpenFailed,
   onOpenModel,
   onDislike,
+  onLess,
+  onMute,
   onWhy,
   onSnooze,
   onSave,
@@ -524,6 +531,9 @@ export function FeedCard({
     "feed-card",
     open ? "open" : "",
     post.images.length > 0 ? "has-media" : "",
+    post.weatherKind === "alert" ? "weather-alert" : "",
+    post.weatherKind === "forecast" ? "weather-forecast" : "",
+    post.weatherSeverity ? `severity-${post.weatherSeverity.toLowerCase()}` : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -624,6 +634,28 @@ export function FeedCard({
             >
               Not interested
             </MenuItem>
+            {onLess && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onLess();
+                }}
+              >
+                {post.topic ? `Less of ${post.topic}` : "Less of this"}
+              </MenuItem>
+            )}
+            {onMute && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onMute();
+                }}
+              >
+                {post.topic ? `Mute ${post.topic}` : "Mute this"}
+              </MenuItem>
+            )}
           </CardCorner>
         </div>
         <div className="feed-text">
@@ -633,6 +665,7 @@ export function FeedCard({
           </p>
           <VerdictLine verdict={post.verdict} />
           {post.summary && <Snippet text={post.summary} />}
+          {post.weatherUntil && <p className="weather-until">{post.weatherUntil}</p>}
           {/* A digest's items are its body, so they stay out from behind Show more. */}
           {post.items?.length > 0 && (
             <div className="feed-report">

@@ -1,4 +1,5 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { notifyPersonalChange } from "./personalChanges";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryFiles, MemoryHit, MemoryNotes, MemoryRow, ReflectResult } from "./api";
@@ -47,6 +48,8 @@ const api = vi.hoisted(() => ({
   undoRawChatNoise: vi.fn<() => Promise<MemoryNotes>>(),
   setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
+  pinMemoryRow: vi.fn<(id: string, pinned: boolean) => Promise<MemoryNotes>>(),
+  rollbackSoulMemory: vi.fn<() => Promise<MemoryFiles>>(),
   addPersonalFact: vi.fn<(text: string, group: string) => Promise<MemoryNotes>>(),
   exportPersonal: vi.fn<() => Promise<string>>(),
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
@@ -206,6 +209,35 @@ describe("Memory", () => {
     resetEditorDirtyForTests();
   });
 
+  it("links from desktop Personal to the Growth timeline", async () => {
+    const desktop = window as Window & { __TAURI_INTERNALS__?: object };
+    desktop.__TAURI_INTERNALS__ = {};
+    const onOpenGrowth = vi.fn();
+    api.getMemory.mockResolvedValue(notes());
+    try {
+      render(<Memory onOpenGrowth={onOpenGrowth} />);
+      await userEvent.click(await screen.findByRole("button", { name: "What Nyx Learned & Growth" }));
+      expect(onOpenGrowth).toHaveBeenCalledOnce();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("focuses the SOUL tab on each explicit navigation without resetting a selected tab otherwise", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    const { rerender } = render(<Memory soulFocus={{ n: 1 }} />);
+    const soul = await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" });
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
+    const manual = screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" });
+    await userEvent.click(manual);
+    rerender(<Memory soulFocus={{ n: 1 }} />);
+    expect(manual).toHaveAttribute("aria-selected", "true");
+    rerender(<Memory soulFocus={{ n: 2 }} />);
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
+  });
+
   it("rowMeta leaves the date out when a row has none", () => {
     expect(rowMeta({ ...DOG, updated: undefined } as unknown as MemoryRow)).toBe("you wrote it");
     expect(rowMeta(DOG as MemoryRow)).toBe("you wrote it · 2026-11-01");
@@ -219,26 +251,27 @@ describe("Memory", () => {
       files: memFiles(),
     });
     render(<Memory />);
-    expect(await screen.findByRole("tab", { name: "MEMORY.md" })).toHaveAttribute(
+    expect(await screen.findByRole("tab", { name: "Manual notes (MEMORY.md)" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    expect(screen.getByRole("tab", { name: "SOUL.md" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "USER.md" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "About you (USER.md)" })).toBeInTheDocument();
     const fileTabs = screen.getByRole("tablist", { name: "Memory file tabs" });
-    expect(within(fileTabs).queryByRole("button", { name: "Reflect" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Reflect" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(within(fileTabs).queryByRole("button", { name: "Review chats for memories" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Review chats for memories" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore previous copy" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Move Pulse history out of notes" })).toBeEnabled();
     expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\n");
-    const memoryTab = screen.getByRole("tab", { name: "MEMORY.md" });
+    const memoryTab = screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" });
     memoryTab.focus();
     await userEvent.keyboard("{Home}");
-    expect(screen.getByRole("tab", { name: "SOUL.md" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: "SOUL.md" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" })).toHaveFocus();
     expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be brief.\n");
     await userEvent.keyboard("{End}");
-    expect(screen.getByRole("tab", { name: "MEMORY.md" })).toHaveAttribute("aria-selected", "true");
-    await userEvent.click(screen.getByRole("button", { name: "Reflect" }));
+    expect(screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(screen.getByRole("button", { name: "Review chats for memories" }));
     expect(api.reflectMemory).toHaveBeenCalled();
     expect(await screen.findByText("Reflect: nothing new")).toBeInTheDocument();
   });
@@ -251,7 +284,7 @@ describe("Memory", () => {
     expect(screen.getByText("/ws/MEMORY.md")).toBeInTheDocument();
     expect(screen.getAllByText("/cfg/memory/MEMORY.md").length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "Save project notes" })).toBeDisabled();
-    expect(screen.queryByText(/AMR store/)).toBeNull();
+    expect(screen.queryByText(/Nyx recalls saved details/)).toBeNull();
   });
 
   it("saves an edit and says when a secret was redacted", async () => {
@@ -351,7 +384,7 @@ describe("Memory", () => {
     expect(memBox).toHaveValue("- 2026-11-01: spare key\nmy note");
 
     // Click to SOUL.md, edit it, then move back with keyboard keys.
-    const soulTab = screen.getByRole("tab", { name: "SOUL.md" });
+    const soulTab = screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" });
     await userEvent.click(soulTab);
     const soulBox = screen.getByLabelText("SOUL.md");
     expect(soulBox).toHaveValue("Be brief.\n");
@@ -360,7 +393,7 @@ describe("Memory", () => {
 
     soulTab.focus();
     await userEvent.keyboard("{ArrowRight}{ArrowRight}");
-    expect(screen.getByRole("tab", { name: "MEMORY.md" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
     expect(screen.getByRole("button", { name: "Save MEMORY.md" })).toBeEnabled();
 
@@ -371,7 +404,7 @@ describe("Memory", () => {
     ).toBeInTheDocument();
     expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
 
-    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
     expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be brief.\nUse bullet points.");
     expect(screen.getByRole("button", { name: "Save SOUL.md" })).toBeEnabled();
   });
@@ -408,7 +441,7 @@ describe("Memory", () => {
       .mockRejectedValueOnce("Disk write failed.");
 
     render(<Memory />);
-    await userEvent.click(await screen.findByRole("tab", { name: "SOUL.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
     const soulBox = screen.getByLabelText("SOUL.md");
     await userEvent.type(soulBox, "mine");
     await userEvent.click(screen.getByRole("button", { name: "Save SOUL.md" }));
@@ -463,7 +496,7 @@ describe("Memory", () => {
       );
       await waitFor(() => expect(closeHandler).not.toBeNull());
 
-      await userEvent.click(await screen.findByRole("tab", { name: "SOUL.md" }));
+      await userEvent.click(await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
       await userEvent.type(screen.getByLabelText("SOUL.md"), "saved on close");
       await userEvent.type(screen.getByLabelText("Global notes"), "saved note");
       await waitFor(() => expect(isEditorDirty()).toBe(true));
@@ -546,14 +579,14 @@ describe("Memory", () => {
     expect(screen.getByLabelText("New note")).toHaveValue("");
   });
 
-  it("Remember status stays distinct from the AMR banner", async () => {
+  it("Remember status stays distinct from the saved-details explanation", async () => {
     api.getMemory.mockResolvedValue(notes({ amr: true }));
     api.addMemory.mockResolvedValue({
       status: "Remembered in workspace MEMORY.md",
       notes: notes({ amr: true, workspace: "the smoke test likes kumquats\n" }),
     });
     render(<Memory />);
-    expect(await screen.findByText(/AMR store/)).toBeInTheDocument();
+    expect(await screen.findByText(/Nyx recalls saved details from your Personal cards/)).toBeInTheDocument();
     await userEvent.type(screen.getByLabelText("New note"), "the smoke test likes kumquats");
     await userEvent.click(screen.getByRole("button", { name: "Remember" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
@@ -610,7 +643,7 @@ describe("Memory", () => {
       .mockResolvedValueOnce([{ scope: "workspace", body: "the build needs node 22" }])
       .mockResolvedValueOnce([]);
     render(<Memory />);
-    expect(await screen.findByText(/AMR store/)).toBeInTheDocument();
+    expect(await screen.findByText(/Nyx recalls saved details from your Personal cards/)).toBeInTheDocument();
 
     await userEvent.type(screen.getByLabelText("Search memory"), "node{Enter}");
     expect(api.searchMemory).toHaveBeenCalledWith("node");
@@ -621,6 +654,47 @@ describe("Memory", () => {
     await userEvent.clear(screen.getByLabelText("Search memory"));
     await userEvent.type(screen.getByLabelText("Search memory"), "python{Enter}");
     expect(await screen.findByText("Nothing matches.")).toBeInTheDocument();
+  });
+
+  it("does not display a late recall result after the query is changed", async () => {
+    let finish!: (hits: MemoryHit[]) => void;
+    api.searchMemory.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    api.getMemory.mockResolvedValue(notes({ amr: true }));
+    render(<Memory />);
+    const input = await screen.findByLabelText("Search memory");
+    await userEvent.type(input, "old{Enter}");
+    await userEvent.clear(input);
+    await userEvent.type(input, "new");
+    await act(async () => finish([{ scope: "workspace", body: "old result" }]));
+    expect(screen.queryByText("old result")).toBeNull();
+  });
+
+  it("refreshes after a Personal change without overwriting an unsaved note", async () => {
+    api.getMemory
+      .mockResolvedValueOnce(notes({ workspace: "old", rows: [] }))
+      .mockResolvedValueOnce(notes({ workspace: "on disk", rows: [NIGHTS] }));
+    render(<Memory />);
+    const editor = await screen.findByLabelText("Project notes");
+    await userEvent.clear(editor);
+    await userEvent.type(editor, "unsaved");
+    act(() => notifyPersonalChange());
+    expect(await screen.findByText(NIGHTS.text)).toBeInTheDocument();
+    expect(editor).toHaveValue("unsaved");
+  });
+
+  it("ignores an older cross-pane refresh that arrives after the latest one", async () => {
+    let finish!: (notes: MemoryNotes) => void;
+    api.getMemory
+      .mockResolvedValueOnce(notes({ workspace: "initial" }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(notes({ workspace: "latest" }));
+    render(<Memory />);
+    const editor = await screen.findByLabelText("Project notes");
+    act(() => notifyPersonalChange());
+    act(() => notifyPersonalChange());
+    await waitFor(() => expect(editor).toHaveValue("latest"));
+    await act(async () => finish(notes({ workspace: "stale" })));
+    expect(editor).toHaveValue("latest");
   });
 
   it("a load error is shown instead of the editors", async () => {
@@ -698,6 +772,80 @@ describe("Memory", () => {
     expect(screen.getByRole("list", { name: "About you" })).toHaveTextContent("Has two dogs");
   });
 
+  it("Restore asks before dropping unsaved tab edits and restores a clean tab at once", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    api.restoreMemoryFile.mockResolvedValue(memFiles({ memory: "- 2026-10-30: old key\n" }));
+    render(<Memory />);
+    const memBox = await screen.findByLabelText("MEMORY.md");
+    await userEvent.type(memBox, "my note");
+
+    await userEvent.click(screen.getByRole("button", { name: "Restore previous copy" }));
+    const ask = screen.getByRole("group", { name: "Restore and drop your unsaved edits?" });
+    expect(api.restoreMemoryFile).not.toHaveBeenCalled();
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep my edits" }));
+    expect(screen.queryByRole("group", { name: "Restore and drop your unsaved edits?" })).toBeNull();
+    expect(api.restoreMemoryFile).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-11-01: spare key\nmy note");
+
+    await userEvent.click(screen.getByRole("button", { name: "Restore previous copy" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Restore and drop your unsaved edits?" })).getByRole(
+        "button",
+        { name: "Restore" },
+      ),
+    );
+    expect(api.restoreMemoryFile).toHaveBeenCalledWith("MEMORY.md");
+    expect(
+      await screen.findByText("Restored MEMORY.md to the copy from before its last change."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("MEMORY.md")).toHaveValue("- 2026-10-30: old key\n");
+
+    // A clean tab restores without asking.
+    api.restoreMemoryFile.mockResolvedValue(memFiles({ soul: "Be kind.\n" }));
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    await userEvent.click(screen.getByRole("button", { name: "Restore previous copy" }));
+    expect(screen.queryByRole("group", { name: "Restore and drop your unsaved edits?" })).toBeNull();
+    expect(api.restoreMemoryFile).toHaveBeenLastCalledWith("SOUL.md");
+    expect(
+      await screen.findByText("Restored SOUL.md to the copy from before its last change."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Be kind.\n");
+  });
+
+  it("Enter during IME composition does not save a Personal card edit", async () => {
+    api.getMemory.mockResolvedValue(notes({ rows: [DOG] }));
+    api.editMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, text: "Has two dogs" }] }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    const box = screen.getByLabelText("Edit text for Has a dog called Biscuit");
+    await userEvent.clear(box);
+    await userEvent.type(box, "Has two dogs");
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    expect(api.editMemoryRow).not.toHaveBeenCalled();
+    expect(box).toHaveValue("Has two dogs");
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(api.editMemoryRow).toHaveBeenCalledWith("mem-dog", "Has two dogs");
+  });
+
+  it("an unsaved card edit keeps the other Edit buttons off until it is saved or cancelled", async () => {
+    api.getMemory.mockResolvedValue(
+      notes({ rows: [DOG, { ...DOG, id: "mem-tea", text: "Drinks tea at night" }] }),
+    );
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Has a dog called Biscuit" }));
+    const lunchEdit = screen.getByRole("button", { name: "Edit Drinks tea at night" });
+    // Opening an edit without changes leaves the others usable.
+    expect(lunchEdit).toBeEnabled();
+    await userEvent.type(screen.getByLabelText("Edit text for Has a dog called Biscuit"), "!");
+    expect(lunchEdit).toBeDisabled();
+    await userEvent.click(lunchEdit);
+    expect(screen.getByLabelText("Edit text for Has a dog called Biscuit")).toHaveValue(
+      "Has a dog called Biscuit!",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Edit Drinks tea at night" })).toBeEnabled();
+  });
+
   it("an old guess says it is not used and takes Use it or Forget, with no waiting list", async () => {
     const learned = notes({ rows: [LUNCH] });
     api.getMemory.mockResolvedValue(learned);
@@ -720,8 +868,12 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("switch", { name: "Learn from chats" }));
     expect(api.setMemoryWrites).toHaveBeenCalledWith(false);
     expect(
-      await screen.findByText("Not learning from chats. Nothing new is saved."),
+      await screen.findByText("Personal memory writes are off. You can still pause or forget existing cards."),
     ).toBeInTheDocument();
+
+    expect(screen.getByLabelText("Add something about you")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^Add$/ })).toBeDisabled();
+    expect(screen.getByLabelText("New note")).toBeEnabled();
 
     await userEvent.click(screen.getByRole("button", { name: "Forget Lunch is at noon on Friday" }));
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-lunch");
@@ -838,20 +990,38 @@ describe("Memory", () => {
     api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
     api.getMemoryFiles.mockResolvedValue(memFiles({ user: GENERATED_USER_MD, userPrev: true }));
     render(<Memory />);
-    await userEvent.click(await screen.findByRole("tab", { name: "USER.md" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "About you (USER.md)" }));
     expect(screen.getByLabelText("USER.md")).toHaveValue(GENERATED_USER_MD);
     expect(screen.getByLabelText("USER.md")).toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Save USER.md" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore previous copy" })).toBeDisabled();
     expect(
       screen.getByText(
         "Generated from About you, so it can't be edited here. Change a fact above and this file follows.",
       ),
     ).toBeInTheDocument();
     // A hand-written SOUL.md stays editable.
-    await userEvent.click(screen.getByRole("tab", { name: "SOUL.md" }));
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
     expect(screen.getByLabelText("SOUL.md")).not.toHaveAttribute("readonly");
-    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Restore previous copy" })).toBeEnabled();
+  });
+
+  it("refreshes generated USER.md after a card change and keeps the SOUL.md draft", async () => {
+    const newest = GENERATED_USER_MD + "- Updated profile card\n";
+    api.getMemory.mockResolvedValue(notes({ rows: MIGRATED }));
+    api.getMemoryFiles
+      .mockResolvedValueOnce(memFiles({ user: GENERATED_USER_MD }))
+      .mockResolvedValueOnce(memFiles({ user: newest, soul: "Externally updated voice.\n" }));
+    render(<Memory />);
+    await userEvent.click(await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    const soul = screen.getByLabelText("SOUL.md");
+    await userEvent.clear(soul);
+    await userEvent.type(soul, "Unsaved voice");
+    act(() => notifyPersonalChange());
+    await userEvent.click(screen.getByRole("tab", { name: "About you (USER.md)" }));
+    await waitFor(() => expect(screen.getByLabelText("USER.md")).toHaveValue(newest));
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByLabelText("SOUL.md")).toHaveValue("Unsaved voice");
   });
 
   it("groups lines, searches them, and edits, pauses and forgets one", async () => {
@@ -902,6 +1072,37 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("button", { name: "Forget Has a dog called Biscuit" }));
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-dog");
     expect(await screen.findByText(/Nothing learned yet/)).toBeInTheDocument();
+  });
+
+  it("pins a Personal card and rolls back an auto SOUL update", async () => {
+    const learned = notes({ rows: [DOG] });
+    api.getMemory.mockResolvedValue(learned);
+    api.pinMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, pinned: true }] }));
+    api.getMemoryFiles.mockResolvedValue(
+      memFiles({
+        soulRollback: {
+          reason: "dialogue_reflect: soul drift (Keeps replies curt and dry)",
+          seq: 3,
+          canRollback: true,
+        },
+      }),
+    );
+    api.rollbackSoulMemory.mockResolvedValue(
+      memFiles({ soul: "Be brief.\n", soulRollback: null }),
+    );
+    render(<Memory />);
+    await screen.findByRole("button", { name: "Pin Has a dog called Biscuit" });
+    await userEvent.click(screen.getByRole("button", { name: "Pin Has a dog called Biscuit" }));
+    expect(api.pinMemoryRow).toHaveBeenCalledWith("mem-dog", true);
+    expect(
+      await screen.findByText("Pinned. Later reflection will leave this card alone."),
+    ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByRole("group", { name: "SOUL auto-update rollback" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Rollback" }));
+    expect(api.rollbackSoulMemory).toHaveBeenCalled();
+    expect(await screen.findByText("SOUL.md restored to the previous copy.")).toBeInTheDocument();
   });
 
   it("adds a line in your words under the group you pick", async () => {
@@ -1016,7 +1217,7 @@ describe("Memory", () => {
       status: "Reflect: checked 1 chat, added 1",
       diff: "+ Prefers autonomous end-to-end tool verification",
       boundaryNote:
-        "Personal contextual cards stay in local AMR memory, separate from SOUL.md (voice), MEMORY.md (manual notes), and USER.md (generated profile).",
+        "Saved details stay in your Personal cards, separate from SOUL.md (how Nyx responds), MEMORY.md (manual notes), and USER.md (your generated profile).",
       files: memFiles(),
     });
     render(<Memory />);
@@ -1042,9 +1243,9 @@ describe("Memory", () => {
     expect(screen.getByRole("list", { name: "How you like things done" })).toBeVisible();
     expect(screen.queryByRole("list", { name: "About you" })).toBeNull();
 
-    await userEvent.click(screen.getByRole("button", { name: "Reflect" }));
+    await userEvent.click(screen.getByRole("button", { name: "Review chats for memories" }));
     const lastReflect = await screen.findByLabelText("Last reflect");
-    expect(lastReflect).toHaveTextContent("separate from SOUL.md (voice), MEMORY.md");
+    expect(lastReflect).toHaveTextContent("separate from SOUL.md (how Nyx responds), MEMORY.md");
   });
 
   it("cleans up legacy raw chat noise and supports Undo on desktop while hiding cleanup on web", async () => {

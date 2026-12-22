@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -85,10 +86,21 @@ export function BoardDndProvider({
   onDrop: (id: string, act: BoardAct) => void;
 }) {
   const orderRef = useRef(order);
+  const onActiveChangeRef = useRef(onActiveChange);
+  const onOverChangeRef = useRef(onOverChange);
   useLayoutEffect(() => {
     orderRef.current = order;
-  }, [order]);
+    onActiveChangeRef.current = onActiveChange;
+    onOverChangeRef.current = onOverChange;
+  }, [order, onActiveChange, onOverChange]);
   const keyTarget = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      keyTarget.current = null;
+      onActiveChangeRef.current(null);
+      onOverChangeRef.current(null);
+    };
+  }, []);
 
   const coordinateGetter = useCallback<KeyboardCoordinateGetter>((event, { context }) => {
     const forward = keyDirection(event.code);

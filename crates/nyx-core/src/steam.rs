@@ -238,15 +238,46 @@ impl CoverKind {
             ],
         }
     }
+
+    /// Store CDN file names for this shape, best first. Tall asks for the 2x
+    /// library portrait, then the 1x copy, then the header and capsule when
+    /// the portrait 404s. Wide asks for the header, then the capsule.
+    pub fn cdn_names(self) -> &'static [&'static str] {
+        match self {
+            CoverKind::Tall => &[
+                "library_600x900_2x.jpg",
+                "library_600x900.jpg",
+                "header.jpg",
+                "capsule_616x353.jpg",
+                "library_capsule.jpg",
+            ],
+            CoverKind::Wide => &[
+                "header.jpg",
+                "capsule_616x353.jpg",
+                "library_hero.jpg",
+                "capsule_231x87.jpg",
+            ],
+        }
+    }
 }
 
 /// The public store CDN URL for one game's art (no key needed). Newer games
 /// also keep hashed copies, but these plain names still answer.
 pub fn cover_url(app_id: u32, kind: CoverKind) -> String {
-    format!(
-        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/{}",
-        kind.file()
-    )
+    cover_cdn_url(app_id, kind.file())
+}
+
+/// One named file on Steam's public store CDN.
+pub fn cover_cdn_url(app_id: u32, file: &str) -> String {
+    format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/{file}")
+}
+
+/// Every CDN URL for this shape, best first.
+pub fn cover_cdn_urls(app_id: u32, kind: CoverKind) -> Vec<String> {
+    kind.cdn_names()
+        .iter()
+        .map(|file| cover_cdn_url(app_id, file))
+        .collect()
 }
 
 /// Art the Steam client already saved on this PC, in
@@ -933,6 +964,16 @@ mod tests {
         assert_eq!(
             cover_url(570, CoverKind::Wide),
             "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/header.jpg"
+        );
+        assert_eq!(
+            cover_cdn_urls(570, CoverKind::Tall),
+            vec![
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/library_600x900_2x.jpg".to_string(),
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/library_600x900.jpg".to_string(),
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/header.jpg".to_string(),
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/capsule_616x353.jpg".to_string(),
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/library_capsule.jpg".to_string(),
+            ]
         );
         let root = std::env::temp_dir().join(format!("gh-steam-covers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

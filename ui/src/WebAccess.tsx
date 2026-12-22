@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getWebAccess, setLanListeners, setWebAccess, type WebAccess as Shape, type WebAccessTarget } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { usePoll } from "./features/poll/usePoll";
@@ -33,40 +33,76 @@ export function WebAccess() {
   const [web, setWeb] = useState<Shape | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [selectedLabel, setSelectedLabel] = useState<string>("LAN");
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
 
   useEffect(() => {
-    getWebAccess().then(setWeb, (err) => setNote(errorText(err)));
+    const seq = ++seqRef.current;
+    getWebAccess().then(
+      (next) => {
+        if (seq === seqRef.current) setWeb(next);
+      },
+      (err) => {
+        if (seq === seqRef.current) setNote(errorText(err));
+      },
+    );
   }, []);
 
   usePoll(
     () => {
-      getWebAccess().then(setWeb, () => {});
+      if (busyRef.current) return;
+      const seq = seqRef.current;
+      getWebAccess().then(
+        (next) => {
+          if (!busyRef.current && seq === seqRef.current) setWeb(next);
+        },
+        () => {},
+      );
     },
     { intervalMs: REFRESH_MS, enabled: Boolean(web?.on) },
   );
 
   async function turn(on: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setNote(null);
     try {
-      setWeb(await setWebAccess(on));
+      const next = await setWebAccess(on);
+      if (seq === seqRef.current) setWeb(next);
     } catch (err) {
-      setNote(errorText(err));
+      if (seq === seqRef.current) setNote(errorText(err));
+    } finally {
+      busyRef.current = false;
     }
   }
 
   async function toggleLan(allow: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setNote(null);
+    let stopped = false;
+    let nextLan = web?.lanAllowed ?? false;
     try {
-      const next = await setLanListeners(allow);
+      nextLan = await setLanListeners(allow);
       if (allow && web?.on) {
-        await setWebAccess(false);
-        setWeb(await setWebAccess(true));
+        const off = await setWebAccess(false);
+        stopped = true;
+        if (seq === seqRef.current) setWeb({ ...off, lanAllowed: nextLan });
+        const restarted = await setWebAccess(true);
+        if (seq === seqRef.current) setWeb(restarted);
       } else {
         const refreshed = await getWebAccess();
-        setWeb({ ...refreshed, lanAllowed: next });
+        if (seq === seqRef.current) setWeb({ ...refreshed, lanAllowed: nextLan });
       }
     } catch (err) {
-      setNote(errorText(err));
+      if (stopped && seq === seqRef.current) {
+        setWeb((cur) => (cur ? { ...cur, on: false, lanAllowed: nextLan } : cur));
+      }
+      if (seq === seqRef.current) setNote(errorText(err));
+    } finally {
+      busyRef.current = false;
     }
   }
 

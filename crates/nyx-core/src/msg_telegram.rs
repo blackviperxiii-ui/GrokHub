@@ -52,7 +52,7 @@ pub fn parse_updates(reply: &Value) -> (Vec<Incoming>, Option<i64>) {
         .iter()
         .filter_map(|u| u.get("update_id").and_then(Value::as_i64))
         .max()
-        .map(|id| id + 1);
+        .map(|id| id.saturating_add(1));
     let messages = updates.iter().filter_map(direct_message).collect();
     (messages, next)
 }
@@ -352,5 +352,12 @@ mod tests {
                 .count(),
             MAX_TEXT
         );
+    }
+
+    #[test]
+    fn parse_updates_saturates_max_update_id() {
+        let reply = json!({ "ok": true, "result": [{ "update_id": i64::MAX }] });
+        let (_, next) = parse_updates(&reply);
+        assert_eq!(next, Some(i64::MAX));
     }
 }

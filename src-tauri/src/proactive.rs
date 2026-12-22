@@ -179,8 +179,23 @@ fn gather(
         failed: &[],
         needs: &[],
     };
-    let ranked =
+    let mut ranked =
         pro::ProactiveEngine::new(Arc::new(move || now_ms)).gather(&watch, sources, granted);
+    // Earned chat anticipation (open loops / workflows) inside the same budget.
+    let budget = load_budget(config_dir);
+    let store = nyx_core::anticipation::load(config_dir);
+    let gaming = nyx_desktop::game_guard::peek().gaming;
+    let anticipate = nyx_core::anticipation::proactive_candidates(
+        &store,
+        nyx_core::anticipation::Gate {
+            quiet: false, // quiet is applied later by ProactiveBudget::surface
+            gaming,
+            budget_room: budget.room(now_ms),
+        },
+        0.7,
+        5.0,
+    );
+    ranked.extend(anticipate);
     nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME)).weigh(ranked)
 }
 

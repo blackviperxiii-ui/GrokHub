@@ -68,4 +68,24 @@ describe("Interests", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Removed sourdough. It won't come back.");
     expect(screen.getByText(INTERESTS_EMPTY)).toBeVisible();
   });
+
+  it("offers Try again on load failure and drops stale initial load after adding a topic", async () => {
+    api.getInterests.mockRejectedValueOnce("interests unavailable").mockResolvedValueOnce({ topics: [], note: "" });
+    render(<Interests />);
+    expect(await screen.findByRole("status")).toHaveTextContent("interests unavailable");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(INTERESTS_EMPTY)).toBeVisible();
+
+    let finishInitial!: (p: InterestPage) => void;
+    api.getInterests.mockReturnValueOnce(new Promise((r) => (finishInitial = r)));
+    api.addInterest.mockResolvedValueOnce({ topics: [topic({ topic: "lathe", source: "Added by you" })], note: "" });
+    render(<Interests />);
+    const inputs = screen.getAllByLabelText("Add a topic");
+    await userEvent.type(inputs[1]!, "lathe");
+    await userEvent.click(screen.getAllByRole("button", { name: "Add" })[1]!);
+    expect(await screen.findByRole("listitem", { name: "lathe" })).toBeVisible();
+    finishInitial({ topics: [], note: "" });
+    await Promise.resolve();
+    expect(screen.getByRole("listitem", { name: "lathe" })).toBeVisible();
+  });
 });

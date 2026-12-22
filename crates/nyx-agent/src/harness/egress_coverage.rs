@@ -68,6 +68,7 @@ const WRAPPED: &[(&str, usize, &str)] = &[
     ("nyx-agent/src/route/local_spec.rs", 2, "measure: the speed test's and the refusal check's loopback chat/completions to the sidecar each just started; no egress line"),
     ("nyx-agent/src/route/local_kv.rs", 2, "slot_call and warm_up: loopback /slots save and restore and a one-token warm-up chat/completions to the sidecar that just loaded, with its bearer token; no egress line (on-device)"),
     ("nyx-agent/src/route/local_bench.rs", 1, "measure_first_load_http: loopback-only /v1/chat/completions with offline::check_url before http::agent; no egress line (on-device)"),
+    ("nyx-agent/src/route/hybrid/summary.rs", 1, "hybrid summary worker: loopback-only chat/completions to the local llama-server; no egress line"),
     ("nyx-agent/src/route/sources.rs", 1, "XaiApiSource::get / XaiProbeTransport::send: guard_egress (no user data) to api.x.ai"),
     ("nyx-agent/src/plugins.rs", 1, "fetch_marketplace: guard_quiet (no user data)"),
     (
@@ -83,6 +84,7 @@ const WRAPPED: &[(&str, usize, &str)] = &[
     ("nyx-hub/src/node_client.rs", 1, "the `node` companion's link to the app's companion host: host_call runs host_address (a private number address only) before every call, no redirects; it never leaves the LAN, so no egress line"),
     ("nyx-agent/src/mods_net.rs", 1, "ModsNet::once (both shells): guard_quiet (chat when a search carries text) to the mod source's own hosts, redirects checked by hand, public IPs only"),
     ("nyx-agent/src/xai_keychain.rs", 1, "Sign in with Grok get_json / post_form (desktop app and grokhub-hub --oauth): guard_quiet (codes and tokens only) before every call; the test override is loopback only"),
+    ("nyx-agent/src/chatgpt_plan.rs", 1, "Sign in with ChatGPT: one http::agent; token calls use guard_quiet, plan chats use guard_egress and the OpenAI destination grant"),
     ("nyx-agent/src/channels_net.rs", 7, "messaging channels: TelegramLink's agent (guard_quiet before every getUpdates / getMe, no user data, and sendMessage: no data for the pairing text, chat for an answer; the guard target leaves the token out), DiscordLink's REST agent (guard_quiet before each message send, same classes) and its Gateway socket (guard_quiet before each connect, no user data; only Discord's own hosts are dialed again), SlackLink's Web API agent (guard_quiet before every auth.test / apps.connections.open, no user data, and chat.postMessage, same classes as Telegram; tokens ride in a header) and its Socket Mode socket (guard_quiet on the host alone, without the one-time ticket, and only a slack.com host is dialed), and SignalLink's three agents for the signal-cli daemon (calls, the event stream, and finishLink's wait; guard_quiet before every call, a loopback-only resolver, and only the person's own Note to Self is read or answered)"),
     ("nyx-agent/src/outbound_hooks.rs", 1, "outbound signed lifecycle webhooks: offline::refuse + guard_quiet + public_only before each POST"),
     ("nyx-agent/src/telephony_net.rs", 1, "telephony calls: offline::refuse + guard_quiet (Chat) before http::agent"),

@@ -311,7 +311,16 @@ fn unpack_and_verify(tar_gz: &[u8], expected_commit: &str) -> Result<ParsedArchi
     let mut plugin_name: Option<String> = None;
     let mut skills: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
 
+    const VSTACK_MAX_ENTRIES: usize = 2048;
+    const VSTACK_TOTAL_CAP: u64 = 64 * 1024 * 1024;
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+
     for entry in entries {
+        entry_count += 1;
+        if entry_count > VSTACK_MAX_ENTRIES {
+            return Err("upstream archive has too many entries".to_string());
+        }
         let mut entry = entry.map_err(|e| format!("read archive entry: {e}"))?;
         let kind = entry.header().entry_type();
         if kind == EntryType::Directory
@@ -360,17 +369,21 @@ fn unpack_and_verify(tar_gz: &[u8], expected_commit: &str) -> Result<ParsedArchi
             .header()
             .size()
             .map_err(|e| format!("entry size: {e}"))?;
-        if size as usize > VSTACK_ENTRY_CAP {
+        if size > VSTACK_ENTRY_CAP as u64 {
             return Err(format!("archive entry too large: {path_str}"));
         }
         let mut buf = Vec::with_capacity(size as usize);
         entry
             .by_ref()
-            .take((VSTACK_ENTRY_CAP + 1) as u64)
+            .take((VSTACK_ENTRY_CAP as u64).saturating_add(1))
             .read_to_end(&mut buf)
             .map_err(|e| format!("read {path_str}: {e}"))?;
         if buf.len() > VSTACK_ENTRY_CAP {
             return Err(format!("archive entry exceeded cap: {path_str}"));
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > VSTACK_TOTAL_CAP {
+            return Err("upstream archive exceeded total uncompressed size limit".to_string());
         }
 
         match rest.as_slice() {

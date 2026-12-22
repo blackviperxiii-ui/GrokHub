@@ -16,6 +16,7 @@ import "./features/code/Code.css";
 
 export const SESSIONS_EMPTY =
   "No conversations match this board yet. Chats from the last 72 hours land here by rules and pins.";
+export const SESSIONS_FILTERED_EMPTY = "No conversations match these filters.";
 export const SESSIONS_HELP =
   "Chats from the last 72 hours are sorted here automatically. Pin a chat to a column, filter the list, or describe how you want columns organized.";
 export const STAMP_EVERY_MS = 3000;
@@ -161,6 +162,39 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
     }
   }
 
+  async function clearQuery() {
+    if (!applied) {
+      setQuery("");
+      return;
+    }
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setQuery("");
+    setApplied("");
+    setBusy(true);
+    try {
+      await refresh(filter, "");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function clearFilters() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setFilter("everyone");
+    setQuery("");
+    setApplied("");
+    setBusy(true);
+    try {
+      await refresh("everyone", "");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
   async function pin(tile: SessionsTile, columnId: string) {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -206,6 +240,7 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
   }
 
   function onAgentKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter") {
       event.preventDefault();
       void askAgent(event as unknown as FormEvent);
@@ -244,6 +279,11 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
           <button type="submit" disabled={busy}>
             Apply
           </button>
+          {query || applied ? (
+            <button type="button" className="quiet" disabled={busy} onClick={() => void clearQuery()}>
+              Clear
+            </button>
+          ) : null}
         </form>
       </div>
       <form className="sessions-agent" onSubmit={askAgent}>
@@ -336,7 +376,23 @@ export function SessionsBoard({ onOpenChat }: { onOpenChat: (id: string) => void
               </section>
             ))}
           </div>
-          {page.shown === 0 ? <p className="sessions-empty">{SESSIONS_EMPTY}</p> : null}
+          {page.shown === 0 ? (
+            page.total > 0 ? (
+              <div className="sessions-empty">
+                <p>{SESSIONS_FILTERED_EMPTY}</p>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => void clearFilters()}
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <p className="sessions-empty">{SESSIONS_EMPTY}</p>
+            )
+          ) : null}
         </>
       ) : loading ? (
         <div

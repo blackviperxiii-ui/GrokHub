@@ -1139,6 +1139,7 @@ impl AmrStore {
             && self.index_path().is_file()
             && !is_proposed(node)
             && !path.with_extension(TOMBSTONE_EXT).is_file()
+            && !path.with_extension(PAUSED_EXT).is_file()
         {
             AmrIndex::open(&self.index_path())?.add(node)?;
         }
@@ -1182,39 +1183,50 @@ impl AmrStore {
         Ok(node.profile.evidence)
     }
 
-    /// Merge updated structured contextual metadata into an existing live node
-    /// and bump its evidence count.
+    /// Incorporate new evidence only into an eligible inferred card. A
+    /// repeated inference cannot reopen a correction or write the metadata
+    /// of a private observation into a less restricted existing card.
     pub(super) fn touch_context(
         &self,
         id: &str,
         meta: &ContextMeta,
+        sensitivity: Sensitivity,
         now_ms: u64,
     ) -> Result<u32, AmrError> {
-        let mut node = self
-            .live_node(id)
-            .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
-        node.add_evidence(1);
-        let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
-        node.profile.last_seen = stamp.clone();
-        node.updated = stamp;
-        if !meta.why_saved.trim().is_empty() {
-            node.why_saved = redact_secrets(meta.why_saved.trim());
-        }
-        if !meta.learned.trim().is_empty() {
-            node.learned = redact_secrets(meta.learned.trim());
-        }
-        if !meta.continue_learning.trim().is_empty() {
-            node.continue_learning = redact_secrets(meta.continue_learning.trim());
-        }
-        if !meta.category.trim().is_empty() {
-            node.category = redact_secrets(meta.category.trim());
-            if node.profile.category.is_none() {
-                node.profile.category =
-                    super::schema::Category::parse(&node.category.to_ascii_lowercase()).ok();
+        self.with_root_lock(|| {
+            let mut node = self
+                .live_node(id)
+                .ok_or_else(|| AmrError::MissingNode(id.to_string()))?;
+            if node.source == "user"
+                || self.is_paused(id)
+                || self.superseded_ids().contains(id)
+                || sensitivity_rank(sensitivity) > sensitivity_rank(node.sensitivity)
+            {
+                return Ok(node.profile.evidence());
             }
-        }
-        self.rewrite(&node)?;
-        Ok(node.profile.evidence)
+            node.add_evidence(1);
+            let stamp = crate::oauth::unix_ms_to_rfc3339(now_ms);
+            node.profile.last_seen = stamp.clone();
+            node.updated = stamp;
+            if !meta.why_saved.trim().is_empty() {
+                node.why_saved = redact_secrets(meta.why_saved.trim());
+            }
+            if !meta.learned.trim().is_empty() {
+                node.learned = redact_secrets(meta.learned.trim());
+            }
+            if !meta.continue_learning.trim().is_empty() {
+                node.continue_learning = redact_secrets(meta.continue_learning.trim());
+            }
+            if !meta.category.trim().is_empty() {
+                node.category = redact_secrets(meta.category.trim());
+                if node.profile.category.is_none() {
+                    node.profile.category =
+                        super::schema::Category::parse(&node.category.to_ascii_lowercase()).ok();
+                }
+            }
+            self.rewrite_locked(&node)?;
+            Ok(node.profile.evidence)
+        })
     }
 
     /// A recalled fact the reply used: `last_seen` moves to `now_ms`, and

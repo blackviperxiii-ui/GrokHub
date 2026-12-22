@@ -67,6 +67,9 @@ pub struct RouteCall<'a> {
     pub effort: Option<&'a str>,
     pub episode: &'a str,
     pub step: u32,
+    /// Stable process-local user-turn epoch from the native run loop.
+    /// Legacy and synthetic callers without an epoch use the text hash.
+    pub turn_id: Option<u64>,
     /// The chat's span session, for VerifyGate lookups.
     pub session: &'a str,
     pub ctx_tokens: u64,
@@ -433,6 +436,15 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     };
     let until = now_ms.saturating_add(ms);
     cool_until(config_dir, model, until);
+    // Privacy settings belong to the OpenRouter account: one refused `:free`
+    // model means the rest of that pool will refuse the same way.
+    if policy_refused(err) && super::providers::is_free_model(model) {
+        cool_until(
+            config_dir,
+            OPENROUTER_FREE_POOL,
+            now_ms.saturating_add(OUT_FOR_SESSION_MS),
+        );
+    }
     if matches!(rule, "handoff:credit" | "handoff:auth") {
         if let Some(account) = account_key(model) {
             cool_until(config_dir, &account, until);
@@ -492,6 +504,7 @@ pub(crate) fn cooling(config_dir: &Path, model: &str, now_ms: u64) -> bool {
     let hot = |key: &str| m.get(key).is_some_and(|until| now_ms < *until);
     hot(model)
         || (!model.ends_with(":free") && account_key(model).is_some_and(|account| hot(&account)))
+        || (super::providers::is_free_model(model) && hot(OPENROUTER_FREE_POOL))
         || (!model.contains('/') && !super::local::is_local(model) && hot("xai/*"))
 }
 
@@ -524,6 +537,8 @@ struct SessionPin {
     model: String,
     turn: u64,
     turns: u32,
+    everyday_model: Option<String>,
+    light_route: Option<nyx_core::model_registry::Route>,
 }
 
 static SESSION_MODELS: Mutex<Option<BTreeMap<String, SessionPin>>> = Mutex::new(None);
@@ -537,6 +552,20 @@ pub(super) fn session_model(key: &str) -> Option<(String, u32)> {
         .and_then(|m| m.get(key).map(|p| (p.model.clone(), p.turns)))
 }
 
+/// The chat's last non-heavy everyday model and light provider route.
+pub(super) fn session_everyday(
+    key: &str,
+) -> Option<(Option<String>, Option<nyx_core::model_registry::Route>)> {
+    SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| {
+            m.get(key)
+                .map(|p| (p.everyday_model.clone(), p.light_route))
+        })
+}
+
 pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
     let mut g = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(BTreeMap::new);
@@ -547,12 +576,36 @@ pub(super) fn keep_session_model(key: &str, turn: u64, model: &str) {
         model: String::new(),
         turn,
         turns: 1,
+        everyday_model: None,
+        light_route: None,
     });
     if pin.turn != turn {
         pin.turn = turn;
         pin.turns = pin.turns.saturating_add(1);
     }
     pin.model = model.to_string();
+}
+
+pub(super) fn keep_session_everyday(
+    key: &str,
+    turn: u64,
+    model: &str,
+    route: Option<nyx_core::model_registry::Route>,
+) {
+    let mut g = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(BTreeMap::new);
+    if m.len() >= EPISODES_CAP && !m.contains_key(key) {
+        m.clear();
+    }
+    let pin = m.entry(key.to_string()).or_insert(SessionPin {
+        model: model.to_string(),
+        turn,
+        turns: 1,
+        everyday_model: None,
+        light_route: None,
+    });
+    pin.everyday_model = Some(model.to_string());
+    pin.light_route = route;
 }
 
 fn episode_model(key: &str, turn: u64) -> Option<String> {
@@ -605,6 +658,8 @@ pub struct Decision {
     pub timing: BTreeMap<String, u32>,
     /// Brain 2: the turn's goal, logged with the route.
     pub goal: Option<super::goal::RouteGoal>,
+    /// Local-only evidence: alternative policy picks, never dispatched.
+    pub comparison: Option<super::log::RouteComparison>,
 }
 
 impl Decision {
@@ -705,10 +760,22 @@ fn episode_key<'a>(call: &RouteCall<'a>) -> &'a str {
     }
 }
 
+/// Native submissions get one ephemeral identity per run, not per request.
+/// No prompt text, persisted identity, or wall-clock uniqueness is needed.
+pub(crate) fn new_user_turn_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn call_turn(call: &RouteCall<'_>) -> u64 {
+    call.turn_id.unwrap_or_else(|| turn_hash(call.text))
+}
+
 /// The sizing tracker's key for a call: its episode and turn, the same pair
 /// the ladder's step count uses ([`super::sizing`]).
 fn sizing_key(call: &RouteCall<'_>) -> String {
-    format!("{}\u{1f}{}", episode_key(call), turn_hash(call.text))
+    format!("{}\u{1f}{}", episode_key(call), call_turn(call))
 }
 
 /// VerifyGate rejects so far in the episode, and whether its latest check passed.
@@ -810,7 +877,7 @@ fn decide_inspect_inner(
     let rt = offline_estimator();
     let key = episode_key(call);
     let base_row = class_row(call.class);
-    let turn = turn_hash(call.text);
+    let turn = call_turn(call);
     // A typed chat turn reads its own kind: the lane (its band and model
     // needs) and the effort to start at, blended with its nearest labeled
     // turns when the embedding model is on disk. Everything else keeps its class.
@@ -825,6 +892,13 @@ fn decide_inspect_inner(
             prior: super::ask::prior(key),
         };
         let read = super::ask::read(call.text, &cx);
+        // Sensitive text must not be embedded or retained by the learner.
+        // If a late policy signal marks this same turn sensitive, discard
+        // only that pending example; don't discard an earlier clean turn.
+        if call.sensitive {
+            super::knn::forget_turn(key, turn);
+            return read;
+        }
         // A scratch chat's turns blend with the bank but never join it.
         let bank_key = if crate::scratch::is_scratch(call.session) {
             ""
@@ -898,6 +972,7 @@ fn decide_inspect_inner(
     // C10: a step of a typed chat turn that hit trouble, and the turn's band
     // and ladder class for the learner.
     let mut trouble = false;
+    let mut first_typed_step = false;
     let mut chat_band: Option<(Band, &'static str)> = None;
     let pick = match row {
         Some(_) if holdout => Some(Pick {
@@ -919,6 +994,7 @@ fn decide_inspect_inner(
                     as usize;
             }
             let new_turn = ladder::is_new_turn(key, own, turn);
+            first_typed_step = new_turn && ask.is_some();
             if new_turn {
                 let sig = if call.signature.is_empty() {
                     topic_signature(call.text)
@@ -995,9 +1071,11 @@ fn decide_inspect_inner(
     let redo = ask.is_some() && (is_correction(call.text) || super::ask::asks_redo(call.text));
     if !retry && ask.is_some() && !key.is_empty() {
         // The bank learns from turns the read started, never the holdout's fixed rung.
-        match &pick {
-            Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
-            _ => super::knn::forget(key),
+        if !call.sensitive {
+            match &pick {
+                Some(p) if !holdout => super::knn::note_rung(key, turn, p.rung),
+                _ => super::knn::forget(key),
+            }
         }
         // C10: a new turn settles the last one for the learner.
         super::bandit::on_call(config_dir, key, turn, trouble, redo, now_ms);
@@ -1009,22 +1087,6 @@ fn decide_inspect_inner(
         "{key}\u{1f}{}",
         base_row.map(|r| r.class).unwrap_or(call.class)
     );
-    let mut pin_turns = None;
-    let sticky = if key.is_empty() {
-        None
-    } else {
-        episode_model(&class_key, turn).or_else(|| {
-            // D12: a long chat keeps its model between turns: a switch
-            // re-sends the whole history uncached. Attention still breaks it
-            // for a turn that needs a stronger model, and a cheaper one takes
-            // over only when the saving beats the re-send.
-            let (model, turns) = (ask.is_some() && call.ctx_tokens >= SESSION_KEEP_TOKENS)
-                .then(|| session_model(key))
-                .flatten()?;
-            pin_turns = Some(turns);
-            Some(model)
-        })
-    };
     let voice_reply = super::voice_route::active_reply_pref(config_dir);
     // Code-tab local-only follows the conversation being answered. A Code
     // chat in `session` does not force a different episode (Chat, Pulse).
@@ -1053,114 +1115,7 @@ fn decide_inspect_inner(
             });
     // Order 0.1292: stall step 4 moved this turn to a stronger model.
     let stall_model = super::escalate::held(call.session);
-    let sticky = sticky
-        .filter(|m| stall_model.as_deref().is_none_or(|s| s == m.as_str()))
-        .filter(|m| !user_bench.matches_model(m))
-        .filter(|m| !cooling(config_dir, m, now_ms))
-        .filter(|m| !code_local_only || super::local::is_local(m))
-        .filter(|m| match &voice_reply {
-            None => true,
-            Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
-        });
-    // A switch away from the kept model re-sends the history uncached, unless
-    // it goes uncached anyway: the provider's cache outlived its idle gap, or
-    // a compaction rebuilt the prefix. A background call (the compaction's
-    // own summary) never uses up the compaction's free switch.
-    let switch_free = if key.is_empty() {
-        None
-    } else {
-        let idle_ms = super::switch_cost::touch(key, now_ms);
-        let compacted = !call.class.trim().starts_with("background:")
-            && super::switch_cost::take_compacted(key);
-        sticky
-            .as_deref()
-            .and_then(|m| super::switch_cost::switch_free(compacted, m, idle_ms))
-    };
-    // PR E: a failed verify on an on-device turn asks the next online pick to escalate.
-    if rejects.unwrap_or(0) > 0 && !verify_ok {
-        let was_local = sticky.as_deref().is_some_and(super::local::is_local)
-            || super::local::is_local(call.model)
-            || call.provider == super::local::PROVIDER_LOCAL;
-        if was_local {
-            super::local::note_local_verify_failed(true);
-        }
-    }
-    let base_table = table_snapshot(config_dir);
-    let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
-        (None, true) => base_table,
-        (order, _) => {
-            let mut t = tune::tuned_table(&base_table, &tuned.tuning);
-            if let (Some(m), Some(r)) = (order, row) {
-                t = tune::with_order(&t, r.class, m);
-            }
-            Arc::new(t)
-        }
-    };
-    laps.mark("route:table");
-    let origin = call.origin.unwrap_or_else(current_origin);
-    let steps = if key.is_empty() {
-        1
-    } else if retry {
-        peek_step(&class_key, turn)
-    } else {
-        note_step(&class_key, turn)
-    };
-    // R3b: a provider you added only with its key and a grant covering this call's data.
-    let providers = if call.providers {
-        super::providers::usable(config_dir, super::providers::call_data(call.sensitive))
-    } else {
-        Vec::new()
-    };
-    laps.mark("route:providers");
-    let mut latency = Latency::of(origin, facing, steps, call.deadline_ms, now_ms);
-    if voice_auto_fast {
-        latency.waiting_live = true;
-    }
-    let spend = Spend {
-        latency,
-        background: !facing || spend::background_origin(origin),
-        providers,
-    };
-    let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
-    let escalate_bias = super::feedback::load(config_dir).bias(class_key_for_bias);
-    let prior_escalated = sticky.as_ref().is_some_and(|_| {
-        // Episode already on a model: treat as prior escalate when sticky differs from current.
-        sticky.as_deref().is_some_and(|m| m != call.model)
-    });
-    // Failover PR 5: size the turn before it runs (a long task goes to Grok,
-    // not to a free model's small allowance), folded with what this turn has
-    // already done — a turn that outgrows its size mid-flight is upgraded to
-    // long, so its remaining picks and failovers treat it as one.
-    let fresh_size = super::sizing::estimate(&super::sizing::SizeInput {
-        d,
-        planned_tools: call.planned_tools,
-        plan_mode: call.plan_mode,
-        needs_tools: call.needs_tools,
-        needs_image: call.needs_image,
-        reasoning: super::lane_needs_reasoning(lane.unwrap_or(call.class)),
-        ctx_tokens: call.ctx_tokens,
-        session_kept_tokens: if pin_turns.is_some() || steps > 1 {
-            call.ctx_tokens
-        } else {
-            0
-        },
-        learned_output_tokens: super::sizing::learned_output_tokens(config_dir, call.class, now_ms),
-    });
-    let (size_est, size_upgraded) = if key.is_empty() {
-        (fresh_size, false)
-    } else if retry {
-        super::sizing::peek_turn_estimate(&sizing_key(call), turn, fresh_size)
-    } else {
-        super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
-    };
-    if !retry {
-        super::sizing::note_latest(
-            call.session,
-            turn,
-            size_est.size,
-            size_est.expected_tool_steps,
-        );
-    }
+    super::local_vision::HelperScope::note_privacy(call.sensitive, call.cloud_grant);
     let mut local_gate = LocalGate::now(call.sensitive, call.cloud_grant, call.hard_tool);
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
@@ -1205,6 +1160,222 @@ fn decide_inspect_inner(
     if gaming_guard {
         super::local_prewarm::cancel();
     }
+    let class_key_for_bias = row.map(|r| r.class).unwrap_or(call.class);
+    let escalate_bias = super::feedback::load(config_dir).bias(class_key_for_bias);
+    let same_turn_sticky = if key.is_empty() {
+        None
+    } else {
+        episode_model(&class_key, turn)
+    };
+    let same_turn_prior_escalated = same_turn_sticky.as_deref().is_some_and(|m| {
+        m != call.model
+            && super::attention::reasoning_of(&reg, m)
+                > super::attention::reasoning_of(&reg, call.model)
+    });
+    let attn = super::attention::decide(&super::attention::AttentionInput {
+        class: lane.unwrap_or(call.class),
+        text: call.text,
+        d,
+        needs_tools: call.needs_tools,
+        ctx_tokens: call.ctx_tokens,
+        hard_tool: local_gate.hard_tool,
+        steer,
+        escalate_bias,
+        prior_escalated: same_turn_prior_escalated,
+    });
+    let clear_change = !light_chat
+        || call.needs_image
+        || steer == super::ladder::Steer::Harder
+        || named_model.is_some()
+        || heavy_cloud_override.is_some()
+        || stall_model.is_some()
+        || call.adult
+        || code_local_only
+        || local_gate.offline_switch
+        || local_gate.offline
+        || attn.kind.breaks_episode_sticky();
+    let will_use_warm_local = (!chat_online_first
+        || chat_may_use_warm(
+            light_chat,
+            code_holds_local,
+            super::local_sidecar::loaded().map(|l| l.stand_in),
+        ))
+        && !gaming_guard
+        && super::local::warm_runtime().is_some();
+    let base_table = table_snapshot(config_dir);
+    let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
+        (None, true) => base_table,
+        (order, _) => {
+            let mut t = tune::tuned_table(&base_table, &tuned.tuning);
+            if let (Some(m), Some(r)) = (order, row) {
+                t = tune::with_order(&t, r.class, m);
+            }
+            Arc::new(t)
+        }
+    };
+    laps.mark("route:table");
+    let effective_mlane = super::model_lane_for(
+        light_chat,
+        call.needs_image,
+        attn.kind,
+        ask.as_ref().map(|a| a.kind),
+        lane.unwrap_or(call.class),
+        &table,
+    );
+    let everyday_ok = |em: &str| {
+        !super::is_multi_agent(em)
+            && !super::is_heavy_tier(&reg, em)
+            && super::auto_ok(&reg, &profiles, effective_mlane, em)
+            && !user_bench.matches_model(em)
+            && !cooling(config_dir, em, now_ms)
+            && !code_local_only
+            && match &voice_reply {
+                None => true,
+                Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(em),
+            }
+            && reg.get(em).is_some_and(|r| {
+                r.meta
+                    .card
+                    .gone_since
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            })
+    };
+    let (everyday_model, raw_light_route) = if key.is_empty() {
+        (None, None)
+    } else {
+        session_everyday(key).unwrap_or((None, None))
+    };
+    let healthy_everyday = everyday_model.filter(|em| everyday_ok(em));
+    let light_provider = healthy_everyday.as_ref().and(raw_light_route);
+    let mut pin_turns = None;
+    let is_same_turn = same_turn_sticky.is_some();
+    let sticky = if key.is_empty() {
+        None
+    } else if let Some(ep) = same_turn_sticky {
+        Some(ep)
+    } else if ask.is_some() && call.ctx_tokens >= SESSION_KEEP_TOKENS {
+        // D12: a long chat keeps its model between turns: a switch
+        // re-sends the whole history uncached. Multi-agent is never kept,
+        // and casual turns drop heavy/flagship tiers back to everyday.
+        session_model(key).and_then(|(model, turns)| {
+            let drop_ma = super::is_multi_agent(&model);
+            let drop_heavy = light_chat && !clear_change && super::is_heavy_tier(&reg, &model);
+            if drop_ma || drop_heavy {
+                if light_chat && !clear_change {
+                    healthy_everyday.clone()
+                } else {
+                    None
+                }
+            } else {
+                pin_turns = Some(turns);
+                Some(model)
+            }
+        })
+    } else if !clear_change && light_chat && !will_use_warm_local {
+        healthy_everyday.clone()
+    } else {
+        None
+    };
+    let sticky = sticky
+        .filter(|m| !super::is_multi_agent(m))
+        .filter(|m| is_same_turn || !light_chat || clear_change || !super::is_heavy_tier(&reg, m))
+        .filter(|m| stall_model.as_deref().is_none_or(|s| s == m.as_str()))
+        .filter(|m| !user_bench.matches_model(m))
+        .filter(|m| !cooling(config_dir, m, now_ms))
+        .filter(|m| !code_local_only || super::local::is_local(m))
+        .filter(|m| match &voice_reply {
+            None => true,
+            Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
+        });
+    // A switch away from the kept model re-sends the history uncached, unless
+    // it goes uncached anyway: the provider's cache outlived its idle gap, or
+    // a compaction rebuilt the prefix. A background call (the compaction's
+    // own summary) never uses up the compaction's free switch.
+    let switch_free = if key.is_empty() {
+        None
+    } else {
+        let idle_ms = super::switch_cost::touch(key, now_ms);
+        let compacted = !call.class.trim().starts_with("background:")
+            && super::switch_cost::take_compacted(key);
+        sticky
+            .as_deref()
+            .and_then(|m| super::switch_cost::switch_free(compacted, m, idle_ms))
+    };
+    // PR E: a failed verify on an on-device turn asks the next online pick to escalate.
+    if rejects.unwrap_or(0) > 0 && !verify_ok {
+        let was_local = sticky.as_deref().is_some_and(super::local::is_local)
+            || super::local::is_local(call.model)
+            || call.provider == super::local::PROVIDER_LOCAL;
+        if was_local {
+            super::local::note_local_verify_failed(true);
+        }
+    }
+    let origin = call.origin.unwrap_or_else(current_origin);
+    let steps = if key.is_empty() {
+        1
+    } else if retry {
+        peek_step(&class_key, turn)
+    } else {
+        note_step(&class_key, turn)
+    };
+    // R3b: a provider you added only with its key and a grant covering this call's data.
+    let providers = if call.providers {
+        super::providers::usable(config_dir, super::providers::call_data(call.sensitive))
+    } else {
+        Vec::new()
+    };
+    laps.mark("route:providers");
+    let mut latency = Latency::of(origin, facing, steps, call.deadline_ms, now_ms);
+    if voice_auto_fast {
+        latency.waiting_live = true;
+    }
+    let spend = Spend {
+        latency,
+        background: !facing || spend::background_origin(origin),
+        providers,
+        chatgpt_plan: call.providers
+            && crate::chatgpt_plan::usable(
+                config_dir,
+                super::providers::call_data(call.sensitive),
+            ),
+    };
+    let prior_escalated = same_turn_prior_escalated;
+    // Failover PR 5: size the turn before it runs (a long task goes to Grok,
+    // not to a free model's small allowance), folded with what this turn has
+    // already done — a turn that outgrows its size mid-flight is upgraded to
+    // long, so its remaining picks and failovers treat it as one.
+    let fresh_size = super::sizing::estimate(&super::sizing::SizeInput {
+        d,
+        planned_tools: call.planned_tools,
+        plan_mode: call.plan_mode,
+        needs_tools: call.needs_tools,
+        needs_image: call.needs_image,
+        reasoning: super::lane_needs_reasoning(lane.unwrap_or(call.class)),
+        ctx_tokens: call.ctx_tokens,
+        session_kept_tokens: if pin_turns.is_some() || steps > 1 {
+            call.ctx_tokens
+        } else {
+            0
+        },
+        learned_output_tokens: super::sizing::learned_output_tokens(config_dir, call.class, now_ms),
+    });
+    let (size_est, size_upgraded) = if key.is_empty() {
+        (fresh_size, false)
+    } else if retry {
+        super::sizing::peek_turn_estimate(&sizing_key(call), turn, fresh_size)
+    } else {
+        super::sizing::turn_estimate(&sizing_key(call), turn, fresh_size, call.ctx_tokens, now_ms)
+    };
+    if !retry {
+        super::sizing::note_latest(
+            call.session,
+            turn,
+            size_est.size,
+            size_est.expected_tool_steps,
+        );
+    }
     // Saved Long reasoning prefs stay on disk for old files; they no longer steer.
     let input = RouteInput {
         provider: call.provider,
@@ -1241,15 +1412,13 @@ fn decide_inspect_inner(
         // Failover PR 5: whether a local model is already loaded, for the
         // warm-local default. Never starts the sidecar to find out.
         // Chat is online-first always and never uses warm-local.
-        local_warm: (!chat_online_first
-            || chat_may_use_warm(
-                light_chat,
-                code_holds_local,
-                super::local_sidecar::loaded().map(|l| l.stand_in),
-            ))
-            && !gaming_guard
-            && super::local::warm_runtime().is_some(),
+        local_warm: will_use_warm_local,
         light_chat,
+        light_provider: if light_chat && !call.adult {
+            light_provider
+        } else {
+            None
+        },
         ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
@@ -1275,7 +1444,10 @@ fn decide_inspect_inner(
         // Failover step 9: one low-risk episode in twenty that runs in the
         // open (no tuner mark, nothing sensitive or explicit, no pinned
         // model, no step-up) lets a model on tryout lead its small turns.
+        // Disabled on typed chat and chat_online_first surfaces.
         probation_canary: (tune::canary_eligible(&risk)
+            && ask.is_none()
+            && !chat_online_first
             && st.mark.is_none()
             && pin_turns.is_none()
             && !call.step_up
@@ -1373,6 +1545,14 @@ fn decide_inspect_inner(
             } else {
                 None
             };
+            let no_sample = matches!(
+                a.kind,
+                super::ask::AskKind::Greeting
+                    | super::ask::AskKind::Chat
+                    | super::ask::AskKind::QuickFact
+                    | super::ask::AskKind::Creative
+                    | super::ask::AskKind::Explain
+            ) || d < 0.45;
             let steer = super::bandit::Steer {
                 config_dir,
                 key,
@@ -1382,6 +1562,7 @@ fn decide_inspect_inner(
                 band,
                 guard,
                 hold: holdout,
+                no_sample,
             };
             route = super::bandit::steer(&steer, route, &input, &reg, &profiles, &table, now_ms);
         } else {
@@ -1392,7 +1573,21 @@ fn decide_inspect_inner(
         route.rule_ids.splice(0..0, a.rules.iter().cloned());
         super::ask::remember(key, a.kind);
         if !route.no_route && !key.is_empty() && !call.adult {
-            keep_session_model(key, turn, route.base.as_deref().unwrap_or(&route.model));
+            let chosen_base = route.base.as_deref().unwrap_or(&route.model);
+            if !super::is_multi_agent(chosen_base) {
+                keep_session_model(key, turn, chosen_base);
+                if light_chat
+                    && !super::local::is_local(chosen_base)
+                    && !super::is_heavy_tier(&reg, chosen_base)
+                {
+                    keep_session_everyday(
+                        key,
+                        turn,
+                        chosen_base,
+                        reg.get(chosen_base).map(|r| r.route()),
+                    );
+                }
+            }
         }
     }
     if size_upgraded {
@@ -1410,6 +1605,20 @@ fn decide_inspect_inner(
         }
         tune_mark = Some(mark);
     }
+    // Compare policy objectives at the same decision boundary. Keep every
+    // eligibility constraint, pin, and residency signal on the real input.
+    let comparison = (!retry
+        && first_typed_step
+        && !call.sensitive
+        && !call.adult
+        && nyx_core::adult_guard::check(super::ask::own_words(call.text))
+            == nyx_core::adult_guard::Risk::Clean
+        && !gaming_guard
+        && !holdout
+        && !call.step_up
+        && !route.no_route
+        && !key.is_empty())
+    .then(|| compare_objectives(&input, &reg, &profiles, &table, now_ms));
     laps.mark("route:shadow");
     let live = POLICY_LIVE && row.is_some();
     // Item 34: between boundaries the segment's first effort is sent again.
@@ -1489,6 +1698,7 @@ fn decide_inspect_inner(
         tune: tune_mark,
         timing,
         goal,
+        comparison,
     }
 }
 
@@ -1528,6 +1738,7 @@ pub fn online_usable(config_dir: &Path) -> bool {
         return true;
     }
     !super::providers::usable(config_dir, super::providers::call_data(false)).is_empty()
+        || crate::chatgpt_plan::usable(config_dir, super::providers::CALL_DATA)
 }
 
 /// Long-reasoning online/offline confirm when both sides are usable and no
@@ -1569,14 +1780,14 @@ fn shadow_mark(
     let ok = match &c.change {
         Some(tune::Change::Order { model }) => {
             let t = tune::with_order(table, row.class, model);
-            let r = Router::choose(&shadow, reg, profiles, &t, now_ms);
+            let r = Router::choose_shadow(&shadow, reg, profiles, &t, now_ms);
             !r.no_route && r.model == *model && r.cost_class == CostClass::Included
         }
         Some(tune::Change::Start { effort }) => {
             let floor = Band::of(row, input.bump).floor;
             shadow.start = Some(effort);
             rung(effort).is_some_and(|x| x >= floor)
-                && !Router::choose(&shadow, reg, profiles, table, now_ms).no_route
+                && !Router::choose_shadow(&shadow, reg, profiles, table, now_ms).no_route
         }
         None => false,
     };
@@ -1612,9 +1823,38 @@ fn shadow_arm(
             table
         }
     };
-    let r = Router::choose(&alt, reg, profiles, table, now_ms);
+    let r = Router::choose_shadow(&alt, reg, profiles, table, now_ms);
     (!r.no_route)
         .then(|| super::bandit::arm_id(r.base.as_deref().unwrap_or(&r.model), r.effort.as_deref()))
+}
+
+/// The cost- and quality-weighted alternatives are not wins or estimates
+/// of observed quality. In particular, cold-but-ineligible local stays out.
+fn compare_objectives(
+    input: &RouteInput<'_>,
+    reg: &Registry,
+    profiles: &BTreeMap<String, ModelProfile>,
+    table: &RoutingTable,
+    now_ms: u64,
+) -> super::log::RouteComparison {
+    let alternative = |goal| {
+        let mut alt = input.clone();
+        alt.goal = Some(super::goal::RouteGoal {
+            goal,
+            reason: String::new(),
+        });
+        let r = Router::choose_shadow(&alt, reg, profiles, table, now_ms);
+        (!r.no_route).then_some(Chosen {
+            provider: r.provider,
+            model: r.model,
+            effort: r.effort,
+        })
+    };
+    super::log::RouteComparison {
+        cost_weighted: alternative(super::goal::Goal::Cost),
+        quality_weighted: alternative(super::goal::Goal::Quality),
+        warm_local_eligible: input.local_warm,
+    }
 }
 
 /// The route record for one call. `call.effort` is what was actually sent.
@@ -1733,6 +1973,14 @@ pub fn route_record(
         // Set by `route_log` from load ms + reply timings + launch placement.
         switch: None,
         local: None,
+        comparison: decision.comparison.clone(),
+        execution: Some(if done.cancelled {
+            super::log::RouteExecution::Unobserved
+        } else if done.ok {
+            super::log::RouteExecution::Completed
+        } else {
+            super::log::RouteExecution::Failed
+        }),
     }
 }
 
@@ -1858,7 +2106,73 @@ pub(crate) fn provider_fallible(err: &ClientError) -> bool {
     ) || matches!(err, ClientError::Transport(m) if !nyx_core::offline::is_refusal(m))
         // OpenRouter's own account settings left this model no endpoint: the
         // next route can take the turn, so the raw notice never ends a chat.
-        || matches!(err, ClientError::Protocol(m) if m == super::providers::POLICY_REFUSED)
+        || policy_refused(err)
+}
+
+/// OpenRouter refused this model under the account's privacy settings.
+pub(crate) fn policy_refused(err: &ClientError) -> bool {
+    matches!(err, ClientError::Protocol(m) if m == super::providers::POLICY_REFUSED)
+}
+
+/// Cooling key for every OpenRouter `:free` model. A privacy refusal is the
+/// account's, so the rest of that pool fails the same way.
+const OPENROUTER_FREE_POOL: &str = "openrouter:free";
+
+/// The pool a failover hop stays inside: OpenRouter `:free`, one paid
+/// provider, xAI, or this computer.
+pub(crate) fn failover_pool(model: &str) -> String {
+    if super::local::is_local(model) {
+        "local".into()
+    } else if super::providers::is_free_model(model) {
+        OPENROUTER_FREE_POOL.into()
+    } else if let Some((provider, _)) = split_provider_model(model) {
+        provider.to_ascii_lowercase()
+    } else {
+        "xai".into()
+    }
+}
+
+/// Leave this failing pool now: a `:free` privacy refusal (the rest of the
+/// pool shares the account settings), or two hops already spent on
+/// `handoff:error` / `handoff:limit` / `handoff:free_cap` inside it.
+pub(crate) fn leave_failing_pool(err: &ClientError, model: &str, same_pool_tries: usize) -> bool {
+    if policy_refused(err) && super::providers::is_free_model(model) {
+        return true;
+    }
+    matches!(
+        super::handoff::stop_rule(err),
+        "handoff:error" | "handoff:limit" | "handoff:free_cap"
+    ) && same_pool_tries >= 2
+}
+
+/// How many models in `tried` share `model`'s failover pool.
+pub(crate) fn same_pool_tries(tried: &[String], model: &str) -> usize {
+    let pool = failover_pool(model);
+    tried.iter().filter(|m| failover_pool(m) == pool).count()
+}
+
+/// Retry pick that ignores added providers, so a hop leaving OpenRouter
+/// `:free` can land on xAI when light chat would otherwise stay in that pool.
+pub(crate) fn decide_retry_off_providers(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+) -> Decision {
+    let mut off = *call;
+    off.providers = false;
+    decide_retry(config_dir, &off, now_ms)
+}
+
+/// Same as [`decide_retry_off_providers`] for the non-stream path, which
+/// re-picks with [`decide`].
+pub(crate) fn decide_off_providers(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+) -> Decision {
+    let mut off = *call;
+    off.providers = false;
+    decide(config_dir, &off, now_ms)
 }
 
 /// The provider model you set up that takes a turn xAI couldn't: its key and a
@@ -1877,13 +2191,16 @@ pub(crate) fn outage_stand_in(
 ) -> Option<String> {
     let providers =
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive));
-    if providers.is_empty() {
+    let chatgpt_plan = call.providers
+        && crate::chatgpt_plan::usable(config_dir, super::providers::call_data(call.sensitive));
+    if providers.is_empty() && !chatgpt_plan {
         return None;
     }
     let (reg, profiles) = snapshot(config_dir);
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
         providers,
+        chatgpt_plan,
         ..Spend::default()
     };
     let fit = super::policy::Fit {
@@ -1901,11 +2218,20 @@ pub(crate) fn outage_stand_in(
         .models
         .iter()
         .filter(|(id, r)| {
-            !user_bench.matches_model(id)
+            !super::is_multi_agent(id)
+                && r.meta
+                    .card
+                    .gone_since
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                && !user_bench.matches_model(id)
                 && !cooling(config_dir, id, now_ms)
-                && super::policy::is_new_provider(&reg, id)
+                && (super::policy::is_new_provider(&reg, id)
+                    || (chatgpt_plan && crate::chatgpt_plan::is_model(id)))
                 && super::policy::fits(&reg, &profiles, id, fit, &spend, now_ms)
-                && super::providers::auto_pickable(id, &r.meta, &need)
+                && (crate::chatgpt_plan::is_model(id)
+                    || super::providers::auto_pickable(id, &r.meta, &need))
         })
         .map(|(id, _)| id.as_str())
         .collect();
@@ -2000,8 +2326,14 @@ pub fn route_log(
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
         ladder::finish(key, class, done.ok);
         if class == super::ask::CHAT_CLASS {
-            super::knn::note_done(key, turn_hash(call.text), done.ok, done.cancelled);
-            super::bandit::note_call(key, done.ok, done.cancelled, done.usage.cost_in_usd_ticks);
+            let turn = call_turn(call);
+            if !call.sensitive {
+                super::knn::note_done(key, turn, done.ok, done.cancelled);
+            }
+            if !rec.handoffs.is_empty() {
+                super::bandit::note_handoff(key, turn);
+            }
+            super::bandit::note_call(key, turn, &rec.used, done);
         }
     }
     // This crate's own tests drive fake clients with made-up model ids: only a
@@ -2047,7 +2379,7 @@ pub fn route_log(
         if done.ok {
             super::sizing::note_served(
                 &sizing_key(call),
-                turn_hash(call.text),
+                call_turn(call),
                 done.usage.output_tokens,
                 super::local::is_local(&rec.used.model)
                     || super::providers::is_free_model(&rec.used.model),
@@ -2428,9 +2760,24 @@ pub fn stream_routed(
     sink: &mut dyn FnMut(StreamEvent),
     class: &str,
 ) -> Result<TurnOutput, ClientError> {
+    stream_routed_for_turn(client, req, cancel, sink, class, None, None)
+}
+
+/// The native turn loop keeps this identity across tool steps, input
+/// rewrapping, compactions, and retries. Other callers use the old hash.
+pub(crate) fn stream_routed_for_turn(
+    client: &dyn ModelClient,
+    req: &ResponsesRequest,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(StreamEvent),
+    class: &str,
+    turn_id: Option<u64>,
+    hybrid_text: Option<&str>,
+) -> Result<TurnOutput, ClientError> {
     let entered = std::time::Instant::now();
     crate::harness::replay::clear_last();
     let dir = crate::perm::app_config_dir();
+    let _vision_helper = super::local_vision::HelperScope::bind(client, cancel);
     // Playbooks 8: a banned ask never leaves the computer, this turn or a later one.
     let mut sent = req.clone();
     super::adult::scrub(&mut sent.input);
@@ -2457,12 +2804,14 @@ pub fn stream_routed(
         ask_adult || must_stay
     };
     let code_local_only = crate::code_panel::call_code_local_only(&req.conversation_id, "");
+    let fixed_eval = crate::eval::live::fixed_wire_control();
     let mut call = RouteCall {
         provider: super::PROVIDER_XAI,
         class,
         model: &req.model,
         effort: req.effort.as_deref(),
         session: &req.conversation_id,
+        turn_id,
         ctx_tokens: crate::compact::estimate_input_tokens(&req.input),
         text: &text,
         needs_image,
@@ -2498,6 +2847,8 @@ pub fn stream_routed(
     let mut on_device = decision.on_device();
     let dest = if on_device {
         nyx_core::adult_guard::Dest::Local
+    } else if crate::chatgpt_plan::is_model(&decision.send_model(&req.model)) {
+        nyx_core::adult_guard::Dest::OpenAi
     } else if decision.on_provider() {
         super::providers::dest(&dir, &decision.send_model(&req.model))
     } else {
@@ -2537,6 +2888,7 @@ pub fn stream_routed(
     // Before the model call, so the reply's first spoken piece already uses
     // the right voice.
     note_here(class, &req.conversation_id, on_device, must_stay);
+    let comparison = decision.comparison.clone();
     let mut active_decision = decision;
     if forced_adult_local {
         let rule = if ask_adult {
@@ -2568,10 +2920,18 @@ pub fn stream_routed(
         active_decision.send_model(&req.model)
     };
     let mut active_effort = effort;
+    if let Some((model, fixed_effort)) = &fixed_eval {
+        if active_on_device || active_on_provider || call.adult {
+            return Err(ClientError::Protocol("fixed Grok eval control has no eligible Grok route".into()));
+        }
+        active_model.clone_from(model);
+        active_effort.clone_from(fixed_effort);
+    }
     // A task an online model refused stays on this computer's model for the
     // rest of the task (released when the top-level turn ends).
     let mut refusal_note_due = false;
-    if !active_on_device
+    if fixed_eval.is_none()
+        && !active_on_device
         && !background
         && super::refusal_retry::enabled()
         && super::refusal_retry::held(&req.conversation_id)
@@ -2604,6 +2964,47 @@ pub fn stream_routed(
     // On this computer's model with 18+ on, only the hard limits stay.
     if active_on_device {
         super::adult::unlock_local(&mut sent.input);
+    }
+    // Read-only preprocessing runs bounded warm local stages. The normal
+    // online route and its egress gates still own every external request.
+    let hybrid_text = hybrid_text.filter(|ask| *ask == text);
+    let mut restore_hybrid = None;
+    let mut hybrid_elapsed = None;
+    let mut hybrid_rule = None;
+    let mut hybrid_full_local = false;
+    if let Some(ask) = hybrid_text
+        && fixed_eval.is_none()
+        && !active_on_device
+        && !in_helper()
+        && !turn_adult
+        && !needs_image
+        && !call.sensitive
+        && !user_bench.blocks_local()
+        && !active_decision.holdout
+        && !active_decision
+            .route
+            .rule_ids
+            .iter()
+            .any(|rule| rule == "probation:canary")
+        && is_chat_surface(
+            class,
+            &sent.conversation_id,
+            "",
+            code_local_only,
+            super::voice_route::active_reply_pref(&dir),
+            super::voice_route::session_active(),
+        )
+        && crate::code_guard::is_chat_only(&sent.conversation_id)
+    {
+        let hybrid_at = std::time::Instant::now();
+        restore_hybrid = super::hybrid::summary::compress(&mut sent, cancel, ask);
+        hybrid_elapsed = Some(hybrid_at.elapsed());
+        hybrid_rule = restore_hybrid
+            .as_ref()
+            .map(super::hybrid::summary::Restore::rule);
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
     }
     // Model and effort show nowhere; only a turn that asks gets told, truthfully.
     let asks_route = super::ask::route_question(&text).any();
@@ -2683,6 +3084,10 @@ pub fn stream_routed(
     let mut out = Err(ClientError::Protocol("no route".into()));
     for attempt in 0..5 {
         if active_on_device {
+            if let Some(original) = restore_hybrid.take() {
+                original.input(&mut sent.input);
+                hybrid_full_local = true;
+            }
             let reason = super::local_live::local_reason(
                 &active_decision.route.rule_ids,
                 last_fail_rule,
@@ -2889,7 +3294,22 @@ pub fn stream_routed(
                     ),
                 ) == super::refusal_retry::Plan::RetryLocal,
         );
-        let step_out = if active_on_provider {
+        let step_out = if crate::chatgpt_plan::is_model(&active_model) {
+            crate::chatgpt_plan::stream_model(
+                &dir,
+                &active_model,
+                active_effort.as_deref(),
+                &sent,
+                super::providers::call_data(call.sensitive),
+                cancel,
+                &mut |ev: StreamEvent| {
+                    if matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty()) {
+                        streamed = true;
+                    }
+                    super::adult::guard(&mut reply, &mut *sink, ev)
+                },
+            )
+        } else if active_on_provider {
             let span_id = format!("{}:{now}:{attempt}", req.conversation_id);
             super::providers::stream_model(
                 &dir,
@@ -2948,6 +3368,12 @@ pub fn stream_routed(
                 break;
             }
             Err(err) => {
+                // The capped eval transport owns retries for fixed controls:
+                // never turn a control sample into a local or alternate-provider run.
+                if fixed_eval.is_some() {
+                    out = Err(err);
+                    break;
+                }
                 if !streamed && !short_retried {
                     if let Some(wait) = short_retry_after_wait(&err) {
                         if wait_short_retry(wait, cancel) {
@@ -3018,21 +3444,24 @@ pub fn stream_routed(
                         _ => {}
                     }
                 }
+                let shown_empty = reply.shown().trim().is_empty();
+                let active_alt =
+                    active_on_provider || crate::chatgpt_plan::is_model(&active_model);
                 let retryable = attempt < 4
                     && allow_cross_provider_failover
-                    && !streamed
+                    && (!streamed || (policy_refused(&err) && shown_empty))
                     && !matches!(err, ClientError::Cancelled)
-                    && if active_on_provider {
+                    && if active_alt {
                         provider_fallible(&err)
                     } else {
                         xai_cant_answer(&err)
                     };
                 let retry_now = nyx_core::now_ms();
-                if (active_on_provider && provider_fallible(&err))
-                    || (!active_on_provider && xai_cant_answer(&err))
+                if (active_alt && provider_fallible(&err))
+                    || (!active_alt && xai_cant_answer(&err))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
-                    if !active_on_provider {
+                    if !active_alt {
                         super::grok_skip::note_failure(
                             &dir,
                             &err,
@@ -3056,12 +3485,17 @@ pub fn stream_routed(
                 } else {
                     nyx_core::adult_guard::Dest::Xai
                 };
+                let leave_pool =
+                    leave_failing_pool(&err, &active_model, same_pool_tries(&tried, &active_model));
+                let stays_in_pool =
+                    |m: &str| leave_pool && failover_pool(m) == failover_pool(&active_model);
                 let dec_ok = !next_dec.paused()
                     && !user_bench.matches_model(&cand_model)
                     && cand_model != active_model
                     && (cand_local || !tried.contains(&cand_model))
-                    && (cand_local || !super::adult::to_local(&sent.input, cand_dest));
-                let next = if dec_ok {
+                    && (cand_local || !super::adult::to_local(&sent.input, cand_dest))
+                    && (cand_local || !stays_in_pool(&cand_model));
+                let mut next = if dec_ok {
                     let cand_effort = next_dec.send_effort(req.effort.as_deref());
                     Some((
                         cand_model,
@@ -3070,17 +3504,58 @@ pub fn stream_routed(
                         cand_provider,
                         Some(next_dec),
                     ))
-                } else if let Some(stand_in) = outage_stand_in(&dir, &call, retry_now).filter(|m| {
-                    !tried.contains(m)
-                        && !user_bench.matches_model(m)
-                        && !super::adult::to_local(&sent.input, super::providers::dest(&dir, m))
-                }) {
-                    Some((stand_in, active_effort.clone(), false, true, None))
-                } else if !user_bench.blocks_local()
+                } else {
+                    None
+                };
+                if next.is_none() && leave_pool {
+                    let off = decide_retry_off_providers(&dir, &call, retry_now);
+                    let off_model = off.send_model(&req.model);
+                    let off_local = off.on_device();
+                    let off_provider = off.on_provider() && !off_local;
+                    let off_dest = if off_local {
+                        nyx_core::adult_guard::Dest::Local
+                    } else if off_provider {
+                        super::providers::dest(&dir, &off_model)
+                    } else {
+                        nyx_core::adult_guard::Dest::Xai
+                    };
+                    let off_ok = !off.paused()
+                        && !user_bench.matches_model(&off_model)
+                        && off_model != active_model
+                        && (off_local || !tried.contains(&off_model))
+                        && (off_local || !super::adult::to_local(&sent.input, off_dest))
+                        && (off_local || !stays_in_pool(&off_model));
+                    if off_ok {
+                        next = Some((
+                            off_model,
+                            off.send_effort(req.effort.as_deref()),
+                            off_local,
+                            off_provider,
+                            Some(off),
+                        ));
+                    }
+                }
+                if next.is_none() {
+                    next = outage_stand_in(&dir, &call, retry_now)
+                        .filter(|m| {
+                            !tried.contains(m)
+                                && !user_bench.matches_model(m)
+                                && !stays_in_pool(m)
+                                && !super::adult::to_local(
+                                    &sent.input,
+                                    super::providers::dest(&dir, m),
+                                )
+                        })
+                        .map(|stand_in| (stand_in, active_effort.clone(), false, true, None));
+                }
+                if next.is_none()
+                    && !user_bench.blocks_local()
                     && !(super::auto_route::is_active(code_local_only)
                         && super::gaming::is_active())
                     && super::local::available()
-                    && (active_on_provider || xai_falls_to_local(&err))
+                    && (active_on_provider
+                        || crate::chatgpt_plan::is_model(&active_model)
+                        || xai_falls_to_local(&err))
                 {
                     if is_chat_surface(
                         class,
@@ -3100,16 +3575,14 @@ pub fn stream_routed(
                         });
                         break;
                     }
-                    Some((
+                    next = Some((
                         super::local::live_tier().to_string(),
                         sent.effort.clone(),
                         true,
                         false,
                         None,
-                    ))
-                } else {
-                    None
-                };
+                    ));
+                }
                 let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
                     next
                 else {
@@ -3119,6 +3592,7 @@ pub fn stream_routed(
                 super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
                 last_fail_rule = Some(super::handoff::stop_rule(&err));
                 let auth_miss = !active_on_provider
+                    && !crate::chatgpt_plan::is_model(&active_model)
                     && next_on_device
                     && matches!(
                         &err,
@@ -3219,6 +3693,25 @@ pub fn stream_routed(
     let mut done = RouteDone::of(&out, started.elapsed());
     // Only the xAI client queues; a local or provider answer was timed live.
     done.batched = client.batches() && !active_on_device && !active_on_provider;
+    active_decision.comparison = comparison;
+    if let Some(t) = hybrid_elapsed {
+        active_decision.timing.insert("hybrid:local_worker".into(), t.as_micros().min(u32::MAX.into()) as u32);
+    }
+    if let Some(rule) = hybrid_rule {
+        active_decision.route.rule_ids.push(rule.into());
+        if hybrid_full_local {
+            active_decision
+                .route
+                .rule_ids
+                .push("hybrid:restored_original_for_local".into());
+        }
+        // A cloud arm must not learn that it answered the original prompt
+        // when it only saw excerpts chosen by another model.
+        let key = episode_key(&call);
+        let turn = call_turn(&call);
+        super::bandit::skip(key, turn);
+        super::knn::forget_turn(key, turn);
+    }
     route_log(&dir, &call, &active_decision, &done);
     if out.is_ok() {
         tell_route(&RouteSeen {
@@ -3266,7 +3759,11 @@ pub fn compact_routed(
         ..RouteCall::default()
     };
     let decision = decide(&dir, &call, nyx_core::now_ms());
-    if decision.paused() || decision.on_device() || decision.on_provider() {
+    if decision.paused()
+        || decision.on_device()
+        || decision.on_provider()
+        || crate::chatgpt_plan::is_model(&decision.send_model(&req.model))
+    {
         return None;
     }
     let started = std::time::Instant::now();
@@ -3564,6 +4061,56 @@ mod card_964_tests {
         let _ = decide_retry(&dir, &call, now + 10);
         assert_eq!(peek_step(&ck, t), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitted_turn_ids_survive_wire_changes_and_distinguish_identical_asks() {
+        let dir = crate::harness::test_dir("distinct-router-turn-ids");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let key = "stable-router-turn";
+        let class_key = format!("{key}\u{1f}chat:default");
+        let at = nyx_core::now_ms();
+        let first = RouteCall {
+            provider: super::super::PROVIDER_XAI,
+            class: DEFAULT_CLASS,
+            model: "grok-4.7",
+            session: key,
+            text: "Explain how eclipse shadows form.",
+            turn_id: Some(new_user_turn_id()),
+            ..RouteCall::default()
+        };
+        let first_id = call_turn(&first);
+        let _ = decide(&dir, &first, at);
+        assert_eq!(peek_step(&class_key, first_id), 1);
+
+        // Compaction or a request rewrite changes the observable text,
+        // but the model turn is still the same. An internal retry adds no step.
+        let rebuilt = RouteCall {
+            text: "Rebuilt context for the same ask.",
+            ..first
+        };
+        let _ = decide(&dir, &rebuilt, at + 1);
+        assert_eq!(sizing_key(&rebuilt), sizing_key(&first));
+        assert_eq!(peek_step(&class_key, first_id), 2);
+        let _ = decide_retry(&dir, &rebuilt, at + 2);
+        assert_eq!(peek_step(&class_key, first_id), 2);
+
+        let second = RouteCall {
+            turn_id: Some(new_user_turn_id()),
+            ..first
+        };
+        let second_id = call_turn(&second);
+        assert_ne!(first_id, second_id);
+        assert_ne!(sizing_key(&first), sizing_key(&second));
+        let _ = decide(&dir, &second, at + 3);
+        assert_eq!(peek_step(&class_key, second_id), 1);
+
+        let legacy = RouteCall {
+            turn_id: None,
+            ..first
+        };
+        assert_eq!(call_turn(&legacy), turn_hash(legacy.text));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

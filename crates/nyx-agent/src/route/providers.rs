@@ -66,6 +66,17 @@ pub const CALL_DATA_SENSITIVE: &[DataClass] =
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Anthropic requires `max_tokens`; this is used when the listing gives none.
 pub const ANTHROPIC_MAX_TOKENS: u64 = 8_192;
+/// `max_tokens` for a model whose adaptive thinking is always on (see
+/// [`always_thinks`]): its thinking spends from the same allowance, so
+/// the answer needs more room than [`ANTHROPIC_MAX_TOKENS`].
+pub const ANTHROPIC_THINKING_MAX_TOKENS: u64 = 32_000;
+
+/// A model whose adaptive thinking is always on (Claude 5.6, Fable 5.2):
+/// a request that turns thinking off is an API error, so it never asks to.
+/// Read from the profile's `thinking_off = false`.
+pub fn always_thinks(model: &str) -> bool {
+    nyx_core::model_registry::builtin::get(model).is_some_and(|p| p.thinking_off == Some(false))
+}
 /// A reply or listing larger than this is refused.
 const BODY_CAP: u64 = 8 * 1024 * 1024;
 /// Provider ids GrokHub keeps for itself.
@@ -350,6 +361,9 @@ pub fn provider(config_dir: &Path, id: &str) -> Option<Provider> {
 /// Playbooks 8: which provider a `provider/model` id goes to, for the pre-send check.
 pub fn dest(config_dir: &Path, model: &str) -> nyx_core::adult_guard::Dest {
     use nyx_core::adult_guard::{dest_of, Dest};
+    if model.starts_with("chatgpt/") {
+        return Dest::OpenAi;
+    }
     let Some(p) = split_provider_model(model).and_then(|(pid, _)| provider(config_dir, pid)) else {
         return Dest::Other;
     };
@@ -1222,7 +1236,14 @@ pub fn takes_reasoning(id: &str, meta: &ModelMeta) -> bool {
 pub fn auto_pickable(id: &str, meta: &ModelMeta, need: &PickNeed) -> bool {
     let wire = split_provider_model(id).map_or(id, |(_, m)| m);
     !is_openrouter_router(wire)
+        && !super::is_multi_agent(id)
         && meta.deprecated != Some(true)
+        && meta
+            .card
+            .gone_since
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
         && !super::policy::utility_model(id)
         && meta
             .output_modalities
@@ -1500,10 +1521,16 @@ pub fn anthropic_body(
             InputItem::Reasoning { .. } => {}
         }
     }
+    let thinks = always_thinks(model);
+    let cap = if thinks {
+        ANTHROPIC_THINKING_MAX_TOKENS
+    } else {
+        ANTHROPIC_MAX_TOKENS
+    };
     let max_tokens = max_output
         .filter(|m| *m > 0)
-        .map(|m| m.min(ANTHROPIC_MAX_TOKENS))
-        .unwrap_or(ANTHROPIC_MAX_TOKENS);
+        .map(|m| m.min(cap))
+        .unwrap_or(cap);
     let mut body = json!({"model": model, "max_tokens": max_tokens, "messages": messages});
     if !system.is_empty() {
         // Blocks, not a plain string, so the system text carries a
@@ -1530,10 +1557,14 @@ pub fn anthropic_body(
     {
         cache_mark(block);
     }
-    if let Some(e) = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && *e != "none")
-    {
+    // Reasoning off on a model that always thinks goes as Low effort,
+    // the fastest it allows, never as a request it would refuse.
+    let effort = match effort.map(str::trim).filter(|e| !e.is_empty()) {
+        Some("none" | "minimal") if thinks => Some("low"),
+        Some("none") => None,
+        e => e,
+    };
+    if let Some(e) = effort {
         body["output_config"] = json!({"effort": e});
     }
     body
@@ -2228,6 +2259,16 @@ impl AnthropicStream {
             "content_block_start" => {
                 let b = &v["content_block"];
                 match b["type"].as_str() {
+                    // A thinking summary that comes whole on the block's
+                    // start, not delta by delta (Claude 5.6 no longer
+                    // streams them).
+                    Some("thinking") => {
+                        let t = b["thinking"].as_str().unwrap_or("");
+                        if !t.is_empty() {
+                            self.out.reasoning.push_str(t);
+                            sink(StreamEvent::ReasoningDelta(t.to_string()));
+                        }
+                    }
                     Some("tool_use") => {
                         let at = v["index"].as_u64().unwrap_or(0) as usize;
                         self.tools.insert(
@@ -3588,10 +3629,14 @@ pub fn probe_model(
         ),
         TrialProbe::Text => ("Reply with the single word: ready".to_string(), Vec::new()),
     };
+    // A model that always thinks gets Low effort and room to think first,
+    // or its probe could spend the whole allowance before it answers.
+    let thinks = always_thinks(model);
+    let effort = thinks.then_some("low");
     let req = ResponsesRequest {
         text_format: None,
         model: model.to_string(),
-        effort: None,
+        effort: effort.map(str::to_string),
         input: vec![InputItem::Message {
             role: "user".into(),
             content: vec![ContentPart::InputText(ask)],
@@ -3606,7 +3651,7 @@ pub fn probe_model(
         config_dir,
         PROBE_CLASS,
         model,
-        None,
+        effort,
         &req,
         PROBE_DATA,
         span_id,
@@ -3622,7 +3667,12 @@ pub fn probe_model(
     // The model's own answer: no backup to stand in for it.
     if let Some(body) = ready.body.as_object_mut() {
         body.remove("models");
-        body.insert("max_tokens".into(), json!(PROBE_MAX_TOKENS));
+        let room = if thinks {
+            PROBE_THINKING_MAX_TOKENS
+        } else {
+            PROBE_MAX_TOKENS
+        };
+        body.insert("max_tokens".into(), json!(room));
     }
     let r = transport_for(config_dir)
         .post_within(
@@ -3655,6 +3705,8 @@ pub fn probe_model(
 pub const PROBE_CLASS: &str = "background:probe";
 /// Room for a probe's answer, thinking included.
 const PROBE_MAX_TOKENS: u64 = 512;
+/// The same for a model that always thinks ([`always_thinks`]).
+const PROBE_THINKING_MAX_TOKENS: u64 = 4_096;
 
 /// A probe's answer passed its check.
 pub fn probe_passed(kind: TrialProbe, turn: &TurnOutput) -> bool {

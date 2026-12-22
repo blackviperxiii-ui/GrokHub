@@ -1988,8 +1988,8 @@ mod tests {
     #[test]
     fn a_masked_hash_with_a_catalog_pin_is_the_checksum_and_the_download_is_verified() {
         assert_eq!(STARS.len(), 64);
-        let granite = *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
-        let pin = "b844ebc1ba25e53accffb807fa30c387013f7f0c8788bef0c6c92b25a6ace8be";
+        let granite = *crate::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
+        let pin = "6bc1f421ba870b01a2efbb6904a28bda0ae3ccde57b18eb5e9203c3db05effe9";
         assert_eq!(granite.sha256, pin);
         assert!(granite.parts.is_empty());
         assert_eq!(
@@ -2008,8 +2008,7 @@ mod tests {
             .as_deref(),
             Ok(pin)
         );
-        let bolt =
-            crate::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl").unwrap();
+        let bolt = crate::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
         let bpin = bolt.sha256;
         assert_eq!(
             sha256_lookup(bolt.repo, bolt.file, &mut |_| {
@@ -2111,7 +2110,7 @@ mod tests {
 
     #[test]
     fn a_real_listed_hash_that_disagrees_with_the_pin_still_refuses() {
-        let granite = *crate::local_setup::model_by_id("ibm-granite4.2-3b-heretic-q4_k_m").unwrap();
+        let granite = *crate::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
         let listed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_ne!(listed, granite.sha256);
         let tree = format!(
@@ -2152,7 +2151,7 @@ mod tests {
             out,
             Outcome::Failed {
                 step: Step::Checksum,
-                why: "Hugging Face now lists a different file for IBM Granite 4.2 3B than the one Nyx Agent pinned, so it wasn't downloaded.".into(),
+                why: "Hugging Face now lists a different file for Gemma 4 E2B than the one Nyx Agent pinned, so it wasn't downloaded.".into(),
             }
         );
         assert_eq!(*srv.opens.lock().unwrap(), 0);

@@ -79,10 +79,11 @@ fn reset_corrupt_settings(config_dir: &Path) -> Result<(), String> {
     // Prefer a sibling backup; otherwise quarantine and write empty defaults.
     let backup = config_dir.join("app.json.bak");
     if backup.is_file() {
-        std::fs::copy(&backup, &app).map_err(|e| e.to_string())?;
-        return Ok(());
+        let raw = std::fs::read_to_string(&backup).map_err(|e| e.to_string())?;
+        return nyx_core::pulse_writer::write_atomic(&app, &raw);
     }
-    let _ = nyx_core::recovered::quarantine(&app, nyx_core::recovered::RESTORED_DEFAULTS);
+    nyx_core::recovered::quarantine(&app, nyx_core::recovered::RESTORED_DEFAULTS)
+        .ok_or_else(|| "Couldn't quarantine corrupt app.json.".to_string())?;
     nyx_core::pulse_writer::write_atomic(&app, "{\n}\n")
 }
 

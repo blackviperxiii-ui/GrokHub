@@ -135,12 +135,25 @@ fn chats(config_dir: &Path) -> Chats {
     }
 }
 
-fn read_capped(path: &Path) -> String {
-    let mut text = String::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        let _ = file.take(READ_CAP).read_to_string(&mut text);
+fn read_utf8_capped(path: &Path, cap: u64) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(cap).read_to_end(&mut bytes).is_err() {
+        return String::new();
     }
-    text
+    match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_string(),
+        Err(err) if err.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+fn read_capped(path: &Path) -> String {
+    read_utf8_capped(path, READ_CAP)
 }
 
 fn memory_note(config_dir: &Path, name: &str) -> String {
@@ -157,12 +170,10 @@ fn insight(config_dir: &Path) -> String {
 }
 
 fn trajectory(config_dir: &Path, now: u64) -> String {
-    let mut raw = String::new();
-    if let Ok(file) = std::fs::File::open(config_dir.join("trajectory.jsonl")) {
-        let _ = file
-            .take(nyx_core::TRAJECTORY_MAX_BYTES as u64)
-            .read_to_string(&mut raw);
-    }
+    let raw = read_utf8_capped(
+        &config_dir.join("trajectory.jsonl"),
+        nyx_core::TRAJECTORY_MAX_BYTES as u64,
+    );
     nyx_core::summarize_trajectory(
         &nyx_core::parse_trajectory_jsonl(&raw),
         nyx_core::yesterday_ms(now),

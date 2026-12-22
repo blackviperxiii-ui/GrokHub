@@ -43,9 +43,9 @@ pub const TASTE_EVENT_CHARS: usize = 200;
 pub const DEFAULT_ICON: &str = "📰";
 
 /// Minutes between posts when nothing changes.
-pub const CADENCE_BASE_MINS: u32 = 120;
+pub const CADENCE_BASE_MINS: u32 = 60;
 /// When the person opened Pulse, loved or discussed a post in the last day.
-pub const CADENCE_ENGAGED_MINS: u32 = 90;
+pub const CADENCE_ENGAGED_MINS: u32 = 30;
 /// After three days without any of that.
 pub const CADENCE_IDLE_MINS: u32 = 240;
 /// Minimum cooldown before a feedback/interest refresh wake fires early.
@@ -451,7 +451,7 @@ details: two to five one-line key facts about the story, each under 200 characte
 icon: one emoji for the topic. \
 why: one or two sentences to the reader, starting with \"You\", on why this is in their feed. \
 traits: two to five short lowercase kind:value tags that describe the post, using the kinds topic, subject (who or what it shows), and tone. \
-Never repeat a story from the recent titles. If nothing below is worth a post, reply {\"skip\":true}.";
+Never repeat a story from the recent titles. If one area already has three or more posts in the last day, prefer a different area when another fetched item is also worth posting; still pick breaking news from that area when it is clearly the story. If nothing below is worth a post, reply {\"skip\":true}.";
 
 pub fn writer_messages(input: &WriterInput) -> Vec<(String, String)> {
     let mut user = format!(
@@ -992,26 +992,30 @@ mod tests {
     }
 
     #[test]
-    fn cadence_is_90_120_or_240_minutes() {
-        assert_eq!(cadence_mins(0, NOW), 120);
-        assert_eq!(cadence_mins(NOW - 30 * MIN, NOW), 90);
-        assert_eq!(cadence_mins(NOW - DAY_MS + MIN, NOW), 90);
-        assert_eq!(cadence_mins(NOW - DAY_MS, NOW), 120);
-        assert_eq!(cadence_mins(NOW - 3 * DAY_MS + MIN, NOW), 120);
+    fn cadence_is_30_60_or_240_minutes() {
+        assert_eq!(cadence_mins(0, NOW), 60);
+        assert_eq!(cadence_mins(NOW - 30 * MIN, NOW), 30);
+        assert_eq!(cadence_mins(NOW - DAY_MS + MIN, NOW), 30);
+        assert_eq!(cadence_mins(NOW - DAY_MS, NOW), 60);
+        assert_eq!(cadence_mins(NOW - 3 * DAY_MS + MIN, NOW), 60);
         assert_eq!(cadence_mins(NOW - 3 * DAY_MS, NOW), 240);
     }
 
     #[test]
     fn the_writer_runs_on_the_cadence_and_never_in_quiet_hours() {
         let mut s = WriterState {
-            last_run_ms: NOW - 100 * MIN,
-            last_engaged_ms: NOW - 60 * MIN,
+            last_run_ms: NOW - 40 * MIN,
+            last_engaged_ms: NOW - 20 * MIN,
             ..Default::default()
         };
-        // Engaged today: 90 minutes, so 100 minutes later it is due.
+        // Engaged today: 30 minutes, so 40 minutes later it is due.
         assert!(writer_due(&s, NOW, false, false));
         assert!(!writer_due(&s, NOW, false, true), "quiet hours hold it");
-        // Not engaged for two days: 120 minutes, not due at 100.
+        // Still inside the 30-minute engaged window.
+        s.last_run_ms = NOW - 20 * MIN;
+        assert!(!writer_due(&s, NOW, false, false));
+        // Not engaged for two days: 60 minutes, not due at 40.
+        s.last_run_ms = NOW - 40 * MIN;
         s.last_engaged_ms = NOW - 2 * DAY_MS;
         assert!(!writer_due(&s, NOW, false, false));
         // Opening the app after the debounce runs it.
@@ -1131,6 +1135,8 @@ mod tests {
         let card = post_card(&post, &research, NOW, None);
         assert_eq!(card.pulse.traits, post.traits);
         assert!(WRITER_RULES.contains("traits"));
+        assert!(WRITER_RULES.contains("three or more posts"));
+        assert!(WRITER_RULES.contains("breaking news"));
     }
 
     #[test]

@@ -130,6 +130,8 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         routed: false,
         launch_log: None,
         loaded_backend: Mutex::new(None),
+        failed_chat_allocation: AtomicBool::new(false),
+        bench_engine: None,
         restarts: AtomicU64::new(0),
         last_used_secs: AtomicU64::new(last_used_secs),
         idle_unload_secs,
@@ -808,7 +810,7 @@ fn a_drafter_or_vision_projector_file_is_never_the_chat_model() {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .count(),
-        4
+        7
     );
     for m in helpers {
         assert!(helper_gguf(&dir.join(m.file)), "{}", m.file);
@@ -1755,10 +1757,10 @@ fn an_added_model_file_loads_when_it_is_the_only_one_or_scores_best() {
     .unwrap();
     assert_ne!(resolve_model_file(&dir), Some(own.clone()));
     // A tiny added file can beat a slower catalog download on merit.
-    // Hermes is capable but slower than Bolt on catalog tok/s estimates.
+    // Hermes is capable but slower than E2B on catalog tok/s estimates.
     let slow = nyx_core::local_setup::model_by_id("hermes-4.3-36b-heretic-i1-iq4_xs")
         .expect("slower catalog model");
-    let fast = nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl")
+    let fast = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k")
         .expect("fast capable catalog model");
     let slow_path = models.join(slow.file);
     std::fs::write(&slow_path, vec![0u8; 64]).unwrap();
@@ -2494,7 +2496,7 @@ fn unified_ladder_selection_and_loading_note_share_one_path() {
 
     let light = nyx_core::local_setup::model_by_id("gemma-4-e2b-it-abliterated-q4_k").unwrap();
     let standard = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
-    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m").unwrap();
+    let coding = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-q4_k_m").unwrap();
     let light_path = nyx_core::model_download::final_path(&models, light);
     let standard_path = nyx_core::model_download::final_path(&models, standard);
     let coding_path = nyx_core::model_download::final_path(&models, coding);
@@ -3140,4 +3142,23 @@ fn independent_launch_logs_survive_a_new_server() {
     assert!(std::fs::read_to_string(server_log_path(&binary))
         .unwrap()
         .contains("CPU model buffer"));
+}
+
+#[test]
+fn only_the_current_chat_child_can_reject_a_tuning_arm() {
+    let chat = "spawning server instance with name=chat on port 4010";
+    let embedding_oom = "[4011] out of memory";
+    let chat_oom = "[4010] out of memory";
+    let new_chat = "spawning server instance with name=chat on port 4020";
+    assert!(chat_allocation_failed(chat_oom, false));
+    assert!(!chat_allocation_failed("failed to parse config", false));
+    assert!(!chat_allocation_failed(
+        &format!("{chat}\n{embedding_oom}"),
+        true
+    ));
+    assert!(chat_allocation_failed(&format!("{chat}\n{chat_oom}"), true));
+    assert!(!chat_allocation_failed(
+        &format!("{chat}\n{chat_oom}\n{new_chat}"),
+        true
+    ));
 }

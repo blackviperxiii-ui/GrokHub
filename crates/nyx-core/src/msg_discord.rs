@@ -160,8 +160,27 @@ impl Gateway {
                     self.resume_url = d["resume_gateway_url"]
                         .as_str()
                         .filter(|u| {
-                            u.strip_prefix("wss://").is_some_and(|host| {
-                                let host = host.split(['/', '?']).next().unwrap_or("");
+                            if u.chars().any(|c| {
+                                c.is_control() || c.is_whitespace() || c == '\\' || c == '#'
+                            }) {
+                                return false;
+                            }
+                            u.strip_prefix("wss://").is_some_and(|rest| {
+                                let authority = rest.split(['/', '?']).next().unwrap_or("");
+                                if authority.contains('@') {
+                                    return false;
+                                }
+                                let host = match authority.rsplit_once(':') {
+                                    Some((h, port))
+                                        if !port.is_empty()
+                                            && port.bytes().all(|b| b.is_ascii_digit()) =>
+                                    {
+                                        h
+                                    }
+                                    Some(_) => return false,
+                                    None => authority,
+                                };
+                                let host = host.to_ascii_lowercase();
                                 host == "gateway.discord.gg" || host.ends_with(".discord.gg")
                             })
                         })
@@ -449,5 +468,24 @@ mod tests {
             Err("Discord refused the bot token. Copy it again from the Bot page.".into())
         );
         assert!(close_reason(4014).is_err());
+    }
+
+    #[test]
+    fn resume_gateway_url_rejects_userinfo_fragment_and_backslash() {
+        for bad in [
+            "wss://evil.example@gateway.discord.gg/",
+            "wss://gateway.discord.gg#@evil.example",
+            "wss://gateway.discord.gg\\@evil.example",
+            "wss://gateway.discord.gg\n/x",
+        ] {
+            let mut gw = Gateway::default();
+            gw.on_frame(
+                &json!({ "op": 0, "t": "READY", "s": 1,
+                    "d": { "session_id": "abc", "resume_gateway_url": bad } }),
+                TOKEN,
+                NOW,
+            );
+            assert_eq!(gw.url(), GATEWAY_URL, "{bad}");
+        }
     }
 }

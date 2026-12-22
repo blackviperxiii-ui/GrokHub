@@ -88,8 +88,29 @@ pub fn icon_data_url(
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("data:image/") {
-        return Some(trimmed.to_string());
+    if trimmed.starts_with("data:") {
+        let (meta, b64) = trimmed.split_once(',')?;
+        let lower_meta = meta.to_ascii_lowercase();
+        let allowed_meta = matches!(
+            lower_meta.as_str(),
+            "data:image/png;base64"
+                | "data:image/jpeg;base64"
+                | "data:image/webp;base64"
+                | "data:image/gif;base64"
+        );
+        if !allowed_meta {
+            return None;
+        }
+        // Reject oversized payloads before base64 decoding.
+        let max_b64 = (IMAGE_CAP as usize)
+            .saturating_mul(4)
+            .div_ceil(3)
+            .saturating_add(4);
+        if b64.len() > max_b64 {
+            return None;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        return data_url(&decoded);
     }
     let key = cache_key(config_dir, trimmed);
     if let Some(hit) = mem().get(&key) {
@@ -199,5 +220,29 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn icon_data_url_rejects_svg_and_bad_data_urls() {
+        let dir = temp_dir("bad-data");
+        assert_eq!(
+            icon_data_url(
+                &dir,
+                "data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Pjwvc2NyaXB0Pjwvc3ZnPg==",
+                |_| unreachable!()
+            ),
+            None
+        );
+        assert_eq!(
+            icon_data_url(&dir, "data:image/png;base64,not-a-png", |_| unreachable!()),
+            None
+        );
+        let ok = icon_data_url(
+            &dir,
+            "data:image/png;base64,iVBORw0KGgo=",
+            |_| unreachable!(),
+        );
+        assert_eq!(ok.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

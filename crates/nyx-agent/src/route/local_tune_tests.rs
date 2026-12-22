@@ -48,10 +48,10 @@ fn a_canary_that_wins_is_promoted_and_one_that_loses_rolls_back() {
     let base = arm(2, false, 512);
     let cands = vec![base, arm(1, false, 512)];
     let mut r = Record::default();
-    // The first start promotes the planner's arm and picks a canary.
+    // A new profile needs a measured incumbent before it can explore.
     r.started(&base.label(), &base.label(), Some(4_000), &cands);
     assert_eq!(r.promoted.as_deref(), Some("np2-plain-ub512"));
-    assert_eq!(r.canary.as_deref(), Some("np1-plain-ub512"));
+    assert!(r.canary.is_none());
     // It runs only once the next launch comes: until then, the promoted arm.
     for _ in 0..CANARY_SAMPLES {
         r.observe(&base.label(), 30.0, &cands);
@@ -84,6 +84,9 @@ fn an_arm_that_leaves_too_little_vram_is_banned_and_rolled_back_at_once() {
     let cands = candidates(base, false);
     let mut r = Record::default();
     r.started(&base.label(), &base.label(), Some(4_000), &cands);
+    for _ in 0..CANARY_SAMPLES {
+        r.observe(&base.label(), 30.0, &cands);
+    }
     let canary = r.canary.clone().unwrap();
     r.started(&canary, &base.label(), Some(300), &cands);
     assert!(r.banned.contains(&canary));
@@ -102,6 +105,7 @@ fn the_record_lives_in_the_tune_folder_and_counts_only_real_chat_replies() {
     let base = arm(1, false, 512);
     let tag = Tag {
         key: performance_key("m.gguf|gpu|CUDA", "Normal"),
+        routed: false,
         arm: base,
         base,
         cands: candidates(base, true),
@@ -117,7 +121,10 @@ fn the_record_lives_in_the_tune_folder_and_counts_only_real_chat_replies() {
         Some(&Stats { n: 1, mean: 36.0 }),
         "a short reply doesn't count"
     );
-    assert_eq!(rec.canary.as_deref(), Some("np1-plain-ub256"));
+    assert!(rec.canary.is_none());
+    for _ in 1..CANARY_SAMPLES {
+        observe("backend-test", 40.0, 500.0, 200);
+    }
     assert_eq!(
         current(&dir, &tag.key, &tag.cands, base),
         arm(1, false, 256)
@@ -194,6 +201,7 @@ fn old_gpu_labeled_performance_arms_are_not_migrated_as_verified() {
         &dir,
         &Tag {
             key: actual,
+            routed: true,
             arm: base,
             base,
             cands: vec![base],
@@ -202,4 +210,161 @@ fn old_gpu_labeled_performance_arms_are_not_migrated_as_verified() {
     );
     let persisted = std::fs::read_to_string(dir.join(TUNE_FILE)).unwrap();
     assert!(!persisted.contains(legacy));
+}
+
+#[test]
+fn a_canary_cannot_win_without_a_measured_incumbent() {
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let cands = vec![base, trial];
+    let mut r = Record {
+        promoted: Some(base.label()),
+        canary: Some(trial.label()),
+        ..Record::default()
+    };
+    for _ in 0..CANARY_SAMPLES {
+        r.observe(&trial.label(), 100.0, &cands);
+    }
+    assert_eq!(r.promoted.as_deref(), Some(base.label().as_str()));
+    assert_eq!(r.current(&cands, base), base);
+}
+
+#[test]
+fn a_fast_decode_sample_does_not_beat_an_unmatched_prefill_baseline() {
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let cands = vec![base, trial];
+    let mut r = Record::default();
+    r.started(&base.label(), &base.label(), None, &cands);
+    for _ in 0..CANARY_SAMPLES {
+        r.observe_workload(&base.label(), -30.0, Workload::LongPrefill, &cands);
+    }
+    for _ in 0..CANARY_SAMPLES {
+        r.observe_workload(&trial.label(), -2.0, Workload::Decode, &cands);
+    }
+    assert_eq!(r.promoted.as_deref(), Some(base.label().as_str()));
+    for _ in 0..CANARY_SAMPLES {
+        r.observe_workload(&trial.label(), -25.0, Workload::LongPrefill, &cands);
+    }
+    assert_eq!(r.promoted.as_deref(), Some(trial.label().as_str()));
+}
+
+#[test]
+fn a_known_long_workload_uses_only_a_proven_feasible_profile() {
+    let base = arm(1, false, 512);
+    let alternate = arm(1, false, 256);
+    let cands = vec![base, alternate];
+    let mut r = Record {
+        promoted: Some(base.label()),
+        ..Record::default()
+    };
+    for (arm, n, mean) in [(base, 20, -20.0), (alternate, 11, -17.0)] {
+        r.workload
+            .entry(arm.label())
+            .or_default()
+            .insert(Workload::LongPrefill, Stats { n, mean });
+    }
+    assert_eq!(r.for_workload(&cands, base, Workload::LongPrefill), base);
+    r.workload
+        .get_mut(&alternate.label())
+        .unwrap()
+        .get_mut(&Workload::LongPrefill)
+        .unwrap()
+        .n += 1;
+    assert_eq!(
+        r.for_workload(&cands, base, Workload::LongPrefill),
+        alternate
+    );
+    assert_eq!(r.for_workload(&cands, base, Workload::Decode), base);
+    r.banned.insert(alternate.label());
+    assert_eq!(r.for_workload(&cands, base, Workload::LongPrefill), base);
+}
+
+#[test]
+fn allocation_failure_retires_the_trial_without_a_successful_reply() {
+    let dir = crate::harness::test_dir("local-tune-launch-oom");
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let tag = Tag {
+        key: performance_key("fixture", "Normal"),
+        routed: true,
+        arm: trial,
+        base,
+        cands: vec![base, trial],
+    };
+    let label = trial.label();
+    let rec = Record {
+        promoted: Some(base.label()),
+        canary: Some(label.clone()),
+        ..Default::default()
+    };
+    save(&dir, &[(tag.key.clone(), rec)].into()).unwrap();
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), trial);
+    assert!(failed_allocation(&dir, &tag));
+    assert!(
+        !failed_allocation(&dir, &tag),
+        "do not schedule a second restart"
+    );
+    let rec = load(&dir).remove(&tag.key).unwrap();
+    assert!(rec.banned.contains(&label));
+    assert_eq!(rec.stats(&label).n, 0);
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), base);
+}
+
+#[test]
+fn failed_trial_is_not_reported_until_its_ban_is_saved() {
+    let dir = crate::harness::test_dir("local-tune-failed-write");
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let tag = Tag {
+        key: performance_key("fixture", "Normal"),
+        routed: true,
+        arm: trial,
+        base,
+        cands: vec![base, trial],
+    };
+    let rec = Record {
+        promoted: Some(base.label()),
+        canary: Some(trial.label()),
+        ..Default::default()
+    };
+    save(&dir, &[(tag.key.clone(), rec)].into()).unwrap();
+    let path = dir.join(TUNE_FILE);
+    let incumbent = std::fs::read(&path).unwrap();
+
+    assert!(!record_failed_allocation(&dir, &tag, |_, attempted| {
+        assert!(attempted[&tag.key].banned.contains(&trial.label()));
+        Err("injected write failure".into())
+    }));
+    assert_eq!(std::fs::read(&path).unwrap(), incumbent);
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), trial);
+
+    assert!(failed_allocation(&dir, &tag));
+    let recorded = std::fs::read(&path).unwrap();
+    assert_eq!(current_under(&dir, &tag.key, &tag.cands, base, true), base);
+    assert!(!record_failed_allocation(&dir, &tag, |_, _| panic!(
+        "duplicate ban must not write"
+    )));
+    assert_eq!(std::fs::read(&path).unwrap(), recorded);
+}
+
+#[test]
+fn unreadable_tuning_history_is_not_replaced_with_empty_state() {
+    let dir = crate::harness::test_dir("local-tune-preserve-history");
+    let base = arm(1, false, 512);
+    let trial = arm(1, false, 256);
+    let tag = Tag {
+        key: performance_key("fixture", "Normal"),
+        routed: true,
+        arm: trial,
+        base,
+        cands: vec![base, trial],
+    };
+    let path = dir.join(TUNE_FILE);
+    let old = b"{\"workload-launch-v4|prior\":{";
+    std::fs::write(&path, old).unwrap();
+    assert!(!failed_allocation(&dir, &tag));
+    started("preserve-history", &dir, &tag, None);
+    observe("preserve-history", 40.0, 500.0, 200);
+    assert_eq!(std::fs::read(path).unwrap(), old);
 }

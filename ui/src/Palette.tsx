@@ -167,7 +167,7 @@ export function Palette({
   const at = Math.min(pick, rows.length - 1);
   const canRestore = useCallback(() => restoreFocus.current, []);
   usePeek(list, "y", rows.length, paletteRoom);
-  useModalFocus(box, true, canRestore);
+  useModalFocus(box, true, canRestore, onClose);
 
   useEffect(() => {
     input.current?.focus();

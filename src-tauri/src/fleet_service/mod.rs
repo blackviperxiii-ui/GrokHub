@@ -228,9 +228,12 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
         .ok_or_else(|| format!("{program} {} failed.", args.join(" ")))
 }
 
+static SHELL_LEASE_STOP: AtomicBool = AtomicBool::new(false);
+
 /// Start the GUI shell's lease heartbeat so `--fleet-service` yields port 18766
 /// while the GUI shell is active (including in the tray).
 pub fn start_shell_lease(config_dir: PathBuf) {
+    SHELL_LEASE_STOP.store(false, Ordering::SeqCst);
     let pid = std::process::id();
     let _ = write_fleet_lease(
         &config_dir,
@@ -240,21 +243,33 @@ pub fn start_shell_lease(config_dir: PathBuf) {
             beat_ms: nyx_core::now_ms(),
         },
     );
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(FLEET_LEASE_BEAT_MS));
-        let _ = write_fleet_lease(
-            &config_dir,
-            &FleetLease {
-                owner: FleetLeaseOwner::Shell,
-                pid,
-                beat_ms: nyx_core::now_ms(),
-            },
-        );
+    std::thread::spawn(move || {
+        let step = Duration::from_millis(250);
+        let beat = Duration::from_millis(FLEET_LEASE_BEAT_MS);
+        while !SHELL_LEASE_STOP.load(Ordering::SeqCst) {
+            let mut waited = Duration::ZERO;
+            while waited < beat && !SHELL_LEASE_STOP.load(Ordering::SeqCst) {
+                std::thread::sleep(step.min(beat - waited));
+                waited += step;
+            }
+            if SHELL_LEASE_STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = write_fleet_lease(
+                &config_dir,
+                &FleetLease {
+                    owner: FleetLeaseOwner::Shell,
+                    pid,
+                    beat_ms: nyx_core::now_ms(),
+                },
+            );
+        }
     });
 }
 
 /// Remove the shell's fleet lease on clean exit or before an update restart.
 pub fn release_shell_lease(config_dir: &Path) {
+    SHELL_LEASE_STOP.store(true, Ordering::SeqCst);
     clear_fleet_lease_if_owned(config_dir, FleetLeaseOwner::Shell, std::process::id());
 }
 
@@ -287,7 +302,13 @@ pub fn run_fleet_service() -> ! {
             );
             if running.is_none() {
                 let share = Arc::new(hub_share::HubShare::open_headless(&config_dir));
-                let srv = share.resume_stoppable().unwrap_or(None);
+                let srv = match share.resume_stoppable() {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        eprintln!("fleet-service: couldn't resume hub listener: {e}");
+                        None
+                    }
+                };
                 let stop = Arc::new(AtomicBool::new(false));
                 hub_join::start_with_stop(
                     config_dir.clone(),

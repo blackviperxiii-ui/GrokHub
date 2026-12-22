@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LearnedAct, LearnedRow, LearnedTrust, LearnedView, MemoryNotes, TrustRow } from "./api";
@@ -12,9 +12,13 @@ const api = vi.hoisted(() => ({
   editMemoryRow: vi.fn<(id: string, text: string) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
   forgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
+  undoForgetMemoryRow: vi.fn<(id: string) => Promise<MemoryNotes>>(),
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./features/growth/growthApi", () => ({ getGrowth: async () => [], actGrowth: vi.fn() }));
+
+import { notifyPersonalChange } from "./personalChanges";
 
 import {
   ASK_NO,
@@ -85,6 +89,24 @@ function memNotes(rows: MemoryNotes["rows"] = []): MemoryNotes {
   };
 }
 
+function sampleLoop(): MemoryNotes["rows"][number] {
+  return {
+    id: "ctx-loop-1",
+    text: "Verify builds with full test runs before replying",
+    source: "reflected from chat",
+    updated: "2026-12-02T00:00:00Z",
+    proposed: false,
+    paused: false,
+    group: "How you like things done",
+    corrects: "",
+    category: "workflow",
+    aliases: [],
+    whySaved: "User rejects unverified edits",
+    learned: "Run lint, build, and tests in one pass",
+    continueLearning: "Check which command catches regressions fastest",
+  };
+}
+
 describe("Learned", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
@@ -95,7 +117,20 @@ describe("Learned", () => {
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     expect(await screen.findByText(LEARNED_EMPTY)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Forget everything…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear activity learning…" })).toBeNull();
+  });
+
+  it("retries the initial learned list without reopening the page", async () => {
+    api.getLearned.mockRejectedValueOnce(new Error("Couldn't load learned activity."))
+      .mockResolvedValueOnce({ rows: [row()], singleChips: 0, paused: false, trust: trust() });
+    render(<Learned />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.getByText("Couldn't load learned activity.")).toBeVisible();
+    await userEvent.click(retry);
+    expect(await screen.findByRole("listitem", { name: "Suggestion cards" })).toBeVisible();
+    expect(screen.queryByText("Couldn't load learned activity.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(api.getLearned).toHaveBeenCalledTimes(2);
   });
 
   it("lists each belief with what it says and how sure it is", async () => {
@@ -146,13 +181,13 @@ describe("Learned", () => {
     api.learnedAct.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     render(<Learned />);
     await screen.findByRole("list", { name: "Learned" });
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(api.learnedAct).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Forget everything" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear activity learning" }));
     expect(api.learnedAct).toHaveBeenCalledWith({ kind: "forgetAll" });
-    expect(screen.getByRole("status")).toHaveTextContent("Forgot everything.");
+    expect(screen.getByRole("status")).toHaveTextContent("Cleared activity learning.");
     expect(screen.getByText(LEARNED_EMPTY)).toBeVisible();
   });
 
@@ -181,13 +216,13 @@ describe("Learned", () => {
     render(<Learned />);
     await screen.findByRole("list", { name: "Learned" });
     expect(screen.queryByText(LEARNED_PAUSED)).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Pause learning" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pause activity learning" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "pause" });
     expect(screen.getByText(LEARNED_PAUSED)).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Resume learning" }));
+    await userEvent.click(screen.getByRole("button", { name: "Resume activity learning" }));
     expect(api.learnedAct).toHaveBeenLastCalledWith({ kind: "resume" });
     expect(screen.queryByText(LEARNED_PAUSED)).toBeNull();
-    expect(screen.getByRole("button", { name: "Pause learning" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Pause activity learning" })).toBeVisible();
   });
 
   it("sets how far an area may go and lists what it decided, newest first", async () => {
@@ -339,31 +374,15 @@ describe("Learned", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("The learning files can't be read.");
   });
 
-  it("surfaces active contextual learning loops and lets the user steer, pause, and forget them", async () => {
-    const loopRow: MemoryNotes["rows"][number] = {
-      id: "ctx-loop-1",
-      text: "Verify builds with full test runs before replying",
-      source: "reflected from chat",
-      updated: "2026-12-02T00:00:00Z",
-      proposed: false,
-      paused: false,
-      group: "How you like things done",
-      corrects: "",
-      category: "workflow",
-      aliases: [],
-      whySaved: "User rejects unverified edits",
-      learned: "Run lint, build, and tests in one pass",
-      continueLearning: "Check which command catches regressions fastest",
-    };
+  it("surfaces active contextual learning loops and lets the user pause, forget, and undo them", async () => {
+    const loopRow = sampleLoop();
     api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
     api.getMemory.mockResolvedValue(memNotes([loopRow]));
-    api.editMemoryRow.mockResolvedValue(
-      memNotes([{ ...loopRow, text: "Always run full CI checks first" }]),
-    );
     api.pauseMemoryRow.mockResolvedValue(
-      memNotes([{ ...loopRow, text: "Always run full CI checks first", paused: true }]),
+      memNotes([{ ...loopRow, paused: true }]),
     );
     api.forgetMemoryRow.mockResolvedValue(memNotes([]));
+    api.undoForgetMemoryRow.mockResolvedValue(memNotes([{ ...loopRow, paused: true }]));
 
     render(<Learned />);
     await userEvent.click(await screen.findByText("Details"));
@@ -372,28 +391,83 @@ describe("Learned", () => {
     expect(loopList).toHaveTextContent("Check which command catches regressions fastest");
 
     await userEvent.click(
-      screen.getByRole("button", { name: "Edit loop Verify builds with full test runs before replying" }),
-    );
-    const input = screen.getByLabelText("Steer Verify builds with full test runs before replying");
-    await userEvent.clear(input);
-    await userEvent.type(input, "Always run full CI checks first");
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(api.editMemoryRow).toHaveBeenCalledWith("ctx-loop-1", "Always run full CI checks first");
-    expect(await screen.findByText("Always run full CI checks first")).toBeVisible();
-
-    await userEvent.click(
-      screen.getByRole("button", { name: "Pause loop Always run full CI checks first" }),
+      screen.getByRole("button", { name: `Pause loop ${loopRow.text}` }),
     );
     expect(api.pauseMemoryRow).toHaveBeenCalledWith("ctx-loop-1", true);
     expect(
-      await screen.findByRole("button", { name: "Resume loop Always run full CI checks first" }),
+      await screen.findByRole("button", { name: `Resume loop ${loopRow.text}` }),
     ).toBeVisible();
 
     await userEvent.click(
-      screen.getByRole("button", { name: "Forget loop Always run full CI checks first" }),
+      screen.getByRole("button", { name: `Forget loop ${loopRow.text}` }),
     );
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("ctx-loop-1");
     expect(screen.queryByRole("list", { name: "Contextual learning loops" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Undo last forgotten Personal card" }));
+    expect(api.undoForgetMemoryRow).toHaveBeenCalledWith(loopRow.id);
+    expect(await screen.findByRole("button", { name: `Resume loop ${loopRow.text}` })).toBeVisible();
+  });
+
+  it("reloads after a Personal write and never brings back rows from a late read", async () => {
+    const saved = sampleLoop();
+    let finishOld!: (notes: MemoryNotes) => void;
+    api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
+    api.getMemory.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+    render(<Learned />);
+    await userEvent.click(await screen.findByText("Details"));
+    const changed = { ...saved, text: "Corrected Personal card" };
+    api.getMemory.mockResolvedValue(memNotes([changed, { ...saved, id: "proposed", proposed: true }]));
+    await act(async () => { notifyPersonalChange(); });
+    expect(await within(await screen.findByRole("list", { name: "Recent Growth activity" })).findByText("Corrected Personal card")).toBeVisible();
+    await act(async () => { finishOld(memNotes([saved])); });
+    expect(screen.queryByText(saved.text)).toBeNull();
+    api.getMemory.mockResolvedValue(memNotes());
+    await act(async () => { notifyPersonalChange(); });
+    expect(screen.queryByText(changed.text)).toBeNull();
+  });
+
+  it("reports a Personal read failure and retries without clearing unrelated learning", async () => {
+    const saved = sampleLoop();
+    api.getLearned.mockResolvedValue({ rows: [row()], singleChips: 0, paused: false, trust: trust() });
+    api.getMemory.mockRejectedValueOnce("Personal store unavailable").mockResolvedValue(memNotes([saved]));
+    render(<Learned />);
+    await userEvent.click(await screen.findByText("Details"));
+    expect(await screen.findByText(/Couldn't read Personal learning loops/)).toHaveTextContent("Personal store unavailable");
+    expect(line("Suggestion cards").getByText(row().says)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Retry Personal learning loops" }));
+    expect(await within(await screen.findByRole("list", { name: "Contextual learning loops" })).findByText(saved.text)).toBeVisible();
+    expect(screen.queryByText(/Couldn't read Personal learning loops/)).toBeNull();
+  });
+
+  it("keeps an edit draft after a rejected Personal save and retries by keyboard", async () => {
+    const saved = sampleLoop();
+    api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
+    api.getMemory.mockResolvedValue(memNotes([saved]));
+    api.editMemoryRow.mockRejectedValueOnce("Couldn't save").mockResolvedValue(memNotes([{ ...saved, text: "My corrected card", learned: "", continueLearning: "" }]));
+    const user = userEvent.setup();
+    render(<Learned />);
+    await user.click(await screen.findByText("Details"));
+    await user.click(await screen.findByRole("button", { name: `Edit loop ${saved.text}` }));
+    const input = screen.getByRole("textbox", { name: `Steer ${saved.text}` });
+    await user.clear(input);
+    await user.type(input, "My corrected card{Enter}");
+    expect(await screen.findByText("Couldn't save")).toBeVisible();
+    expect(input).toHaveValue("My corrected card");
+    await user.type(input, "{Enter}");
+    expect(await screen.findByText("Correction saved in Personal.")).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Contextual learning loops" })).toBeNull();
+    expect(api.editMemoryRow).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not edit cards while Personal saving is off, but still lets the user stop recall", async () => {
+    const saved = sampleLoop();
+    api.getLearned.mockResolvedValue({ rows: [], singleChips: 0, paused: false, trust: trust() });
+    api.getMemory.mockResolvedValue({ ...memNotes([saved]), writesOn: false });
+    render(<Learned />);
+    await userEvent.click(await screen.findByText("Details"));
+    expect(await screen.findByRole("button", { name: `Edit loop ${saved.text}` })).toBeDisabled();
+    expect(screen.getByRole("button", { name: `Pause loop ${saved.text}` })).toBeEnabled();
+    expect(screen.getByRole("button", { name: `Forget loop ${saved.text}` })).toBeEnabled();
   });
 
   it("keeps How far it may go and Waiting for your yes visible by default while loops, decisions, and backup/report wait under closed Details", async () => {

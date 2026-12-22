@@ -625,11 +625,16 @@ fn with_state<T>(config_dir: &Path, f: impl FnOnce(&mut State) -> T) -> T {
 
 /// D13 as a tuner input: the measured cache hit rate the cost estimates use.
 pub fn set_cache_hit(config_dir: &Path, pct: Option<f64>) {
-    with_state(config_dir, |s| {
-        if s.cache_hit_pct != pct {
-            s.cache_hit_pct = pct;
-            save_state(config_dir, s);
-        }
+    let Some(generation) = nyx_core::learn::hub::recording_generation() else {
+        return;
+    };
+    let _ = nyx_core::learn::hub::record_if_current(generation, || {
+        with_state(config_dir, |s| {
+            if s.cache_hit_pct != pct {
+                s.cache_hit_pct = pct;
+                save_state(config_dir, s);
+            }
+        });
     });
 }
 
@@ -836,6 +841,7 @@ fn live_on() -> bool {
 /// A typed chat turn waiting on its outcome.
 #[derive(Debug, Clone, Default)]
 struct Pending {
+    generation: u64,
     turn: u64,
     /// When the turn's first call was steered (ms).
     at: u64,
@@ -861,8 +867,14 @@ struct Pending {
 static PENDING: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
 const PENDING_CAP: usize = 256;
 
+fn discard_stale(map: &mut BTreeMap<String, Pending>, generation: Option<u64>) {
+    map.retain(|_, pending| generation == Some(pending.generation));
+}
+
 fn pending<T>(f: impl FnOnce(&mut BTreeMap<String, Pending>) -> T) -> T {
-    f(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut map = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    discard_stale(&mut map, nyx_core::learn::hub::recording_generation());
+    f(&mut map)
 }
 
 /// The settled line for `p`, or `None` when the turn teaches nothing (its last
@@ -909,19 +921,25 @@ pub fn on_call(config_dir: &Path, key: &str, turn: u64, trouble: bool, redo: boo
             _ => None,
         }
     });
-    let Some(line) = prev.and_then(|p| settle(&p, redo, now_ms)) else {
+    let Some(prev) = prev else {
         return;
     };
-    {
-        let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(line) = settle(&prev, redo, now_ms) else {
+        return;
+    };
+    // Take the log lock before the recording boundary. A queued event must
+    // recheck its generation after any wait, and its log and state write
+    // must not straddle a completed pause transition.
+    let _log = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = nyx_core::learn::hub::record_if_current(prev.generation, || {
         let _ = append_line(&log_path(config_dir), &line);
-    }
-    if !line.hold {
-        with_state(config_dir, |s| {
-            s.learn(&line.ctx, &line.arm, line.r);
-            save_state(config_dir, s);
-        });
-    }
+        if !line.hold {
+            with_state(config_dir, |s| {
+                s.learn(&line.ctx, &line.arm, line.r);
+                save_state(config_dir, s);
+            });
+        }
+    });
 }
 
 /// One turn the learner may steer.
@@ -937,6 +955,8 @@ pub struct Steer<'a> {
     pub guard: Option<&'static str>,
     /// The R1 holdout runs this turn at its fixed rung: logged, never steered.
     pub hold: bool,
+    /// Disable Thompson sampling and exploration (casual or low-difficulty chat).
+    pub no_sample: bool,
 }
 
 /// C9 on a typed chat turn's first call: maybe move `route` to a learned or
@@ -957,8 +977,12 @@ pub fn steer(
         // Later steps of a turn keep what its first call picked.
         return route;
     }
+    let Some(generation) = nyx_core::learn::hub::recording_generation() else {
+        return route;
+    };
     let model = route.base.clone().unwrap_or_else(|| route.model.clone());
     let mut wait = Pending {
+        generation,
         turn: s.turn,
         at: now_ms,
         ctx: s.ctx.clone(),
@@ -988,7 +1012,11 @@ pub fn steer(
     );
     turn.guard = s.guard;
     wait.est_cost = turn.arms.get(turn.base).map_or(0.0, |a| a.cost_usd);
-    if turn.arms.len() < 2 || s.guard == Some(ATTENTION_GUARD) {
+    if s.no_sample
+        || super::is_multi_agent(&model)
+        || turn.arms.len() < 2
+        || s.guard == Some(ATTENTION_GUARD)
+    {
         put(s.key, wait);
         return route;
     }
@@ -996,6 +1024,9 @@ pub fn steer(
     let c = choose_with(&turn, &ctx, &bias, &mut rng);
     let arm = &turn.arms[c.arm];
     let mut route = route;
+    if nyx_core::learn::hub::recording_generation() != Some(generation) {
+        return route;
+    }
     if c.arm != turn.base {
         let Some(r) = serve(arm, c.explore, &route, input, reg, profiles, table, now_ms) else {
             // The filters won't serve it: the read's route stands, unlogged.
@@ -1030,19 +1061,60 @@ fn evict_oldest_if_full(map: &mut BTreeMap<String, Pending>, key: &str) {
 
 fn put(key: &str, p: Pending) {
     pending(|map| {
-        evict_oldest_if_full(map, key);
-        map.insert(key.to_string(), p);
+        if nyx_core::learn::hub::recording_generation() == Some(p.generation) {
+            evict_oldest_if_full(map, key);
+            map.insert(key.to_string(), p);
+        }
     });
 }
 
-/// How a call of `key`'s turn ended, and what it cost (xAI ticks, 1e-10 USD).
-pub fn note_call(key: &str, ok: bool, cancelled: bool, ticks: i64) {
+/// Check the sent (and, if reported, served) model and effort, not merely
+/// the first selection. A fast variant or opaque redirect isn't proof of
+/// equivalent treatment. A configured provider's exact wire id is canonical.
+fn matches_executed_arm(planned: &str, used: &super::log::Chosen, served: Option<&str>) -> bool {
+    let Some((model, effort)) = planned.rsplit_once('@') else {
+        return false;
+    };
+    let canonical = |effort: &str| nyx_core::parse_reasoning_effort(effort);
+    let used_effort = used.effort.as_deref().unwrap_or("-");
+    let same_effort = effort == used_effort
+        || canonical(effort).is_some_and(|e| canonical(used_effort) == Some(e));
+    let same_serve = served.is_none_or(|served| {
+        served == used.model
+            || nyx_core::model_registry::split_provider_model(&used.model)
+                .is_some_and(|(id, wire)| id == used.provider && wire == served)
+    });
+    model == used.model && same_effort && same_serve
+}
+
+/// Accumulate evidence only for the exact running turn and arm. A different
+/// arm makes the entire reward ambiguous; the route span still records it.
+pub(super) fn note_call(
+    key: &str,
+    turn: u64,
+    used: &super::log::Chosen,
+    done: &super::live::RouteDone,
+) {
     pending(|map| {
-        if let Some(p) = map.get_mut(key) {
+        if let Some(p) = map.get_mut(key).filter(|p| p.turn == turn && !p.skip) {
+            if !matches_executed_arm(&p.arm, used, done.served_model.as_deref()) {
+                p.skip = true;
+                return;
+            }
             p.calls += 1;
-            p.ok = ok;
-            p.cancelled |= cancelled;
-            p.ticks = p.ticks.saturating_add(ticks.max(0));
+            p.ok = done.ok;
+            p.cancelled |= done.cancelled;
+            p.ticks = p.ticks.saturating_add(done.usage.cost_in_usd_ticks.max(0));
+        }
+    });
+}
+
+/// A handoff made this a multi-model execution. Keep operational evidence
+/// in the route span, but don't ascribe the outcome to the first arm.
+pub(crate) fn note_handoff(key: &str, turn: u64) {
+    pending(|map| {
+        if let Some(p) = map.get_mut(key).filter(|p| p.turn == turn) {
+            p.skip = true;
         }
     });
 }
@@ -1101,9 +1173,13 @@ pub fn skip(key: &str, turn: u64) {
     if !live_on() || key.is_empty() {
         return;
     }
+    let Some(generation) = nyx_core::learn::hub::recording_generation() else {
+        return;
+    };
     put(
         key,
         Pending {
+            generation,
             turn,
             skip: true,
             ..Pending::default()

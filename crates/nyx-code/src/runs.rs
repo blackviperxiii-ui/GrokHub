@@ -195,19 +195,29 @@ fn path(config_dir: &Path) -> PathBuf {
 
 fn load(config_dir: &Path) -> Result<Store, String> {
     let file = path(config_dir);
-    if !file.exists() {
-        return Ok(Store::default());
-    }
-    let raw = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    let raw = match std::fs::read_to_string(&file) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_str(&raw).map_err(|e| format!("corrupt {}: {e}", file.display()))
 }
 
 fn save(config_dir: &Path, store: &Store) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let raw = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    let tmp = config_dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path(config_dir)).map_err(|e| e.to_string())
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = config_dir.join(format!("{FILE}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, raw) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path(config_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn project_key(workspace: &Path) -> String {
@@ -949,5 +959,15 @@ mod tests {
             run(&config, &work, "   ", |_| {}).unwrap_err(),
             "Set a test command first."
         );
+    }
+
+    #[test]
+    fn corrupt_runs_json_is_preserved_and_errors() {
+        let config = temp_dir("corrupt-runs");
+        let work = temp_dir("corrupt-runs-work");
+        let file = path(&config);
+        std::fs::write(&file, "{broken").unwrap();
+        assert!(plan(&config, &work, None).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{broken");
     }
 }

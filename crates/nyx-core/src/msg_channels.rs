@@ -665,11 +665,22 @@ pub fn inbox_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("channels").join("inbox")
 }
 
+static WEBHOOKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn load_webhooks_checked(config_dir: &Path) -> Result<Vec<Webhook>, String> {
+    let raw = match std::fs::read_to_string(webhooks_path(config_dir)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| format!("webhooks.json unreadable: {e}"))
+}
+
 pub fn load_webhooks(config_dir: &Path) -> Vec<Webhook> {
-    std::fs::read_to_string(webhooks_path(config_dir))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    load_webhooks_checked(config_dir).unwrap_or_default()
 }
 
 /// Write `text` to `path` so only this user can read it: the webhooks file
@@ -710,7 +721,8 @@ pub fn add_webhook(config_dir: &Path, name: &str) -> Result<Webhook, String> {
     if !valid_name(&name) {
         return Err("A webhook name is 1 to 40 of a-z, 0-9 and -.".into());
     }
-    let mut hooks = load_webhooks(config_dir);
+    let _guard = WEBHOOKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hooks = load_webhooks_checked(config_dir)?;
     if hooks.iter().any(|h| h.name == name) {
         return Err(format!("There's already a webhook named {name}."));
     }
@@ -729,7 +741,8 @@ pub fn add_webhook(config_dir: &Path, name: &str) -> Result<Webhook, String> {
 
 /// True when a webhook by that name was there.
 pub fn remove_webhook(config_dir: &Path, name: &str) -> Result<bool, String> {
-    let mut hooks = load_webhooks(config_dir);
+    let _guard = WEBHOOKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hooks = load_webhooks_checked(config_dir)?;
     let before = hooks.len();
     hooks.retain(|h| h.name != name);
     if hooks.len() == before {

@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import {
   sessionToggleTodo,
   steerTask,
@@ -7,10 +13,8 @@ import {
 } from "../../api";
 import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
+import { useModalFocus } from "../../ui";
 import { useRailSlot } from "../rail/RailContext";
-
-/** Delay before an all-done plan exits the right rail automatically. */
-export const DONE_EXIT_MS = 3000;
 
 export type TodoSurface = "rail" | "pill" | "code" | "inline";
 
@@ -29,6 +33,9 @@ export interface TodoPlanProps {
   onError?: (message: string) => void;
   /** True while a row is expanded or being steered, so a host keeps the plan up. */
   onHoldChange?: (held: boolean) => void;
+  onComment?: (todo: TodoWire) => void;
+  onCommentPlan?: () => void;
+  onMarkDone?: () => void;
 }
 
 /** A row's state when it is neither open nor done, in words. */
@@ -101,8 +108,115 @@ export function summarizeTodos(todos: readonly TodoWire[]): {
   };
 }
 
+/** Keep the rail plan visually steady: drop to compact only after height
+ * falls below `compactBelow`, and stay compact until it rises to `expandAbove`. */
+export function latchRailCompact(
+  wasCompact: boolean,
+  height: number,
+  compactBelow: number,
+  expandAbove: number,
+): boolean {
+  if (wasCompact) return height < expandAbove;
+  return height < compactBelow;
+}
+
 function modelBadge(todo: TodoWire): string | null {
   return todo.model || null;
+}
+
+function todoKey(todo: TodoWire, index: number): string {
+  return todo.id || `${index}-${todo.content}`;
+}
+
+function TodoTaskDetail({
+  todo,
+  onClose,
+  onComment,
+}: {
+  todo: TodoWire;
+  onClose: () => void;
+  onComment?: (todo: TodoWire) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  useModalFocus(box, true, undefined, onClose);
+  useEffect(() => {
+    close.current?.focus();
+  }, []);
+  const tag = todoStateTag(todo);
+  return (
+    <div className="fix-backdrop" onClick={onClose}>
+      <div
+        ref={box}
+        className="card fix-window todo-plan-detail-window"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Details for ${todo.content}`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="fix-head">
+          <h2>{todo.content}</h2>
+          <button
+            ref={close}
+            type="button"
+            className="quiet todo-plan-detail-close"
+            aria-label="Close"
+            onClick={onClose}
+          >
+            X
+          </button>
+        </div>
+        {tag && <p className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</p>}
+        {todo.how && (
+          <p>
+            <span className="side-strong">How</span> {todo.how}
+          </p>
+        )}
+        {todo.order && (
+          <p>
+            <span className="side-strong">Order</span> {todo.order}
+          </p>
+        )}
+        {(todo.findings?.length ?? 0) > 0 && (
+          <div>
+            <span className="side-strong">Result</span>
+            <ul>
+              {todo.findings!.map((line, i) => (
+                <li key={`${i}:${line}`}>{line}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {todo.verification && (
+          <div>
+            <span className="side-strong">
+              Checks
+              {todo.verification.verdict ? ` (${todo.verification.verdict})` : ""}
+            </span>
+            {(todo.verification.checks?.length ?? 0) > 0 ? (
+              <ul>
+                {todo.verification.checks!.map((check, i) => (
+                  <li key={`${i}:${check}`}>{check}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="todo-plan-how">No checks listed.</p>
+            )}
+          </div>
+        )}
+        {!todo.how && !todo.order && !(todo.findings?.length) && !todo.verification && (
+          <p className="todo-plan-how">No extra detail for this step yet.</p>
+        )}
+        {onComment && (
+          <div className="todo-plan-detail-comment">
+            <button type="button" onClick={() => onComment(todo)}>
+              Comment
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function TodoPlan({
@@ -119,23 +233,30 @@ export function TodoPlan({
   onAddToBoard,
   onError,
   onHoldChange,
+  onComment,
+  onCommentPlan,
+  onMarkDone,
 }: TodoPlanProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [detailKey, setDetailKey] = useState<string | null>(null);
   const [steerOpen, setSteerOpen] = useState<string | null>(null);
   const [steerText, setSteerText] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const [busyWorkers, setBusyWorkers] = useState<ReadonlySet<string>>(() => new Set());
   const inFlight = useRef(new Set<string>());
+  const toggleSeqRef = useRef(new Map<string, number>());
   const [shownChat, setShownChat] = useState(conversationId);
   const chatRef = useRef(conversationId);
-  const { rows, done, total } = summarizeTodos(todos);
+  const { rows, done, total, allDone } = summarizeTodos(todos);
   const work = isWorkPlan(todos);
+  const detail = detailKey === null ? null : rows.find((row) => todoKey(row.todo, row.index) === detailKey)?.todo ?? null;
 
   // Another chat: drop this one's open row, Steer draft and error.
   if (shownChat !== conversationId) {
     setShownChat(conversationId);
     setExpanded(null);
+    setDetailKey(null);
     setSteerOpen(null);
     setSteerText("");
     setNote(null);
@@ -149,7 +270,7 @@ export function TodoPlan({
     setSteerText("");
   }
 
-  const held = expanded !== null || steerOpen !== null;
+  const held = expanded !== null || steerOpen !== null || detailKey !== null;
   useEffect(() => {
     chatRef.current = conversationId;
   }, [conversationId]);
@@ -166,9 +287,21 @@ export function TodoPlan({
       return;
     }
     if (!conversationId || typeof sessionToggleTodo !== "function") return;
-    void sessionToggleTodo(conversationId, index, nextDone).then(
-      (next) => onTodos?.(next),
-      (err) => onError?.(errorText(err)),
+    const chat = conversationId;
+    const key = `${chat}:todo:${index}`;
+    const nextSeq = (toggleSeqRef.current.get(key) ?? 0) + 1;
+    toggleSeqRef.current.set(key, nextSeq);
+    void sessionToggleTodo(chat, index, nextDone).then(
+      (next) => {
+        if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          onTodos?.(next);
+        }
+      },
+      (err) => {
+        if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          onError?.(errorText(err));
+        }
+      },
     );
   };
 
@@ -221,6 +354,11 @@ export function TodoPlan({
     }
   }
 
+  function openDetail(key: string) {
+    setDetailKey(key);
+    setExpanded(key);
+  }
+
   return (
     <div
       className={`todo-plan todo-plan--${surface}${compact ? " is-compact" : ""}${work ? " is-work" : ""}`}
@@ -250,7 +388,7 @@ export function TodoPlan({
             const active = todo.status === "in_progress";
             const tag = todoStateTag(todo);
             const phase = workOrderPhase(todo);
-            const key = todo.id || `${index}-${todo.content}`;
+            const key = todoKey(todo, index);
             const open = expanded === key;
             const badge = modelBadge(todo);
             const busy = Boolean(todo.worker && busyWorkers.has(`${conversationId}:${todo.worker}`));
@@ -268,7 +406,14 @@ export function TodoPlan({
                       className="todo-plan-expand"
                       aria-expanded={open}
                       aria-label={`${open ? "Hide" : "Show"} details for ${todo.content}`}
-                      onClick={() => setExpanded(open ? null : key)}
+                      onClick={() => {
+                        if (open) {
+                          setExpanded(null);
+                          setDetailKey(null);
+                        } else {
+                          openDetail(key);
+                        }
+                      }}
                     >
                       <span className="todo-plan-text">{todo.content}</span>
                       {tag && (
@@ -364,18 +509,24 @@ export function TodoPlan({
                 key={key}
                 className={`todo-plan-row${checked ? " is-done" : ""}${active ? " is-active" : ""}`}
               >
-                <label className="todo-plan-label">
+                <div className="todo-plan-label">
                   <input
                     type="checkbox"
                     checked={checked}
                     aria-label={todo.content}
                     onChange={() => handleToggle(index, !checked)}
                   />
-                  <span className="todo-plan-text">{todo.content}</span>
-                  {tag && (
-                    <span className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</span>
-                  )}
-                </label>
+                  <button
+                    type="button"
+                    className="todo-plan-open"
+                    onClick={() => openDetail(key)}
+                  >
+                    <span className="todo-plan-text">{todo.content}</span>
+                    {tag && (
+                      <span className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</span>
+                    )}
+                  </button>
+                </div>
                 {!compact && !omitFiller && todo.how && <span className="todo-plan-how">{todo.how}</span>}
               </li>
             );
@@ -396,12 +547,35 @@ export function TodoPlan({
           </button>
         </div>
       )}
+
+      {!collapsed && allDone && (onMarkDone || onCommentPlan) && (
+        <div className="todo-plan-actions todo-plan-done-actions">
+          {onMarkDone && (
+            <button type="button" onClick={onMarkDone}>
+              Mark done
+            </button>
+          )}
+          {onCommentPlan && (
+            <button type="button" className="quiet" onClick={onCommentPlan}>
+              Comment
+            </button>
+          )}
+        </div>
+      )}
+
+      {detail && (
+        <TodoTaskDetail todo={detail} onClose={() => setDetailKey(null)} onComment={onComment} />
+      )}
     </div>
   );
 }
 
-/** Chat right-rail host for `TodoPlan`: a fully completed plan exits 3 seconds after
- * the user stops reading a row. */
+const RAIL_PLAN_MAX = 200;
+const RAIL_COMPACT_BELOW = 120;
+const RAIL_EXPAND_ABOVE = 168;
+
+/** Chat right-rail host for `TodoPlan`. A completed plan stays until the user
+ * marks it done. */
 export function RailTodoPlan({
   todos,
   conversationId,
@@ -409,6 +583,8 @@ export function RailTodoPlan({
   onTodos,
   onAddToBoard,
   onError,
+  onComment,
+  onCommentPlan,
 }: {
   todos: readonly TodoWire[];
   conversationId: string;
@@ -416,31 +592,15 @@ export function RailTodoPlan({
   onTodos?: (next: TodoWire[]) => void;
   onAddToBoard?: () => void | Promise<void>;
   onError?: (message: string) => void;
+  onComment?: (todo: TodoWire) => void;
+  onCommentPlan?: () => void;
 }) {
   const { total, allDone } = summarizeTodos(todos);
-  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
-  const [held, setHeld] = useState(false);
-  const timerRef = useRef<number | null>(null);
-  const planKey = `${conversationId}:${todos.map((t) => `${t.id}:${t.status}`).join("|")}`;
-  const dismissed = dismissedKey === planKey && allDone;
-
-  useEffect(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (!allDone || held) return;
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setDismissedKey(planKey);
-    }, DONE_EXIT_MS);
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, [allDone, held, planKey]);
+  const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
+  const [dismissedId, setDismissedId] = useState<string | null>(null);
+  const [compact, setCompact] = useState(true);
+  const [prevHeight, setPrevHeight] = useState<number | null>(null);
+  const dismissed = dismissedId === planId && allDone;
 
   const slot = useRailSlot({
     id: "todos",
@@ -448,10 +608,21 @@ export function RailTodoPlan({
     value: "critical",
     hasContent: total > 0 && !dismissed,
     minHeight: 96,
-    maxHeight: 320,
+    maxHeight: RAIL_PLAN_MAX,
     compactHeight: 80,
     narrowMinHeight: 80,
   });
+
+  if (prevHeight !== slot.placement.height) {
+    setPrevHeight(slot.placement.height);
+    const nextCompact = latchRailCompact(
+      compact,
+      slot.placement.height,
+      RAIL_COMPACT_BELOW,
+      RAIL_EXPAND_ABOVE,
+    );
+    if (nextCompact !== compact) setCompact(nextCompact);
+  }
 
   if (!slot.visible || total === 0 || dismissed) return null;
 
@@ -461,13 +632,15 @@ export function RailTodoPlan({
         todos={todos}
         conversationId={conversationId}
         surface="rail"
-        compact={slot.placement.mode === "compact"}
+        compact={compact}
         omitFiller={slot.placement.omitFiller}
         linked={linked}
         onTodos={onTodos}
         onAddToBoard={onAddToBoard}
         onError={onError}
-        onHoldChange={setHeld}
+        onComment={onComment}
+        onCommentPlan={onCommentPlan}
+        onMarkDone={() => setDismissedId(planId)}
       />
     </section>
   );

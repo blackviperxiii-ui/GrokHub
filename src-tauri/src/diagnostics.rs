@@ -97,25 +97,15 @@ pub fn page(config_dir: &Path) -> Page {
 /// that doesn't parse is left alone.
 pub fn set(config_dir: &Path, mode: bool, include_logs: bool) -> Result<Page, String> {
     let path = config_dir.join("app.json");
-    let mut app = match std::fs::read_to_string(&path) {
-        Ok(raw) if raw.len() as u64 > APP_JSON_CAP => {
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > APP_JSON_CAP {
             return Err("The settings file is too big to change here.".into());
         }
-        Ok(raw) if raw.trim().is_empty() => json!({}),
-        Ok(raw) => serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or("The settings file can't be read, so it was left as it is.")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.to_string()),
-    };
-    let map = app
-        .as_object_mut()
-        .ok_or("The settings file isn't an object.")?;
-    map.insert(MODE_KEY.into(), json!(mode));
-    map.insert(LOGS_KEY.into(), json!(include_logs));
-    let body = serde_json::to_string_pretty(&app).map_err(|e| e.to_string())?;
-    nyx_core::pulse_writer::write_atomic(&path, &body)?;
+    }
+    nyx_core::app_json::patch(
+        config_dir,
+        &[(MODE_KEY, json!(mode)), (LOGS_KEY, json!(include_logs))],
+    )?;
     if !mode {
         pending_take(config_dir);
     }

@@ -32,6 +32,7 @@ import { openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
+import { COMPANION_NAME } from "./brand";
 import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
 import type { Section } from "./sections";
@@ -333,7 +334,8 @@ function PersonalityTile({
   const inner = (
     <>
       {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
-      <span className="home-strong">{tile.name || "Default voice"}</span>
+      <span className="home-strong">{COMPANION_NAME}</span>
+      <span className="home-muted">How Nyx responds</span>
     </>
   );
   return remote ? (
@@ -656,10 +658,16 @@ export function Home({
     if (prevChat !== conversationId) {
       setPrevChat(conversationId);
       setSlotTiles({});
+      setPage(null);
     }
   }
 
+  const lastChatRef = useRef(conversationId);
   useEffect(() => {
+    if (lastChatRef.current !== conversationId) {
+      lastChatRef.current = conversationId;
+      shown.current = false;
+    }
     const gen = ++genRef.current;
     inFlightSlots.current.clear();
     cycleBusy.current = false;
@@ -699,7 +707,8 @@ export function Home({
     };
     const onShow = () => {
       if (document.visibilityState === "hidden") clearTimeout(timer);
-      else if (!cycleBusy.current) void runReadCycle(conversationId, genRef.current).finally(arm);
+      else if (cycleBusy.current) arm();
+      else void runReadCycle(conversationId, genRef.current).finally(arm);
     };
     arm();
     document.addEventListener("visibilitychange", onShow);

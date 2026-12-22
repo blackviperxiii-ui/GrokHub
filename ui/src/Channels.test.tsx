@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelKind, ChannelState, Channels as Shape, LinkQr, StartQr } from "./channelsApi";
 
 const api = vi.hoisted(() => ({
@@ -19,7 +19,22 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./channelsApi", () => api);
 
-import { Channels, QR_NOTE, SIGNAL_QR_NOTE } from "./Channels";
+const clip = vi.hoisted(() => ({ copyText: vi.fn<(text: string) => Promise<boolean>>() }));
+vi.mock("./features/clipboard/copyText", () => clip);
+
+import {
+  CHANNELS_NOTE,
+  Channels,
+  COPIED_LABEL,
+  COPY_LABEL,
+  DISCONNECT_CHANNEL_DETAIL,
+  LOAD_FAILED,
+  QR_NOTE,
+  QR_POLL_MS,
+  REFRESH_LABEL,
+  REMOVE_WEBHOOK_DETAIL,
+  SIGNAL_QR_NOTE,
+} from "./Channels";
 
 const row = (kind: ChannelKind, name: string, live: boolean, setupLabel = `${name} bot token`): ChannelState => ({
   kind,
@@ -53,6 +68,12 @@ const TOKEN = "123456789:AAabcdefghijklmnopqrstuvwxyz0123456";
 describe("Phone and chat apps", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    clip.copyText.mockReset().mockResolvedValue(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
   });
 
   it("stays hidden in the web app", async () => {
@@ -317,9 +338,226 @@ describe("Phone and chat apps", () => {
     expect(screen.getByText("POST /v1/hook/deploys")).toBeTruthy();
 
     await userEvent.click(screen.getByRole("button", { name: "Remove webhook deploys" }));
+    // Removing asks first, and Keep leaves the webhook alone.
+    expect(api.removeChannelWebhook).not.toHaveBeenCalled();
+    const ask = screen.getByRole("group", { name: "Remove webhook deploys?" });
+    expect(ask).toHaveTextContent(REMOVE_WEBHOOK_DETAIL);
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Remove webhook deploys?" })).toBeNull();
+    expect(api.removeChannelWebhook).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove webhook deploys" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Remove webhook deploys?" })).getByRole("button", { name: "Remove" }),
+    );
     expect(api.removeChannelWebhook).toHaveBeenCalledWith("deploys");
     expect(await screen.findByText("Removed deploys. Its secret no longer works.")).toBeTruthy();
     expect(screen.queryByText(secret)).toBeNull();
+  });
+
+  it("says the apps couldn't load and loads them again on Try again", async () => {
+    api.getChannels.mockRejectedValueOnce("The hub isn't running.").mockResolvedValueOnce(none);
+    render(<Channels />);
+    const error = await screen.findByRole("status");
+    expect(error).toHaveTextContent(`${LOAD_FAILED} The hub isn't running.`);
+    expect(screen.getByRole("heading", { name: "Phone and chat apps" })).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Easiest: Telegram" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getChannels).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole("list", { name: "Easiest: Telegram" })).toBeTruthy();
+    expect(screen.queryByText(LOAD_FAILED, { exact: false })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("asks before disconnecting a channel, and Keep leaves it connected", async () => {
+    const connected: Shape = {
+      ...none,
+      channels: none.channels.map((ch) => (ch.kind === "telegram" ? { ...ch, connected: true, running: true } : ch)),
+    };
+    api.getChannels.mockResolvedValue(connected);
+    api.disconnectChannel.mockResolvedValue({ ...none, status: "Disconnected Telegram." });
+    render(<Channels />);
+    await userEvent.click(await screen.findByRole("button", { name: "Disconnect" }));
+    expect(api.disconnectChannel).not.toHaveBeenCalled();
+    const ask = screen.getByRole("group", { name: "Disconnect Telegram?" });
+    expect(ask).toHaveTextContent(DISCONNECT_CHANNEL_DETAIL);
+
+    await userEvent.click(within(ask).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Disconnect Telegram?" })).toBeNull();
+    expect(screen.getByText("Listening for messages")).toBeTruthy();
+    expect(api.disconnectChannel).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "Disconnect Telegram?" })).getByRole("button", { name: "Disconnect" }),
+    );
+    expect(api.disconnectChannel).toHaveBeenCalledWith("telegram");
+    expect(await screen.findByText("Disconnected Telegram.")).toBeTruthy();
+  });
+
+  it("shows the status line right under the intro, above the chat apps", async () => {
+    api.getChannels.mockResolvedValue({
+      ...none,
+      pending: [{ channel: "telegram", code: "ABCD-1234", label: "@user", expiresMs: 1 }],
+    });
+    api.approveChannelCode.mockResolvedValue({ ...none, status: "Paired @user on Telegram." });
+    render(<Channels />);
+    await userEvent.type(await screen.findByLabelText("Pairing code"), "ABCD-1234");
+    await userEvent.click(screen.getByRole("button", { name: "Pair" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("Paired @user on Telegram.");
+    expect(status.previousElementSibling).toHaveTextContent(CHANNELS_NOTE);
+    const easiest = screen.getByRole("list", { name: "Easiest: Telegram" });
+    expect(status.compareDocumentPosition(easiest) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("copies the Telegram pairing link through copyText and flashes Copied", async () => {
+    const connected: Shape = {
+      ...none,
+      channels: none.channels.map((ch) => (ch.kind === "telegram" ? { ...ch, connected: true, running: true } : ch)),
+    };
+    api.getChannels.mockResolvedValue(connected);
+    api.telegramQr.mockResolvedValue({
+      link: "https://t.me/my_app_bot?start=aaa",
+      svg: "<svg>one</svg>",
+      expiresMs: 1,
+    });
+    render(<Channels />);
+    await userEvent.click(await screen.findByRole("button", { name: "Pair a phone with a QR code" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Copy Telegram link" }));
+    expect(clip.copyText).toHaveBeenCalledWith("https://t.me/my_app_bot?start=aaa");
+    expect(screen.getByRole("button", { name: "Copy Telegram link" })).toHaveTextContent(COPIED_LABEL);
+  });
+
+  it("copies a new webhook secret through copyText and flashes Copied", async () => {
+    const secret = "ab".repeat(32);
+    api.getChannels.mockResolvedValue(none);
+    api.addChannelWebhook.mockResolvedValue({
+      ...none,
+      webhooks: [{ name: "deploys", enabled: true, filters: 0, path: "/v1/hook/deploys" }],
+      newSecret: secret,
+      status: "Added deploys. Copy the secret now: it isn't shown again.",
+    });
+    render(<Channels />);
+    await userEvent.click(await screen.findByText("Developer"));
+    await userEvent.type(screen.getByLabelText("Webhook name"), "deploys");
+    await userEvent.click(screen.getByRole("button", { name: "Add webhook" }));
+    expect(await screen.findByText(secret)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Copy webhook secret" }));
+    expect(clip.copyText).toHaveBeenCalledWith(secret);
+    expect(screen.getByRole("button", { name: "Copy webhook secret" })).toHaveTextContent(COPIED_LABEL);
+    expect(screen.getByRole("button", { name: "Copy webhook secret" }).textContent).not.toBe(COPY_LABEL);
+  });
+
+  it("reloads channels on Refresh so a new pairing code appears", async () => {
+    api.getChannels.mockResolvedValueOnce(none).mockResolvedValueOnce({
+      ...none,
+      pending: [{ channel: "telegram", code: "ABCD-1234", label: "@user", expiresMs: 1 }],
+    });
+    render(<Channels />);
+    expect(await screen.findByRole("button", { name: REFRESH_LABEL })).toBeTruthy();
+    expect(screen.queryByText("@user on Telegram was sent a code")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: REFRESH_LABEL }));
+    expect(api.getChannels).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("@user on Telegram was sent a code")).toBeTruthy();
+  });
+
+  it("polls channels while a Telegram QR is shown, pauses when hidden, and stops on hide or unmount", async () => {
+    const connected: Shape = {
+      ...none,
+      channels: none.channels.map((ch) => (ch.kind === "telegram" ? { ...ch, connected: true, running: true } : ch)),
+    };
+    api.getChannels.mockResolvedValue(connected);
+    api.telegramQr.mockResolvedValue({
+      link: "https://t.me/my_app_bot?start=aaa",
+      svg: "<svg>one</svg>",
+      expiresMs: 1,
+    });
+    const view = render(<Channels />);
+    expect(await screen.findByRole("button", { name: "Pair a phone with a QR code" })).toBeTruthy();
+    expect(api.getChannels).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole("button", { name: "Pair a phone with a QR code" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("figure", { name: "Telegram pairing QR code" })).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS);
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS * 3);
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(2);
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide QR code" }));
+    expect(screen.queryByRole("figure", { name: "Telegram pairing QR code" })).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS * 3);
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pair a phone with a QR code" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("figure", { name: "Telegram pairing QR code" })).toBeTruthy();
+    view.unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS * 3);
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops QR polling once a Telegram phone pairs", async () => {
+    const connected: Shape = {
+      ...none,
+      channels: none.channels.map((ch) => (ch.kind === "telegram" ? { ...ch, connected: true, running: true } : ch)),
+    };
+    const paired: Shape = {
+      ...connected,
+      paired: [{ channel: "telegram", sender: "777", asks: false, reachable: true }],
+    };
+    api.getChannels.mockResolvedValueOnce(connected).mockResolvedValue(paired);
+    api.telegramQr.mockResolvedValue({
+      link: "https://t.me/my_app_bot?start=aaa",
+      svg: "<svg>one</svg>",
+      expiresMs: 1,
+    });
+    render(<Channels />);
+    expect(await screen.findByRole("button", { name: "Pair a phone with a QR code" })).toBeTruthy();
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole("button", { name: "Pair a phone with a QR code" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("figure", { name: "Telegram pairing QR code" })).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS);
+    });
+    expect(screen.getByRole("button", { name: "Unpair 777 on Telegram" })).toBeTruthy();
+    expect(screen.queryByRole("figure", { name: "Telegram pairing QR code" })).toBeNull();
+    const calls = api.getChannels.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QR_POLL_MS * 3);
+    });
+    expect(api.getChannels).toHaveBeenCalledTimes(calls);
   });
 
   it("lists recent answers and their problems", async () => {

@@ -986,6 +986,12 @@ impl TaskHub {
         self.lock().notices.drain(..).collect()
     }
 
+    /// True when a finished helper or task left a notice the next turn has
+    /// not read yet. Peeking does not take the notice.
+    pub fn has_notices(&self) -> bool {
+        !self.lock().notices.is_empty()
+    }
+
     fn push_notice(&self, note: Notice) {
         if note.head.is_empty() && note.body.is_empty() {
             return;
@@ -2537,6 +2543,18 @@ mod tests {
             CloseHandle(handle);
             ok != 0 && code == STILL_ACTIVE as u32
         }
+    }
+
+    #[test]
+    fn peeking_notices_leaves_them_for_the_next_turn() {
+        let hub = TaskHub::new("notice-peek");
+        assert!(!hub.has_notices());
+        hub.push_notice(Notice::new("helper finished"));
+        assert!(hub.has_notices());
+        assert!(hub.has_notices());
+        let drained = hub.drain_notices();
+        assert_eq!(drained.len(), 1);
+        assert!(!hub.has_notices());
     }
 
     #[test]

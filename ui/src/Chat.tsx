@@ -42,6 +42,11 @@ import {
   imagineGenerate,
   imagineImage,
   loadChat,
+  loadHeldFollowups,
+  saveHeldFollowups,
+  loadBusyMode,
+  saveBusyMode,
+  noteTaskHandoff,
   onChatEvent,
   onEventGap,
   onTasksChanged,
@@ -54,12 +59,14 @@ import {
   steerChat,
   tellMain,
   toggleMessageReaction,
+  recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
   type ElicitAction,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
+  type RegenDirection,
   type ReplyRef,
   type SavedFile,
   type SessionMode,
@@ -72,9 +79,13 @@ import {
   type Transcript,
   type TurnRead,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
+import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
+import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
+import "./features/chat-handoff/busy-mode.css";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
@@ -142,7 +153,7 @@ import {
   THINKING_LABEL,
   type ActivityDensity,
 } from "./features/activity-density/density";
-import { EvidenceCard, FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
+import { FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
@@ -170,6 +181,7 @@ import {
   foldOf,
   onlyFoldsChanged,
   startsCollapsed,
+  thoughtsShown,
   THOUGHT_LABEL,
   THOUGHT_ROW_LABEL,
   type Fold,
@@ -221,7 +233,9 @@ export type Item =
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
-  | { kind: "thought"; text: string; fold?: Fold }
+  /** `draft` marks a reply draft a repair retry dropped: it is kept as a
+   * thought, and new thinking starts a thought of its own. */
+  | { kind: "thought"; text: string; fold?: Fold; draft?: true }
   | {
       kind: "tool";
       id: string;
@@ -262,8 +276,6 @@ export type Item =
   | Extract<ChatEvent, { kind: "findings" }>
   /** The reply's Finished block as a card (Order 733). */
   | Extract<ChatEvent, { kind: "recap" }>
-  /** The evidence receipt for the turn that just ended (Order 733). */
-  | Extract<ChatEvent, { kind: "evidence" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
@@ -454,10 +466,7 @@ export const OPEN_BUSY = "A reply is still running. Stop it or wait, then open t
 
 export const EVENTS_LOST = `Lost touch with ${PRODUCT_NAME} on your computer for a while. Part of this reply may be missing.`;
 export const MISSION_BUSY = "A reply is still running. Stop it or wait, then press To mission again.";
-/** How long a chat picked while a finished reply wraps up waits quietly
- * before it says the reply still runs. */
-const OPEN_WAIT_MS = 2000;
-/** Drops a "reply is still running" error once the reply is over. */
+/** Drops a leftover busy error once the open chat is free. */
 function stillBusy(now: string | null) {
   return now === OPEN_BUSY || now === MISSION_BUSY ? null : now;
 }
@@ -529,15 +538,19 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
-    // A repair retry drops the attempt that made no tool call. A tool card
-    // after that text does not commit it; text that already followed a tool
-    // stays in its own bubble.
+    // A repair retry drops the attempt that made no tool call. Its bubble
+    // folds into a thought where it stood, so the reply never flashes and
+    // vanishes; the turn's save keeps it there too. A tool card after that
+    // text does not commit it; text that already followed a tool stays in
+    // its own bubble.
     case "draftDropped": {
       let end = items.length - 1;
       while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
       const item = end >= 0 ? items[end] : undefined;
       if (item?.kind === "assistant" && item.streaming) {
-        return items.filter((_, i) => i !== end);
+        if (!item.text.trim()) return items.filter((_, i) => i !== end);
+        const thought: Item = { kind: "thought", text: item.text, draft: true };
+        return items.map((it, i) => (i === end ? thought : it));
       }
       return items;
     }
@@ -548,14 +561,21 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "thought": {
       const at = liveStart(items);
       const above = items[at - 1];
-      if (above?.kind === "thought") {
+      if (above?.kind === "thought" && !above.draft) {
         return [...items.slice(0, at - 1), { ...above, text: above.text + event.text }, ...items.slice(at)];
       }
       return [...items.slice(0, at), { kind: "thought", text: event.text }, ...items.slice(at)];
     }
     case "tool": {
       const card: Item = { ...event };
-      const at = items.findIndex((item) => item.kind === "tool" && item.id === event.id);
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        const item = items[i];
+        if (item.kind === "tool" && item.id === event.id) {
+          at = i;
+          break;
+        }
+      }
       if (at < 0) return [...items, card];
       return items.map((item, i) => (i === at ? card : item));
     }
@@ -587,7 +607,6 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "mcpApp":
       return [...items, { ...event }];
     case "findings":
-    case "evidence":
       return [...items, { ...event }];
     // The model line sits right under the reply it names, and only when it
     // is news: the chat's first, or a different model than the reply before.
@@ -867,6 +886,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu,
   onReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
 }: {
   text: string;
@@ -879,6 +900,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
@@ -925,6 +948,12 @@ const AssistantBubble = memo(function AssistantBubble({
               activeEmojis={activeEmojis}
               onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+              onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
+              onRegenerate={
+                onRegenerate
+                  ? (direction) => onRegenerate(msgId, shown, direction)
+                  : undefined
+              }
             />
           </Suspense>
         )}
@@ -1046,6 +1075,7 @@ const ToolsUsedCard = memo(function ToolsUsedCard({
             detail={tool.detail}
             picture={tool.picture}
             video={tool.video}
+            hideMedia
           />
         ))}
       </div>
@@ -1094,19 +1124,15 @@ export function previewToolDetail(formatted: string): { text: string; truncated:
   return { text: `${clipped.trimEnd()}…`, truncated: true };
 }
 
-export const ToolCard = memo(function ToolCard({
+const ChatToolMedia = memo(function ChatToolMedia({
   title,
-  status,
   detail,
   picture,
   video,
 }: {
   title: string;
-  status: string;
   detail?: string;
-  /** The made picture's file; shown above the detail once it loads. */
   picture?: string;
-  /** The made video's file; shown above the detail once it loads. */
   video?: string;
 }) {
   const mediaPath = picture ?? video;
@@ -1116,7 +1142,6 @@ export const ToolCard = memo(function ToolCard({
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState(false);
-  const [detailExpanded, setDetailExpanded] = useState(false);
   useEffect(() => {
     if (!mediaPath) return;
     let live = true;
@@ -1136,8 +1161,6 @@ export const ToolCard = memo(function ToolCard({
   const fileName = mediaPath?.split(/[/\\]/).pop() || (isVideo ? "video.mp4" : "image.png");
   const lightboxDescription =
     detail && !detail.startsWith("IMAGINE:") ? detail : `${title} picture (${fileName})`;
-  const formattedDetail = detail ? formatToolDetail(detail) : "";
-  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
   async function saveToLibrary() {
     if (!mediaPath || saving || saved || typeof saveChatMediaToLibrary !== "function") return;
     setSaving(true);
@@ -1151,37 +1174,33 @@ export const ToolCard = memo(function ToolCard({
       setSaving(false);
     }
   }
+  if (!url || !mediaPath) return null;
   return (
-    <div className="card tool" data-status={status}>
-      <span className="card-title">{title}</span>
-      <span className="card-status">{status}</span>
-      {url &&
-        (isVideo ? (
-          <video className="card-video" src={url} controls playsInline aria-label="The video this made" />
-        ) : (
-          <img className="card-picture" src={url} alt="The picture this made" />
-        ))}
-      {url && mediaPath && (
-        <div className="card-media-actions">
-          <button
-            type="button"
-            className="quiet"
-            disabled={saving || saved}
-            onClick={() => void saveToLibrary()}
-          >
-            {saved ? "Saved to Library" : saving ? "Saving…" : "Save to Library"}
-          </button>
-          <button type="button" className="quiet" onClick={() => setLightbox(true)}>
-            Open
-          </button>
-          {saveErr && (
-            <span className="error" role="alert">
-              {saveErr}
-            </span>
-          )}
-        </div>
+    <div className="chat-tool-media">
+      {isVideo ? (
+        <video className="card-video" src={url} controls playsInline aria-label="The video this made" />
+      ) : (
+        <img className="card-picture" src={url} alt="The picture this made" />
       )}
-      {lightbox && url && (
+      <div className="card-media-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={saving || saved}
+          onClick={() => void saveToLibrary()}
+        >
+          {saved ? "Saved to Library" : saving ? "Saving…" : "Save to Library"}
+        </button>
+        <button type="button" className="quiet" onClick={() => setLightbox(true)}>
+          Open
+        </button>
+        {saveErr && (
+          <span className="error" role="alert">
+            {saveErr}
+          </span>
+        )}
+      </div>
+      {lightbox && (
         <Lightbox
           src={url}
           name={fileName}
@@ -1190,6 +1209,35 @@ export const ToolCard = memo(function ToolCard({
           onClose={() => setLightbox(false)}
         />
       )}
+    </div>
+  );
+});
+
+export const ToolCard = memo(function ToolCard({
+  title,
+  status,
+  detail,
+  picture,
+  video,
+  hideMedia,
+}: {
+  title: string;
+  status: string;
+  detail?: string;
+  /** The made picture's file; shown above the detail once it loads. */
+  picture?: string;
+  /** The made video's file; shown above the detail once it loads. */
+  video?: string;
+  hideMedia?: boolean;
+}) {
+  const [detailExpanded, setDetailExpanded] = useState(false);
+  const formattedDetail = detail ? formatToolDetail(detail) : "";
+  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
+  return (
+    <div className="card tool" data-status={status}>
+      <span className="card-title">{title}</span>
+      <span className="card-status">{status}</span>
+      {!hideMedia && <ChatToolMedia title={title} detail={detail} picture={picture} video={video} />}
       {detailView && (
         <>
           <pre className="card-detail">{detailExpanded ? formattedDetail : detailView.text}</pre>
@@ -1311,6 +1359,8 @@ function LogItem({
   onReply,
   onJumpReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
   onAnswerCard,
   onConfirm,
@@ -1328,7 +1378,7 @@ function LogItem({
   highlighted?: boolean;
   speaking?: boolean;
   busy: boolean;
-  /** New thoughts in this chat start folded (thoughts.ts startsCollapsed). */
+  /** Thoughts start folded (thoughts.ts startsCollapsed). */
   thoughtsFolded: boolean;
   /** Collapse or Expand on this item's thought. */
   onFold: (fold: Fold) => void;
@@ -1337,13 +1387,15 @@ function LogItem({
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   /** Yes or Cancel on a slash command's question. */
   onConfirm: (item: Item, yes: boolean) => void;
-  /** A findings pill: put the fix in the composer, unsent. */
+  /** Findings Run selected or Do all: send the prompts as the next chat turn. */
   onFix: (text: string) => void;
   /** A panel button: the chat sends its action as the next turn. */
   onPanelAction: (panelId: string, action: string) => void;
@@ -1392,6 +1444,8 @@ function LogItem({
               onMenu={menu}
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
+              onCopy={busy || item.streaming ? undefined : onCopy}
+              onRegenerate={busy || item.streaming ? undefined : onRegenerate}
               onSpeak={item.streaming ? undefined : onSpeak}
             />
           </div>
@@ -1408,6 +1462,8 @@ function LogItem({
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
+          onCopy={busy || item.streaming ? undefined : onCopy}
+          onRegenerate={busy || item.streaming ? undefined : onRegenerate}
           onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
@@ -1450,8 +1506,6 @@ function LogItem({
       return <FindingsCard event={item} onFix={onFix} />;
     case "recap":
       return <RecapCard event={item} />;
-    case "evidence":
-      return <EvidenceCard event={item} />;
     case "modelLine":
       return (
         <ModelLine text={item.text} underBar={item.underBar} warning={item.warning} />
@@ -1464,7 +1518,7 @@ function LogItem({
         </div>
       );
     case "chatAction":
-      return <ChatActionCard item={item} />;
+      return <ChatActionCard item={item} busy={busy} onSend={onFix} />;
     case "confirm":
       return (
         <div className="card notice slash-notice" role="group" aria-label={`${item.command} asks first`}>
@@ -1683,9 +1737,12 @@ function estimateVirtualRowHeight(
 ): number {
   if (!row) return 60;
   if (row.type === "tools") {
-    return toolsFoldOf(toolFolds[row.key]) === "minimized"
-      ? 38
-      : Math.max(92, row.tools.length * 46 + 24);
+    const media = row.tools.filter((tool) => tool.picture || tool.video).length;
+    const base =
+      toolsFoldOf(toolFolds[row.key]) === "minimized"
+        ? 38
+        : Math.max(92, row.tools.length * 46 + 24);
+    return base + media * 280;
   }
   if (row.type === "savedTools") {
     return toolsFoldOf(toolFolds[row.key]) === "minimized" ? 38 : 96;
@@ -1712,6 +1769,8 @@ type VirtualRowHandlers = {
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
+  copyReply: (msgId: string, text: string) => void;
+  regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
   speakRemote: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
@@ -1756,6 +1815,17 @@ const MemoToolsGroupRow = memo(
           fold={fold}
           onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
         />
+        {tools
+          .filter((tool) => tool.picture || tool.video)
+          .map((tool) => (
+            <ChatToolMedia
+              key={tool.id}
+              title={tool.title}
+              detail={tool.detail}
+              picture={tool.picture}
+              video={tool.video}
+            />
+          ))}
       </>
     );
   },
@@ -1835,6 +1905,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        onCopy={canAct ? handlers.copyReply : undefined}
+        onRegenerate={canAct ? handlers.regenerateReply : undefined}
         onSpeak={remote ? handlers.speakRemote : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
@@ -1941,9 +2013,6 @@ function ChatInner({
   const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
   const needsYou = collectNeedsYou(items);
-  /** The chat whose thoughts were collapsed: its new thoughts start folded.
-   * Another chat starts open again; nothing of this is saved. */
-  const [foldedChat, setFoldedChat] = useState<string | null>(null);
   /** Fold for each "Used N tools" group, keyed by the first tool id (or a
    * saved summary key). Default collapsed; a hand choice wins until remount. */
   const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
@@ -1976,26 +2045,38 @@ function ChatInner({
     openNow.current = conversationId;
   }, [conversationId]);
   const busyHere = busy && runIn === conversationId;
+  /** Steer joins this reply. Queue holds the line until the reply ends. */
+  const [busyMode, setBusyMode] = useState<BusyMode>("steer");
+  const busyModeNow = useRef<BusyMode>("steer");
+  /** Lines waiting to start after this reply, shown under the composer. */
+  const [queued, setQueued] = useState<string[]>([]);
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
+  /** Chats whose replies are still running, including ones not on screen. */
+  const runningChats = useRef(new Set<string>());
+  /** Chats whose own Send is still waiting. A wake turn has no Send, so its
+   * `done` is what clears the running mark. */
+  const pageSend = useRef(new Set<string>());
+  const deliverHeld = useRef<((text: string, chatId: string) => void) | null>(null);
+  const [runningIds, setRunningIds] = useState<string[]>([]);
+  /** Live transcript and held lines for a chat that left the screen mid-reply. */
+  const parkedRuns = useRef(new Map<string, ParkedRun<Item>>());
+  const itemsNow = useRef<Item[]>([]);
+  const errorNow = useRef<string | null>(null);
   /** Counts chat picks, so only the newest pick's load is shown. */
   const opening = useRef(0);
   /** The running reply already sent its last event (`done`): only the app's
    * own wrap-up after it is left. */
   const replyDone = useRef(false);
-  /** A chat picked in that wrap-up: it opens as soon as the reply settles,
-   * so the person never sees "still running" for a reply that finished. */
-  const openAfter = useRef<string | null>(null);
   /** Words a running reply couldn't take: it ended before they reached it,
    * or it runs in another chat. Nothing shows them as waiting; they go as
    * the next message once that reply ends, or back to the box on Stop. */
   const afterReply = useRef<string[]>([]);
-  /** Texts the window put in the box for the app, a card or a model (a fix
-   * button's prompt, a Pulse card's offer, a resume block Stop put back).
-   * Sent from the box they aren't typed, so their `@` references stay text
-   * (`send_chat`'s `untyped`). A stale one only keeps a reference to the
-   * same thing unread. */
+  /** Texts the window put in the box for the app, a card or a model (a
+   * Pulse card's offer, a resume block Stop put back). Sent from the box
+   * they aren't typed, so their `@` references stay text (`send_chat`'s
+   * `untyped`). A stale one only keeps a reference to the same thing unread. */
   const boxUntyped = useRef<string[]>([]);
   /** The box belongs to the chat it was typed in: what was in it when the
    * person left a chat, by chat, back in the box when they return. */
@@ -2005,7 +2086,9 @@ function ChatInner({
   useLayoutEffect(() => {
     draftNow.current = draft;
     convNow.current = conversationId;
-  }, [draft, conversationId]);
+    itemsNow.current = items;
+    errorNow.current = error;
+  }, [draft, conversationId, items, error]);
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
@@ -2092,6 +2175,8 @@ function ChatInner({
   const sideN = useRef(0);
   /** Slash lines sent and not yet answered: Enter again starts no second run. */
   const slashing = useRef(new Set<string>());
+  /** Synchronous lock while send() awaits settingAsk before busyRef turns true. */
+  const sendingRef = useRef(false);
   /** The line shown the moment a message typed mid-reply is routed. */
   const [ack, setAck] = useState<string | null>(null);
   /** A reply's follow-ups landed: the chip row is asked for again. */
@@ -2269,6 +2354,14 @@ function ChatInner({
     composerRef.current?.focus();
   }
 
+  function commentInChat(line: string) {
+    setDraft((now) => {
+      const trimmed = now.trim();
+      return trimmed ? `${trimmed}\n${line}` : line;
+    });
+    composerRef.current?.focus();
+  }
+
   const virtualRevealRef = useRef<{
     jumpToMessage: (targetId: string) => void;
     jumpToItem: (index: number) => void;
@@ -2289,9 +2382,10 @@ function ChatInner({
     const key = `${targetConv}:${msgId}`;
     const seq = (reactionSeqRef.current.get(key) ?? 0) + 1;
     reactionSeqRef.current.set(key, seq);
-    const toggleItems = (list: Item[]): Item[] =>
-      list.map((it, rowIdx) => {
-        if (rowMsgIds[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
+    const toggleItems = (list: Item[]): Item[] => {
+      const ids = computeRowMsgIds(list);
+      return list.map((it, rowIdx) => {
+        if (ids[rowIdx] !== msgId || (it.kind !== "user" && it.kind !== "assistant")) {
           return it;
         }
         const prev = it.reactions ?? [];
@@ -2301,6 +2395,7 @@ function ChatInner({
           : [...prev, { messageId: msgId, emoji, tsMs: Date.now() }];
         return { ...it, msgId, reactions: nextReactions };
       });
+    };
     setItems(toggleItems);
     if (remote) return;
     try {
@@ -2331,11 +2426,14 @@ function ChatInner({
   /** The saved chat first: if it refuses, the log keeps the message. */
   async function deleteMessage(cut: Cut) {
     setAskDelete(null);
+    const targetConv = conversationId;
     try {
-      await forgetMessage(conversationId, cut);
-      setItems((now) => withoutCut(now, cut));
+      const removed = await forgetMessage(targetConv, cut);
+      if (openNow.current !== targetConv) return;
+      if (removed) setItems((now) => withoutCut(now, cut));
+      else setError("That message wasn't saved yet, so it couldn't be deleted.");
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === targetConv) setError(String(err));
     }
   }
 
@@ -2361,16 +2459,122 @@ function ChatInner({
     boxUntyped.current = [...boxUntyped.current, ...back];
   }
 
+  function persistHeld(id: string, lines: string[]) {
+    if (typeof saveHeldFollowups !== "function") return;
+    void saveHeldFollowups(id, lines).catch(() => {});
+  }
+
+  function heldLines(id: string): string[] {
+    if (openNow.current === id) return [...afterReply.current];
+    return [...(parkedRuns.current.get(id)?.held ?? [])];
+  }
+
+  function setHeld(id: string, lines: string[]) {
+    if (openNow.current === id) {
+      afterReply.current = lines;
+      setQueued(lines);
+    } else {
+      const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+      run.held = lines;
+      parkedRuns.current.set(id, run);
+    }
+    persistHeld(id, lines);
+  }
+
+  function chooseBusyMode(mode: BusyMode) {
+    busyModeNow.current = mode;
+    setBusyMode(mode);
+    if (typeof saveBusyMode === "function") void saveBusyMode(conversationId, mode).catch(() => {});
+  }
+
+  function loadBusyModeFor(id: string) {
+    busyModeNow.current = "steer";
+    setBusyMode("steer");
+    if (typeof loadBusyMode !== "function") return;
+    void loadBusyMode(id)
+      .then((mode) => {
+        if (openNow.current !== id) return;
+        const next = asBusyMode(mode);
+        busyModeNow.current = next;
+        setBusyMode(next);
+      })
+      .catch(() => {});
+  }
+
+  async function handoffQueued(id: string, text: string) {
+    if (typeof noteTaskHandoff !== "function") return;
+    try {
+      await noteTaskHandoff(id, text);
+    } catch {
+      // The queued line still starts; the record is best effort.
+    }
+  }
+
   /** Lines held for after the reply go back in the box when the chat is
    * left or the reply stops, never into the next chat by themselves. */
   function heldBackToBox() {
     const waiting = afterReply.current;
     if (waiting.length > 0) {
       afterReply.current = [];
+      setQueued([]);
+      persistHeld(conversationId, []);
       untypedBack(waiting);
       draftNow.current = withLines(draftNow.current, waiting);
       setDraft(draftNow.current);
     }
+  }
+
+  function noteRunning(id: string, on: boolean) {
+    if (on) runningChats.current.add(id);
+    else runningChats.current.delete(id);
+    setRunningIds([...runningChats.current]);
+    if (openNow.current === id) {
+      busyRef.current = on;
+      setBusy(on);
+      setRunIn(on ? id : undefined);
+    }
+  }
+
+  function parkOpenChat() {
+    const id = convNow.current;
+    if (!runningChats.current.has(id) && afterReply.current.length === 0) {
+      parkedRuns.current.delete(id);
+      return;
+    }
+    parkedRuns.current.set(id, {
+      items: itemsNow.current,
+      error: errorNow.current,
+      busy: runningChats.current.has(id),
+      replyDone: replyDone.current,
+      held: [...afterReply.current],
+    });
+    persistHeld(id, afterReply.current);
+    setQueued([]);
+  }
+
+  function restoreParked(id: string): boolean {
+    const run = parkedRuns.current.get(id);
+    if (!run) return false;
+    setItems(run.items);
+    setError(run.error);
+    afterReply.current = [...run.held];
+    setQueued([...run.held]);
+    replyDone.current = run.replyDone;
+    const on = runningChats.current.has(id);
+    busyRef.current = on;
+    setBusy(on);
+    setRunIn(on ? id : undefined);
+    return true;
+  }
+
+  function leaveChat(id: string) {
+    parkOpenChat();
+    if (!runningChats.current.has(id)) closeChat(id).catch(() => {});
+  }
+
+  function applyToChat(id: string, update: (now: Item[]) => Item[]) {
+    if (openNow.current === id) setItems(update);
+    else parkItems(parkedRuns.current, id, update);
   }
 
   /** A message sent while a reply runs joins that reply at its next step and
@@ -2388,12 +2592,56 @@ function ChatInner({
           ...now,
           { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
         ]);
+      } else {
+        parkItems(parkedRuns.current, here, (now): Item[] => [
+          ...now,
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+        ]);
       }
       return;
     }
-    if (busyRef.current) afterReply.current = [...afterReply.current, text];
-    else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
+    if (runningChats.current.has(here) || openNow.current !== here) {
+      setHeld(here, [...heldLines(here), text]);
+    } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1, ...(label ? { shown: label } : {}) }));
   }
+
+  /** A turn the page did not send (a helper wake) ended. Clear its running
+   * mark, and send the next held line unless the person stopped it. */
+  const finishIdleTurn = useEffectEvent((id: string, stop: string) => {
+    if (pageSend.current.has(id)) return;
+    noteRunning(id, false);
+    const parked = parkedRuns.current.get(id);
+    if (parked) parked.busy = false;
+    if (!stop || stop === HALTED_STOP || stop === "cancelled") return;
+    const waiting = heldLines(id);
+    if (waiting.length === 0) return;
+    const [first, ...rest] = waiting;
+    setHeld(id, rest);
+    void (async () => {
+      await handoffQueued(id, first);
+      if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+      else deliverHeld.current?.(first, id);
+    })();
+  });
+
+  const takeUnsteered = useEffectEvent((id: string, texts: string[]) => {
+    const extra = texts.map((line) => line.trim()).filter(Boolean);
+    if (extra.length === 0) return;
+    const next = [...heldLines(id)];
+    for (const line of extra) {
+      if (!next.includes(line)) next.push(line);
+    }
+    setHeld(id, next);
+    if (!runningChats.current.has(id) && next.length > 0) {
+      const [first, ...rest] = next;
+      setHeld(id, rest);
+      void (async () => {
+        await handoffQueued(id, first);
+        if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+        else void deliver(first, [], false, undefined, false, undefined, null, id);
+      })();
+    }
+  });
 
   /** Leaving the open chat for `to`: the box's words stay with the chat
    * they were typed in, and `to`'s own come back. True when words the
@@ -2418,11 +2666,13 @@ function ChatInner({
 
   function startFresh(scratch = false) {
     const nextId = newConversationId(scratch);
-    openAfter.current = null;
     opening.current += 1;
     openNow.current = nextId;
+    parkOpenChat();
+    nextAs.current = undefined;
+    setAskDelete(null);
+    setMsgMenu(null);
     const kept = moveBox(nextId);
-    heldBackToBox();
     leaveSides();
     if (kept) setAck(keptNote);
     touched.current = true;
@@ -2430,30 +2680,88 @@ function ChatInner({
     setItems([]);
     setEarlier(0);
     setError(null);
+    afterReply.current = [];
+    replyDone.current = false;
+    busyRef.current = false;
+    setBusy(false);
+    setRunIn(undefined);
     setConversationId(nextId);
   }
 
   /** `keepBox`: the chat open at the last close coming back on mount keeps
    * whatever is already in the box. */
   function show(transcript: Transcript, keepBox = false) {
-    openAfter.current = null;
     openNow.current = transcript.id;
+    nextAs.current = undefined;
+    setAskDelete(null);
+    setMsgMenu(null);
     if (keepBox) convNow.current = transcript.id;
     const kept = moveBox(transcript.id);
     leaveSides();
     if (kept) setAck(keptNote);
     setGoalAsk(null);
     setConversationId(transcript.id);
-    setItems(itemsFrom(transcript));
-    setEarlier(transcript.earlier);
-    setError(null);
+    if (!restoreParked(transcript.id)) {
+      setItems(itemsFrom(transcript));
+      setEarlier(transcript.earlier);
+      setError(null);
+      afterReply.current = [];
+      setQueued([]);
+      replyDone.current = false;
+      const on = runningChats.current.has(transcript.id);
+      busyRef.current = on;
+      setBusy(on);
+      setRunIn(on ? transcript.id : undefined);
+    } else {
+      setEarlier(transcript.earlier);
+    }
+    loadHeldFor(transcript.id);
+    loadBusyModeFor(transcript.id);
+  }
+
+  function loadHeldFor(id: string) {
+    if (typeof loadHeldFollowups !== "function") return;
+    void loadHeldFollowups(id)
+      .then((lines) => {
+        if (openNow.current !== id || lines.length === 0) return;
+        if (heldLines(id).length > 0) return;
+        setHeld(id, lines);
+        if (!runningChats.current.has(id)) {
+          const [first, ...rest] = lines;
+          setHeld(id, rest);
+          void handoffQueued(id, first).then(() => {
+            if (openNow.current === id) setNextUp((now) => ({ text: first, n: (now?.n ?? 0) + 1 }));
+          });
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** Waiting lines of a chat that is about to be wiped, so they can go
+   * back in the box after the wipe. */
+  function takeWaiting(id: string): string[] {
+    const waiting = afterReply.current.length
+      ? [...afterReply.current]
+      : [...(parkedRuns.current.get(id)?.held ?? [])];
+    afterReply.current = [];
+    const run = parkedRuns.current.get(id);
+    if (run) run.held = [];
+    persistHeld(id, []);
+    return waiting;
+  }
+
+  function putWaitingInBox(waiting: string[]) {
+    if (waiting.length === 0) return;
+    afterReply.current = waiting;
+    heldBackToBox();
   }
 
   /** Clear on Main hands back an empty Main: like a new chat, the old
    * chat's waiting messages go back in the box. */
   function showClearedMain(fresh: Transcript) {
+    const waiting = takeWaiting(conversationId);
     show(fresh);
-    heldBackToBox();
+    putWaitingInBox(waiting);
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
@@ -2481,28 +2789,18 @@ function ChatInner({
   function openChat(id: string) {
     // Picking the chat on screen keeps it, and drops a pick still waiting.
     if (id === conversationId) {
-      openAfter.current = null;
       opening.current += 1;
       return;
     }
-    if (busyRef.current) {
-      // Past its `done` with nothing held, the reply here only wraps up:
-      // the pick waits for it rather than refusing.
-      if (replyDone.current && afterReply.current.length === 0 && runIn === conversationId) {
-        openAfter.current = id;
-        window.setTimeout(() => {
-          if (openAfter.current === id) setError(OPEN_BUSY);
-        }, OPEN_WAIT_MS);
-        return;
-      }
-      setError(OPEN_BUSY);
-      return;
-    }
-    openAfter.current = null;
     touched.current = true;
-    closeChat(conversationId).catch(() => {});
+    leaveChat(conversationId);
     // Only the latest pick lands: a slower load picked earlier is dropped.
     const pick = ++opening.current;
+    const parked = parkedRuns.current.get(id);
+    if (parked && (parked.busy || parked.items.length > 0 || runningChats.current.has(id))) {
+      show({ id, title: id, lines: [], earlier: 0 });
+      return;
+    }
     loadChat(id).then(
       (transcript) => {
         if (opening.current === pick) show(transcript);
@@ -2517,10 +2815,6 @@ function ChatInner({
   useEffect(() => {
     if (open) openPicked(open.id);
   }, [open]);
-  const [openNext, setOpenNext] = useState<{ id: string; n: number } | null>(null);
-  useEffect(() => {
-    if (openNext) openPicked(openNext.id);
-  }, [openNext]);
 
   // Deleting the chat on screen starts a new one; deleting another leaves it.
   const dropDeleted = useEffectEvent((ids: string[]) => {
@@ -2541,8 +2835,18 @@ function ChatInner({
     const id = conversationId;
     touched.current = true;
     clearChat(id).then(
-      (fresh) => (fresh ? showClearedMain(fresh) : startFresh()),
-      (err) => setError(String(err)),
+      (fresh) => {
+        if (openNow.current !== id) return;
+        if (fresh) showClearedMain(fresh);
+        else {
+          const waiting = takeWaiting(id);
+          startFresh();
+          putWaitingInBox(waiting);
+        }
+      },
+      (err) => {
+        if (openNow.current === id) setError(String(err));
+      },
     );
   });
 
@@ -2553,11 +2857,16 @@ function ChatInner({
   /** Reloads the saved chat with more of its start. The log has at least as
    * many items as the saved lines it shows, so nothing shown drops off. */
   async function showEarlier() {
-    if (busyRef.current) return;
+    const target = conversationId;
+    const gen = opening.current;
+    if (runningChats.current.has(target)) return;
     try {
-      show(await loadChat(conversationId, items.length + EARLIER_STEP));
+      const loaded = await loadChat(target, items.length + EARLIER_STEP);
+      if (openNow.current !== target || opening.current !== gen || runningChats.current.has(target))
+        return;
+      show(loaded);
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === target) setError(String(err));
     }
   }
 
@@ -2567,26 +2876,35 @@ function ChatInner({
     const to = next.conversationId;
     const switched = !!to && to !== conversationId;
     if (switched) {
-      if (busyRef.current) {
-        openAfter.current = null;
-        setError(MISSION_BUSY);
-        return;
-      }
       touched.current = true;
-      closeChat(conversationId).catch(() => {});
+      leaveChat(conversationId);
+      opening.current += 1;
       const kept = moveBox(to);
       leaveSides();
       if (kept) setAck(keptNote);
       setGoalAsk(null);
-      setItems([]);
-      setEarlier(0);
-      setError(null);
       openNow.current = to;
       setConversationId(to);
+      if (!restoreParked(to)) {
+        setItems([]);
+        setEarlier(0);
+        setError(null);
+        afterReply.current = [];
+        replyDone.current = false;
+        busyRef.current = false;
+        setBusy(false);
+        setRunIn(undefined);
+        loadHeldFor(to);
+        loadBusyModeFor(to);
+        setQueued([]);
+      } else {
+        loadBusyModeFor(to);
+        setQueued(heldLines(to));
+      }
     }
     if (next.send && next.text) {
       touched.current = true;
-      if (busyRef.current) {
+      if (runningChats.current.has(openNow.current)) {
         backUntyped.current.set(next.text, [next.text]);
         void steerIn(next.text, next.shown);
       } else {
@@ -2624,23 +2942,28 @@ function ChatInner({
     let dropped = false;
     let stopGap: (() => void) | undefined;
     let pendingText = "";
+    let pendingFor = "";
     let textFrame: number | null = null;
     let textScheduled = false;
-    const sidePrefix = `${conversationId}${SIDE_MARK}`;
 
     const flushPendingText = () => {
+      if (dropped) return;
       if (textFrame !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(textFrame);
       }
       textFrame = null;
       textScheduled = false;
       const chunk = pendingText;
+      const target = pendingFor;
       pendingText = "";
-      if (!chunk) return;
-      setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+      pendingFor = "";
+      if (!chunk || !target) return;
+      applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
     };
 
-    const queueText = (piece: string) => {
+    const queueText = (id: string, piece: string) => {
+      if (pendingFor && pendingFor !== id) flushPendingText();
+      pendingFor = id;
       pendingText += piece;
       if (textScheduled) return;
       textScheduled = true;
@@ -2652,15 +2975,20 @@ function ChatInner({
         textFrame = null;
         textScheduled = false;
         const chunk = pendingText;
+        const target = pendingFor;
         pendingText = "";
-        if (!chunk || dropped) return;
-        setItems((now) => applyEvent(now, { kind: "text", text: chunk }));
+        pendingFor = "";
+        if (!chunk || dropped || !target) return;
+        applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
       });
     };
 
     void onChatEvent(({ conversationId: id, event, helper }) => {
+      if (dropped) return;
+      const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
-      if (id.startsWith(sidePrefix)) {
+      if (id.startsWith(sidePrefix) || id.includes(SIDE_MARK)) {
+        if (!id.startsWith(sidePrefix)) return;
         const fold = sideFold.current.get(id) ?? { text: "", mark: 0, afterTool: false };
         if (event.kind === "text") {
           if (fold.afterTool) {
@@ -2681,57 +3009,92 @@ function ChatInner({
         } else if (event.kind === "error") setSides((now) => now.map((s) => (s.id === id ? { ...s, failed: true } : s)));
         return;
       }
-      // A helper's question or a report shows whether or not a reply runs.
-      if (helper) {
-        if (id === conversationId) {
-          flushPendingText();
-          setItems((now) => withHelperEvent(now, event));
-        }
+      const onScreen = id === openNow.current;
+      if (event.kind === "unsteered") {
+        takeUnsteered(id, event.texts);
         return;
       }
-      if (id === conversationId && event.kind === "todos") {
-        setSessionTodos({ chat: conversationId, todos: event.todos });
+      // A helper wake starts the turn without Send. Mark it running so the
+      // reply's events are kept, on screen or parked.
+      if (event.kind === "awake") {
+        noteRunning(id, true);
+        return;
+      }
+      // A helper's question or a report shows whether or not a reply runs.
+      if (helper) {
+        flushPendingText();
+        applyToChat(id, (now) => withHelperEvent(now, event));
+        return;
+      }
+      if (onScreen && event.kind === "todos") {
+        setSessionTodos({ chat: id, todos: event.todos });
         return;
       }
       // An event that lands after the turn ended must not reopen it.
-      if (id !== conversationId || !busyRef.current) return;
+      if (!runningChats.current.has(id)) return;
       if (event.kind === "error") {
         flushPendingText();
-        setError(event.message);
-      } else if (event.kind === "suggestions") setFollowed((n) => n + 1);
-      else if (event.kind === "goal") setGoalAsk({ id: event.id, title: event.title });
-      else if (event.kind === "done") {
+        if (onScreen) setError(event.message);
+        else {
+          const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+          run.error = event.message;
+          parkedRuns.current.set(id, run);
+        }
+      } else if (event.kind === "suggestions") {
+        if (onScreen) setFollowed((n) => n + 1);
+      } else if (event.kind === "goal") {
+        if (onScreen) setGoalAsk({ id: event.id, title: event.title });
+      } else if (event.kind === "done") {
         flushPendingText();
-        replyDone.current = true;
-        setError(stillBusy);
-        setItems(event.stop === HALTED_STOP ? settleHalted : settle);
+        if (onScreen) {
+          replyDone.current = true;
+          setError(stillBusy);
+        } else {
+          const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
+          run.replyDone = true;
+          run.error = stillBusy(run.error);
+          parkedRuns.current.set(id, run);
+        }
+        applyToChat(id, event.stop === HALTED_STOP ? settleHalted : settle);
+        finishIdleTurn(id, event.stop);
       } else if (event.kind === "text") {
         voiceSession.feed(event.text, id);
-        queueText(event.text);
+        queueText(id, event.text);
       }
       // Not a transition: one would hold the page's next updates while the
       // card eases in, and typing in the box then loses its first letters.
       else {
         flushPendingText();
-        setItems((now) => applyEvent(now, event));
+        applyToChat(id, (now) => applyEvent(now, event));
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
+    void onEventGap(() => {
+      if (!dropped && busyRef.current) setError(EVENTS_LOST);
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopGap = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      flushPendingText();
+      stop?.();
+      stopGap?.();
+    };
+  }, [voiceSession]);
+
+  useEffect(() => {
+    let dropped = false;
     helperQuestions(conversationId)
       .then((asks) => {
         if (!dropped && asks.length > 0) setItems((now) => asks.reduce(withHelperAsk, now));
       })
       .catch(() => {});
-    void onEventGap(() => {
-      if (busyRef.current) setError(EVENTS_LOST);
-    }).then((unlisten) => {
-      if (dropped) unlisten();
-      else stopGap = unlisten;
-    });
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
+      if (dropped) return;
       getQueue?.(conversationId)?.then(
         (q) => {
           if (dropped || !q) return;
@@ -2757,42 +3120,34 @@ function ChatInner({
       );
     };
     onTasksChanged?.((changed) => {
-      if (changed === conversationId) loadTodos();
+      if (!dropped && changed === conversationId) loadTodos();
     })?.then(
       (unlisten) => {
         if (dropped) unlisten();
-        else stopTasks = unlisten;
-        loadTodos();
+        else {
+          stopTasks = unlisten;
+          loadTodos();
+        }
       },
-      () => loadTodos(),
+      () => {
+        if (!dropped) loadTodos();
+      },
     );
     return () => {
       dropped = true;
-      if (textFrame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(textFrame);
-      }
-      textFrame = null;
-      textScheduled = false;
-      pendingText = "";
-      stop?.();
-      stopGap?.();
       stopTasks?.();
     };
-  }, [conversationId, voiceSession]);
+  }, [conversationId]);
 
   // Find in this chat (Ctrl+F). `at` is the row of the match the person is
   // on, so rows that stream in, load above or go away don't move it; a new
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
   const hidden = useMemo(() => hiddenRows(items, density), [items, density]);
-  // Code's agent window (embedded) starts thoughts collapsed so a finished
-  // run shows the Thought row, not thought text as a chat message.
-  const thoughtsFolded = startsCollapsed(
-    Boolean(settings?.alwaysCollapseThoughts) || embedded,
-    foldedChat === conversationId,
-  );
+  // Thoughts start collapsed in every chat, matching Used N tools.
+  const thoughtsFolded = startsCollapsed();
   const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
-  const showThinking = settings?.showThinking !== false;
+  const showThinking = thoughtsShown(settings, embedded);
   const {
     rows: virtualRows,
     itemToRow,
@@ -3209,9 +3564,8 @@ function ChatInner({
   useLayoutEffect(() => keepAtEnd(), [shownCaption]);
 
   function startOver(scratch = false) {
-    if (busy) return false;
     // A browser's chat with no message sent is refused; the new chat starts anyway.
-    closeChat(conversationId).catch(() => {});
+    leaveChat(conversationId);
     startFresh(scratch);
     return true;
   }
@@ -3231,13 +3585,19 @@ function ChatInner({
     /** The bubble's text when it isn't `text`. */
     shown?: string,
     quote?: ReplyRef | null,
+    /** Send in this chat even if another chat is on screen. */
+    chatId?: string,
   ) {
-    if ((!text && files.length === 0) || busy) return;
-    touched.current = true;
-    setGoalAsk(null);
+    const from = chatId ?? conversationId;
+    if ((!text && files.length === 0) || runningChats.current.has(from)) return;
+    const onScreen = openNow.current === from;
+    if (onScreen) {
+      touched.current = true;
+      setGoalAsk(null);
+    }
     const unread = files.find((f) => f.status);
     if (unread) {
-      setError(`${unread.name}: ${unread.status}`);
+      if (onScreen) setError(`${unread.name}: ${unread.status}`);
       return;
     }
     const activeReply = quote ?? null;
@@ -3247,12 +3607,12 @@ function ChatInner({
     const pictures = files.flatMap((f) => (f.thumb ? [f.thumb] : []));
     if (!again) {
       const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
-      setItems((now) => [
+      applyToChat(from, (now) => [
         ...now,
         label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
       ]);
     }
-    if (fromDraft) {
+    if (fromDraft && onScreen) {
       if (fromDraft === true) {
         setDraft("");
         boxUntyped.current = [];
@@ -3260,14 +3620,13 @@ function ChatInner({
       }
       attach.clear();
     }
-    setError(null);
-    setAck(null);
-    busyRef.current = true;
-    replyDone.current = false;
-    openAfter.current = null;
-    setBusy(true);
-    const from = conversationId;
-    setRunIn(from);
+    if (onScreen) {
+      setError(null);
+      setAck(null);
+    }
+    replyDone.current = onScreen ? false : replyDone.current;
+    pageSend.current.add(from);
+    noteRunning(from, true);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
     let stop = "";
@@ -3275,25 +3634,31 @@ function ChatInner({
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
       stop = await (activeReply
-        ? sendChat(conversationId, text, runs, paths, untyped, activeReply)
+        ? sendChat(from, text, runs, paths, untyped, activeReply)
         : untyped.length
-          ? sendChat(conversationId, text, runs, paths, untyped)
+          ? sendChat(from, text, runs, paths, untyped)
           : paths.length
-            ? sendChat(conversationId, text, runs, paths)
-            : sendChat(conversationId, text, runs));
+            ? sendChat(from, text, runs, paths)
+            : sendChat(from, text, runs));
     } catch (err) {
-      setError(String(err));
+      if (openNow.current === from) setError(String(err));
+      else {
+        const run = parkedRuns.current.get(from) ?? emptyParked<Item>();
+        run.error = String(err);
+        parkedRuns.current.set(from, run);
+      }
     }
     // After the catch rather than in a finally, which React Compiler can't compile yet.
-    busyRef.current = false;
-    setBusy(false);
-    setRunIn(undefined);
-    setError(stillBusy);
+    pageSend.current.delete(from);
+    noteRunning(from, false);
+    const parkedEnd = parkedRuns.current.get(from);
+    if (parkedEnd) parkedEnd.busy = false;
+    if (openNow.current === from) setError(stillBusy);
     voiceSession.replyDone("", from);
     // Another chat opened meanwhile: what waits now was typed there, so it
     // goes, and the lines on screen are that chat's, not this reply's.
     const moved = openNow.current !== from;
-    if (!moved) setItems(stop === HALTED_STOP ? settleHalted : settle);
+    applyToChat(from, stop === HALTED_STOP ? settleHalted : settle);
     if (!moved && stop === NEEDS_CONFIRM_STOP) {
       const resend = { text, files, as: runs, quote: activeReply };
       askBack.current = resend;
@@ -3301,22 +3666,42 @@ function ChatInner({
     }
     // The reply ended well: a line it couldn't take goes next. Halt, Stop or
     // a failure sends nothing more; what was held goes back in the box.
-    const waiting = afterReply.current;
-    // A chat picked while this reply wrapped up opens now, unless a message
-    // waits to go here: that next reply wins and the pick is dropped.
-    const picked = openAfter.current;
-    openAfter.current = null;
-    if (picked && !moved && waiting.length === 0) setOpenNext((now) => ({ id: picked, n: (now?.n ?? 0) + 1 }));
-    if (waiting.length === 0) return;
-    if (moved || (stop && stop !== HALTED_STOP && stop !== "cancelled")) {
+    const parked = parkedRuns.current.get(from);
+    const waiting = moved ? (parked?.held ?? []) : afterReply.current;
+    if (waiting.length === 0) {
+      persistHeld(from, []);
+      if (!moved) {
+        setQueued([]);
+        parkedRuns.current.delete(from);
+      }
+      return;
+    }
+    if (moved) {
+      if (parked) parked.held = [];
+      if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
+        setHeld(from, waiting.slice(1));
+        await handoffQueued(from, waiting[0]);
+        void deliver(waiting[0], [], false, undefined, false, undefined, null, from);
+      } else persistHeld(from, waiting);
+      return;
+    }
+    if (stop && stop !== HALTED_STOP && stop !== "cancelled") {
       afterReply.current = waiting.slice(1);
+      persistHeld(from, afterReply.current);
+      setQueued(afterReply.current);
+      await handoffQueued(from, waiting[0]);
       setNextUp((now) => ({ text: waiting[0], n: (now?.n ?? 0) + 1 }));
     } else {
       afterReply.current = [];
+      setQueued([]);
+      persistHeld(from, []);
       untypedBack(waiting);
       setDraft((now) => withLines(now, waiting));
     }
   }
+  deliverHeld.current = (text, chatId) => {
+    void deliver(text, [], false, undefined, false, undefined, null, chatId);
+  };
 
   // No model in your plan answered: once one is back, this chat's paused
   // ask goes again by itself, once, with a quiet note naming who answers.
@@ -3331,7 +3716,7 @@ function ChatInner({
     void onModelBack(() => setModelBack((n) => n + 1)).then((unlisten) => {
       if (dropped) unlisten();
       else stop = unlisten;
-    });
+    }).catch(() => {});
     return () => {
       dropped = true;
       stop?.();
@@ -3377,15 +3762,72 @@ function ChatInner({
     else void deliver(text, [], false);
   }
 
+  /** Findings Run selected or Do all send the prompts as a turn, or steer
+   * them into a running reply, the same way a panel button does. The
+   * prompt is a model's, so `@` references in it stay text. */
+  function applyFix(text: string) {
+    const prompt = text.trim();
+    if (!prompt) return;
+    noteUntyped(prompt, [prompt]);
+    if (busyRef.current) void steerIn(prompt);
+    else void deliver(prompt, [], false);
+  }
+
   function dismissPanel(row: number) {
     setItems((now) => now.map((item, i) => (i === row && item.kind === "panel" ? { ...item, dismissed: true } : item)));
   }
 
   /** Stop: the reply ends, and any line held for after it comes back to the
-   * box instead of sending. */
+   * box instead of sending. When some assistant text already landed, record
+   * stop-after-output against that turn. */
   function stopReply() {
+    const streaming = [...items]
+      .reverse()
+      .find((it) => it.kind === "assistant" && it.streaming);
+    const msgIds = computeRowMsgIds(items);
+    if (streaming?.kind === "assistant") {
+      const idx = items.lastIndexOf(streaming);
+      const msgId = idx >= 0 ? msgIds[idx] : undefined;
+      if (msgId && streaming.text.trim()) {
+        void recordChatFeedback(conversationId, msgId, "stop", {
+          replyText: streaming.text,
+        }).catch(() => {});
+      }
+    }
     heldBackToBox();
     void cancelChat(conversationId);
+  }
+
+  const REGEN_HINT: Record<RegenDirection, string> = {
+    shorter: "Make it shorter.",
+    more_direct: "Be more direct.",
+    deeper: "Go deeper.",
+    different_angle: "Try a different angle.",
+  };
+
+  async function copyReply(msgId: string, text: string) {
+    if (!(await copyText(text))) return;
+    void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
+  }
+
+  async function regenerateReply(msgId: string, text: string, direction?: RegenDirection) {
+    if (busyRef.current) return;
+    void recordChatFeedback(conversationId, msgId, "regenerate", {
+      replyText: text,
+      direction,
+    }).catch(() => {});
+    const last = [...items].reverse().find((it) => it.kind === "user");
+    if (!last || last.kind !== "user") return;
+    const base = last.sent ?? last.text;
+    const ask = direction ? `${base}\n\n(${REGEN_HINT[direction]})` : base;
+    await deliver(
+      ask,
+      [],
+      false,
+      undefined,
+      false,
+      direction ? `${base} · ${REGEN_HINT[direction]}` : undefined,
+    );
   }
 
   /** Sets fields on the ask `id`. */
@@ -3597,16 +4039,20 @@ function ChatInner({
     }
     setError(null);
     slashing.current.add(line);
+    const targetConv = conversationId;
     let effect: SlashEffect;
     try {
-      effect = await runSlash(line, conversationId);
+      effect = await runSlash(line, targetConv);
     } catch (err) {
       slashing.current.delete(line);
-      setAck((now) => (now === SLASH_RUNNING ? null : now));
-      setError(String(err));
+      if (openNow.current === targetConv) {
+        setAck((now) => (now === SLASH_RUNNING ? null : now));
+        setError(String(err));
+      }
       return;
     }
     slashing.current.delete(line);
+    if (openNow.current !== targetConv) return;
     onRan?.();
     setAck((now) => (now === SLASH_RUNNING ? null : now));
     // Only the line that was sent leaves the box: words typed while it ran stay.
@@ -3853,6 +4299,10 @@ function ChatInner({
       setReplyTo(null);
       // A normal typed interjection is sent unchanged to the active turn.
       // If it has just ended, steerIn preserves the existing next-turn fallback.
+      if (busyHere && busyModeNow.current === "queue" && !side && !generated) {
+        setHeld(conversationId, [...heldLines(conversationId), text]);
+        return;
+      }
       if (remote || !busyHere || (!side && !generated)) {
         await steerIn(text);
         return;
@@ -3866,15 +4316,23 @@ function ChatInner({
       await routeRunning(text, read);
       return;
     }
-    if (!text && files.length === 0) return;
+    if ((!text && files.length === 0) || sendingRef.current) return;
     touched.current = true;
     if (isSlashCommand(text, remote)) {
       // A line that becomes a message (/deep-research) takes the files.
       await slash(text, text, files);
       return;
     }
-    // "make the text bigger", "undo that": a setting, answered here.
-    const said = files.length === 0 && !remote ? await settingAsk(text) : null;
+    const targetConv = conversationId;
+    sendingRef.current = true;
+    let said: string | null = null;
+    try {
+      // "make the text bigger", "undo that": a setting, answered here.
+      said = files.length === 0 && !remote ? await settingAsk(text) : null;
+    } finally {
+      sendingRef.current = false;
+    }
+    if (openNow.current !== targetConv || busyRef.current) return;
     if (said) {
       // "undo that" may have put back a setting this chat lays out by.
       getSettings().then(setSettings, () => {});
@@ -3963,11 +4421,9 @@ function ChatInner({
     }
   }
 
-  /** Collapse folds every thought in this chat and keeps new ones folded;
-   * Expand opens only this one. */
+  /** Collapse folds every thought in this chat; Expand opens only this one. */
   function foldThought(at: number, fold: Fold) {
     if (fold === "minimized") {
-      setFoldedChat(conversationId);
       setItems(collapseAll);
     } else {
       setItems((now) => expandOne(now, at));
@@ -4020,15 +4476,18 @@ function ChatInner({
     toggleReaction: (msgId, emoji) => {
       void handleToggleReaction(msgId, emoji);
     },
+    copyReply: (msgId, text) => {
+      void copyReply(msgId, text);
+    },
+    regenerateReply: (msgId, text, direction) => {
+      void regenerateReply(msgId, text, direction);
+    },
     speakRemote: (id, text) => {
       void speakRemoteMsg(id, text);
     },
     answerCard,
     settleConfirm,
-    applyFix: (text) => {
-      boxUntyped.current = [text];
-      setDraft(text);
-    },
+    applyFix,
     panelAction,
     dismissPanel: dismissPanel,
     chipPick: (key) => {
@@ -4054,16 +4513,18 @@ function ChatInner({
       toggleReaction: (msgId, emoji) => {
         void handleToggleReaction(msgId, emoji);
       },
+      copyReply: (msgId, text) => {
+        void copyReply(msgId, text);
+      },
+      regenerateReply: (msgId, text, direction) => {
+        void regenerateReply(msgId, text, direction);
+      },
       speakRemote: (id, text) => {
         void speakRemoteMsg(id, text);
       },
       answerCard,
       settleConfirm,
-      applyFix: (text) => {
-        // A model wrote the fix's prompt: in the box, it isn't typed.
-        boxUntyped.current = [text];
-        setDraft(text);
-      },
+      applyFix,
       panelAction,
       dismissPanel: dismissPanel,
       chipPick: (key) => {
@@ -4098,6 +4559,15 @@ function ChatInner({
   const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
     rawRowHandlersRef.current.toggleReaction(msgId, emoji);
   }, []);
+  const stableCopyReply = useCallback((msgId: string, text: string) => {
+    rawRowHandlersRef.current.copyReply(msgId, text);
+  }, []);
+  const stableRegenerateReply = useCallback(
+    (msgId: string, text: string, direction?: RegenDirection) => {
+      rawRowHandlersRef.current.regenerateReply(msgId, text, direction);
+    },
+    [],
+  );
   const stableSpeakRemote = useCallback((id: string, text: string) => {
     rawRowHandlersRef.current.speakRemote(id, text);
   }, []);
@@ -4148,6 +4618,8 @@ function ChatInner({
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
+      copyReply: stableCopyReply,
+      regenerateReply: stableRegenerateReply,
       speakRemote: stableSpeakRemote,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
@@ -4166,6 +4638,8 @@ function ChatInner({
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
+      stableCopyReply,
+      stableRegenerateReply,
       stableSpeakRemote,
       stableAnswerCard,
       stableSettleConfirm,
@@ -4196,15 +4670,20 @@ function ChatInner({
           activeId={conversationId}
           active={active}
           busy={busy}
+          runningIds={runningIds}
           draftEmpty={items.length === 0}
           onSwitch={openChat}
           onNew={() => startOver()}
           onClear={async (id) => {
             touched.current = true;
             const fresh = await clearChat(id);
-            if (id !== conversationId) return;
+            if (openNow.current !== id) return;
             if (fresh) showClearedMain(fresh);
-            else startFresh();
+            else {
+              const waiting = takeWaiting(id);
+              startFresh();
+              putWaitingInBox(waiting);
+            }
           }}
           onError={setError}
         />
@@ -4453,8 +4932,10 @@ function ChatInner({
         onResume={(text) => {
           // A reply still running or ending here takes the resume when it
           // ends (a send now would be dropped); otherwise it goes at once.
-          if (busyRef.current) afterReply.current = [text, ...afterReply.current];
-          else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
+          if (busyRef.current) {
+            afterReply.current = [text, ...afterReply.current];
+            persistHeld(conversationId, afterReply.current);
+          } else setNextUp((now) => ({ text, n: (now?.n ?? 0) + 1 }));
         }}
       />
       <AttachChips files={attach.files} note={attach.note} onRemove={attach.remove} busy={busy} />
@@ -4485,6 +4966,8 @@ function ChatInner({
                   );
                 }}
                 onError={setError}
+                onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+                onCommentPlan={() => commentInChat("About the completed plan: ")}
               />
             </div>
           )}
@@ -4517,6 +5000,7 @@ function ChatInner({
           </button>
         </div>
       )}
+      <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -4568,11 +5052,16 @@ function ChatInner({
         {!remote && <VoiceButton state={voice.state} session={voice.session} />}
         {busyHere ? (
           <>
+            <BusyModeToggle mode={busyMode} onMode={chooseBusyMode} />
             {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
               <button
                 type="submit"
                 className="quiet"
-                title="Send this message into the active turn without stopping it"
+                title={
+                  busyMode === "queue"
+                    ? "Queue this message for after the reply"
+                    : "Send this message into the active turn without stopping it"
+                }
               >
                 Send
               </button>
@@ -4587,7 +5076,7 @@ function ChatInner({
           </button>
         )}
         {(embedded || remote) && (
-          <button type="button" className="quiet" onClick={() => startOver()} disabled={busy}>
+          <button type="button" className="quiet" onClick={() => startOver()}>
             {embedded ? "New session" : "New chat"}
           </button>
         )}
@@ -4655,6 +5144,8 @@ function ChatInner({
                 );
               }}
               onError={setError}
+              onComment={(todo) => commentInChat(`About plan step "${todo.content}": `)}
+              onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}

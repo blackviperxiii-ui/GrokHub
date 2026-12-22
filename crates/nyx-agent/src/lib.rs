@@ -3,6 +3,7 @@
 mod agent_message;
 mod auto_review;
 pub mod batch;
+pub mod behavior_prompt;
 pub mod board_github;
 pub mod board_notion;
 pub mod board_obsidian;
@@ -12,12 +13,14 @@ pub mod cache_watch;
 pub mod channels_email;
 pub mod channels_net;
 pub mod chat_skills;
+pub mod chatgpt_plan;
 pub mod check_decide;
 mod checkpoint;
 pub mod circuit_breaker;
 pub mod claude_plan;
 mod client;
 mod close_check;
+pub mod code_graph;
 pub mod code_guard;
 pub mod code_panel;
 mod compact;
@@ -25,6 +28,8 @@ mod config_file;
 pub mod credit_guard;
 mod denials;
 pub mod device;
+pub mod dialogue_reflect;
+pub mod personal_evolve;
 mod diet;
 pub mod dream_gate;
 mod dream_model;
@@ -38,6 +43,7 @@ pub mod file_checkpoint;
 pub mod fleet_keys;
 mod gate;
 pub mod grounding;
+pub mod growth;
 pub mod harness;
 mod held;
 mod hooks;
@@ -250,9 +256,11 @@ pub use session_tools::{
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,
     discover as discover_skills, discover_all as discover_all_skills,
-    discover_chat as discover_chat_skills, heavy_skill_in_prompt, invalidate_discover_cache,
-    is_vstack_skill_name, set_skill_off_in, skill_is_off_in, skill_name_key, skill_quarantine_in,
-    skills_off_in, Skill, SkillSource, BUILTIN_ALWAYS_ON, BUILTIN_SKILL_BODIES,
+    discover_chat as discover_chat_skills, heavy_skill_in_prompt, how_to_check,
+    invalidate_discover_cache, is_vstack_skill_name, set_skill_off_in, skill_is_off_in,
+    skill_name_from_args, skill_name_key, skill_quarantine_in, skills_off_in,
+    used_skills_in_history, verification_section, Skill, SkillSource, BUILTIN_ALWAYS_ON,
+    BUILTIN_SKILL_BODIES, VERIFICATION_CAP,
 };
 pub use sse::SseParser;
 pub use subagent::{

@@ -67,7 +67,27 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
     // then whatever a `checkout` or `switch` earlier in the command names.
     // `None` once a switch can't be read.
     let mut onto_branch: Option<String> = ship::current_branch(dir);
+    let mut cwd = dir.to_path_buf();
     for run in &shell.runs {
+        if let Some(head) = run.words.first() {
+            if matches!(head.as_str(), "cd" | "pushd") {
+                if let Some(target) = run.words.get(1) {
+                    if target == "-" || target.contains(HIDDEN) || target.starts_with('$') {
+                        onto_branch = None;
+                    } else {
+                        cwd = cwd.join(target);
+                        onto_branch = ship::current_branch(&cwd);
+                    }
+                } else {
+                    onto_branch = None;
+                }
+                continue;
+            }
+            if head == "popd" {
+                onto_branch = None;
+                continue;
+            }
+        }
         if gh_merges(run) {
             return Some(PR_MERGE.into());
         }
@@ -77,7 +97,18 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
         let Some(verb) = call.verb else {
             continue;
         };
-        let here = git_dir(dir, &call.options);
+        if has_repo_override(&call.options) {
+            if SWITCHES.contains(&verb) {
+                onto_branch = None;
+                continue;
+            }
+            let merges = MERGES.contains(&verb) && !finishes(call.args);
+            let maybe_alias = verb.contains(HIDDEN) || (!call.dashed && !git_runs_own(verb));
+            if merges || maybe_alias {
+                return Some(UNREAD.into());
+            }
+        }
+        let here = git_dir(&cwd, &call.options);
         let branch = match &here {
             Some(other) => ship::current_branch(other),
             None => onto_branch.clone(),
@@ -90,7 +121,7 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
         if SWITCHES.contains(&verb) {
             // `checkout -- <file>` restores files and keeps the branch.
             if here.is_none() && !call.args.iter().any(|a| a == "--") {
-                onto_branch = switched_to(dir, call.args, onto_branch);
+                onto_branch = switched_to(&cwd, call.args, onto_branch);
             }
             continue;
         }
@@ -104,6 +135,14 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
         return Some(UNREAD.into());
     }
     None
+}
+
+fn has_repo_override(options: &[(&str, Option<&str>)]) -> bool {
+    options.iter().any(|(name, _)| {
+        matches!(*name, "--git-dir" | "--work-tree")
+            || name.starts_with("--git-dir=")
+            || name.starts_with("--work-tree=")
+    })
 }
 
 /// `gh pr merge …` or `gh api …/pulls/<n>/merge`.
@@ -157,6 +196,7 @@ fn switched_to(dir: &Path, args: &[String], current: Option<String>) -> Option<S
                 let name = words.next()?;
                 return (!name.contains(HIDDEN) && !is_branch(dir, name)).then(|| name.clone());
             }
+            "-" => return None,
             w if w.contains(HIDDEN) => return None,
             w if w.starts_with('-') => {}
             w => names.push(w),

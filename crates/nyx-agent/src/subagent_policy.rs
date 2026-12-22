@@ -29,7 +29,15 @@ pub const EXPLORE_TURNS: u32 = 20;
 /// `app.json` key configuring a smaller/faster model for read-only Explore helpers.
 pub const EXPLORE_MODEL_KEY: &str = "exploreModel";
 /// Read-only search tools allowed for an Explore helper (never edit or shell write tools).
-pub const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "glob", "repo_map", "lsp"];
+pub const EXPLORE_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "repo_map",
+    "code_explore",
+    "lsp",
+];
 
 /// Strict read-only tool set for Explore helpers (no edits or shell writes).
 pub fn explore_tool_set() -> crate::tools::ToolSet {
@@ -1336,6 +1344,7 @@ mod tests {
         assert!(enforce_explore_readonly("read_file").is_ok());
         assert!(enforce_explore_readonly("grep").is_ok());
         assert!(enforce_explore_readonly("repo_map").is_ok());
+        assert!(enforce_explore_readonly("code_explore").is_ok());
         assert!(enforce_explore_readonly("lsp").is_ok());
 
         let set = explore_tool_set();
@@ -1345,6 +1354,7 @@ mod tests {
         assert!(set.allows("read_file"));
         assert!(set.allows("grep"));
         assert!(set.allows("repo_map"));
+        assert!(set.allows("code_explore"));
         assert!(set.allows("lsp"));
 
         assert_eq!(explore_model_for(&cfg, "grok-4.7"), "grok-4.7");
@@ -1543,7 +1553,7 @@ mod tests {
                 &dir,
                 &[(
                     WORKER_MODEL_KEY,
-                    serde_json::json!("qwen3-coder-30b-a3b-heretic-q4_k_m"),
+                    serde_json::json!("qwen3-coder-30b-a3b-q4_k_m"),
                 )],
             )
             .unwrap();

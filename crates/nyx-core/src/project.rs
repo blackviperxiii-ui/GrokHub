@@ -612,8 +612,9 @@ pub fn expand_host_path_token_in(tok: &str, home: Option<&str>) -> Option<String
     {
         return Some(join_home(rest));
     }
-    if tok.len() > "%USERPROFILE%".len()
-        && tok[.."%USERPROFILE%".len()].eq_ignore_ascii_case("%USERPROFILE%")
+    if tok
+        .get(.."%USERPROFILE%".len())
+        .is_some_and(|p| p.eq_ignore_ascii_case("%USERPROFILE%"))
     {
         let tail = &tok["%USERPROFILE%".len()..];
         if let Some(rest) = tail.strip_prefix('/').or_else(|| tail.strip_prefix('\\')) {
@@ -1291,5 +1292,7 @@ mod tests {
                 "expected outside project for {cmd}"
             );
         }
+        // Multi-byte UTF-8 char spanning byte 13 must not panic.
+        let _ = host_cmd_leaves_project_in("echo aaaaaaaaaaaa€x", "/home/j/proj", Some("/home/j"));
     }
 }

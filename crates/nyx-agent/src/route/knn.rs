@@ -548,6 +548,19 @@ pub fn note_done(key: &str, turn: u64, ok: bool, cancelled: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn pending_turn(key: &str) -> Option<u64> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|p| p.turn)
+}
+
+/// Drop exactly the example that was reclassified as sensitive.
+pub(crate) fn forget_turn(key: &str, turn: u64) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.get(key).is_some_and(|p| p.turn == turn) {
+        pending.remove(key);
+    }
+}
+
 /// Drop `key`'s waiting turn (a holdout turn runs at a fixed rung and teaches nothing).
 pub fn forget(key: &str) {
     PENDING

@@ -9,6 +9,7 @@ import {
   subscribe,
   type UnlistenFn,
 } from "./transport";
+import { announcePersonalWrite } from "./personalChanges";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
@@ -260,7 +261,7 @@ export type ChatEvent =
         toolResult: unknown;
       };
     }
-  /** A report_findings card: one pill per fix; a pill fills the composer. */
+  /** A report_findings card: one toggle per fix; Run selected sends the chosen prompts. */
   | {
       kind: "findings";
       items: { severity: string; text: string }[];
@@ -281,26 +282,16 @@ export type ChatEvent =
    * answered; the chat shows the badge on the first reply and when it changes.
    * Before Done; never saved. */
   | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
-  /** The evidence receipt for the turn that just ended. */
-  | {
-      kind: "evidence";
-      summary: string;
-      goal: string;
-      goalDetail: string;
-      plan: string[];
-      actions: string[];
-      checks: string[];
-      changes: string[];
-      confidence: string;
-      recovery: string;
-      toolRanNotVerified: boolean;
-    }
   /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
   | {
       kind: "unverified";
       paths: string[];
       replacedText?: string;
     }
+  /** Steers the reply never read; each runs as the next turn. */
+  | { kind: "unsteered"; texts: string[] }
+  /** A background helper finished; the idle chat is starting a turn to read it. */
+  | { kind: "awake" }
   /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
@@ -519,8 +510,8 @@ export interface ReactionEntry {
 
 /** Sends one message. With no `mode` the app reads the message and picks:
  * a big multi-step job plans first, anything else is answered. `untyped`:
- * texts the window put in its box for the app, a card or a model (a fix
- * button's prompt, a Pulse card's offer), which the person didn't type, so
+ * texts the window put in for the app, a card or a model (a findings
+ * fix prompt, a Pulse card's offer), which the person didn't type, so
  * their `@` references stay text. */
 export function sendChat(
   conversationId: string,
@@ -550,6 +541,26 @@ export function toggleMessageReaction(
     conversationId,
     messageId,
     emoji,
+  });
+}
+
+/** Stop / regenerate / copy feedback for an assistant reply. */
+export type ChatFeedbackKind = "stop" | "copy" | "regenerate";
+
+export type RegenDirection = "shorter" | "more_direct" | "deeper" | "different_angle";
+
+export function recordChatFeedback(
+  conversationId: string,
+  messageId: string,
+  kind: ChatFeedbackKind,
+  opts?: { direction?: RegenDirection; replyText?: string },
+): Promise<boolean> {
+  return invoke<boolean>("record_chat_feedback", {
+    conversationId,
+    messageId,
+    kind,
+    direction: opts?.direction ?? null,
+    replyText: opts?.replyText ?? null,
   });
 }
 
@@ -913,6 +924,47 @@ export function steerChat(
   text: string,
 ): Promise<boolean> {
   return invoke<boolean>("steer_chat", { conversationId, text });
+}
+
+export function loadHeldFollowups(conversationId: string): Promise<string[]> {
+  return invoke<string[]>("load_held_followups", { conversationId });
+}
+
+export function saveHeldFollowups(
+  conversationId: string,
+  lines: string[],
+): Promise<void> {
+  return invoke<void>("save_held_followups", { conversationId, lines });
+}
+
+/** Steer joins the running reply. Queue holds the line for the next turn. */
+export function loadBusyMode(conversationId: string): Promise<string> {
+  return invoke<string>("load_busy_mode", { conversationId });
+}
+
+export function saveBusyMode(conversationId: string, mode: string): Promise<void> {
+  return invoke<void>("save_busy_mode", { conversationId, mode });
+}
+
+/** The queued task that just started as this chat's next turn. */
+export function noteTaskHandoff(conversationId: string, text: string): Promise<void> {
+  return invoke<void>("note_task_handoff", { conversationId, text });
+}
+
+export function loadTaskHandoff(
+  conversationId: string,
+): Promise<{
+  id: string;
+  goal: string;
+  status: string;
+  summary: string;
+  files: string[];
+  todos: string[];
+  text: string;
+  at: number;
+  used: boolean;
+} | null> {
+  return invoke("load_task_handoff", { conversationId });
 }
 
 export function closeChat(conversationId: string): Promise<void> {
@@ -1400,6 +1452,12 @@ export interface MemoryRow {
   learned?: string;
   /** What to keep watching, validating, or improving going forward. */
   continueLearning?: string;
+  /** Pinned so auto-reflection cannot overwrite this card. */
+  pinned?: boolean;
+  /** Typed or edited by the user. */
+  userEdited?: boolean;
+  /** Rolling summary slot key when present. */
+  slotKey?: string | null;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1566,7 +1624,7 @@ export function addMemory(
   text: string,
   global: boolean,
 ): Promise<{ status: string; notes: MemoryNotes }> {
-  return invoke("add_memory", { text, global });
+  return announcePersonalWrite(invoke<{ status: string; notes: MemoryNotes }>("add_memory", { text, global }));
 }
 
 export function searchMemory(query: string): Promise<MemoryHit[]> {
@@ -1574,39 +1632,39 @@ export function searchMemory(query: string): Promise<MemoryHit[]> {
 }
 
 export function editMemoryRow(id: string, text: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("edit_memory_row", { id, text });
+  return announcePersonalWrite(invoke<MemoryNotes>("edit_memory_row", { id, text }));
 }
 
 export function forgetMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("forget_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("forget_memory_row", { id }));
 }
 
 export function undoForgetMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_forget_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_forget_memory_row", { id }));
 }
 
 export function approveMemoryRow(id: string): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("approve_memory_row", { id });
+  return announcePersonalWrite(invoke<MemoryNotes>("approve_memory_row", { id }));
 }
 
 /** Undo the About you cleanup: the old lines come back. Desktop only. */
 export function undoProfileCleanup(): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_profile_cleanup");
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_profile_cleanup"));
 }
 
 /** Archive legacy raw chat quote cards from Personal contextual memory
  * without touching SOUL.md, MEMORY.md, or USER.md. Desktop only. */
 export function cleanupRawChatNoise(): Promise<NoiseCleanupResult> {
-  return invoke<NoiseCleanupResult>("cleanup_raw_chat_noise");
+  return announcePersonalWrite(invoke<NoiseCleanupResult>("cleanup_raw_chat_noise"));
 }
 
 /** Undo the most recent raw chat noise cleanup. Desktop only. */
 export function undoRawChatNoise(): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("undo_raw_chat_noise");
+  return announcePersonalWrite(invoke<MemoryNotes>("undo_raw_chat_noise"));
 }
 
 export function setMemoryWrites(on: boolean): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("set_memory_writes", { on });
+  return announcePersonalWrite(invoke<MemoryNotes>("set_memory_writes", { on }));
 }
 
 /** Keep a learned line but stop using it, or use it again. */
@@ -1614,7 +1672,12 @@ export function pauseMemoryRow(
   id: string,
   paused: boolean,
 ): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("pause_memory_row", { id, paused });
+  return announcePersonalWrite(invoke<MemoryNotes>("pause_memory_row", { id, paused }));
+}
+
+/** Pin or unpin a Personal card so dialogue reflection cannot overwrite it. */
+export function pinMemoryRow(id: string, pinned: boolean): Promise<MemoryNotes> {
+  return announcePersonalWrite(invoke<MemoryNotes>("pin_memory_row", { id, pinned }));
 }
 
 /** The groups a line can be added to: the key sent, and the name shown. */
@@ -1633,7 +1696,7 @@ export function addPersonalFact(
   text: string,
   group: PersonalGroupKey,
 ): Promise<MemoryNotes> {
-  return invoke<MemoryNotes>("add_personal_fact", { text, group });
+  return announcePersonalWrite(invoke<MemoryNotes>("add_personal_fact", { text, group }));
 }
 
 /** Saves one readable copy in Downloads; returns where. Desktop only. */
@@ -1696,7 +1759,14 @@ export interface PersonalWiped {
 
 /** Deletes every learned line for good. Desktop only. */
 export function wipePersonal(): Promise<PersonalWiped> {
-  return invoke<PersonalWiped>("wipe_personal");
+  return announcePersonalWrite(invoke<PersonalWiped>("wipe_personal"));
+}
+
+/** Pending auto SOUL.md change the Memory page can roll back. */
+export interface SoulRollback {
+  reason: string;
+  seq: number;
+  canRollback: boolean;
 }
 
 /** SOUL / USER / MEMORY tabs in the config memory folder. */
@@ -1713,6 +1783,8 @@ export interface MemoryFiles {
   /** Old chat lines still in MEMORY.md, offered once for removal. */
   rawLines: string[];
   rawTidyDone: boolean;
+  /** Auto SOUL.md change waiting for Rollback, when any. */
+  soulRollback?: SoulRollback | null;
 }
 
 export type MemoryTab = "SOUL.md" | "USER.md" | "MEMORY.md";
@@ -1733,6 +1805,11 @@ export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
   return invoke<MemoryFiles>("restore_memory_file", { name });
 }
 
+/** Roll back the latest SelfManage SOUL.md ChangeLedger write. */
+export function rollbackSoulMemory(): Promise<MemoryFiles> {
+  return invoke<MemoryFiles>("rollback_soul_memory");
+}
+
 export interface ReflectResult {
   status: string;
   diff: string;
@@ -1742,7 +1819,7 @@ export interface ReflectResult {
 
 /** Reflect over recent chat; returns what was written. */
 export function reflectMemory(conversationId?: string): Promise<ReflectResult> {
-  return invoke<ReflectResult>("reflect_memory", { conversationId });
+  return announcePersonalWrite(invoke<ReflectResult>("reflect_memory", { conversationId }));
 }
 
 export function tidyMemoryLedger(): Promise<MemoryFiles> {
@@ -1974,6 +2051,14 @@ export interface PulsePost {
   issue?: boolean;
   /** A Done for you card: Undo and Stop doing this show until it is answered. */
   done?: { answered: boolean } | null;
+  /** Less / Mute label: the because-topic, else the area name. */
+  topic?: string;
+  /** `forecast` or `alert` on a Pulse Weather card. */
+  weatherKind?: string;
+  /** NWS severity on an alert card. */
+  weatherSeverity?: string;
+  /** Local expiry line on an alert. */
+  weatherUntil?: string;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -2142,6 +2227,8 @@ export interface PulsePage {
   today: number;
   /** What the feed writer's last run did, shown on an empty feed. */
   note: string;
+  /** One line when Pulse Weather is on and no place is set yet. */
+  weatherNote?: string;
   /** An empty label is the unlabeled top group. */
   ideas: { label: string; ideas: PulseIdea[] }[];
 }
@@ -2161,7 +2248,11 @@ export type PulseAct =
   | "notInterested"
   | "ignore"
   | "save"
-  | "dwell";
+  | "dwell"
+  | "less"
+  | "mute"
+  | "undoLess"
+  | "undoMute";
 
 /** Today's local date for the ledger line, and the time Snooze counts from. */
 export function localDay(now: Date = new Date()) {
@@ -2377,6 +2468,11 @@ export function chatMedia(path: string): Promise<string> {
 /** Saves an inline chat image or video to Library → Creations. */
 export function saveChatMediaToLibrary(path: string, prompt: string): Promise<ImagineTile> {
   return invoke<ImagineTile>("save_chat_media_to_library", { path, prompt });
+}
+
+/** Takes one Creation off Library with its wall copy (desktop only). The original stays in Artifacts. */
+export function removeCreation(id: string): Promise<ImaginePage> {
+  return invoke<ImaginePage>("remove_creation", { id });
 }
 
 /** One item in Library → Artifacts (src-tauri/src/artifacts.rs). */
@@ -4341,18 +4437,17 @@ export interface Preset {
 
 export interface PersonalityPage {
   presets: Preset[];
-  /** The default for every chat. */
+  /** Nyx is the single voice for all chats. */
   current: string;
   /** Custom files that could not be used. */
   problems: string[];
-  /** Adults-only personalities: off leaves the explicit presets out. On only
-   * once the 18+ check was answered yes. */
+  /** Adults-only is enabled only once the 18+ check was answered yes. */
   explicit: boolean;
   /** The switch was turned on before the 18+ check: nothing changed; ask it. */
   ageCheck: boolean;
   /** How crude the jokes get while adults-only is on. */
   heat: Heat;
-  /** Another voice can step in while the topic calls for it. */
+  /** Legacy compatibility field; Nyx is the only voice. */
   dynamicChat: boolean;
 }
 
@@ -5680,6 +5775,14 @@ export function libraryCover(
   return invoke<string | null>("library_cover", { appId, shape });
 }
 
+/** A Battle.net cover as a `data:` URL, or null when none is available. */
+export function battlenetCover(
+  product: string,
+  shape: CoverShape,
+): Promise<string | null> {
+  return invoke<string | null>("battlenet_cover", { product, shape });
+}
+
 /** Ask Steam to start the game. Resolves to a line to show. */
 export function libraryPlay(appId: number): Promise<string> {
   return invoke<string>("library_play", { appId });
@@ -6080,6 +6183,37 @@ export function setPcHealth(on: boolean): Promise<PcHealth> {
 
 export function getPulseAuto(): Promise<PulseAuto> {
   return invoke<PulseAuto>("get_pulse_auto");
+}
+
+export interface PulseWeatherPlace {
+  label: string;
+  lat: number;
+  lon: number;
+  countryCode: string;
+}
+
+export interface PulseWeather {
+  enabled: boolean;
+  units: string;
+  query: string;
+  place: PulseWeatherPlace | null;
+  note: string;
+}
+
+export function getPulseWeather(): Promise<PulseWeather> {
+  return invoke<PulseWeather>("get_pulse_weather");
+}
+
+export function setPulseWeatherEnabled(enabled: boolean): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_enabled", { enabled });
+}
+
+export function setPulseWeatherUnits(units: string): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_units", { units });
+}
+
+export function setPulseWeatherPlace(query: string): Promise<PulseWeather> {
+  return invoke<PulseWeather>("set_pulse_weather_place", { query });
 }
 
 export function setPulseAutoFix(id: string, on: boolean): Promise<PulseAuto> {
@@ -6873,6 +7007,56 @@ export function openRouterSignInStatus(): Promise<OpenRouterSignInStatus> {
 /** Stops a browser sign-in that waits; its wait ends with `OPENROUTER_STOPPED`. */
 export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
+}
+
+export interface ChatGptPlanModel {
+  slug: string;
+  displayName: string;
+}
+
+export interface ChatGptPlanStatus {
+  signedIn: boolean;
+  allowed: boolean;
+  email: string | null;
+  models: ChatGptPlanModel[];
+}
+
+export interface ChatGptSignIn {
+  url: string;
+  opened: boolean;
+  why: string;
+}
+
+export interface ChatGptSignInStatus {
+  waiting: ChatGptSignIn | null;
+}
+
+export function chatgptPlanStatus(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("chatgpt_plan_status");
+}
+
+export function startChatGptSignIn(): Promise<ChatGptSignIn> {
+  return invoke<ChatGptSignIn>("start_chatgpt_sign_in");
+}
+
+export function waitChatGptSignIn(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("wait_chatgpt_sign_in");
+}
+
+export function chatgptSignInStatus(): Promise<ChatGptSignInStatus> {
+  return invoke<ChatGptSignInStatus>("chatgpt_sign_in_status");
+}
+
+export function stopChatGptSignIn(): Promise<void> {
+  return invoke<void>("stop_chatgpt_sign_in");
+}
+
+export function allowChatGptPlan(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("allow_chatgpt_plan");
+}
+
+export function signOutChatGptPlan(): Promise<ChatGptPlanStatus> {
+  return invoke<ChatGptPlanStatus>("sign_out_chatgpt_plan");
 }
 
 /** Allows a provider's destination so Auto can use its models. */

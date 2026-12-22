@@ -452,7 +452,15 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
         let official = crate::local_setup::is_official_build(m);
         if official {
             assert!(m.abliterated.is_none(), "{}", m.id);
-            assert!(m.repo.starts_with("meta-models/"), "{}", m.id);
+            let owner = m.repo.split('/').next().unwrap_or("");
+            assert!(
+                matches!(
+                    owner,
+                    "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
+                ),
+                "{}",
+                m.id
+            );
         } else {
             assert!(
                 m.id.contains("-heretic-") || m.id.contains("-abliterated-"),
@@ -1000,16 +1008,16 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
-        "qwen3-coder-30b-a3b-heretic-q4_k_m",
+        "qwen3-coder-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "muse-glimmer-1.5-30b-q4_k",
-        "devstral-small2-24b-abliterated-q4_k_m",
+        "devstral-small2-24b-q4_k_m",
         "nous-hermes4-14b-abliterated-q4_k_m",
-        "mistral-ministral3-14b-reasoning-heretic-q4_k_m",
-        "nvidia-nemotron3.5-bolt-e4b-heretic-q4_k_xl",
+        "mistral-ministral3-14b-reasoning-q4_k_m",
+        "mistral-ministral3-8b-reasoning-q4_k_m",
         "gemma-4-e4b-it-abliterated-q4_k",
+        "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
-        "ibm-granite4.2-3b-heretic-q4_k_m",
     ];
     let mut got: Vec<&str> = local_models()
         .iter()
@@ -1101,4 +1109,31 @@ fn auto_home_prefers_the_small_everyday_catalog_model_over_26b() {
     assert_eq!(auto_home(&both), Some(everyday.path.clone()));
     let rx = gpu(&[16_304], 59_392);
     assert_eq!(auto_home_for(Some(&rx), &both), Some(everyday.path));
+}
+
+#[test]
+fn current_backend_picker_does_not_borrow_another_engine_build() {
+    let machine = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}CUDA");
+    let model = "fixture";
+    let mut history = BenchCache::new();
+    history.insert_measured(&machine, model, Some(13_369), 100.0, None);
+    history.insert_measured(&machine, model, None, 150.0, None);
+    assert_eq!(
+        history
+            .clone()
+            .for_verified_engine(&machine, 13_368)
+            .get(model),
+        None
+    );
+    history.insert_measured(&machine, model, Some(13_368), 3.0, None);
+    assert_eq!(
+        history
+            .clone()
+            .for_verified_engine(&machine, 13_368)
+            .get(model),
+        Some(3.0)
+    );
+    let unknown = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}Unknown");
+    history.insert_measured(&unknown, model, Some(13_368), 80.0, None);
+    assert!(history.for_verified_engine(&unknown, 13_368).is_empty());
 }

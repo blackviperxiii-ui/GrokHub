@@ -73,7 +73,9 @@ export function Tooltip({
     const reference = floating.refs.reference.current;
     const el = reference instanceof Element ? reference : null;
     function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") hide();
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      hide();
     }
     function onScroll() {
       hide();

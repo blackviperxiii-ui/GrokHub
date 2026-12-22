@@ -19,6 +19,7 @@ import {
 import { copyText } from "./features/clipboard/copyText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
+import { ChatGptPlanCard } from "./features/chatgpt-plan/ChatGptPlanCard";
 import { PRODUCT_NAME } from "./brand";
 
 export const AUTO_NOTE = `${PRODUCT_NAME} picks the model for you. Add your own provider only if you want to.`;
@@ -310,6 +311,7 @@ export function AiModels() {
       else fail(err);
       return;
     }
+    if (me !== followed.current) return;
     signingIn.current = false;
     if (gone.current) return;
     setSignIn(null);
@@ -378,6 +380,7 @@ export function AiModels() {
       )}
 
       <ClaudePlanCard />
+      <ChatGptPlanCard />
 
       <h3>Other AI providers</h3>
       <p className="note">

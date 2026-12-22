@@ -54,6 +54,8 @@ fn migrate_one(config_dir: &Path, conversation_id: &str) -> bool {
 fn safe(conversation_id: &str) -> Option<&str> {
     let id = conversation_id.trim();
     let bad = id.is_empty()
+        || id == "."
+        || id == ".."
         || id.len() > 200
         || id.contains('/')
         || id.contains('\\')

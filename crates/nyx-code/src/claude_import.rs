@@ -423,14 +423,50 @@ fn skim_session(path: &Path) -> Skim {
         return skim;
     };
     let mut first_user: Option<String> = None;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(n) = reader
+            .by_ref()
+            .take((LIST_LINE_CAP + 1) as u64)
+            .read_until(b'\n', &mut buf)
+        else {
             break;
         };
-        if line.len() > LIST_LINE_CAP {
+        if n == 0 {
+            break;
+        }
+        if buf.len() > LIST_LINE_CAP && !buf.ends_with(b"\n") {
+            loop {
+                let mut found_nl = false;
+                match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(avail) => {
+                        let count =
+                            avail
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map_or(avail.len(), |i| {
+                                    found_nl = true;
+                                    i + 1
+                                });
+                        reader.consume(count);
+                        if found_nl {
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        if buf.len() > LIST_LINE_CAP {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if skim.cwd.is_none() {
@@ -937,6 +973,22 @@ mod tests {
         assert_eq!(read_tail(&path, 12, 8).unwrap(), "bbb\nccc\n");
         assert_eq!(read_tail(&path, 12, 6).unwrap(), "ccc\n");
         assert_eq!(read_tail(&path, 12, 12).unwrap(), "aaa\nbbb\nccc\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skim_skips_oversized_line_and_reads_following_summary() {
+        let dir = std::env::temp_dir().join(format!("gh-claude-skim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jsonl");
+        let huge = "x".repeat(LIST_LINE_CAP + 4096);
+        let content = format!(
+            "{{\"type\":\"user\",\"message\":\"{huge}\"}}\n{{\"type\":\"summary\",\"summary\":\"Kept Title\"}}\n"
+        );
+        std::fs::write(&path, content).unwrap();
+        let got = skim_session(&path);
+        assert_eq!(got.title, "Kept Title");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

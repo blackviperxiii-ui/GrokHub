@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   pulseLiveAsk,
   pulseLiveClose,
@@ -39,8 +39,6 @@ export function LiveWindow({
   const close = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const rowId = useId();
-  useModalFocus(box);
-
   const dismiss = useCallback(async () => {
     try {
       await pulseLiveClose();
@@ -50,18 +48,12 @@ export function LiveWindow({
     onClose();
   }, [onClose]);
 
-  const dismissOnEscape = useEffectEvent(() => {
+  useModalFocus(box, true, undefined, () => {
     void dismiss();
   });
+
   useEffect(() => {
     close.current?.focus();
-  }, []);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") dismissOnEscape();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   async function tick(index: number, done: boolean) {

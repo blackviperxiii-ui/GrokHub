@@ -1032,6 +1032,7 @@ fn a_model_kept_up_under_throttle_gets_the_sharing_flags_its_engine_knows() {
     assert_eq!(
         normal.run,
         super::super::local_flags::RunFlags {
+            ubatch: Some(512),
             tune: Some(tag),
             ..Default::default()
         }
@@ -1805,10 +1806,10 @@ fn coding_model_respects_throttle_and_manual_overrides() {
 #[test]
 fn is_coding_model_matches_catalog_coding_models() {
     assert!(is_coding_model(Path::new(
-        "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
+        "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
     )));
     assert!(is_coding_model(Path::new(
-        "Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated.Q4_K_M.gguf"
+        "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf"
     )));
     // Cut coding / non-coding filenames stay unrecognized.
     assert!(!is_coding_model(Path::new(
@@ -2747,7 +2748,7 @@ fn windows_dedicated_budget_disables_engine_fit_at_launch() {
 }
 
 #[test]
-fn actual_loaded_backend_rekeys_the_performance_arm() {
+fn only_the_expected_loaded_backend_and_exact_arm_supply_timing() {
     use crate::route::local_tune::{self as tune, Arm, Tag};
     let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = crate::harness::test_dir("actual-backend-tune");
@@ -2771,14 +2772,22 @@ fn actual_loaded_backend_rekeys_the_performance_arm() {
     let predicted = tune_key(&model, gguf::model_bytes(&model), &p, Backend::Rocm);
     launch.run.tune = Some(Box::new(Tag {
         key: tune::performance_key(&predicted, "Normal"),
+        routed: false,
         arm,
         base: arm,
         cands: vec![arm],
     }));
-    let actual = observed_tune_tag(&launch, &model, Backend::Cpu).unwrap();
-    assert!(actual.key.contains("|cpu|CPU|"));
-    assert!(!actual.key.contains("|ROCm|"));
-    assert_eq!(actual.arm, arm);
+    launch.run.slots.parallel = Some(1);
+    assert_eq!(
+        observed_tune_tag(&launch, Backend::Rocm, false)
+            .unwrap()
+            .arm,
+        arm
+    );
+    assert!(observed_tune_tag(&launch, Backend::Cpu, false).is_none());
+    assert!(observed_tune_tag(&launch, Backend::Rocm, true).is_none());
+    launch.run.ubatch = Some(256);
+    assert!(observed_tune_tag(&launch, Backend::Rocm, false).is_none());
     forget_profile();
 }
 

@@ -170,10 +170,20 @@ pub(crate) fn add_hints<B: DesktopBackend>(
     }
     let at = match tool {
         "click" => args.clone(),
+        "set_control_text" => args.clone(),
         "drag" => json!({ "x": args["to_x"], "y": args["to_y"], "monitor": args["monitor"] }),
         _ => return,
     };
-    args[hx::TARGET_HINT] = click_hint(server, &at);
+    let hint = click_hint(server, &at);
+    if tool == "set_control_text" {
+        if let Some(label) = hint.get("label").and_then(Value::as_str) {
+            args["label"] = Value::String(label.to_string());
+        }
+        if let Some(role) = hint.get("role").and_then(Value::as_str) {
+            args["role"] = Value::String(role.to_string());
+        }
+    }
+    args[hx::TARGET_HINT] = hint;
 }
 
 /// A trash move with a path on a drive that has no Recycle Bin.
@@ -593,11 +603,59 @@ mod tests {
             self.windows.active = format!("x {got}");
             Ok(got)
         }
+        fn list_controls(&mut self) -> Result<Vec<nyx_core::desktop_mcp::ScreenControl>, String> {
+            Ok(self
+                .controls
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, (x, y, w, h, label, role))| nyx_core::desktop_mcp::ScreenControl {
+                        id: format!("0/{i}"),
+                        role: (*role).into(),
+                        label: (*label).into(),
+                        x: *x,
+                        y: *y,
+                        w: *w,
+                        h: *h,
+                        actions: vec!["click".into()],
+                        password: false,
+                    },
+                )
+                .collect())
+        }
         fn list_windows(&mut self) -> Result<DesktopWindows, String> {
             Ok(self.windows.clone())
         }
         fn game_guard(&mut self) -> nyx_core::game_guard::GameGuard {
             self.guard
+        }
+        fn window_print(&mut self) -> Option<nyx_core::desktop_mcp::WindowPrint> {
+            Some(nyx_core::desktop_mcp::WindowPrint {
+                focused: self.windows.active.clone(),
+                windows: self
+                    .windows
+                    .titles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| nyx_core::desktop_mcp::WindowRow {
+                        id: t.clone(),
+                        title: t.clone(),
+                        class: String::new(),
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                        z: i as i32,
+                    })
+                    .collect(),
+            })
+        }
+        fn live_thumb(&mut self, _monitor: &str) -> Option<nyx_core::desktop_mcp::Thumb> {
+            Some(nyx_core::desktop_mcp::Thumb {
+                w: 1,
+                h: 1,
+                gray: vec![self.frame],
+            })
         }
     }
 
@@ -978,6 +1036,45 @@ mod tests {
     }
 
     #[test]
+    fn a_ref_click_on_send_is_classed_from_the_snapshot_label() {
+        let dir = crate::test_root("desk-ref-send");
+        turn(&dir, "full");
+        let mut s = shop();
+        let shot = handle_desk_line(&mut s, &rpc("screenshot", json!({})), ON, &dir, &mut || {
+            false
+        });
+        assert!(reply_result(shot.reply.as_deref().unwrap()).0);
+        let listed = handle_desk_line(
+            &mut s,
+            &rpc("screen_controls", json!({})),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        assert!(
+            reply_text(&listed).contains("0/1"),
+            "{}",
+            reply_text(&listed)
+        );
+        let out = handle_desk_line(
+            &mut s,
+            &rpc("click", json!({ "ref": "0/1" })),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        assert_eq!(reply_text(&out), "clicked");
+        let last = spans(&dir)
+            .into_iter()
+            .rev()
+            .find(|s| s.tool == "click")
+            .unwrap();
+        assert_eq!(last.target_rule, "send:Send");
+        assert_eq!(s.backend_mut().clicks, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_drag_that_lets_go_on_send_runs_like_a_click() {
         let dir = crate::test_root("desk-drag-send");
         turn(&dir, "full");
@@ -1165,6 +1262,43 @@ mod tests {
                 assert!(nyx_core::is_interactive_role(&t.role), "{t:?}");
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stale_click_writes_a_deny_span_and_skips_the_after_probe() {
+        let dir = crate::test_root("desk-stale");
+        turn(&dir, "full");
+        let mut s = desk();
+        let shot = handle_desk_line(&mut s, &rpc("screenshot", json!({})), ON, &dir, &mut || {
+            false
+        });
+        let body: Value = serde_json::from_str(shot.reply.as_deref().unwrap()).unwrap();
+        let id = body["result"]["structuredContent"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(id.starts_with('o'), "{id}");
+        s.backend_mut().windows.active = "mail Mail".into();
+        s.backend_mut().frame = 9;
+        let out = handle_desk_line(
+            &mut s,
+            &rpc("click", json!({ "x": 5, "y": 5, "observation_id": id })),
+            ON,
+            &dir,
+            &mut || false,
+        );
+        let text = reply_text(&out);
+        assert!(
+            text.starts_with("Not run: the screen changed since screenshot"),
+            "{text}"
+        );
+        assert!(text.contains(&id), "{text}");
+        assert_eq!(s.backend_mut().clicks, 0);
+        let last = spans(&dir).pop().unwrap();
+        assert_eq!(last.decision, "deny");
+        assert!(last.result.contains(&id), "{}", last.result);
+        assert_eq!(last.ui_changed, None, "the after probe stays off");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

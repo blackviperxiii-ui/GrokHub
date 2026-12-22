@@ -2,8 +2,8 @@
 
 Normal Chat (and every surface built on it: voice, the desktop companion,
 remote, routines) does the user's PC work end to end. File tools run on every
-surface, and the Chat shell turns back only a command that would change a git
-repository. This note records three decisions and the slices that carry them
+surface, and the Chat shell runs git commands the same way it runs any other
+PC command. This note records three decisions and the slices that carry them
 out.
 
 ## How other agents scope tools
@@ -16,39 +16,19 @@ shell tools from a surface because the surface is "chat". A prompt line that
 says "don't code here" is not isolation; the gate and the sandbox are. This
 app already has those: the gate, the sandbox, AutoBackup and Undo.
 
-## 3.2 The Chat shell refuses only git repository writes (shipped here)
+## 3.2 The Chat shell runs git commands (updated)
 
 Before: `pc_scope` refused any command naming a coding program (git, gh,
 cargo, npm, npx, node, python, pip, docker, vim and more), any repo marker
 file (`Cargo.toml`, `package.json`, `AGENTS.md`), any path that resolved inside
-a repository, and moved the working folder out of a repository.
+a repository, and moved the working folder out of a repository. A later slice
+narrowed that to git repository writes.
 
-After: the Chat shell and `monitor` refuse only a command that would change a
-git repository. Everything else runs under the usual gate.
-
-- Refused: any git verb that is not a read (commit, push, pull, fetch, reset,
-  checkout, merge, rebase, add, rm, stash, gc and the rest); `branch`, `tag`,
-  `remote`, `stash`, `worktree` and `submodule` unless they only list; `git
-  config` writes; `git-<verb>` forms; `gh` calls other than reads (`gh api`,
-  `gh pr merge`, `gh auth login`); git front ends that write (hub, lazygit,
-  gitui); any path into a `.git` folder.
-- Allowed: git reads (status, log, diff, show, blame, ls-files, rev-parse,
-  config reads, branch and tag listings), `git clone` and `git init` (they make
-  a new repository, they don't change one), gh reads (`list`, `view`,
-  `status`, `diff`, `checks`, `clone`, `search`, `auth status`), and every
-  runtime and editor.
-- The detection still walks launchers (sudo, env, timeout, nice, xargs,
-  find -exec), substitutions, eval and iex, PowerShell and cmd wrappers, and a
-  shell fed by a pipe or here-document, so `sudo bash -c 'git push'` is caught.
-- The refusal says what still works ("Reading a repository works here") and
-  where the write belongs (a Code session), keeping the
-  `chat_code_tool_refused` prefix the loop and UI already key on.
-- `repo_path_refusal` and `workdir` are gone: once Chat can read and write user
-  files (3.1), refusing `cat ~/src/app/README.md` protects nothing.
-
-Why git writes stay out: a commit or push from Chat lands outside the review
-flow a Code session has (worktrees, merge_work, the board), and a push leaves
-the machine, which AutoBackup can't undo.
+Now: the Chat shell and `monitor` run git commands (clone, checkout, switch,
+fetch, commit, push, reset, worktree, `.git` paths, `gh`) under the usual gate.
+`tools/pc_scope.rs` only holds the Chat shell description. Code-only tools
+(`merge_work`, `repo_map` and the rest of `CODE_ONLY_TOOLS`) still stay off a
+plain Chat. `repo_path_refusal` and `workdir` stay gone.
 
 ## 3.1 Chat gets the file tools (shipped)
 
@@ -56,7 +36,7 @@ Decision: every surface gets `read_file`, `list_dir`, `grep`, `glob`, `write`
 and `search_replace` on user and OS paths. Writes go through the same gate,
 AutoBackup and Undo as a Code session. These stay Code-only, because they act
 on the repository and its review flow rather than on the user's files:
-`merge_work`, `merge_subagent_work`, `board_cards`, `repo_map` and `lsp`.
+`merge_work`, `merge_subagent_work`, `board_cards`, `repo_map`, `code_explore` and `lsp`.
 `ptc` and `run_tool_script` also stay Code-only for now: they run model-written
 programs against the tool table, and Chat gets the same reach from the shell
 under the gate. The "use the Code tab" refusal text is gone; a refused
@@ -72,9 +52,9 @@ Shipped touch points:
   sees), `routine_run.rs`, `subagent.rs` (its own Chat helper refusal),
   `code_guard.rs`.
 - `src-tauri/src/agent.rs` (the chat-only session wiring and its isolation
-  test, rewritten so Chat edits files and still refuses git writes).
+  test, rewritten so Chat edits files and runs git commands).
 - `crates/nyx-core/src/cabin_rules.rs`: Chat reads and edits files with the
-  file tools; changing a git repository stays a Code session's job.
+  file tools and can run git commands.
 - Tests assert a Chat write lands under AutoBackup and Undo restores it.
 
 ## 3.4 Repair tools (design; slices below)
@@ -107,7 +87,7 @@ Design:
 
 ## Slices
 
-1. **3.2 git-only Chat shell.** Shipped with this note.
+1. **3.2 Chat shell.** First git-write-only, then git commands allowed.
 2. **3.1 file tools on every surface.** Shipped. In a normal Chat session a
    full path (`/…`, `~/…`) reaches the user's own files through
    `tools::reach`, and the permission check lets it past the workspace bound

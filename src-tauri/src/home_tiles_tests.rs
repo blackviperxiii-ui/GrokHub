@@ -442,6 +442,7 @@ fn the_journal_tile_opens_a_mission_chat_only_for_a_viewer_who_sees_it() {
         leaning: None,
         chosen: None,
         mission: mission.map(str::to_string),
+        board_id: None,
     };
     let page = journal::Page {
         active: vec![question(Some("shell-desktop-1")), question(None)],
@@ -490,6 +491,7 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
             ideas: vec![idea(skill)],
         }],
         note: String::new(),
+        weather_note: String::new(),
     };
     let skill = daily_drop_view(&page(true));
     assert_eq!(skill.buttons.len(), 1);

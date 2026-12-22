@@ -210,6 +210,9 @@ impl Beliefs {
     pub fn apply(&mut self, s: &Signal) -> bool {
         match (s.kind, s.kind.vote()) {
             (Kind::Measured, _) => self.measure(&s.subject, s.value, s.at_ms, "signals"),
+            (_, Some(yes)) if s.subject.area() == "trait" => {
+                self.vote_weighted(&s.subject, yes, s.value, s.at_ms, "signals")
+            }
             (_, Some(yes)) => self.vote(&s.subject, yes, s.at_ms, "signals"),
             (_, None) => false,
         }
@@ -217,6 +220,20 @@ impl Beliefs {
 
     /// Counts one thing that went for (`yes`) or against the subject.
     pub fn vote(&mut self, key: &Subject, yes: bool, at_ms: u64, source: &str) -> bool {
+        self.vote_weighted(key, yes, 1.0, at_ms, source)
+    }
+
+    fn vote_weighted(
+        &mut self,
+        key: &Subject,
+        yes: bool,
+        weight: f32,
+        at_ms: u64,
+        source: &str,
+    ) -> bool {
+        if !(weight > 0.0 && weight <= 1.0) {
+            return false;
+        }
         let fresh = Shape::Rate { yes: 0.0, no: 0.0 };
         let Some(b) = self.slot(key, fresh, at_ms, source) else {
             return false;
@@ -228,18 +245,22 @@ impl Beliefs {
             Shape::Rate { yes: y, no: n } if y + n >= BREAK_MIN_EVIDENCE && y != n => Some(y > n),
             _ => None,
         };
-        b.against = match lean {
-            Some(side) if side != yes => b.against.saturating_add(1),
-            _ => 0,
-        };
-        let broke = b.against >= BREAK_RUN;
+        // A passive glance may gently change the score, but cannot trigger
+        // an abrupt reversal reserved for a run of full-strength votes.
+        if weight == 1.0 {
+            b.against = match lean {
+                Some(side) if side != yes => b.against.saturating_add(1),
+                _ => 0,
+            };
+        }
+        let broke = weight == 1.0 && b.against >= BREAK_RUN;
         match &mut b.shape {
             Shape::Rate { yes: y, no: n } => {
                 if broke {
                     // The old habit ended: most of its count goes at once.
                     *(if yes { &mut *n } else { &mut *y }) *= BREAK_KEEP;
                 }
-                *(if yes { y } else { n }) += 1.0;
+                *(if yes { y } else { n }) += weight;
             }
             // A subject holds one shape: a vote can't turn a level into a rate.
             Shape::Level { .. } => return false,

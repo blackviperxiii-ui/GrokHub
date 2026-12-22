@@ -140,7 +140,7 @@ pub fn classify(name: &str, arguments: &str) -> HardHit {
     // `key`, `type` or Cua-shaped tool) is read by its args wherever a tool
     // call is classified, the same as path A.
     let leaf = name.rsplit("__").next().unwrap_or(name);
-    if matches!(leaf, "click" | "drag" | "key" | "type")
+    if matches!(leaf, "click" | "drag" | "key" | "type" | "set_control_text")
         || crate::harness::cua::cua_as_desk(leaf, &serde_json::Value::Null).is_some()
     {
         let args: serde_json::Value =
@@ -186,7 +186,7 @@ pub fn desk_classify(tool: &str, args: &serde_json::Value) -> HardHit {
         return desk_classify(desk, &mapped);
     }
     match tool {
-        "type" => {
+        "type" | "set_control_text" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let as_shell = serde_json::json!({ "command": text }).to_string();
             match classify("run_terminal_command", &as_shell) {

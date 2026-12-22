@@ -5,9 +5,9 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai, lsp, media,
-    models_check, mods, preference, ptc, read_file, repo_map, run_routine, save_routine,
-    search_replace, session_search, shell, show_panel, web_fetch, web_search, write,
+    code_explore, connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai,
+    lsp, media, models_check, mods, preference, ptc, read_file, repo_map, run_routine,
+    save_routine, search_replace, session_search, shell, show_panel, web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -88,7 +88,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 26] = [
+    static DEFS: [ToolDef; 27] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -136,6 +136,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             blurb: "Ranked tree-sitter symbol map of the workspace",
             defer: true,
             schema: repo_map::schema,
+            visible: always,
+        },
+        ToolDef {
+            name: code_explore::NAME,
+            blurb: "Local code graph: definition, callers, callees, and impact",
+            defer: true,
+            schema: code_explore::schema,
             visible: always,
         },
         ToolDef {
@@ -537,14 +544,14 @@ pub fn action_defs() -> &'static [ToolDef] {
             name: "click",
             blurb: "Click on the desktop",
             defer: true,
-            schema: || desktop_schema(1),
+            schema: || desktop_schema(2),
             visible: desktop_on,
         },
         ToolDef {
             name: "move",
             blurb: "Move the desktop pointer",
             defer: true,
-            schema: || desktop_schema(2),
+            schema: || desktop_schema(4),
             visible: desktop_on,
         },
     ];
@@ -553,33 +560,47 @@ pub fn action_defs() -> &'static [ToolDef] {
 
 /// Remaining desktop tools (deferred as a group when desktop is on).
 pub fn desktop_tail_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 4] = [
+    static DEFS: [ToolDef; 6] = [
         ToolDef {
             name: "drag",
             blurb: "Drag on the desktop",
             defer: true,
-            schema: || desktop_schema(3),
+            schema: || desktop_schema(5),
             visible: desktop_on,
         },
         ToolDef {
             name: "scroll",
             blurb: "Scroll on the desktop",
             defer: true,
-            schema: || desktop_schema(4),
+            schema: || desktop_schema(6),
             visible: desktop_on,
         },
         ToolDef {
             name: "type",
             blurb: "Type text on the desktop",
             defer: true,
-            schema: || desktop_schema(5),
+            schema: || desktop_schema(7),
             visible: desktop_on,
         },
         ToolDef {
             name: "key",
             blurb: "Press a key on the desktop",
             defer: true,
-            schema: || desktop_schema(6),
+            schema: || desktop_schema(8),
+            visible: desktop_on,
+        },
+        ToolDef {
+            name: "screen_controls",
+            blurb: "List desktop controls by ref",
+            defer: true,
+            schema: || desktop_schema(1),
+            visible: desktop_on,
+        },
+        ToolDef {
+            name: "set_control_text",
+            blurb: "Type into a desktop control ref",
+            defer: true,
+            schema: || desktop_schema(3),
             visible: desktop_on,
         },
     ];

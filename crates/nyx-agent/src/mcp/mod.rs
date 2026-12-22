@@ -3729,11 +3729,36 @@ mod tests {
             ..gate(PermMode::Always, false, true)
         };
         let desk_off = gate(PermMode::Always, false, true);
-        let native = {
+        let (native, extra) = {
             let _none = install_test_tools(&[]);
-            crate::tools::schemas_for(&desk_on).len() - crate::tools::schemas_for(&desk_off).len()
+            let on = crate::tools::schemas_for(&desk_on);
+            let off = crate::tools::schemas_for(&desk_off);
+            let extra: Vec<String> = on
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .filter(|name| off.iter().all(|t| t["name"] != *name))
+                .map(str::to_string)
+                .collect();
+            (on.len() - off.len(), extra)
         };
-        assert_eq!(native, 7, "desktop tools the native engine registers");
+        assert_eq!(native, 9, "desktop tools the native engine registers");
+        for name in [
+            "screenshot",
+            "screen_controls",
+            "click",
+            "set_control_text",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "key",
+        ] {
+            assert!(
+                extra.iter().any(|got| got == name),
+                "desktop tool {name} is registered"
+            );
+        }
+        assert_eq!(extra.len(), native);
         let names: Vec<String> = (0..41 - native).map(|n| format!("t{n}")).collect();
         let mut rows: Vec<(&str, &str, &str, bool)> = names
             .iter()
@@ -3752,7 +3777,7 @@ mod tests {
             on.iter().any(|t| t["name"] == "click"),
             "desktop tools stay listed"
         );
-        // 34 MCP tools alone stay listed one by one.
+        // 32 MCP tools alone stay listed one by one.
         let off = crate::tools::schemas_for(&desk_off);
         assert!(off.iter().any(|t| t["name"] == "box__t1"));
         assert!(off.iter().all(|t| t["name"] != "search_tool"));

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
@@ -71,17 +71,23 @@ export function FleetLinksCard({
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const seqRef = useRef(0);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
 
   const refresh = useCallback(() => {
+    if (busyRef.current) return;
+    const seq = ++seqRef.current;
     getFleetLinks().then(
       (next) => {
-        setLinks(next);
-        setNow(Date.now());
+        if (!busyRef.current && seq === seqRef.current) {
+          setLinks(next);
+          setNow(Date.now());
+        }
       },
       () => {
-        setLinks((prev) => prev ?? []);
+        if (seq === seqRef.current) setLinks((prev) => prev ?? []);
       },
     );
   }, []);
@@ -94,34 +100,47 @@ export function FleetLinksCard({
   }, [refresh, refreshKey]);
 
   async function handleSyncNow(hubId: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const next = await syncFleetPeer(hubId);
-      setLinks(next);
-      clear();
+      if (seq === seqRef.current) {
+        setLinks(next);
+        clear();
+      }
     } catch (err) {
-      fail(err);
-      refresh();
+      if (seq === seqRef.current) fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleUnpair(hubId: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    const seq = ++seqRef.current;
     setBusy(true);
     try {
       const next = await unpairFleetPeer(hubId);
-      setLinks(next);
-      clear();
-      onUnpaired?.();
+      if (seq === seqRef.current) {
+        setLinks(next);
+        clear();
+        onUnpaired?.();
+      }
     } catch (err) {
-      fail(err);
+      if (seq === seqRef.current) fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function toggleService(on: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const next = await setFleetService(on);
@@ -130,6 +149,7 @@ export function FleetLinksCard({
     } catch (err) {
       fail(err);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }

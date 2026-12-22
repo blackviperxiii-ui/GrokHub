@@ -378,10 +378,16 @@ fn running_services() -> Vec<String> {
                 std::ptr::null(),
             ) != 0;
             let more = !ok && GetLastError() == ERROR_MORE_DATA;
-            let rows = std::slice::from_raw_parts(
-                buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
-                count as usize,
-            );
+            let max_rows = (buf.len() * 8) / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let safe_count = (count as usize).min(max_rows);
+            let rows = if safe_count > 0 {
+                std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                    safe_count,
+                )
+            } else {
+                &[]
+            };
             for row in rows {
                 out.push(wide_ptr(row.lpServiceName));
             }

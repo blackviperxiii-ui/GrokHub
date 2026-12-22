@@ -34,6 +34,9 @@ pub enum Stage {
     Confirmed,
     Unknown,
     Cancelled,
+    /// A desktop or browser action whose uncertain outcome was shown on
+    /// resume. Send records never use this stage.
+    Reconciled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

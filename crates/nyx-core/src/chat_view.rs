@@ -854,9 +854,7 @@ fn known_echo() -> &'static PromptEcho {
             include_str!("../assets/playbooks/chat-hangout.toml").to_string(),
         ];
         raw.extend(ECHO_SEEDS.iter().map(|s| (*s).to_string()));
-        for preset in crate::personality::builtins() {
-            raw.push(preset.tone_rules);
-        }
+        raw.push(crate::personality::nyx().tone_rules);
         echo_index(
             raw.into_iter()
                 .map(|text| echo_words(&text))

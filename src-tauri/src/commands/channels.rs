@@ -6,12 +6,11 @@ use crate::{browser_attach, channels, off_main, ShellState};
 
 /// Connectors → Phone and chat apps.
 #[tauri::command]
-pub(crate) fn get_channels(state: State<'_, ShellState>) -> channels::ChannelsView {
-    channels::view(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        None,
-    )
+pub(crate) async fn get_channels(
+    state: State<'_, ShellState>,
+) -> Result<channels::ChannelsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || channels::view(&dir, &nyx_agent::channels_net::os_keychain(), None)).await
 }
 
 /// Checks a bot token with Telegram or Discord, saves it in the keychain and
@@ -69,83 +68,78 @@ pub(crate) async fn signal_link_finish(
 
 /// The code a stranger was sent: they count as paired from now on.
 #[tauri::command]
-pub(crate) fn approve_channel_code(
+pub(crate) async fn approve_channel_code(
     state: State<'_, ShellState>,
     code: String,
 ) -> Result<channels::ChannelsView, String> {
-    channels::approve(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &code,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || channels::approve(&dir, &nyx_agent::channels_net::os_keychain(), &code))
+        .await?
 }
 
 /// A signed webhook with a fresh secret, shown in this answer only.
 #[tauri::command]
-pub(crate) fn add_channel_webhook(
+pub(crate) async fn add_channel_webhook(
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<channels::ChannelsView, String> {
-    channels::add_webhook(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &name,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || channels::add_webhook(&dir, &nyx_agent::channels_net::os_keychain(), &name))
+        .await?
 }
 
 #[tauri::command]
-pub(crate) fn remove_channel_webhook(
+pub(crate) async fn remove_channel_webhook(
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<channels::ChannelsView, String> {
-    channels::remove_webhook(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &name,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || channels::remove_webhook(&dir, &nyx_agent::channels_net::os_keychain(), &name))
+        .await?
 }
 
 #[tauri::command]
-pub(crate) fn set_channel_asks(
+pub(crate) async fn set_channel_asks(
     state: State<'_, ShellState>,
     kind: nyx_core::msg_channels::ChannelKind,
     sender: String,
     on: bool,
 ) -> Result<channels::ChannelsView, String> {
-    channels::set_asks(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        kind,
-        &sender,
-        on,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        channels::set_asks(
+            &dir,
+            &nyx_agent::channels_net::os_keychain(),
+            kind,
+            &sender,
+            on,
+        )
+    })
+    .await?
 }
 
 #[tauri::command]
-pub(crate) fn unpair_channel_sender(
+pub(crate) async fn unpair_channel_sender(
     state: State<'_, ShellState>,
     kind: nyx_core::msg_channels::ChannelKind,
     sender: String,
 ) -> Result<channels::ChannelsView, String> {
-    channels::unpair(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        kind,
-        &sender,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || channels::unpair(&dir, &nyx_agent::channels_net::os_keychain(), kind, &sender))
+        .await?
 }
 
 /// Let mail from one sender reach the assistant (the email channel).
 #[tauri::command]
-pub(crate) fn allow_email_sender(
+pub(crate) async fn allow_email_sender(
     state: State<'_, ShellState>,
     sender: String,
 ) -> Result<channels::ChannelsView, String> {
-    channels::allow_email_sender(
-        &state.config_dir,
-        &nyx_agent::channels_net::os_keychain(),
-        &sender,
-    )
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        channels::allow_email_sender(&dir, &nyx_agent::channels_net::os_keychain(), &sender)
+    })
+    .await?
 }
 
 /// Settings → General → Your browser.

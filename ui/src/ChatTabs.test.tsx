@@ -473,13 +473,28 @@ describe("ChatTabs", () => {
 });
 
 describe("ChatTabs deduplication", () => {
-  it("omits HangoutHeader and disables Start new chat while a reply is busy", async () => {
+  it("omits HangoutHeader and leaves Start new chat available while a reply is busy", async () => {
     expect("HangoutHeader" in chatTabsModule).toBe(false);
     const props = { activeId: "shell-a", draftEmpty: false, onSwitch: () => {}, onNew: () => {}, onClear: async () => {}, onError: () => {} };
-    const view = render(<ChatTabs {...props} busy />);
-    expect(await screen.findByRole("button", { name: "Start new chat" })).toBeDisabled();
-    view.rerender(<ChatTabs {...props} busy={false} />);
-    expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled();
+    render(<ChatTabs {...props} busy />);
+    expect(await screen.findByRole("button", { name: "Start new chat" })).toBeEnabled();
+  });
+
+  it("marks a running chat on its tab", async () => {
+    render(
+      <ChatTabs
+        activeId="shell-a"
+        draftEmpty={false}
+        runningIds={["shell-b"]}
+        onSwitch={() => {}}
+        onNew={() => {}}
+        onClear={async () => {}}
+        onError={() => {}}
+      />,
+    );
+    const beta = await screen.findByRole("tab", { name: /Beta chat/i });
+    expect(within(beta).getByLabelText("Reply running")).toBeVisible();
+    expect(within(screen.getByRole("tab", { name: /Alpha chat/i })).queryByLabelText("Reply running")).toBeNull();
   });
 
   it("lists a deleted chat with a project in Recently deleted like any other", async () => {
@@ -494,5 +509,17 @@ describe("ChatTabs deduplication", () => {
     const menu = await screen.findByRole("menu", { name: "Chat tools" });
     expect(within(menu).getByRole("menuitem", { name: /Hangout deleted/ })).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: /Project deleted/ })).toBeInTheDocument();
+  });
+
+  it("ignores archive and delete context actions while a reply is busy", async () => {
+    render(
+      <ChatTabs activeId="shell-a" busy draftEmpty={false} onSwitch={() => {}} onNew={() => {}} onClear={async () => {}} onError={() => {}} />,
+    );
+    const tabBtn = await screen.findByRole("tab", { name: /Alpha/i });
+    fireEvent.contextMenu(tabBtn);
+    const menu = await screen.findByRole("menu");
+    const archiveItem = within(menu).queryByRole("menuitem", { name: /Archive/i });
+    if (archiveItem) await userEvent.click(archiveItem);
+    expect(api.chatTabArchive).not.toHaveBeenCalled();
   });
 });

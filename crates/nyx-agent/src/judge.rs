@@ -87,6 +87,8 @@ pub struct JudgeIn<'a> {
     pub ran: &'a [Ran],
     pub written: &'a [String],
     pub usage: &'a mut Usage,
+    /// A used skill's `## Verification` text, when a careful/critical run loaded one.
+    pub how_to_check: Option<&'a str>,
 }
 
 /// What a run is graded against: a careful or critical Brief's done list.
@@ -119,6 +121,7 @@ pub fn grade(inp: &mut JudgeIn<'_>) -> Verdict {
         inp.last_assistant,
         inp.ran,
         inp.written,
+        inp.how_to_check,
     );
     ask(inp.client, &req, inp.cancel, inp.criteria, inp.usage)
 }
@@ -199,10 +202,15 @@ pub fn judge_request(
     last_assistant: &str,
     ran: &[Ran],
     written: &[String],
+    how_to_check: Option<&str>,
 ) -> ResponsesRequest {
     let mut lines = vec!["Criteria:".to_string()];
     lines.extend(numbered(criteria));
     lines.extend(crate::close_check::work_lines(ran, written));
+    if let Some(how) = how_to_check.map(str::trim).filter(|text| !text.is_empty()) {
+        lines.push("How to check:".into());
+        lines.push(how.to_string());
+    }
     lines.push("Final reply:".into());
     lines.push(clip_chars(
         crate::close_check::cleaned(last_assistant).trim(),
@@ -335,4 +343,50 @@ pub fn order_criteria(order: &WorkOrder) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn judge_request_includes_how_to_check_when_a_skill_supplied_it() {
+        let req = judge_request(
+            "grok-4.3",
+            "c1",
+            &["the toggle is on".into()],
+            "Done.",
+            &[],
+            &[],
+            Some("The Wi-Fi toggle is On."),
+        );
+        let body = match &req.input[1] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        assert!(
+            body.contains("How to check:\nThe Wi-Fi toggle is On."),
+            "{body}"
+        );
+        let bare = judge_request(
+            "grok-4.3",
+            "c1",
+            &["the toggle is on".into()],
+            "Done.",
+            &[],
+            &[],
+            None,
+        );
+        let bare_body = match &bare.input[1] {
+            InputItem::Message { content, .. } => match &content[0] {
+                ContentPart::InputText(t) => t.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        assert!(!bare_body.contains("How to check"), "{bare_body}");
+    }
 }

@@ -88,4 +88,17 @@ describe("splitRows", () => {
       [null, "d"],
     ]);
   });
+
+  it("keeps no-newline meta markers on their own side without breaking pairing", () => {
+    const [hunk] = parseDiff("-old\n\\ No newline at end of file\n+new\n").hunks;
+    expect(splitRows(hunk).map((r) => [r.old?.text ?? null, r.new?.text ?? null])).toEqual([
+      ["old", "new"],
+      ["No newline at end of file", null],
+    ]);
+    const [hunk2] = parseDiff("-old\n+new\n\\ No newline at end of file\n").hunks;
+    expect(splitRows(hunk2).map((r) => [r.old?.text ?? null, r.new?.text ?? null])).toEqual([
+      ["old", "new"],
+      [null, "No newline at end of file"],
+    ]);
+  });
 });

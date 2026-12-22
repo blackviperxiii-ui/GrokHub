@@ -28,6 +28,7 @@ pub mod changes;
 pub mod channel_asks;
 pub mod channel_inbox;
 pub mod channels;
+pub(crate) mod chat_handoff;
 #[cfg(desktop)]
 pub mod chat_review;
 pub mod chat_tabs;
@@ -53,6 +54,7 @@ pub(crate) use commands::workboard::{noted_resume, noted_say, sessions_board_fac
 pub mod command_box;
 #[cfg(desktop)]
 pub(crate) mod companions;
+pub mod dialogue_reflect;
 // The Code tab's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
@@ -87,6 +89,7 @@ pub mod games;
 pub mod goals;
 #[cfg(desktop)]
 pub mod headless_service;
+mod held_followups;
 pub(crate) mod helper_asks;
 #[cfg(desktop)]
 mod helper_loop;
@@ -140,6 +143,7 @@ mod priority_tier;
 mod profile;
 mod prompt_tidy;
 pub use nyx_agent::xai_keychain as oauth;
+pub mod chatgpt_sign_in;
 mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
@@ -172,6 +176,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
 pub mod remote_devices;
@@ -570,14 +575,22 @@ async fn set_grok_cli_proxy(
     };
     let dir = state.config_dir.clone();
     let saved_next = next.clone();
-    off_main(move || settings::save(&dir, &saved_next)).await??;
-    nyx_agent::providers::grok_cli_proxy::set_enabled(on);
-    if on {
-        nyx_agent::providers::grok_cli_proxy::clear_pause();
-        nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
-    }
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+    let shown = off_main(move || {
+        settings::save(&dir, &saved_next)?;
+        nyx_agent::providers::grok_cli_proxy::set_enabled(on);
+        if on {
+            nyx_agent::providers::grok_cli_proxy::clear_pause();
+            nyx_agent::credit_guard::clear_credit_cooldown("xai:oauth");
+        }
+        Ok::<SettingsView, String>(view(&saved_next))
+    })
+    .await??;
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .grok_cli_proxy = on;
+    Ok(shown)
 }
 
 /// Settings → Local AI → "Retry refused tasks on my local model" (on by default).
@@ -592,10 +605,18 @@ async fn set_retry_refused_locally(
     };
     let dir = state.config_dir.clone();
     let saved_next = next.clone();
-    off_main(move || settings::save(&dir, &saved_next)).await??;
-    nyx_agent::route::refusal_retry::set_enabled(on);
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-    Ok(view(&next))
+    let shown = off_main(move || {
+        settings::save(&dir, &saved_next)?;
+        nyx_agent::route::refusal_retry::set_enabled(on);
+        Ok::<SettingsView, String>(view(&saved_next))
+    })
+    .await??;
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retry_refused_locally = on;
+    Ok(shown)
 }
 
 /// The dock's layout as the person left it (a drag, a resize, a split). It is
@@ -639,6 +660,7 @@ async fn auto_setup(
             settings: &mut settings,
             session: &mut session,
             dir: auto_setup::dir(&state.config_dir),
+            soul_config: nyx_agent::perm::config_dir(),
             has_chats: &has_chats,
             tray: capabilities::current().tray,
             device: nyx_agent::device::current(),
@@ -668,17 +690,12 @@ async fn auto_setup(
 /// Personal → Get to know you. It reads the memory files and an OpenClaw
 /// workspace and Save writes them, so it runs off the main thread.
 #[tauri::command]
-async fn onboard_identity(
-    state: State<'_, ShellState>,
-    act: onboard::Act,
-) -> Result<onboard::Reply, String> {
+async fn onboard_identity(act: onboard::Act) -> Result<onboard::Reply, String> {
     capabilities::needs(capabilities::current().auto_setup, "Get to know you")?;
-    let personality = current(&state).personality;
     off_main(move || {
         onboard::act(
             &nyx_agent::perm::config_dir(),
             nyx_core::paths::user_home().as_deref(),
-            &personality,
             act,
             nyx_core::now_ms(),
         )
@@ -746,18 +763,21 @@ async fn slash_hits(
 #[tauri::command]
 async fn run_slash(
     app: AppHandle,
-    state: State<'_, ShellState>,
     line: String,
     conversation_id: Option<String>,
 ) -> Result<slash::Effect, String> {
-    run_slash_line(
-        &state,
-        &line,
-        false,
-        conversation_id.as_deref(),
-        None,
-        Some(&app),
-    )
+    off_main(move || {
+        let state = app.state::<ShellState>();
+        run_slash_line(
+            &state,
+            &line,
+            false,
+            conversation_id.as_deref(),
+            None,
+            Some(&app),
+        )
+    })
+    .await?
 }
 
 /// `app` reaches this computer's hub for `/sync` and `/inhabit`; a paired
@@ -1201,7 +1221,7 @@ pub(crate) fn route(
         mode: settings.approvals.mode(),
         desktop: settings.desktop_control && capabilities::current().desktop_control,
         session,
-        voice: personality::voice(config_dir, settings),
+        voice: personality::voice(settings),
         // A chat turn adds its voice settings (`chat_turn`); automations have none.
         voice_session: None,
         suggestions: settings.behavior.suggestions,
@@ -1338,7 +1358,15 @@ async fn toggle_message_reaction(
     message_id: String,
     emoji: String,
 ) -> Result<Vec<nyx_core::chat_meta::ReactionEntry>, String> {
-    history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
+    let entries =
+        history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)?;
+    let active = entries
+        .iter()
+        .any(|e| e.message_id == message_id && e.emoji == emoji);
+    if active && nyx_core::chat_meta::sentiment_of(&emoji).1 < 0 {
+        dialogue_reflect::note_negative_reaction(&state.config_dir, &emoji);
+    }
+    Ok(entries)
 }
 
 /// One message from the composer: its text, how it runs and attached files
@@ -1384,6 +1412,9 @@ fn save_last_chat(state: &ShellState, conversation_id: &str) {
     if now.last_chat == conversation_id {
         return;
     }
+    if !now.last_chat.is_empty() {
+        dialogue_reflect::note_chat_switch(&state.config_dir, &now.last_chat);
+    }
     let next = ShellSettings {
         last_chat: conversation_id.to_string(),
         ..now
@@ -1414,6 +1445,9 @@ pub(crate) async fn chat_turn(
     // card or an automation has nobody to answer, so it takes the router's
     // default.
     let asks = !typed.as_str().trim().is_empty();
+    if asks {
+        helper_asks::user_spoke(&conversation_id);
+    }
     let own_folder = own_folder(state, &conversation_id);
     if attachments.is_empty() {
         let bench_cwd = own_folder
@@ -1449,6 +1483,13 @@ pub(crate) async fn chat_turn(
             return Ok(stop);
         }
     }
+    // A queued task starts with the finished task's record, not only the new line.
+    let text = crate::chat_handoff::with_context(
+        &state.config_dir,
+        &conversation_id,
+        &text,
+        typed.as_str(),
+    );
     let asked = text.clone();
     let (ended_dir, ended_chat) = (state.config_dir.clone(), conversation_id.clone());
     let mode = mode.unwrap_or_else(|| turns::pick_mode(state, &conversation_id, &text));
@@ -1527,6 +1568,9 @@ pub(crate) async fn chat_turn(
     let started = nyx_core::now_ms();
     if !scratch {
         chat_trials::said(&config_dir, &conversation_id, &text, started);
+        // Implicit cues (style/content/agency, re-ask, accept) — never on the
+        // live reply path beyond a cheap local classify + optional learn note.
+        history::observe_user_message(&config_dir, &conversation_id, &text);
     }
     let stop = tauri::async_runtime::spawn_blocking(move || {
         let work = own_folder
@@ -1562,10 +1606,10 @@ pub(crate) async fn chat_turn(
             route.voice.clear();
             route.voice_session = None;
         } else {
-            // Dynamic chat and quips step per turn from this chat's voice settings,
+            // Quips and heat step per turn from this chat's voice settings,
             // at the page's local hour (UTC when the page sent no clock).
             let offset = clock.map_or(0, |c| c.at(nyx_core::now_ms()).utc_offset_min());
-            route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
+            route.voice_session = Some(personality::voice_config(&settings, offset));
         }
         let id = conversation_id.clone();
         // The episode panel follows the chat's open episode while it runs.
@@ -1629,6 +1673,7 @@ pub(crate) async fn chat_turn(
             // self-review and skill trials.
             if !scratch {
                 chat_trials::turn_end(&config_dir, &conversation_id, &text, started, now);
+                dialogue_reflect::note_turn_end(&config_dir, &conversation_id, &text);
             }
         }
         stop
@@ -1853,7 +1898,7 @@ async fn speak_remote(
 ) -> Result<voice_live::Spoken, String> {
     capabilities::needs(capabilities::current().voice, "Voice")?;
     let dir = state.config_dir.clone();
-    let speech_voice = personality::speech_voice(&dir, &current(&state));
+    let speech_voice = personality::speech_voice();
     let asked = voice_live::hushes();
     let chat = conversation_id.unwrap_or_default();
     off_main(move || voice::speak_remote(Some(&app), &dir, &chat, speech_voice, &text, asked))
@@ -1960,6 +2005,7 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
     let _config = nyx_agent::perm::ConfigGuard::set(&state.config_dir);
     nyx_agent::halt_session(&conversation_id);
     let _ = nyx_agent::cancel_open_todos(&conversation_id);
+    helper_asks::user_cancelled(&conversation_id);
 }
 
 /// Steer now from the Activity menu: the queued words join the running
@@ -2004,7 +2050,11 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
         let chats = state.chats.lock().unwrap_or_else(|e| e.into_inner());
         // Halt ends an idle chat's desktop session itself; the page is told.
         let open = open_episodes(&chats);
-        (agent::halt(&state.config_dir, chats.values()), open)
+        let stopped = agent::halt(&state.config_dir, chats.values());
+        for chat in chats.keys() {
+            helper_asks::user_cancelled(chat);
+        }
+        (stopped, open)
     };
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
@@ -2361,7 +2411,7 @@ async fn ship_commit(
     confirmed: bool,
     command: Option<String>,
 ) -> Result<code_commit::Committed, String> {
-    let dir = workspace_of(&state, Some(&conversation_id));
+    let dir = workspace_for_code_cmd(&state, Some(&conversation_id))?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     let draft = code_commit::Draft {
@@ -2393,7 +2443,7 @@ async fn ship_waive(
     at_ms: u64,
     index: u32,
 ) -> Result<queue::Queue, String> {
-    let dir = workspace_of(&state, Some(&conversation_id));
+    let dir = workspace_for_code_cmd(&state, Some(&conversation_id))?;
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || {
@@ -2547,9 +2597,31 @@ fn chip_row(
         remote,
         local.now_ms,
     );
+    let gaming = nyx_desktop::game_guard::peek().gaming;
+    let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
+        let budget = crate::proactive::load_budget(dir);
+        let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
+        nyx_core::anticipation::chips(
+            &store,
+            nyx_core::anticipation::Gate {
+                quiet,
+                gaming,
+                budget_room: budget.room(local.now_ms),
+            },
+            local.hour,
+            local.now_ms,
+        )
+    } else {
+        Vec::new()
+    };
     // The Code agent's row gets no game or focus chips.
     let extra: Vec<nyx_core::QuickChip> = match surface {
-        chips::COMPOSER => game_extra.into_iter().chain(focus_extra).collect(),
+        chips::COMPOSER => game_extra
+            .into_iter()
+            .chain(focus_extra)
+            .chain(anticipate_extra)
+            .collect(),
+        chips::HOME => game_extra.into_iter().chain(anticipate_extra).collect(),
         chips::CODE => Vec::new(),
         _ => game_extra,
     };
@@ -2995,6 +3067,25 @@ fn workspace_of(state: &ShellState, conversation_id: Option<&str>) -> PathBuf {
     conversation_id
         .and_then(|id| own_folder(state, id))
         .unwrap_or_else(|| workspace(state))
+}
+
+/// Like [`workspace_of`], but refuses to fall back to the global workspace
+/// when the chat has an attached project that is missing or unreadable.
+fn workspace_for_code_cmd(
+    state: &ShellState,
+    conversation_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(id) = conversation_id else {
+        return Ok(workspace(state));
+    };
+    match projects::chat::attached(&state.config_dir, id)? {
+        Some(projects::chat::Attached::Here(path)) => Ok(path),
+        Some(projects::chat::Attached::Missing(path)) => Err(format!(
+            "This chat's attached project folder is missing ({}). Reconnect it or detach it first.",
+            path.display()
+        )),
+        None => Ok(workspace(state)),
+    }
 }
 
 /// The folder a chat works in when it has one of its own: the project
@@ -3781,6 +3872,30 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
+        "load_held_followups" => out(commands::held_followups::load_held_followups(
+            state,
+            drive(args)?,
+        )),
+        "save_held_followups" => out(commands::held_followups::save_held_followups(
+            state,
+            drive(args)?,
+            arg(args, "lines")?,
+        )),
+        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
+        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+            state,
+            drive(args)?,
+            arg(args, "mode")?,
+        )),
+        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+            state,
+            drive(args)?,
+            arg(args, "text")?,
+        )),
+        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+            state,
+            drive(args)?,
+        )),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -3900,6 +4015,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
+        "pin_memory_row" => out(commands::memory::pin_memory_row(
+            state,
+            arg(args, "id")?,
+            arg(args, "pinned")?,
+        )?),
+        "rollback_soul_memory" => out(commands::memory::rollback_soul_memory()?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
@@ -4071,7 +4192,6 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         "get_skills" => out(block_on(commands::skills::get_skills(state))?),
         "nyx_look" => out(commands::personalities::nyx_look(
             state,
-            arg(args, "voice")?,
             arg(args, "mood")?,
             arg(args, "tool")?,
         )),
@@ -4259,7 +4379,7 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 web_may_take(&web, &state.config_dir, open_here, &chat)?;
             }
             let text: String = arg(args, "text")?;
-            let speech_voice = personality::speech_voice(&state.config_dir, &current(&state));
+            let speech_voice = personality::speech_voice();
             let asked = voice_live::hushes();
             out(voice::speak_remote(
                 Some(app),
@@ -4829,10 +4949,10 @@ fn phone_smoke_report(app: AppHandle, text: String) -> Result<(), String> {
 }
 
 /// The reply links `open_url` will hand to the default browser: http(s) only,
-/// by the same rule the cabin and the chat page use (`md_link_ok`).
+/// with no userinfo `@` or shell metacharacters (`opener::url_ok`).
 fn openable_url(url: &str) -> Result<&str, String> {
     let url = url.trim();
-    if nyx_core::md_link_ok(url) {
+    if opener::url_ok(url) {
         Ok(url)
     } else {
         Err("Only web links (https:// or http://) open from a reply.".into())
@@ -4872,13 +4992,13 @@ pub fn run() {
                 let _ = nyx_core::paths::migrate_startup_dirs();
             }
             let config_dir = nyx_agent::perm::config_dir();
-            startup_timing::init_log(&config_dir);
-            startup_timing::mark("setup_begin");
             // One app per profile: the egui cabin may hold this config dir.
             #[cfg(desktop)]
             if !app_guard::take_profile(app.handle(), &config_dir) {
                 return Ok(());
             }
+            startup_timing::init_log(&config_dir);
+            startup_timing::mark("setup_begin");
             // A self-update that keeps ending early is put back to the old
             // version, which then runs instead of this one.
             #[cfg(desktop)]
@@ -4988,6 +5108,7 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
             {
@@ -5372,6 +5493,12 @@ pub fn run() {
             reply_pick,
             cancel_chat,
             steer_chat,
+            commands::held_followups::load_held_followups,
+            commands::held_followups::save_held_followups,
+            commands::chat_handoff::load_busy_mode,
+            commands::chat_handoff::save_busy_mode,
+            commands::chat_handoff::note_task_handoff,
+            commands::chat_handoff::load_task_handoff,
             turns::read_turn,
             turns::side_chat,
             turns::tell_main,
@@ -5410,6 +5537,7 @@ pub fn run() {
             commands::chat_history::chat_tab_restore_deleted,
             commands::chat_history::clear_chat,
             commands::chat_history::forget_message,
+            commands::chat_history::record_chat_feedback,
             commands::chat_history::stage_attachment,
             commands::chat_history::stage_attachment_paths,
             commands::chat_history::pick_attachments,
@@ -5438,6 +5566,8 @@ pub fn run() {
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
+            commands::memory::pin_memory_row,
+            commands::memory::rollback_soul_memory,
             commands::memory::add_personal_fact,
             commands::memory::export_personal,
             commands::memory::export_memory_wiki,
@@ -5591,6 +5721,8 @@ pub fn run() {
             commands::skills::preview_skill_install,
             commands::skills::confirm_skill_install,
             commands::skills::take_skill_install_offer,
+            commands::pulse::get_growth,
+            commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
             commands::pulse::learned_say,
@@ -5644,6 +5776,10 @@ pub fn run() {
             commands::pulse::get_feed_prompt,
             commands::pulse::save_feed_prompt,
             commands::pulse::pulse_image,
+            commands::pulse::get_pulse_weather,
+            commands::pulse::set_pulse_weather_enabled,
+            commands::pulse::set_pulse_weather_units,
+            commands::pulse::set_pulse_weather_place,
             commands::imagine::get_imagine,
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,
@@ -5653,6 +5789,7 @@ pub fn run() {
             commands::imagine::chat_picture_thumb,
             commands::imagine::chat_media,
             commands::imagine::save_chat_media_to_library,
+            commands::imagine::remove_creation,
             commands::imagine::list_chat_artifacts,
             commands::imagine::open_chat_artifact,
             commands::imagine::reveal_chat_artifact,
@@ -5671,6 +5808,13 @@ pub fn run() {
             commands::models::wait_openrouter_sign_in,
             commands::models::stop_openrouter_sign_in,
             commands::models::openrouter_sign_in_status,
+            commands::models::chatgpt_plan_status,
+            commands::models::start_chatgpt_sign_in,
+            commands::models::wait_chatgpt_sign_in,
+            commands::models::chatgpt_sign_in_status,
+            commands::models::stop_chatgpt_sign_in,
+            commands::models::allow_chatgpt_plan,
+            commands::models::sign_out_chatgpt_plan,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
             commands::models::bench_ai_model,
@@ -5948,6 +6092,7 @@ pub fn run() {
             commands::games::library_cover,
             commands::games::library_play,
             commands::games::get_battlenet,
+            commands::games::battlenet_cover,
             commands::games::battlenet_play,
             commands::games::battlenet_open_folder,
             commands::games::companion_frame,
@@ -6049,7 +6194,9 @@ pub fn run() {
                     share.save();
                 }
                 #[cfg(desktop)]
-                fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
+                if let Some(state) = app.try_state::<ShellState>() {
+                    fleet_service::release_shell_lease(&state.config_dir);
+                }
             }
             // macOS hands a clicked nyx:// link to the running app as an event,
             // not as argv, so a skill install link would otherwise do nothing.
@@ -6078,6 +6225,8 @@ fn quit_steps() {
     // Its X server would outlive the app otherwise.
     bot_screen::stop();
     channels::stop_all();
+    wake_word::stop_capture_loop();
+    home_matter::stop_bridge();
 }
 
 /// A Windows update ends the process from inside the updater (it starts the
@@ -6091,7 +6240,9 @@ pub(crate) fn before_update_exit(app: &AppHandle) {
         nyx_core::stop_advertise();
         share.save();
     }
-    fleet_service::release_shell_lease(&app.state::<ShellState>().config_dir);
+    if let Some(state) = app.try_state::<ShellState>() {
+        fleet_service::release_shell_lease(&state.config_dir);
+    }
     app.cleanup_before_exit();
 }
 
@@ -6155,6 +6306,10 @@ mod command_tests {
             .expect("chat_turn notes the message");
         let runs = turn.find("session.prompt_typed(").expect("the turn runs");
         assert!(noted < runs, "{turn}");
+        let handoff = turn
+            .find(&squeeze("crate::chat_handoff::with_context("))
+            .expect("chat_turn gives the next task the finished handoff");
+        assert!(noted < handoff && handoff < runs, "{turn}");
         let send = item_after(&src, "async fn send_chat(");
         assert!(
             send.contains(&squeeze(
@@ -6171,11 +6326,10 @@ mod command_tests {
         );
     }
 
-    /// A queued card's turn is untyped, so it never stops on the online or
-    /// offline ask (or the heavy skill one) and never holds the queue. A
-    /// typed ask that stops keeps its files in the tray for the answer's
-    /// re-send, and stops before its card shows as running. A source check:
-    /// the turn needs the running app.
+    /// A queued card's turn is untyped, so it never stops on the heavy skill
+    /// ask and never holds the queue. A typed ask that stops keeps its files
+    /// in the tray for the answer's re-send, and stops before its card shows
+    /// as running. A source check: the turn needs the running app.
     #[test]
     fn only_typed_turns_ask_and_an_ask_keeps_files_and_the_card_free() {
         let src = super::all_command_sources();
@@ -6186,8 +6340,7 @@ mod command_tests {
         };
         let asks = at("let asks = !typed.as_str().trim().is_empty();");
         let heavy = at("if coding && asks {");
-        let reason = at("if let Some(pf) = asks .then(|| {");
-        assert!(asks < heavy && heavy < reason, "{turn}");
+        assert!(asks < heavy, "{turn}");
         let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
         let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
         let began = at("card_chat::turn_began(&conversation_id);");

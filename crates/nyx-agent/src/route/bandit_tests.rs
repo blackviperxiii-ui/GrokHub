@@ -67,9 +67,20 @@ fn done(ticks: i64) -> RouteDone {
     d
 }
 
+fn log_sent(dir: &Path, call: &RouteCall<'_>, d: &live::Decision, done: &RouteDone) {
+    let model = d.send_model(call.model);
+    let effort = d.send_effort(call.effort);
+    let sent = RouteCall {
+        model: &model,
+        effort: effort.as_deref(),
+        ..*call
+    };
+    live::route_log(dir, &sent, d, done);
+}
+
 fn turn(dir: &Path, call: &RouteCall<'_>, at: u64, ticks: i64) -> live::Decision {
     let d = live::decide(dir, call, at);
-    live::route_log(dir, call, &d, &done(ticks));
+    log_sent(dir, call, &d, &done(ticks));
     d
 }
 
@@ -185,7 +196,7 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     // A cancelled turn teaches nothing.
     let call = chat(ep, "and caustics?");
     let d = live::decide(&dir, &call, 5_000);
-    live::route_log(
+    log_sent(
         &dir,
         &call,
         &d,
@@ -213,7 +224,7 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
 /// so the turn settles at the trouble quality and the similar-turn bank
 /// learns that it needed more.
 #[test]
-fn a_step_a_self_check_sent_back_marks_the_turn_as_trouble() {
+fn a_self_check_can_step_up_without_teaching_the_original_arm() {
     let dir = crate::harness::test_dir("bandit-low-check");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
@@ -233,9 +244,11 @@ fn a_step_a_self_check_sent_back_marks_the_turn_as_trouble() {
         (first.route.effort.as_deref(), step.route.effort.as_deref()),
         (Some("medium"), Some("high"))
     );
+    assert!(step.route.rule_ids.iter().any(|rule| rule == "E4"));
     turn(&dir, &chat(ep, "thanks, what about shadows?"), 2_000, 0);
-    let qs: Vec<f64> = read_log(&dir).iter().map(|l| l.q).collect();
-    assert_eq!(qs, [Q_TROUBLE]);
+    // There was real trouble, but the final result came from a different
+    // effort arm. The original medium arm must not learn that result.
+    assert!(read_log(&dir).is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -272,7 +285,7 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     save_registry(&dir, &fleet()).unwrap();
     let ep = "bandit-ep-steer";
     assert!(!in_holdout(ep));
-    let text = "how does ray tracing work?";
+    let text = "Write a Rust function for binary search carefully with edge cases and corner cases";
     let r = read(text, &AskContext::default());
     let ctx = context(r.lane(), r.kind.id(), r.d);
     // Without history the read's route stands.
@@ -304,12 +317,44 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
         pending_arm(ep, 2_000),
         Some((r.kind.id().to_string(), up.clone()))
     );
-    live::route_log(&dir, &call, &d, &done(0));
+    log_sent(&dir, &call, &d, &done(0));
     turn(&dir, &chat(ep, "thanks!"), 3_000, 0);
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
     assert!(log[0].p > 0.9 && log[0].p <= 1.0, "{}", log[0].p);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn casual_chat_and_low_difficulty_turns_never_sample_bandit() {
+    let dir = crate::harness::test_dir("bandit-no-sample-chat");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &fleet()).unwrap();
+    let ep = "bandit-ep-casual";
+    assert!(!in_holdout(ep));
+    let text = "how does ray tracing work?";
+    let r = read(text, &AskContext::default());
+    let ctx = context(r.lane(), r.kind.id(), r.d);
+    let base = live::decide(&dir, &chat("bandit-ep-casual-plain", text), 1_000).route;
+    let up = "grok-4.7@high".to_string();
+    let mut state = State::default();
+    for _ in 0..40 {
+        state.learn(&ctx, &up, 1.0);
+        state.learn(&ctx, &arm_id(&base.model, base.effort.as_deref()), 0.2);
+    }
+    write_json(&state_path(&dir), &state).unwrap();
+    let d = live::decide(&dir, &chat(ep, text), 2_000);
+    assert_eq!(d.route.model, base.model);
+    assert_eq!(d.route.effort, base.effort);
+    assert!(
+        !d.route
+            .rule_ids
+            .iter()
+            .any(|x| x == LEARNED_RULE || x == EXPLORE_RULE),
+        "{:?}",
+        d.route.rule_ids
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -423,4 +468,136 @@ fn pending_cap_evicts_oldest_instead_of_clearing_all() {
     assert_eq!(map.len(), PENDING_CAP - 1);
     assert!(!map.contains_key("k0"));
     assert!(map.contains_key("k1"));
+}
+
+#[test]
+fn comparisons_are_unserved_and_a_handoff_does_not_teach_the_initial_arm() {
+    let dir = crate::harness::test_dir("route-comparison");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &fleet()).unwrap();
+    let ep = (0..100)
+        .map(|i| format!("route-compare-{i}"))
+        .find(|key| !in_holdout(key))
+        .unwrap();
+    let call = chat(&ep, "Explain eclipse shadows without quoting this fixture.");
+    let first = live::decide(&dir, &call, 1_000);
+    let comparison = first.comparison.as_ref().expect("first chat decision");
+    assert!(comparison.cost_weighted.is_some());
+    assert!(comparison.quality_weighted.is_some());
+    assert!(!comparison.warm_local_eligible);
+    let failed = RouteDone {
+        http: 503,
+        ..RouteDone::default()
+    };
+    let record = live::route_record(&dir, &call, &first, &failed);
+    assert_eq!(
+        record.execution,
+        Some(crate::route::log::RouteExecution::Failed)
+    );
+    assert_eq!(record.comparison.as_ref(), Some(comparison));
+    assert!(!serde_json::to_string(&record)
+        .unwrap()
+        .contains("quoting this fixture"));
+    note_handoff(&ep, crate::route::ladder::turn_hash(call.text));
+    log_sent(&dir, &call, &first, &done(0));
+    turn(&dir, &chat(&ep, "What about planetary rings?"), 2_000, 0);
+    assert!(read_log(&dir).is_empty());
+}
+
+#[test]
+fn only_the_exact_served_arm_and_turn_are_used_for_learning() {
+    use crate::route::log::Chosen;
+
+    let key = "bandit-executed-arm";
+    let used = Chosen {
+        provider: "xai".into(),
+        model: "grok-4.7".into(),
+        effort: Some("med".into()),
+    };
+    let reset = || {
+        put(
+            key,
+            Pending {
+                turn: 7,
+                arm: "grok-4.7@medium".into(),
+                ..Pending::default()
+            },
+        )
+    };
+    reset();
+
+    // A stale error cannot poison the current turn or add to its cost.
+    note_call(
+        key,
+        6,
+        &used,
+        &RouteDone {
+            ok: false,
+            cancelled: true,
+            ..done(9_000_000_000)
+        },
+    );
+    note_call(key, 7, &used, &done(2_000_000_000));
+    note_call(key, 7, &used, &done(1_000_000_000));
+    let line = pending(|map| settle(&map[key], false, 8)).expect("same-arm reward");
+    assert_eq!(line.cost, 0.3);
+
+    for (model, effort, served) in [
+        ("grok-4.3", "medium", None),
+        ("grok-4.7", "high", None),
+        ("grok-4.7", "medium", Some("grok-4.7-fast")),
+    ] {
+        reset();
+        note_call(key, 7, &used, &done(0));
+        let other = Chosen {
+            model: model.into(),
+            effort: Some(effort.into()),
+            ..used.clone()
+        };
+        note_call(
+            key,
+            7,
+            &other,
+            &RouteDone {
+                served_model: served.map(str::to_string),
+                ..done(0)
+            },
+        );
+        assert!(pending(|map| settle(&map[key], false, 8)).is_none());
+    }
+
+    let wire = Chosen {
+        provider: "openrouter".into(),
+        model: "openrouter/vendor/model".into(),
+        effort: Some("low".into()),
+    };
+    assert!(matches_executed_arm(
+        "openrouter/vendor/model@low",
+        &wire,
+        Some("vendor/model")
+    ));
+    assert!(!matches_executed_arm(
+        "openrouter/vendor/model@low",
+        &wire,
+        Some("vendor/model-dated")
+    ));
+}
+
+#[test]
+fn pause_or_later_resume_discards_pending_observations() {
+    let previous = Pending {
+        generation: 4,
+        calls: 1,
+        ok: true,
+        ..Default::default()
+    };
+    assert!(settle(&previous, false, 5_000).is_some());
+    for generation in [None, Some(6)] {
+        let mut map = [("prior".to_string(), previous.clone())].into();
+        discard_stale(&mut map, generation);
+        assert!(map.is_empty());
+    }
+    let mut map = [("prior".to_string(), previous)].into();
+    discard_stale(&mut map, Some(4));
+    assert_eq!(map.len(), 1);
 }

@@ -1,8 +1,8 @@
 import { Activity } from "react";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { HF_NOTE, ModelLibrary } from "./ModelLibrary";
+import { HF_NOTE, ModelLibrary, hfNoHits } from "./ModelLibrary";
 import type { LibraryStatus, LibraryView } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -455,6 +455,123 @@ describe("ModelLibrary", () => {
     expect(within(panel).queryByRole("progressbar")).toBeNull();
     expect(within(panel).queryByRole("button", { name: "Cancel" })).toBeNull();
   });
+  it("shows one progress bar, on the row, when the lineup's active model is on the open tab", async () => {
+    const before = library();
+    api.getModelLibrary.mockResolvedValue(before);
+    const busy: LibraryStatus = {
+      job: { id: "g12", line: "Downloading Gemma 4 E4B: 1.0 of 6.9 GB", pct: 14 },
+      queued: 2,
+      message: null,
+      errors: {},
+      running: true,
+    };
+    api.downloadModels.mockResolvedValue(
+      library({
+        tabs: [
+          {
+            ...before.tabs[0],
+            rows: before.tabs[0].rows.map((row) =>
+              row.id === "g12" ? { ...row, state: "downloading" } : row,
+            ),
+          },
+          ...before.tabs.slice(1),
+        ],
+        status: busy,
+      }),
+    );
+    render(<ModelLibrary />);
+    const panel = await screen.findByRole("region", { name: "Best lineup for this PC" });
+    await userEvent.click(within(panel).getByRole("button", { name: "Download lineup" }));
+    const row = screen.getByRole("listitem", { name: "Gemma 4 E4B" });
+    expect(
+      await within(row).findByRole("progressbar", { name: "Gemma 4 E4B download progress" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    expect(screen.getAllByText("2 more after this one.")).toHaveLength(1);
+    expect(within(panel).queryByRole("progressbar")).toBeNull();
+    expect(within(panel).getByRole("button", { name: "Downloading lineup…" })).toBeDisabled();
+    expect(within(panel).queryByRole("button", { name: "Download lineup" })).toBeNull();
+  });
+
+  it("keeps progress and Cancel on the page when the active row is on another tab and there is no lineup", async () => {
+    const base = library();
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        lineup: null,
+        tabs: [
+          base.tabs[0],
+          {
+            ...base.tabs[1],
+            rows: [{ ...base.tabs[1].rows[0], state: "downloading" }],
+          },
+          ...base.tabs.slice(2),
+        ],
+        status: {
+          job: { id: "e2b-mtp", line: "Downloading Gemma 4 E2B draft model: 0.1 of 0.4 GB", pct: 25 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    api.cancelModelDownloads.mockResolvedValue(undefined);
+    render(<ModelLibrary />);
+    const queue = await screen.findByRole("region", { name: "Download queue" });
+    expect(within(queue).getByRole("progressbar", { name: "Download progress" })).toHaveAttribute(
+      "aria-valuenow",
+      "25",
+    );
+    expect(within(queue).getByText("Last one in the queue.")).toBeInTheDocument();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    await userEvent.click(within(queue).getByRole("button", { name: "Cancel" }));
+    expect(api.cancelModelDownloads).toHaveBeenCalledTimes(1);
+
+    // Opening the row's tab moves the one bar onto the row.
+    await userEvent.click(screen.getByRole("tab", { name: "Drafts (1)" }));
+    const row = screen.getByRole("listitem", { name: "Gemma 4 E2B draft model" });
+    expect(
+      within(row).getByRole("progressbar", { name: "Gemma 4 E2B draft model download progress" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "Download queue" })).toBeNull();
+  });
+
+  it("shows no bar on a downloading row that isn't the active job", async () => {
+    const base = library();
+    api.getModelLibrary.mockResolvedValue(
+      library({
+        lineup: null,
+        tabs: [
+          {
+            ...base.tabs[0],
+            rows: base.tabs[0].rows.map((row) =>
+              row.id === "g12" ? { ...row, state: "downloading" } : row,
+            ),
+          },
+          ...base.tabs.slice(1),
+        ],
+        status: {
+          job: { id: "hf-qwen3", line: "Downloading Qwen3-8B-Q4_K_M.gguf: 1.0 of 4.7 GB", pct: 21 },
+          queued: 0,
+          message: null,
+          errors: {},
+          running: true,
+        },
+      }),
+    );
+    render(<ModelLibrary />);
+    const queue = await screen.findByRole("region", { name: "Download queue" });
+    expect(
+      within(queue).getByText("Downloading Qwen3-8B-Q4_K_M.gguf: 1.0 of 4.7 GB (21%)"),
+    ).toBeInTheDocument();
+    const row = screen.getByRole("listitem", { name: "Gemma 4 E4B" });
+    expect(within(row).queryByRole("progressbar")).toBeNull();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+  });
+
   it("shows a failed download's reason on its own row, under its button", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     render(<ModelLibrary />);
@@ -840,6 +957,33 @@ describe("ModelLibrary", () => {
     await userEvent.click(within(hfBlock).getByRole("button", { name: "Search" }));
     expect(await within(hfBlock).findByText("Rate limit reached")).toBeInTheDocument();
     expect(within(hfBlock).queryByText("unsloth/Qwen3-8B-GGUF")).toBeNull();
+  });
+
+  it("searches Hugging Face only for a typed query, not mid-composition, and says when nothing matches", async () => {
+    api.getModelLibrary.mockResolvedValue(library());
+    api.searchHfGguf.mockResolvedValue([]);
+    render(<ModelLibrary />);
+    await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
+    const hfBlock = screen.getByLabelText("Search Hugging Face");
+    const input = within(hfBlock).getByRole("searchbox", { name: "Search Hugging Face for models" });
+    const search = within(hfBlock).getByRole("button", { name: "Search" });
+    expect(search).toBeDisabled();
+    await userEvent.type(input, "   {Enter}");
+    expect(search).toBeDisabled();
+    expect(api.searchHfGguf).not.toHaveBeenCalled();
+
+    await userEvent.clear(input);
+    await userEvent.type(input, "zzqx");
+    expect(search).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(api.searchHfGguf).not.toHaveBeenCalled();
+    expect(within(hfBlock).queryByText(hfNoHits("zzqx"))).toBeNull();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await within(hfBlock).findByText(hfNoHits("zzqx"))).toBeInTheDocument();
+    expect(api.searchHfGguf).toHaveBeenCalledTimes(1);
+    expect(api.searchHfGguf).toHaveBeenCalledWith("zzqx");
+    expect(within(hfBlock).queryByRole("list", { name: "Hugging Face results" })).toBeNull();
   });
 
   it("guards a row Download button against double-clicks until the call resolves", async () => {

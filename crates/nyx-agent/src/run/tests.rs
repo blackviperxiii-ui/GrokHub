@@ -6085,6 +6085,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "glob".to_string(),
             "get_command_or_subagent_output".to_string(),
             "repo_map".to_string(),
+            "code_explore".to_string(),
             "write".to_string(),
             "search_replace".to_string(),
             "run_terminal_command".to_string(),
@@ -6840,18 +6841,15 @@ fn mid_turn_interjection_queue_delivers_in_order_without_aborting_turn() {
     let hist_blob = format!("{history:?}");
     assert!(hist_blob.contains("done with both notes"), "{hist_blob}");
 
-    // Bounded queue caps at MAX_STEER_QUEUE by dropping oldest.
-    let bounded = SteerQueue::new();
-    for i in 0..(MAX_STEER_QUEUE + 3) {
-        assert!(bounded.try_push(format!("msg-{i}")));
+    // Every steer stays queued: a later line never drops an earlier one.
+    let kept = SteerQueue::new();
+    for i in 0..35 {
+        assert!(kept.try_push(format!("msg-{i}")));
     }
-    let drained = bounded.drain();
-    assert_eq!(drained.len(), MAX_STEER_QUEUE);
-    assert_eq!(drained[0], "msg-3");
-    assert_eq!(
-        drained[MAX_STEER_QUEUE - 1],
-        format!("msg-{}", MAX_STEER_QUEUE + 2)
-    );
+    let drained = kept.drain();
+    assert_eq!(drained.len(), 35);
+    assert_eq!(drained[0], "msg-0");
+    assert_eq!(drained[34], "msg-34");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9129,7 +9127,7 @@ fn with_the_stable_prompt_the_style_rides_in_the_user_turn() {
     use nyx_core::talk::{TalkStyle, VOLATILE_SAFETY_CLOSER};
     let dir = workspace("talk-stable");
     let conv = format!("talk-stable-{}", std::process::id());
-    let voice = nyx_core::personality::builtin("pirate").prompt_block();
+    let voice = nyx_core::personality::nyx().prompt_block();
     let system = format!("CABIN RULES\n\n{voice}\n\n{VOLATILE_SAFETY_CLOSER}");
     let script = scripted(vec![turn("Ahoy!", Vec::new()), turn("Fixed.", Vec::new())]);
     let mut history = Vec::new();
@@ -9326,11 +9324,11 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
             "",
             vec![call("t0", "todo_write", plan), ls("l1", "a"), ls("l2", "b")],
         ),
-        // Services done after 3 tool calls: a boundary, told.
+        // The loop checks services off after those reads. The third tool call
+        // is the gap, and packages close in that same batch, so both
+        // boundaries are told together.
         turn("", vec![mark("t1", "s"), ls("l3", "c")]),
-        // Packages done 1 call later: a boundary too soon, held.
         turn("", vec![mark("t2", "p"), ls("l4", "d")]),
-        // No boundary here, but the held one is told once the gap has passed.
         turn("", vec![ls("l5", "e"), ls("l6", "f")]),
         // The last item: the reply covers it.
         turn(
@@ -9365,10 +9363,7 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
         .collect();
     assert_eq!(
         notes,
-        [
-            "Finished check services. Now on check packages.",
-            "Finished check packages. Now on boot errors.",
-        ]
+        ["Finished check services and check packages. Now on boot errors."]
     );
     // The notes are for the person, not sent back to the model.
     assert_eq!(user_texts(&history), ["scan my computer"]);
@@ -9446,11 +9441,7 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
     ];
     // An 18+ voice only ever runs on this computer's model, never this
     // scripted online one, so the others are checked here.
-    let personalities: Vec<_> = nyx_core::personality::builtins()
-        .into_iter()
-        .filter(|p| !p.explicit)
-        .collect();
-    assert!(personalities.len() > 10);
+    let personalities = [nyx_core::personality::nyx()];
     let dir = workspace("talk-approval");
     let conv = format!("talk-approval-{}", std::process::id());
     let mut cards = Vec::new();
@@ -9650,6 +9641,9 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ("glob", r#"{"pattern":"**/*.rs","path":"crates"}"#, "crates"),
         ("repo_map", r#"{"path":"crates"}"#, "crates"),
         ("repo_map", "{}", ALL),
+        ("code_explore", r#"{"query":"alpha"}"#, "alpha"),
+        ("code_explore", r#"{"query":"alpha","path":"src"}"#, "alpha"),
+        ("code_explore", "{}", ALL),
         ("board_cards", r#"{"assigned":"Nyx"}"#, ALL),
         (
             "lsp",
@@ -9907,7 +9901,9 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         // The desktop.
         ("screenshot", "{}", ALL),
+        ("screen_controls", "{}", ALL),
         ("click", r#"{"x":10,"y":20,"text":"hello"}"#, ALL),
+        ("set_control_text", r#"{"ref":"0/0/1","text":"hi"}"#, ALL),
         ("move", r#"{"x":10,"y":20}"#, ALL),
         ("drag", r#"{"x":10,"y":20,"to_x":30,"to_y":40}"#, ALL),
         ("scroll", r#"{"x":10,"y":20,"dy":-3}"#, ALL),
@@ -10068,7 +10064,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 102);
+    assert_eq!(native.len(), 105);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -14000,3 +13996,133 @@ fn every_end_cause_has_its_own_word_and_reason() {
         EndCause::Error
     );
 }
+
+#[test]
+fn natural_hybrid_chat_sends_one_reduced_cloud_request_or_the_unmodified_ask() {
+    let doc = (0..15)
+        .map(|i| format!("Source line {i}: {}", "ordinary project notes ".repeat(8)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ask = format!("Give me the key takeaways:\n{doc}");
+    for (name, reply, reduced) in [
+        ("good", Some("[1,7,13,15]"), true),
+        ("busy", None, false),
+        ("invalid", Some("[1,2,3,4]"), false),
+    ] {
+        let dir = workspace(&format!("auto-hybrid-{name}"));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let conv = (0..)
+            .map(|i| format!("hybrid-text-{name}-{i}"))
+            .find(|id| !crate::route::guard::in_holdout(id))
+            .expect("non-holdout session");
+        crate::code_guard::set_chat_only(&conv, true);
+        let stub = crate::route::hybrid::summary::WorkerStub::install(reply);
+        let script = said(&["Here are the main points from the supplied text."]);
+        let _tool_lists = ToolListRecord::start();
+        let (out, history, _) = run_asked(&script, &dir, &conv, &ask);
+        crate::code_guard::set_chat_only(&conv, false);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(out.stop, StopReason::EndTurn, "{name}");
+        assert_eq!(stub.calls(), 1, "{name}");
+        assert_eq!(seen.len(), 1, "{name}");
+        assert_eq!(
+            ToolListRecord::lists(),
+            vec![Vec::<String>::new()],
+            "{name}"
+        );
+        let (wire, _) = crate::route::live::last_user_text(&seen[0]);
+        if reduced {
+            assert!(wire.starts_with("Give the main takeaways as bullets"));
+            assert!(wire.contains("Source line 14:"));
+            assert!(!wire.contains("Source line 13:"));
+        } else {
+            assert_eq!(wire, ask);
+        }
+        let (stored, _) = crate::route::live::last_user_text(&history);
+        assert_eq!(stored, ask, "the chat keeps the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A scripted answer oracle, not a real provider: it checks each cloud wire
+/// request for the evidence needed to solve the same case in both modes.
+#[test]
+fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
+    let source = |marker: &str, fact: &str, detail: &str| {
+        (0..16)
+            .map(|i| {
+                let evidence = match i {
+                    0 => "Trial total: 120 observations",
+                    7 => fact,
+                    12 => detail,
+                    _ => "Ordinary notes used to contextualize the report",
+                };
+                format!(
+                    "{marker} row {i}: {evidence}. {}",
+                    "The review used the same sampling plan. ".repeat(4)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let a = source(
+        "alpha",
+        "Net gain was 21 units",
+        "No change to the follow-up window",
+    );
+    let b = source(
+        "beta",
+        "Net gain was 34 units",
+        "Follow-up window was doubled",
+    );
+    let ask = format!("Compare these sources:\nSource A:\n{a}\n\nSource B:\n{b}");
+    for (mode, steps, reduced) in [
+        (
+            "hybrid",
+            vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")],
+            true,
+        ),
+        ("cloud", vec![None], false),
+        ("mid-failure", vec![Some("[1,8,13,16]"), None], false),
+    ] {
+        let dir = workspace(&format!("multi-hybrid-{mode}"));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let conv = (0..)
+            .map(|i| format!("multi-hybrid-{mode}-{i}"))
+            .find(|id| !crate::route::guard::in_holdout(id))
+            .expect("non-holdout session");
+        crate::code_guard::set_chat_only(&conv, true);
+        let expected_calls = steps.len();
+        let stub = crate::route::hybrid::summary::WorkerStub::install_steps(steps);
+        let script = said(&["Both had 120 observations, but the second reported a larger gain."]);
+        let _tool_lists = ToolListRecord::start();
+        let (out, history, _) = run_asked(&script, &dir, &conv, &ask);
+        crate::code_guard::set_chat_only(&conv, false);
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(out.stop, StopReason::EndTurn, "{mode}");
+        assert_eq!(stub.calls(), expected_calls, "{mode}");
+        assert_eq!(seen.len(), 1, "{mode}");
+        assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()]);
+        let (wire, _) = crate::route::live::last_user_text(&seen[0]);
+        for fact in [
+            "120 observations",
+            "21 units",
+            "34 units",
+            "window was doubled",
+        ] {
+            assert!(wire.contains(fact), "missing comparison evidence: {mode}");
+        }
+        if reduced {
+            assert!(wire.starts_with("Compare the main points across these sources."));
+            assert!(wire.find("Source A:").unwrap() < wire.find("Source B:").unwrap());
+            assert!(wire.len() * 5 <= ask.len() * 3);
+        } else {
+            assert_eq!(wire, ask, "no partial packet");
+        }
+        let (stored, _) = crate::route::live::last_user_text(&history);
+        assert_eq!(stored, ask);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod hybrid_eval;

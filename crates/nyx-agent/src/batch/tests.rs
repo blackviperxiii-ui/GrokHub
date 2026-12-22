@@ -342,7 +342,8 @@ fn the_same_ask_picks_its_batch_back_up_and_a_left_behind_one_is_cancelled() {
             ],
             cooldown: BTreeMap::new(),
         },
-    );
+    )
+    .unwrap();
     let fake = Fake::answering(vec![settled(1)], "resumed");
     *fake.added.borrow_mut() = format!("loadout-{key}");
     // A wide wait, so the minute-old job is still in its window.
@@ -728,5 +729,20 @@ fn a_left_behind_batch_whose_cancel_fails_is_tried_again_for_a_week() {
     ));
     assert_eq!(later.called("cancel batch_old"), 1);
     assert!(load(&dir).jobs.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_jobs_json_is_preserved_and_run_falls_back() {
+    let dir = tmp("corrupt-store");
+    let path = store_path(&dir);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bad = "{not valid json";
+    fs::write(&path, bad).unwrap();
+    let fake = Fake::answering(vec![settled(1)], "ok");
+    let out = go(&fake, &dir, &ask("dream"), &|| 100);
+    assert!(matches!(out, Deferred::Fallback(_)));
+    assert_eq!(fake.called("create"), 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     let _ = fs::remove_dir_all(&dir);
 }

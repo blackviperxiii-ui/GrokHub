@@ -26,6 +26,12 @@ import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 
 export const TOOL_SEARCH_THRESHOLD = 6;
 
+export const CONNECTOR_FILTER_THRESHOLD = 6;
+
+export const NO_MATCHING_CONNECTORS = "No matching connectors.";
+
+export type ConnectorListFilter = "all" | "attention" | "off";
+
 export const DISCONNECT_DETAIL =
   "Its entry leaves your connections, and its sign-in and saved token are deleted.";
 
@@ -43,6 +49,47 @@ export const PAGE_TITLE = "Connectors";
 
 /** The error a revoked or expired sign-in leaves on a row. */
 const SIGN_IN_AGAIN = /sign in again/i;
+
+export function isStaleSignIn(row: ConnectorRow): boolean {
+  return row.account !== "" && SIGN_IN_AGAIN.test(row.error);
+}
+
+export function connectorNeedsAttention(row: ConnectorRow): boolean {
+  return row.status === "error" || row.needsSignIn || isStaleSignIn(row);
+}
+
+export function connectorIsOff(row: ConnectorRow): boolean {
+  return row.status === "disabled" || !row.enabled;
+}
+
+export function connectorMatchesQuery(row: ConnectorRow, needle: string): boolean {
+  if (!needle) return true;
+  const q = needle.toLowerCase();
+  return [row.name, row.detail, row.account].some((field) => field.toLowerCase().includes(q));
+}
+
+export function filterConnectorRows(
+  rows: ConnectorRow[],
+  query: string,
+  status: ConnectorListFilter,
+): ConnectorRow[] {
+  const needle = query.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (!connectorMatchesQuery(row, needle)) return false;
+    switch (status) {
+      case "all":
+        return true;
+      case "attention":
+        return connectorNeedsAttention(row);
+      case "off":
+        return connectorIsOff(row);
+      default: {
+        const _exhaustive: never = status;
+        return _exhaustive;
+      }
+    }
+  });
+}
 
 export function statusLine(row: ConnectorRow): string {
   switch (row.status) {
@@ -149,6 +196,8 @@ export function Connectors({
   const [busy, setBusy] = useState<string | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [listFilter, setListFilter] = useState<ConnectorListFilter>("all");
 
   function reload() {
     clear();
@@ -225,6 +274,10 @@ export function Connectors({
     }
   }
 
+  const showFilter = rows !== null && rows.length >= CONNECTOR_FILTER_THRESHOLD;
+  const shownRows =
+    rows === null ? [] : showFilter ? filterConnectorRows(rows, query, listFilter) : rows;
+
   async function connectGithub(name: string, token: string) {
     setBusy(name);
     setAsking(null);
@@ -271,7 +324,11 @@ export function Connectors({
       </p>
       {adding && !remote && (
         <ConnectorAdd
-          onChanged={(changed) => setRows(changed.rows)}
+          installed={rows}
+          onChanged={(changed) => {
+            setRows(changed.rows);
+            ok(changed.status);
+          }}
           onClose={() => setAdding(false)}
         />
       )}
@@ -283,11 +340,63 @@ export function Connectors({
         </button>
       )}
       {rows?.length === 0 && <p className="empty">{remote ? REMOTE_EMPTY : CONNECTORS_EMPTY}</p>}
+      {showFilter && (
+        <div className="connectors-filter">
+          <input
+            type="search"
+            aria-label="Search installed connectors"
+            placeholder="Search name, detail, or account"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <div className="connectors-filter-pills" role="group" aria-label="Filter connectors">
+            <button
+              type="button"
+              aria-pressed={listFilter === "all"}
+              className={listFilter === "all" ? undefined : "quiet"}
+              onClick={() => setListFilter("all")}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              aria-pressed={listFilter === "attention"}
+              className={listFilter === "attention" ? undefined : "quiet"}
+              onClick={() => setListFilter("attention")}
+            >
+              Needs attention
+            </button>
+            <button
+              type="button"
+              aria-pressed={listFilter === "off"}
+              className={listFilter === "off" ? undefined : "quiet"}
+              onClick={() => setListFilter("off")}
+            >
+              Off
+            </button>
+          </div>
+        </div>
+      )}
+      {showFilter && shownRows.length === 0 && (
+        <div className="connectors-filter-empty">
+          <p className="empty">{NO_MATCHING_CONNECTORS}</p>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setQuery("");
+              setListFilter("all");
+            }}
+          >
+            Clear
+          </button>
+        </div>
+      )}
       <ul className="rows">
-        {rows?.map((row) => {
+        {shownRows.map((row) => {
           // A sign-in the server threw away (revoked grant) still reads as
           // signed in until the next check; the error says to sign in again.
-          const staleSignIn = row.account !== "" && SIGN_IN_AGAIN.test(row.error);
+          const staleSignIn = isStaleSignIn(row);
           const wantsSignIn = row.needsSignIn || staleSignIn;
           const wantsToken = row.tokenSignIn && (row.needsSignIn || row.status === "error");
           return (

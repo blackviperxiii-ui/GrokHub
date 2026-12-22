@@ -2347,8 +2347,17 @@ pub fn public_http_url(url: &str) -> bool {
     else {
         return false;
     };
+    if rest
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let hostport = authority;
     let host = if let Some(v6) = hostport.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
@@ -5674,6 +5683,33 @@ https://xstack.grok.me/post ZEPHYRTAIL"
                 at,
             ),
             "Factorio",
+        ));
+        rows.push((
+            "forecast_card",
+            crate::pulse_weather::forecast_card(
+                &crate::pulse_weather::Forecast {
+                    current: 61.4,
+                    high: 68.2,
+                    low: 49.6,
+                    weather_code: 61,
+                    precip_pct: 40,
+                    wind: 12.4,
+                    gusts: 22.1,
+                    uv: 3.4,
+                    sunrise: "2026-12-20T07:12".into(),
+                    sunset: "2026-12-20T17:28".into(),
+                },
+                &crate::pulse_weather::Place {
+                    label: "River City, Texas".into(),
+                    lat: 30.27,
+                    lon: -97.74,
+                    country_code: "US".into(),
+                },
+                crate::pulse_weather::Units::Fahrenheit,
+                "2026-12-20",
+                at,
+            ),
+            "River City, Texas",
         ));
         rows
     }

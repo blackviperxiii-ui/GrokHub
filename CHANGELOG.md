@@ -2,6 +2,107 @@
 
 ## Unreleased
 
+## 3.15.0 — 2026-12-21
+
+- Agent plan card stays on the Chat rail until Mark done, checks steps off one at a time, and opens a task detail window with Comment.
+- Auto Router: record unsent cost- and quality-weighted alternatives for eligible chat turns, distinguish operational status from verification, and do not teach the first model from a reply that switched models.
+- Auto Router: lock grok-4.20-multi-agent to explicit user picks and tool-free deep multi-angle research, tighten casual research and attention gates, stabilize everyday chat with session hysteresis and deterministic non-bandit routing, and skip retired gone_since models.
+- Chat: Auto can use an idle local model to pick excerpts for ordinary pasted-text summaries, key takeaways, and TL;DRs. No special prefix is needed. The existing online route writes the answer without tools or extra cloud calls; unavailable or invalid local work leaves the original request intact.
+- Library: Battle.net games show real cover art, and Steam covers fall back when the tall portrait is missing.
+- Channels: Copy buttons for the Telegram pairing link and a new webhook secret, plus Refresh and QR polling so pending pairings show without leaving the page.
+- Implicit chat feedback: style/content/agency corrections, re-asks, accept cues, plus stop/regenerate/copy signals with regenerate direction chips; post-turn lessons stage into tunable via ChangeLedger.
+- Chat's shell runs git commands (clone, checkout, commit, push, reset, worktree and gh) instead of refusing them and pointing at Code.
+- Chat's right sidebar stays visible after a monitor or DPI move, and recovers if a transient resize collapses the rail.
+- Auto can use a signed-in ChatGPT plan and direct OpenAI/Google models, keeps plan tokens at $0, and leaves those models out of sensitive or revoked turns.
+- Settings → AI models can sign in with ChatGPT so chats use the user's own plan, with tokens kept in the keyring.
+- Nyx Agent knows Claude Opus 5.6 and Sonnet 5.6 (prices, 1M context, 128K output) and routes them through Auto. Their thinking stays on, so a no-reasoning turn goes as Low effort with more room, a thinking summary that arrives whole still shows, and no strict JSON schema is sent to them.
+- Code: deferred `code_explore` looks up a symbol in the local code graph and returns definition, callers, callees, and impact.
+- Code graph: persist a local SQLite symbol graph with typed edges and incremental sync.
+- Code graph: truncate explore output on UTF-8 boundaries, persist imports across sync, and resolve generic calls, exact import paths, and aliased imports.
+- Episode step lines show outcome, whether the screen changed, and the observation id. Chat compaction drops screenshots older than the last two and keeps each dropped shot's hash and window line.
+- Chat can switch or start another chat while a reply runs, and send in the open chat while another chat keeps streaming.
+- Connectors: after you add a browser sign-in connector from the Add sheet, a Sign in button shows on its catalog card until it is signed in, so you can finish setup without leaving the sheet.
+- Connectors: with six or more installed, search by name, detail, or account and filter All, Needs attention, or Off.
+- **Frontend reliability and safety**: guarded async event-listener cleanup and rejection handling across shell views, fixed modal/dock/chat/code/workboard/pulse/settings race conditions, blocked unsafe URLs in Library, and hardened `TodoPlan` linting.
+- **Backend storage, IPC, and security**: hardened backup paths, keyring/exit handling, Imagine symlink checks, board/scheduler/store atomicity, OTBR argument validation, hub pairing rollback, wake-word locking, updater/mods staging, and remote slot/SSE handling.
+- **Core, agent, code, hub, desktop, and tooling**: tightened URL/SPDX/email/SQL parsers, cross-origin connection token guards, intermediate symlink containment, git/PowerShell scope checks, UTF-8 boundary slicing, poisoned LSP lock recovery, private temp files, broker UID and lock fail-closed checks, and packaging/install script safety.
+- **Follow-up**: Windows `window_print` no longer shadows `windows()`, a fresh repo with no git index can still mark the working tree, Devices sharing busy clears after a Fleet refresh, dismissing a finished first-run note no longer pauses a later model download, and Defaults keeps a pending work-folder save when another default changes.
+- Keep the MCP forty-tool test on the nine native desktop tools, including screen_controls and set_control_text.
+- Added debounced post-session dialogue reflection (`dialogue_reflect`) with ChangeLedger-backed Dialogue Playbook staging, promotion, 15-rule cap, contradiction/reaction retirement, and safety guards.
+- A reply draft that a repair retry drops no longer flashes and vanishes: it folds into a collapsed Thought row where it streamed, hidden when Show thinking is off, and stays there after reload.
+- Thoughts that streamed before a mid-turn save now reload in the order they streamed, above the tool calls that came after them.
+- Claude Plan chats keep their thoughts and tool cards when you switch chats or reopen one.
+- Agent plan: the run loop checks each step off after that step's tools finish, so the card crosses steps out live.
+- VerifyGate grades each requirement and accepts a pass only when every met line cites eligible evidence from this episode.
+- Findings Run selected and Do all send the chosen fix prompts as the next chat turn.
+- Findings cards let you select several fixes and run them together.
+- Fixed mid-turn thought ordering on reopened chats when tool batches flush to disk before the reply finishes, and resolved all 11 failing `nyx-shell` unit tests across agent, command, history, local AI picker, and workflow suites.
+- Routing evaluation: fixed and flagship control runs now send and price their selected model at the transport instead of relying on the routing seed.
+- A background helper that finishes while its chat is idle starts the parent again so the result is read, unless you stopped the chat. Consecutive wakes stop after three until you send a message.
+- Chat: a tool-free “Hybrid summary:” of pasted text can use an already-warm on-device model to select literal excerpts for the normal online summary. If the worker is unavailable, busy, or unhelpful, the original request goes through unchanged.
+- Chat shows a finished Imagine picture or video in the stream while Used N tools stays collapsed.
+- The Learned page now offers Try again if it can’t load activity, without making you leave Settings.
+- Learned: pausing activity learning stops adaptive chat routing from learning or exploring, including replies that were pending when learning was paused. Settings now makes clear which activity data it clears and which personal settings it leaves alone.
+- Library: failed Artifacts, Creations, and Games loads show cleaned error text and a Try again button.
+- Local model speed and recommendations now use benchmarks verified for the running managed engine and backend. Unknown or changed engines show estimates rather than another build’s measurements.
+- Local AI: an unsaved first-load benchmark cannot choose a different model or backend.
+- Model Library and installation offers use the same verified-engine benchmark scope as Local AI.
+- Local AI: a confirmed allocation failure while the managed chat child loads on its first request now retires that trial and requests a safe restart. Unrelated server errors and embedding failures do not retire the chat profile.
+- Local AI: CPU-only vision also keeps its visual projector off the GPU in managed mode. Plans with tensor splitting or specialized ROCm load settings take the single-model launch rather than losing those settings at the preset boundary.
+- Local AI: file prewarming now yields to a foreground load, quiet hours, disabling Local AI, and throttled or unloaded power states. A cancellation racing with startup is retained.
+- Local AI: a file warm-up stops rather than continuing blind if the free-memory probe disappears mid-read.
+- Local AI: cancellation also invalidates an in-progress model discovery scan before it can start prewarming.
+- Local AI now passes tuned microbatch and thread settings to managed chat children, ignores timing from fallback or mismatched launches, and measures its baseline before trying another configuration.
+- Tuning compares similar prefill and decode workloads instead of rewarding a setting merely because it happened to get easier requests.
+- For long-context requests that already need a new local process, Nyx can pick a proven faster prefill profile without restarting a warm model.
+- An explicitly failed chat allocation now stops retries of that tuning trial without counting an unrelated engine error or embedding failure.
+- Local tuning saves history atomically and only retries a failed tuning profile after its rollback was actually recorded.
+- Personal now explains what each memory file is for and what reviewing chats, restoring a copy, or moving Pulse history will do.
+- Memory: Restore asks before it drops unsaved edits on a file tab, and its status now says it brings back the copy from before the last change.
+- Memory: a Personal card edit no longer saves on Enter mid IME composition, and other cards' Edit buttons stay off while an edit has unsaved changes.
+- Complete Claude and Grok input metadata, add current OpenAI model profiles and search priors, and mark the small Gemma variant consistently in the local catalog.
+- Download models: one progress bar and Cancel during any download, on the active row, the lineup card, or a queue card when neither shows it; Hugging Face search waits for a typed name and says when nothing matches.
+- Chat: Auto can process two or three pasted sources or Markdown sections locally, one at a time, then use the normal online model to compare, synthesize, or summarize their main points. If any local step fails, the complete original request is used instead.
+- Agent instructions no longer cap how many pull requests may be open.
+- Clean UI installs work on Node 22 again. A targeted Vite plugin peer override keeps the pinned React compiler and leaves other peer checks enabled.
+- Phone and chat apps: a failed load now says so with Try again instead of hiding the section, Disconnect and webhook Remove ask first, and the status line sits right under the intro.
+- Show recent style cues, Playbook rules, SOUL.md changes, Personal updates, and anticipation in a local Growth timeline with source-backed controls.
+- Desktop clicks, drags, scrolls, typing, and keys refuse when the live screen no longer matches the screenshot they bind to. Each screenshot now carries an observation_id.
+- Local catalog: replace the heretic/abliterated Qwen3-Coder 30B, Devstral Small 2 24B and Ministral 3 14B Reasoning rows with official publisher GGUFs; dedicated uncensored models stay for refusal routing.
+- Chat: an OpenRouter privacy refusal or repeated `:free` limit leaves that pool and hands the turn to another cloud model or this computer, instead of burning the retry cap on the same `:free` models.
+- Personal and Learned stay in sync when you update a card. Corrections survive later reflection, paused or forgotten facts stay out of Chat, and the Memory Map no longer shows stale or locked details.
+- Personal: rolling slot summaries from dialogue reflection, with pin/edit protection; guarded SOUL.md evolution via ChangeLedger with one-click Rollback.
+- Chat anticipation: open loops, habit cadence, and workflow pairs surface as at most two chips; recurring asks graduate to Routine tiles; Pulse × dismiss stays rating-neutral.
+- Project chat: Test and Review cards can send a one-click fix, and Test and Ship cards can re-run in place.
+- Pulse mixes Today and each run across areas, keeps extra high-signal stories from the same area further down, searches more than one area, decays idle Memory interests, and adds card Less / Mute with Undo.
+- Pulse Feed checks more often: every 30 minutes after you open Pulse or love or discuss a post, every hour otherwise, and every four hours after three quiet days. The daily summary-call budget is 48 so that pace does not run out.
+- Pulse: muted topics stay out of feed ranking and matching searches even when past activity would boost them. Explicit likes and dislikes carry more weight than passive looks, repeatedly reopening one card is not treated as repeated interest, and a post you may never have seen no longer counts as a dislike.
+- Pulse: early-morning daily forecast from Open-Meteo and US weather alerts from the National Weather Service, with Settings → Pulse → Weather for place and °F/°C.
+- Resumed desktop and browser work lists actions that may or may not have run, takes a fresh look, and does not repeat them. Intentional repeats in a live run still go through.
+- Chat turns no longer show an Evidence receipt strip.
+- Router: sensitive turns now use rule-based classification without adding text embeddings to local routing memory.
+- Auto Router: do not train a model or effort on results from another arm in the same turn, or take late results from a different turn.
+- Auto Router: treat consecutive identical submitted messages as separate turns, while retries and request rewrites stay on their original turn.
+- Library: save image and video artifacts to Creations from the Artifacts tab.
+- Library: Creations you save or Make stay put. Only living wall covers rotate in the 20-cover wall, and each Creation has a Remove button on the desktop.
+- Desktop: `screen_controls` lists focused-window controls with refs, and click or `set_control_text` can act on a ref until the snapshot or its observation goes stale.
+- Replace the personality preset switcher with the single Nyx overview, direct links to SOUL.md and Growth, and the existing Adults-only and Heat controls. Remove redundant wake-voice selectors and the top-bar personality pill.
+- Nyx is the only personality: the 23 other presets (Viper and the explicit voice included, with their outfits) are gone, chats never hand off to a guest voice mid-chat, and any personality a profile, synced device or wake phrase still names speaks as Nyx and saves as empty. Custom preset files stay on disk, unread. Adults-only and the Heat dial still work on Nyx.
+- Auto Setup's Talk answer (friendly, direct, playful) now sets Nyx's Tone line in `SOUL.md` instead of switching presets, and a Tone line you wrote yourself stays yours.
+- VerifyGate and the careful/critical judge see a used skill's `## Verification` section as "How to check", capped at 800 characters.
+- Skills: Store and Library pack cards list what's included, and Store Remove asks once before uninstalling.
+- Skills search offers a jump to matching Store results, and Skills Library hides Use for skills that are off or blocked.
+- Local catalog: replace two redundant small chat rows with official Qwen2.5-Coder 7B and Ministral 3 8B Reasoning GGUFs, keeping Gemma 4 E2B and E4B for low-RAM chat and refusal routing.
+- While a reply runs, each chat can Steer the next line into that reply or Queue it. The choice and the queued tasks stay after a reload, and starting a queued task writes a handoff record.
+- A queued task starts with the finished task's id, goal, status, result, files and todos. That record and the rest of the queue stay after a reload.
+- Chat and Code start model thoughts collapsed as muted internal text, never a chat bubble. Expand still opens one thought. Activity density Hide all hides thought rows with the tool rows.
+- Unread steers and held follow-ups stay with their chat, persist across a reload, and run as the next turn instead of being dropped.
+- Chat waits for settings before drawing Hangout thoughts, so a live thought no longer flashes and then vanishes. When Show thinking is on, the muted collapsed Thought row stays after the turn and after reload.
+- Optional vision helper (`vision_helper.toml`, off by default): a blind local actor gets a short picture description instead of the unread-picture note, and online describes follow the same egress and offline rules as other picture reads.
+
+- Shell (Tauri): `nyx-agent-v3.15.0-linux-amd64.deb`, `nyx-agent-v3.15.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.15.0.exe` and `nyx-agent-v3.15.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.15.0`.
+
 ## 3.14.0 — 2026-12-19
 
 - Marketplace → Plugins loads the saved or featured plugin catalog by itself when it opens, with Try again if it can't. A plugin with a newer version gets one Update button that brings it back untrusted and off, and Remove now asks first. The catalog link box moved under Other catalogs.

@@ -1198,6 +1198,149 @@ fn skill_body(text: &str) -> String {
         .to_string()
 }
 
+/// How much of a skill's `## Verification` section VerifyGate and the judge see.
+pub const VERIFICATION_CAP: usize = 800;
+
+/// The body of a skill's `## Verification` section, or `None` when the heading
+/// is missing, sits only inside a fenced block, or the section is empty.
+/// The next `## ` heading ends the section. The text is capped at
+/// [`VERIFICATION_CAP`] characters.
+pub fn verification_section(body: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut fence_mark = "";
+    let mut collecting = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some(mark) = fence_open(trimmed) {
+            if in_fence && mark == fence_mark {
+                in_fence = false;
+                fence_mark = "";
+            } else if !in_fence {
+                in_fence = true;
+                fence_mark = mark;
+            }
+            if collecting {
+                lines.push(line);
+            }
+            continue;
+        }
+        if !in_fence && is_h2(trimmed) {
+            if collecting {
+                break;
+            }
+            if is_verification_heading(trimmed) {
+                collecting = true;
+            }
+            continue;
+        }
+        if collecting {
+            lines.push(line);
+        }
+    }
+    let text = lines.join("\n");
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(clip_chars(text, VERIFICATION_CAP))
+}
+
+fn fence_open(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+fn is_h2(trimmed: &str) -> bool {
+    trimmed.starts_with("## ") && !trimmed.starts_with("### ")
+}
+
+fn is_verification_heading(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("## ")
+        .is_some_and(|rest| rest.trim() == "Verification")
+}
+
+/// The skill name in a `skill` tool's arguments, if any.
+pub fn skill_name_from_args(arguments: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(arguments).ok()?;
+    let raw = val
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| val.get("skill").and_then(Value::as_str))?;
+    let name = raw.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `## Verification` text from the named skills, capped at [`VERIFICATION_CAP`].
+/// Skills with no such section are skipped. `None` when none of them have one.
+pub fn how_to_check(workspace: &Path, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let home = nyx_core::user_home();
+    let plugin_dirs = crate::plugins::skill_dirs(workspace);
+    let skills = discover(workspace, home.as_deref(), &plugin_dirs);
+    let mut parts = Vec::new();
+    for name in names {
+        let want = normalize_name(name);
+        let Some(skill) = skills.iter().find(|skill| {
+            skill.name == want || skill.name == *name || normalize_name(&skill.name) == want
+        }) else {
+            continue;
+        };
+        let Some(markdown) = skill_markdown(skill) else {
+            continue;
+        };
+        if let Some(section) = verification_section(&skill_body(&markdown)) {
+            parts.push(section);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(clip_chars(&parts.join("\n\n"), VERIFICATION_CAP))
+}
+
+/// Skill names used by `skill` tool calls in `history`, in first-seen order.
+pub fn used_skills_in_history(history: &[crate::client::InputItem]) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in history {
+        let crate::client::InputItem::FunctionCall {
+            name, arguments, ..
+        } = item
+        else {
+            continue;
+        };
+        if name != "skill" {
+            continue;
+        }
+        let Some(skill) = skill_name_from_args(arguments) else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == &skill) {
+            names.push(skill);
+        }
+    }
+    names
+}
+
+fn skill_markdown(skill: &Skill) -> Option<String> {
+    if skill.source == SkillSource::Builtin {
+        if regular_file(&skill.path) {
+            return fs::read_to_string(&skill.path).ok();
+        }
+        return builtin_text(&skill.name);
+    }
+    fs::read_to_string(&skill.path).ok()
+}
+
 fn parse_fields(yaml: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut list_key: Option<String> = None;
@@ -2375,6 +2518,88 @@ mod tests {
         );
 
         crate::code_guard::set_chat_only(chat_session, false);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verification_section_present() {
+        let body = "Do the thing.\n\n## Verification\nConfirm the toggle is on.\nCheck the window title.\n";
+        assert_eq!(
+            verification_section(body).as_deref(),
+            Some("Confirm the toggle is on.\nCheck the window title.")
+        );
+    }
+
+    #[test]
+    fn verification_section_absent() {
+        assert_eq!(
+            verification_section("Do the thing.\n\n## Notes\nHi.\n"),
+            None
+        );
+        assert_eq!(verification_section("## Verification\n\n"), None);
+        assert_eq!(verification_section(""), None);
+    }
+
+    #[test]
+    fn verification_section_last_section() {
+        let body = "## Setup\nOpen Settings.\n\n## Verification\nThe Wi-Fi toggle is On.\n";
+        assert_eq!(
+            verification_section(body).as_deref(),
+            Some("The Wi-Fi toggle is On.")
+        );
+    }
+
+    #[test]
+    fn verification_section_fenced() {
+        let body = "\
+Do this.\n\
+```\n\
+## Verification\n\
+this is sample code, not a section\n\
+```\n\
+\n\
+## Verification\n\
+Look for the green badge.\n\
+\n\
+## After\n\
+Ignore me.\n";
+        assert_eq!(
+            verification_section(body).as_deref(),
+            Some("Look for the green badge.")
+        );
+        let only_fence = "```\n## Verification\nfake\n```\n";
+        assert_eq!(verification_section(only_fence), None);
+    }
+
+    #[test]
+    fn verification_section_caps_at_800_chars() {
+        let long = "x".repeat(900);
+        let body = format!("## Verification\n{long}\n");
+        let got = verification_section(&body).unwrap();
+        assert_eq!(got.chars().count(), VERIFICATION_CAP);
+        assert_eq!(got, "x".repeat(VERIFICATION_CAP));
+    }
+
+    #[test]
+    fn how_to_check_reads_a_project_skill() {
+        let root = scratch("verify");
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        skill_md(
+            &repo.join(".grok/skills/wifi-check"),
+            "---\nname: wifi-check\ndescription: toggle wifi\n---\nTurn it on.\n\n## Verification\nThe Wi-Fi toggle is On.\n",
+        );
+        skill_md(
+            &repo.join(".grok/skills/plain"),
+            "---\nname: plain\ndescription: no check\n---\nJust do it.\n",
+        );
+        invalidate_discover_cache();
+        assert_eq!(
+            how_to_check(&repo, &["wifi-check".into()]).as_deref(),
+            Some("The Wi-Fi toggle is On.")
+        );
+        assert_eq!(how_to_check(&repo, &["plain".into()]), None);
+        assert_eq!(how_to_check(&repo, &[]), None);
         let _ = fs::remove_dir_all(&root);
     }
 }

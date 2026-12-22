@@ -458,3 +458,10 @@ fn a_webcam_frame_over_four_mib_is_refused_not_cut() {
     assert_eq!(cache_snapshot(&c, &agent(), &printer), None);
     assert!(!crate::pulse_feed::images_dir(&c).exists());
 }
+
+#[test]
+fn on_lan_accepts_bracketed_ipv6_lan_hosts() {
+    assert!(on_lan("[::1]:7125"));
+    assert!(on_lan("127.0.0.1:7125"));
+    assert!(!on_lan("[2001:db8::1]:7125"));
+}

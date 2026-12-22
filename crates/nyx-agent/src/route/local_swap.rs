@@ -1081,6 +1081,11 @@ fn vision_mb(m: &LocalModel) -> u64 {
 /// aren't tried. A picture loads now, past the cooldown and the wait for a
 /// quiet chat, like an ask; the pick comes back once the chat is quiet.
 pub fn vision_plan(n: &Now<'_>, seeing: &[&'static str]) -> Option<Plan> {
+    // The optional vision helper describes the picture for a blind actor, so
+    // a picture does not load a seeing model while the helper is on.
+    if super::local_vision::helper_enabled() {
+        return None;
+    }
     vision_plan_with(n, seeing, coding_only())
 }
 

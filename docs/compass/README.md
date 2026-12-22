@@ -24,6 +24,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [learn](learn.md) | `crates/nyx-core/src/learn/`: the learning engine's signal stream, beliefs, confidence ladder and files |
 | [ask-offers](ask-offers.md) | Repeated local asks → one Automate / Skill offer (intent × hour) |
 | [pulse-auto](pulse-auto.md) | Pulse runs itself: the interests box and the sources behind it update on their own, plus the free starter list |
+| [pulse-weather](pulse-weather.md) | Pulse Weather: early-AM Open-Meteo forecast and US NWS alerts |
 | [print-alerts](print-alerts.md) | Command Centre card 60: LAN 3D printer finish/fail Pulse alerts |
 | [home-assistant](home-assistant.md) | Order 973: first-class Home Assistant list/read/control with consent |
 | [home-lan](home-lan.md) | Order 0.143: read-only Matter/Thread mDNS scan and Thread doctor |

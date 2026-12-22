@@ -194,7 +194,10 @@ export function useChipRow({
   busy?: boolean;
   active?: boolean;
 }) {
-  const [chips, setChips] = useState<QuickChip[]>([]);
+  const [chipsState, setChipsState] = useState<{ chat: string | undefined; rows: QuickChip[] }>({
+    chat: conversationId,
+    rows: [],
+  });
   const [nonce, setNonce] = useState(0);
   const wanted = active && !busy;
   useEffect(() => {
@@ -203,10 +206,10 @@ export function useChipRow({
     const ask = () =>
       quickChips(surface, conversationId, draft, mode).then(
         (row) => {
-          if (live) setChips(row);
+          if (live) setChipsState({ chat: conversationId, rows: row });
         },
         () => {
-          if (live) setChips([]);
+          if (live) setChipsState({ chat: conversationId, rows: [] });
         },
       );
     const timer = setTimeout(() => void ask(), draft ? DRAFT_SETTLE_MS : 0);
@@ -234,7 +237,7 @@ export function useChipRow({
   }, []);
 
   function picked(chip: QuickChip) {
-    setChips([]);
+    setChipsState({ chat: conversationId, rows: [] });
     void chipOutcome(surface, chip.id, true).then(
       () => setNonce((n) => n + 1),
       () => setNonce((n) => n + 1),
@@ -242,7 +245,10 @@ export function useChipRow({
   }
 
   function hide(chip: QuickChip) {
-    setChips((now) => now.filter((c) => c.id !== chip.id));
+    setChipsState((now) => ({
+      chat: conversationId,
+      rows: now.chat === conversationId ? now.rows.filter((c) => c.id !== chip.id) : [],
+    }));
     void chipOutcome(surface, chip.id, false).then(
       () => setNonce((n) => n + 1),
       () => setNonce((n) => n + 1),
@@ -251,5 +257,6 @@ export function useChipRow({
 
   // While a reply runs the strip stays, its chips off (QuickChips `busy`), so
   // the layout does not drop on Send and jump back when the reply ends.
-  return { chips: active ? chips : [], picked, hide };
+  const chips = active && chipsState.chat === conversationId ? chipsState.rows : [];
+  return { chips, picked, hide };
 }

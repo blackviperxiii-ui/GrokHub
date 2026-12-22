@@ -32,7 +32,13 @@ vi.mock("./external", async (importOriginal) => ({
   ...ext,
 }));
 
-import { Connectors, PAGE_TITLE, TOOL_SEARCH_THRESHOLD } from "./Connectors";
+import {
+  CONNECTOR_FILTER_THRESHOLD,
+  Connectors,
+  NO_MATCHING_CONNECTORS,
+  PAGE_TITLE,
+  TOOL_SEARCH_THRESHOLD,
+} from "./Connectors";
 import { GITHUB_TOKEN_URL } from "./features/connectors/GithubTokenSignIn";
 
 function row(over: Partial<ConnectorRow>): ConnectorRow {
@@ -602,5 +608,125 @@ describe("Connectors", () => {
     await userEvent.keyboard(" ");
     expect(api.setConnectorToolEnabled).toHaveBeenCalledWith("box", "search", false);
     expect(within(box).getByRole("switch", { name: "box search on" })).not.toBeChecked();
+  });
+
+  it("shows status feedback from ConnectorAdd on the parent page after closing the sheet", async () => {
+    api.listConnectors.mockResolvedValue([]);
+    api.connectorCatalog.mockResolvedValue({
+      rows: [
+        {
+          id: "deepwiki",
+          name: "DeepWiki",
+          publisher: "Devin",
+          category: "Docs",
+          description: "Repo wiki",
+          auth: "none",
+          keyHint: "",
+          target: "npx deepwiki",
+          installed: false,
+          source: "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+          permissions: "Reads public repos.",
+          tools: [],
+        },
+      ],
+      note: null,
+    });
+    api.addCatalogConnector.mockResolvedValue({
+      status: "Added DeepWiki",
+      rows: [row({ name: "deepwiki", status: "not checked" })],
+    });
+
+    render(<Connectors />);
+    await screen.findByText("Add…");
+    await userEvent.click(screen.getByRole("button", { name: "Add…" }));
+    const item = await screen.findByRole("listitem", { name: "DeepWiki" });
+    await userEvent.click(within(item).getByRole("button", { name: "Add" }));
+    const picker = await screen.findByRole("dialog", { name: "Pick tools for DeepWiki" });
+    await userEvent.click(within(picker).getByRole("button", { name: "Add with selected tools" }));
+    await screen.findByRole("listitem", { name: "deepwiki" });
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Added DeepWiki");
+  });
+
+  function sixInstalled(): ConnectorRow[] {
+    return [
+      row({ name: "github", detail: "https://mcp.example.com/gh", account: "octocat" }),
+      row({ name: "notion", detail: "https://mcp.notion.com/mcp", needsSignIn: true }),
+      row({ name: "linear", status: "error", error: "timeout" }),
+      row({
+        name: "slack",
+        status: "error",
+        error: "slack: sign in again (OAuth grant revoked).",
+        account: "Signed in to slack",
+      }),
+      row({ name: "box", status: "disabled", enabled: false, detail: "node box.mjs" }),
+      row({ name: "memory", detail: "npx memory-server" }),
+    ];
+  }
+
+  function filterPills() {
+    return screen.getByRole("group", { name: "Filter connectors" });
+  }
+
+  it("hides the installed search and status pills until six connectors are listed", async () => {
+    api.listConnectors.mockResolvedValue(sixInstalled().slice(0, CONNECTOR_FILTER_THRESHOLD - 1));
+    render(<Connectors />);
+    expect(await screen.findByRole("listitem", { name: "github" })).toBeInTheDocument();
+    expect(screen.queryByRole("searchbox", { name: "Search installed connectors" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Filter connectors" })).not.toBeInTheDocument();
+  });
+
+  it("filters the installed list by search and status pills, and Clear restores it", async () => {
+    api.listConnectors.mockResolvedValue(sixInstalled());
+    render(<Connectors />);
+    expect(await screen.findByRole("listitem", { name: "memory" })).toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "Search installed connectors" });
+    const pills = filterPills();
+    expect(within(pills).getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.type(search, "notion.com");
+    expect(screen.getByRole("listitem", { name: "notion" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "github" })).not.toBeInTheDocument();
+
+    await userEvent.clear(search);
+    await userEvent.type(search, "octocat");
+    expect(screen.getByRole("listitem", { name: "github" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "notion" })).not.toBeInTheDocument();
+
+    await userEvent.clear(search);
+    await userEvent.type(search, "memory-server");
+    expect(screen.getByRole("listitem", { name: "memory" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "box" })).not.toBeInTheDocument();
+
+    await userEvent.clear(search);
+    await userEvent.click(within(pills).getByRole("button", { name: "Needs attention" }));
+    expect(screen.getByRole("listitem", { name: "notion" })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "linear" })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "slack" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "github" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "box" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "memory" })).not.toBeInTheDocument();
+
+    await userEvent.click(within(pills).getByRole("button", { name: "Off" }));
+    expect(screen.getByRole("listitem", { name: "box" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "notion" })).not.toBeInTheDocument();
+
+    await userEvent.click(within(pills).getByRole("button", { name: "Needs attention" }));
+    await userEvent.type(search, "notion");
+    expect(screen.getByRole("listitem", { name: "notion" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "linear" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "slack" })).not.toBeInTheDocument();
+
+    await userEvent.clear(search);
+    await userEvent.type(search, "no-such-connector");
+    expect(screen.getByText(NO_MATCHING_CONNECTORS)).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "notion" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(search).toHaveValue("");
+    expect(within(pills).getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(NO_MATCHING_CONNECTORS)).not.toBeInTheDocument();
+    for (const name of ["github", "notion", "linear", "slack", "box", "memory"]) {
+      expect(screen.getByRole("listitem", { name })).toBeInTheDocument();
+    }
   });
 });

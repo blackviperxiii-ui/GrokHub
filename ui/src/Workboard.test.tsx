@@ -1598,4 +1598,95 @@ describe("Workboard", () => {
     expect(api.workboardAct).toHaveBeenCalledWith("w-run", { kind: "cancel" });
     expect(await inCard("Build installer").findByRole("status")).toHaveTextContent("Still busy in another window");
   });
+
+  it("filters active lanes by title, detail or notes, disables drag while filtered, and keeps Archived independent", async () => {
+    const seeded = board(
+      {
+        followUp: [card({ id: "f-1", title: "Confirm deploy", detail: "Check staging", fresh: true })],
+        todo: [card({ id: "t-1", title: "Write changelog", notes: "Mention alpha release" })],
+        doing: [card({ id: "d-1", title: "Fix parser", detail: "Handle ALPHA tokens" })],
+        blocked: [card({ id: "b-1", title: "Await review", notes: "alpha owner away" })],
+        done: [card({ id: "x-1", title: "Alpha smoke test" })],
+      },
+      [card({ id: "a-1", title: "Old alpha task", archivedMs: 1000 })],
+    );
+    api.getWorkboard.mockResolvedValue(seeded);
+    render(<Workboard onWork={() => {}} />);
+    await screen.findByRole("listitem", { name: "Write changelog" });
+
+    const filterInput = screen.getByRole("textbox", { name: "Find an active card" });
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    expect(inCard("Write changelog").getByRole("button", { name: "Drag card" })).toBeInTheDocument();
+
+    // Open Archived and type an independent archived query.
+    await userEvent.click(screen.getByRole("button", { name: "Archived (1)" }));
+    const archivedInput = screen.getByRole("textbox", { name: "Find an archived card" });
+    await userEvent.type(archivedInput, "old alpha");
+    expect(screen.getByRole("listitem", { name: "Old alpha task" })).toBeInTheDocument();
+
+    // Filter active lanes case-insensitively across title/detail/notes.
+    await userEvent.type(filterInput, "  ALPHA  ");
+    expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
+    expect(screen.queryByRole("listitem", { name: "Confirm deploy" })).toBeNull();
+    expect(laneTitles("Todo")).toEqual(["Write changelog"]);
+    expect(laneTitles("Doing")).toEqual(["Fix parser"]);
+    expect(laneTitles("Needs Attention")).toEqual(["Await review"]);
+    expect(laneTitles("Done")).toEqual(["Alpha smoke test"]);
+    // Visible count updates in lane header.
+    expect(within(column("Todo")).getByText("1")).toBeInTheDocument();
+    // Dragging is disabled while filtered.
+    expect(inCard("Write changelog").queryByRole("button", { name: "Drag card" })).toBeNull();
+    // Archived search remains independent.
+    expect(archivedInput).toHaveValue("old alpha");
+    expect(screen.getByRole("listitem", { name: "Old alpha task" })).toBeInTheDocument();
+
+    // Clear button restores all cards and re-enables drag.
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(filterInput).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "Confirm deploy" })).toBeInTheDocument();
+    expect(inCard("Write changelog").getByRole("button", { name: "Drag card" })).toBeInTheDocument();
+    expect(archivedInput).toHaveValue("old alpha");
+
+    // Escape clears the active filter.
+    await userEvent.type(filterInput, "deploy");
+    expect(laneTitles("Follow up")).toEqual(["Confirm deploy"]);
+    expect(screen.queryByRole("listitem", { name: "Write changelog" })).toBeNull();
+    fireEvent.keyDown(filterInput, { key: "Escape" });
+    expect(filterInput).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "Write changelog" })).toBeInTheDocument();
+
+    // Filtered-empty state shows "No active card matches." + "Clear filter".
+    await userEvent.type(filterInput, "zzznomatch");
+    expect(screen.getByText("No active card matches.")).toBeInTheDocument();
+    expect(screen.queryByText("Board is clear")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(filterInput).toHaveValue("");
+    expect(screen.getByRole("listitem", { name: "Write changelog" })).toBeInTheDocument();
+
+    // Adding a card while filtered keeps the filter.
+    api.workboardAdd.mockResolvedValueOnce(
+      board({
+        ...Object.fromEntries(seeded.columns.map((c) => [c.lane, c.cards])),
+        todo: [card({ id: "t-1", title: "Write changelog", notes: "Mention alpha release" }), card({ id: "t-2", title: "Fresh card" })],
+      }, seeded.archived),
+    );
+    await userEvent.type(filterInput, "alpha");
+    await userEvent.type(screen.getByRole("textbox", { name: "Card title" }), "Fresh card");
+    await userEvent.click(screen.getByRole("button", { name: "Add card" }));
+    await waitFor(() => expect(api.workboardAdd).toHaveBeenCalledWith("Fresh card", ""));
+    expect(filterInput).toHaveValue("alpha");
+
+    // Switching to Sessions tab resets the active filter.
+    await userEvent.click(screen.getByRole("tab", { name: "Sessions" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Cards" }));
+    expect(screen.getByRole("textbox", { name: "Find an active card" })).toHaveValue("");
+  });
+
+  it("still shows Board is clear when the board truly has no active cards", async () => {
+    api.getWorkboard.mockResolvedValue(board({}));
+    render(<Workboard onWork={() => {}} />);
+    expect(await screen.findByText("Board is clear")).toBeInTheDocument();
+    expect(screen.queryByText("No active card matches.")).toBeNull();
+    expect(screen.getByText(BOARD_EMPTY)).toBeInTheDocument();
+  });
 });
