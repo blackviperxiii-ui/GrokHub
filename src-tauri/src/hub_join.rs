@@ -1696,10 +1696,10 @@ fn mesh_advert_addresses(
         .collect();
     let mut dns = None;
     if load_remote_settings(config_dir).away_from_home && !nyx_core::offline::enabled() {
-        let mut cmd = nyx_core::proc_util::command("tailscale");
+        let mut cmd = nyx_core::proc_util::command(nyx_core::fleet_remote::tailscale_cli_or_name());
         cmd.args(["status", "--json"]);
-        nyx_core::proc_util::hide_windows_console(&mut cmd);
-        let raw = nyx_core::proc_util::output_within(&mut cmd, Duration::from_secs(2), 512 * 1024);
+        let raw = nyx_core::proc_util::capture_within(&mut cmd, Duration::from_secs(2), 512 * 1024)
+            .map(|c| c.stdout);
         let status = nyx_core::fleet_remote::parse_tailscale_status(raw.as_deref());
         for ip in status.self_ips {
             if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
