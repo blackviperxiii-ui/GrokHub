@@ -1,1 +1,0 @@
-- Project chat: Test and Review cards can send a one-click fix, and Test and Ship cards can re-run in place.

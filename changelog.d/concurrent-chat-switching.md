@@ -1,1 +1,0 @@
-- Chat can switch or start another chat while a reply runs, and send in the open chat while another chat keeps streaming.

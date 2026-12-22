@@ -1,1 +1,0 @@
-- Chat: Auto can use an idle local model to pick excerpts for ordinary pasted-text summaries, key takeaways, and TL;DRs. No special prefix is needed. The existing online route writes the answer without tools or extra cloud calls; unavailable or invalid local work leaves the original request intact.

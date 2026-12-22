@@ -1,1 +1,0 @@
-- Routing evaluation: fixed and flagship control runs now send and price their selected model at the transport instead of relying on the routing seed.

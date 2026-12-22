@@ -1,1 +1,0 @@
-- Pulse Feed checks more often: every 30 minutes after you open Pulse or love or discuss a post, every hour otherwise, and every four hours after three quiet days. The daily summary-call budget is 48 so that pace does not run out.

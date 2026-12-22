@@ -1,1 +1,0 @@
-- Agent plan: the run loop checks each step off after that step's tools finish, so the card crosses steps out live.

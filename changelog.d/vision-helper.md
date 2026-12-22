@@ -1,1 +1,0 @@
-- Optional vision helper (`vision_helper.toml`, off by default): a blind local actor gets a short picture description instead of the unread-picture note, and online describes follow the same egress and offline rules as other picture reads.

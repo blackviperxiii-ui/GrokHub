@@ -1,4 +1,0 @@
-- Local AI now passes tuned microbatch and thread settings to managed chat children, ignores timing from fallback or mismatched launches, and measures its baseline before trying another configuration.
-- Tuning compares similar prefill and decode workloads instead of rewarding a setting merely because it happened to get easier requests.
-- For long-context requests that already need a new local process, Nyx can pick a proven faster prefill profile without restarting a warm model.
-- An explicitly failed chat allocation now stops retries of that tuning trial without counting an unrelated engine error or embedding failure.

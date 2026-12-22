@@ -1,1 +1,0 @@
-- Chat and Code start model thoughts collapsed as muted internal text, never a chat bubble. Expand still opens one thought. Activity density Hide all hides thought rows with the tool rows.
