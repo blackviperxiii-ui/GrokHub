@@ -58,6 +58,7 @@ pub const SAFE_APP_PREF_KEYS: &[&str] = &[
     "dreamHour",
     "dream_model",
     "amrRetentionDays",
+    "personalLocations",
 ];
 
 /// The key older builds kept a personality pick under. Nyx is the only
@@ -525,6 +526,7 @@ mod tests {
         assert!(keys.contains(&"personality"));
         assert!(keys.contains(&"alwaysCollapseThoughts"));
         assert!(keys.contains(&"focusHelp"));
+        assert!(SAFE_APP_PREF_KEYS.contains(&"personalLocations"));
         for forbidden in [
             "preferred_model",
             "AccessMode",
