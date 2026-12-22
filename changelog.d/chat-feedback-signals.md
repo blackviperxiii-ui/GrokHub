@@ -1,1 +1,0 @@
-- Implicit chat feedback: style/content/agency corrections, re-asks, accept cues, plus stop/regenerate/copy signals with regenerate direction chips; post-turn lessons stage into tunable via ChangeLedger.

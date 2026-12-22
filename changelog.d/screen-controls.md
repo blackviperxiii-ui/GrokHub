@@ -1,1 +1,0 @@
-- Desktop: `screen_controls` lists focused-window controls with refs, and click or `set_control_text` can act on a ref until the snapshot or its observation goes stale.

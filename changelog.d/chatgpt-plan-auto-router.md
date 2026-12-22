@@ -1,1 +1,0 @@
-- Auto can use a signed-in ChatGPT plan and direct OpenAI/Google models, keeps plan tokens at $0, and leaves those models out of sensitive or revoked turns.

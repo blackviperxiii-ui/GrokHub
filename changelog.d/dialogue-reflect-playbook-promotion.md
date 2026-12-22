@@ -1,1 +1,0 @@
-- Added debounced post-session dialogue reflection (`dialogue_reflect`) with ChangeLedger-backed Dialogue Playbook staging, promotion, 15-rule cap, contradiction/reaction retirement, and safety guards.

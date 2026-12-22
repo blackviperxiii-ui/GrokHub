@@ -1,1 +1,0 @@
-- Chat shows a finished Imagine picture or video in the stream while Used N tools stays collapsed.

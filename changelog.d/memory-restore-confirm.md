@@ -1,2 +1,0 @@
-- Memory: Restore asks before it drops unsaved edits on a file tab, and its status now says it brings back the copy from before the last change.
-- Memory: a Personal card edit no longer saves on Enter mid IME composition, and other cards' Edit buttons stay off while an edit has unsaved changes.

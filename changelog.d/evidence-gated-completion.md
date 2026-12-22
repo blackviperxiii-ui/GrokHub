@@ -1,1 +1,0 @@
-- VerifyGate grades each requirement and accepts a pass only when every met line cites eligible evidence from this episode.

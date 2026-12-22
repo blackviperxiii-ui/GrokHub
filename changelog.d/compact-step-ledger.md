@@ -1,1 +1,0 @@
-- Episode step lines show outcome, whether the screen changed, and the observation id. Chat compaction drops screenshots older than the last two and keeps each dropped shot's hash and window line.

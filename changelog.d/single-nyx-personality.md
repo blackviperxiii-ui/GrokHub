@@ -1,2 +1,0 @@
-- Nyx is the only personality: the 23 other presets (Viper and the explicit voice included, with their outfits) are gone, chats never hand off to a guest voice mid-chat, and any personality a profile, synced device or wake phrase still names speaks as Nyx and saves as empty. Custom preset files stay on disk, unread. Adults-only and the Heat dial still work on Nyx.
-- Auto Setup's Talk answer (friendly, direct, playful) now sets Nyx's Tone line in `SOUL.md` instead of switching presets, and a Tone line you wrote yourself stays yours.

@@ -1,1 +1,0 @@
-- Fixed mid-turn thought ordering on reopened chats when tool batches flush to disk before the reply finishes, and resolved all 11 failing `nyx-shell` unit tests across agent, command, history, local AI picker, and workflow suites.
