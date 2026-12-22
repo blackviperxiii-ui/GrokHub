@@ -113,6 +113,8 @@ export function Settings({
   onProfile,
   onToast,
   onOpenStore,
+  onOpenSoul,
+  onOpenGrowth,
 }: {
   caps: Capabilities;
   shown?: boolean;
@@ -126,6 +128,8 @@ export function Settings({
   onToast?: SettingToast;
   /** Opens the unified Skills & Knowledge Packs Store page. */
   onOpenStore?: () => void;
+  onOpenSoul?: () => void;
+  onOpenGrowth?: () => void;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -619,7 +623,7 @@ export function Settings({
                   onToast={emitToast}
                 />
               )}
-              {section === "personality" && <Personality />}
+              {section === "personality" && <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} />}
               {section === "playbooks" && (
                 <>
                   <Playbooks />
@@ -912,6 +916,7 @@ function RemoteSettings({
 }
 
 const SETTING_ROW_SELECTORS = [
+  "button.personality-link",
   "label.toggle-row",
   "label",
   "summary",

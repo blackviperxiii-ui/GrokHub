@@ -267,9 +267,11 @@ export function Memory({
   onForget,
   restored,
   onOpenGrowth,
+  soulFocus,
 }: {
   onForget?: (id: string, text: string) => void;
   onOpenGrowth?: () => void;
+  soulFocus?: { n: number };
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
@@ -278,7 +280,10 @@ export function Memory({
     global: { base: "", draft: "" },
   });
   const [memFiles, setMemFiles] = useState<MemoryFiles | null>(null);
-  const [tab, setTab] = useState<MemoryTab>("MEMORY.md");
+  const [tab, setTab] = useState<MemoryTab>(soulFocus ? "SOUL.md" : "MEMORY.md");
+  const [soulRequest, setSoulRequest] = useState(soulFocus?.n);
+  const soulTabRef = useRef<HTMLButtonElement>(null);
+  const soulFocused = useRef<number | undefined>(undefined);
   const [tabFiles, setTabFiles] = useState<Record<MemoryTab, File>>(EMPTY_TAB_FILES);
   const [tabConflicts, setTabConflicts] = useState<Partial<Record<MemoryTab, SaveConflict>>>({});
   const [notesConflicts, setNotesConflicts] = useState<Partial<Record<Scope, SaveConflict>>>({});
@@ -308,6 +313,21 @@ export function Memory({
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
   const [restoreAsk, setRestoreAsk] = useState<MemoryTab | null>(null);
+  if (soulFocus && soulFocus.n !== soulRequest) {
+    setSoulRequest(soulFocus.n);
+    setTab("SOUL.md");
+    setRestoreAsk(null);
+  }
+  const notesReady = notes !== null;
+  useEffect(() => {
+    if (!soulFocus || !notesReady || tab !== "SOUL.md" || soulFocused.current === soulFocus.n) return;
+    const button = soulTabRef.current;
+    if (!button) return;
+    soulFocused.current = soulFocus.n;
+    button.scrollIntoView?.({ block: "center" });
+    button.focus({ preventScroll: true });
+  }, [soulFocus, notesReady, tab]);
+
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
   const personalViews = ["list", "map"] as const;
   const { onKeyDown: onPersonalTabsKeyDown } = useRovingTabs({
@@ -1374,6 +1394,7 @@ export function Memory({
                 key={name}
                 type="button"
                 role="tab"
+                ref={name === "SOUL.md" ? soulTabRef : undefined}
                 aria-selected={tab === name}
                 tabIndex={tab === name ? 0 : -1}
                 className={tab === name ? "chip on" : "chip"}

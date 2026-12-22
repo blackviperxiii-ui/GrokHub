@@ -1,0 +1,1 @@
+Replace the personality preset switcher with the single Nyx overview, direct links to SOUL.md and Growth, and the existing Adults-only and Heat controls. Remove redundant wake-voice selectors and the top-bar personality pill.

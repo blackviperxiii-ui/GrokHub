@@ -263,7 +263,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "Personality",
         AiUsage,
         Exists,
-        "Active preset, quick switch chips",
+        "How Nyx responds and grows",
         [Medium, Small]
     ),
     entry!(

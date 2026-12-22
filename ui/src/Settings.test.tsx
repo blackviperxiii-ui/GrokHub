@@ -7,6 +7,7 @@ import { PAGE_ERROR_MESSAGE } from "./features/page-boundary/ErrorCard";
 import settingsCss from "./features/settings/Settings.css?raw";
 import settingsSource from "./Settings.tsx?raw";
 import stylesCss from "./styles.css?raw";
+import { searchSettings } from "./features/settings/settingsSearchIndex";
 
 const api = vi.hoisted(() => ({
   getSettings: vi.fn<() => Promise<Shape>>(),
@@ -61,9 +62,9 @@ vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
 const personality = vi.hoisted(() => ({ throws: false }));
 vi.mock("./Personality", () => ({
-  Personality: () => {
+  Personality: ({ onOpenSoul, onOpenGrowth }: { onOpenSoul?: () => void; onOpenGrowth?: () => void }) => {
     if (personality.throws) throw new Error("personality blew up");
-    return <p>Personality panel</p>;
+    return <><p>Personality panel</p>{onOpenSoul && <button type="button" onClick={onOpenSoul}>Open SOUL</button>}{onOpenGrowth && <button type="button" onClick={onOpenGrowth}>Open Growth</button>}</>;
   },
 }));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
@@ -223,6 +224,21 @@ describe("Settings", () => {
     });
     api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     personality.throws = false;
+  });
+
+  it("forwards the SOUL and Growth navigation callbacks and indexes only current Personality controls", async () => {
+    const onOpenSoul = vi.fn();
+    const onOpenGrowth = vi.fn();
+    render(<Settings caps={DESKTOP} onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Personality");
+    await userEvent.click(screen.getByRole("button", { name: "Open SOUL" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open Growth" }));
+    expect(onOpenSoul).toHaveBeenCalledOnce();
+    expect(onOpenGrowth).toHaveBeenCalledOnce();
+    expect(searchSettings(DESKTOP, "soul").some((entry) => entry.id === "personality-nyx")).toBe(true);
+    expect(searchSettings(DESKTOP, "growth").some((entry) => entry.id === "personality-growth")).toBe(true);
+    expect(searchSettings(DESKTOP, "dynamic chat").some((entry) => entry.section === "personality")).toBe(false);
   });
 
   it("a section that throws keeps both menus, and another section still opens", async () => {
