@@ -57,6 +57,14 @@ const api = vi.hoisted(() => ({
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
 }));
 
+vi.mock("./features/personal-locations/api", () => ({
+  getPersonalLocations: vi.fn(async () => ({ activeId: null, locations: [] })),
+  searchPersonalLocations: vi.fn(async () => []),
+  addPersonalLocation: vi.fn(),
+  setActivePersonalLocation: vi.fn(),
+  removePersonalLocation: vi.fn(),
+}));
+
 vi.mock("./api", () => ({
   ...api,
   PERSONAL_ADD_GROUPS: [
@@ -207,6 +215,12 @@ describe("Memory", () => {
 
   afterEach(() => {
     resetEditorDirtyForTests();
+  });
+
+  it("shows the Locations section on Personal", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    render(<Memory />);
+    expect(await screen.findByRole("region", { name: "Locations" })).toBeInTheDocument();
   });
 
   it("links from desktop Personal to the Growth timeline", async () => {

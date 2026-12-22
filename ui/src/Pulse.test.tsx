@@ -632,6 +632,21 @@ describe("Pulse", () => {
     expect(end.previousElementSibling).toHaveAttribute("aria-label", TITLE);
   });
 
+  it("the weather note opens Personal locations", async () => {
+    api.getPulse.mockResolvedValue({
+      ...PAGE,
+      weatherNote: "Add a location in Personal → Locations to get the daily forecast.",
+    });
+    const onOpenPersonal = vi.fn();
+    render(<Pulse onRun={() => {}} onOpenPersonal={onOpenPersonal} />);
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: "Add a location in Personal → Locations to get the daily forecast.",
+      }),
+    );
+    expect(onOpenPersonal).toHaveBeenCalled();
+  });
+
   it("an empty feed says what the writer found and offers interests", async () => {
     api.getPulse.mockResolvedValue({
       ...PAGE,

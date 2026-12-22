@@ -199,6 +199,7 @@ pub mod panel_spec;
 pub mod paths;
 pub mod pc_health;
 pub mod pc_health_advice;
+pub mod personal_locations;
 pub mod personality;
 pub mod pii;
 pub mod pkce;

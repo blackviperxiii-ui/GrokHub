@@ -176,6 +176,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
@@ -5780,6 +5781,11 @@ pub fn run() {
             commands::pulse::set_pulse_weather_enabled,
             commands::pulse::set_pulse_weather_units,
             commands::pulse::set_pulse_weather_place,
+            commands::personal_locations::get_personal_locations,
+            commands::personal_locations::search_personal_locations,
+            commands::personal_locations::add_personal_location,
+            commands::personal_locations::set_active_personal_location,
+            commands::personal_locations::remove_personal_location,
             commands::imagine::get_imagine,
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,

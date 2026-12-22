@@ -40,6 +40,7 @@ import "./features/memory/Memory.css";
 import { setDirtySource } from "./features/code/editorDirty";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
+import { Locations } from "./features/personal-locations/Locations";
 import { MemoryMap } from "./MemoryMap";
 import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
@@ -1168,6 +1169,7 @@ export function Memory({
           </div>
         </dl>
       </section>
+      <Locations />
       <Toggle
         checked={notes.writesOn}
         disabled={busy}
