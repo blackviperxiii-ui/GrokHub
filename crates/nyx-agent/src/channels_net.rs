@@ -307,6 +307,7 @@ pub struct DiscordLink {
     gateway: Gateway,
     /// Tests dial a loopback gateway instead of Discord's.
     gateway_at: Option<String>,
+    public_only: bool,
     agent: http::Agent,
     last_problem: Option<String>,
 }
@@ -331,6 +332,7 @@ impl DiscordLink {
             rest: rest.trim_end_matches('/').to_string(),
             gateway: Gateway::default(),
             gateway_at: gateway_at.map(str::to_string),
+            public_only,
             agent: http::agent(http::Opts {
                 connect: Duration::from_secs(15),
                 overall: Some(Duration::from_secs(30)),
@@ -398,17 +400,22 @@ impl DiscordLink {
 
     /// TCP, TLS for `wss`, then the WebSocket upgrade. Slack's socket opens
     /// the same way.
-    fn connect(url: &str) -> Result<GatewaySocket, String> {
+    fn connect(url: &str, public_only: bool) -> Result<GatewaySocket, String> {
         let request = url.into_client_request().map_err(|e| e.to_string())?;
         let uri = request.uri();
         let host = uri.host().ok_or("no host")?.to_string();
         let tls = uri.scheme_str() == Some("wss");
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        let mut last = String::from("no address");
+        let mut last = String::from(if public_only {
+            "no public address"
+        } else {
+            "no address"
+        });
         let mut stream = None;
         for addr in (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| e.to_string())?
+            .filter(|addr| !public_only || !nyx_core::ssrf::ip_blocked(addr.ip()))
             .take(4)
         {
             match TcpStream::connect_timeout(&addr, DISCORD_CONNECT) {
@@ -453,7 +460,7 @@ impl DiscordLink {
                 .unwrap_or_else(|| self.gateway.url());
             guard_quiet(config_dir, &EgressReq::new(&url, &[]))?;
             self.gateway.connecting();
-            match Self::connect(&url) {
+            match Self::connect(&url, self.public_only) {
                 Ok(mut socket) => {
                     let ended = self.session(config_dir, &mut socket, stop);
                     let _ = socket.close(None);
@@ -582,6 +589,39 @@ pub struct SlackLink {
     last_problem: Option<String>,
 }
 
+/// Validate the same URI representation that the socket dialer will use.
+fn slack_socket_host(url: &str, public_only: bool) -> Option<String> {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '#')
+    {
+        return None;
+    }
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    // http::Uri can represent an authority with a non-numeric port and
+    // port_u16() then returns None, which the dialer treats as the default.
+    // Slack only allows DNS names (or the explicit IPv4 fixture).
+    if let Some((_, port)) = authority.rsplit_once(':')
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|p| *p != 0).is_none())
+    {
+        return None;
+    }
+    let request = url.into_client_request().ok()?;
+    let uri = request.uri();
+    let host = uri.host()?.trim_end_matches('.').to_ascii_lowercase();
+    match uri.scheme_str()? {
+        "wss" if host == "slack.com" || host.ends_with(".slack.com") => Some(host),
+        "ws" if !public_only && host == "127.0.0.1" && uri.port_u16().is_some() => Some(host),
+        _ => None,
+    }
+}
+
 impl SlackLink {
     /// `tokens` as saved: the app token and the bot token, space between.
     pub fn new(tokens: &str) -> Result<Self, String> {
@@ -693,14 +733,11 @@ impl SlackLink {
             .get("url")
             .and_then(Value::as_str)
             .ok_or("Slack's apps.connections.open answer has no address.")?;
-        if !self.public_only && url.starts_with("ws://127.0.0.1:") {
+        let host = slack_socket_host(url, self.public_only)
+            .ok_or("Slack gave a socket address that isn't Slack's.")?;
+        if !self.public_only && host == "127.0.0.1" {
             return Ok(url.to_string());
         }
-        let host = url
-            .strip_prefix("wss://")
-            .and_then(|rest| rest.split(['/', '?']).next())
-            .filter(|h| *h == "slack.com" || h.ends_with(".slack.com"))
-            .ok_or("Slack gave a socket address that isn't Slack's.")?;
         guard_quiet(
             config_dir,
             &EgressReq::new(&format!("wss://{host}/link/"), &[]),
@@ -727,7 +764,7 @@ impl SlackLink {
                     continue;
                 }
             };
-            match DiscordLink::connect(&url) {
+            match DiscordLink::connect(&url, self.public_only) {
                 Ok(mut socket) => {
                     let ended = self.session(config_dir, &mut socket, stop);
                     let _ = socket.close(None);
@@ -1168,6 +1205,48 @@ mod tests {
     use std::thread::JoinHandle;
 
     use serde_json::json;
+
+    #[test]
+    fn slack_socket_authority_rejects_malformed_or_foreign_hosts() {
+        for url in [
+            "wss://evil.example#a.slack.com",
+            "wss://127.0.0.1#a.slack.com",
+            "wss://evil.example@a.slack.com/",
+            "wss://a.slack.com\\@evil.example/",
+            "wss://a.slack.com\n/x",
+            "wss://notslack.com/",
+            "wss://a.slack.com.evil.example/",
+            "wss://a.slack.com:abc/",
+            "wss://a.slack.com:/",
+            "wss://a.slack.com:0/",
+            "wss://a.slack.com:65536/",
+        ] {
+            assert_eq!(slack_socket_host(url, true), None, "{url:?}");
+        }
+        assert_eq!(
+            slack_socket_host("wss://A.SLACK.COM.:443/link/?ticket=test", true).as_deref(),
+            Some("a.slack.com")
+        );
+        assert_eq!(
+            slack_socket_host("wss://slack.com/", true).as_deref(),
+            Some("slack.com")
+        );
+        assert_eq!(slack_socket_host("ws://127.0.0.1:1234/", true), None);
+        assert_eq!(
+            slack_socket_host("ws://127.0.0.1:1234/", false).as_deref(),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn public_gateway_connect_refuses_private_ips_before_dial() {
+        for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254"] {
+            let Err(error) = DiscordLink::connect(&format!("wss://{host}:443/"), true) else {
+                panic!("private address must be refused");
+            };
+            assert_eq!(error, "no public address");
+        }
+    }
 
     const TOKEN: &str = "123456789:AAabcdefghijklmnopqrstuvwxyz0123456";
     const NOW: u64 = 1_763_550_000_000;
