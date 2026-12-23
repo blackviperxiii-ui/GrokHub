@@ -45,6 +45,7 @@ keyring = { workspace = true }
 # on every OS: WebSocket mode.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
+url = "2"
 # xAI WebSocket mode (ws_mode.rs): the same crate and features the app uses,
 # with the rustls/ring/webpki config built here.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
