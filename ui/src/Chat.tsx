@@ -4077,9 +4077,9 @@ function ChatInner({
           // A typed side question: beside the reply when one runs, else just answered.
           if (!text) setItems((now) => [...now, { kind: "slash", command, text: BTW_HINT }]);
           else if (busyRef.current && !remote) void askOnTheSide(text);
-          else void deliver(text, [], false, "chat");
+          else void deliver(text, files, files.length ? "files" : false, "chat");
         } else if (text) {
-          void deliver(text, [], false, effect.mode);
+          void deliver(text, files, files.length ? "files" : false, effect.mode);
         } else {
           nextAs.current = effect.mode;
           setItems((now) => [
