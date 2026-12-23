@@ -1,0 +1,1 @@
+- Guard `repair/restore.rs` (`backup_dir`, `backup_files`, `restore_files`) against path traversal in `id`/`saved`, symlinked targets and parent folders (including Windows junctions), and dangling/live created symlinks.
