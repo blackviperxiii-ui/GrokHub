@@ -616,7 +616,11 @@ fn import_from_root(
             already += 1;
             continue;
         }
-        let base = if oi::is_seed(slot) {
+        // A tone-only SOUL.md is a seed for deciding whether onboarding
+        // remains pending, but its chosen tone is not placeholder text.
+        let base = if oi::is_seed(slot)
+            && (dest != "SOUL.md" || nyx_core::learn_notes::is_placeholder(slot))
+        {
             title
         } else {
             slot.as_str()
