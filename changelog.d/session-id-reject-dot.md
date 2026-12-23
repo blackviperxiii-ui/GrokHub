@@ -1,0 +1,1 @@
+- Deleting a chat can no longer wipe every saved chat: a session id of "." (or any id starting or ending with a dot) is refused, and the delete never follows a media folder symlink.
