@@ -1,0 +1,1 @@
+- Knowledge packs: quarantine quoted or tight-USING virtual tables whose module is not fts5.
