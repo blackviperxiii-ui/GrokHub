@@ -1,0 +1,1 @@
+- Drop AMR wiki pages when a sync merge seals a plain node, and when restoring a sync backup leaves a node sealed, forgotten, paused, or missing.

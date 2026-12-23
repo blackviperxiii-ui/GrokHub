@@ -1,0 +1,1 @@
+- Set `chmod 0444` on the temp wipe script created by `src-tauri/linux/postrm.sh` on `purge` so `runuser`/`su` can read and execute it as the target non-root user while keeping it read-only.
