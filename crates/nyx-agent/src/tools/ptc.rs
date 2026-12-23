@@ -200,7 +200,108 @@ fn clip_chars(text: &str, max: usize) -> String {
     )
 }
 
-fn spawn_python(cwd: &Path) -> Result<Child, String> {
+struct PtcProcess {
+    child: Child,
+    #[cfg(unix)]
+    pgid: i32,
+    #[cfg(windows)]
+    job: Option<WinJob>,
+    killed: bool,
+}
+
+#[cfg(windows)]
+struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WinJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
+                u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
+            );
+            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+impl PtcProcess {
+    fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        #[cfg(windows)]
+        let job = WinJob::attach(&child);
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            #[cfg(windows)]
+            job,
+            killed: false,
+        }
+    }
+
+    fn kill_tree(&mut self) {
+        if self.killed {
+            return;
+        }
+        self.killed = true;
+        #[cfg(unix)]
+        if self.pgid > 1 {
+            crate::tools::shell::kill_group(self.pgid);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PtcProcess {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+fn spawn_python(cwd: &Path) -> Result<PtcProcess, String> {
     let py = python_program();
     let mut cmd = nyx_core::proc_util::command(py);
     cmd.args(["-I", "-B", "-u", "-c", PYTHON_HARNESS])
@@ -210,7 +311,13 @@ fn spawn_python(cwd: &Path) -> Result<Child, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.spawn()
+        .map(PtcProcess::new)
         .map_err(|e| format!("could not start {py} for PTC script: {e}"))
 }
 
@@ -238,28 +345,26 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     // The script can write anywhere, so `/rewind step` gets the workspace as
     // it was before it, as for a shell command.
     crate::file_checkpoint::before_shell(&cwd, "python3 -");
-    let mut child = match spawn_python(&cwd) {
-        Ok(c) => c,
+    let mut proc = match spawn_python(&cwd) {
+        Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
 
-    let mut stdin = match child.stdin.take() {
+    let mut stdin = match proc.child.stdin.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            proc.kill_tree();
             return ToolOutput::err("PTC stdin pipe unavailable");
         }
     };
-    let stdout = match child.stdout.take() {
+    let stdout = match proc.child.stdout.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            proc.kill_tree();
             return ToolOutput::err("PTC stdout pipe unavailable");
         }
     };
-    let stderr = child.stderr.take();
+    let stderr = proc.child.stderr.take();
 
     // Send the script payload over stdin so we never hit OS argv length limits.
     let init_line = format!("{}\n", json!({ "script": script }));
@@ -267,8 +372,7 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .write_all(init_line.as_bytes())
         .and_then(|_| stdin.flush())
     {
-        let _ = child.kill();
-        let _ = child.wait();
+        proc.kill_tree();
         return ToolOutput::err(format!("failed to send PTC script: {e}"));
     }
 
@@ -303,16 +407,14 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
 
     loop {
         if (ctx.stop)() {
-            let _ = child.kill();
-            let _ = child.wait();
+            proc.kill_tree();
             drop(stdin);
             drop(line_rx);
             return ToolOutput::err(crate::gate::user_cancelled(NAME));
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            proc.kill_tree();
             drop(stdin);
             drop(line_rx);
             return ToolOutput::err(format!(
@@ -391,7 +493,19 @@ pub fn run(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     }
 
     drop(stdin);
-    let status = child.wait().ok();
+    let wait_deadline = Instant::now() + Duration::from_millis(250);
+    let mut status = None;
+    while Instant::now() < wait_deadline {
+        match proc.child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
+            }
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => break,
+        }
+    }
+    proc.kill_tree();
     if let Some(out) = final_out {
         return out;
     }
@@ -558,5 +672,82 @@ print("HIT_CAP" if hit else "NO_CAP")
     fn python_harness_accepts_both_nyx_and_loadout_mem_env() {
         assert!(PYTHON_HARNESS.contains("NYX_PTC_MEM_BYTES"));
         assert!(PYTHON_HARNESS.contains("LOADOUT_PTC_MEM_BYTES"));
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ptc_timeout_kills_grandchild_process_tree() {
+        let ws = temp_ws("tree-timeout");
+        let pid_file = ws.join("grandchild.pid");
+        let stop = || false;
+        let ctx = ctx_for(&ws, &stop);
+        let script = format!(
+            "import subprocess, time\np = subprocess.Popen(['sleep', '30'])\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(30)\n",
+            pid_file.to_string_lossy()
+        );
+        let out = run(
+            &ctx,
+            &json!({
+                "script": script,
+                "timeout_ms": 400
+            }),
+        );
+        assert!(out.failed, "expected timeout failure: {}", out.text);
+        assert!(out.text.contains("timed out"), "{}", out.text);
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_pid_gone(pid),
+            "grandchild pid {pid} survived PTC timeout"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ptc_cancel_kills_grandchild_process_tree() {
+        let ws = temp_ws("tree-cancel");
+        let pid_file = ws.join("grandchild.pid");
+        let stop_path = pid_file.clone();
+        let stop = move || stop_path.exists();
+        let ctx = ctx_for(&ws, &stop);
+        let script = format!(
+            "import subprocess, time\np = subprocess.Popen(['sleep', '30'])\nopen({:?}, 'w').write(str(p.pid))\ntime.sleep(30)\n",
+            pid_file.to_string_lossy()
+        );
+        let out = run(
+            &ctx,
+            &json!({
+                "script": script,
+                "timeout_ms": 5000
+            }),
+        );
+        assert!(out.failed, "expected cancel failure: {}", out.text);
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_pid_gone(pid),
+            "grandchild pid {pid} survived PTC cancellation"
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 }
