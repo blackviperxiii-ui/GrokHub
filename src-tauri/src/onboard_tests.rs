@@ -56,11 +56,16 @@ fn a_fresh_profile_shows_the_stage_and_save_writes_the_files_and_rows() {
     let review = run(&dir, Act::Draft { answers });
     let drafts = review.drafts.expect("drafts");
     assert_eq!(drafts.user, "# User\n\n- Call me: Sam\n");
+    assert_eq!(
+        drafts.soul,
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n"
+    );
     let done = run(&dir, Act::Save { drafts });
+    // Auto Setup already wrote this Tone line, so Save leaves SOUL.md as it is.
     assert_eq!(
         done.saved,
         Some(Saved {
-            files: vec!["USER.md".into(), "SOUL.md".into(), "MEMORY.md".into()],
+            files: vec!["USER.md".into(), "MEMORY.md".into()],
             skipped: vec![],
             rows: 2,
             amr: true,
