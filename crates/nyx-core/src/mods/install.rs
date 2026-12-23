@@ -429,17 +429,60 @@ pub fn installed(config: &Path, game: Option<&str>) -> Vec<Manifest> {
     out
 }
 
+fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return std::fs::read_link(path).is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_bare_backup_name(name: &str) -> bool {
+    use std::path::Component;
+
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\0')
+        || name.contains(['/', '\\', ':'])
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
 /// Whether a path below `root` passes through a link (a write there could
 /// land somewhere else).
 fn through_link(root: &Path, rel: &Path) -> bool {
     let mut at = root.to_path_buf();
     for c in rel.components() {
         at.push(c);
-        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| is_link(&at, &m)) {
             return true;
         }
     }
     false
+}
+
+fn checked_rel(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let rel = safe_rel(raw).ok_or_else(|| format!("\"{raw}\" isn't a safe place."))?;
+    if through_link(root, &rel) {
+        return Err(format!(
+            "{raw} goes through a link, so Nyx Agent won't write it."
+        ));
+    }
+    Ok(rel)
 }
 
 /// The mod a plan is for.
@@ -573,6 +616,12 @@ impl<'a> Installer<'a> {
         if load(&dir).is_some() {
             return Err(format!("{} is already installed.", plan.name));
         }
+        for f in &plan.files {
+            let _ = checked_rel(&plan.root, &f.to)?;
+        }
+        for d in &plan.dirs {
+            let _ = checked_rel(&plan.root, d)?;
+        }
         let backups = dir.join("backups");
         let mut m = Manifest {
             game: plan.game.clone(),
@@ -622,12 +671,33 @@ impl<'a> Installer<'a> {
     ) -> Result<(), String> {
         std::fs::create_dir_all(backups).map_err(io("create", backups))?;
         for (f, w) in plan.files.iter().zip(m.files.iter_mut()) {
-            let dest = plan.root.join(&f.to);
-            if !dest.exists() {
+            let rel = checked_rel(&plan.root, &f.to)?;
+            let dest = plan.root.join(&rel);
+            let exists = match std::fs::symlink_metadata(&dest) {
+                Ok(meta) if is_link(&dest, &meta) => {
+                    return Err(format!(
+                        "{} goes through a link, so Nyx Agent won't write it.",
+                        f.to
+                    ));
+                }
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io("read", &dest)(e)),
+            };
+            if !exists {
                 w.backup = None;
             }
             if let Some(b) = &w.backup {
+                if !is_bare_backup_name(b) {
+                    return Err(format!("\"{b}\" isn't a safe backup name."));
+                }
                 let bak = backups.join(b);
+                if std::fs::symlink_metadata(&bak).is_ok_and(|meta| is_link(&bak, &meta)) {
+                    return Err(format!(
+                        "Backup {} goes through a link, so Nyx Agent won't write it.",
+                        bak.display()
+                    ));
+                }
                 std::fs::copy(&dest, &bak).map_err(io("back up", &dest))?;
                 w.was = sha_of(&bak);
             }
@@ -636,18 +706,26 @@ impl<'a> Installer<'a> {
         // The last word before writing: the game may have started meanwhile.
         self.check_running()?;
         for d in &plan.dirs {
-            let p = plan.root.join(d);
+            let rel = checked_rel(&plan.root, d)?;
+            let p = plan.root.join(&rel);
             std::fs::create_dir_all(&p).map_err(io("create", &p))?;
         }
         for (n, f) in plan.files.iter().enumerate() {
             if self.fail_after == Some(n) {
                 return Err("stopped for a test".into());
             }
-            let dest = plan.root.join(&f.to);
+            let rel = checked_rel(&plan.root, &f.to)?;
+            let dest = plan.root.join(&rel);
             let tmp = dest.with_file_name(format!(
                 ".{}.loadout-tmp",
                 dest.file_name().unwrap_or_default().to_string_lossy()
             ));
+            if std::fs::symlink_metadata(&tmp).is_ok_and(|meta| is_link(&tmp, &meta)) {
+                return Err(format!(
+                    "{} goes through a link, so Nyx Agent won't write it.",
+                    tmp.display()
+                ));
+            }
             std::fs::copy(&f.from, &tmp)
                 .and_then(|_| std::fs::rename(&tmp, &dest))
                 .map_err(|e| {
@@ -705,7 +783,15 @@ impl<'a> Installer<'a> {
 fn removal(m: &Manifest) -> Removal {
     let mut r = Removal::default();
     for w in &m.files {
-        let now = sha_of(&m.root.join(&w.to));
+        let Some(rel) = safe_rel(&w.to).filter(|rel| !through_link(&m.root, rel)) else {
+            r.kept.push(w.to.clone());
+            continue;
+        };
+        if w.backup.as_deref().is_some_and(|b| !is_bare_backup_name(b)) {
+            r.kept.push(w.to.clone());
+            continue;
+        }
+        let now = sha_of(&m.root.join(&rel));
         let ours = now.as_deref() == Some(w.sha256.as_str());
         let original = now.is_some() && now == w.was;
         match (&w.backup, ours, original, now.is_none()) {
@@ -722,33 +808,77 @@ fn removal(m: &Manifest) -> Removal {
 /// Put the folder back from a manifest, then drop the manifest. Safe to
 /// run again after a crash part-way.
 fn undo(dir: &Path, m: &Manifest) -> Result<Removal, String> {
-    let r = removal(m);
     let backups = dir.join("backups");
+    if std::fs::symlink_metadata(&backups).is_ok_and(|meta| is_link(&backups, &meta)) {
+        return Err(format!(
+            "Backup folder {} goes through a link, so Nyx Agent stopped.",
+            backups.display()
+        ));
+    }
     for w in &m.files {
-        let dest = m.root.join(&w.to);
+        let _ = checked_rel(&m.root, &w.to)?;
+        if let Some(b) = w.backup.as_deref() {
+            if !is_bare_backup_name(b) {
+                return Err(format!("\"{b}\" isn't a safe backup name."));
+            }
+            let bak = backups.join(b);
+            if std::fs::symlink_metadata(&bak).is_ok_and(|meta| is_link(&bak, &meta)) {
+                return Err(format!(
+                    "Backup {} goes through a link, so Nyx Agent stopped.",
+                    bak.display()
+                ));
+            }
+        }
+    }
+    for d in &m.dirs {
+        let _ = checked_rel(&m.root, d)?;
+    }
+    let r = removal(m);
+    for w in &m.files {
+        let rel = checked_rel(&m.root, &w.to)?;
+        let dest = m.root.join(&rel);
         if r.deletes.contains(&w.to) {
+            if std::fs::symlink_metadata(&dest).is_ok_and(|meta| is_link(&dest, &meta)) {
+                return Err(format!(
+                    "{} goes through a link, so Nyx Agent won't remove it.",
+                    w.to
+                ));
+            }
             std::fs::remove_file(&dest).map_err(io("remove", &dest))?;
         } else if r.restores.contains(&w.to) {
-            let Some(bak) = w
-                .backup
-                .as_ref()
-                .map(|b| backups.join(b))
-                .filter(|b| b.is_file())
-            else {
+            let Some(b) = w.backup.as_deref() else {
                 continue;
             };
+            if !is_bare_backup_name(b) {
+                return Err(format!("\"{b}\" isn't a safe backup name."));
+            }
+            let bak = backups.join(b);
+            if !std::fs::symlink_metadata(&bak)
+                .is_ok_and(|meta| !is_link(&bak, &meta) && meta.is_file())
+            {
+                continue;
+            }
             let tmp = dest.with_file_name(format!(
                 ".{}.loadout-tmp",
                 dest.file_name().unwrap_or_default().to_string_lossy()
             ));
+            if std::fs::symlink_metadata(&tmp).is_ok_and(|meta| is_link(&tmp, &meta)) {
+                return Err(format!(
+                    "{} goes through a link, so Nyx Agent won't write it.",
+                    tmp.display()
+                ));
+            }
             std::fs::copy(&bak, &tmp)
                 .and_then(|_| std::fs::rename(&tmp, &dest))
                 .map_err(io("restore", &dest))?;
         }
     }
     for d in m.dirs.iter().rev() {
-        let p = m.root.join(d);
-        if std::fs::read_dir(&p).is_ok_and(|mut rd| rd.next().is_none()) {
+        let rel = checked_rel(&m.root, d)?;
+        let p = m.root.join(&rel);
+        if std::fs::symlink_metadata(&p).is_ok_and(|meta| !is_link(&p, &meta) && meta.is_dir())
+            && std::fs::read_dir(&p).is_ok_and(|mut rd| rd.next().is_none())
+        {
             let _ = std::fs::remove_dir(&p);
         }
     }
@@ -1241,5 +1371,96 @@ mod tests {
             .contains("BG3 Mod Manager"));
         assert_eq!(mod_folder_name("Cool/Mod: v2"), "Cool_Mod_ v2");
         assert_eq!(mod_folder_name(".."), "mod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_symlinked_parent_created_after_plan() {
+        let r = rig("mods-apply-post-plan-link");
+        let elsewhere = r.config.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let plan = sky_plan(&r, "nexus:1");
+        std::os::unix::fs::symlink(&elsewhere, r.game.join("Data/meshes")).unwrap();
+
+        let inst = Installer::new(&r.config, &idle);
+        let err = inst.apply(&plan, 1).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        assert!(load(&mod_dir(&r.config, "skyrimse", "nexus:1")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_symlinked_parent_without_modifying_outside_or_dropping_manifest() {
+        let r = rig("mods-undo-link");
+        let elsewhere = r.config.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let inst = Installer::new(&r.config, &idle);
+        inst.apply(&sky_plan(&r, "nexus:1"), 1).unwrap();
+
+        // Replace Data/textures with a symlink -> elsewhere containing the same bytes
+        let outside_dds = elsewhere.join("sky.dds");
+        std::fs::write(&outside_dds, b"better sky").unwrap();
+        std::fs::remove_dir_all(r.game.join("Data/textures")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, r.game.join("Data/textures")).unwrap();
+
+        let (rem, _) = inst.preview("skyrimse", "nexus:1", None).unwrap();
+        assert!(
+            rem.kept.contains(&"textures/sky.dds".to_string()),
+            "{rem:?}"
+        );
+        assert!(
+            !rem.restores.contains(&"textures/sky.dds".to_string()),
+            "{rem:?}"
+        );
+        assert!(
+            !rem.deletes.contains(&"textures/sky.dds".to_string()),
+            "{rem:?}"
+        );
+
+        let err = inst.uninstall("skyrimse", "nexus:1").unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert_eq!(std::fs::read(&outside_dds).unwrap(), b"better sky");
+        assert!(load(&mod_dir(&r.config, "skyrimse", "nexus:1")).is_some());
+    }
+
+    #[test]
+    fn undo_rejects_tampered_manifest_traversal_and_non_bare_backup() {
+        let r = rig("mods-undo-tamper");
+        let inst = Installer::new(&r.config, &idle);
+        let outside = r.config.parent().unwrap().join("escape.txt");
+        std::fs::write(&outside, b"keep-outside").unwrap();
+        let outside_dir = r.config.parent().unwrap().join("escape-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let mdir = mod_dir(&r.config, "skyrimse", "nexus:1");
+        let base_manifest = inst.apply(&sky_plan(&r, "nexus:1"), 1).unwrap();
+
+        // 1. w.to traversal
+        let mut m = base_manifest.clone();
+        m.state = State::Removing;
+        m.files[0].to = "../../escape.txt".into();
+        save(&mdir, &m).unwrap();
+        assert!(inst.uninstall("skyrimse", "nexus:1").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-outside");
+
+        // 2. m.dirs traversal
+        let mut m = base_manifest.clone();
+        m.state = State::Removing;
+        m.dirs.push("../../escape-dir".into());
+        save(&mdir, &m).unwrap();
+        assert!(inst.uninstall("skyrimse", "nexus:1").is_err());
+        assert!(outside_dir.is_dir());
+
+        // 3. w.backup non-bare path (also verify recover reports error and preserves manifest)
+        let mut m = base_manifest;
+        m.state = State::Removing;
+        m.files[0].backup = Some("../other.bak".into());
+        save(&mdir, &m).unwrap();
+        let lines = recover(&r.config);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Couldn't tidy up"), "{lines:?}");
+        assert!(load(&mdir).is_some());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-outside");
     }
 }

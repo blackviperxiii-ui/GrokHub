@@ -1,0 +1,1 @@
+- Re-check `safe_rel`, `through_link` (including Windows junctions), and bare backup names across `mods/install.rs` `apply`, `write_all`, `removal`, and `undo`, pre-validating every manifest entry in `undo` before mutating files or removing the manifest.
