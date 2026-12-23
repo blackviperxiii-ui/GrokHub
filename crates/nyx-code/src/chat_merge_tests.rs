@@ -340,3 +340,82 @@ fn a_pull_the_reader_cannot_follow_waits() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn git_dash_c_dot_switch_then_merge_counts() {
+    let dir = repo("c-dot-switch", "feature-x");
+    assert_eq!(
+        decide(
+            &dir,
+            &cfg(),
+            "git -C . checkout main && git merge feature-x"
+        ),
+        Some(onto("main"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_dash_c_other_switch_then_merge_counts() {
+    let cwd = repo("c-other-cwd", "feature-x");
+    let other = repo("c-other-target", "feature-x");
+    let command = format!(
+        "git -C {} checkout main && git -C {} merge feature-x",
+        other.display(),
+        other.display()
+    );
+    assert_eq!(decide(&cwd, &cfg(), &command), Some(onto("main")));
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn git_dash_c_folds_left_to_right_before_a_switch() {
+    let cwd = repo("c-fold-cwd", "feature-x");
+    let parent = std::env::temp_dir().join(format!("chat-merge-c-fold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&parent).unwrap();
+    let nested = repo("c-fold-nested", "feature-x");
+    let nested_name = nested.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&nested, parent.join(&nested_name)).unwrap();
+    let command = format!(
+        "git -C {} -C {} checkout main && git -C {} -C {} merge feature-x",
+        parent.display(),
+        nested_name,
+        parent.display(),
+        nested_name
+    );
+    assert_eq!(decide(&cwd, &cfg(), &command), Some(onto("main")));
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn git_dash_c_file_restore_is_not_a_switch() {
+    let dir = repo("c-restore", "feature-x");
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    assert_eq!(
+        decide(
+            &dir,
+            &cfg(),
+            "git -C . checkout -- README.md && git merge beta"
+        ),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_dash_c_switch_that_cannot_be_resolved_fails_closed() {
+    let dir = repo("c-unresolved", "feature-x");
+    assert_eq!(
+        decide(
+            &dir,
+            &cfg(),
+            "git -C /no/such/chat-merge-repo checkout main && git merge beta"
+        )
+        .as_deref(),
+        Some(UNREAD)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
