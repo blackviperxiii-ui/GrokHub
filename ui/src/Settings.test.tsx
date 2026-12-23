@@ -997,6 +997,33 @@ describe("Settings", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores Escape while Settings stays mounted but hidden", async () => {
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <Settings caps={DESKTOP} shown={false} onClose={onClose} backTo="Chat" />,
+    );
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(<Settings caps={DESKTOP} shown onClose={onClose} backTo="Chat" />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads settings when shown flips from false to true", async () => {
+    api.getSettings.mockResolvedValue(shape({ version: "3.1.0" }));
+    const { rerender } = render(<Settings caps={DESKTOP} shown />);
+    await openSection("About");
+    expect(await screen.findByText("Version 3.1.0")).toBeInTheDocument();
+
+    api.getSettings.mockResolvedValue(shape({ version: "3.2.0" }));
+    rerender(<Settings caps={DESKTOP} shown={false} />);
+    rerender(<Settings caps={DESKTOP} shown />);
+    expect(await screen.findByText("Version 3.2.0")).toBeInTheDocument();
+    expect(screen.queryByText("Version 3.1.0")).toBeNull();
+  });
+
   it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
     const { SECTION_LABELS } = await import("./sections");
     expect(Object.keys(SECTION_LABELS)).toEqual([
