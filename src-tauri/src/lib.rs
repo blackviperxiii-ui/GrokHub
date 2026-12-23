@@ -6229,6 +6229,7 @@ fn quit_steps() {
     channels::stop_all();
     wake_word::stop_capture_loop();
     home_matter::stop_bridge();
+    let _ = nyx_agent::outbound_hooks::flush(nyx_agent::outbound_hooks::SHUTDOWN_TIMEOUT);
 }
 
 /// A Windows update ends the process from inside the updater (it starts the

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::LazyLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ use crate::harness::{guard_quiet, EgressReq};
 const CONNECT: Duration = Duration::from_secs(5);
 const OVERALL: Duration = Duration::from_secs(10);
 const QUEUE_CAPACITY: usize = 64;
+/// Best-effort shutdown budget, shared by desktop and headless entry points.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 type TestDeliverFn = std::sync::Arc<
@@ -46,8 +48,38 @@ struct DeliveryJob {
     deliver_override: Option<TestDeliverFn>,
 }
 
+#[derive(Default)]
+struct Pending {
+    count: Mutex<usize>,
+    drained: Condvar,
+}
+
+impl Pending {
+    fn add(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    fn finish(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.drained.notify_all();
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self
+            .drained
+            .wait_timeout_while(count, timeout, |count| *count != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *count == 0
+    }
+}
+
 struct Dispatcher {
     tx: SyncSender<DeliveryJob>,
+    pending: Arc<Pending>,
 }
 
 impl Dispatcher {
@@ -56,6 +88,8 @@ impl Dispatcher {
         deliver: impl Fn(DeliveryJob) -> Result<(), String> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<DeliveryJob>(capacity);
+        let pending = Arc::new(Pending::default());
+        let worker_pending = Arc::clone(&pending);
         let _ = thread::Builder::new()
             .name("nyx-outbound-hooks".into())
             .spawn(move || {
@@ -64,15 +98,19 @@ impl Dispatcher {
                     if let Err(err) = deliver(job) {
                         eprintln!("outbound webhook {name}: {err}");
                     }
+                    worker_pending.finish();
                 }
             });
-        Self { tx }
+        Self { tx, pending }
     }
 
     fn enqueue(&self, job: DeliveryJob) -> bool {
+        // Count before trying to send: the worker may finish immediately.
+        self.pending.add();
         match self.tx.try_send(job) {
             Ok(()) => true,
             Err(TrySendError::Full(job)) => {
+                self.pending.finish();
                 eprintln!(
                     "outbound webhook {}: queue full, dropping event {}",
                     job.hook.name, job.event
@@ -80,6 +118,7 @@ impl Dispatcher {
                 false
             }
             Err(TrySendError::Disconnected(job)) => {
+                self.pending.finish();
                 eprintln!(
                     "outbound webhook {}: worker stopped, dropping event {}",
                     job.hook.name, job.event
@@ -88,13 +127,30 @@ impl Dispatcher {
             }
         }
     }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        self.pending.flush(timeout)
+    }
 }
 
-static DISPATCHER: LazyLock<Dispatcher> = LazyLock::new(|| {
-    Dispatcher::new(QUEUE_CAPACITY, |job| {
-        #[cfg(test)]
-        if let Some(func) = job.deliver_override {
-            return func(
+static DISPATCHER: OnceLock<Dispatcher> = OnceLock::new();
+
+fn dispatcher() -> &'static Dispatcher {
+    DISPATCHER.get_or_init(|| {
+        Dispatcher::new(QUEUE_CAPACITY, |job| {
+            #[cfg(test)]
+            if let Some(func) = job.deliver_override {
+                return func(
+                    &job.config_dir,
+                    &job.hook,
+                    job.kind,
+                    &job.event,
+                    &job.session,
+                    &job.detail,
+                    job.now_ms,
+                );
+            }
+            post_one(
                 &job.config_dir,
                 &job.hook,
                 job.kind,
@@ -102,19 +158,18 @@ static DISPATCHER: LazyLock<Dispatcher> = LazyLock::new(|| {
                 &job.session,
                 &job.detail,
                 job.now_ms,
-            );
-        }
-        post_one(
-            &job.config_dir,
-            &job.hook,
-            job.kind,
-            &job.event,
-            &job.session,
-            &job.detail,
-            job.now_ms,
-        )
+            )
+        })
     })
-});
+}
+
+/// Wait for queued and in-flight delivery attempts up to the shutdown budget.
+/// Returns false when work remains. Does not create a worker if none was used.
+pub fn flush(timeout: Duration) -> bool {
+    DISPATCHER
+        .get()
+        .is_none_or(|dispatcher| dispatcher.flush(timeout))
+}
 
 /// Fire every matching outbound hook for one lifecycle event. Best-effort and non-blocking.
 pub fn emit(config_dir: &Path, kind: LifecycleKind, event: &str, session: &str, detail: &Value) {
@@ -126,7 +181,7 @@ pub fn emit(config_dir: &Path, kind: LifecycleKind, event: &str, session: &str, 
     #[cfg(test)]
     let deliver_override = TEST_DELIVER.with(|slot| slot.borrow().clone());
     for hook in hooks {
-        DISPATCHER.enqueue(DeliveryJob {
+        dispatcher().enqueue(DeliveryJob {
             config_dir: config_dir.to_path_buf(),
             hook,
             kind,
@@ -196,7 +251,6 @@ mod tests {
     use super::*;
     use nyx_core::outbound_webhooks::{add_outbound, remove_outbound};
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     struct DeliverGuard;
@@ -261,6 +315,9 @@ mod tests {
         )
         .unwrap();
         assert!(prepared.0.starts_with("https://"));
+        let _guard = set_test_deliver(Arc::new(|_, _, _, _, _, _, _| {
+            Err("synthetic delivery failure".into())
+        }));
         emit_session(&dir, "SessionStart", "s1", json!({"source": "startup"}));
         assert!(remove_outbound(&dir, "audit").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
@@ -351,15 +408,16 @@ mod tests {
         assert!(!dispatcher.enqueue(make_job("e3")));
         assert!(start.elapsed() < Duration::from_millis(200));
 
+        // Both the in-flight and queued jobs count, but the dropped one does not.
+        let start = Instant::now();
+        assert!(!dispatcher.flush(Duration::from_millis(20)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
         let _ = release_tx.send(());
         let _ = release_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if seen.lock().unwrap_or_else(|e| e.into_inner()).len() == 2 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(dispatcher.flush(Duration::from_secs(5)));
+        assert!(dispatcher.flush(Duration::ZERO));
         assert_eq!(
             *seen.lock().unwrap_or_else(|e| e.into_inner()),
             vec!["e1".to_string(), "e2".to_string()]
