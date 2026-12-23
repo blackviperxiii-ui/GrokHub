@@ -1,0 +1,1 @@
+- Web access: remembered phones keep SSE streams and chat ownership when the idle pairing code rotates.
