@@ -166,19 +166,153 @@ impl RestorePoint for FileBackup {
 /// The manifest inside each backup folder.
 const MANIFEST: &str = "manifest.json";
 
+fn is_bare_name(raw: &str) -> bool {
+    use std::path::Component;
+
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains('\0')
+        || raw.contains(['/', '\\', ':'])
+    {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn is_link(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return fs::read_link(path).is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn check_parents_safe(path: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut cur = PathBuf::new();
+    let mut missing = false;
+    #[cfg(target_os = "macos")]
+    let mut normal_depth = 0usize;
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                if missing || !cur.pop() {
+                    return Err(format!(
+                        "refusing path with parent traversal: {}",
+                        path.display()
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    normal_depth = normal_depth.saturating_sub(1);
+                }
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => {
+                cur.push(comp);
+                continue;
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            normal_depth += 1;
+            if normal_depth == 1 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                continue;
+            }
+        }
+        if missing {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if is_link(&cur, &meta) => {
+                return Err(format!(
+                    "refusing {} through symlinked parent {}",
+                    path.display(),
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(e) => {
+                return Err(format!(
+                    "couldn't stat parent {} for {}: {e}",
+                    cur.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_symlink_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
 /// `{config_dir}/rewind/repair-<id>`: the rewind store's layout
 /// (`nyx_core::rewind_dest`), built with `std::path` so Windows paths hold.
-pub fn backup_dir(config_dir: &Path, id: &str) -> PathBuf {
-    config_dir.join("rewind").join(format!("repair-{id}"))
+pub fn backup_dir(config_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if !is_bare_name(id) {
+        return Err(format!("invalid backup id `{id}`"));
+    }
+    Ok(config_dir.join("rewind").join(format!("repair-{id}")))
 }
 
 /// Copy each path into the rewind store. A path that doesn't exist is
 /// recorded as missing, so Undo removes what the fix created.
 pub fn backup_files(config_dir: &Path, id: &str, paths: &[PathBuf]) -> Result<FileBackup, String> {
-    let dir = backup_dir(config_dir, id);
+    let dir = backup_dir(config_dir, id)?;
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the backup folder: {e}"))?;
     let mut entries = Vec::new();
     for (i, path) in paths.iter().enumerate() {
+        check_parents_safe(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if is_link(path, &meta) => {
+                return Err(format!("refusing to back up symlink {}", path.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                entries.push(BackupEntry {
+                    original: path.clone(),
+                    saved: None,
+                    hash: String::new(),
+                });
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "couldn't read {} to back it up: {e}",
+                    path.display()
+                ));
+            }
+        }
         match fs::read(path) {
             Ok(bytes) => {
                 let saved = format!("{i}.bak");
@@ -232,25 +366,193 @@ pub struct UndoReport {
 pub fn restore_files(backup: &FileBackup, _ask: UndoAsk) -> UndoReport {
     let mut report = UndoReport::default();
     for e in &backup.entries {
+        if check_parents_safe(&e.original).is_err() {
+            let copy = e
+                .saved
+                .as_deref()
+                .filter(|s| is_bare_name(s))
+                .map(|s| backup.dir.join(s))
+                .unwrap_or_default();
+            report.failed.push((e.original.clone(), copy));
+            continue;
+        }
         match &e.saved {
             Some(saved) => {
+                if !is_bare_name(saved) {
+                    report.failed.push((e.original.clone(), PathBuf::new()));
+                    continue;
+                }
                 let copy = backup.dir.join(saved);
-                let ok = fs::read(&copy)
-                    .ok()
-                    .filter(|b| content_hash(b) == e.hash)
-                    .is_some_and(|b| fs::write(&e.original, b).is_ok());
+                let copy_ok =
+                    fs::symlink_metadata(&copy).is_ok_and(|m| !is_link(&copy, &m) && m.is_file());
+                let target_ok = match fs::symlink_metadata(&e.original) {
+                    Ok(m) => !is_link(&e.original, &m),
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                };
+                let ok = copy_ok
+                    && target_ok
+                    && fs::read(&copy)
+                        .ok()
+                        .filter(|b| content_hash(b) == e.hash)
+                        .is_some_and(|b| fs::write(&e.original, b).is_ok());
                 if ok {
                     report.restored.push(e.original.clone());
                 } else {
                     report.failed.push((e.original.clone(), copy));
                 }
             }
-            None if e.original.exists() => match fs::remove_file(&e.original) {
-                Ok(()) => report.removed.push(e.original.clone()),
+            None => match fs::symlink_metadata(&e.original) {
+                Ok(meta) if is_link(&e.original, &meta) => match remove_symlink_only(&e.original) {
+                    Ok(()) => report.removed.push(e.original.clone()),
+                    Err(_) => report.failed.push((e.original.clone(), PathBuf::new())),
+                },
+                Ok(meta) if meta.is_file() => match fs::remove_file(&e.original) {
+                    Ok(()) => report.removed.push(e.original.clone()),
+                    Err(_) => report.failed.push((e.original.clone(), PathBuf::new())),
+                },
+                Ok(_) => report.failed.push((e.original.clone(), PathBuf::new())),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => report.failed.push((e.original.clone(), PathBuf::new())),
             },
-            None => {}
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::test_dir;
+
+    #[test]
+    fn backup_dir_and_backup_files_reject_traversal_ids() {
+        let cfg = test_dir("repair-restore-id-trav");
+        let file = cfg.join("a.txt");
+        fs::write(&file, b"ok").unwrap();
+        for bad in ["../x", "a/b", "a\\b", "/abs", "", "..", ".", "c:foo"] {
+            assert!(
+                backup_dir(&cfg, bad).is_err(),
+                "backup_dir accepted {bad:?}"
+            );
+            assert!(
+                backup_files(&cfg, bad, std::slice::from_ref(&file)).is_err(),
+                "backup_files accepted {bad:?}"
+            );
+        }
+        assert!(backup_dir(&cfg, "run-123").is_ok());
+    }
+
+    #[test]
+    fn restore_files_rejects_non_bare_saved_name() {
+        let cfg = test_dir("repair-restore-saved-trav");
+        let secret = cfg.join("secret.txt");
+        fs::write(&secret, b"do-not-restore").unwrap();
+        let target = cfg.join("target.txt");
+        let bdir = backup_dir(&cfg, "ok-1").unwrap();
+        fs::create_dir_all(&bdir).unwrap();
+        for bad in [
+            "../secret.txt",
+            "sub/0.bak",
+            "/etc/passwd",
+            "a\\b",
+            "..",
+            ".",
+        ] {
+            let backup = FileBackup {
+                id: "ok-1".into(),
+                dir: bdir.clone(),
+                entries: vec![BackupEntry {
+                    original: target.clone(),
+                    saved: Some(bad.into()),
+                    hash: content_hash(b"do-not-restore"),
+                }],
+            };
+            let report = restore_files(&backup, UndoAsk::from_click());
+            assert!(report.restored.is_empty(), "bad saved {bad:?} restored");
+            assert_eq!(report.failed.len(), 1, "bad saved {bad:?} not in failed");
+            assert!(!target.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_files_refuses_symlinked_target_and_symlinked_parent() {
+        let cfg = test_dir("repair-restore-symlinks");
+        let work = cfg.join("work");
+        let outside = cfg.join("outside");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        // 1. backup_files refuses a symlink target
+        let sym = work.join("sym.txt");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        assert!(backup_files(&cfg, "sym-bak", std::slice::from_ref(&sym)).is_err());
+        fs::remove_file(&sym).unwrap();
+
+        // 2. restore_files refuses a symlinked target (saved: Some)
+        let target = work.join("target.txt");
+        fs::write(&target, b"orig").unwrap();
+        let backup = backup_files(&cfg, "leaf-bak", std::slice::from_ref(&target)).unwrap();
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        let report = restore_files(&backup, UndoAsk::from_click());
+        assert!(report.restored.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        fs::remove_file(&target).unwrap();
+
+        // 3. restore_files refuses a symlinked parent folder (saved: Some)
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_file = sub.join("a.txt");
+        fs::write(&sub_file, b"orig-sub").unwrap();
+        let sub_backup = backup_files(&cfg, "par-bak", std::slice::from_ref(&sub_file)).unwrap();
+        let outside_a = outside.join("a.txt");
+        fs::write(&outside_a, b"outside-a").unwrap();
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let report = restore_files(&sub_backup, UndoAsk::from_click());
+        assert!(report.restored.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(fs::read(&outside_a).unwrap(), b"outside-a");
+        fs::remove_file(&sub).unwrap();
+
+        // 4. restore_files refuses a symlinked parent folder (saved: None / created)
+        let created_sub = sub.join("new.txt");
+        let created_backup =
+            backup_files(&cfg, "par-new", std::slice::from_ref(&created_sub)).unwrap();
+        let outside_new = outside.join("new.txt");
+        fs::write(&outside_new, b"keep-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let report = restore_files(&created_backup, UndoAsk::from_click());
+        assert!(report.removed.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(fs::read(&outside_new).unwrap(), b"keep-outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_files_unlinks_created_dangling_and_live_symlinks_only() {
+        let cfg = test_dir("repair-restore-created-links");
+        let work = cfg.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let keep = work.join("keep.txt");
+        fs::write(&keep, b"stay").unwrap();
+
+        let dangling = work.join("dangling-link");
+        let live = work.join("live-link");
+        let backup =
+            backup_files(&cfg, "created-links", &[dangling.clone(), live.clone()]).unwrap();
+        std::os::unix::fs::symlink(work.join("missing"), &dangling).unwrap();
+        std::os::unix::fs::symlink(&keep, &live).unwrap();
+
+        let report = restore_files(&backup, UndoAsk::from_click());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.removed, vec![dangling.clone(), live.clone()]);
+        assert!(fs::symlink_metadata(&dangling).is_err());
+        assert!(fs::symlink_metadata(&live).is_err());
+        assert_eq!(fs::read(&keep).unwrap(), b"stay");
+    }
 }
