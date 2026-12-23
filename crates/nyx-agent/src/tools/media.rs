@@ -212,14 +212,19 @@ pub(crate) struct UreqImagine {
     bearer: String,
 }
 
+fn imagine_opts() -> nyx_core::http::Opts {
+    nyx_core::http::Opts {
+        connect: Duration::from_secs(20),
+        overall: Some(Duration::from_secs(120)),
+        public_only: true,
+        redirects: 0,
+        ..Default::default()
+    }
+}
+
 impl UreqImagine {
     pub(crate) fn new(bearer: String) -> Self {
-        let agent = nyx_core::http::agent(nyx_core::http::Opts {
-            connect: Duration::from_secs(20),
-            overall: Some(Duration::from_secs(120)),
-            public_only: true,
-            ..Default::default()
-        });
+        let agent = nyx_core::http::agent(imagine_opts());
         Self { agent, bearer }
     }
 
@@ -227,19 +232,22 @@ impl UreqImagine {
         let bearer = &self.bearer;
         format!("Bearer {bearer}")
     }
-}
-
-impl ImagineApi for UreqImagine {
-    fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+    fn post_at(&self, url: &str, body: &Value) -> Result<Value, String> {
         let response = self
             .agent
-            .post(&endpoint(path))
+            .post(url)
             .header("Authorization", &self.auth_header())
             .header("User-Agent", crate::USER_AGENT)
             .any_status()
             .send_json(body);
         let response = answered(response)?;
         response.into_json::<Value>().map_err(|err| err.to_string())
+    }
+}
+
+impl ImagineApi for UreqImagine {
+    fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.post_at(&endpoint(path), body)
     }
 
     fn get_json(&self, path: &str) -> Result<Value, String> {
@@ -254,19 +262,20 @@ impl ImagineApi for UreqImagine {
         response.into_json::<Value>().map_err(|err| err.to_string())
     }
 
-    /// https only, public addresses only (the agent's resolver), and the bearer
-    /// only goes to x.ai hosts. ureq drops it on a cross-host redirect.
+    /// HTTPS only, public addresses only (the agent's resolver), and check
+    /// every redirect destination before sending any headers.
     fn download(&self, url: &str) -> Result<Vec<u8>, String> {
-        let host = https_host(url).ok_or_else(|| "media url must be https".to_string())?;
-        let mut req = self
-            .agent
-            .get(url)
-            .header("User-Agent", crate::USER_AGENT)
-            .any_status();
-        if host == "x.ai" || host.ends_with(".x.ai") {
-            req = req.header("Authorization", &self.auth_header());
-        }
-        let resp = answered(req.call())?;
+        let resp = media_download_response(url, &|hop| guard(hop, &[]), &|hop, send_bearer| {
+            let mut req = self
+                .agent
+                .get(hop)
+                .header("User-Agent", crate::USER_AGENT)
+                .any_status();
+            if send_bearer {
+                req = req.header("Authorization", &self.auth_header());
+            }
+            req.call().map_err(|err| err.to_string())
+        })?;
         let mut buf = Vec::new();
         std::io::Read::read_to_end(
             &mut std::io::Read::take(resp.into_reader(), MEDIA_CAP + 1),
@@ -278,6 +287,33 @@ impl ImagineApi for UreqImagine {
         }
         Ok(buf)
     }
+}
+
+/// Separate the hop policy from the transport so every destination is
+/// checked before it is dialed, and credentials are selected per hop.
+fn media_download_response(
+    url: &str,
+    check: &dyn Fn(&str) -> Result<(), String>,
+    send: &dyn Fn(&str, bool) -> Result<nyx_core::http::Response, String>,
+) -> Result<nyx_core::http::Response, String> {
+    const MAX_HOPS: usize = 5;
+    let mut url = url.to_string();
+    for hop in 0..=MAX_HOPS {
+        let host = https_host(&url).ok_or("media url must be https")?;
+        check(&url)?;
+        let resp = send(&url, host == "x.ai" || host.ends_with(".x.ai"))?;
+        if !matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            return answered(Ok(resp));
+        }
+        if hop == MAX_HOPS {
+            return Err("too many media redirects".into());
+        }
+        let location = resp
+            .header("location")
+            .ok_or("media redirect missing Location")?;
+        url = nyx_core::http::resolve_redirect(&url, location)?;
+    }
+    unreachable!("bounded hop loop returns")
 }
 
 fn endpoint(path: &str) -> String {
@@ -298,30 +334,27 @@ fn guard(url: &str, data: &[crate::harness::DataClass]) -> Result<(), String> {
 
 fn https_host(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let hostport = &rest[..end];
-    if hostport.contains('@') {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
         return None;
     }
-    let host = if let Some(v6) = hostport.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+    nyx_core::http::dialed_host(url)
 }
 
-/// A 2xx/3xx answer, or the error text for a 4xx/5xx (sent with `any_status`,
+/// A 2xx answer, or the error text for a 3xx/4xx/5xx (sent with `any_status`,
 /// so its whole body is read) or no answer.
 fn answered(
     sent: Result<nyx_core::http::Response, nyx_core::http::Error>,
 ) -> Result<nyx_core::http::Response, String> {
     match sent {
+        Ok(resp) if (300..400).contains(&resp.status()) => {
+            Err(format!("HTTP {} redirect refused", resp.status()))
+        }
         Ok(resp) if resp.status() >= 400 => {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
@@ -1482,6 +1515,112 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    // A local one-shot HTTP fixture; the logical HTTPS CDN URL is supplied to
+    // the policy separately, so no public network or certificate is needed.
+    fn redirect_fixture(location: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let joined = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            crate::route::local_sidecar::fake_server::read_http_request(&mut stream).unwrap();
+            write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        (base, joined)
+    }
+
+    #[test]
+    fn imagine_post_refuses_307() {
+        let (url, joined) = redirect_fixture("/would-replay");
+        let client = UreqImagine {
+            agent: nyx_core::http::agent(nyx_core::http::Opts {
+                public_only: false,
+                ..imagine_opts()
+            }),
+            bearer: "fixture".into(),
+        };
+        let err = client
+            .post_at(&url, &json!({"prompt":"fixture"}))
+            .unwrap_err();
+        assert_eq!(err, "HTTP 307 redirect refused");
+        joined.join().unwrap();
+    }
+
+    #[test]
+    fn imagine_download_checks_https_on_every_redirect() {
+        let (fixture, joined) = redirect_fixture("http://cdn.example/image");
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
+            redirects: 0,
+            ..Default::default()
+        });
+        let checked = Mutex::new(Vec::new());
+        let sent = Mutex::new(Vec::new());
+        let result = media_download_response(
+            "https://imgen.x.ai/start",
+            &|url| {
+                checked.lock().unwrap().push(url.to_string());
+                Ok(())
+            },
+            &|url, bearer| {
+                sent.lock().unwrap().push((url.to_string(), bearer));
+                agent
+                    .get(&fixture)
+                    .any_status()
+                    .call()
+                    .map_err(|e| e.to_string())
+            },
+        );
+        assert_eq!(result.err().unwrap(), "media url must be https");
+        assert_eq!(*checked.lock().unwrap(), vec!["https://imgen.x.ai/start"]);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![("https://imgen.x.ai/start".to_string(), true)]
+        );
+        joined.join().unwrap();
+    }
+
+    #[test]
+    fn imagine_download_checks_cdn_before_sending_and_drops_bearer() {
+        let (fixture, joined) = redirect_fixture("https://cdn.example/image");
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
+            public_only: false,
+            ..imagine_opts()
+        });
+        let seen = Mutex::new(Vec::new());
+        let result = media_download_response(
+            "https://imgen.x.ai/start",
+            &|url| {
+                seen.lock().unwrap().push(format!("check {url}"));
+                Ok(())
+            },
+            &|url, bearer| {
+                seen.lock().unwrap().push(format!("send {url} {bearer}"));
+                if url == "https://cdn.example/image" {
+                    return Err("fixture stopped".into());
+                }
+                agent
+                    .get(&fixture)
+                    .any_status()
+                    .call()
+                    .map_err(|e| e.to_string())
+            },
+        );
+        assert_eq!(result.err().unwrap(), "fixture stopped");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "check https://imgen.x.ai/start",
+                "send https://imgen.x.ai/start true",
+                "check https://cdn.example/image",
+                "send https://cdn.example/image false",
+            ]
+        );
+        joined.join().unwrap();
+    }
 
     fn body_of(name: &str, args: Value) -> MediaCall {
         build_media_call(name, &args).unwrap_or_else(|err| panic!("{name}: {err}"))

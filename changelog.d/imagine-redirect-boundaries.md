@@ -1,0 +1,1 @@
+- Refuse redirects on Imagine API requests and validate each HTTPS media download hop before sending it, limiting bearer credentials to x.ai hosts.
