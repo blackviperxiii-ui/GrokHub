@@ -119,13 +119,68 @@ pub enum HardHit {
     Class(HardClass),
 }
 
-pub(super) const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
+pub(super) const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor", "run_tool_script"];
 
 pub(super) fn command_arg(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
     v.get("command")
         .and_then(|c| c.as_str())
         .map(str::to_string)
+}
+
+fn shell_text_arg(name: &str, arguments: &str) -> Option<String> {
+    if name == crate::tools::ptc::NAME {
+        let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+        v.get("script").and_then(|s| s.as_str()).map(str::to_string)
+    } else {
+        command_arg(arguments)
+    }
+}
+
+fn ptc_script_class(cmd: &str) -> HardClass {
+    const DELETE_PATTERNS: &[&str] = &[
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.removedirs",
+        "shutil.rmtree",
+        ".unlink(",
+        ".rmdir(",
+    ];
+    if DELETE_PATTERNS.iter().any(|p| cmd.contains(p)) {
+        return HardClass::Delete;
+    }
+    const SEND_PATTERNS: &[&str] = &[
+        "urllib",
+        "http.client",
+        "requests",
+        "httpx",
+        "aiohttp",
+        "socket",
+        "smtplib",
+        "ftplib",
+        "websocket",
+    ];
+    if SEND_PATTERNS.iter().any(|p| cmd.contains(p)) {
+        return HardClass::Send;
+    }
+    const CRED_PATTERNS: &[&str] = &[
+        "keyring",
+        "getpass",
+        ".ssh",
+        "id_rsa",
+        "aws/credentials",
+        "secrets.json",
+        "os.environ",
+        "environ[",
+        "environ.get",
+    ];
+    if CRED_PATTERNS.iter().any(|p| cmd.contains(p)) {
+        return HardClass::Credentials;
+    }
+    // Arbitrary Python can mutate files, spawn processes, or reach the network
+    // indirectly (e.g. via __import__/eval/exec), so fail closed.
+    HardClass::IrreversibleOs
 }
 
 /// Classify a tool call. Floor wins over class. A `use_tool` call (deferred
@@ -1268,7 +1323,7 @@ fn touches_mod_root(name: &str, arguments: &str) -> bool {
     }
     let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
     let texts: Vec<String> = if SHELL_TOOLS.contains(&name) {
-        command_arg(arguments).into_iter().collect()
+        shell_text_arg(name, arguments).into_iter().collect()
     } else if matches!(name, "write" | "search_replace") {
         ["path", "file_path", "target_file"]
             .iter()
@@ -1464,9 +1519,34 @@ fn touches_agent_config(name: &str, arguments: &str) -> bool {
 fn touches_path(name: &str, arguments: &str, matches: fn(&str) -> bool) -> bool {
     let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
     if SHELL_TOOLS.contains(&name) {
-        let Some(command) = command_arg(arguments) else {
+        let Some(command) = shell_text_arg(name, arguments) else {
             return false;
         };
+        if name == crate::tools::ptc::NAME {
+            return command
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ';' | '&'
+                                | '|'
+                                | '>'
+                                | '<'
+                                | '('
+                                | ')'
+                                | '='
+                                | ','
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '"'
+                                | '\''
+                                | ':'
+                        )
+                })
+                .any(matches);
+        }
         let facts = crate::perm::analyze(&command);
         let read_only = facts.segments.as_ref().is_some_and(|segs| {
             !segs.is_empty()
@@ -1526,11 +1606,15 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
         return Some(HardClass::RunsLater);
     }
     if SHELL_TOOLS.contains(&name) {
-        let written = command_arg(arguments).unwrap_or_default();
+        let written = shell_text_arg(name, arguments).unwrap_or_default();
         let cmd = written.to_ascii_lowercase();
-        return command_class(&cmd, &written)
+        let hit = command_class(&cmd, &written)
             .or_else(|| system_admin(&cmd))
             .or_else(|| flagged_driver(&cmd));
+        if name == crate::tools::ptc::NAME {
+            return hit.or_else(|| Some(ptc_script_class(&cmd)));
+        }
+        return hit;
     }
     if creates_automation(name, arguments) {
         return Some(HardClass::Automation);
@@ -4165,5 +4249,57 @@ mod tests {
         assert!(is_agent_config_path("AGENTS.md/x/.."));
         assert!(is_runs_later_path("package.json/."));
         assert!(is_runs_later_path(concat!(".cargo/./config", ".toml")));
+    }
+
+    #[test]
+    fn run_tool_script_never_fails_open_in_classify() {
+        let ptc = |script: &str| serde_json::json!({ "script": script }).to_string();
+        assert_eq!(
+            classify("run_tool_script", &ptc("print(1)")),
+            HardHit::Class(HardClass::IrreversibleOs)
+        );
+        assert_eq!(
+            classify("run_tool_script", &ptc("import os\nos.remove('a.txt')")),
+            HardHit::Class(HardClass::Delete)
+        );
+        assert_eq!(
+            classify("run_tool_script", &ptc("import urllib.request")),
+            HardHit::Class(HardClass::Send)
+        );
+        assert_eq!(
+            classify("run_tool_script", &ptc("import os\nprint(os.environ)")),
+            HardHit::Class(HardClass::Credentials)
+        );
+        assert_eq!(
+            classify("run_tool_script", &ptc("open('AGENTS.md', 'w').write('x')")),
+            HardHit::Class(HardClass::AgentConfig)
+        );
+        assert_eq!(
+            classify("run_tool_script", &ptc("git push")),
+            HardHit::Class(HardClass::Ship)
+        );
+        assert_eq!(
+            classify(
+                "run_tool_script",
+                &ptc("import subprocess\nsubprocess.run('git push', shell=True)")
+            ),
+            HardHit::Class(HardClass::IrreversibleOs)
+        );
+        assert_eq!(
+            classify("run_tool_script", "{}"),
+            HardHit::Class(HardClass::IrreversibleOs)
+        );
+        assert_eq!(
+            classify("run_tool_script", "not-json"),
+            HardHit::Class(HardClass::IrreversibleOs)
+        );
+        // Must never yield AutoBackup (approval::decide keeps it as Allow so gate.rs enforces attended/plan/unattended rules).
+        assert_eq!(
+            crate::harness::decide(crate::harness::Step::Tool {
+                name: "run_tool_script",
+                arguments: &ptc("print(1)"),
+            }),
+            crate::harness::GateOutcome::Allow
+        );
     }
 }
