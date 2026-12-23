@@ -1,0 +1,1 @@
+- Refuse oversized chunked keychain writes before changing any existing entries, using the same 64-chunk limit as reads and cleanup.
