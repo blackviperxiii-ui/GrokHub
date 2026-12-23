@@ -1,0 +1,1 @@
+- Refuse redirects and non-public addresses for the router's xAI catalog, key checks and probes; redirect responses cannot become successful listings or probe results.
