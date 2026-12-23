@@ -538,6 +538,8 @@ fn safe_id(id: &str) -> Result<&str, String> {
         || id.contains('\\')
         || id.contains("..")
         || id.contains('\0')
+        || id.starts_with('.')
+        || id.ends_with('.')
     {
         return Err("bad session id".into());
     }
@@ -1407,8 +1409,10 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     }
     let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
     drop(_lock);
-    let media = sessions_dir().join(&id);
-    if media.is_dir() {
+    let root = sessions_dir();
+    let media = root.join(&id);
+    let real_dir = fs::symlink_metadata(&media).is_ok_and(|meta| meta.is_dir());
+    if real_dir && media != root {
         let _ = fs::remove_dir_all(&media);
     }
     crate::tasks::forget_session(&id);
@@ -5177,6 +5181,42 @@ mod tests {
             "hi",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn dot_ids_are_refused_and_delete_keeps_sibling_sessions() {
+        let (cfg, _guard) = isolated("dot-ids");
+        for bad in [".", " . ", "...", ".hidden", "trailing.", "a/b", "..", ""] {
+            assert_eq!(safe_id(bad), Err("bad session id".to_string()), "{bad:?}");
+        }
+        assert_eq!(safe_id("shell-ok.1"), Ok("shell-ok.1"));
+        say_hi("shell-sibling");
+        let sibling_media = sessions_dir().join("shell-sibling");
+        fs::create_dir_all(&sibling_media).unwrap();
+
+        assert_eq!(delete_session("."), Err("bad session id".to_string()));
+        assert_eq!(delete_session(" . "), Err("bad session id".to_string()));
+
+        assert!(session_file("shell-sibling").unwrap().is_file());
+        assert!(sibling_media.is_dir());
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_session_does_not_follow_a_media_symlink() {
+        let (cfg, _guard) = isolated("media-link");
+        let outside = cfg.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        say_hi("shell-linked");
+        std::os::unix::fs::symlink(&outside, sessions_dir().join("shell-linked")).unwrap();
+
+        assert_eq!(delete_session("shell-linked"), Ok(()));
+
+        assert!(!session_file("shell-linked").unwrap().exists());
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&cfg);
     }
 
     #[test]

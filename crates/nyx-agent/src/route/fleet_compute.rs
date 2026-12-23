@@ -313,16 +313,34 @@ pub(super) fn unix_ms_now() -> u64 {
 }
 
 pub(super) fn is_cloudflare_url(base_url: &str) -> bool {
-    let trimmed = base_url.trim().to_ascii_lowercase();
-    let Some(rest) = trimmed.strip_prefix("https://") else {
+    let trimmed = base_url.trim();
+    let Ok(url) = url::Url::parse(trimmed) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    let host_no_port = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    host_no_port.parse::<std::net::IpAddr>().is_err()
-        && !host_no_port.starts_with('[')
-        && !host_no_port.ends_with(".ts.net")
-        && host_no_port != "localhost"
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    // URL parsing normalizes empty userinfo away, so check the original
+    // authority too. A URL containing credentials is not a Fleet tunnel.
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if url.scheme() != "https"
+        || authority.is_empty()
+        || authority.contains('@')
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            !host.is_empty()
+                && host != "localhost"
+                && host != "ts.net"
+                && !host.ends_with(".ts.net")
+        }
+        _ => false,
+    }
 }
 
 fn peer_eligible(peer: &FleetGpuPeer, cooldown_until: Option<u64>, now_ms: u64) -> bool {
@@ -729,6 +747,36 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_https_domain_authorities_without_userinfo_are_tunnels() {
+        for good in [
+            "https://tunnel.example/v1",
+            "HTTPS://TUNNEL.EXAMPLE.:443?x#y",
+            "https://tunnel.example/path@segment",
+        ] {
+            assert!(is_cloudflare_url(good), "{good}");
+        }
+        for bad in [
+            "http://tunnel.example",
+            "https://127.0.0.1?x",
+            "https://localhost#x",
+            "https://LOCALHOST.:443/",
+            "https://peer.ts.net?x",
+            "https://PEER.TS.NET.:443/",
+            "https://user@[::1]",
+            "https://user:pass@tunnel.example",
+            "https://@tunnel.example",
+            "https://[::1]:443",
+            "https://127.1",
+            "https://127.0.0.1\\tunnel.example",
+            "https://",
+            "https://tunnel.example:bad",
+            "not a URL",
+        ] {
+            assert!(!is_cloudflare_url(bad), "{bad}");
+        }
+    }
 
     #[derive(Default)]
     struct FakeState {

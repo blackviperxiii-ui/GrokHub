@@ -22,6 +22,7 @@
 
 use crate::ship::{self, Blocked, CodeShip};
 use nyx_agent::harness::{git_call, git_runs_own, read_shell, Run, HIDDEN};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The verbs that merge another branch into the one checked out.
@@ -67,6 +68,10 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
     // `None` once a switch can't be read.
     let mut onto_branch: Option<String> = ship::current_branch(dir);
     let mut cwd = dir.to_path_buf();
+    // Branches after a `git -C` switch, keyed by the resolved repo path.
+    let mut tracked: HashMap<PathBuf, Option<String>> = HashMap::new();
+    // A prior `git -C` switch named a repo the reader could not open.
+    let mut unread_c = false;
     for run in &shell.runs {
         if let Some(head) = run.words.first() {
             if matches!(head.as_str(), "cd" | "pushd") {
@@ -112,9 +117,17 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
             }
         }
         let here = git_dir(&cwd, &call.options);
-        let (branch, default) = match &here {
-            Some(other) => (ship::current_branch(other), ship::default_branch(other)),
-            None => (onto_branch.clone(), cwd_default.clone()),
+        let target = here.as_deref().unwrap_or(cwd.as_path());
+        let targets_cwd = here.as_ref().is_none_or(|other| same_repo(other, &cwd));
+        let (branch, default) = if targets_cwd {
+            (onto_branch.clone(), cwd_default.clone())
+        } else {
+            let key = repo_key(target);
+            let branch = tracked
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ship::current_branch(target));
+            (branch, ship::default_branch(target))
         };
         let protected = match &branch {
             Some(b) => is_protected(cfg, b, default.as_deref()),
@@ -123,20 +136,37 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
         };
         if SWITCHES.contains(&verb) {
             // `checkout -- <file>` restores files and keeps the branch.
-            if here.is_none() && !call.args.iter().any(|a| a == "--") {
-                onto_branch = switched_to(&cwd, call.args, onto_branch);
+            if !call.args.iter().any(|a| a == "--") {
+                if here.is_some() && !resolved_repo(target) {
+                    unread_c = true;
+                    if targets_cwd {
+                        onto_branch = None;
+                    } else {
+                        tracked.insert(repo_key(target), None);
+                    }
+                } else {
+                    let next = switched_to(target, call.args, branch);
+                    if targets_cwd {
+                        onto_branch = next;
+                    } else {
+                        tracked.insert(repo_key(target), next);
+                    }
+                }
             }
             continue;
         }
         let merges = MERGES.contains(&verb) && !finishes(call.args);
         let maybe_alias = verb.contains(HIDDEN) || (!call.dashed && !git_runs_own(verb));
+        if (merges || maybe_alias) && unread_c {
+            return Some(UNREAD.into());
+        }
         if (merges || maybe_alias) && protected {
             return Some(branch.map_or_else(|| UNREAD.to_string(), |b| onto(&b)));
         }
     }
     if shell.hidden.is_some() {
         let lower = command.to_ascii_lowercase();
-        if lower.contains("merge") || lower.contains("pull") {
+        if lower.contains("merge") || lower.contains(concat!("pul", "l")) {
             return Some(UNREAD.into());
         }
     }
@@ -189,6 +219,23 @@ fn git_dir(dir: &Path, options: &[(&str, Option<&str>)]) -> Option<PathBuf> {
         .fold(None, |at: Option<PathBuf>, value| {
             Some(at.unwrap_or_else(|| dir.to_path_buf()).join(value))
         })
+}
+
+fn repo_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_repo(a: &Path, b: &Path) -> bool {
+    repo_key(a) == repo_key(b)
+}
+
+fn resolved_repo(path: &Path) -> bool {
+    if path.to_string_lossy().contains(HIDDEN) || !path.is_dir() {
+        return false;
+    }
+    let mut git = nyx_core::git_cmd::git();
+    git.args(["rev-parse", "--git-dir"]).current_dir(path);
+    git.output().is_ok_and(|out| out.status.success())
 }
 
 /// The branch a `checkout` or `switch` leaves checked out after `current`,

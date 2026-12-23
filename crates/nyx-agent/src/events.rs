@@ -393,6 +393,7 @@ impl NativeEngine {
     /// Replace the in-memory transcript with a session file. The next prompt continues it.
     pub fn resume(&mut self, items: Vec<InputItem>, usage: Usage) {
         self.history = items;
+        crate::prefix_cache::restore_stable_system(&mut self.history, &self.system);
         // A chat saved mid-batch by an older build heals here.
         crate::client::pair_orphan_calls(&mut self.history);
         self.usage = usage;
@@ -2013,6 +2014,34 @@ mod tests {
             "no sign-in is read or refreshed for a turn with no picture: {:?}",
             src.calls()
         );
+    }
+
+    #[test]
+    fn a_chat_read_back_from_its_file_keeps_the_system_prompt_first() {
+        let dir = crate::harness::test_dir("eng-resume-system");
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        let first = Arc::new(Recorder::default());
+        let mut eng = engine(&dir, "resume-system-1", first.clone());
+        eng.system = "STABLE RULES".into();
+        eng.prompt("hello there", None, &mut |_| {}).unwrap();
+
+        // The app after a restart: a new engine goes on from the saved chat.
+        let again = Arc::new(Recorder::default());
+        let mut eng = engine(&dir, "resume-system-1", again.clone());
+        eng.system = "STABLE RULES".into();
+        let saved = crate::session::load_session("resume-system-1").unwrap();
+        eng.resume(saved.input(), saved.usage);
+        eng.prompt("hello again", None, &mut |_| {}).unwrap();
+
+        let opening = |client: &Recorder| {
+            let req = client.0.lock().unwrap()[0].clone();
+            crate::responses_body(&req)["input"][0].clone()
+        };
+        assert_eq!(opening(&again), opening(&first));
+        assert_eq!(opening(&again)["role"], "system");
+        assert_eq!(opening(&again)["content"][0]["text"], "STABLE RULES");
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
