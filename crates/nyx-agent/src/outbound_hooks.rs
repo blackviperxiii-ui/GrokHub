@@ -4,7 +4,10 @@
 //! POSTs matching endpoints after Offline only, public-URL, and quiet egress
 //! checks. Failures are logged and never raise into the agent loop.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::LazyLock;
+use std::thread;
 use std::time::Duration;
 
 use nyx_core::http;
@@ -16,18 +19,124 @@ use crate::harness::{guard_quiet, EgressReq};
 
 const CONNECT: Duration = Duration::from_secs(5);
 const OVERALL: Duration = Duration::from_secs(10);
+const QUEUE_CAPACITY: usize = 64;
 
-/// Fire every matching outbound hook for one lifecycle event. Best-effort.
+#[cfg(test)]
+type TestDeliverFn = std::sync::Arc<
+    dyn Fn(&Path, &OutboundHook, LifecycleKind, &str, &str, &Value, u64) -> Result<(), String>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DELIVER: std::cell::RefCell<Option<TestDeliverFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct DeliveryJob {
+    config_dir: PathBuf,
+    hook: OutboundHook,
+    kind: LifecycleKind,
+    event: String,
+    session: String,
+    detail: Value,
+    now_ms: u64,
+    #[cfg(test)]
+    deliver_override: Option<TestDeliverFn>,
+}
+
+struct Dispatcher {
+    tx: SyncSender<DeliveryJob>,
+}
+
+impl Dispatcher {
+    fn new(
+        capacity: usize,
+        deliver: impl Fn(DeliveryJob) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<DeliveryJob>(capacity);
+        let _ = thread::Builder::new()
+            .name("nyx-outbound-hooks".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let name = job.hook.name.clone();
+                    if let Err(err) = deliver(job) {
+                        eprintln!("outbound webhook {name}: {err}");
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    fn enqueue(&self, job: DeliveryJob) -> bool {
+        match self.tx.try_send(job) {
+            Ok(()) => true,
+            Err(TrySendError::Full(job)) => {
+                eprintln!(
+                    "outbound webhook {}: queue full, dropping event {}",
+                    job.hook.name, job.event
+                );
+                false
+            }
+            Err(TrySendError::Disconnected(job)) => {
+                eprintln!(
+                    "outbound webhook {}: worker stopped, dropping event {}",
+                    job.hook.name, job.event
+                );
+                false
+            }
+        }
+    }
+}
+
+static DISPATCHER: LazyLock<Dispatcher> = LazyLock::new(|| {
+    Dispatcher::new(QUEUE_CAPACITY, |job| {
+        #[cfg(test)]
+        if let Some(func) = job.deliver_override {
+            return func(
+                &job.config_dir,
+                &job.hook,
+                job.kind,
+                &job.event,
+                &job.session,
+                &job.detail,
+                job.now_ms,
+            );
+        }
+        post_one(
+            &job.config_dir,
+            &job.hook,
+            job.kind,
+            &job.event,
+            &job.session,
+            &job.detail,
+            job.now_ms,
+        )
+    })
+});
+
+/// Fire every matching outbound hook for one lifecycle event. Best-effort and non-blocking.
 pub fn emit(config_dir: &Path, kind: LifecycleKind, event: &str, session: &str, detail: &Value) {
     let hooks = matching(config_dir, kind);
     if hooks.is_empty() {
         return;
     }
     let now = now_ms();
+    #[cfg(test)]
+    let deliver_override = TEST_DELIVER.with(|slot| slot.borrow().clone());
     for hook in hooks {
-        if let Err(err) = post_one(config_dir, &hook, kind, event, session, detail, now) {
-            eprintln!("outbound webhook {}: {err}", hook.name);
-        }
+        DISPATCHER.enqueue(DeliveryJob {
+            config_dir: config_dir.to_path_buf(),
+            hook,
+            kind,
+            event: event.to_string(),
+            session: session.to_string(),
+            detail: detail.clone(),
+            now_ms: now,
+            #[cfg(test)]
+            deliver_override: deliver_override.clone(),
+        });
     }
 }
 
@@ -87,7 +196,21 @@ mod tests {
     use super::*;
     use nyx_core::outbound_webhooks::{add_outbound, remove_outbound};
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    struct DeliverGuard;
+
+    impl Drop for DeliverGuard {
+        fn drop(&mut self) {
+            TEST_DELIVER.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    fn set_test_deliver(func: TestDeliverFn) -> DeliverGuard {
+        TEST_DELIVER.with(|slot| *slot.borrow_mut() = Some(func));
+        DeliverGuard
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -141,5 +264,105 @@ mod tests {
         emit_session(&dir, "SessionStart", "s1", json!({"source": "startup"}));
         assert!(remove_outbound(&dir, "audit").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_returns_immediately_when_webhook_stalls() {
+        let dir = scratch("slow");
+        add_outbound(
+            &dir,
+            "slow-audit",
+            "https://hooks.example.com/slow",
+            &[LifecycleKind::Tool],
+        )
+        .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let _guard = set_test_deliver(Arc::new(move |_, hook, _, event, _, _, _| {
+            if hook.name == "slow-audit" && event == "PostToolUse" {
+                let _ = started_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        }));
+
+        let start = Instant::now();
+        emit_tool(&dir, "PostToolUse", "s-slow", json!({"tool": "read_file"}));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "emit blocked for {:?}",
+            start.elapsed()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background worker should receive stalled webhook job");
+        let _ = release_tx.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatcher_drops_cleanly_when_queue_is_full() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_worker = Arc::clone(&seen);
+        let dispatcher = Dispatcher::new(1, move |job| {
+            let _ = started_tx.send(job.event.clone());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(Duration::from_secs(5));
+            seen_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job.event);
+            Ok(())
+        });
+
+        let make_job = |event: &str| DeliveryJob {
+            config_dir: PathBuf::new(),
+            hook: OutboundHook {
+                name: "cap".into(),
+                url: "https://hooks.example.com/cap".into(),
+                secret: "sec".into(),
+                kinds: std::collections::BTreeSet::from([LifecycleKind::Turn]),
+                enabled: true,
+            },
+            kind: LifecycleKind::Turn,
+            event: event.into(),
+            session: "s-cap".into(),
+            detail: json!({}),
+            now_ms: 1,
+            deliver_override: None,
+        };
+
+        assert!(dispatcher.enqueue(make_job("e1")));
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "e1"
+        );
+        assert!(dispatcher.enqueue(make_job("e2")));
+        let start = Instant::now();
+        assert!(!dispatcher.enqueue(make_job("e3")));
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if seen.lock().unwrap_or_else(|e| e.into_inner()).len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["e1".to_string(), "e2".to_string()]
+        );
     }
 }
