@@ -1,0 +1,1 @@
+- Doctor: read provider keys from the OS vault so `--doctor` counts them as auth.

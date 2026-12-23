@@ -73,6 +73,7 @@ impl Launch {
                 | Launch::RoutineRun
                 | Launch::RoutineManage
                 | Launch::Node
+                | Launch::Doctor { .. }
         )
     }
 }
@@ -321,6 +322,8 @@ mod tests {
         assert!(parse_args(&args(&["nyx-hub", "routine", "run", "x"])).uses_os_stores());
         assert!(!Launch::Serve.uses_os_stores());
         assert!(!Launch::McpBridge.uses_os_stores());
+        assert!(Launch::Doctor { fix: false }.uses_os_stores());
+        assert!(Launch::Doctor { fix: true }.uses_os_stores());
         assert_eq!(
             parse_args(&args(&["nyx-hub", "--version", "--mcp-self"])),
             Launch::Version
