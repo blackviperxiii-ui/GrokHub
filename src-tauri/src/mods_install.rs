@@ -8,6 +8,7 @@
 //! (`capabilities::mods`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
@@ -228,13 +229,15 @@ pub fn mod_key(source: Source, id: &str) -> String {
 }
 
 fn staging_for(config: &Path, key: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let slug: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     nyx_core::mods::cache::mods_dir(config)
         .join("staging")
-        .join(slug)
+        .join(format!("{slug}-{n}"))
 }
 
 /// Roll back an install or uninstall a crash cut short, once per run.
@@ -711,8 +714,14 @@ pub fn park(sheet: Sheet) -> SheetView {
     w.next += 1;
     let token = w.next;
     let view = sheet.view(token);
+    let keep = match &sheet {
+        Sheet::Install { staging, .. } => Some(staging.clone()),
+        Sheet::Remove { .. } => None,
+    };
     if let Some((_, Sheet::Install { staging, .. })) = w.sheet.replace((token, sheet)) {
-        let _ = std::fs::remove_dir_all(staging);
+        if keep.as_deref() != Some(staging.as_path()) {
+            let _ = std::fs::remove_dir_all(staging);
+        }
     }
     view
 }
