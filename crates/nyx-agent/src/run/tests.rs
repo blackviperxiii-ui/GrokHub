@@ -2400,6 +2400,102 @@ fn distinct_searches_that_all_miss_redirect_after_six_idle_steps_and_stop_after_
 }
 
 #[test]
+fn context_overflow_compaction_clears_stale_prompt_mark() {
+    struct OverflowThenSummary(AtomicUsize);
+    impl ModelClient for OverflowThenSummary {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(ClientError::Protocol(
+                    "HTTP 400: maximum context length exceeded".into(),
+                )),
+                1 => Ok(crate::TurnOutput {
+                    text: "<summary>Earlier work summarized.</summary>".into(),
+                    ..Default::default()
+                }),
+                _ => panic!("unexpected extra model call"),
+            }
+        }
+    }
+
+    let dir = workspace("overflow-prompt-mark");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let client = OverflowThenSummary(AtomicUsize::new(0));
+    let input = LoopIn {
+        client: &client,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "overflow-prompt-mark/a1",
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 10_000,
+        tasks: None,
+        depth: 1,
+        agent_id: Some("a1"),
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let ask = "continue";
+    let mut history = vec![msg("user", "earlier work"), msg("user", ask)];
+    let mut state = TurnState::new(&input, ask, false, None, false, 1);
+    let stale = Some((99_999, 1));
+    state.prompt_mark = stale;
+    state.turns_since_compact = 2;
+    let prepared = prepare::PreparedRequest {
+        req: ResponsesRequest {
+            text_format: None,
+            model: input.model.into(),
+            effort: None,
+            input: history.clone(),
+            conversation_id: input.conversation_id.into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+        },
+        sent_len: history.len(),
+        remember: false,
+        hold_stream: false,
+        class: "chat:default",
+        hybrid_text: false,
+        _require_tool: None,
+    };
+    let outcome = stream::stream_and_decode_step(
+        &input,
+        &mut history,
+        ask,
+        1,
+        &[],
+        prepared,
+        &mut state,
+        &mut |_| {},
+    );
+    assert!(matches!(outcome, stream::StepOutcome::RetryStep));
+    assert_eq!(client.0.load(Ordering::SeqCst), 2);
+    assert!(state.overflow_compacted);
+    assert_eq!(state.turns_since_compact, 0);
+    assert_eq!(state.prompt_mark, None);
+    assert!(!history.is_empty());
+    let fresh = crate::compact::trigger_tokens(&history, state.prompt_mark);
+    assert_eq!(fresh, crate::compact::estimate_input_tokens(&history));
+    assert!(crate::compact::trigger_tokens(&history, stale) > fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_compaction_makes_every_look_new_again() {
     // A listing seen before the compaction, and six after it that bring
     // back the same "(empty)": only the first after it is new, so five

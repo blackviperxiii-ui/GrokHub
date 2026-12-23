@@ -1,0 +1,1 @@
+- Reset measured prompt tokens after context-overflow compaction so the rebuilt history is counted afresh.
