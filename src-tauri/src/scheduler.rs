@@ -1255,6 +1255,20 @@ mod tests {
             seen
         };
 
+        let blocked = |dir: &Path, at_ms: u64| {
+            let fired = tick_with_check(
+                dir,
+                &at(at_ms),
+                PID,
+                &mut |_, _| panic!("browser-origin job must not invoke the model"),
+                &mut |_| panic!("browser-origin check must not run"),
+            )
+            .expect("tick");
+            assert_eq!(fired.len(), 1);
+            assert_eq!(fired[0].result.stop, PREFLIGHT);
+            assert!(fired[0].result.error.contains("paired browser"));
+        };
+
         let (dir, nine) = gated_job("saved-check", "{}");
         let checked = "every day at 9am check `df -h` and tell me if a disk is nearly full.";
         let asked = |words: &str| {
@@ -1264,17 +1278,14 @@ mod tests {
         // The browser rewrites the words of a job made here and leaves its
         // check; the person saves the words again.
         automations::edit_by(&dir, "auto-disk", words, clock, RunOrigin::Browser).expect("web");
-        assert_eq!(runs(&dir, nine, &mut df), [(asked(words), false)]);
+        blocked(&dir, nine);
         automations::edit(&dir, "auto-disk", words, clock).expect("saved here");
         assert_eq!(runs(&dir, nine + DAY, &mut df), [(asked(words), true)]);
         // The browser's words set the check; the person's must say it.
         automations::edit_by(&dir, "auto-disk", checked, clock, RunOrigin::Browser).expect("web");
-        assert_eq!(
-            runs(&dir, nine + 2 * DAY, &mut df),
-            [(asked(checked), false)]
-        );
+        blocked(&dir, nine + 2 * DAY);
         automations::edit(&dir, "auto-disk", words, clock).expect("check unsaid here");
-        assert_eq!(runs(&dir, nine + 3 * DAY, &mut df), [(asked(words), false)]);
+        blocked(&dir, nine + 3 * DAY);
         automations::edit(&dir, "auto-disk", checked, clock).expect("check said here");
         assert_eq!(
             runs(&dir, nine + 4 * DAY, &mut df),
