@@ -3873,30 +3873,33 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
-        "load_held_followups" => out(commands::held_followups::load_held_followups(
+        "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
-        )),
-        "save_held_followups" => out(commands::held_followups::save_held_followups(
+        ))?),
+        "save_held_followups" => out(block_on(commands::held_followups::save_held_followups(
             state,
             drive(args)?,
             arg(args, "lines")?,
-        )),
-        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
-        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+        ))?),
+        "load_busy_mode" => out(block_on(commands::chat_handoff::load_busy_mode(
+            state,
+            drive(args)?,
+        ))?),
+        "save_busy_mode" => out(block_on(commands::chat_handoff::save_busy_mode(
             state,
             drive(args)?,
             arg(args, "mode")?,
-        )),
-        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+        ))?),
+        "note_task_handoff" => out(block_on(commands::chat_handoff::note_task_handoff(
             state,
             drive(args)?,
             arg(args, "text")?,
-        )),
-        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+        ))?),
+        "load_task_handoff" => out(block_on(commands::chat_handoff::load_task_handoff(
             state,
             drive(args)?,
-        )),
+        ))?),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -4016,12 +4019,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
-        "pin_memory_row" => out(commands::memory::pin_memory_row(
+        "pin_memory_row" => out(block_on(commands::memory::pin_memory_row(
             state,
             arg(args, "id")?,
             arg(args, "pinned")?,
-        )?),
-        "rollback_soul_memory" => out(commands::memory::rollback_soul_memory()?),
+        ))?),
+        "rollback_soul_memory" => out(block_on(commands::memory::rollback_soul_memory())?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
