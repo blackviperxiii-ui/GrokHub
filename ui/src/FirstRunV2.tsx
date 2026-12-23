@@ -318,7 +318,7 @@ export function FirstRunV2({
       body = (
         <>
           <p>
-            The left rail opens Chat, Code, Pulse and more. Press Ctrl+K for the palette. Connectors
+            The left rail opens Home, Chat, Pulse and more. Press Ctrl+K for the palette. Connectors
             and Skills sit under Make.
           </p>
           <p className="note">Next, pick a first task — or skip and explore on your own.</p>

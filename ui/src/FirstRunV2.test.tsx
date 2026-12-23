@@ -77,6 +77,14 @@ describe("FirstRunV2", () => {
     expect(screen.getByRole("button", { name: "Skip setup" })).not.toHaveClass("cta");
   });
 
+  it("names the current navigation in the quick tour", async () => {
+    saveAt("tour");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    const tour = await screen.findByRole("dialog", { name: "Quick tour" });
+    expect(tour).toHaveTextContent("The left rail opens Home, Chat, Pulse and more.");
+    expect(tour).not.toHaveTextContent("Chat, Code, Pulse");
+  });
+
   it("first task sends the prompt and finishes", async () => {
     const ask = vi.fn();
     saveAt("task");
@@ -132,6 +140,6 @@ describe("FirstRunV2", () => {
   });
 });
 
-function saveAt(step: "task" | "import") {
+function saveAt(step: "task" | "import" | "tour") {
   localStorage.setItem("shell.firstRunV2", JSON.stringify({ stage: "pending", step }));
 }
