@@ -119,7 +119,7 @@ import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
-import { useMinWidth } from "./useMinWidth";
+import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";

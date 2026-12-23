@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LearnedRow, MemoryRow } from "../../api";
 import { errorText } from "../../errorText";
-import { notifyPersonalChange } from "../../personalChanges";
+import { notifyPersonalChange } from "../memory/personalChanges";
 import { actGrowth, getGrowth, type GrowthAction, type GrowthEntry } from "./growthApi";
 
 export const GROWTH_TITLE = "What Nyx Learned & Growth";

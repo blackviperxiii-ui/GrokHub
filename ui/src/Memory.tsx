@@ -1,4 +1,4 @@
-import { subscribePersonalChanges } from "./personalChanges";
+import { subscribePersonalChanges } from "./features/memory/personalChanges";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   PERSONAL_ADD_GROUPS,
