@@ -1,0 +1,1 @@
+- Settings: Escape and the settings refresh now wait until Settings is shown again.
