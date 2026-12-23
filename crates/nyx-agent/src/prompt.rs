@@ -785,7 +785,7 @@ pub fn system_prompt_with(
         stable_rules,
         volatile_tail,
         workspace,
-        nyx_core::user_home().as_deref(),
+        crate::skills::discovery_home().as_deref(),
         profile,
         need,
     )

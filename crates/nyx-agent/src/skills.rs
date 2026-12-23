@@ -393,13 +393,27 @@ pub struct Skill {
     pub dir: PathBuf,
 }
 
+/// Default user-skill search root. Unit tests must opt into a fixture home
+/// instead of loading the developer's installed instructions. Explicit
+/// discover calls with a supplied home keep covering user-skill precedence.
+pub(crate) fn discovery_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        nyx_core::user_home()
+    }
+}
+
 /// Return the parsed [`SkillWeight`] for `name`, defaulting to [`SkillWeight::Light`].
 pub fn skill_weight(workspace: &Path, name: &str) -> SkillWeight {
     let want = normalize_name(name);
     if want.is_empty() {
         return SkillWeight::Light;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     discover(workspace, home.as_deref(), &plugin_dirs)
         .into_iter()
@@ -428,7 +442,7 @@ pub fn heavy_skill_in_prompt(workspace: &Path, prompt: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     discover(workspace, home.as_deref(), &plugin_dirs)
         .into_iter()
@@ -841,7 +855,7 @@ pub fn tool_run_for_session(workspace: &Path, session: Option<&str>, args: &Valu
         return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
     }
     let want = normalize_name(&name);
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover_chat(workspace, home.as_deref(), &plugin_dirs);
     let Some(skill) = skills.into_iter().find(|skill| {
@@ -886,7 +900,7 @@ pub fn tool_run(workspace: &Path, args: &Value) -> ToolOutput {
         return ToolOutput::err("name is required");
     }
     let want = normalize_name(&name);
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover(workspace, home.as_deref(), &plugin_dirs);
     let Some(skill) = skills.into_iter().find(|skill| {
@@ -1284,7 +1298,7 @@ pub fn how_to_check(workspace: &Path, names: &[String]) -> Option<String> {
     if names.is_empty() {
         return None;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover(workspace, home.as_deref(), &plugin_dirs);
     let mut parts = Vec::new();
@@ -1585,6 +1599,27 @@ mod tests {
     fn skill_md(dir: &Path, body: &str) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    #[test]
+    fn default_discovery_isolated_but_explicit_fixture_home_works() {
+        let root = scratch("isolated-home");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let _config = crate::perm::ConfigGuard::set(root.join("cfg"));
+        skill_md(
+            &home.join(".claude/skills/fixture-home-skill"),
+            "---\nname: fixture-home-skill\ndescription: Explicit home fixture\n---\nBody\n",
+        );
+        assert!(discovery_home().is_none());
+        assert!(!discover(&repo, discovery_home().as_deref(), &[])
+            .iter()
+            .any(|s| s.name == "fixture-home-skill"));
+        assert!(discover(&repo, Some(&home), &[])
+            .iter()
+            .any(|s| s.name == "fixture-home-skill" && s.source == SkillSource::User));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
