@@ -383,7 +383,13 @@ fn join_opts() -> http::Opts {
 }
 
 fn agent() -> http::Agent {
-    http::agent(join_opts())
+    // Cloudflare tunnels use normal public Web PKI, never a private
+    // destination selected by a DNS answer. LAN/Tailscale use their own
+    // captured/pinned TLS agents and must retain private-address access.
+    http::agent(http::Opts {
+        public_only: true,
+        ..join_opts()
+    })
 }
 
 fn require_tls_url(base_url: &str) -> Result<(), String> {
@@ -2199,6 +2205,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hub-join-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn cloudflare_agents_refuse_loopback_before_dialing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://127.0.0.1:{port}/");
+        for ag in [agent(), paired_agent(true, "test-hub", "Test hub").unwrap()] {
+            let err = ag.get(&url).call().err().expect("loopback must be refused");
+            assert!(
+                matches!(
+                    err,
+                    http::Error::Transport {
+                        kind: http::TransportKind::Dns,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(listener.accept().is_err(), "nothing may connect");
+        }
     }
 
     /// A sharing hub on loopback with a live code and TLS cert.
