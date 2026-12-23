@@ -1,0 +1,1 @@
+- Update scheduler coverage for browser-origin check refusal, including local saves that leave a browser-authored check unsaid.
