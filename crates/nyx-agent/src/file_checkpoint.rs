@@ -818,6 +818,245 @@ fn take_snapshot(conv: &str, root: &Path, command: &str) -> Option<Snapshot> {
     })
 }
 
+fn is_link(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return fs::read_link(path).is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn safe_rel_path(raw: &str, label: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.starts_with(['/', '\\'])
+        || raw.ends_with(['/', '\\'])
+        || raw.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(format!("invalid {label}: `{raw}`"));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains(':') {
+                    return Err(format!("invalid {label}: `{raw}`"));
+                }
+                out.push(part);
+            }
+            _ => return Err(format!("invalid {label}: `{raw}`")),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(format!("invalid {label}: `{raw}`"));
+    }
+    Ok(out)
+}
+
+fn safe_bare_name(raw: &str, label: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains('\0')
+        || raw.contains(['/', '\\', ':'])
+    {
+        return Err(format!("invalid {label}: `{raw}`"));
+    }
+    let mut comps = Path::new(raw).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(part)), None) => Ok(PathBuf::from(part)),
+        _ => Err(format!("invalid {label}: `{raw}`")),
+    }
+}
+
+fn check_regular_store_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("missing {label} {}: {e}", path.display()))?;
+    if is_link(path, &meta) || !meta.is_file() {
+        return Err(format!("refusing non-regular {label} {}", path.display()));
+    }
+    Ok(())
+}
+
+fn check_snapshot_root(raw: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("invalid snapshot root: `{raw}`"));
+    }
+    let root = PathBuf::from(raw.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("invalid snapshot root: `{raw}`"));
+    }
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if is_link(&root, &meta) => {
+            return Err(format!(
+                "refusing symlinked snapshot root {}",
+                root.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat snapshot root {}: {e}", root.display())),
+    }
+    Ok(root)
+}
+
+fn check_no_symlinks_under(root: &Path, rel: &Path, check_leaf: bool) -> Result<(), String> {
+    use std::path::Component;
+
+    match fs::symlink_metadata(root) {
+        Ok(meta) if is_link(root, &meta) => {
+            return Err(format!(
+                "refusing symlinked snapshot root {}",
+                root.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat snapshot root {}: {e}", root.display())),
+    }
+    let parts: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    let last_idx = parts.len().saturating_sub(1);
+    let mut cur = root.to_path_buf();
+    for (idx, part) in parts.into_iter().enumerate() {
+        cur.push(part);
+        let is_leaf = idx == last_idx;
+        if is_leaf && !check_leaf {
+            break;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if is_link(&cur, &meta) => {
+                return Err(format!(
+                    "refusing to restore through symlink {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn check_no_symlinks_abs(
+    path: &Path,
+    recorded_root: Option<&Path>,
+    check_leaf: bool,
+) -> Result<(), String> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty()
+        || path.to_string_lossy().contains('\0')
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("invalid restore path: {}", path.display()));
+    }
+    if let Some(root) = recorded_root {
+        let root_canon = fs::canonicalize(root).ok();
+        let matched = path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| (root, rel))
+            .or_else(|| {
+                root_canon
+                    .as_deref()
+                    .and_then(|c| path.strip_prefix(c).ok().map(|rel| (c, rel)))
+            });
+        let Some((base, rel)) = matched else {
+            return Err(format!(
+                "refusing to restore path outside snapshot root: {}",
+                path.display()
+            ));
+        };
+        if rel.as_os_str().is_empty() {
+            return Err(format!("invalid restore path: {}", path.display()));
+        }
+        return check_no_symlinks_under(base, rel, check_leaf);
+    }
+
+    let limit = if check_leaf {
+        Some(path)
+    } else {
+        path.parent()
+    };
+    let Some(walk_to) = limit else {
+        return Ok(());
+    };
+    let mut cur = PathBuf::new();
+    #[cfg(target_os = "macos")]
+    let mut normal_depth = 0usize;
+    for comp in walk_to.components() {
+        cur.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            normal_depth += 1;
+            if normal_depth == 1 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                continue;
+            }
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if is_link(&cur, &meta) => {
+                return Err(format!(
+                    "refusing to restore through symlink {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn move_symlink_aside(src: &Path, stash: &Path) -> Result<(), String> {
+    if let Some(parent) = stash.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if fs::rename(src, stash).is_ok() {
+        return Ok(());
+    }
+    if let Ok(link_dest) = fs::read_link(src) {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&link_dest, stash);
+        #[cfg(windows)]
+        let _ = if link_dest.is_dir() {
+            std::os::windows::fs::symlink_dir(&link_dest, stash)
+        } else {
+            std::os::windows::fs::symlink_file(&link_dest, stash)
+        };
+    }
+    #[cfg(windows)]
+    let res = fs::remove_file(src).or_else(|_| fs::remove_dir(src));
+    #[cfg(not(windows))]
+    let res = fs::remove_file(src);
+    res.map_err(|e| e.to_string())
+}
+
 /// Put the workspace back as `snap` holds it. Files it holds are rewritten
 /// when they differ; when the walk was complete, files it never saw are moved
 /// into `stash`. Returns (written, moved aside).
@@ -827,15 +1066,20 @@ fn restore_snapshot(
     stash: &Path,
     homes: &[String],
 ) -> Result<(usize, usize), String> {
-    let root = PathBuf::from(snap.root.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let root = check_snapshot_root(&snap.root)?;
     let objects = conv_dir(conv).join("objects");
     let mut written = 0usize;
     for f in &snap.files {
-        let path = root.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if sensitive(&path_key(&path), homes) {
+        let rel = safe_rel_path(&f.path, "snapshot path")?;
+        let obj_name = safe_bare_name(&f.object, "snapshot object")?;
+        let obj_path = objects.join(&obj_name);
+        check_regular_store_file(&obj_path, "snapshot object")?;
+        check_no_symlinks_under(&root, &rel, true)?;
+        let path = root.join(&rel);
+        if sensitive(&path_key(&path), homes) || sensitive(&canonical_key(&path), homes) {
             continue;
         }
-        let bytes = fs::read(objects.join(&f.object))
+        let bytes = fs::read(&obj_path)
             .map_err(|e| format!("missing snapshot bytes for {}: {e}", f.path))?;
         if fs::read(&path).is_ok_and(|now| now == bytes) {
             continue;
@@ -859,7 +1103,10 @@ fn restore_snapshot(
     let (now, _) = walk_files(&root, SNAPSHOT_MAX_FILES.saturating_mul(2));
     for (path, rel) in now {
         let key = path_key(&path);
-        if known.contains(rel.as_str()) || sensitive(&key, homes) {
+        if known.contains(rel.as_str())
+            || sensitive(&key, homes)
+            || sensitive(&canonical_key(&path), homes)
+        {
             continue;
         }
         // A big new file stays where it is: the undo snapshot can't hold it.
@@ -1010,18 +1257,54 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
     if manifest.files.is_empty() && manifest.snapshot.is_none() {
         return Err(format!("Step {step} has no files"));
     }
+    let homes = home_keys();
+    let snap_root = match &manifest.snapshot {
+        Some(snap) => Some(check_snapshot_root(&snap.root)?),
+        None => None,
+    };
+    if let (Some(snap), Some(root)) = (&manifest.snapshot, snap_root.as_deref()) {
+        let objects = conv_dir(&conv).join("objects");
+        for f in &snap.files {
+            let rel = safe_rel_path(&f.path, "snapshot path")?;
+            let obj_name = safe_bare_name(&f.object, "snapshot object")?;
+            check_regular_store_file(&objects.join(&obj_name), "snapshot object")?;
+            check_no_symlinks_under(root, &rel, true)?;
+        }
+    }
+    for entry in &manifest.files {
+        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        check_no_symlinks_abs(
+            &path,
+            snap_root.as_deref(),
+            entry.kind == EntryKind::Content,
+        )?;
+        if entry.kind == EntryKind::Content
+            && !sensitive(&entry.path, &homes)
+            && !sensitive(&canonical_key(&path), &homes)
+        {
+            let blob = entry
+                .blob
+                .as_deref()
+                .ok_or_else(|| format!("missing blob for {}", entry.path))?;
+            let blob_name = safe_bare_name(blob, "checkpoint blob")?;
+            check_regular_store_file(&src_dir.join("blobs").join(&blob_name), "checkpoint blob")?;
+        }
+    }
+
     // Undo step: snapshot current bytes for every path we are about to change,
     // and the whole workspace when the step holds a workspace snapshot.
     let undo = begin_step(&conv).ok_or_else(|| "Could not open undo step".to_string())?;
     for entry in &manifest.files {
         let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if fs::symlink_metadata(&path).is_ok_and(|m| is_link(&path, &m)) {
+            continue;
+        }
         before_write(&path);
     }
-    if let Some(snap) = &manifest.snapshot {
-        let root = PathBuf::from(snap.root.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if let Some(root) = snap_root.as_deref() {
         let undo_dir = step_dir(&conv, undo);
         if let Some(mut undo_manifest) = load_manifest(&undo_dir)
-            && let Some(now) = take_snapshot(&conv, &root, "/rewind step")
+            && let Some(now) = take_snapshot(&conv, root, "/rewind step")
         {
             undo_manifest.snapshot = Some(now);
             save_manifest(&undo_dir, &undo_manifest)?;
@@ -1029,7 +1312,6 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
     }
     ACTIVE.with(|slot| *slot.borrow_mut() = None);
 
-    let homes = home_keys();
     let mut restored = 0usize;
     let mut removed = 0usize;
     // The snapshot is the state before the step's first shell command; a
@@ -1040,17 +1322,20 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
         removed += moved;
     }
     for entry in &manifest.files {
-        if sensitive(&entry.path, &homes) {
+        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if sensitive(&entry.path, &homes) || sensitive(&canonical_key(&path), &homes) {
             continue;
         }
-        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
         match entry.kind {
             EntryKind::Content => {
+                check_no_symlinks_abs(&path, snap_root.as_deref(), true)?;
                 let blob = entry
                     .blob
                     .as_deref()
                     .ok_or_else(|| format!("missing blob for {}", entry.path))?;
-                let src = src_dir.join("blobs").join(blob);
+                let blob_name = safe_bare_name(blob, "checkpoint blob")?;
+                let src = src_dir.join("blobs").join(&blob_name);
+                check_regular_store_file(&src, "checkpoint blob")?;
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
@@ -1060,17 +1345,27 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
                 restored += 1;
             }
             EntryKind::Created => {
-                if path.is_file() {
-                    // Bytes already sit in the undo step; move the live file into the store.
-                    let stash = src_dir.join("removed").join(blob_name(&entry.path));
-                    if let Some(parent) = stash.parent() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                check_no_symlinks_abs(&path, snap_root.as_deref(), false)?;
+                let stash = src_dir.join("removed").join(blob_name(&entry.path));
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if is_link(&path, &meta) => {
+                        move_symlink_aside(&path, &stash)?;
+                        removed += 1;
                     }
-                    if fs::rename(&path, &stash).is_err() {
-                        copy_file_bytes(&path, &stash)?;
-                        fs::remove_file(&path).map_err(|e| e.to_string())?;
+                    Ok(meta) if meta.is_file() => {
+                        // Bytes already sit in the undo step; move the live file into the store.
+                        if let Some(parent) = stash.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        if fs::rename(&path, &stash).is_err() {
+                            copy_file_bytes(&path, &stash)?;
+                            fs::remove_file(&path).map_err(|e| e.to_string())?;
+                        }
+                        removed += 1;
                     }
-                    removed += 1;
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
                 }
             }
         }
@@ -1816,6 +2111,219 @@ mod tests {
         save_manifest(&step_dir, &m).unwrap();
         assert!(manifest_path(&step_dir).is_file());
         assert!(load_manifest(&step_dir).is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_snapshot_refuses_file_and_parent_symlinks() {
+        let (base, ws, _guard) = scratch("snap-sym");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("a.txt");
+        fs::write(&file, b"snap-bytes").unwrap();
+
+        let step = begin_step("conv-snap-sym").unwrap();
+        assert_eq!(before_shell(&ws, "rm -f sub/a.txt"), 1);
+
+        // 1. Leaf symlink at restored path is refused
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&victim, &file).unwrap();
+        let err = restore_step("conv-snap-sym", step).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // 2. Parent directory swapped for symlink is refused
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let err = restore_step("conv-snap-sym", step).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!outside.join("a.txt").exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_step_refuses_symlinks_and_moves_created_symlink_aside_safely() {
+        let (base, ws, _guard) = scratch("step-sym");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+
+        // 1. EntryKind::Content leaf symlink refused
+        let file = ws.join("note.txt");
+        fs::write(&file, b"orig").unwrap();
+        let s1 = begin_step("conv-step-leaf").unwrap();
+        before_write(&file);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&victim, &file).unwrap();
+        assert!(restore_step("conv-step-leaf", s1).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        fs::remove_file(&file).unwrap();
+
+        // 2. EntryKind::Content parent symlink refused
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_file = sub.join("x.txt");
+        fs::write(&sub_file, b"orig-sub").unwrap();
+        let s2 = begin_step("conv-step-parent").unwrap();
+        before_write(&sub_file);
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        assert!(restore_step("conv-step-parent", s2).is_err());
+        assert!(!outside.join("x.txt").exists());
+        fs::remove_file(&sub).unwrap();
+
+        // 3. EntryKind::Created under symlinked parent is refused and leaves outside file intact
+        let created_sub = sub.join("created.txt");
+        let s3 = begin_step("conv-step-created-parent").unwrap();
+        before_write(&created_sub);
+        let outside_created = outside.join("created.txt");
+        fs::write(&outside_created, b"keep-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        assert!(restore_step("conv-step-created-parent", s3).is_err());
+        assert_eq!(fs::read(&outside_created).unwrap(), b"keep-outside");
+        fs::remove_file(&sub).unwrap();
+
+        // 4. EntryKind::Created leaf symlink is moved aside without touching its target
+        let created_link = ws.join("new-link");
+        let s4 = begin_step("conv-step-created-link").unwrap();
+        before_write(&created_link);
+        std::os::unix::fs::symlink(&victim, &created_link).unwrap();
+        let msg = restore_step("conv-step-created-link", s4).unwrap();
+        assert!(msg.contains("1 new file(s) moved aside"), "{msg}");
+        assert!(fs::symlink_metadata(&created_link).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // 5. entry.path outside manifest.snapshot.root is refused
+        fs::write(ws.join("seed.txt"), b"s").unwrap();
+        let s5 = begin_step("conv-step-outside-root").unwrap();
+        assert_eq!(before_shell(&ws, "rm -f seed.txt"), 1);
+        let dir5 = step_dir("conv-step-outside-root", s5);
+        let mut m5 = load_manifest(&dir5).unwrap();
+        m5.files.push(FileEntry {
+            path: path_key(&victim),
+            kind: EntryKind::Created,
+            blob: None,
+        });
+        save_manifest(&dir5, &m5).unwrap();
+        let err = restore_step("conv-step-outside-root", s5).unwrap_err();
+        assert!(err.contains("outside snapshot root"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_rejects_traversal_in_snapshot_and_step_manifest() {
+        let (base, ws, _guard) = scratch("trav");
+        let root_key = path_key(&ws);
+        let conv = "conv-trav";
+        let objects = conv_dir(conv).join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let good_obj = "0123456789abcdef";
+        fs::write(objects.join(good_obj), b"ok").unwrap();
+
+        let make_step = |step: u64, m: &Manifest| {
+            let dir = step_dir(conv, step);
+            fs::create_dir_all(dir.join("blobs")).unwrap();
+            save_manifest(&dir, m).unwrap();
+        };
+
+        // f.path traversal and absolute path
+        for (idx, bad_path) in ["../escape.txt", "/etc/passwd"].into_iter().enumerate() {
+            let step = (idx + 1) as u64;
+            make_step(
+                step,
+                &Manifest {
+                    step,
+                    created_at: 0,
+                    files: Vec::new(),
+                    snapshot: Some(Snapshot {
+                        root: root_key.clone(),
+                        command: "cmd".into(),
+                        files: vec![SnapFile {
+                            path: bad_path.into(),
+                            object: good_obj.into(),
+                        }],
+                        left_out: Vec::new(),
+                        complete: false,
+                    }),
+                },
+            );
+            assert!(
+                restore_step(conv, step).is_err(),
+                "f.path={bad_path} must fail"
+            );
+        }
+
+        // f.object traversal
+        make_step(
+            3,
+            &Manifest {
+                step: 3,
+                created_at: 0,
+                files: Vec::new(),
+                snapshot: Some(Snapshot {
+                    root: root_key.clone(),
+                    command: "cmd".into(),
+                    files: vec![SnapFile {
+                        path: "ok.txt".into(),
+                        object: "../secret".into(),
+                    }],
+                    left_out: Vec::new(),
+                    complete: false,
+                }),
+            },
+        );
+        assert!(
+            restore_step(conv, 3).is_err(),
+            "f.object traversal must fail"
+        );
+
+        // entry.blob traversal
+        make_step(
+            4,
+            &Manifest {
+                step: 4,
+                created_at: 0,
+                files: vec![FileEntry {
+                    path: path_key(&ws.join("a.txt")),
+                    kind: EntryKind::Content,
+                    blob: Some("../secret".into()),
+                }],
+                snapshot: None,
+            },
+        );
+        assert!(
+            restore_step(conv, 4).is_err(),
+            "entry.blob traversal must fail"
+        );
+
+        // entry.path with ..
+        make_step(
+            5,
+            &Manifest {
+                step: 5,
+                created_at: 0,
+                files: vec![FileEntry {
+                    path: format!("{root_key}/../outside.txt"),
+                    kind: EntryKind::Created,
+                    blob: None,
+                }],
+                snapshot: None,
+            },
+        );
+        assert!(restore_step(conv, 5).is_err(), "entry.path .. must fail");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

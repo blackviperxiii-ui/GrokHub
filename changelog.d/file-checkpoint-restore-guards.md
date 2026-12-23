@@ -1,0 +1,1 @@
+- Guard `file_checkpoint` restore (`restore_snapshot` and `restore_step`) against file/parent symlinks, Windows junctions, and path traversal in snapshot paths, object/blob names, and step entries, and handle created leaf symlinks via `symlink_metadata` without following their targets.
