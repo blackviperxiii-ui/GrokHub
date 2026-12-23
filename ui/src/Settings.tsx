@@ -185,6 +185,7 @@ export function Settings({
 
   // Runs each time Settings shows.
   useEffect(() => {
+    if (!shown) return;
     const seq = ++loadSeq.current;
     getSettings().then(
       (next) => {
@@ -194,7 +195,7 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
-  }, [fail]);
+  }, [fail, shown]);
 
   function retryLoad() {
     clear();
@@ -335,7 +336,7 @@ export function Settings({
   }, [category, settings, caps.remote]);
 
   useEffect(() => {
-    if (!onClose) return;
+    if (!shown || !onClose) return;
     function onKey(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       // Esc belongs to a field or list that is using it, such as the palette.
@@ -345,7 +346,7 @@ export function Settings({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, shown]);
 
   // Every switch applies at once.
   async function flipAutostart(on: boolean) {

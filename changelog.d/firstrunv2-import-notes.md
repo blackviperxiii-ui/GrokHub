@@ -1,0 +1,1 @@
+- First-run setup: Add notes saves imported drafts and shows a status line instead of a warning.
