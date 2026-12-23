@@ -1,0 +1,1 @@
+- Docs: note Windows Authenticode signing in the release downloads section.

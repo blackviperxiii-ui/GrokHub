@@ -45,6 +45,8 @@ Download the installer or bundle for your platform from the [latest GitHub relea
 - **Linux (x86_64):** download the `.AppImage` or `.deb` (`nyx-agent-v*-linux-amd64.AppImage` or `.deb`).
 - **macOS (Apple silicon):** download `nyx-agent-v*-macos-arm64.dmg` from tagged or nightly releases (unsigned; right-click the app and choose **Open** on first launch).
 
+Windows builds and installers are Authenticode-signed with Azure Trusted Signing, and macOS builds are unsigned and notarization-free (right-click and choose **Open** on first launch).
+
 Every release includes `SHA256SUMS` and `SHA256SUMS.minisig` signed with [`packaging/minisign.pub`](packaging/minisign.pub):
 
 ```bash
