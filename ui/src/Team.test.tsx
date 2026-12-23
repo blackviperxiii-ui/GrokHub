@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentProfile, AgentTask, AgentTeam, PairedComputer, TeamPage } from "./teamApi";
@@ -602,6 +602,69 @@ describe("the task log when a read fails", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Team poll errors and repeat saves", () => {
+  it("clears a poll error thrown as an Error once the log reads again", async () => {
+    const asked: AgentTask = {
+      id: "task-1",
+      from: "person",
+      to: "writer",
+      state: "TASK_STATE_COMPLETED",
+      asked: "Status check?",
+      reply: "All green.",
+      started_ms: 1,
+      ended_ms: 2,
+    };
+    api.getAgentTasks
+      .mockResolvedValueOnce([asked])
+      .mockRejectedValueOnce(new Error("the log is busy"))
+      .mockResolvedValue([asked]);
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
+    try {
+      render(<Team />);
+      expect(await screen.findByText("Status check?")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("the log is busy");
+      expect(status).not.toHaveTextContent("Error:");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves once when the form is sent twice before the page updates", async () => {
+    let finish: (page: TeamPage) => void = () => {};
+    api.saveAgent.mockImplementation(
+      () =>
+        new Promise<TeamPage>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<Team />);
+    await editWriter();
+    const form = screen.getByRole("form", { name: "Edit Writer" });
+
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(api.saveAgent).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      finish(PAGE);
+    });
+    expect(await screen.findByText("Saved Writer.")).toBeInTheDocument();
   });
 });
 

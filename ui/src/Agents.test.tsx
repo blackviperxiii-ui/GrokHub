@@ -469,6 +469,33 @@ describe("Agents", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("That chat isn't open in this browser.");
   });
 
+  it("shows a refused stop as a clean message, without the raw Error prefix", async () => {
+    api.getQueue.mockResolvedValue(QUEUE);
+    api.stopTask.mockRejectedValue(new Error("helper already gone"));
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const row = await screen.findByRole("listitem", { name: "cargo test --workspace" });
+    await userEvent.click(within(row).getByRole("button", { name: "Stop" }));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("helper already gone");
+    expect(status).not.toHaveTextContent("Error:");
+  });
+
+  it("a first read that fails shows an alert with Try again, which reads the queue again", async () => {
+    api.getQueue.mockRejectedValueOnce(new Error("queue file is locked")).mockResolvedValue(QUEUE);
+    render(<Agents conversationId="shell-c1" onOpenChat={() => {}} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("queue file is locked");
+    expect(alert).not.toHaveTextContent("Error:");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("list", { name: "Tasks" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(api.getQueue).toHaveBeenCalledTimes(2);
+  });
+
   it("a row opens its chat", async () => {
     api.getQueue.mockResolvedValue(QUEUE);
     const onOpenChat = vi.fn();
@@ -2333,6 +2360,10 @@ describe("Agents", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(onRun).toHaveBeenCalledWith("Summarize today's build logs", "shell-t7");
     expect(within(row).getByText("running")).toBeInTheDocument();
+    const run = within(row).getByRole("button", { name: "Run" });
+    expect(run).toBeDisabled();
+    await userEvent.click(run);
+    expect(onRun).toHaveBeenCalledTimes(1);
   });
 
   it("a job that leaves the queue does not hand its running label to the next one", async () => {

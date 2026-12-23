@@ -27,6 +27,7 @@ import {
   type TodoState,
 } from "./api";
 import { CodeShip } from "./CodeShip";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
 import { StatusTracker, statusFromWork } from "./Progress";
 import { TaskDetailWindow } from "./TaskDetail";
@@ -564,6 +565,8 @@ export function Agents({
   /** The chat on screen now, for a call that answers after a switch. */
   const onScreen = useRef(conversationId);
   const queueSeq = useRef(0);
+  /** Bumped by Try again, so the queue read starts over. */
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     onScreen.current = conversationId;
   }, [conversationId]);
@@ -599,7 +602,7 @@ export function Agents({
           setNote(null);
         },
         (err) => {
-          if (!gone && mine === queueSeq.current) setNote(String(err));
+          if (!gone && mine === queueSeq.current) setNote(errorText(err));
         },
       );
     }
@@ -609,7 +612,7 @@ export function Agents({
       gone = true;
       stopPoll();
     };
-  }, [conversationId, active, live]);
+  }, [conversationId, active, live, reload]);
 
   useEffect(() => {
     if (!conversationId || !active || !live) return;
@@ -628,7 +631,7 @@ export function Agents({
           setNote(null);
         },
         (err) => {
-          if (!dropped && mine === queueSeq.current) setNote(String(err));
+          if (!dropped && mine === queueSeq.current) setNote(errorText(err));
         },
       );
     }
@@ -660,7 +663,7 @@ export function Agents({
       stopGap?.();
       stopPoll();
     };
-  }, [conversationId, active, live]);
+  }, [conversationId, active, live, reload]);
 
   // The checks are read when the section shows, when the review, the helper
   // work or the turn changes, and when asked. A snapshot of the project is
@@ -692,7 +695,7 @@ export function Agents({
         });
       },
       (err) => {
-        if (!gone) setShipNote(String(err));
+        if (!gone) setShipNote(errorText(err));
       },
     );
     return () => {
@@ -729,7 +732,7 @@ export function Agents({
       setAllowed([]);
       onShipped?.();
     } catch (err) {
-      if (onScreen.current === id) setCommitSaid(String(err));
+      if (onScreen.current === id) setCommitSaid(errorText(err));
     } finally {
       if (onScreen.current === id) setCommitting(false);
     }
@@ -750,7 +753,7 @@ export function Agents({
         setQueue(next);
       }
     } catch (err) {
-      if (onScreen.current === id) setCommitSaid(String(err));
+      if (onScreen.current === id) setCommitSaid(errorText(err));
     }
   }
 
@@ -768,7 +771,7 @@ export function Agents({
       setCommitSaid(`On ${made} now.`);
       setShipAsk((n) => n + 1);
     } catch (err) {
-      if (onScreen.current === id) setCommitSaid(String(err));
+      if (onScreen.current === id) setCommitSaid(errorText(err));
     }
   }
 
@@ -788,7 +791,7 @@ export function Agents({
       );
       setShipAsk((n) => n + 1);
     } catch (err) {
-      if (onScreen.current === id) setTestSaid(String(err));
+      if (onScreen.current === id) setTestSaid(errorText(err));
     } finally {
       if (onScreen.current === id) setTesting(false);
     }
@@ -805,7 +808,7 @@ export function Agents({
       setQueue(next);
       setNote(null);
     } catch (err) {
-      if (onScreen.current === id) setNote(String(err));
+      if (onScreen.current === id) setNote(errorText(err));
     } finally {
       if (onScreen.current === id) setBusy(null);
     }
@@ -825,7 +828,7 @@ export function Agents({
       setSteerText("");
       setNote(null);
     } catch (err) {
-      if (onScreen.current === id) setNote(String(err));
+      if (onScreen.current === id) setNote(errorText(err));
     } finally {
       if (onScreen.current === id) setBusy(null);
     }
@@ -849,7 +852,7 @@ export function Agents({
       setQueue(next);
       setSaid(workOutcome(work, action, next));
     } catch (err) {
-      if (onScreen.current === id) setRefused({ key: work.key, text: String(err) });
+      if (onScreen.current === id) setRefused({ key: work.key, text: errorText(err) });
     } finally {
       if (onScreen.current === id) {
         setBusy(null);
@@ -950,10 +953,30 @@ export function Agents({
         running > 0 && <div className="card-buttons">{stopAllButton}</div>
       )}
       {!onOpenChat && <p className="note">{TASKS_NOTE}</p>}
-      {note && (
-        <p className="status status--error" role="status">
-          {note}
-        </p>
+      {note && queue === null ? (
+        <>
+          <p className="status status--error" role="alert">
+            {note}
+          </p>
+          <div className="card-buttons">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setNote(null);
+                setReload((n) => n + 1);
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        </>
+      ) : (
+        note && (
+          <p className="status status--error" role="status">
+            {note}
+          </p>
+        )
       )}
       {!conversationId && (
         <div className="wb-empty-state">
@@ -985,7 +1008,12 @@ export function Agents({
                 <div className="card-title">{job.title}</div>
                 <div className="card-status">{started.includes(jobKey(job)) ? "running" : job.status}</div>
                 <div className="card-buttons">
-                  <button type="button" className="quiet" onClick={() => run(job)}>
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={started.includes(jobKey(job))}
+                    onClick={() => run(job)}
+                  >
                     Run
                   </button>
                 </div>
