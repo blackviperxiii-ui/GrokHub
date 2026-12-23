@@ -645,6 +645,8 @@ fn measure_first_load_http_checked(
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(180)),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let auth = format!("Bearer {token}");
@@ -663,7 +665,8 @@ fn measure_first_load_http_checked(
         .post(&url)
         .header("Authorization", &auth)
         .send_json(request("Say ok.", 4))
-        .map_err(|e| format!("first-load warmup failed: {e}"))?
+        .map_err(|e| format!("first-load warmup failed: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_string()
         .map_err(|e| format!("first-load warmup body failed: {e}"))?;
 
@@ -674,7 +677,8 @@ fn measure_first_load_http_checked(
         .post(&url)
         .header("Authorization", &auth)
         .send_json(request(&prompt, 32))
-        .map_err(|e| format!("first-load bench failed: {e}"))?
+        .map_err(|e| format!("first-load bench failed: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_string()
         .map_err(|e| format!("first-load bench body failed: {e}"))?;
     let elapsed_secs = started.elapsed().as_secs_f64().max(1e-6);

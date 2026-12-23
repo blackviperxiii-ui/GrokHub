@@ -175,6 +175,8 @@ impl HttpLocalRuntime {
         Self::agent_with(nyx_core::http::Opts {
             connect: std::time::Duration::from_secs(5),
             read: Some(Self::READ_TIMEOUT),
+            redirects: 0,
+            resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
         })
     }
@@ -232,6 +234,10 @@ impl HttpLocalRuntime {
                 crate::circuit_breaker::global().record_failure(&cb_key);
                 Ok(resp)
             }
+            Ok(resp) if (300..400).contains(&resp.status()) => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+                reject_redirect(resp)
+            }
             Ok(resp) => {
                 crate::circuit_breaker::global().record_success(&cb_key);
                 Ok(resp)
@@ -263,7 +269,7 @@ impl HttpLocalRuntime {
     ) -> Result<String, String> {
         let _busy = self.call_busy();
         let resp = self.post_chat(messages, false, None, slot, lean)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
             self.note_chat_load_error(status, &body);
@@ -312,7 +318,7 @@ impl HttpLocalRuntime {
             .header("Content-Type", "application/json")
             .send_json(body)
             .map_err(request_failed_http)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let err_body = resp.into_string().unwrap_or_default();
             return Err(status_message(status, &err_body));
@@ -504,13 +510,16 @@ impl HttpLocalRuntime {
         let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: std::time::Duration::from_secs(2),
             read: Some(std::time::Duration::from_secs(2)),
+            redirects: 0,
+            resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
         });
         let v: Value = agent
             .get(&self.props_url())
             .header("Authorization", &format!("Bearer {}", self.token))
             .call()
-            .ok()?
+            .ok()
+            .and_then(|r| reject_redirect(r).ok())?
             .into_json()
             .ok()?;
         n_ctx_from_props(&v)
@@ -546,7 +555,7 @@ impl HttpLocalRuntime {
             return Err("cancelled".into());
         }
         let result = match sent {
-            Ok(resp) if resp.status() >= 400 => {
+            Ok(resp) if resp.status() >= 300 => {
                 let code = resp.status();
                 let body = resp.into_string().unwrap_or_default();
                 Err(StatusBody { code, body })
@@ -614,7 +623,7 @@ impl LocalRuntime for HttpLocalRuntime {
     ) -> Result<String, String> {
         let _busy = self.call_busy();
         let resp = self.post_chat(messages, true, effort, None, None)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
             self.note_chat_load_error(status, &body);
@@ -971,6 +980,19 @@ fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
         }
     }
     changed
+}
+
+/// The zero-hop HTTP facade returns redirect responses for callers to inspect.
+pub(super) fn reject_redirect(
+    response: nyx_core::http::Response,
+) -> Result<nyx_core::http::Response, String> {
+    if (300..400).contains(&response.status()) {
+        return Err(format!(
+            "local model HTTP {}: redirect refused",
+            response.status()
+        ));
+    }
+    Ok(response)
 }
 
 fn status_message(code: u16, body: &str) -> String {
@@ -2418,6 +2440,67 @@ mod tests {
             .unwrap();
         handle.join().unwrap();
         assert_eq!(vecs, vec![vec![0.5, 0.5], vec![0.25, 0.75]]);
+    }
+
+    #[test]
+    fn local_embeddings_refuse_307_without_replaying_the_request() {
+        use std::io::{BufRead, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", source.local_addr().unwrap());
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/unexpected", target.local_addr().unwrap());
+
+        // If a regression follows the redirect, reply with valid embeddings
+        // so the test fails promptly instead of waiting for a long read timeout.
+        let target_thread = std::thread::spawn(move || {
+            let Some(mut tcp) = accept_fixture(&target) else {
+                return false;
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            read_request(&mut tcp);
+            write_status(&mut tcp, 200, r#"{"data":[{"index":0,"embedding":[0.5]}]}"#);
+            true
+        });
+        fn read_request(tcp: &mut std::net::TcpStream) {
+            let mut reader = std::io::BufReader::new(tcp);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+        }
+        let source_thread = std::thread::spawn(move || {
+            let mut tcp = accept_fixture(&source).expect("embedding client did not connect");
+            tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            read_request(&mut tcp);
+            let body = r#"{"data":[{"index":0,"embedding":[0.5]}]}"#;
+            write!(
+                tcp,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+        let rt = HttpLocalRuntime::new(base, "test-token").with_model("embed");
+        let result = rt.embed(&["test".into()], Some("embed"));
+        source_thread.join().unwrap();
+        assert!(
+            !target_thread.join().unwrap(),
+            "redirect target was contacted"
+        );
+        assert!(result.unwrap_err().contains("307"));
     }
 
     const CONTEXT_400: &str =
