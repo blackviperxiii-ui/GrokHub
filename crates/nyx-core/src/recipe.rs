@@ -99,16 +99,105 @@ pub fn act_window_search_bin(has_xdotool: bool) -> Option<&'static str> {
 }
 
 /// PATH lookup that does not spawn `which` (missing on some GUI PATHs).
+/// Splits `path_env` with the OS separator so Windows drive letters stay
+/// intact. On Windows a bare name also matches `PATHEXT` suffixes.
 pub fn bin_on_path(name: &str, path_env: &str, extra_dirs: &[&str]) -> bool {
+    let owned = os_pathext();
+    let ext_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    lookup_bin(name, std::env::split_paths(path_env), extra_dirs, &ext_refs)
+}
+
+fn os_pathext() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        parse_pathext(&raw)
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn parse_pathext(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect()
+}
+
+fn lookup_bin(
+    name: &str,
+    dirs: impl IntoIterator<Item = std::path::PathBuf>,
+    extra_dirs: &[&str],
+    pathext: &[&str],
+) -> bool {
     let name = name.trim();
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return false;
     }
-    path_env
-        .split(':')
-        .chain(extra_dirs.iter().copied())
-        .filter(|d| !d.is_empty())
-        .any(|d| std::path::Path::new(d).join(name).is_file())
+    let candidates = command_file_names(name, pathext);
+    dirs.into_iter()
+        .chain(
+            extra_dirs
+                .iter()
+                .copied()
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from),
+        )
+        .filter(|d| !d.as_os_str().is_empty())
+        .any(|d| candidates.iter().any(|n| d.join(n).is_file()))
+}
+
+fn command_file_names(name: &str, pathext: &[&str]) -> Vec<String> {
+    let mut names = vec![name.to_string()];
+    if std::path::Path::new(name).extension().is_some() {
+        return names;
+    }
+    for ext in pathext {
+        let ext = ext.trim();
+        if ext.is_empty() {
+            continue;
+        }
+        let dotted = if ext.starts_with('.') {
+            ext.to_string()
+        } else {
+            format!(".{ext}")
+        };
+        names.push(format!("{name}{dotted}"));
+        let lower = dotted.to_ascii_lowercase();
+        if lower != dotted {
+            names.push(format!("{name}{lower}"));
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+fn bin_on_path_with(
+    name: &str,
+    path_env: &str,
+    extra_dirs: &[&str],
+    sep: char,
+    pathext: &[&str],
+) -> bool {
+    lookup_bin(
+        name,
+        path_env
+            .split(sep)
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from),
+        extra_dirs,
+        pathext,
+    )
 }
 
 pub fn default_bin_extra_dirs(home: &str) -> Vec<String> {
@@ -1423,5 +1512,51 @@ mod tests {
             ]]
         );
         assert!(relative_move_steps(HandsBackend::Xdotool, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn bin_on_path_keeps_windows_drive_letters_and_pathext() {
+        let root = std::env::temp_dir().join(format!("grokhub-winpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive_c = root.join("C:").join("Program Files").join("nodejs");
+        let drive_d = root.join("D:").join("tools");
+        std::fs::create_dir_all(&drive_c).unwrap();
+        std::fs::create_dir_all(&drive_d).unwrap();
+        std::fs::write(drive_c.join("npx.cmd"), b"").unwrap();
+        std::fs::write(drive_d.join("uvx.exe"), b"").unwrap();
+        let win_path = format!("{};{}", drive_c.display(), drive_d.display());
+        let pathext = [".COM", ".EXE", ".BAT", ".CMD"];
+        assert!(bin_on_path_with("npx", &win_path, &[], ';', &pathext));
+        assert!(bin_on_path_with("uvx", &win_path, &[], ';', &pathext));
+        assert!(!bin_on_path_with("npx", &win_path, &[], ':', &pathext));
+        assert!(!bin_on_path_with(
+            "missing-mcp",
+            &win_path,
+            &[],
+            ';',
+            &pathext
+        ));
+        assert!(bin_on_path_with("npx.cmd", &win_path, &[], ';', &[]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bin_on_path_windows_uses_split_paths_and_pathext() {
+        let root = std::env::temp_dir().join(format!("grokhub-winpath-os-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive_c = root.join("c-tools");
+        let drive_d = root.join("d-tools");
+        std::fs::create_dir_all(&drive_c).unwrap();
+        std::fs::create_dir_all(&drive_d).unwrap();
+        std::fs::write(drive_c.join("npx.cmd"), b"").unwrap();
+        std::fs::write(drive_d.join("uvx.exe"), b"").unwrap();
+        let win_path = std::env::join_paths([&drive_c, &drive_d]).unwrap();
+        let win_path = win_path.to_str().unwrap();
+        assert!(win_path.contains(';'), "{win_path}");
+        assert!(bin_on_path("npx", win_path, &[]));
+        assert!(bin_on_path("uvx", win_path, &[]));
+        assert!(!bin_on_path("missing-mcp", win_path, &[]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
