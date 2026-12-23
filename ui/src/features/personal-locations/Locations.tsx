@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import {
   addPersonalLocation,
@@ -33,47 +33,97 @@ function coords(lat: number, lon: number): string {
   return `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
 }
 
+type SearchState = "idle" | "searching" | "done";
+
 /** Personal tab: search-to-fill saved locations, one active. */
 export function Locations() {
   const [view, setView] = useState<PersonalLocations | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [label, setLabel] = useState("");
   const [hits, setHits] = useState<LocationHit[]>([]);
+  const [search, setSearch] = useState<SearchState>("idle");
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const alive = useRef(true);
+  const searchSeq = useRef(0);
+  const searchTimer = useRef<number | undefined>(undefined);
+  const saving = useRef(false);
 
-  useEffect(() => {
-    getPersonalLocations().then(setView, (err) => setNote(errorText(err)));
+  const load = useCallback(() => {
+    getPersonalLocations().then(
+      (next) => {
+        if (alive.current) setView(next);
+      },
+      (err) => {
+        if (alive.current) setLoadError(errorText(err));
+      },
+    );
   }, []);
 
   useEffect(() => {
-    const trimmed = query.trim();
+    alive.current = true;
+    load();
+    return () => {
+      alive.current = false;
+      searchSeq.current += 1;
+      window.clearTimeout(searchTimer.current);
+    };
+  }, [load]);
+
+  function retryLoad() {
+    setLoadError(null);
+    load();
+  }
+
+  function changeQuery(next: string) {
+    setQuery(next);
+    const seq = ++searchSeq.current;
+    window.clearTimeout(searchTimer.current);
+    const trimmed = next.trim();
     if (trimmed.length < 2) {
       setHits([]);
+      setSearch("idle");
       return;
     }
-    const timer = window.setTimeout(() => {
-      searchPersonalLocations(trimmed).then(setHits, (err) => setNote(errorText(err)));
+    setSearch("searching");
+    searchTimer.current = window.setTimeout(() => {
+      searchPersonalLocations(trimmed).then(
+        (found) => {
+          if (seq !== searchSeq.current) return;
+          setHits(found);
+          setSearch("done");
+        },
+        (err) => {
+          if (seq !== searchSeq.current) return;
+          setNote(errorText(err));
+          setSearch("idle");
+        },
+      );
     }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [query]);
+  }
 
-  async function save(change: () => Promise<PersonalLocations>) {
+  async function save(change: () => Promise<PersonalLocations>): Promise<boolean> {
+    if (saving.current) return false;
+    saving.current = true;
     setBusy(true);
     setNote(null);
     try {
-      setView(await change());
+      const next = await change();
+      if (alive.current) setView(next);
+      return true;
     } catch (err) {
-      setNote(errorText(err));
+      if (alive.current) setNote(errorText(err));
+      return false;
     } finally {
-      setBusy(false);
+      saving.current = false;
+      if (alive.current) setBusy(false);
     }
   }
 
   async function pick(hit: LocationHit) {
-    await save(() => addPersonalLocation(hit, label));
-    setQuery("");
-    setHits([]);
+    if (!(await save(() => addPersonalLocation(hit, label))) || !alive.current) return;
+    changeQuery("");
     setLabel("");
   }
 
@@ -89,7 +139,7 @@ export function Locations() {
         <input
           value={query}
           disabled={busy}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => changeQuery(e.target.value)}
           autoComplete="off"
         />
       </label>
@@ -102,6 +152,10 @@ export function Locations() {
           onChange={(e) => setLabel(e.target.value)}
         />
       </label>
+      {search === "searching" && <p className="note">Searching…</p>}
+      {search === "done" && hits.length === 0 && (
+        <p className="note">No matching places found.</p>
+      )}
       {hits.length > 0 && (
         <ul className="personal-locations-hits" aria-label="Location search results">
           {hits.map((hit) => (
@@ -117,6 +171,16 @@ export function Locations() {
           ))}
         </ul>
       )}
+      {loadError && (
+        <div className="personal-locations-load-error" role="alert">
+          <p className="note warn">Couldn't load saved locations. {loadError}</p>
+          <button type="button" onClick={retryLoad}>
+            Try again
+          </button>
+        </div>
+      )}
+      {!view && !loadError && <p className="note">Loading saved locations…</p>}
+      {view && view.locations.length === 0 && <p className="note">No saved locations yet.</p>}
       {view && view.locations.length > 0 && (
         <ul className="personal-locations-saved" aria-label="Saved locations">
           {view.locations.map((row) => {
