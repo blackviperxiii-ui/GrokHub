@@ -1,5 +1,4 @@
 # Compass: AMR (agent memory repo, M0–M4, Spike-5a user model)
-
 ## Owns
 - The `amr/` store under the cabin config dir: `amr/README.md` (`amr_schema: 1`), `nodes/<id>.md`, `nodes/<id>.sealed` (personal or sensitive, Spike-4b), `nodes/<id>.tombstone` (forgotten, M1), `edges/edges.jsonl`, `dreams/import-<date>.md` (M2 import report), `dreams/<date>.md` (M3 nightly dream report), `dreams/forget-<date>.md` (Spike-5a id-only forget notes), and `index.sqlite` (FTS5 over plain nodes, rebuildable; sealed nodes index in memory only). M4 (Spike-3a): one `trail` node per chat turn with harness spans, written at harness_turn_end from already-redacted span fields only (tool counts, decisions, `ui_changed`, Spike-1a findings, verify result, span refs; at most 1,200 chars). Raw spans stay in `spans/<session>.jsonl`.
 - Node schema (nine types incl. Spike-5a `routine`, `need`, `mind_prior`; optional `consent_ref` and `sensitivity` lines; five edge relations), `NodeId` validation, the `MemoryEngine` seam (`recall`, `note`, `reflect`, `remember`, `link`, `forget`, `scratch`), and the M1 writers, dual-read and M2 import that run only when `memory_backend` is `amr`. `LegacyMemory` adapts SOUL/USER/MEMORY.
@@ -31,12 +30,6 @@
 - `Sealer` is a trait so nyx-core stays crypto-free; `LearnedVault` in nyx-agent implements it, with the node id as AAD. Trail edges: the trail `references` the chat's older nodes (`source: chat:<id>`); a fact or preference from the chat created since the turn's first step links `learned_from_span` to the trail. The trail writer and amr_remember_facts (`link_learned`) both try, so whichever runs second links it; `link_once` keeps it to one line.
 - Dream compares `updated` / `created` as strings against RFC 3339 cutoffs (keep `unix_ms_to_rfc3339` stamps). A node with any edge is left alone, except an earlier winner (only outgoing `supersedes`). A same-day rerun that changes nothing keeps that day's report byte for byte.
 - Not synced: do not add `amr/` to hub sync. Separate from the native engine's sqlite memory in `crates/nyx-agent/src/memory.rs`. poll_reflect reads an empty `MemoryEdit::next` with a diff as an AMR reflect. AMR `/recall` reads learning.json only for `habit:` and `skip:` lines; the rest were imported.
+- Personal and Learned share AMR cards; user corrections, pause/forget and wipe must remain authoritative. See the detailed controls guide.
 ## See also
-- [nyx-core](nyx-core.md), [slash](slash.md), app-config
-
-## Personal corrections and learning controls
-
-- Personal and Learned work on the same AMR cards. The in-window UI notification carries no card contents; each pane reloads through the existing memory command. Refreshing a pane does not discard unsaved notes.
-- Editing an inferred card replaces its wording with a user-authored correction, keeps its category, and removes its old inferred notes rather than presenting them as the user's instruction. Repeated reflection does not enrich a user-authored, paused, or superseded card or add more private metadata to a less restricted card. A generated USER.md is a display copy, never a fallback for missing active Chat context; independently written USER.md keeps its existing fallback behavior.
-- Personal's write switch is still enforced. Turning it off does not start or stop activity learning, and it does not prevent pausing or forgetting cards already saved.
-- A confirmed Personal wipe closes the app's migration and old-chat cleanup undo paths. It is not secure erase and does not remove unrelated project records, locked private cards, independent activity-learning data, or exports.
+- [nyx-core](nyx-core.md), [slash](slash.md), [Personal memory controls](../personal-memory-controls.md), app-config
