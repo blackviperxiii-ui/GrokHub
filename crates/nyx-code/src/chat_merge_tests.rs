@@ -245,3 +245,98 @@ fn dash_switch_and_repo_override_are_treated_as_unknown() {
     assert!(decide(&dir, &cfg(), "git --git-dir=other/.git merge beta").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gh_api_query_fragment_and_graphql_merge_wait_for_the_person() {
+    let dir = repo("gh-api-gaps", "feature-x");
+    for command in [
+        "gh api -X PUT 'repos/o/r/pulls/12/merge?sha=abc123'",
+        "gh api -X PUT repos/o/r/pulls/12/merge/#frag",
+        "gh api -X PUT repos/o/r/pulls/12/merge/?draft=false",
+        "gh api graphql -f query='mutation { mergePullRequest(input: { pullRequestId: \"PR_1\" }) { pullRequest { merged } } }'",
+        "gh api graphql -F query='mutation Merge($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { clientMutationId } }'",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command).as_deref(),
+            Some(PR_MERGE),
+            "{command}"
+        );
+    }
+    for command in [
+        "gh api graphql -f query='query { repository(owner: \"o\", name: \"r\") { pullRequest(number: 12) { title } } }'",
+        "gh api 'repos/o/r/pulls/12?per_page=1'",
+    ] {
+        assert_eq!(decide(&dir, &cfg(), command), None, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_branch_follows_cd_and_git_dash_c_target_repo() {
+    let origin_main = repo("def-origin-main", "feature-x");
+    let trunk_repo = repo("def-trunk", "feature-x");
+    for args in [
+        vec!["branch", "trunk"],
+        vec!["update-ref", "refs/remotes/origin/trunk", "HEAD"],
+        vec![
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+        vec!["checkout", "-q", "trunk"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&trunk_repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    assert_eq!(
+        decide(
+            &origin_main,
+            &cfg(),
+            &format!("git -C {} merge feature-x", trunk_repo.display())
+        ),
+        Some(onto("trunk"))
+    );
+    assert_eq!(
+        decide(
+            &origin_main,
+            &cfg(),
+            &format!("cd {} && git merge feature-x", trunk_repo.display())
+        ),
+        Some(onto("trunk"))
+    );
+    assert_eq!(
+        decide(
+            &origin_main,
+            &cfg(),
+            &format!(
+                "cd {} && git checkout feature-x && git merge beta",
+                trunk_repo.display()
+            )
+        ),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&origin_main);
+    let _ = std::fs::remove_dir_all(&trunk_repo);
+}
+
+#[test]
+fn a_pull_the_reader_cannot_follow_waits() {
+    let dir = repo("hidden-pull", "feature-x");
+    for command in [
+        "$(echo git) pull origin main",
+        "`echo git` pull origin beta",
+    ] {
+        assert_eq!(
+            decide(&dir, &cfg(), command).as_deref(),
+            Some(UNREAD),
+            "{command}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
