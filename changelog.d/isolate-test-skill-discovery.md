@@ -1,0 +1,1 @@
+- Isolate unit tests from installed user skills and plugins while keeping explicit fixture-home discovery coverage.

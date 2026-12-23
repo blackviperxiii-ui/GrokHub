@@ -51,7 +51,7 @@ pub struct Here<'a> {
 }
 
 pub fn run(here: &Here<'_>, workspace: &std::path::Path, arguments: &str) -> ToolOutput {
-    let home = nyx_core::user_home();
+    let home = crate::skills::discovery_home();
     let skills = crate::skills::discover(
         workspace,
         home.as_deref(),
