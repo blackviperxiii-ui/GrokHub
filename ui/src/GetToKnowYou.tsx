@@ -169,6 +169,7 @@ export function OnboardStage({
   if (!shown) return null;
 
   const go = (to: Step) => {
+    if (saving || savingRef.current) return;
     setStep(to);
     if (to === "review") void run({ act: "draft", answers });
     else void run({ act: "keep", step: to, answers });
@@ -302,12 +303,12 @@ export function OnboardStage({
         {error && <p className="note warn">{error}</p>}
         <div className="first-run-foot">
           {back && (
-            <button type="button" className="chip" onClick={() => go(back)}>
+            <button type="button" className="chip" disabled={saving} onClick={() => go(back)}>
               Back
             </button>
           )}
           {step !== "done" && (
-            <button type="button" className="chip" onClick={skip}>
+            <button type="button" className="chip" disabled={saving} onClick={skip}>
               {importing ? "Cancel" : "Skip for now"}
             </button>
           )}

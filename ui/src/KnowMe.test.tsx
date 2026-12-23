@@ -110,4 +110,56 @@ describe("KnowMe", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Know me is off and everything it learned is gone.");
     expect(screen.getByRole("switch", { name: "Know me from this computer" })).not.toBeChecked();
   });
+
+  it("keeps the heading visible with Loading… while loading", async () => {
+    let resolveLoad: (v: KnowMeView) => void = () => {};
+    api.getKnowMe.mockReturnValue(
+      new Promise<KnowMeView>((resolve) => {
+        resolveLoad = resolve;
+      }),
+    );
+    render(<KnowMe />);
+    expect(screen.getByRole("region", { name: "Know me" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Know me" })).toBeInTheDocument();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    resolveLoad(view());
+    expect(await screen.findByRole("switch", { name: "Know me from this computer" })).toBeChecked();
+  });
+
+  it("shows an alert with Try again on load error and recovers when retried", async () => {
+    api.getKnowMe
+      .mockRejectedValueOnce("Could not read Know me settings.")
+      .mockResolvedValueOnce(view());
+    render(<KnowMe />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read Know me settings.");
+    expect(screen.getByRole("heading", { name: "Know me" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.getKnowMe).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("Stardew Valley")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores pending load resolution and rejection after unmount", async () => {
+    let rejectLoad: (reason?: unknown) => void = () => {};
+    api.getKnowMe.mockReturnValueOnce(
+      new Promise<KnowMeView>((_, reject) => {
+        rejectLoad = reject;
+      }),
+    );
+    const first = render(<KnowMe />);
+    first.unmount();
+    rejectLoad(new Error("late failure"));
+
+    let resolveLoad: (v: KnowMeView) => void = () => {};
+    api.getKnowMe.mockReturnValueOnce(
+      new Promise<KnowMeView>((resolve) => {
+        resolveLoad = resolve;
+      }),
+    );
+    const second = render(<KnowMe />);
+    second.unmount();
+    resolveLoad(view());
+    await Promise.resolve();
+    expect(api.getKnowMe).toHaveBeenCalledTimes(2);
+  });
 });

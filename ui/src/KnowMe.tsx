@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getKnowMe,
   knowMeDelete,
@@ -29,14 +29,55 @@ const TAG = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } 
  * computer, from the same file as the cabin. Delete and Wipe all ask first. */
 export function KnowMe() {
   const [view, setView] = useState<KnowMeView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [asking, setAsking] = useState<string | null>(null);
+  const loadSeq = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    getKnowMe().then(setView, (err) => setStatus(errorText(err)));
+    mountedRef.current = true;
+    const seq = ++loadSeq.current;
+    getKnowMe().then(
+      (next) => {
+        if (seq !== loadSeq.current) return;
+        setView(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (seq !== loadSeq.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+    return () => {
+      mountedRef.current = false;
+      loadSeq.current += 1;
+    };
   }, []);
+
+  function retryLoad() {
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setLoadError(null);
+    getKnowMe().then(
+      (next) => {
+        if (seq !== loadSeq.current) return;
+        setView(next);
+        setLoadError(null);
+        setLoading(false);
+      },
+      (err) => {
+        if (seq !== loadSeq.current) return;
+        setLoadError(errorText(err));
+        setLoading(false);
+      },
+    );
+  }
 
   async function run(work: () => Promise<KnowMeAnswer>, scan = false) {
     setBusy(true);
@@ -44,17 +85,43 @@ export function KnowMe() {
     setAsking(null);
     try {
       const got = await work();
+      if (!mountedRef.current) return;
       setView(got.view);
       setStatus(got.status || null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setStatus(errorText(err));
     } finally {
-      setBusy(false);
-      setScanning(false);
+      if (mountedRef.current) {
+        setBusy(false);
+        setScanning(false);
+      }
     }
   }
 
-  if (!view) return status ? <p className="note">{status}</p> : null;
+  if (!view) {
+    return (
+      <section aria-label="Know me">
+        <h2>Know me</h2>
+        {loading ? (
+          <p className="note">Loading…</p>
+        ) : (
+          <>
+            {loadError && (
+              <p className="note warn" role="alert">
+                {loadError}
+              </p>
+            )}
+            <div className="labs-row">
+              <button type="button" className="quiet" onClick={retryLoad}>
+                Try again
+              </button>
+            </div>
+          </>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section aria-label="Know me">
