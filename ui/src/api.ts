@@ -7291,7 +7291,7 @@ export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
 /** Alert emitted over SSE when a run finishes or needs the user's attention. */
 export interface RemoteAlert {
   id: string;
-  kind: "needs_you" | "run_done" | "automation_done";
+  kind: "needs_you" | "run_done" | "run_error" | "automation_done";
   title: string;
   body: string;
   conversationId?: string | null;

@@ -1358,6 +1358,48 @@ describe("App", () => {
     }
   });
 
+  it("shows a run_error remote alert as an error toast and keeps needs_you and run_done as they were", async () => {
+    api.getCapabilities.mockResolvedValue(api.WEB);
+    remoteHandlers.length = 0;
+    render(<App />);
+    await waitFor(() => expect(remoteHandlers.length).toBeGreaterThan(0));
+    act(() => {
+      remoteHandlers.at(-1)?.({
+        id: "sched:job-1:1",
+        kind: "run_error",
+        title: "Nightly backup",
+        body: "disk is full",
+      });
+    });
+    const errorToast = await screen.findByRole("alert");
+    expect(errorToast).toHaveTextContent("disk is full");
+    expect(errorToast.closest(".toast")).toHaveClass("error");
+
+    act(() => {
+      remoteHandlers.at(-1)?.({
+        id: "inbox:ask:1",
+        kind: "needs_you",
+        title: "Needs you",
+        body: "Approve deploy?",
+        conversationId: "shell-c9",
+      });
+    });
+    const infoToast = await screen.findByRole("status");
+    expect(infoToast).toHaveTextContent("Approve deploy?");
+    expect(infoToast.closest(".toast")).toHaveClass("info");
+
+    act(() => {
+      remoteHandlers.at(-1)?.({
+        id: "sched:job-2:1",
+        kind: "run_done",
+        title: "Nightly backup",
+        body: "Backup finished.",
+      });
+    });
+    await waitFor(() => expect(screen.getByText("Backup finished.")).toBeInTheDocument());
+    expect(screen.getByText("Backup finished.").closest(".toast")).toHaveClass("success");
+  });
+
   it("a Workboard tidy shows an Undo toast; pressing it undoes once and leaves the bell as the record", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     api.getWorkboard.mockResolvedValueOnce({
