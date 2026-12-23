@@ -1,0 +1,1 @@
+- Home Assistant cover open and undo now send a position with `cover.set_cover_position`, and scene undo checks every member and a depth cap before restoring any of them.
