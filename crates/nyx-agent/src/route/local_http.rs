@@ -1605,6 +1605,7 @@ impl FleetGpuRuntime {
         let opts = nyx_core::http::Opts {
             connect: self.connect_timeout,
             read: Some(self.idle_timeout),
+            redirects: 0,
             ..Default::default()
         };
         if let Some(fp) = self.peer.cert_fingerprint.as_deref() {
@@ -1616,7 +1617,10 @@ impl FleetGpuRuntime {
         if nyx_core::offline::enabled() {
             return Err("offline mode blocks Cloudflare Fleet tunnel".into());
         }
-        Ok(HttpLocalRuntime::agent_with(opts))
+        Ok(HttpLocalRuntime::agent_with(nyx_core::http::Opts {
+            public_only: true,
+            ..opts
+        }))
     }
 
     fn post_compute(
@@ -1649,7 +1653,7 @@ impl FleetGpuRuntime {
             None => send(),
         };
         match res {
-            Ok(resp) if resp.status() >= 400 => {
+            Ok(resp) if !(200..300).contains(&resp.status()) => {
                 let code = resp.status();
                 let text = resp.into_string().unwrap_or_default();
                 Err(self.fail_peer(status_message(code, &text)))
@@ -2991,6 +2995,112 @@ mod tests {
         assert_eq!(out.calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
         let hits = server.join().unwrap();
         assert_eq!(hits.len(), 2);
+    }
+
+    /// A failed client setup must not leave a fixture blocking forever in accept.
+    fn accept_fixture(listener: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    tcp.set_nonblocking(false).unwrap();
+                    return Some(tcp);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("fixture accept: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_gpu_runtime_refuses_redirect_without_dialing_the_target() {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _guard = super::super::fleet_compute::client_registry_test_lock();
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let fingerprint = nyx_core::http::cert_sha256_fingerprint(made.cert.der());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.cert.der().clone()], key.into())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("https://{}", listener.local_addr().unwrap());
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = format!("https://{}/unexpected", target.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            let tcp = accept_fixture(&listener).expect("Fleet runtime did not connect");
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream.read_exact(&mut vec![0; len]).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"not a success"}}]}"#;
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            stream.get_mut().flush().unwrap();
+        });
+
+        let rt = FleetGpuRuntime::new(super::super::fleet_compute::FleetGpuPeer {
+            hub_id: "redirect-test".into(),
+            hub_name: "test".into(),
+            base_url,
+            token: "test-token".into(),
+            cert_fingerprint: Some(fingerprint),
+            cf_access: None,
+            status: nyx_core::fleet::ComputeStatus {
+                tier: "T3".into(),
+                models: vec!["test-model".into()],
+                available_slots: 1,
+                busy: false,
+                paused_for_game: false,
+            },
+            seen_at_ms: 0,
+        })
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+        let err = rt
+            .post_compute(&json!({"messages":[]}), None)
+            .err()
+            .unwrap();
+        serve.join().unwrap();
+        assert!(err.contains("307"), "{err}");
+        assert!(matches!(
+            target.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]

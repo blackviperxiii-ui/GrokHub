@@ -84,4 +84,5 @@ android-native-keyring-store = "2"
 keyring-core = "1"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tempfile = "3"

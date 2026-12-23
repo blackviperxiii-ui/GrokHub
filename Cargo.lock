@@ -1889,6 +1889,7 @@ dependencies = [
  "libc",
  "nyx-core",
  "nyx-fps-probe",
+ "rcgen",
  "regex",
  "ring",
  "rusqlite",
