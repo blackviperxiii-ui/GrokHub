@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OnboardAct, OnboardReply } from "./onboardApi";
+import type { Drafts, OnboardAct, OnboardReply } from "./onboardApi";
 
 const mock = vi.hoisted(() => ({
   onboard: vi.fn<(act: OnboardAct) => Promise<OnboardReply | null>>(),
@@ -96,8 +96,42 @@ describe("FirstRunV2", () => {
     expect(await screen.findByRole("dialog", { name: "Connect apps" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Simple" })).not.toBeInTheDocument();
   });
+
+  it("Add notes saves the merged drafts and shows a non-error confirmation", async () => {
+    const base: Drafts = {
+      user: "# User\n",
+      soul: "# Soul\n",
+      memory: "# Memory\n",
+      rows: [],
+    };
+    const merged: Drafts = { ...base, user: "# User\n\n## From Cursor\n\nLikes tea.\n" };
+    mock.onboard.mockImplementation(async (act) => {
+      if (act.act === "view") {
+        return { ...DONE, importSources: [{ id: "cursor", label: "Cursor" }] };
+      }
+      if (act.act === "draft") return { ...DONE, drafts: base };
+      if (act.act === "openclaw") return { ...DONE, drafts: merged };
+      if (act.act === "save") {
+        return {
+          ...DONE,
+          saved: { files: ["USER.md"], skipped: [], rows: 0, amr: false },
+        };
+      }
+      return DONE;
+    });
+    saveAt("import");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add notes" }));
+    await waitFor(() =>
+      expect(mock.onboard).toHaveBeenCalledWith({ act: "save", drafts: merged }),
+    );
+    const line = await screen.findByText("Saved notes from Cursor.");
+    expect(line).toHaveClass("note");
+    expect(line).not.toHaveClass("warn");
+    expect(line).toHaveAttribute("role", "status");
+  });
 });
 
-function saveAt(step: "task") {
+function saveAt(step: "task" | "import") {
   localStorage.setItem("shell.firstRunV2", JSON.stringify({ stage: "pending", step }));
 }
