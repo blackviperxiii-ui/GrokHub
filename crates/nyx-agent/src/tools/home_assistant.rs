@@ -697,10 +697,14 @@ fn kind_from_domain_prefix(entity_id: &str) -> Option<DeviceKind> {
     }
 }
 
-fn cover_position(args: &Value) -> Option<u8> {
+fn cover_position_value(args: &Value) -> Option<&Value> {
     args.get("data")
         .and_then(|d| d.get("position"))
         .or_else(|| args.get("position"))
+}
+
+fn cover_position(args: &Value) -> Option<u8> {
+    cover_position_value(args)
         .and_then(|v| {
             if let Some(n) = v.as_u64() {
                 Some(n)
@@ -1207,11 +1211,10 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
                 Ok(e) => e,
                 Err(e) => return e,
             };
-            let level = args
-                .get("level")
-                .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
-                .unwrap_or(0)
-                .min(100);
+            let Some(level) = args.get("level").and_then(Value::as_u64) else {
+                return ToolOutput::err("level must be a non-negative integer (0–100).");
+            };
+            let level = level.min(100);
             let domain = domain_of(&entity);
             with_undo(&entity, "home_set_level", || {
                 let mut data = Map::new();
@@ -1307,6 +1310,9 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
             let args_json = args.to_string();
             let hard = exposure_class(OPEN_COVER, &args_json).is_some();
             let pos = cover_position(args);
+            if cover_position_value(args).is_some() && pos.is_none() {
+                return ToolOutput::err("position must be a non-negative number (0–100).");
+            }
             let apply = || {
                 if let Some(p) = pos {
                     let mut data = Map::new();
@@ -1951,6 +1957,33 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let guard = crate::perm::ConfigGuard::set(&dir);
         (dir, guard)
+    }
+
+    #[test]
+    fn negative_level_and_position_do_not_call_home_assistant() {
+        let (dir, _cfg) = cover_undo_dir("negative-home-level");
+        let fake = CoverFake::new();
+        let _g = TestHost::set(fake.clone());
+        set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+
+        for device in ["ha:light.kitchen", "ha:cover.blind"] {
+            for level in [json!(-1), json!(i64::MIN), json!(-0.5)] {
+                let out = run(SET_LEVEL, &json!({"device": device, "level": level}));
+                assert!(out.failed && out.text.contains("level"), "{}", out.text);
+            }
+        }
+        // Invalid explicit position is not an omitted position (full open).
+        for args in [
+            json!({"device":"ha:cover.blind","position":-1}),
+            json!({"device":"ha:cover.blind","position":-0.5}),
+            json!({"device":"ha:cover.blind","data":{"position":i64::MIN}}),
+        ] {
+            let out = run(OPEN_COVER, &args);
+            assert!(out.failed && out.text.contains("position"), "{}", out.text);
+            assert_eq!(cover_position(&args), None);
+        }
+        assert!(fake.calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
