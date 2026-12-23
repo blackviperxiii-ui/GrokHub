@@ -173,6 +173,9 @@ pub fn tick_as(
             automations::move_back_to_slots(config_dir, now)?;
             moved_back = true;
         }
+        if crate::night::halted(config_dir, now.now_ms) {
+            return Ok(fired);
+        }
         // Condition / event-stream waits, then check-gated jobs: evaluate
         // before claiming a run. A non-match polls again with no model call.
         let mut step = None;
@@ -202,6 +205,21 @@ pub fn tick_as(
             WaitStep::None => {}
         }
         if let Some(cmd) = nyx_core::night_check_command(&pending.check_command) {
+            if let Some(why) = check_command_block(config_dir, &pending, cmd) {
+                automations::settle_preflight(config_dir, &pending.id, &why, now)?;
+                seen.insert(pending.id.clone());
+                fired.push(Fired {
+                    id: pending.id,
+                    name: pending.name,
+                    result: RunResult {
+                        text: String::new(),
+                        error: why,
+                        stop: PREFLIGHT.into(),
+                        delivery: nyx_core::Delivery::NoDestination,
+                    },
+                });
+                continue;
+            }
             let next = check_step(&pending.gate, &check(cmd));
             if next.waits() {
                 automations::settle_skip(config_dir, &pending.id, now)?;
@@ -471,6 +489,33 @@ fn live_preflight_block(
         home: &home,
     };
     nyx_core::preflight(job, script_only, &ctx).map(|b| b.line())
+}
+
+/// Gate an automation `check_command` before running it unattended: refuse
+/// checks saved from a paired browser and any command classified as hard-class
+/// by `nyx_agent::harness::classify`.
+fn check_command_block(config_dir: &Path, job: &Automation, cmd: &str) -> Option<String> {
+    let origin = nyx_agent::web_origin::job_origin(
+        config_dir,
+        &job.id,
+        &nyx_agent::web_origin::JobWords::of(job),
+    );
+    if origin == nyx_agent::web_origin::RunOrigin::Browser {
+        return Some(
+            "Blocked check command: automations saved from a paired browser cannot run check commands unattended until saved on this computer.".into(),
+        );
+    }
+    let _cfg = nyx_agent::perm::ConfigGuard::set(config_dir);
+    let args = serde_json::json!({ "command": cmd }).to_string();
+    if let nyx_agent::harness::HardHit::Class(class) =
+        nyx_agent::harness::classify("run_terminal_command", &args)
+    {
+        return Some(format!(
+            "Blocked check command ({}): hard-class commands cannot run unattended.",
+            class.label()
+        ));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1474,5 +1519,122 @@ mod tests {
         assert_eq!(asked, 1);
         let row = &automations::load(&dir).expect("reload")[0];
         assert_eq!(row.next_run, Some(nine_cdt + 24 * HOUR));
+    }
+
+    #[test]
+    fn hard_class_check_command_is_refused_unattended() {
+        let dir = temp_dir("check-hard");
+        let nine = FRI_8AM + HOUR;
+        std::fs::write(
+            automations::path(&dir),
+            format!(
+                r#"[{{"id":"auto-hard","name":"hard-check","schedule":"daily","time":"09:00","instructions":"Report.","checkCommand":"rm -rf /tmp/example-dir","enabled":true,"nextRun":{nine}}}]"#
+            ),
+        )
+        .expect("seed");
+        let mut checks = 0;
+        let mut runs = 0;
+        let fired = tick_with_check(
+            &dir,
+            &at(nine),
+            PID,
+            &mut |_, _| {
+                runs += 1;
+                ok("should not run")
+            },
+            &mut |_| {
+                checks += 1;
+                "$ rm\nexit 0 · 1ms\nok\n".into()
+            },
+        )
+        .expect("tick");
+        assert_eq!((checks, runs), (0, 0));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].result.stop, PREFLIGHT);
+        assert!(
+            fired[0].result.error.contains("Blocked check command"),
+            "{}",
+            fired[0].result.error
+        );
+        let row = &automations::load(&dir).expect("reload")[0];
+        assert_eq!(row.run_count, 0);
+        assert!(row.next_run.unwrap() > nine);
+    }
+
+    #[test]
+    fn browser_origin_check_command_is_refused_unattended() {
+        let dir = temp_dir("check-browser");
+        let nine = FRI_8AM + HOUR;
+        std::fs::write(
+            automations::path(&dir),
+            format!(
+                r#"[{{"id":"auto-web","name":"web-check","schedule":"daily","time":"09:00","instructions":"Report.","checkCommand":"git status --porcelain","enabled":true,"nextRun":{nine}}}]"#
+            ),
+        )
+        .expect("seed");
+        nyx_agent::web_origin::mark_job_check(&dir, "auto-web").expect("mark browser check");
+        let mut checks = 0;
+        let mut runs = 0;
+        let fired = tick_with_check(
+            &dir,
+            &at(nine),
+            PID,
+            &mut |_, _| {
+                runs += 1;
+                ok("should not run")
+            },
+            &mut |_| {
+                checks += 1;
+                "$ git status\nexit 0 · 1ms\nM a\n".into()
+            },
+        )
+        .expect("tick");
+        assert_eq!((checks, runs), (0, 0));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].result.stop, PREFLIGHT);
+        assert!(
+            fired[0].result.error.contains("paired browser"),
+            "{}",
+            fired[0].result.error
+        );
+        let row = &automations::load(&dir).expect("reload")[0];
+        assert_eq!(row.run_count, 0);
+        assert!(row.next_run.unwrap() > nine);
+    }
+
+    #[test]
+    fn halted_scheduler_skips_check_command() {
+        let dir = temp_dir("check-halt");
+        let nine = FRI_8AM + HOUR;
+        std::fs::write(
+            automations::path(&dir),
+            format!(
+                r#"[{{"id":"auto-halt","name":"halt-check","schedule":"daily","time":"09:00","instructions":"Report.","checkCommand":"git status --porcelain","enabled":true,"nextRun":{nine}}}]"#
+            ),
+        )
+        .expect("seed");
+        std::fs::write(
+            dir.join(nyx_core::desktop_mcp::HALT_STAMP_FILE),
+            (nine - 60_000).to_string(),
+        )
+        .expect("halt stamp");
+        let mut checks = 0;
+        let mut runs = 0;
+        let fired = tick_with_check(
+            &dir,
+            &at(nine),
+            PID,
+            &mut |_, _| {
+                runs += 1;
+                ok("should not run")
+            },
+            &mut |_| {
+                checks += 1;
+                "$ git status\nexit 0 · 1ms\nM a\n".into()
+            },
+        )
+        .expect("tick");
+        assert!(fired.is_empty(), "{fired:?}");
+        assert_eq!((checks, runs), (0, 0));
     }
 }
