@@ -412,6 +412,170 @@ fn remove_symlink_path(target: &Path) -> Result<(), String> {
     res.map_err(|e| format!("remove symlink {}: {e}", target.display()))
 }
 
+fn is_symlink_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return fs::read_link(path).is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn reject_symlinked_parents(target: &Path, workspace: Option<&Path>) -> Result<(), String> {
+    use std::path::Component;
+
+    let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if let Some(ws) = workspace.filter(|w| !w.as_os_str().is_empty()) {
+        let ws_canon = fs::canonicalize(ws).ok();
+        let matched = target
+            .strip_prefix(ws)
+            .ok()
+            .map(|rel| (ws, rel))
+            .or_else(|| {
+                ws_canon
+                    .as_deref()
+                    .and_then(|c| target.strip_prefix(c).ok().map(|rel| (c, rel)))
+            });
+        if let Some((base, rel)) = matched {
+            if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(format!(
+                    "refusing to restore path with parent traversal: {}",
+                    target.display()
+                ));
+            }
+            let mut cur = base.to_path_buf();
+            if let Some(rel_parent) = rel.parent() {
+                for comp in rel_parent.components() {
+                    cur.push(comp);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) if is_symlink_or_junction(&cur, &meta) => {
+                            return Err(format!(
+                                "refusing to restore {} through symlinked parent {}",
+                                target.display(),
+                                cur.display()
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                        Err(e) => {
+                            return Err(format!(
+                                "stat parent {} for {}: {e}",
+                                cur.display(),
+                                target.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(canon_root) = ws_canon.as_deref() {
+                let mut deepest = parent;
+                while deepest != base {
+                    match fs::symlink_metadata(deepest) {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            let Some(up) = deepest.parent() else {
+                                break;
+                            };
+                            deepest = up;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "stat parent {} for {}: {e}",
+                                deepest.display(),
+                                target.display()
+                            ));
+                        }
+                    }
+                }
+                if deepest != base {
+                    let real = fs::canonicalize(deepest).map_err(|e| {
+                        format!(
+                            "canonicalize parent {} for {}: {e}",
+                            deepest.display(),
+                            target.display()
+                        )
+                    })?;
+                    if !real.starts_with(canon_root) {
+                        return Err(format!(
+                            "refusing to restore {} through parent {} resolving outside workspace",
+                            target.display(),
+                            deepest.display()
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let mut cur = PathBuf::new();
+    let mut missing = false;
+    #[cfg(target_os = "macos")]
+    let mut normal_depth = 0usize;
+    for comp in parent.components() {
+        match comp {
+            Component::ParentDir => {
+                if missing || !cur.pop() {
+                    return Err(format!(
+                        "refusing to restore path with parent traversal: {}",
+                        target.display()
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    normal_depth = normal_depth.saturating_sub(1);
+                }
+                continue;
+            }
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => {
+                cur.push(comp);
+                continue;
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            normal_depth += 1;
+            if normal_depth == 1 && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                continue;
+            }
+        }
+        if missing {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if is_symlink_or_junction(&cur, &meta) => {
+                return Err(format!(
+                    "refusing to restore {} through symlinked parent {}",
+                    target.display(),
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = true,
+            Err(e) => {
+                return Err(format!(
+                    "stat parent {} for {}: {e}",
+                    cur.display(),
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1809,15 +1973,21 @@ fn restore_manifest_files(
     manifest: &BackupManifest,
 ) -> Result<(usize, usize), String> {
     let payload_root = backup_dir(config_dir, &manifest.action_id)?.join(PAYLOAD_DIR);
+    let workspace = manifest
+        .workspace
+        .as_deref()
+        .filter(|w| !w.is_empty())
+        .map(Path::new);
     let mut restored_paths = 0usize;
     let mut removed_created = 0usize;
 
     for entry in &manifest.entries {
         let target = PathBuf::from(&entry.original_path);
+        reject_symlinked_parents(&target, workspace)?;
         if !entry.existed {
             match fs::symlink_metadata(&target) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if is_symlink_or_junction(&target, &meta) {
                         remove_symlink_path(&target)?;
                     } else if meta.is_dir() {
                         fs::remove_dir_all(&target)
@@ -1838,7 +2008,7 @@ fn restore_manifest_files(
         }
         if let Some(link_dest) = &entry.symlink_target {
             match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if is_symlink_or_junction(&target, &meta) => {
                     remove_symlink_path(&target)?;
                 }
                 Ok(_) => {
@@ -1873,7 +2043,7 @@ fn restore_manifest_files(
         }
         if entry.is_dir {
             if let Ok(meta) = fs::symlink_metadata(&target) {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_junction(&target, &meta) {
                     return Err(format!(
                         "refusing to restore directory through symlink {}",
                         target.display()
@@ -1887,7 +2057,7 @@ fn restore_manifest_files(
         }
         let src = resolve_payload_path(&payload_root, &entry.snapshot_rel, true)?;
         if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_junction(&target, &meta) {
                 return Err(format!(
                     "refusing to restore file through symlink {}",
                     target.display()
@@ -3022,6 +3192,117 @@ SERVICE_NAME: Spooler
             fs::read_link(&dangling_link).unwrap(),
             work.join("missing-target")
         );
+
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlinked_parent_and_grandparent_on_file_dir_and_created_entries() {
+        let cfg = crate::harness::test_dir("backup-parent-symlinks");
+        let work = cfg.join("work");
+        let outside = cfg.join("outside");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Direct parent symlink on regular file restore: ws/sub -> outside/
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file_a = sub.join("a.txt");
+        fs::write(&file_a, "original-a").unwrap();
+        let file_snap = snapshot_paths(
+            &cfg,
+            HardClass::Delete,
+            "run_terminal_command",
+            "parent-file",
+            Some(&work),
+            std::slice::from_ref(&file_a),
+            None,
+        )
+        .unwrap();
+        let outside_a = outside.join("a.txt");
+        fs::write(&outside_a, "outside-a").unwrap();
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let err = undo_backup(&cfg, &file_snap.action_id, UndoAsk::from_click()).unwrap_err();
+        assert!(err.contains("symlinked parent"), "{err}");
+        assert_eq!(fs::read_to_string(&outside_a).unwrap(), "outside-a");
+        fs::remove_file(&sub).unwrap();
+
+        // 2. Grandparent symlink on regular file restore: ws/a -> outside/ for ws/a/b/c.txt
+        let deep_dir = work.join("a").join("b");
+        fs::create_dir_all(&deep_dir).unwrap();
+        let deep_c = deep_dir.join("c.txt");
+        fs::write(&deep_c, "original-c").unwrap();
+        let grand_snap = snapshot_paths(
+            &cfg,
+            HardClass::Delete,
+            "run_terminal_command",
+            "grandparent-file",
+            Some(&work),
+            std::slice::from_ref(&deep_c),
+            None,
+        )
+        .unwrap();
+        let outside_deep = outside.join("b").join("c.txt");
+        fs::create_dir_all(outside_deep.parent().unwrap()).unwrap();
+        fs::write(&outside_deep, "outside-c").unwrap();
+        fs::remove_dir_all(work.join("a")).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("a")).unwrap();
+        let err = undo_backup(&cfg, &grand_snap.action_id, UndoAsk::from_click()).unwrap_err();
+        assert!(err.contains("symlinked parent"), "{err}");
+        assert_eq!(fs::read_to_string(&outside_deep).unwrap(), "outside-c");
+        fs::remove_file(work.join("a")).unwrap();
+
+        // 3. In-workspace parent symlink: ws/sub -> ws/other/
+        let other = work.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let other_a = other.join("a.txt");
+        fs::write(&other_a, "other-a").unwrap();
+        std::os::unix::fs::symlink(&other, &sub).unwrap();
+        let err = undo_backup(&cfg, &file_snap.action_id, UndoAsk::from_click()).unwrap_err();
+        assert!(err.contains("symlinked parent"), "{err}");
+        assert_eq!(fs::read_to_string(&other_a).unwrap(), "other-a");
+        fs::remove_file(&sub).unwrap();
+
+        // 4. Created entry (!existed) under symlinked parent must not delete outside/new.txt
+        let created_target = sub.join("new.txt");
+        let created_snap = snapshot_paths(
+            &cfg,
+            HardClass::Delete,
+            "run_terminal_command",
+            "parent-created",
+            Some(&work),
+            std::slice::from_ref(&created_target),
+            None,
+        )
+        .unwrap();
+        let outside_new = outside.join("new.txt");
+        fs::write(&outside_new, "keep-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let err = undo_backup(&cfg, &created_snap.action_id, UndoAsk::from_click()).unwrap_err();
+        assert!(err.contains("symlinked parent"), "{err}");
+        assert_eq!(fs::read_to_string(&outside_new).unwrap(), "keep-outside");
+        fs::remove_file(&sub).unwrap();
+
+        // 5. Directory restore (is_dir: true) under symlinked parent must not create outside/empty
+        let empty_dir = sub.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let dir_snap = snapshot_paths(
+            &cfg,
+            HardClass::Delete,
+            "run_terminal_command",
+            "parent-dir",
+            Some(&work),
+            std::slice::from_ref(&empty_dir),
+            None,
+        )
+        .unwrap();
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        let err = undo_backup(&cfg, &dir_snap.action_id, UndoAsk::from_click()).unwrap_err();
+        assert!(err.contains("symlinked parent"), "{err}");
+        assert!(!outside.join("empty").exists());
 
         let _ = fs::remove_dir_all(&cfg);
     }
