@@ -1,0 +1,1 @@
+- Drain installer stdout/stderr concurrently with bounded caps in `mcp/runtime.rs` to prevent pipe-buffer deadlocks, and terminate the full process group (Unix) or Job Object (Windows) on timeout or exit.
