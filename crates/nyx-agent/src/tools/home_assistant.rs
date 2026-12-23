@@ -1222,12 +1222,18 @@ pub fn run(name: &str, args: &Value) -> ToolOutput {
             let hard = exposure_class(OPEN_COVER, &args_json).is_some();
             let pos = cover_position(args);
             let apply = || {
-                let mut data = Map::new();
                 if let Some(p) = pos {
+                    let mut data = Map::new();
                     data.insert("position".into(), json!(p));
+                    host.call_service(
+                        "cover",
+                        "set_cover_position",
+                        Some(entity.as_str()),
+                        Some(&data),
+                    )
+                } else {
+                    host.call_service("cover", "open_cover", Some(entity.as_str()), None)
                 }
-                let data_ref = if data.is_empty() { None } else { Some(&data) };
-                host.call_service("cover", "open_cover", Some(entity.as_str()), data_ref)
             };
             if cover_records_undo(&entity) && !hard {
                 with_undo(&entity, "home_open_cover", apply)
@@ -1798,6 +1804,108 @@ mod tests {
             .all()
             .len();
         assert_eq!(before, after, "unchanged call must write no ledger line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type RecordedCall = (String, Option<Map<String, Value>>);
+
+    struct CoverFake {
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl CoverFake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl HomeAssistantOps for CoverFake {
+        fn list_entities(
+            &self,
+            _domain: Option<&str>,
+            _area: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn get_state(&self, entity_id: &str) -> Result<String, String> {
+            Ok(format!(
+                "entity_id: {entity_id}\nstate: open\nattributes:\n{{\"current_position\":40}}"
+            ))
+        }
+        fn list_services(&self, _domain: Option<&str>) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn call_service(
+            &self,
+            domain: &str,
+            service: &str,
+            entity_id: Option<&str>,
+            data: Option<&Map<String, Value>>,
+        ) -> Result<String, String> {
+            self.calls.lock().unwrap().push((
+                format!("{domain}.{service}:{}", entity_id.unwrap_or("")),
+                data.cloned(),
+            ));
+            Ok("ok".into())
+        }
+    }
+
+    fn cover_undo_dir(label: &str) -> (std::path::PathBuf, crate::perm::ConfigGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = crate::perm::ConfigGuard::set(&dir);
+        (dir, guard)
+    }
+
+    #[test]
+    fn open_cover_with_position_calls_set_cover_position() {
+        let (dir, _cfg) = cover_undo_dir("open-cover-pos");
+        let fake = CoverFake::new();
+        let _g = TestHost::set(fake.clone());
+        set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+
+        let out = run(
+            OPEN_COVER,
+            &json!({"device":"ha:cover.blind","position":40}),
+        );
+        assert!(!out.failed, "{}", out.text);
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "cover.set_cover_position:cover.blind");
+        assert_eq!(
+            calls[0]
+                .1
+                .as_ref()
+                .and_then(|d| d.get("position"))
+                .and_then(Value::as_u64),
+            Some(40)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_cover_without_position_calls_open_cover_with_no_data() {
+        let (dir, _cfg) = cover_undo_dir("open-cover-none");
+        let fake = CoverFake::new();
+        let _g = TestHost::set(fake.clone());
+        set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+
+        let out = run(OPEN_COVER, &json!({"device":"ha:cover.blind"}));
+        assert!(!out.failed, "{}", out.text);
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "cover.open_cover:cover.blind");
+        assert!(calls[0].1.is_none(), "{calls:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
