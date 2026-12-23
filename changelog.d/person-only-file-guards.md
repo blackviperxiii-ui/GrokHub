@@ -1,0 +1,1 @@
+- Nyx: the write and edit tools can no longer reach the consent files through a missing folder and `..`, a dangling symlink or a folder not made yet; a named agent can no longer edit the app's shared consent files; `trusted_folders.json` and any folder's `.grokhub/tainted-files` are now off limits to them too, and the stored-text marks drop the oldest mark first when full.

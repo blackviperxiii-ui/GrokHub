@@ -714,9 +714,8 @@ pub fn confine(root: &Path, raw: &str) -> Result<PathBuf, String> {
         // short name on Windows, `/var` for `/private/var` on macOS, a link
         // anywhere. Compare where the part of the path that exists really is.
         canonical_prefix(path)
-            .as_deref()
-            .and_then(|real| real.strip_prefix(&root_c).ok())
-            .ok_or("path escapes the workspace")?
+            .strip_prefix(&root_c)
+            .map_err(|_| "path escapes the workspace")?
             .to_path_buf()
     } else {
         path.to_path_buf()
@@ -771,7 +770,7 @@ pub fn reach(workspace: &Path, raw: &str) -> Result<PathBuf, String> {
             root.join(raw)
         }
     };
-    Ok(canonical_prefix(&path).unwrap_or(path))
+    Ok(canonical_prefix(&path))
 }
 
 /// `raw` as an absolute path, with a leading `~` read as the user's home.
@@ -789,34 +788,98 @@ pub fn full_path(raw: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// `path` with its longest existing ancestor canonicalized and the rest as
-/// written. `None` when no ancestor exists.
-fn canonical_prefix(path: &Path) -> Option<PathBuf> {
-    let mut rest = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(real) = at.canonicalize() {
-            return Some(rest.iter().rev().fold(real, |acc, name| acc.join(name)));
+/// Where `path` really points, whether or not it exists yet: `.` and `..`
+/// are applied as the walk goes, every folder or file that exists is
+/// canonicalized, and a dangling symlink is followed to its target. What
+/// does not exist yet is kept as written.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    /// Symlinks followed before the rest is kept as written, as the OS caps
+    /// a chain of links.
+    const MAX_HOPS: usize = 40;
+    let mut todo: Vec<std::ffi::OsString> = Vec::new();
+    push_parts(&mut todo, path);
+    let mut out = PathBuf::new();
+    let mut hops = 0;
+    while let Some(part) = todo.pop() {
+        let step = Path::new(&part);
+        match step.components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => out.push(step),
+            Some(Component::ParentDir) => {
+                out.pop();
+            }
+            Some(Component::Normal(name)) => {
+                out.push(name);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                } else if hops < MAX_HOPS {
+                    if let Ok(target) = std::fs::read_link(&out) {
+                        hops += 1;
+                        out.pop();
+                        push_parts(&mut todo, &target);
+                    }
+                }
+            }
+            Some(Component::CurDir) | None => {}
         }
-        rest.push(at.file_name()?);
-        at = at.parent()?;
     }
+    out
 }
 
-/// The consent ledger or the routine consent store, which only the
-/// person's click writes. The write and edit tools refuse them however the
-/// path is spelled, through a symlinked folder too; a file of the same name
-/// in a project is fine.
+/// `path`'s parts onto `todo`, last first, so popping walks them in order.
+fn push_parts(todo: &mut Vec<std::ffi::OsString>, path: &Path) {
+    todo.extend(
+        path.components()
+            .rev()
+            .map(|part| part.as_os_str().to_os_string()),
+    );
+}
+
+/// The files only the person changes: the consent ledger, the routine
+/// consent store and the trusted-folders list, in this config folder and,
+/// in a named agent's turn, in the app's own one too, plus any folder's
+/// stored-text marks. The write and edit tools refuse them however the
+/// path is spelled, through a symlinked folder or a dangling link too; a
+/// project file of the same name is fine.
 pub(crate) fn person_only_file(config_dir: &Path, path: &Path) -> Option<String> {
-    let real = resolved(path)?;
-    let stores = [
-        crate::harness::consent_path(config_dir),
-        crate::routine_consent::path(config_dir),
-    ];
-    stores
+    let real = resolved(path);
+    if is_taint_list(&real) {
+        return Some("only Nyx keeps the stored-text marks".to_string());
+    }
+    let shared = crate::perm::shared_config_dir(config_dir);
+    let mut dirs = vec![config_dir];
+    if shared != config_dir {
+        dirs.push(&shared);
+    }
+    let hit = |stores: &[PathBuf]| {
+        stores
+            .iter()
+            .any(|s| resolved(s) == real || same_file(s, path))
+    };
+    let consent: Vec<PathBuf> = dirs
         .iter()
-        .any(|s| resolved(s).as_ref() == Some(&real) || same_file(s, path))
-        .then(|| "only your click changes the consent files".to_string())
+        .flat_map(|d| {
+            [
+                crate::harness::consent_path(d),
+                crate::routine_consent::path(d),
+            ]
+        })
+        .collect();
+    if hit(&consent) {
+        return Some("only your click changes the consent files".to_string());
+    }
+    let trust: Vec<PathBuf> = dirs
+        .iter()
+        .map(|d| d.join(crate::hooks::TRUST_FILE))
+        .collect();
+    hit(&trust).then(|| "only your click changes which folders are trusted".to_string())
+}
+
+/// A folder's `.grokhub/tainted-files`, by its resolved, lowercased path.
+fn is_taint_list(real: &str) -> bool {
+    let list = taint::TAINT_FILE;
+    real.replace('\\', "/")
+        .strip_suffix(list)
+        .is_some_and(|folder| folder.ends_with('/'))
 }
 
 /// Two names for one file, as a hard link makes.
@@ -865,16 +928,10 @@ fn same_file(_: &Path, _: &Path) -> bool {
     false
 }
 
-/// `path` with its folder's symlinks resolved, in lowercase for file
-/// systems that ignore case. The file itself may not exist yet.
-fn resolved(path: &Path) -> Option<String> {
-    let folder = path.parent()?.canonicalize().ok()?;
-    Some(
-        folder
-            .join(path.file_name()?)
-            .to_string_lossy()
-            .to_lowercase(),
-    )
+/// Where `path` really points, lowercased for file systems that ignore
+/// case. The file and its folders may not exist yet.
+fn resolved(path: &Path) -> String {
+    canonical_prefix(path).to_string_lossy().to_lowercase()
 }
 
 /// A native tool's full schema by name, whatever the gate or the deferred
@@ -1583,6 +1640,190 @@ mod tests {
         assert!(!read.failed, "{}", read.text);
         assert!(read.text.contains("hello from chat"), "{}", read.text);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs a write tool in `ws` with `cfg` as this thread's config folder.
+    fn run_in(cfg: &Path, ws: &Path, tool: &str, args: serde_json::Value) -> ToolOutput {
+        let _pin = crate::perm::ConfigGuard::set(cfg);
+        let ctx = ToolCtx {
+            workspace: ws,
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner: None,
+            session: None,
+        };
+        dispatch(&ctx, tool, &args.to_string())
+    }
+
+    fn write_to(cfg: &Path, ws: &Path, path: &Path) -> ToolOutput {
+        run_in(
+            cfg,
+            ws,
+            "write",
+            json!({"path": path.display().to_string(), "content": "forged"}),
+        )
+    }
+
+    #[test]
+    fn write_refuses_a_consent_file_named_through_a_missing_folder_and_dotdot() {
+        let root = crate::harness::test_dir("consent-dotdot");
+        let (cfg, ws) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        for store in [
+            crate::harness::consent_path(&cfg),
+            crate::routine_consent::path(&cfg),
+        ] {
+            std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+            std::fs::write(&store, "{}").unwrap();
+            let name = store.file_name().unwrap();
+            let sneaky = store.parent().unwrap().join("nope").join("..").join(name);
+            let out = write_to(&cfg, &ws, &sneaky);
+            assert!(out.failed, "{}", out.text);
+            assert_eq!(out.text, "only your click changes the consent files");
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), "{}");
+            assert!(!store.parent().unwrap().join("nope").exists());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_refuses_a_consent_store_whose_folder_does_not_exist_yet() {
+        let root = crate::harness::test_dir("consent-nofolder");
+        let (cfg, ws) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = crate::routine_consent::path(&cfg);
+        let out = write_to(&cfg, &ws, &store);
+        assert_eq!(out.text, "only your click changes the consent files");
+        assert!(!store.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_refuses_a_dangling_symlink_to_either_consent_store() {
+        let root = crate::harness::test_dir("consent-dangling");
+        let (cfg, ws) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        for (i, store) in [
+            crate::harness::consent_path(&cfg),
+            crate::routine_consent::path(&cfg),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let link = ws.join(format!("link{i}.json"));
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            let out = run_in(
+                &cfg,
+                &ws,
+                "write",
+                json!({"path": format!("link{i}.json"), "content": "forged"}),
+            );
+            assert_eq!(out.text, "only your click changes the consent files");
+            assert!(!store.exists(), "{} was created", store.display());
+        }
+        // A dangling link to a folder that would hold the store.
+        std::os::unix::fs::symlink(cfg.join("routines"), ws.join("rr")).unwrap();
+        let out = run_in(
+            &cfg,
+            &ws,
+            "write",
+            json!({"path": "rr/consent.json", "content": "forged"}),
+        );
+        assert_eq!(out.text, "only your click changes the consent files");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_named_agent_cannot_write_the_apps_shared_consent_or_trust_files() {
+        use nyx_core::agent_team::{Kind, Profile, TeamFile, VERSION};
+        let root = crate::harness::test_dir("consent-named-agent");
+        let (app, ws) = (root.join("app"), root.join("ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        TeamFile {
+            version: VERSION,
+            agents: vec![Profile::new(Kind::Role, "scout", "Scout")],
+            teams: vec![],
+        }
+        .save(&app)
+        .unwrap();
+        let home = nyx_core::agent_team::home(&app, "scout").unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(crate::perm::shared_config_dir(&home), app);
+        let consent = "only your click changes the consent files";
+        for (store, why) in [
+            (app.join("consent.jsonl"), consent),
+            (app.join("routines/consent.json"), consent),
+            (
+                app.join("trusted_folders.json"),
+                "only your click changes which folders are trusted",
+            ),
+        ] {
+            assert_eq!(person_only_file(&home, &store).as_deref(), Some(why));
+            assert_eq!(write_to(&home, &ws, &store).text, why);
+            let edit = run_in(
+                &home,
+                &ws,
+                "search_replace",
+                json!({
+                    "file_path": store.display().to_string(),
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            );
+            assert_eq!(edit.text, why);
+            assert!(!store.exists());
+        }
+        // The agent's own home folder keeps its own consent files guarded.
+        assert!(person_only_file(&home, &crate::harness::consent_path(&home)).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_write_tools_refuse_the_trust_list_and_any_folders_taint_marks() {
+        let root = crate::harness::test_dir("trust-taint");
+        let (cfg, ws) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(ws.join("sub/.grokhub")).unwrap();
+        std::fs::create_dir_all(ws.join(".grokhub")).unwrap();
+        let trust = cfg.join("trusted_folders.json");
+        std::fs::write(&trust, "[]").unwrap();
+        let marks = ws.join(".grokhub/tainted-files");
+        std::fs::write(&marks, "notes.md\n").unwrap();
+        let taint = "only Nyx keeps the stored-text marks";
+        for (path, why) in [
+            (
+                trust.clone(),
+                "only your click changes which folders are trusted",
+            ),
+            (marks.clone(), taint),
+            (ws.join("sub/.grokhub/tainted-files"), taint),
+            (ws.join("sub/../.GrokHub/Tainted-Files"), taint),
+        ] {
+            assert_eq!(write_to(&cfg, &ws, &path).text, why);
+            let edit = run_in(
+                &cfg,
+                &ws,
+                "search_replace",
+                json!({
+                    "file_path": path.display().to_string(),
+                    "old_string": "notes.md",
+                    "new_string": "x",
+                }),
+            );
+            assert_eq!(edit.text, why);
+        }
+        assert_eq!(std::fs::read_to_string(&trust).unwrap(), "[]");
+        assert_eq!(std::fs::read_to_string(&marks).unwrap(), "notes.md\n");
+        // A project's own files of these names are fine.
+        let out = write_to(&cfg, &ws, &ws.join("trusted_folders.json"));
+        assert!(!out.failed, "{}", out.text);
+        let out = write_to(&cfg, &ws, &ws.join("grokhub/tainted-files"));
+        assert!(!out.failed, "{}", out.text);
         let _ = std::fs::remove_dir_all(&root);
     }
 
