@@ -4441,6 +4441,22 @@ fn peer_turn(
     }
 }
 
+#[cfg(desktop)]
+fn scheduled_run_alert_body(result: &automations::RunResult) -> String {
+    if result.failed() {
+        match result
+            .failure_reason()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            Some(reason) => reason.to_string(),
+            None => "Scheduled run failed.".to_string(),
+        }
+    } else {
+        result.text.chars().take(160).collect()
+    }
+}
+
 /// Scheduled automations fire from here while the cabin is closed.
 #[cfg(desktop)]
 fn start_scheduler(app: &tauri::App) {
@@ -4454,11 +4470,7 @@ fn start_scheduler(app: &tauri::App) {
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
             let failed = fired.result.failed();
-            let body: String = if failed {
-                fired.result.error.clone()
-            } else {
-                fired.result.text.chars().take(160).collect()
-            };
+            let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
                 id: format!("sched:{}:{}", fired.id, nyx_core::now_ms()),
@@ -8301,5 +8313,48 @@ mod lan_listeners_tests {
         assert!(!companions.view().on);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod scheduled_run_alert_body_tests {
+    use super::scheduled_run_alert_body;
+    use crate::automations::RunResult;
+
+    fn result(text: &str, error: &str, stop: &str) -> RunResult {
+        RunResult {
+            text: text.into(),
+            error: error.into(),
+            stop: stop.into(),
+            delivery: nyx_core::Delivery::Lost,
+        }
+    }
+
+    #[test]
+    fn failed_scheduled_run_alert_body_uses_failure_reason() {
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "",
+                "Add an xAI API key in Settings first.",
+                "error"
+            )),
+            "Add an xAI API key in Settings first."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "NOT VERIFIED: cargo test still failing after 3 attempts",
+                "",
+                "verification_exhausted:Verification failed after 3 attempts (`cargo test`).",
+            )),
+            "Verification failed after 3 attempts (`cargo test`)."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("", "", "error")),
+            "Scheduled run failed."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("Disk is 91% full.", "", "end_turn")),
+            "Disk is 91% full."
+        );
     }
 }

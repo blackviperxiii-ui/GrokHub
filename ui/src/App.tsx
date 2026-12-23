@@ -636,7 +636,12 @@ export function App() {
       const action = alert.conversationId
         ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
         : undefined;
-      notify(alert.kind === "needs_you" ? "info" : "success", alert.body, action, alert.title);
+      notify(
+        alert.kind === "run_error" ? "error" : alert.kind === "needs_you" ? "info" : "success",
+        alert.body,
+        action,
+        alert.title,
+      );
       if (
         caps.remote &&
         typeof Notification !== "undefined" &&
