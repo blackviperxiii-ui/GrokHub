@@ -189,6 +189,21 @@ pub fn push_stable_system(history: &mut Vec<InputItem>, stable_system: &str) {
     });
 }
 
+/// A saved transcript keeps no system row, so a chat read back from its file
+/// starts with the stable system again, or every request after the reload
+/// goes out with no system prompt and breaks the cached prefix. A transcript
+/// that already opens with a system row (a compaction's rebuild) stays as it is.
+pub fn restore_stable_system(history: &mut Vec<InputItem>, stable_system: &str) {
+    let opens_with_system =
+        matches!(history.first(), Some(InputItem::Message { role, .. }) if role == "system");
+    if history.is_empty() || opens_with_system {
+        return;
+    }
+    let mut head = Vec::with_capacity(1);
+    push_stable_system(&mut head, stable_system);
+    history.splice(0..0, head);
+}
+
 pub fn push_user_turn(
     history: &mut Vec<InputItem>,
     volatile: &TurnVolatile,

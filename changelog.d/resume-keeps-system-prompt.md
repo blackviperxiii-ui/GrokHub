@@ -1,0 +1,1 @@
+- A chat reopened from History, after a restart or after a reload now keeps its system prompt: the saved transcript has no system row, so the next request went out without one and lost the cached prefix (eval_r6 prefix-stable back to 98.62%).
