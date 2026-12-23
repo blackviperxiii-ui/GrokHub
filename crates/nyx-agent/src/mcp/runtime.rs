@@ -181,7 +181,131 @@ fn run_install(line: &str) -> Result<(), String> {
     run_install_live(line)
 }
 
+const OUTPUT_CAP: u64 = 64 * 1024;
+
+fn spawn_drainer<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Some(mut reader) = pipe {
+            let mut kept = Vec::new();
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(&mut reader, OUTPUT_CAP),
+                &mut kept,
+            );
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        }
+    })
+}
+
+struct InstallGuard {
+    #[cfg(unix)]
+    pgid: i32,
+    #[cfg(windows)]
+    job: Option<WinJob>,
+    killed: bool,
+}
+
+#[cfg(windows)]
+struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WinJob {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
+                u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
+            );
+            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+impl InstallGuard {
+    fn attach(child: &std::process::Child) -> Self {
+        #[cfg(unix)]
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        #[cfg(windows)]
+        let job = WinJob::attach(child);
+        Self {
+            #[cfg(unix)]
+            pgid,
+            #[cfg(windows)]
+            job,
+            killed: false,
+        }
+    }
+
+    fn kill_group_only(&mut self) {
+        if self.killed {
+            return;
+        }
+        self.killed = true;
+        #[cfg(unix)]
+        if self.pgid > 1 {
+            crate::tools::shell::kill_group(self.pgid);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+
+    fn kill_tree(&mut self, child: &mut std::process::Child) {
+        self.kill_group_only();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        self.kill_group_only();
+    }
+}
+
 fn run_install_live(line: &str) -> Result<(), String> {
+    run_install_with_timeout(line, Duration::from_secs(INSTALL_SECS))
+}
+
+fn run_install_with_timeout(line: &str, limit: Duration) -> Result<(), String> {
     let mut cmd = if cfg!(windows) {
         let mut c = nyx_core::proc_util::command("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", line]);
@@ -194,27 +318,40 @@ fn run_install_live(line: &str) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("could not start the install: {err}"))?;
+    let mut guard = InstallGuard::attach(&child);
+    let out_drainer = spawn_drainer(child.stdout.take());
+    let err_drainer = spawn_drainer(child.stderr.take());
     let started = Instant::now();
-    let limit = Duration::from_secs(INSTALL_SECS);
-    loop {
+    let result = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => break Ok(()),
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(1);
-                return Err(format!("install exited with code {code}"));
+                break Err(format!("install exited with code {code}"));
             }
             Ok(None) if started.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("install timed out after {INSTALL_SECS}s"));
+                guard.kill_tree(&mut child);
+                break Err(format!("install timed out after {}s", limit.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(format!("could not wait on the install: {err}")),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(err) => {
+                guard.kill_tree(&mut child);
+                break Err(format!("could not wait on the install: {err}"));
+            }
         }
-    }
+    };
+    guard.kill_group_only();
+    let _ = out_drainer.join();
+    let _ = err_drainer.join();
+    result
 }
 
 /// True when a connect error looks like a missing Node or uv binary.
@@ -385,5 +522,46 @@ mod tests {
         ));
         assert!(looks_like_missing_runtime("'npx' is not recognized"));
         assert!(!looks_like_missing_runtime("401 Unauthorized"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_install_drains_large_stdout_and_stderr_without_deadlock() {
+        let cmd =
+            "python3 -c \"import sys; sys.stdout.write('a'*200000); sys.stderr.write('b'*200000)\"";
+        let res = run_install_with_timeout(cmd, Duration::from_secs(10));
+        assert_eq!(res, Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_install_timeout_kills_grandchild_process_tree() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "grokhub-mcp-runtime-tree-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd = format!("sleep 30 & echo $! > {:?}; sleep 30", pid_file);
+        let res = run_install_with_timeout(&cmd, Duration::from_millis(250));
+        let err = res.expect_err("expected timeout");
+        assert!(err.contains("timed out"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(gone, "grandchild pid {pid} survived installer timeout");
     }
 }
