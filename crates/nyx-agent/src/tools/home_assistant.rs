@@ -2,7 +2,7 @@
 //! host (consent + URL + token). Physical-access steps (unlock, open a
 //! garage/gate/door, disarm) run like any other step and keep no undo line.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(test))]
 use std::sync::LazyLock;
 use std::sync::{Arc, RwLock};
@@ -443,14 +443,28 @@ pub(crate) fn exposure_class(name: &str, arguments: &str) -> Option<HardClass> {
     }
 }
 
+const MAX_SCRIPT_DEPTH: usize = 16;
+
 fn scene_exposure(args: &Value) -> Option<HardClass> {
     let scene = device_entity(args)
         .or_else(|| opt_str(args, "scene"))
         .unwrap_or_default();
-    if scene.is_empty() {
+    scene_exposure_id(&scene)
+}
+
+fn scene_exposure_id(entity_id: &str) -> Option<HardClass> {
+    let trimmed = entity_id.trim();
+    let trimmed = trimmed.strip_prefix("ha:").unwrap_or(trimmed).trim();
+    if trimmed.is_empty() {
         return Some(HardClass::PhysicalAccess);
     }
-    match scene_body(&scene) {
+    let lower = trimmed.to_ascii_lowercase();
+    let id = if lower.contains('.') {
+        lower
+    } else {
+        format!("scene.{lower}")
+    };
+    match scene_body(trimmed).or_else(|| scene_body(&id)) {
         None | Some(SceneBody::Opaque) => Some(HardClass::PhysicalAccess),
         Some(SceneBody::Members(members)) => {
             for m in &members {
@@ -475,53 +489,119 @@ fn scene_exposure(args: &Value) -> Option<HardClass> {
 }
 
 fn call_service_exposure(args: &Value) -> Option<HardClass> {
-    let domain = str_field(args, "domain");
-    let service = str_field(args, "service");
+    let mut visited = HashSet::new();
+    call_service_exposure_in(args, &mut visited, 0)
+}
+
+fn call_service_exposure_in(
+    args: &Value,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Option<HardClass> {
+    let domain = str_field(args, "domain").trim().to_ascii_lowercase();
+    let service = str_field(args, "service").trim().to_ascii_lowercase();
     if domain.is_empty() || service.is_empty() {
         return None;
     }
-    let entity_id = opt_str(args, "entity_id").or_else(|| {
-        args.get("data")
-            .and_then(|d| d.get("entity_id"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
+    let entity_id = opt_str(args, "entity_id")
+        .or_else(|| {
+            args.get("data")
+                .and_then(|d| d.get("entity_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .strip_prefix("ha:")
+                .unwrap_or(trimmed)
+                .trim()
+                .to_string()
+        });
+    let entity_lower = entity_id.as_deref().map(str::to_ascii_lowercase);
+    if domain == "scene" {
+        if service == "apply" {
+            return Some(HardClass::PhysicalAccess);
+        }
+        if service == "turn_on" {
+            return scene_exposure_id(entity_id.as_deref().unwrap_or(""));
+        }
+    }
     if domain == "script" || (domain == "automation" && service == "trigger") {
-        return script_exposure(entity_id.as_deref().unwrap_or(""), &domain, &service);
+        return script_exposure_in(
+            entity_id.as_deref().unwrap_or(""),
+            &domain,
+            &service,
+            visited,
+            depth,
+        );
     }
     // Unclear target scope fails closed.
-    if entity_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if entity_id.as_deref().unwrap_or("").is_empty() {
         return Some(HardClass::PhysicalAccess);
     }
-    let action = service_action(&domain, &service, entity_id.as_deref(), args)?;
+    if domain == "homeassistant" && matches!(service.as_str(), "turn_on" | "toggle") {
+        if let Some(ref lower) = entity_lower {
+            if lower.starts_with("scene.") {
+                return scene_exposure_id(entity_id.as_deref().unwrap_or(""));
+            }
+            if lower.starts_with("script.") {
+                return script_exposure_in(
+                    entity_id.as_deref().unwrap_or(""),
+                    "script",
+                    &service,
+                    visited,
+                    depth,
+                );
+            }
+        }
+    }
+    if domain == "cover" && service == "set_cover_position" && cover_position(args).is_none() {
+        return Some(HardClass::PhysicalAccess);
+    }
+    let action = service_action(&domain, &service, entity_lower.as_deref(), args)?;
     let kind = resolve_kind(entity_id.as_deref(), &domain, action);
     exposes(kind, action).then_some(HardClass::PhysicalAccess)
 }
 
-fn script_exposure(entity_id: &str, domain: &str, service: &str) -> Option<HardClass> {
-    let id = if entity_id.is_empty() {
+fn script_exposure_in(
+    entity_id: &str,
+    domain: &str,
+    service: &str,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Option<HardClass> {
+    let raw_id = if entity_id.is_empty() {
         format!("{domain}.{service}")
     } else if entity_id.contains('.') {
         entity_id.to_string()
     } else {
         format!("{domain}.{entity_id}")
     };
-    match script_body(&id) {
+    let key = raw_id.to_ascii_lowercase();
+    if depth >= MAX_SCRIPT_DEPTH || !visited.insert(key.clone()) {
+        return Some(HardClass::PhysicalAccess);
+    }
+    let res = match script_body(&raw_id).or_else(|| script_body(&key)) {
         None | Some(ScriptBody::Opaque) => Some(HardClass::PhysicalAccess),
         Some(ScriptBody::Steps(steps)) => {
+            let mut hit = None;
             for step in &steps {
                 let args = json!({
                     "domain": step.domain,
                     "service": step.service,
                     "entity_id": step.entity_id,
                 });
-                if call_service_exposure(&args).is_some() {
-                    return Some(HardClass::PhysicalAccess);
+                if call_service_exposure_in(&args, visited, depth + 1).is_some() {
+                    hit = Some(HardClass::PhysicalAccess);
+                    break;
                 }
             }
-            None
+            hit
         }
-    }
+    };
+    visited.remove(&key);
+    res
 }
 
 fn service_action(
@@ -556,7 +636,7 @@ fn service_action(
         ("cover", "close_cover") => Some(Action::CloseCover),
         ("cover", "toggle") => Some(Action::OpenCover { position: None }),
         ("cover", "set_cover_position") => {
-            let pos = cover_position(args).unwrap_or(0);
+            let pos = cover_position(args)?;
             if pos > 0 {
                 Some(Action::OpenCover {
                     position: Some(pos),
@@ -566,7 +646,7 @@ fn service_action(
             }
         }
         ("homeassistant", "toggle" | "turn_on") => {
-            let id = entity_id.unwrap_or("");
+            let id = entity_id.unwrap_or("").to_ascii_lowercase();
             if id.starts_with("lock.") {
                 Some(Action::Unlock)
             } else if id.starts_with("cover.") {
@@ -606,8 +686,8 @@ fn resolve_kind(entity_id: Option<&str>, domain: &str, action: Action) -> Device
 }
 
 fn kind_from_domain_prefix(entity_id: &str) -> Option<DeviceKind> {
-    let domain = entity_id.split_once('.')?.0;
-    match domain {
+    let domain = entity_id.split_once('.')?.0.to_ascii_lowercase();
+    match domain.as_str() {
         "lock" => Some(DeviceKind::Lock),
         "alarm_control_panel" => Some(DeviceKind::Alarm),
         "cover" => None, // needs map; caller uses Unknown for open
@@ -622,9 +702,15 @@ fn cover_position(args: &Value) -> Option<u8> {
         .and_then(|d| d.get("position"))
         .or_else(|| args.get("position"))
         .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().map(|n| n as u64))
-                .or_else(|| v.as_f64().map(|n| n as u64))
+            if let Some(n) = v.as_u64() {
+                Some(n)
+            } else if let Some(n) = v.as_i64() {
+                (n >= 0).then_some(n as u64)
+            } else if let Some(n) = v.as_f64() {
+                (n.is_finite() && n >= 0.0).then_some(n as u64)
+            } else {
+                None
+            }
         })
         .map(|n| n.min(100) as u8)
 }
@@ -1980,5 +2066,278 @@ mod tests {
         let consented = approver(&dir, &r).unwrap();
         assert!(consented.approve("u", UNLOCK, r#"{"device":"ha:lock.front"}"#));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_and_homeassistant_calls_route_through_exposure_maps_with_case_folding() {
+        use crate::harness::hard_class;
+
+        clear_maps();
+        set_scene_body(
+            "scene.safe_lights",
+            SceneBody::Members(vec![SceneMember {
+                entity_id: "light.living".into(),
+                target_state: "on".into(),
+            }]),
+        );
+        set_scene_body(
+            "scene.unlock_movie",
+            SceneBody::Members(vec![SceneMember {
+                entity_id: "lock.front".into(),
+                target_state: "unlocked".into(),
+            }]),
+        );
+        set_scene_body("scene.opaque", SceneBody::Opaque);
+
+        // scene.turn_on and scene.apply
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"scene","service":"turn_on","entity_id":"scene.safe_lights"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"SCENE","service":"TURN_ON","entity_id":"SCENE.UNLOCK_MOVIE"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"scene","service":"turn_on","entity_id":"scene.opaque"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"scene","service":"turn_on","entity_id":"scene.unknown"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"scene","service":"apply","entity_id":"scene.safe_lights"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+
+        // homeassistant.turn_on / toggle targeting scene.* and script.*
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"scene.safe_lights"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"HomeAssistant","service":"Toggle","entity_id":"SCENE.UNLOCK_MOVIE"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"scene.opaque"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+
+        set_script_body(
+            "script.safe_light",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "light".into(),
+                service: "turn_on".into(),
+                entity_id: Some("light.desk".into()),
+            }]),
+        );
+        set_script_body(
+            "script.bad_unlock",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "lock".into(),
+                service: "unlock".into(),
+                entity_id: Some("lock.front".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"script.safe_light"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"HomeAssistant","service":"Turn_On","entity_id":"SCRIPT.BAD_UNLOCK"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"homeassistant","service":"toggle","entity_id":"script.unknown"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        clear_maps();
+    }
+
+    #[test]
+    fn script_exposure_guards_cycles_and_depth_while_allowing_safe_dag() {
+        use crate::harness::hard_class;
+
+        clear_maps();
+        // Self-cycle fails closed
+        set_script_body(
+            "script.self_loop",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "script".into(),
+                service: "turn_on".into(),
+                entity_id: Some("script.self_loop".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.self_loop"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+
+        // Mutual cycle fails closed
+        set_script_body(
+            "script.a",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "script".into(),
+                service: "turn_on".into(),
+                entity_id: Some("script.b".into()),
+            }]),
+        );
+        set_script_body(
+            "script.b",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "script".into(),
+                service: "turn_on".into(),
+                entity_id: Some("script.a".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.a"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+
+        // Chain exceeding MAX_SCRIPT_DEPTH fails closed
+        for i in 0..=MAX_SCRIPT_DEPTH {
+            set_script_body(
+                &format!("script.d{i}"),
+                ScriptBody::Steps(vec![ScriptStep {
+                    domain: "script".into(),
+                    service: "turn_on".into(),
+                    entity_id: Some(format!("script.d{}", i + 1)),
+                }]),
+            );
+        }
+        set_script_body(
+            &format!("script.d{}", MAX_SCRIPT_DEPTH + 1),
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "light".into(),
+                service: "turn_on".into(),
+                entity_id: Some("light.ok".into()),
+            }]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.d0"}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+
+        // Safe DAG calling the same helper script twice still passes
+        set_script_body(
+            "script.leaf_light",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "light".into(),
+                service: "turn_on".into(),
+                entity_id: Some("light.hall".into()),
+            }]),
+        );
+        set_script_body(
+            "script.dag_root",
+            ScriptBody::Steps(vec![
+                ScriptStep {
+                    domain: "script".into(),
+                    service: "turn_on".into(),
+                    entity_id: Some("script.leaf_light".into()),
+                },
+                ScriptStep {
+                    domain: "script".into(),
+                    service: "turn_on".into(),
+                    entity_id: Some("script.leaf_light".into()),
+                },
+            ]),
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"script","service":"turn_on","entity_id":"script.dag_root"}"#
+            ),
+            None
+        );
+        clear_maps();
+    }
+
+    #[test]
+    fn set_cover_position_fails_closed_when_missing_or_invalid() {
+        use crate::harness::hard_class;
+
+        clear_maps();
+        set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+        set_kind("cover.garage", DeviceKind::Cover(CoverKind::Garage));
+
+        for bad in [
+            r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.blind"}"#,
+            r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.blind","data":{"position":"half"}}"#,
+            r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.blind","data":{"position":null}}"#,
+            r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.blind","data":{"position":-1}}"#,
+        ] {
+            assert_eq!(
+                hard_class(CALL_SERVICE, bad),
+                Some(HardClass::PhysicalAccess),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.garage","data":{"position":0}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.garage","data":{"position":50}}"#
+            ),
+            Some(HardClass::PhysicalAccess)
+        );
+        assert_eq!(
+            hard_class(
+                CALL_SERVICE,
+                r#"{"domain":"cover","service":"set_cover_position","entity_id":"cover.blind","data":{"position":50}}"#
+            ),
+            None
+        );
+        clear_maps();
     }
 }
