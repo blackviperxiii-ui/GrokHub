@@ -1,0 +1,1 @@
+- Agents now shows clean error messages instead of raw Error text, offers Try again when the first job list read fails, and disables a queued job's Run once started; Team clears a recovered task-log poll error and ignores a second save while one is in flight.
