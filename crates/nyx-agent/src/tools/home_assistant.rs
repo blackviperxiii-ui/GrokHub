@@ -503,65 +503,129 @@ fn call_service_exposure_in(
     if domain.is_empty() || service.is_empty() {
         return None;
     }
-    let entity_id = opt_str(args, "entity_id")
-        .or_else(|| {
-            args.get("data")
-                .and_then(|d| d.get("entity_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .map(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .strip_prefix("ha:")
-                .unwrap_or(trimmed)
-                .trim()
-                .to_string()
-        });
-    let entity_lower = entity_id.as_deref().map(str::to_ascii_lowercase);
-    if domain == "scene" {
-        if service == "apply" {
-            return Some(HardClass::PhysicalAccess);
+    if domain == "scene" && service == "apply" {
+        return Some(HardClass::PhysicalAccess);
+    }
+    let targets = call_targets(args);
+    // An area, device, floor, label or `all` can reach a lock or cover.
+    if targets.scoped {
+        return Some(HardClass::PhysicalAccess);
+    }
+    let entities = &targets.entities;
+    let any_hard = |hit: bool| hit.then_some(HardClass::PhysicalAccess);
+    if domain == "scene" && service == "turn_on" {
+        if entities.is_empty() {
+            return scene_exposure_id("");
         }
-        if service == "turn_on" {
-            return scene_exposure_id(entity_id.as_deref().unwrap_or(""));
-        }
+        return any_hard(entities.iter().any(|e| scene_exposure_id(e).is_some()));
     }
     if domain == "script" || (domain == "automation" && service == "trigger") {
-        return script_exposure_in(
-            entity_id.as_deref().unwrap_or(""),
-            &domain,
-            &service,
-            visited,
-            depth,
+        if entities.is_empty() {
+            return script_exposure_in("", &domain, &service, visited, depth);
+        }
+        return any_hard(
+            entities
+                .iter()
+                .any(|e| script_exposure_in(e, &domain, &service, visited, depth).is_some()),
         );
     }
     // Unclear target scope fails closed.
-    if entity_id.as_deref().unwrap_or("").is_empty() {
+    if entities.is_empty() {
         return Some(HardClass::PhysicalAccess);
-    }
-    if domain == "homeassistant" && matches!(service.as_str(), "turn_on" | "toggle") {
-        if let Some(ref lower) = entity_lower {
-            if lower.starts_with("scene.") {
-                return scene_exposure_id(entity_id.as_deref().unwrap_or(""));
-            }
-            if lower.starts_with("script.") {
-                return script_exposure_in(
-                    entity_id.as_deref().unwrap_or(""),
-                    "script",
-                    &service,
-                    visited,
-                    depth,
-                );
-            }
-        }
     }
     if domain == "cover" && service == "set_cover_position" && cover_position(args).is_none() {
         return Some(HardClass::PhysicalAccess);
     }
-    let action = service_action(&domain, &service, entity_lower.as_deref(), args)?;
-    let kind = resolve_kind(entity_id.as_deref(), &domain, action);
+    any_hard(
+        entities
+            .iter()
+            .any(|e| entity_exposure(&domain, &service, e, args, visited, depth).is_some()),
+    )
+}
+
+fn entity_exposure(
+    domain: &str,
+    service: &str,
+    entity_id: &str,
+    args: &Value,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Option<HardClass> {
+    let lower = entity_id.to_ascii_lowercase();
+    if domain == "homeassistant" && matches!(service, "turn_on" | "toggle") {
+        if lower.starts_with("scene.") {
+            return scene_exposure_id(entity_id);
+        }
+        if lower.starts_with("script.") {
+            return script_exposure_in(entity_id, "script", service, visited, depth);
+        }
+    }
+    let action = service_action(domain, service, Some(&lower), args)?;
+    let kind = resolve_kind(Some(entity_id), domain, action);
     exposes(kind, action).then_some(HardClass::PhysicalAccess)
+}
+
+/// Everything a service call targets. HA forwards `data` whole, so ids may
+/// sit at the top level, in `data`, or in `data.target`. `scoped` is set
+/// when the call names a scope the gate can't expand to entities.
+#[derive(Default)]
+struct CallTargets {
+    entities: Vec<String>,
+    scoped: bool,
+}
+
+const SCOPE_KEYS: [&str; 4] = ["area_id", "device_id", "floor_id", "label_id"];
+
+fn call_targets(args: &Value) -> CallTargets {
+    let data = args.get("data");
+    let containers = [
+        Some(args),
+        args.get("target"),
+        data,
+        data.and_then(|d| d.get("target")),
+    ];
+    let mut t = CallTargets::default();
+    for c in containers.into_iter().flatten() {
+        if let Some(v) = c.get("entity_id") {
+            collect_ids(v, &mut t.entities, &mut t.scoped);
+        }
+        for key in SCOPE_KEYS {
+            if let Some(v) = c.get(key) {
+                let mut ids = Vec::new();
+                collect_ids(v, &mut ids, &mut t.scoped);
+                t.scoped |= !ids.is_empty();
+            }
+        }
+    }
+    t.scoped |= t.entities.iter().any(|e| e.eq_ignore_ascii_case("all"));
+    t
+}
+
+/// Ids from a string, comma list, or array. Any other shape is unreadable
+/// and marks the call scoped.
+fn collect_ids(v: &Value, out: &mut Vec<String>, scoped: &mut bool) {
+    match v {
+        Value::Null => {}
+        Value::String(s) => out.extend(s.split(',').filter_map(normalize_id)),
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(_) | Value::Null => collect_ids(item, out, scoped),
+                    _ => *scoped = true,
+                }
+            }
+        }
+        _ => *scoped = true,
+    }
+}
+
+fn normalize_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let id = match trimmed.get(..3) {
+        Some(p) if p.eq_ignore_ascii_case("ha:") => trimmed[3..].trim(),
+        _ => trimmed,
+    };
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 fn script_exposure_in(
@@ -1553,6 +1617,93 @@ mod tests {
                 "call:light.turn_on:light.a".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn call_service_counts_every_target() {
+        set_kind("cover.garage", DeviceKind::Cover(CoverKind::Garage));
+        set_script_body(
+            "script.unlock_front",
+            ScriptBody::Steps(vec![ScriptStep {
+                domain: "lock".into(),
+                service: "unlock".into(),
+                entity_id: Some("lock.front".into()),
+            }]),
+        );
+        let hard = Some(HardClass::PhysicalAccess);
+        let cases = [
+            // Lock or garage reached only through a field other than entity_id.
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"entity_id":"lock.front"}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"cover","service":"open_cover","entity_id":"light.kitchen","data":{"target":{"entity_id":["cover.garage"]}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"area_id":"garage"}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"area_id":"front_door"}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"lock","service":"unlock","entity_id":"lock.side","device_id":"abc123"}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"cover","service":"open_cover","entity_id":"cover.garage","data":{"target":{"device_id":["abc123"]}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"toggle","entity_id":"light.kitchen","data":{"target":{"floor_id":"ground"}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"label_id":["doors"]}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"area_id":{"id":"garage"}}}}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"all"}"#,
+                hard,
+            ),
+            // Comma lists, arrays, ha: prefix and case.
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen, lock.front"}"#,
+                hard,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","data":{"entity_id":["light.kitchen","HA:Lock.Front"]}}"#,
+                hard,
+            ),
+            // A nested script reached through data.target.
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"entity_id":"script.unlock_front"}}}"#,
+                hard,
+            ),
+            // Free calls stay free.
+            (
+                r#"{"domain":"light","service":"turn_on","entity_id":"light.kitchen","data":{"target":{"entity_id":["light.hall","light.porch"]}}}"#,
+                None,
+            ),
+            (
+                r#"{"domain":"homeassistant","service":"turn_on","data":{"target":{"entity_id":"light.kitchen, switch.fan"}}}"#,
+                None,
+            ),
+            (
+                r#"{"domain":"lock","service":"lock","entity_id":"lock.front","data":{"target":{"entity_id":"lock.side"}}}"#,
+                None,
+            ),
+        ];
+        for (args, want) in cases {
+            assert_eq!(hard_class(CALL_SERVICE, args), want, "{args}");
+        }
     }
 
     #[test]
