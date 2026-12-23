@@ -61,8 +61,7 @@ fn is_protected(cfg: &CodeShip, branch: &str, default: Option<&str>) -> bool {
 /// branch or merges a pull request. `None` lets the command through.
 pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
     let shell = read_shell(command);
-    let default = ship::default_branch(dir);
-    let is_protected = |branch: &str| is_protected(cfg, branch, default.as_deref());
+    let mut cwd_default = ship::default_branch(dir);
     // The branch checked out at each point of the command: what git says now,
     // then whatever a `checkout` or `switch` earlier in the command names.
     // `None` once a switch can't be read.
@@ -74,17 +73,21 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
                 if let Some(target) = run.words.get(1) {
                     if target == "-" || target.contains(HIDDEN) || target.starts_with('$') {
                         onto_branch = None;
+                        cwd_default = None;
                     } else {
                         cwd = cwd.join(target);
                         onto_branch = ship::current_branch(&cwd);
+                        cwd_default = ship::default_branch(&cwd);
                     }
                 } else {
                     onto_branch = None;
+                    cwd_default = None;
                 }
                 continue;
             }
             if head == "popd" {
                 onto_branch = None;
+                cwd_default = None;
                 continue;
             }
         }
@@ -109,12 +112,12 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
             }
         }
         let here = git_dir(&cwd, &call.options);
-        let branch = match &here {
-            Some(other) => ship::current_branch(other),
-            None => onto_branch.clone(),
+        let (branch, default) = match &here {
+            Some(other) => (ship::current_branch(other), ship::default_branch(other)),
+            None => (onto_branch.clone(), cwd_default.clone()),
         };
         let protected = match &branch {
-            Some(b) => is_protected(b),
+            Some(b) => is_protected(cfg, b, default.as_deref()),
             // A switch the reader couldn't follow may have landed anywhere.
             None => true,
         };
@@ -131,8 +134,11 @@ pub fn decide(dir: &Path, cfg: &CodeShip, command: &str) -> Option<String> {
             return Some(branch.map_or_else(|| UNREAD.to_string(), |b| onto(&b)));
         }
     }
-    if shell.hidden.is_some() && command.to_ascii_lowercase().contains("merge") {
-        return Some(UNREAD.into());
+    if shell.hidden.is_some() {
+        let lower = command.to_ascii_lowercase();
+        if lower.contains("merge") || lower.contains("pull") {
+            return Some(UNREAD.into());
+        }
     }
     None
 }
@@ -164,9 +170,14 @@ fn gh_merges(run: &Run) -> bool {
         return true;
     }
     words.iter().any(|w| w == "api")
-        && words
-            .iter()
-            .any(|w| w.trim_end_matches('/').ends_with("/merge"))
+        && words.iter().any(|w| {
+            w.split(['?', '#'])
+                .next()
+                .unwrap_or(w)
+                .trim_end_matches('/')
+                .ends_with("/merge")
+                || w.contains("mergepullrequest")
+        })
 }
 
 /// The folder a `git -C <dir>` call works in, when it names one.
