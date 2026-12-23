@@ -1,0 +1,1 @@
+- UI: keep the Know me heading visible with `Loading…` while loading, guard async updates on unmount, and show an alert with `Try again` if loading fails; disable and guard `Back`, `Skip for now`, and `Cancel` in Get to know you while a save is in flight.
