@@ -1454,6 +1454,12 @@ impl AmrStore {
         }
         self.rebuild_sync_index()?;
         self.refresh_sync_meta_locked(wall_ms(), &BTreeMap::new(), &[])?;
+        let keep: BTreeSet<String> = self
+            .plain_recallable()
+            .into_iter()
+            .map(|node| node.id)
+            .collect();
+        self.drop_wiki_pages(&|named| !keep.contains(named))?;
         Ok(true)
     }
 
@@ -1894,6 +1900,7 @@ impl AmrStore {
                 if write.remove_other_tier && plain_path.is_file() {
                     let _ = fs::remove_file(&plain_path);
                 }
+                self.drop_wiki_pages(&|named| named == write.id.as_str())?;
             } else if let Some(plain_bytes) = write.plain {
                 write_atomic_file(&plain_path, plain_bytes.as_bytes(), false)?;
                 if write.remove_other_tier && sealed_path.is_file() {
