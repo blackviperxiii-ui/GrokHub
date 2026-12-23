@@ -45,6 +45,7 @@ impl LeftOff {
 
 /// The prompt Resume sends. Ask is always first when known so the model keeps
 /// the original goal; a blocker never stands in for it.
+#[cfg(test)]
 pub fn resume_prompt(left: &LeftOff) -> String {
     let mut lines = vec!["Continue this Code tab session where it left off.".to_string()];
     if !left.ask.is_empty() {
@@ -153,6 +154,7 @@ pub fn first_ask(config_dir: &Path, conversation_id: &str) -> String {
 }
 
 /// Reads the saved checkpoint. A missing or unreadable file is `None`.
+#[cfg(test)]
 pub fn read(config_dir: &Path, conversation_id: &str) -> Option<LeftOff> {
     let dir = code_sessions::session_dir(config_dir, conversation_id)?;
     let text = std::fs::read_to_string(dir.join(CHECKPOINT_FILE)).ok()?;

@@ -2176,12 +2176,49 @@ mod tests {
         // The list was really read: the commands that run things are in it.
         for name in [
             "code_test_run",
-            "code_run_stop",
+            "code_turn_mark",
+            "code_range_changes",
+            "code_range_diff",
+            "code_range_undo",
+            "code_range_keep",
+            "code_projects",
             "code_ship_run",
             "code_new_branch",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
+        }
+        // The retired surfaces cannot be invoked even by a stale renderer.
+        for retired in [
+            "code_project_open",
+            "code_project_pick",
+            "code_project_new",
+            "code_project_link_remote",
+            "code_project_set_branch",
+            "code_project_rules",
+            "code_session_left",
+            "code_session_resume",
+            "code_repo",
+            "code_diff",
+            "code_builtins",
+            "code_run_stop",
+            "claude_sessions_list",
+            "claude_session_import",
+            "claude_session_pick",
+            "code_revert_list",
+            "code_revert_plan",
+            "code_revert_run",
+        ] {
+            assert!(
+                !handlers
+                    .split(',')
+                    .any(|entry| entry.trim().rsplit("::").next() == Some(retired)),
+                "{retired} remains registered"
+            );
+            assert!(
+                !web_command(retired),
+                "{retired} unexpectedly exposed over the web"
+            );
         }
         let on_the_web: Vec<&str> = code
             .iter()
