@@ -35,7 +35,8 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
     };
-    if let Some(why) = super::person_only_file(&crate::perm::config_dir(), &path) {
+    let config_dir = crate::perm::config_dir();
+    if let Some(why) = super::person_only_file(&config_dir, &path) {
         return ToolOutput::err(why);
     }
     if path.is_dir() {
@@ -52,7 +53,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         if super::seen::changed_on_disk(session, &path) {
             return Err(WriteFail::Stale(super::seen::refusal(&raw)));
         }
-        let bytes = write_at(&path, &stored).map_err(WriteFail::Other)?;
+        let bytes = write_at(&config_dir, &path, &stored).map_err(WriteFail::Other)?;
         super::seen::note(session, &path, stored.as_bytes());
         Ok(bytes)
     });
@@ -86,12 +87,17 @@ fn path_arg(args: &Value) -> String {
     String::new()
 }
 
-fn write_at(path: &Path, content: &str) -> Result<usize, String> {
+/// Creates the missing folders, then checks again that the file is not one
+/// only the person changes before writing, in case a folder made it one.
+fn write_at(config_dir: &Path, path: &Path, content: &str) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("could not create parent: {err}"))?;
         }
+    }
+    if let Some(why) = super::person_only_file(config_dir, path) {
+        return Err(why);
     }
     std::fs::write(path, content).map_err(|err| format!("could not write file: {err}"))?;
     Ok(content.len())
