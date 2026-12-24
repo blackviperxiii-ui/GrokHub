@@ -80,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 20
+version = 21
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -122,42 +122,6 @@ min_budget = { gpu = 8_192, unified = 38_912, cpu = 38_912 }
 tok_s = { gpu = 45, unified = 30, cpu = 15 }
 drafter = "qwen4-35b-a3b-mtp"
 
-[[model]]
-id = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m"
-name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B"
-vocab = "nemotron3.5"
-repo = "mlasli/Nemotron-3.5-Lightning-30B-A3B-Heretic-Uncensored-Q4_K_M-GGUF"
-file = "Nemotron-3.5-Lightning-30B-A3B-Heretic-Uncensored-Q4_K_M-GGUF.gguf"
-sha256 = "9d9558ddc6b0aea947eace48fa621d66e8da603ea0298e03fe4556859bd14e72"
-download_mb = 23379
-quant = "Q4_K_M"
-license = "NVIDIA Open Model License"
-kind = "chat"
-use_case = "reasoning"
-optional = true
-abliterated = { by = "mlasli", method = "heretic" }
-badges = ["tools", "moe", "reasoning"]
-skills = { quality = 74, chat = 72, code = 74, reason = 80, write = 68, long = 80, adult = 66 }
-tier = "T4"
-route = "local:small"
-ctx_default = 32768
-params_b = 31.6
-active_b = 3.6
-ctx_max = 1_048_576
-run_mb = 24279   # 23379 weights + 300 KV (hybrid Mamba-MoE, ~6 attn layers x 2 KV heads x hd128 (~6 KiB/tok) + SSM state; approx) + 600
-needs_avx2 = true
-min_llama_build = 10_326
-min_budget = { gpu = 8192, unified = 24576, cpu = 24576 }
-tok_s = { gpu = 45, unified = 30, cpu = 22 }
-gaming_safe = false
-estimate = ["params_b", "active_b", "ctx_max"]
-best_for = ["reasoning", "chat", "adult"]
-avoid_for = ["chat_quick"]
-speed_tier = "standard"
-cost_efficiency = 45
-tool_reliability = 85
-why = "Mid-large local for hard offline reasoning."
-uncensored = true
 # Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
 # It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
 # hidden ("Needs llama.cpp b12969 or newer") on an older engine; the pinned
@@ -211,6 +175,50 @@ cost_efficiency = 38
 tool_reliability = 86
 why = "Large Hermes for agentic offline work."
 uncensored = true
+
+[[model]]
+id = "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
+name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B"
+vocab = "nemotron3.5"
+repo = "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
+revision = "75d8aba6a80eb9481ae3802f39ed8abb06d6e2e0"
+uploader = "ggml-org"
+evidence = "published"
+file = "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
+sha256 = "b09a3de2c7459c63590e23f4ddc52670d12dc7c28fd834e71cb6c917423b133b"
+download_mb = 18_023
+quant = "Q4_0"
+license = "OpenMDW-1.1"
+license_url = "https://openmdw.ai/license/1-1/"
+kind = "chat"
+use_case = "reasoning"
+optional = true
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 74, chat = 72, code = 74, reason = 80, write = 68, long = 80, adult = 40 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32_768
+params_b = 30
+active_b = 3
+ctx_max = 262_144
+# Main model only; pair_mb adds the independently budgeted draft heads.
+# Five attention layers at 2 KV heads x hd128 + recurrent state and compute.
+run_mb = 19_200
+needs_avx2 = true
+min_llama_build = 13_560
+min_budget = { gpu = 8192, unified = 22_528, cpu = 22_528 }
+tok_s = { gpu = 45, unified = 30, cpu = 22 }
+tok_s_tier = { T4 = 208 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["reasoning", "tools", "agentic", "long_context"]
+avoid_for = ["vision"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "Stock hybrid Mamba-MoE reasoner for hard offline and tool work."
+uncensored = false
+drafter = "nvidia-nemotron3.5-lightning-30b-a3b-mtp"
 
 [[model]]
 # Official ggml-org quant of Qwen's Qwen3-Coder-30B-A3B-Instruct. Publisher
@@ -818,6 +826,33 @@ ctx_default = 16_384
 # Its file plus about 15% for the picture encoder's compute buffer.
 run_mb = 1_311
 needs_avx2 = true
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+
+[[model]]
+id = "nvidia-nemotron3.5-lightning-30b-a3b-mtp"
+name = "NVIDIA Nemotron 3.5 Lightning 30B-A3B MTP heads"
+vocab = "nemotron3.5"
+repo = "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF"
+revision = "75d8aba6a80eb9481ae3802f39ed8abb06d6e2e0"
+uploader = "ggml-org"
+file = "mtp-NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
+sha256 = "04a4dd5c6fe79d12683be47faf186885fa1bc6930ce3eed0585d3038c1cad0f1"
+download_mb = 1_103
+quant = "Q4_0"
+license = "OpenMDW-1.1"
+license_url = "https://openmdw.ai/license/1-1/"
+kind = "drafter"
+use_case = "reasoning"
+pairs_with = "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 32_768
+# Heads + separate attention KV and compute overhead; estimated before tuning.
+run_mb = 1_650
+needs_avx2 = true
+min_llama_build = 13_560
 min_budget = {}
 tok_s = { gpu = 0, unified = 0, cpu = 0 }
 

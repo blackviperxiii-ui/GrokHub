@@ -1005,10 +1005,32 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
 }
 
 #[test]
+fn lightning_requires_the_fixed_engine_and_enough_ram() {
+    let m = crate::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+    let old = Profile {
+        llama_build: Some(13_368),
+        ..cpu_only(65_536)
+    };
+    let (bucket, why) = rate(&old, m, None);
+    assert_eq!(bucket, H);
+    assert!(why.contains("b13560"));
+    let new = Profile {
+        llama_build: Some(13_560),
+        ..old
+    };
+    assert_ne!(rate(&new, m, None).0, H);
+    let small = Profile {
+        ram_mb: 8_192,
+        ..new
+    };
+    assert_eq!(rate(&small, m, None).0, H);
+}
+
+#[test]
 fn curated_chat_and_big_ids_match_the_keep_list() {
     const KEEP: &[&str] = &[
         "qwen4-35b-a3b-uncensored-q4_k_m",
-        "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+        "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "qwen3-coder-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",

@@ -113,6 +113,10 @@ impl Env for App<'_> {
         crate::local_ai::free_disk_mb(&crate::local_ai::existing(dir))
     }
 
+    fn engine_build(&self) -> Option<u32> {
+        nyx_core::runtime_download::selected_engine_build(self.config_dir)
+    }
+
     fn online(&self) -> bool {
         nyx_core::offline::refuse().is_ok()
     }

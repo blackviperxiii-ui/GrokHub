@@ -328,7 +328,7 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
     // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
     // left (#3088), then rose by one when Muse 1.5 gained its DFlash row,
     // and again when Ministral 3 8B Reasoning joined the curated set.
-    assert_eq!(others.len(), 8, "{others:?}");
+    assert_eq!(others.len(), 9, "{others:?}");
     assert_eq!(simple.len(), 6, "{others:?}");
     assert!(
         others
@@ -346,6 +346,17 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         vec![("qwen4-35b-a3b-uncensored-q4_k_m", "qwen4-35b-a3b-mtp")]
     );
     assert_eq!(mtp, Vec::<(&str, &str)>::new());
+    let m = |id| local_setup::model_by_id(id).unwrap();
+    let lightning = m("nvidia-nemotron3.5-lightning-30b-a3b-q4_0");
+    let heads = m("nvidia-nemotron3.5-lightning-30b-a3b-mtp");
+    assert_eq!(compatible(lightning, heads), Ok(()));
+    assert_eq!(DraftKind::of(heads), DraftKind::Mtp);
+    // Same tokenizer family does not authorize heads on another model.
+    let other = LocalModel {
+        id: "other-nemotron",
+        ..*lightning
+    };
+    assert_eq!(compatible(&other, heads), Err(Mismatch::OtherModelsHeads));
     let want: Vec<(&str, &str, DraftKind)> = ["26b-a4b", "e4b", "e2b"]
         .iter()
         .map(|s| {
@@ -573,11 +584,11 @@ fn a_pair_needs_the_model_and_its_drafter_when_it_launches_with_it() {
         (pair_mb(q4u, false), pair_mb(q4u, true)),
         (q4u.run_mb, q4u.run_mb + m("qwen4-35b-a3b-mtp").run_mb)
     );
-    // No drafter in the catalog: the model alone either way.
-    let solo = m("nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m");
+    // Lightning MTP uses separate memory, not folded into target run_mb.
+    let solo = m("nvidia-nemotron3.5-lightning-30b-a3b-q4_0");
     assert_eq!(
         (pair_mb(solo, false), pair_mb(solo, true)),
-        (24_279, 24_279)
+        (19_200, 19_200 + 1_650)
     );
 }
 
@@ -783,14 +794,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen4-35b-a3b-mtp"),
     ),
     (
-        "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
-        "nemotron3.5",
-        Err("no draft model shares its vocabulary"),
-    ),
-    (
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
+    ),
+    (
+        "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+        "nemotron3.5",
+        Ok("nvidia-nemotron3.5-lightning-30b-a3b-mtp"),
     ),
     (
         "qwen3-coder-30b-a3b-q4_k_m",
@@ -870,7 +881,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 11);
+    assert_eq!(pairs().len(), 12);
 }
 
 #[test]

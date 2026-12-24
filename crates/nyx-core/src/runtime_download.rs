@@ -470,6 +470,17 @@ pub fn find_engine(config_dir: &Path) -> Option<PathBuf> {
         .or_else(|| find_on_path(server_binary_name()).filter(|p| outside_engine_ok(p)))
 }
 
+/// Query the executable the launcher will actually select (environment,
+/// managed install, or PATH). A manifest pin or stale install marker is
+/// not evidence that this executable supports a newer model.
+pub fn selected_engine_build(config_dir: &Path) -> Option<u32> {
+    engine_build_for(&find_engine(config_dir)?)
+}
+
+fn engine_build_for(binary: &Path) -> Option<u32> {
+    engine_build(&version_output(binary)?)
+}
+
 /// Oldest llama.cpp build the app runs: older builds load model files unsafely.
 pub const ENGINE_FLOOR: u32 = 11_996;
 
@@ -1303,6 +1314,20 @@ mod tests {
         assert_eq!(refused_engine(), None);
         let _ = fs::remove_dir_all(old.parent().unwrap());
         let _ = fs::remove_dir_all(new.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_engine_build_uses_executable_output_not_an_install_mark() {
+        let dir = tmp("replacement-engine-build");
+        let binary = fake_engine(&dir, "version: 1 (build 13559, commit abc)");
+        assert_eq!(engine_build_for(&binary), Some(13_559));
+        fake_engine(&dir, "version: 1 (build 13560, commit abc)");
+        assert_eq!(engine_build_for(&binary), Some(13_560));
+        fake_engine(&dir, "unknown");
+        assert_eq!(engine_build_for(&binary), None);
+        assert_eq!(engine_build_for(&dir.join("missing")), None);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

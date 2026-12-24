@@ -1661,7 +1661,7 @@ mod tests {
         // Another task has its own offer (best reasoning row that still fits).
         assert_eq!(
             offer_with(&dir, TaskKind::Reason, 3_000, on(&[MID]), pc_rows).map(|(_, yes)| yes),
-            Some("/download nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m".to_string())
+            Some("/download nvidia-nemotron3.5-lightning-30b-a3b-q4_0".to_string())
         );
         // Kept on disk, so a restart doesn't ask again.
         let kept = read_offers(&dir);
@@ -1720,7 +1720,7 @@ mod tests {
     #[test]
     fn a_refused_task_with_no_local_model_offers_one_that_fits_once() {
         // Best everyday chat model that still fits this 12 GB GPU well.
-        const PICK: &str = "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m";
+        const PICK: &str = "nvidia-nemotron3.5-lightning-30b-a3b-q4_0";
         const BIG: &str = "hermes-4.3-36b-heretic-i1-iq4_xs";
         let dir = config("offer-refused");
         let read = std::cell::Cell::new(0);
