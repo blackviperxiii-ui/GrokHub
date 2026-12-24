@@ -5,7 +5,7 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-12-21"
+updated = "2026-12-24"
 
 [[model]]
 key = "grok-4.7"
@@ -553,11 +553,11 @@ speed_tier = "fast"
 cost_efficiency = 90
 tool_reliability = 80
 why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 200
-cached = 10
-completion = 2_000
+prompt = 980
+cached = 29
+completion = 2_940
 context = 1_048_576
-max_output = 384_000
+max_output = 393_216
 input = ["text", "image"]
 output = ["text"]
 tools = true
@@ -566,7 +566,7 @@ reasoning = true
 moderated = false
 hosts = 40
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-08"
+verified = "2026-12-24"
 estimate = ["caps", "hosts", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -583,11 +583,11 @@ speed_tier = "fast"
 cost_efficiency = 82
 tool_reliability = 86
 why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 399
-cached = 300
-completion = 784
+prompt = 750
+cached = 150
+completion = 2_500
 context = 1_048_576
-max_output = 131_072
+max_output = 943_718
 input = ["text", "image", "video"]
 output = ["text"]
 tools = true
@@ -595,7 +595,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-08"
+verified = "2026-12-24"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -612,9 +612,9 @@ speed_tier = "fast"
 cost_efficiency = 85
 tool_reliability = 80
 why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 697
-cached = 689
-completion = 14_000
+prompt = 774
+cached = 765
+completion = 15_540
 context = 1_048_576
 max_output = 943_718
 input = ["text"]
@@ -624,7 +624,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-08"
+verified = "2026-12-24"
 estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -1131,9 +1131,9 @@ speed_tier = "fast"
 cost_efficiency = 75
 tool_reliability = 80
 why = "Long-context OpenRouter coding specialist."
-prompt = 2_530
-cached = 1_800
-completion = 81_000
+prompt = 3_000
+cached = 1_500
+completion = 80_000
 context = 1_048_576
 max_output = 943_718
 input = ["text", "image", "video"]
@@ -1143,7 +1143,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-08"
+verified = "2026-12-24"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -1816,5 +1816,98 @@ hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-12-08"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "prime-intellect/intellect-4:free"
+name = "Prime Intellect: INTELLECT-4 (free)"
+provider = "openrouter"
+tier = "free"
+intelligence = 12
+roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
+prompt = 0
+completion = 0
+context = 1_048_576
+max_output = 131_072
+input = ["text"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-24"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "z-ai/glm-5.3:free"
+name = "Z.ai: GLM 5.3 (free)"
+provider = "openrouter"
+tier = "free"
+intelligence = 12
+roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
+prompt = 0
+completion = 0
+context = 1_048_576
+max_output = 943_718
+input = ["text"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-24"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "~z-ai/glm-latest:free"
+name = "Z.ai: GLM Latest (free)"
+provider = "openrouter"
+tier = "free"
+intelligence = 12
+roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
+prompt = 0
+completion = 0
+context = 1_048_576
+max_output = 943_718
+input = ["text"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+moderated = false
+hosts = 1
+probation = true
+source = "openrouter.ai/api/v1/models"
+verified = "2026-12-24"
 estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
