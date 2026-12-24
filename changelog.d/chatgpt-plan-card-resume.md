@@ -1,0 +1,1 @@
+- The ChatGPT plan card picks up a sign-in that is still waiting when you come back to it, offers Try again when its first check fails, shows plain error messages, and says whether the sign-in link was copied or the usage page couldn't be opened.
