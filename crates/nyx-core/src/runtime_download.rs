@@ -1043,11 +1043,11 @@ mod tests {
         let _off = crate::offline::force_for_thread(true);
         assert_eq!(
             manifest_for_key("linux-x86_64").map(|m| m.version),
-            Some("b13368".to_string())
+            Some("b13695".to_string())
         );
         assert_eq!(
             variant_for_key("linux-x86_64", "cuda").map(|(m, _)| m.version),
-            Some("b13368".to_string())
+            Some("b13695".to_string())
         );
         // Downloading it is still refused.
         let m = manifest_for_key("linux-x86_64").unwrap();
@@ -1066,22 +1066,22 @@ mod tests {
     fn manifest_parses_and_every_url_is_https_and_allowlisted() {
         validate_manifest_urls().expect("manifest");
         let m = manifest_for_key("linux-x86_64").expect("linux asset");
-        assert_eq!(m.version, "b13368");
+        assert_eq!(m.version, "b13695");
         assert!(m.asset.url.starts_with("https://github.com/"));
-        assert_eq!(m.asset.size, 29_003_767);
+        assert_eq!(m.asset.size, 29_510_294);
         // x86_64 gets the Vulkan build (GPU when a driver loads, CPU otherwise).
         assert_eq!(
             m.asset.archive_file_name(),
-            "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
+            "llama-b13695-bin-ubuntu-vulkan-x64.tar.gz"
         );
         let w = manifest_for_key("windows-x86_64").expect("windows asset");
         assert_eq!(
             w.asset.archive_file_name(),
-            "llama-b13368-bin-win-vulkan-x64.zip"
+            "llama-b13695-bin-win-vulkan-x64.zip"
         );
-        assert_eq!(w.asset.size, 30_696_248);
+        assert_eq!(w.asset.size, 31_177_365);
         // Arm gets the Vulkan builds too; Apple Silicon gets Metal; Intel Mac
-        // stays on b12977 (no macos-x64 asset from b13368 onward).
+        // stays on b12977 (no macos-x64 asset since b13368).
         let names: Vec<String> = [
             "linux-aarch64",
             "windows-aarch64",
@@ -1094,41 +1094,41 @@ mod tests {
         assert_eq!(
             names,
             [
-                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
-                "llama-b13368-bin-win-vulkan-arm64.zip",
-                "llama-b13368-bin-macos-arm64.tar.gz",
+                "llama-b13695-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b13695-bin-win-vulkan-arm64.zip",
+                "llama-b13695-bin-macos-arm64.tar.gz",
                 "llama-b12977-bin-macos-x64.tar.gz",
             ]
         );
     }
 
     #[test]
-    fn every_platform_and_variant_is_pinned_to_the_b13368_release_files() {
+    fn every_platform_and_variant_is_pinned_to_the_b13695_release_files() {
         for (key, version, file) in [
             (
                 "windows-x86_64",
-                "b13368",
-                "llama-b13368-bin-win-vulkan-x64.zip",
+                "b13695",
+                "llama-b13695-bin-win-vulkan-x64.zip",
             ),
             (
                 "windows-aarch64",
-                "b13368",
-                "llama-b13368-bin-win-vulkan-arm64.zip",
+                "b13695",
+                "llama-b13695-bin-win-vulkan-arm64.zip",
             ),
             (
                 "linux-x86_64",
-                "b13368",
-                "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
+                "b13695",
+                "llama-b13695-bin-ubuntu-vulkan-x64.tar.gz",
             ),
             (
                 "linux-aarch64",
-                "b13368",
-                "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
+                "b13695",
+                "llama-b13695-bin-ubuntu-vulkan-arm64.tar.gz",
             ),
             (
                 "macos-aarch64",
-                "b13368",
-                "llama-b13368-bin-macos-arm64.tar.gz",
+                "b13695",
+                "llama-b13695-bin-macos-arm64.tar.gz",
             ),
             (
                 "macos-x86_64",
@@ -1149,7 +1149,7 @@ mod tests {
                 "windows-x86_64",
                 "cuda",
                 vec![
-                    "llama-b13368-bin-win-cuda-12.4-x64.zip",
+                    "llama-b13695-bin-win-cuda-12.4-x64.zip",
                     "cudart-llama-bin-win-cuda-12.4-x64.zip",
                 ],
             ),
@@ -1157,18 +1157,18 @@ mod tests {
                 "linux-x86_64",
                 "cuda",
                 vec![
-                    "llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                    "cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "llama-b13695-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "cudart-llama-b13695-bin-ubuntu-cuda-12.8-x64.tar.gz",
                 ],
             ),
             (
                 "windows-x86_64",
                 "rocm",
-                vec!["llama-b13368-bin-win-rocm-10.0-x64.zip"],
+                vec!["llama-b13695-bin-win-rocm-10.0-x64.zip"],
             ),
         ] {
             let (m, _) = variant_for_key(key, backend).expect(backend);
-            assert_eq!(m.version, "b13368", "{key} {backend}");
+            assert_eq!(m.version, "b13695", "{key} {backend}");
             let names: Vec<String> = m.assets().map(|a| a.archive_file_name()).collect();
             assert_eq!(names, files, "{key} {backend}");
         }
@@ -1185,7 +1185,7 @@ mod tests {
             "3c8fd1a9910907f13bb47481499222bad2ad47d23772347cb1c16663ace83a0f"
         );
         let global = parse_manifest().expect("manifest").version;
-        assert_eq!(global, "b13368");
+        assert_eq!(global, "b13695");
         assert_ne!(m.version, global);
     }
 
@@ -1914,7 +1914,10 @@ mod tests {
         assert_eq!(vk_note, None);
         assert_eq!(
             vk_m.asset.archive_file_name(),
-            "llama-b13368-bin-win-vulkan-x64.zip"
+            manifest_for_key("windows-x86_64")
+                .expect("default Windows runtime")
+                .asset
+                .archive_file_name()
         );
 
         let (std_m, std_note) =

@@ -1,34 +1,34 @@
 {
-  "version": "b13368",
+  "version": "b13695",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
-      "size": 29003767,
-      "sha256": "cf3808175fe69d93f2b5283a9585638603cb61a7b4e6bb7e03fc2f8994ebddd5",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-ubuntu-vulkan-x64.tar.gz",
+      "size": 29510294,
+      "sha256": "5559c388e0c56ff35d1c6e4a240de6983d0360d8decf200712adde40b0298dd4",
       "format": "tar.gz"
     },
     "linux-aarch64": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
-      "size": 24392530,
-      "sha256": "fc115b1915440b027e787cbeb323afca71c79f461ac3e264f0df744b0c4f31be",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-ubuntu-vulkan-arm64.tar.gz",
+      "size": 24949107,
+      "sha256": "1e90150ea0d092dabaa8eb4fd93a1ff6ab392ae57e69a0c6d0f7747077da3687",
       "format": "tar.gz"
     },
     "windows-x86_64": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip",
-      "size": 30696248,
-      "sha256": "77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-win-vulkan-x64.zip",
+      "size": 31177365,
+      "sha256": "02d6602653136aaa0f5602f54f1219d04e06f83e2b648ba6be9bd49a82bc34dd",
       "format": "zip"
     },
     "windows-aarch64": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-arm64.zip",
-      "size": 18888251,
-      "sha256": "2ec662c8493b390b331fd7ac5162a7841f8c41555422f30767326817c0947400",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-win-vulkan-arm64.zip",
+      "size": 20332591,
+      "sha256": "595023e857ecce76c101ea71b9d8b8c6d9eace998104c68a93158e3ea55b855f",
       "format": "zip"
     },
     "macos-aarch64": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz",
-      "size": 17629551,
-      "sha256": "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-macos-arm64.tar.gz",
+      "size": 17911817,
+      "sha256": "6fd0731855fa752580962f6521d225b200ae16c2bb3f7cbfe92edcd3f8ad4f98",
       "format": "tar.gz"
     },
     "macos-x86_64": {
@@ -46,13 +46,13 @@
       "min_driver": 528,
       "assets": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-cuda-12.4-x64.zip",
-          "size": 389543210,
-          "sha256": "3295675782a69300436556f588fc56c3bd09200c6c9a259aca1114c0bcd56654",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-win-cuda-12.4-x64.zip",
+          "size": 392388871,
+          "sha256": "886c0d44bdd3bea69cc7487aba9fc2e7f653321d80307077a8ccb7b719b647c2",
           "format": "zip"
         },
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/cudart-llama-bin-win-cuda-12.4-x64.zip",
           "size": 391443627,
           "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
           "format": "zip"
@@ -65,15 +65,15 @@
       "min_driver": 525,
       "assets": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "size": 242645820,
-          "sha256": "ded84158a9ea5af84349398dee449a17ab266584a2aa77ddfd1cf8dd7729cf82",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "size": 244406548,
+          "sha256": "e40241840a2a2e3038600005e1a5bd60fcc4a1b1148c8db3cb31fa7f6f11e618",
           "format": "tar.gz"
         },
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "size": 594379620,
-          "sha256": "c9bd3c9415eecbd5295e160845264d153e6715977be83b3469130d2900f5bc22",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/cudart-llama-b13695-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "size": 594379613,
+          "sha256": "f16ddc78c29cdaed05eb8bd9eeda56e084ee6998adc41b11e1d43eb678e9b9e0",
           "format": "tar.gz"
         }
       ]
@@ -81,12 +81,15 @@
     "windows-x86_64-rocm": {
       "platform": "windows-x86_64",
       "backend": "rocm",
-      "needs": ["hipblas.dll", "rocblas.dll"],
+      "needs": [
+        "hipblas.dll",
+        "rocblas.dll"
+      ],
       "assets": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-rocm-10.0-x64.zip",
-          "size": 445525120,
-          "sha256": "9c3ccbb938e3bb9eee8028ca7f5ab635448741ba2a3c0d230cf59dce91a65dcc",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-win-rocm-10.0-x64.zip",
+          "size": 432783529,
+          "sha256": "a21bc4f753a9cccc65819ffcfcb15f20f4a80af8f2df854b874c25943045c961",
           "format": "zip"
         }
       ]

@@ -445,6 +445,8 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
 fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     let all: Vec<&LocalModel> = crate::local_setup::standard_models().collect();
     assert_eq!(all.len(), 12, "data/local_catalog.toml parses");
+    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
+    let pinned_build = build_number(&pinned.version).expect("numbered engine");
     // The other makers' rows: optional, pinned, and never claiming an engine
     // newer than they need. Uncensored builds carry heretic/abliterated in the
     // id; Meta's official Muse Glimmer 1.5 is publisher stock without that.
@@ -475,7 +477,11 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 13_368), "{}", m.id);
+        assert!(
+            m.min_llama_build.is_none_or(|b| b <= pinned_build),
+            "{}",
+            m.id
+        );
     }
     // The defaults the picker chooses from stay the three curated Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -552,10 +558,6 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             .collect::<Vec<_>>(),
         ["Gemma 4 E2B"]
     );
-    // The pinned engine is new enough for every row, and its x86 builds carry
-    // the AVX-only CPU variants.
-    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(13_368));
 }
 
 #[test]
@@ -989,7 +991,7 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b13368");
+    assert_eq!(pinned, "b13695");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)

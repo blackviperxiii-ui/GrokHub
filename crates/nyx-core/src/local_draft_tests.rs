@@ -32,6 +32,22 @@ const B12963_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b129
 /// The pinned engine's `llama-server --help` (b13368 / llama.cpp v1.2.0).
 const B13368_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b13368.txt");
 
+/// Captured from the managed b13695 Linux Vulkan binary (trailing whitespace trimmed).
+const B13695_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b13695.txt");
+
+#[test]
+fn b13695_prefers_live_spec_flags_for_mtp() {
+    let f = parse_help(B13695_HELP);
+    assert_eq!(f.model.as_deref(), Some("--spec-draft-model"));
+    assert_eq!(f.ngl.as_deref(), Some("--spec-draft-ngl"));
+    assert_eq!(f.max.as_deref(), Some("--spec-draft-n-max"));
+    assert_eq!(f.spec_type.as_deref(), Some("--spec-type"));
+    assert!(f.supports(DraftKind::Mtp) && f.supports(DraftKind::Simple));
+    let flags = help_flags(B13695_HELP);
+    assert_eq!(flags.get("--draft-max"), Some(&true));
+    assert_eq!(flags.get("--spec-draft-n-max"), Some(&false));
+}
+
 /// An older engine, before `--spec-*`.
 const OLD_HELP: &str = "\
 -md,   --model-draft FNAME              draft model for speculative decoding (default: unused)

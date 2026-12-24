@@ -189,6 +189,25 @@ impl RouterPreset {
                 if has("--spec-type") {
                     put_extra(chat, "spec-type", draft.kind.spec_type());
                 }
+                // Modern llama-server still lists the removed draft-max/min
+                // aliases in help and parses them from INI, but its child
+                // rejects them at launch. Choose only live flags, as argv
+                // does, and leave an unsupported limit unset.
+                let draft_help = nyx_core::local_draft::help_flags(help);
+                let live = |flag: &str| draft_help.get(flag) == Some(&false);
+                for (legacy, modern, limit) in [
+                    ("draft-max", "spec-draft-n-max", &mut chat.draft_max),
+                    ("draft-min", "spec-draft-n-min", &mut chat.draft_min),
+                ] {
+                    chat.extra.retain(|(key, _)| key != modern);
+                    if let Some(n) = *limit {
+                        if live(&format!("--{modern}")) {
+                            chat.extra.push((modern.into(), n.to_string()));
+                        } else if !live(&format!("--{legacy}")) {
+                            *limit = None;
+                        }
+                    }
+                }
                 if draft.model.is_some() && has("--spec-draft-ngl") {
                     put_extra(
                         chat,
@@ -206,9 +225,14 @@ impl RouterPreset {
             if has("--parallel") {
                 put_extra(chat, "parallel", &l.run.seqs().to_string());
             }
-            chat.extra.retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
+            chat.extra
+                .retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
             if let Some(unified) = l.run.slots.kv_unified {
-                let flag = if unified { "kv-unified" } else { "no-kv-unified" };
+                let flag = if unified {
+                    "kv-unified"
+                } else {
+                    "no-kv-unified"
+                };
                 if has(&format!("--{flag}")) {
                     put_extra(chat, flag, "true");
                 }
@@ -321,10 +345,14 @@ impl RouterPreset {
             if let Some(draft) = &m.draft_model {
                 push_kv(&mut out, "model-draft", &draft.to_string_lossy());
             }
-            if let Some(dmax) = m.draft_max {
+            if let Some(dmax) = m.draft_max
+                && !m.extra.iter().any(|(key, _)| key == "spec-draft-n-max")
+            {
                 push_kv(&mut out, "draft-max", &dmax.to_string());
             }
-            if let Some(dmin) = m.draft_min {
+            if let Some(dmin) = m.draft_min
+                && !m.extra.iter().any(|(key, _)| key == "spec-draft-n-min")
+            {
                 push_kv(&mut out, "draft-min", &dmin.to_string());
             }
             if let Some(ngl) = m.n_gpu_layers {
@@ -584,6 +612,34 @@ mod tests {
 
         let written = preset.write_to(&dir.join("preset.ini")).unwrap();
         assert_eq!(std::fs::read_to_string(written).unwrap(), ini);
+        // The actual current engine recognizes the preset's old aliases
+        // but rejects them while starting a draft-enabled child.
+        let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");
+        for kind in [DraftKind::Simple, DraftKind::Mtp] {
+            launch.draft.as_mut().unwrap().kind = kind;
+            let mut planned = RouterPreset::from_sidecar_plan(&chat, Some(&launch), Some(&dir));
+            planned.configure_coload(
+                Some(&launch),
+                FreeNow {
+                    vram_free_mb: Some(48_000),
+                    ram_free_mb: Some(64_000),
+                },
+                help,
+            );
+            let rendered = planned.render_ini();
+            let (chat_ini, embed_ini) = rendered.split_once("[embed]\n").unwrap();
+            let max = if kind == DraftKind::Simple {
+                nyx_core::local_draft::DRAFT_MAX
+            } else {
+                nyx_core::local_draft::MTP_FILE_DRAFT_MAX
+            };
+            assert!(chat_ini
+                .lines()
+                .any(|line| line == format!("spec-draft-n-max = {max}")));
+            assert!(!chat_ini.lines().any(|line| line.starts_with("draft-max =")));
+            assert!(!embed_ini.contains("spec-draft-n-max"));
+            assert_eq!(planned.models_max, DEFAULT_MODELS_MAX);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -806,7 +862,10 @@ mod tests {
         assert!(!embed_ini.contains("load-mode"));
         l.run.slots.kv_unified = Some(true);
         vision.configure_coload(Some(&l), free(Some(48_000)), help);
-        assert!(vision.render_ini().lines().any(|line| line == "kv-unified = true"));
+        assert!(vision
+            .render_ini()
+            .lines()
+            .any(|line| line == "kv-unified = true"));
         assert!(l.to_args().iter().any(|flag| flag == "--no-mmproj-offload"));
 
         l.tensor_split = Some(vec![4, 6]);
