@@ -1,0 +1,1 @@
+- Close `chat_merge` guard gaps: strip query/fragment suffixes and catch GraphQL `mergePullRequest` in `gh api`, resolve `default_branch` per `cd`/`git -C` target repo, and guard `pull` inside unreadable shell constructs.

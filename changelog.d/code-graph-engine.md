@@ -1,1 +1,0 @@
-- Code graph: persist a local SQLite symbol graph with typed edges and incremental sync.

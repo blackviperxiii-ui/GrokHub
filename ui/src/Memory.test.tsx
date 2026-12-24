@@ -1,4 +1,4 @@
-import { notifyPersonalChange } from "./personalChanges";
+import { notifyPersonalChange } from "./features/memory/personalChanges";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -48,11 +48,21 @@ const api = vi.hoisted(() => ({
   undoRawChatNoise: vi.fn<() => Promise<MemoryNotes>>(),
   setMemoryWrites: vi.fn<(on: boolean) => Promise<MemoryNotes>>(),
   pauseMemoryRow: vi.fn<(id: string, paused: boolean) => Promise<MemoryNotes>>(),
+  pinMemoryRow: vi.fn<(id: string, pinned: boolean) => Promise<MemoryNotes>>(),
+  rollbackSoulMemory: vi.fn<() => Promise<MemoryFiles>>(),
   addPersonalFact: vi.fn<(text: string, group: string) => Promise<MemoryNotes>>(),
   exportPersonal: vi.fn<() => Promise<string>>(),
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
   wipePersonal:
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
+}));
+
+vi.mock("./features/personal-locations/api", () => ({
+  getPersonalLocations: vi.fn(async () => ({ activeId: null, locations: [] })),
+  searchPersonalLocations: vi.fn(async () => []),
+  addPersonalLocation: vi.fn(),
+  setActivePersonalLocation: vi.fn(),
+  removePersonalLocation: vi.fn(),
 }));
 
 vi.mock("./api", () => ({
@@ -205,6 +215,41 @@ describe("Memory", () => {
 
   afterEach(() => {
     resetEditorDirtyForTests();
+  });
+
+  it("shows the Locations section on Personal", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    render(<Memory />);
+    expect(await screen.findByRole("region", { name: "Locations" })).toBeInTheDocument();
+  });
+
+  it("links from desktop Personal to the Growth timeline", async () => {
+    const desktop = window as Window & { __TAURI_INTERNALS__?: object };
+    desktop.__TAURI_INTERNALS__ = {};
+    const onOpenGrowth = vi.fn();
+    api.getMemory.mockResolvedValue(notes());
+    try {
+      render(<Memory onOpenGrowth={onOpenGrowth} />);
+      await userEvent.click(await screen.findByRole("button", { name: "What Nyx Learned & Growth" }));
+      expect(onOpenGrowth).toHaveBeenCalledOnce();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("focuses the SOUL tab on each explicit navigation without resetting a selected tab otherwise", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    const { rerender } = render(<Memory soulFocus={{ n: 1 }} />);
+    const soul = await screen.findByRole("tab", { name: "How Nyx responds (SOUL.md)" });
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
+    const manual = screen.getByRole("tab", { name: "Manual notes (MEMORY.md)" });
+    await userEvent.click(manual);
+    rerender(<Memory soulFocus={{ n: 1 }} />);
+    expect(manual).toHaveAttribute("aria-selected", "true");
+    rerender(<Memory soulFocus={{ n: 2 }} />);
+    expect(soul).toHaveAttribute("aria-selected", "true");
+    expect(soul).toHaveFocus();
   });
 
   it("rowMeta leaves the date out when a row has none", () => {
@@ -1041,6 +1086,37 @@ describe("Memory", () => {
     await userEvent.click(screen.getByRole("button", { name: "Forget Has a dog called Biscuit" }));
     expect(api.forgetMemoryRow).toHaveBeenCalledWith("mem-dog");
     expect(await screen.findByText(/Nothing learned yet/)).toBeInTheDocument();
+  });
+
+  it("pins a Personal card and rolls back an auto SOUL update", async () => {
+    const learned = notes({ rows: [DOG] });
+    api.getMemory.mockResolvedValue(learned);
+    api.pinMemoryRow.mockResolvedValue(notes({ rows: [{ ...DOG, pinned: true }] }));
+    api.getMemoryFiles.mockResolvedValue(
+      memFiles({
+        soulRollback: {
+          reason: "dialogue_reflect: soul drift (Keeps replies curt and dry)",
+          seq: 3,
+          canRollback: true,
+        },
+      }),
+    );
+    api.rollbackSoulMemory.mockResolvedValue(
+      memFiles({ soul: "Be brief.\n", soulRollback: null }),
+    );
+    render(<Memory />);
+    await screen.findByRole("button", { name: "Pin Has a dog called Biscuit" });
+    await userEvent.click(screen.getByRole("button", { name: "Pin Has a dog called Biscuit" }));
+    expect(api.pinMemoryRow).toHaveBeenCalledWith("mem-dog", true);
+    expect(
+      await screen.findByText("Pinned. Later reflection will leave this card alone."),
+    ).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("tab", { name: "How Nyx responds (SOUL.md)" }));
+    expect(screen.getByRole("group", { name: "SOUL auto-update rollback" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Rollback" }));
+    expect(api.rollbackSoulMemory).toHaveBeenCalled();
+    expect(await screen.findByText("SOUL.md restored to the previous copy.")).toBeInTheDocument();
   });
 
   it("adds a line in your words under the group you pick", async () => {

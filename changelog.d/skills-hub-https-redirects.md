@@ -1,0 +1,1 @@
+- Validate HTTPS and public addresses on every Skills Hub redirect before dialing, with a two-hop limit.

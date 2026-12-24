@@ -127,14 +127,6 @@ fn build_ctx(config_dir: &Path, now: u64) -> Ctx {
     }
 }
 
-fn tone(config_dir: &Path) -> nyx_core::personality::Personality {
-    let settings = crate::settings::load(config_dir);
-    nyx_core::personality::gated(
-        nyx_core::personality::lookup(&crate::personality::dir(config_dir), &settings.personality),
-        settings.explicit_personalities,
-    )
-}
-
 fn category_scores(config_dir: &Path) -> Vec<(String, i32, bool)> {
     let reactions = nyx_core::reactions::load(&config_dir.join(nyx_core::reactions::FILE_NAME));
     reactions
@@ -328,7 +320,7 @@ fn day_brief(ctx: &Ctx) -> usize {
         backups: gather_cards(&all, Gather::Backups, ctx.now),
         next_step,
         category_scores: category_scores(&ctx.config_dir),
-        tone: db::BriefTone::from(&tone(&ctx.config_dir)),
+        tone: db::BriefTone::from(&nyx_core::personality::nyx()),
     };
     let brief = db::build_brief(&input);
     let md = brief.render();
@@ -526,7 +518,7 @@ fn week_recap(ctx: &Ctx) -> usize {
         top_tasks,
         suggestion,
         learned,
-        tone: wr::RecapTone::from(&tone(&ctx.config_dir)),
+        tone: wr::RecapTone::from(&nyx_core::personality::nyx()),
     };
     let recap = wr::build_recap(&input);
     let md = recap.render();

@@ -285,7 +285,7 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     save_registry(&dir, &fleet()).unwrap();
     let ep = "bandit-ep-steer";
     assert!(!in_holdout(ep));
-    let text = "how does ray tracing work?";
+    let text = "Write a Rust function for binary search carefully with edge cases and corner cases";
     let r = read(text, &AskContext::default());
     let ctx = context(r.lane(), r.kind.id(), r.d);
     // Without history the read's route stands.
@@ -323,6 +323,38 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
     assert_eq!(log.len(), 1);
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
     assert!(log[0].p > 0.9 && log[0].p <= 1.0, "{}", log[0].p);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn casual_chat_and_low_difficulty_turns_never_sample_bandit() {
+    let dir = crate::harness::test_dir("bandit-no-sample-chat");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    save_registry(&dir, &fleet()).unwrap();
+    let ep = "bandit-ep-casual";
+    assert!(!in_holdout(ep));
+    let text = "how does ray tracing work?";
+    let r = read(text, &AskContext::default());
+    let ctx = context(r.lane(), r.kind.id(), r.d);
+    let base = live::decide(&dir, &chat("bandit-ep-casual-plain", text), 1_000).route;
+    let up = "grok-4.7@high".to_string();
+    let mut state = State::default();
+    for _ in 0..40 {
+        state.learn(&ctx, &up, 1.0);
+        state.learn(&ctx, &arm_id(&base.model, base.effort.as_deref()), 0.2);
+    }
+    write_json(&state_path(&dir), &state).unwrap();
+    let d = live::decide(&dir, &chat(ep, text), 2_000);
+    assert_eq!(d.route.model, base.model);
+    assert_eq!(d.route.effort, base.effort);
+    assert!(
+        !d.route
+            .rule_ids
+            .iter()
+            .any(|x| x == LEARNED_RULE || x == EXPLORE_RULE),
+        "{:?}",
+        d.route.rule_ids
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

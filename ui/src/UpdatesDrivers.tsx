@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getUpdatesPage,
   installShellUpdate,
@@ -31,37 +31,22 @@ export function UpdatesDrivers() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const { note, ok, fail, clear } = useNote();
-
-  useEffect(() => {
-    let live = true;
-    getUpdatesPage().then(
-      (next) => {
-        if (!live) return;
-        setPage(next);
-        setLoading(false);
-      },
-      (err) => {
-        if (!live) return;
-        fail(err);
-        setLoading(false);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [fail]);
+  const readSeq = useRef(0);
 
   const read = useCallback(
     (clearNote = false) => {
+      const seq = ++readSeq.current;
       setPage(null);
       setLoading(true);
       if (clearNote) clear();
       getUpdatesPage().then(
         (next) => {
+          if (seq !== readSeq.current) return;
           setPage(next);
           setLoading(false);
         },
         (err) => {
+          if (seq !== readSeq.current) return;
           fail(err);
           setLoading(false);
         },
@@ -69,6 +54,25 @@ export function UpdatesDrivers() {
     },
     [fail, clear],
   );
+
+  useEffect(() => {
+    const seq = ++readSeq.current;
+    getUpdatesPage().then(
+      (next) => {
+        if (seq !== readSeq.current) return;
+        setPage(next);
+        setLoading(false);
+      },
+      (err) => {
+        if (seq !== readSeq.current) return;
+        fail(err);
+        setLoading(false);
+      },
+    );
+    return () => {
+      readSeq.current += 1;
+    };
+  }, [fail]);
 
   async function take(group: UpdateGroup) {
     const offer = group.offer;

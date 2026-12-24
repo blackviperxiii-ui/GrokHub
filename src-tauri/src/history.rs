@@ -368,6 +368,90 @@ pub fn load(config_dir: &Path, id: &str, limit: usize) -> Result<Transcript, Str
     })
 }
 
+/// Record stop / regenerate / copy feedback for an assistant reply.
+/// `reply_text` supplies tone tags; never stored. Direction chips only apply
+/// to regenerate.
+pub fn record_feedback(
+    config_dir: &Path,
+    conversation_id: &str,
+    message_id: &str,
+    kind: &str,
+    direction: Option<&str>,
+    reply_text: Option<&str>,
+) -> Result<bool, String> {
+    let id = shell_id(conversation_id)?;
+    let action = nyx_core::chat_signals::UiAction::parse(kind)
+        .ok_or_else(|| format!("Unknown chat feedback kind: {kind}"))?;
+    let dir = match action {
+        nyx_core::chat_signals::UiAction::Regenerate => direction
+            .map(|d| {
+                nyx_core::chat_signals::RegenDirection::parse(d)
+                    .ok_or_else(|| format!("Unknown regenerate direction: {d}"))
+            })
+            .transpose()?,
+        _ => None,
+    };
+    let tags = reply_text
+        .map(nyx_core::chat_meta::tone_features)
+        .unwrap_or_default();
+    let recorded = nyx_core::chat_signals::record_ui_action(
+        config_dir,
+        id,
+        message_id,
+        action,
+        &tags,
+        dir,
+        nyx_core::now_ms(),
+    );
+    Ok(recorded)
+}
+
+/// Classify the person's new message as a style/content/agency correction,
+/// re-ask, or accept cue, and record it once against the prior assistant
+/// turn (or prior user turn for a re-ask). Learning-paused writes are skipped.
+pub fn observe_user_message(config_dir: &Path, conversation_id: &str, text: &str) {
+    let Ok(id) = shell_id(conversation_id) else {
+        return;
+    };
+    let _config = ConfigGuard::set(config_dir);
+    let Ok(info) = nyx_agent::load_session(id) else {
+        // Brand-new chat: nothing prior to signal against.
+        return;
+    };
+    let shown = lines(&info);
+    let prev_ms = updated_ms(id, info.created);
+    let prev_user = shown
+        .iter()
+        .rev()
+        .find(|l| l.role == Role::User)
+        .map(|l| (l.text.as_str(), prev_ms));
+    let target = shown
+        .iter()
+        .rev()
+        .find(|l| l.role == Role::Assistant)
+        .and_then(|l| l.id.clone())
+        .or_else(|| {
+            shown
+                .iter()
+                .rev()
+                .find(|l| l.role == Role::User)
+                .and_then(|l| l.id.clone())
+        });
+    let Some(turn_id) = target else {
+        return;
+    };
+    let now = nyx_core::now_ms();
+    let cue = nyx_core::chat_signals::classify_user_message(
+        text,
+        prev_user.map(|(t, _)| t),
+        prev_user.map(|(_, ms)| ms),
+        now,
+    );
+    if let Some(cue) = cue {
+        let _ = nyx_core::chat_signals::record_cue(config_dir, id, &turn_id, cue, now);
+    }
+}
+
 /// Toggle an emoji reaction on `message_id` inside a saved shell chat.
 /// Adds or updates the reaction entry, or removes it when toggled again;
 /// assistant messages carry producing `model` and `route` when known, and the

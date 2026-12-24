@@ -251,6 +251,7 @@ export function App() {
   const [sheet, setSheet] = useState(false);
   const paletteChips = useChipRow({ surface: "palette", active: palette === "all" });
   const [signedOut, setSignedOut] = useState(false);
+  const [memoryFocus, setMemoryFocus] = useState<{ n: number }>();
   const [goTo, setGoTo] = useState<{ section: Section; n: number; model?: string; targetText?: string }>();
   const [channelsFocus, setChannelsFocus] = useState(0);
   const [notices, setNotices] = useState<Notices>(NO_NOTICES);
@@ -635,7 +636,12 @@ export function App() {
       const action = alert.conversationId
         ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
         : undefined;
-      notify(alert.kind === "needs_you" ? "info" : "success", alert.body, action, alert.title);
+      notify(
+        alert.kind === "run_error" ? "error" : alert.kind === "needs_you" ? "info" : "success",
+        alert.body,
+        action,
+        alert.title,
+      );
       if (
         caps.remote &&
         typeof Notification !== "undefined" &&
@@ -956,6 +962,7 @@ export function App() {
             <Pulse
               onRun={ask}
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
+              onOpenPersonal={() => setView("memory")}
               onOpenModel={caps.localAi ? openModel : undefined}
               remote={Boolean(caps.remote)}
             />
@@ -1015,6 +1022,8 @@ export function App() {
         return opened.has("memory") ? (
           <Page key="memory" shown={shown}>
             <Memory
+              soulFocus={memoryFocus}
+              onOpenGrowth={caps.remote ? undefined : () => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
               onForget={(id, text) =>
                 notify(
                   "info",
@@ -1075,13 +1084,20 @@ export function App() {
               onProfile={setProfile}
               onToast={notify}
               onOpenStore={() => setView("skills")}
+              onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
+              onOpenPersonal={() => setView("memory")}
+              onOpenGrowth={() => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
             />
           </Page>
         ) : null;
       case "devices":
         return opened.has("devices") && caps.webAccess && !caps.remote ? (
           <Page key="devices" shown={shown}>
-            <Devices onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })} onRun={askNow} />
+            <Devices
+              shown={shown}
+              onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
+              onRun={askNow}
+            />
           </Page>
         ) : null;
       case "fleet":

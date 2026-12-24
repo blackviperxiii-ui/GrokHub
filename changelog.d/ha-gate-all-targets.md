@@ -1,0 +1,1 @@
+- Nyx: Home Assistant service calls that reach a lock, alarm or garage through `data.target`, an area, device, floor or label, a comma list or an array now count as physical access.

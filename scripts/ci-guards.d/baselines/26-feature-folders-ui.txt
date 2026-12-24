@@ -358,7 +358,6 @@ ui/src/UpdatesDrivers.test.tsx
 ui/src/UpdatesDrivers.tsx
 ui/src/useDesktopNyx.test.tsx
 ui/src/useDesktopNyx.ts
-ui/src/useMinWidth.ts
 ui/src/vite-env.d.ts
 ui/src/VoiceMode.test.tsx
 ui/src/VoiceMode.tsx

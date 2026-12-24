@@ -792,7 +792,8 @@ mod tests {
         let hit = feed_local(&root, "Hey cabin, status").unwrap();
         assert_eq!(hit.kind, "start_turn");
         assert_eq!(hit.phrase.as_deref(), Some("hey cabin"));
-        assert_eq!(hit.profile_id.as_deref(), Some("nyx"));
+        // All routes now speak as Nyx; legacy profile IDs are dropped.
+        assert_eq!(hit.profile_id.as_deref(), Some(""));
         assert_eq!(hit.phase, "in_turn");
 
         let stop = feed_local(&root, "that's enough").unwrap();

@@ -793,7 +793,7 @@ fn a_local_turn_stopped_before_the_server_teaches_the_registry_nothing() {
 
 #[test]
 fn a_catalog_models_registry_card_carries_its_skills_and_a_bare_tier_has_none() {
-    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
+    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-q4_k_m")
         .expect("catalog model");
     let s = nyx_core::local_skills::resolved(qwen);
     let card = local::catalog_model_meta(qwen).card;
@@ -853,7 +853,7 @@ fn bench_speed_lands_on_the_live_tiers_card_only() {
 #[test]
 fn one_registry_gives_the_same_score_fields_for_a_cloud_and_a_local_model() {
     use nyx_core::model_registry::{CapabilityScores, ModelCard, RouterScores};
-    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-heretic-q4_k_m")
+    let qwen = nyx_core::local_setup::model_by_id("qwen3-coder-30b-a3b-q4_k_m")
         .expect("catalog model");
     let s = nyx_core::local_skills::resolved(qwen);
     let cloud = ModelMeta {

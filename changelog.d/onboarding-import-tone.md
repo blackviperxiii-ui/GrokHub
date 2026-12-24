@@ -1,0 +1,1 @@
+- Keep the Auto Setup tone above imported SOUL.md notes while onboarding stays pending.

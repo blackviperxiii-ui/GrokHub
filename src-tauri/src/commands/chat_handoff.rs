@@ -3,35 +3,42 @@
 use tauri::State;
 
 use crate::chat_handoff::Handoff;
-use crate::ShellState;
+use crate::{off_main, ShellState};
 
 #[tauri::command]
-pub(crate) fn load_busy_mode(state: State<'_, ShellState>, conversation_id: String) -> String {
-    crate::chat_handoff::load_mode(&state.config_dir, &conversation_id)
+pub(crate) async fn load_busy_mode(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<String, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || crate::chat_handoff::load_mode(&dir, &conversation_id)).await
 }
 
 #[tauri::command]
-pub(crate) fn save_busy_mode(
+pub(crate) async fn save_busy_mode(
     state: State<'_, ShellState>,
     conversation_id: String,
     mode: String,
 ) -> Result<(), String> {
-    crate::chat_handoff::save_mode(&state.config_dir, &conversation_id, &mode)
+    let dir = state.config_dir.clone();
+    off_main(move || crate::chat_handoff::save_mode(&dir, &conversation_id, &mode)).await?
 }
 
 #[tauri::command]
-pub(crate) fn note_task_handoff(
+pub(crate) async fn note_task_handoff(
     state: State<'_, ShellState>,
     conversation_id: String,
     text: String,
 ) -> Result<(), String> {
-    crate::chat_handoff::note_handoff(&state.config_dir, &conversation_id, &text)
+    let dir = state.config_dir.clone();
+    off_main(move || crate::chat_handoff::note_handoff(&dir, &conversation_id, &text)).await?
 }
 
 #[tauri::command]
-pub(crate) fn load_task_handoff(
+pub(crate) async fn load_task_handoff(
     state: State<'_, ShellState>,
     conversation_id: String,
-) -> Option<Handoff> {
-    crate::chat_handoff::load_handoff(&state.config_dir, &conversation_id)
+) -> Result<Option<Handoff>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || crate::chat_handoff::load_handoff(&dir, &conversation_id)).await
 }

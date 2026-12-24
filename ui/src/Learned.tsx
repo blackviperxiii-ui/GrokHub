@@ -8,6 +8,7 @@ import {
   learnedAct,
   learnedSay,
   pauseMemoryRow,
+  pinMemoryRow,
   undoForgetMemoryRow,
   type LearnedAct,
   type LearnedLine,
@@ -22,7 +23,8 @@ import {
   type TrustRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
-import { subscribePersonalChanges } from "./personalChanges";
+import { GrowthTimeline } from "./features/growth/GrowthTimeline";
+import { subscribePersonalChanges } from "./features/memory/personalChanges";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
 export const LEARNED_PAUSED = "Activity learning is paused. Existing patterns stay in place. Personal cards, Pulse preferences, and local model tuning have separate controls.";
@@ -214,6 +216,7 @@ export function Learned() {
   const [view, setView] = useState<LearnedView | null>(null);
   const [viewReadError, setViewReadError] = useState<string | null>(null);
   const viewRead = useRef(0);
+  const [growthPersonal, setGrowthPersonal] = useState<MemoryRow[]>([]);
   const [loops, setLoops] = useState<MemoryRow[]>([]);
   const [personalWritesOn, setPersonalWritesOn] = useState(true);
   const [loopReadError, setLoopReadError] = useState<string | null>(null);
@@ -235,6 +238,7 @@ export function Learned() {
       const notes = await getMemory();
       if (read === loopRead.current) {
         setLoops(contextualLoops(notes));
+        setGrowthPersonal(notes.rows);
         setPersonalWritesOn(notes.writesOn);
         setLoopReadError(null);
       }
@@ -285,6 +289,7 @@ export function Learned() {
       if (read === loopRead.current) {
         ++loopRead.current;
         setLoops(contextualLoops(next));
+        setGrowthPersonal(next.rows);
         setPersonalWritesOn(next.writesOn);
         setLoopReadError(null);
       }
@@ -367,6 +372,20 @@ export function Learned() {
           </button>
         </div>
       )}
+      <GrowthTimeline
+        beliefs={view?.rows ?? []}
+        personal={loopReadError ? [] : growthPersonal}
+        busy={busy}
+        onBelief={(row, action) => {
+          const kind = action === "pin" ? "always" : action === "wrong" ? "wrong" : "forget";
+          return run({ kind, key: row.key }, kind === "always" ? "Style cue pinned." : kind === "wrong" ? "That cue won’t be used again." : "Style cue forgotten.");
+        }}
+        onPersonal={(row, action) => {
+          if (action === "pin") return runLoop(() => pinMemoryRow(row.id, true), "Personal card pinned.");
+          if (action === "wrong") return runLoop(() => pauseMemoryRow(row.id, true), "Personal card paused. Edit it in Personal to correct it.");
+          return runLoop(() => forgetMemoryRow(row.id), "Forgot Personal card.", () => setForgottenLoop(row.id));
+        }}
+      />
       {view === null && (
         viewReadError ? (
           <div className="card-buttons">

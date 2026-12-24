@@ -31,10 +31,16 @@ pub fn fill(meta: &mut ModelMeta, sources: &[SourceKind]) {
     let Some(p) = builtin::get(&meta.id) else {
         return;
     };
-    fill_from(meta, &p);
+    let xai_api_placeholder = sources.contains(&SourceKind::XaiApi) && meta.is_placeholder();
+    fill_from(
+        meta,
+        &p,
+        sources.contains(&SourceKind::ChatGptPlan),
+        xai_api_placeholder,
+    );
 }
 
-fn fill_from(meta: &mut ModelMeta, p: &Profile) {
+fn fill_from(meta: &mut ModelMeta, p: &Profile, plan_included: bool, xai_api_placeholder: bool) {
     // Direct xAI prices and windows come in whole from the xAI API
     // listing, or from `seed` when only Grok Build lists the model: a row
     // never mixes the two, and an API row with neither stays a
@@ -44,29 +50,30 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
     let pin = |f: &str| p.pins(f);
     let fills = |f: &str| pin(f) || !direct_xai;
     let pr = &mut meta.prices;
-    if fills("prompt") {
+    // ChatGPT plan tokens are included: never fill paid list prices onto a $0 row.
+    if !plan_included && fills("prompt") {
         take(&mut pr.prompt, &p.prompt, pin("prompt"));
     }
-    if fills("cached") {
+    if !plan_included && fills("cached") {
         take(&mut pr.cached, &p.cached, pin("cached"));
     }
-    if fills("cache_write") {
+    if !plan_included && fills("cache_write") {
         take(&mut pr.cache_write, &p.cache_write, pin("cache_write"));
     }
-    if fills("completion") {
+    if !plan_included && fills("completion") {
         take(&mut pr.completion, &p.completion, pin("completion"));
     }
-    if fills("prompt_long") {
+    if !plan_included && fills("prompt_long") {
         take(&mut pr.prompt_long, &p.prompt_long, pin("prompt_long"));
     }
-    if fills("completion_long") {
+    if !plan_included && fills("completion_long") {
         take(
             &mut pr.completion_long,
             &p.completion_long,
             pin("completion_long"),
         );
     }
-    if fills("long_threshold") {
+    if !plan_included && fills("long_threshold") {
         take(
             &mut pr.long_context_threshold,
             &p.long_threshold,
@@ -88,6 +95,16 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
         pin("structured"),
     );
     take(&mut meta.reasoning, &p.reasoning, pin("reasoning"));
+    // Profile efforts would hide an xAI API ghost: a listing with no prices,
+    // context or efforts stays a placeholder.
+    if !xai_api_placeholder {
+        take(&mut meta.efforts, &p.efforts, pin("efforts"));
+        take(
+            &mut meta.default_effort,
+            &p.default_effort,
+            pin("default_effort"),
+        );
+    }
     let card = p.card();
     if pin("caps") {
         meta.card.caps = card.caps;
@@ -138,6 +155,11 @@ fn fill_from(meta: &mut ModelMeta, p: &Profile) {
         pin("moderated"),
     );
     take(&mut meta.card.expires, &card.expires, pin("expires"));
+    take(
+        &mut meta.card.gone_since,
+        &card.gone_since,
+        pin("gone_since"),
+    );
     take(&mut meta.card.hosts, &card.hosts, pin("hosts"));
     take(&mut meta.card.speed_tps, &card.speed_tps, pin("speed_tps"));
     take(
@@ -206,6 +228,31 @@ mod tests {
     }
 
     #[test]
+    fn fill_gives_claude_5_6_its_prices_and_beats_a_strict_schema_claim() {
+        for (id, prompt, completion) in [
+            ("anthropic/claude-opus-5-6", 40_000, 200_000),
+            ("anthropic/claude-sonnet-5-6", 20_000, 100_000),
+        ] {
+            let mut meta = ModelMeta::bare(id);
+            // The listing claims structured outputs; the pinned profile wins.
+            meta.structured_output = Some(true);
+            fill(&mut meta, &[SourceKind::Anthropic]);
+            assert_eq!(meta.card.route, Some(Route::Anthropic), "{id}");
+            assert_eq!(
+                (meta.prices.prompt, meta.prices.completion),
+                (Some(prompt), Some(completion)),
+                "{id}"
+            );
+            assert_eq!(
+                (meta.context_length, meta.max_output),
+                (Some(1_000_000), Some(128_000)),
+                "{id}"
+            );
+            assert_eq!(meta.structured_output, Some(false), "{id}");
+        }
+    }
+
+    #[test]
     fn fill_gives_an_anthropic_row_prices_a_window_and_the_anthropic_route() {
         let mut meta = ModelMeta::bare("anthropic/claude-sonnet-5.5");
         fill(&mut meta, &[SourceKind::Anthropic]);
@@ -237,7 +284,18 @@ mod tests {
             gb.prices.cached, None,
             "xAI prices come from seed, not the card"
         );
-        assert_eq!(gb.efforts, None, "efforts only ever come from a listing");
+        assert_eq!(
+            gb.efforts.as_deref(),
+            Some(
+                &[
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string()
+                ][..]
+            ),
+            "a missing listing effort menu fills from the profile"
+        );
         let mut api = ModelMeta {
             id: "grok-4.7".into(),
             prices: Prices {
@@ -270,7 +328,7 @@ mod tests {
             ..ModelMeta::default()
         };
         meta.card.roles = vec!["something_else".into()];
-        fill_from(&mut meta, &p);
+        fill_from(&mut meta, &p, false, false);
         // The weekly profile refresh moves this price, so read it from the profile.
         assert!(p.prompt.is_some_and(|v| v != 9_999));
         assert_eq!(meta.prices.prompt, p.prompt, "pinned");
@@ -300,6 +358,47 @@ mod tests {
         fill(&mut xai, &[SourceKind::XaiApi, SourceKind::GrokBuild]);
         assert_eq!(xai.card.route, Some(Route::Xai));
         assert!(xai.card.roles.iter().any(|r| r == "failover_first"));
+    }
+
+    #[test]
+    fn new_cloud_profiles_fill_paid_routing_without_overriding_listed_prices() {
+        for (id, in_price, out_price, cached, modes, thinking_off, best_for) in [
+            (
+                "openrouter/deepseek/deepseek-v4.1-flash-1214",
+                200,
+                1_000,
+                180,
+                vec!["text", "image"],
+                true,
+                "bulk",
+            ),
+            (
+                "openrouter/minimax/minimax-m4",
+                8_000,
+                31_000,
+                500,
+                vec!["text", "image", "video"],
+                false,
+                "hard_code",
+            ),
+        ] {
+            let mut meta = ModelMeta::bare(id);
+            fill(&mut meta, &[SourceKind::OpenAiCompatible]);
+            assert_eq!(meta.card.route, Some(Route::OpenRouterPaid));
+            assert_eq!(meta.prices.prompt, Some(in_price));
+            assert_eq!(meta.prices.completion, Some(out_price));
+            assert_eq!(meta.prices.cached, Some(cached));
+            assert_eq!(meta.input_modalities.as_ref().unwrap(), &modes);
+            assert_eq!(meta.context_length, Some(1_048_576));
+            assert_eq!(meta.max_output, Some(943_718));
+            assert_eq!(meta.tool_calling, Some(true));
+            assert_eq!(meta.reasoning, Some(true));
+            assert!(meta.card.best_for.iter().any(|task| task == best_for));
+            assert_eq!(builtin::get(id).unwrap().thinking_off, Some(thinking_off));
+            meta.prices.prompt = Some(123);
+            fill(&mut meta, &[SourceKind::OpenAiCompatible]);
+            assert_eq!(meta.prices.prompt, Some(123), "live listing wins");
+        }
     }
 
     #[test]
@@ -421,7 +520,7 @@ mod tests {
             ],
             ..Profile::default()
         };
-        fill_from(&mut meta, &profile);
+        fill_from(&mut meta, &profile, false, false);
         assert_eq!(meta.card.data_policy.trains, Some(false));
         assert_eq!(meta.card.data_policy.retains, Some(false));
         assert_eq!(meta.card.data_policy.moderated, Some(true));
@@ -431,5 +530,56 @@ mod tests {
         assert_eq!(meta.card.speed_tps, Some(200));
         assert_eq!(meta.card.intelligence, Some(85));
         assert_eq!(meta.card.tier.as_deref(), Some("workhorse"));
+    }
+
+    #[test]
+    fn openai_listing_still_fills_paid_prices() {
+        let mut meta = ModelMeta::bare("openai/gpt-6.1-sol");
+        fill(&mut meta, &[SourceKind::OpenAiCompatible]);
+        assert!(
+            meta.prices.prompt.is_some_and(|p| p > 0),
+            "direct OpenAI rows keep list prices: {:?}",
+            meta.prices.prompt
+        );
+        assert!(meta.prices.completion.is_some_and(|p| p > 0));
+    }
+
+    #[test]
+    fn xai_api_placeholder_stays_empty_of_profile_efforts() {
+        let mut meta = ModelMeta::bare("grok-4.7");
+        fill(&mut meta, &[SourceKind::XaiApi]);
+        assert!(meta.is_placeholder());
+        assert_eq!(meta.efforts, None);
+        assert_eq!(meta.reasoning, Some(true));
+    }
+
+    #[test]
+    fn chatgpt_plan_fill_keeps_zero_prices_and_openai_priors() {
+        let mut meta = ModelMeta::bare("chatgpt/gpt-6.1-sol");
+        meta.prices = Prices {
+            prompt: Some(0),
+            completion: Some(0),
+            ..Prices::default()
+        };
+        fill(&mut meta, &[SourceKind::ChatGptPlan]);
+        assert_eq!(meta.prices.prompt, Some(0));
+        assert_eq!(meta.prices.completion, Some(0));
+        assert_eq!(meta.prices.cached, None);
+        assert_eq!(meta.reasoning, Some(true));
+        assert_eq!(meta.card.tier.as_deref(), Some("frontier"));
+        assert_eq!(
+            meta.input_modalities.as_deref(),
+            Some(&["file".to_string(), "image".to_string(), "text".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn gone_since_propagates_to_model_card() {
+        let mut gone = ModelMeta::bare("openrouter/cohere/north-mini-code:free");
+        fill(&mut gone, &[SourceKind::OpenAiCompatible]);
+        assert_eq!(gone.card.gone_since.as_deref(), Some("2026-11-26"));
+        let mut live = ModelMeta::bare("grok-4.7");
+        fill(&mut live, &[SourceKind::XaiApi]);
+        assert_eq!(live.card.gone_since, None);
     }
 }

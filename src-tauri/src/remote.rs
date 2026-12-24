@@ -7,7 +7,8 @@
 //!   random one each time web access turns on. It's never saved, so quitting
 //!   GrokHub or turning web access off ends every pairing. After [`IDLE`]
 //!   with no paired browser using it, the code is swapped for a new one and
-//!   every browser has to pair again.
+//!   every short-lived browser has to pair again. A remembered phone keeps
+//!   its token, streams, and chats.
 //! - Only [`WEB_COMMANDS`] run. The API key, settings, Local AI and desktop
 //!   control stay on this computer, and web chats never get the desktop
 //!   tools. Pulse works the same as on the desktop; its images come from
@@ -131,6 +132,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     "approve_memory_row",
     "set_memory_writes",
     "pause_memory_row",
+    "pin_memory_row",
+    "rollback_soul_memory",
     "add_personal_fact",
     "get_memory_files",
     "save_memory_file",
@@ -526,18 +529,27 @@ impl Pairing {
     }
 }
 
-/// Locks the pairing, first renewing an idle code. A renewal also ends every
-/// open stream and forgets the browsers' chats, as turning web access off does.
+/// Locks the pairing, first renewing an idle code. With no remembered phone,
+/// a renewal also ends every open stream and forgets the browsers' chats, as
+/// turning web access off does. A remembered phone keeps those sessions.
 fn live<'a>(
     pairing: &'a Shared,
     streams: &Streams,
     chats: &Chats,
+    remembered: &Mutex<crate::remote_devices::RememberedStore>,
     now: Instant,
 ) -> MutexGuard<'a, Pairing> {
     let mut live = pairing.lock().unwrap_or_else(|e| e.into_inner());
     if live.renew_if_idle(now) {
-        streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        chats.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let phones_active = !remembered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .is_empty();
+        if !phones_active {
+            streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            chats.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
     live
 }
@@ -638,9 +650,15 @@ impl WebAccess {
                 lan_allowed: store_lan_allowed,
             },
             Some(run) => {
-                let code = live(&run.pairing, &self.streams, &self.chats, Instant::now())
-                    .code
-                    .clone();
+                let code = live(
+                    &run.pairing,
+                    &self.streams,
+                    &self.chats,
+                    &self.remembered,
+                    Instant::now(),
+                )
+                .code
+                .clone();
                 let lan = match &run.front {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
@@ -927,9 +945,15 @@ impl WebAccess {
         let (on, lan, browsers) = match running.as_ref() {
             None => (false, String::new(), Vec::new()),
             Some(run) => {
-                let browsers = live(&run.pairing, &self.streams, &self.chats, Instant::now())
-                    .browsers
-                    .views();
+                let browsers = live(
+                    &run.pairing,
+                    &self.streams,
+                    &self.chats,
+                    &self.remembered,
+                    Instant::now(),
+                )
+                .browsers
+                .views();
                 let (scheme, port) = match &run.front {
                     Some((front, _)) => ("https", front.port),
                     None => ("http", run.port),
@@ -1165,7 +1189,7 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
     let now = Instant::now();
     let now_ms = nyx_core::now_ms();
     let (paired_code, remembered_hit) = {
-        let mut live = live(&job.pairing, &job.streams, &job.chats, now);
+        let mut live = live(&job.pairing, &job.streams, &job.chats, &job.remembered, now);
         let by_code = live.admit(auth.as_deref(), now);
         let by_remembered = if !by_code {
             job.remembered
@@ -1175,6 +1199,9 @@ fn handle(mut req: Request, job: &Job, slot: Slot, node_polls: Arc<AtomicUsize>)
         } else {
             None
         };
+        if by_remembered.is_some() {
+            live.used = now;
+        }
         if by_code || by_remembered.is_some() {
             live.browsers.saw(&agent, now_ms);
         }
@@ -1823,6 +1850,7 @@ mod tests {
         let pairing: Shared = Arc::new(Mutex::new(Pairing::new(start)));
         let streams: Streams = Arc::default();
         let chats: Chats = Arc::default();
+        let remembered = Mutex::new(crate::remote_devices::RememberedStore::default());
         let (tx, rx) = mpsc::sync_channel::<String>(1);
         streams.lock().unwrap().txs.push(tx);
         chats.lock().unwrap().insert("web-chat".into());
@@ -1831,6 +1859,7 @@ mod tests {
             &pairing,
             &streams,
             &chats,
+            &remembered,
             start + IDLE - Duration::from_secs(1),
         )
         .code
@@ -1838,7 +1867,9 @@ mod tests {
         assert_eq!(streams.lock().unwrap().txs.len(), 1);
         assert!(chats.lock().unwrap().contains("web-chat"));
 
-        let new = live(&pairing, &streams, &chats, start + IDLE).code.clone();
+        let new = live(&pairing, &streams, &chats, &remembered, start + IDLE)
+            .code
+            .clone();
         assert_ne!(new, old);
         assert!(streams.lock().unwrap().txs.is_empty());
         assert!(chats.lock().unwrap().is_empty());
@@ -1866,6 +1897,8 @@ mod tests {
             "approve_memory_row",
             "set_memory_writes",
             "pause_memory_row",
+            "pin_memory_row",
+            "rollback_soul_memory",
             "add_personal_fact",
             "list_connectors",
             "get_pulse",
@@ -1935,6 +1968,8 @@ mod tests {
             "auto_setup",
             "set_api_key",
             "clear_api_key",
+            "get_growth",
+            "growth_act",
             "get_learned",
             "learned_act",
             "learned_say",
@@ -2131,6 +2166,13 @@ mod tests {
             "wait_openrouter_sign_in",
             "stop_openrouter_sign_in",
             "openrouter_sign_in_status",
+            "chatgpt_plan_status",
+            "start_chatgpt_sign_in",
+            "wait_chatgpt_sign_in",
+            "chatgpt_sign_in_status",
+            "stop_chatgpt_sign_in",
+            "allow_chatgpt_plan",
+            "sign_out_chatgpt_plan",
             "allow_ai_provider",
             "remove_ai_provider",
             "bench_ai_model",
@@ -2138,6 +2180,7 @@ mod tests {
             "save_web_search",
             "save_brave_key",
             "toggle_message_reaction",
+            "record_chat_feedback",
         ] {
             assert!(!web_command(name), "{name}");
         }
@@ -2162,12 +2205,49 @@ mod tests {
         // The list was really read: the commands that run things are in it.
         for name in [
             "code_test_run",
-            "code_run_stop",
+            "code_turn_mark",
+            "code_range_changes",
+            "code_range_diff",
+            "code_range_undo",
+            "code_range_keep",
+            "code_projects",
             "code_ship_run",
             "code_new_branch",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
+        }
+        // The retired surfaces cannot be invoked even by a stale renderer.
+        for retired in [
+            "code_project_open",
+            "code_project_pick",
+            "code_project_new",
+            "code_project_link_remote",
+            "code_project_set_branch",
+            "code_project_rules",
+            "code_session_left",
+            "code_session_resume",
+            "code_repo",
+            "code_diff",
+            "code_builtins",
+            "code_run_stop",
+            "claude_sessions_list",
+            "claude_session_import",
+            "claude_session_pick",
+            "code_revert_list",
+            "code_revert_plan",
+            "code_revert_run",
+        ] {
+            assert!(
+                !handlers
+                    .split(',')
+                    .any(|entry| entry.trim().rsplit("::").next() == Some(retired)),
+                "{retired} remains registered"
+            );
+            assert!(
+                !web_command(retired),
+                "{retired} unexpectedly exposed over the web"
+            );
         }
         let on_the_web: Vec<&str> = code
             .iter()
@@ -2183,7 +2263,7 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 119] = [
+        const REVIEWED: [&str; 121] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
@@ -2243,6 +2323,7 @@ mod tests {
             "note_task_handoff",
             "nyx_look",
             "pause_memory_row",
+            "pin_memory_row",
             "pulse_act",
             "pulse_discuss",
             "pulse_fix",
@@ -2267,6 +2348,7 @@ mod tests {
             "reply_pick",
             "restart_connector",
             "restore_memory_file",
+            "rollback_soul_memory",
             "run_automation",
             "run_slash",
             "save_busy_mode",
@@ -3397,6 +3479,141 @@ mod tests {
         );
 
         restarted.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_phone_keeps_sse_and_chat_ownership_past_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-remembered-idle-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let dispatch: Dispatch = Arc::new(|command, _| match command {
+            "get_settings" => Ok(json!({ "model": "grok-4.7" })),
+            other => Ok(json!({ "cmd": other })),
+        });
+        let assets: Assets = Arc::new(|_| None);
+        let access = WebAccess::default();
+        let view = access
+            .start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                Some(&dir),
+                dispatch,
+                assets,
+            )
+            .expect("starts");
+        let port: u16 = view
+            .links
+            .last()
+            .and_then(|l| l.strip_prefix("http://127.0.0.1:"))
+            .and_then(|l| l.split('/').next())
+            .and_then(|p| p.parse().ok())
+            .expect("loopback port");
+
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        write!(
+            sock,
+            "POST /remote/v1/remember HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nUser-Agent: {FIREFOX_ANDROID}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            view.code
+        )
+        .expect("send remember");
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).expect("read remember");
+        let body: Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).expect("json");
+        let token = body["token"].as_str().expect("token").to_string();
+        let device_id = body["device"]["id"]
+            .as_str()
+            .expect("device id")
+            .to_string();
+
+        let mut events = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _ = events.set_read_timeout(Some(Duration::from_secs(10)));
+        write!(
+            events,
+            "GET /remote/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nUser-Agent: {FIREFOX_ANDROID}\r\n\r\n"
+        )
+        .expect("send events");
+        let mut lines = BufReader::new(events);
+        let mut line = String::new();
+        while line != ": open\n" {
+            line.clear();
+            lines.read_line(&mut line).expect("a line");
+        }
+        assert!(access.adopt("phone-chat"));
+        assert!(access.owns("phone-chat"));
+
+        let used_before = {
+            let guard = access.running.lock().unwrap();
+            guard.as_ref().unwrap().pairing.lock().unwrap().used
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            call_as(port, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+        let used_after = {
+            let guard = access.running.lock().unwrap();
+            guard.as_ref().unwrap().pairing.lock().unwrap().used
+        };
+        assert!(
+            used_after > used_before,
+            "a remembered phone call must count as pairing use"
+        );
+
+        {
+            let guard = access.running.lock().unwrap();
+            let run = guard.as_ref().unwrap();
+            let mut pairing = run.pairing.lock().unwrap();
+            pairing.used = Instant::now()
+                .checked_sub(IDLE + Duration::from_secs(1))
+                .expect("clock");
+        }
+        let rotated = access.view();
+        assert_ne!(rotated.code, view.code);
+        assert_eq!(rotated.code.len(), 48);
+        assert!(
+            access.owns("phone-chat"),
+            "idle pairing-code rotation must keep a remembered phone's chats"
+        );
+        access.broadcast(
+            "chat://event",
+            r#"{"conversationId":"phone-chat","event":{"kind":"done","stop":"end_turn"}}"#,
+        );
+        while !line.starts_with("data:") {
+            line.clear();
+            lines
+                .read_line(&mut line)
+                .expect("remembered stream still open");
+        }
+        assert!(
+            line.contains("phone-chat"),
+            "remembered SSE must still get its chat events: {line}"
+        );
+        assert_eq!(
+            call_as(port, "get_settings", &view.code, FIREFOX_ANDROID, "").0,
+            401
+        );
+        assert_eq!(
+            call_as(port, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            200
+        );
+
+        let after = access.forget_device(&device_id);
+        assert!(after.remembered.is_empty());
+        assert!(!access.owns("phone-chat"));
+        while line != "0\r\n" {
+            line.clear();
+            lines.read_line(&mut line).expect("forgotten stream ends");
+        }
+        assert_eq!(
+            call_as(port, "get_settings", &token, FIREFOX_ANDROID, "").0,
+            401
+        );
+
+        access.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

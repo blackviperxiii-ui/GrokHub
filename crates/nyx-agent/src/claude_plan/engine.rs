@@ -297,9 +297,8 @@ impl ClaudePlanEngine {
 
         let mut stream = Stream::new();
         let mut said_error = false;
-        let mut reply = String::new();
+        let mut turn = PlanTurn::default();
         let mut usage = None;
-        let mut after_tool = false;
         let mut stdout = BufReader::new(stdout);
         while let Ok(Some(line)) = read_capped_line(&mut stdout, MAX_STREAM_LINE_BYTES) {
             if let Some(control) = ask::control(&line) {
@@ -314,19 +313,10 @@ impl ClaudePlanEngine {
             }
             for event in events {
                 said_error |= matches!(event, AcpEvent::Err(_));
-                match &event {
-                    AcpEvent::Text(text) => {
-                        // Text after a tool call is the next message: kept apart.
-                        if after_tool && !reply.is_empty() {
-                            reply.push_str("\n\n");
-                        }
-                        after_tool = false;
-                        reply.push_str(text);
-                    }
-                    AcpEvent::Tool(_) => after_tool = true,
-                    AcpEvent::Usage(used) => usage = Some(used.clone()),
-                    _ => {}
+                if let AcpEvent::Usage(used) = &event {
+                    usage = Some(used.clone());
                 }
+                turn.note(&event);
                 emit(event);
             }
             if *stream.outcome() != Outcome::Running {
@@ -341,7 +331,7 @@ impl ClaudePlanEngine {
         }
         let errors = errors.join().unwrap_or_default();
 
-        self.save_turn(text, &reply, usage.as_ref());
+        self.save_turn(text, turn, usage.as_ref());
         let resumed = self.started;
         if stream.session_id() == Some(self.session.as_str()) {
             self.started = true;
@@ -444,25 +434,84 @@ impl ClaudePlanEngine {
         }
     }
 
-    fn save_turn(&self, text: &str, reply: &str, used: Option<&GrokUsage>) {
+    fn save_turn(&self, text: &str, turn: PlanTurn, used: Option<&GrokUsage>) {
         let Some(chat) = &self.chat else { return };
-        if reply.trim().is_empty() {
+        if !turn.replied() {
             return;
         }
-        let message = |role: &str, said: &str| InputItem::Message {
-            role: role.into(),
-            content: vec![ContentPart::InputText(said.to_string())],
-        };
+        let mut items = vec![message("user", text)];
+        items.extend(turn.items);
         let usage = used.map(plan_usage).unwrap_or_default();
-        let _ = crate::session::record_turn(
+        let _ = crate::session::record_turn_with(
             chat,
             &self.workspace.display().to_string(),
             MODEL,
-            &[message("user", text), message("assistant", reply)],
+            &items,
+            &turn.marks.thoughts,
             &usage,
             METER,
             text,
         );
+    }
+}
+
+fn message(role: &str, said: &str) -> InputItem {
+    InputItem::Message {
+        role: role.into(),
+        content: vec![ContentPart::InputText(said.to_string())],
+    }
+}
+
+/// A plan turn as it streamed: each run of reply text, each tool call with
+/// its result, and the thoughts between them, saved as a native turn is, so
+/// a reopened chat shows them where they streamed.
+#[derive(Default)]
+struct PlanTurn {
+    items: Vec<InputItem>,
+    marks: crate::session::ThoughtMarks,
+    answered: std::collections::HashSet<String>,
+}
+
+impl PlanTurn {
+    fn note(&mut self, event: &AcpEvent) {
+        match event {
+            AcpEvent::Text(text) => {
+                if self.marks.text(text) {
+                    self.items.push(message("assistant", ""));
+                }
+                if let Some(InputItem::Message { content, .. }) = self.items.last_mut() {
+                    if let Some(ContentPart::InputText(said)) = content.first_mut() {
+                        said.push_str(text);
+                    }
+                }
+            }
+            AcpEvent::Thought(text) => self.marks.thought(text),
+            AcpEvent::Tool(card) => {
+                if self.marks.tool(&card.id) {
+                    self.items.push(InputItem::FunctionCall {
+                        call_id: card.id.clone(),
+                        name: card.title.clone(),
+                        arguments: json!({ "input": card.detail }).to_string(),
+                    });
+                }
+                let ended = matches!(card.status.as_str(), "completed" | "failed");
+                if ended && self.answered.insert(card.id.clone()) {
+                    self.items.push(InputItem::FunctionCallOutput {
+                        call_id: card.id.clone(),
+                        output: card.detail.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the turn said anything: a turn with no reply is not saved.
+    fn replied(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item, InputItem::Message { content, .. }
+                if content.iter().any(|part| matches!(part, ContentPart::InputText(t) if !t.trim().is_empty())))
+        })
     }
 }
 
@@ -1453,12 +1502,17 @@ mod tests {
             assert!(args.contains(&format!("--resume {SID} ")), "{args}");
         }
         #[test]
-        fn a_reply_around_a_tool_call_is_saved_as_separate_paragraphs() {
+        fn a_turn_is_saved_with_its_thoughts_and_tool_cards_where_they_streamed() {
             let dir = scratch("paragraphs");
             let _config = crate::perm::ConfigGuard::set(&dir);
             let say = |t: &str| {
                 format!(
                     r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{t}"}}}}}}"#
+                )
+            };
+            let think = |t: &str| {
+                format!(
+                    r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"thinking_delta","thinking":"{t}"}}}}}}"#
                 )
             };
             let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Glob","input":{"pattern":"*.txt"}}]}}"#;
@@ -1467,10 +1521,12 @@ mod tests {
                 &dir,
                 &lines_of(&[
                     &init(SID),
+                    &think("Check the folder."),
                     &say("Let me "),
                     &say("look."),
                     call,
                     done,
+                    &think("One match."),
                     &say("One file."),
                     OK,
                 ]),
@@ -1480,12 +1536,27 @@ mod tests {
             e.session = SID.into();
             run(&mut e, "how many?");
             let info = crate::session::load_session(chat).unwrap();
+            let pair = |role: &str, text: &str| (role.to_string(), text.to_string());
             assert_eq!(
-                crate::session::message_pairs(&info)[1],
-                (
-                    "assistant".to_string(),
-                    "Let me look.\n\nOne file.".to_string()
-                )
+                crate::session::shown_pairs(&info),
+                vec![
+                    pair("user", "how many?"),
+                    pair("thought", "Check the folder."),
+                    pair("assistant", "Let me look."),
+                    pair("assistant", "Tool Glob\n{\"input\":\"*.txt\"}"),
+                    pair("assistant", "Tool result\na.txt"),
+                    pair("thought", "One match."),
+                    pair("assistant", "One file."),
+                ]
+            );
+            // Reopened, the chat resumes with every call answered.
+            let input = crate::session::resume_input(chat).unwrap();
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|i| matches!(i, InputItem::FunctionCallOutput { .. }))
+                    .count(),
+                1
             );
         }
     }

@@ -22,13 +22,13 @@ mod brand_guard;
 pub mod browser_attach;
 pub mod capabilities;
 pub mod card_chat;
-pub(crate) mod chat_handoff;
 mod catalog_refresh;
 pub mod change_rows;
 pub mod changes;
 pub mod channel_asks;
 pub mod channel_inbox;
 pub mod channels;
+pub(crate) mod chat_handoff;
 #[cfg(desktop)]
 pub mod chat_review;
 pub mod chat_tabs;
@@ -38,7 +38,6 @@ pub mod chips;
 pub mod claude_chat;
 mod code_agent;
 mod code_keep;
-mod code_rollback;
 mod code_sessions;
 mod commands;
 mod model_lifecycle;
@@ -54,6 +53,7 @@ pub(crate) use commands::workboard::{noted_resume, noted_say, sessions_board_fac
 pub mod command_box;
 #[cfg(desktop)]
 pub(crate) mod companions;
+pub mod dialogue_reflect;
 // The Code tab's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
@@ -88,6 +88,7 @@ pub mod games;
 pub mod goals;
 #[cfg(desktop)]
 pub mod headless_service;
+mod held_followups;
 pub(crate) mod helper_asks;
 #[cfg(desktop)]
 mod helper_loop;
@@ -110,7 +111,6 @@ mod indexers;
 pub mod interests;
 pub mod journal;
 pub mod know_me;
-mod held_followups;
 mod lead;
 pub mod library;
 #[cfg(desktop)]
@@ -142,6 +142,7 @@ mod priority_tier;
 mod profile;
 mod prompt_tidy;
 pub use nyx_agent::xai_keychain as oauth;
+pub mod chatgpt_sign_in;
 mod composer_ghost;
 #[cfg(desktop)]
 mod focus_help;
@@ -174,6 +175,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
@@ -658,6 +660,7 @@ async fn auto_setup(
             settings: &mut settings,
             session: &mut session,
             dir: auto_setup::dir(&state.config_dir),
+            soul_config: nyx_agent::perm::config_dir(),
             has_chats: &has_chats,
             tray: capabilities::current().tray,
             device: nyx_agent::device::current(),
@@ -687,17 +690,12 @@ async fn auto_setup(
 /// Personal → Get to know you. It reads the memory files and an OpenClaw
 /// workspace and Save writes them, so it runs off the main thread.
 #[tauri::command]
-async fn onboard_identity(
-    state: State<'_, ShellState>,
-    act: onboard::Act,
-) -> Result<onboard::Reply, String> {
+async fn onboard_identity(act: onboard::Act) -> Result<onboard::Reply, String> {
     capabilities::needs(capabilities::current().auto_setup, "Get to know you")?;
-    let personality = current(&state).personality;
     off_main(move || {
         onboard::act(
             &nyx_agent::perm::config_dir(),
             nyx_core::paths::user_home().as_deref(),
-            &personality,
             act,
             nyx_core::now_ms(),
         )
@@ -1223,7 +1221,7 @@ pub(crate) fn route(
         mode: settings.approvals.mode(),
         desktop: settings.desktop_control && capabilities::current().desktop_control,
         session,
-        voice: personality::voice(config_dir, settings),
+        voice: personality::voice(settings),
         // A chat turn adds its voice settings (`chat_turn`); automations have none.
         voice_session: None,
         suggestions: settings.behavior.suggestions,
@@ -1360,7 +1358,15 @@ async fn toggle_message_reaction(
     message_id: String,
     emoji: String,
 ) -> Result<Vec<nyx_core::chat_meta::ReactionEntry>, String> {
-    history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)
+    let entries =
+        history::toggle_reaction(&state.config_dir, &conversation_id, &message_id, &emoji)?;
+    let active = entries
+        .iter()
+        .any(|e| e.message_id == message_id && e.emoji == emoji);
+    if active && nyx_core::chat_meta::sentiment_of(&emoji).1 < 0 {
+        dialogue_reflect::note_negative_reaction(&state.config_dir, &emoji);
+    }
+    Ok(entries)
 }
 
 /// One message from the composer: its text, how it runs and attached files
@@ -1405,6 +1411,9 @@ fn save_last_chat(state: &ShellState, conversation_id: &str) {
     let now = current(state);
     if now.last_chat == conversation_id {
         return;
+    }
+    if !now.last_chat.is_empty() {
+        dialogue_reflect::note_chat_switch(&state.config_dir, &now.last_chat);
     }
     let next = ShellSettings {
         last_chat: conversation_id.to_string(),
@@ -1559,6 +1568,9 @@ pub(crate) async fn chat_turn(
     let started = nyx_core::now_ms();
     if !scratch {
         chat_trials::said(&config_dir, &conversation_id, &text, started);
+        // Implicit cues (style/content/agency, re-ask, accept) — never on the
+        // live reply path beyond a cheap local classify + optional learn note.
+        history::observe_user_message(&config_dir, &conversation_id, &text);
     }
     let stop = tauri::async_runtime::spawn_blocking(move || {
         let work = own_folder
@@ -1594,10 +1606,10 @@ pub(crate) async fn chat_turn(
             route.voice.clear();
             route.voice_session = None;
         } else {
-            // Dynamic chat and quips step per turn from this chat's voice settings,
+            // Quips and heat step per turn from this chat's voice settings,
             // at the page's local hour (UTC when the page sent no clock).
             let offset = clock.map_or(0, |c| c.at(nyx_core::now_ms()).utc_offset_min());
-            route.voice_session = Some(personality::voice_config(&config_dir, &settings, offset));
+            route.voice_session = Some(personality::voice_config(&settings, offset));
         }
         let id = conversation_id.clone();
         // The episode panel follows the chat's open episode while it runs.
@@ -1661,6 +1673,7 @@ pub(crate) async fn chat_turn(
             // self-review and skill trials.
             if !scratch {
                 chat_trials::turn_end(&config_dir, &conversation_id, &text, started, now);
+                dialogue_reflect::note_turn_end(&config_dir, &conversation_id, &text);
             }
         }
         stop
@@ -1885,7 +1898,7 @@ async fn speak_remote(
 ) -> Result<voice_live::Spoken, String> {
     capabilities::needs(capabilities::current().voice, "Voice")?;
     let dir = state.config_dir.clone();
-    let speech_voice = personality::speech_voice(&dir, &current(&state));
+    let speech_voice = personality::speech_voice();
     let asked = voice_live::hushes();
     let chat = conversation_id.unwrap_or_default();
     off_main(move || voice::speak_remote(Some(&app), &dir, &chat, speech_voice, &text, asked))
@@ -2584,9 +2597,31 @@ fn chip_row(
         remote,
         local.now_ms,
     );
+    let gaming = nyx_desktop::game_guard::peek().gaming;
+    let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
+        let budget = crate::proactive::load_budget(dir);
+        let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
+        nyx_core::anticipation::chips(
+            &store,
+            nyx_core::anticipation::Gate {
+                quiet,
+                gaming,
+                budget_room: budget.room(local.now_ms),
+            },
+            local.hour,
+            local.now_ms,
+        )
+    } else {
+        Vec::new()
+    };
     // The Code agent's row gets no game or focus chips.
     let extra: Vec<nyx_core::QuickChip> = match surface {
-        chips::COMPOSER => game_extra.into_iter().chain(focus_extra).collect(),
+        chips::COMPOSER => game_extra
+            .into_iter()
+            .chain(focus_extra)
+            .chain(anticipate_extra)
+            .collect(),
+        chips::HOME => game_extra.into_iter().chain(anticipate_extra).collect(),
         chips::CODE => Vec::new(),
         _ => game_extra,
     };
@@ -3837,30 +3872,33 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
-        "load_held_followups" => out(commands::held_followups::load_held_followups(
+        "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
-        )),
-        "save_held_followups" => out(commands::held_followups::save_held_followups(
+        ))?),
+        "save_held_followups" => out(block_on(commands::held_followups::save_held_followups(
             state,
             drive(args)?,
             arg(args, "lines")?,
-        )),
-        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
-        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+        ))?),
+        "load_busy_mode" => out(block_on(commands::chat_handoff::load_busy_mode(
+            state,
+            drive(args)?,
+        ))?),
+        "save_busy_mode" => out(block_on(commands::chat_handoff::save_busy_mode(
             state,
             drive(args)?,
             arg(args, "mode")?,
-        )),
-        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+        ))?),
+        "note_task_handoff" => out(block_on(commands::chat_handoff::note_task_handoff(
             state,
             drive(args)?,
             arg(args, "text")?,
-        )),
-        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+        ))?),
+        "load_task_handoff" => out(block_on(commands::chat_handoff::load_task_handoff(
             state,
             drive(args)?,
-        )),
+        ))?),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -3980,6 +4018,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
+        "pin_memory_row" => out(block_on(commands::memory::pin_memory_row(
+            state,
+            arg(args, "id")?,
+            arg(args, "pinned")?,
+        ))?),
+        "rollback_soul_memory" => out(block_on(commands::memory::rollback_soul_memory())?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
@@ -4151,7 +4195,6 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         "get_skills" => out(block_on(commands::skills::get_skills(state))?),
         "nyx_look" => out(commands::personalities::nyx_look(
             state,
-            arg(args, "voice")?,
             arg(args, "mood")?,
             arg(args, "tool")?,
         )),
@@ -4339,7 +4382,7 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 web_may_take(&web, &state.config_dir, open_here, &chat)?;
             }
             let text: String = arg(args, "text")?;
-            let speech_voice = personality::speech_voice(&state.config_dir, &current(&state));
+            let speech_voice = personality::speech_voice();
             let asked = voice_live::hushes();
             out(voice::speak_remote(
                 Some(app),
@@ -4400,6 +4443,22 @@ fn peer_turn(
     }
 }
 
+#[cfg(desktop)]
+fn scheduled_run_alert_body(result: &automations::RunResult) -> String {
+    if result.failed() {
+        match result
+            .failure_reason()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            Some(reason) => reason.to_string(),
+            None => "Scheduled run failed.".to_string(),
+        }
+    } else {
+        result.text.chars().take(160).collect()
+    }
+}
+
 /// Scheduled automations fire from here while the cabin is closed.
 #[cfg(desktop)]
 fn start_scheduler(app: &tauri::App) {
@@ -4413,11 +4472,7 @@ fn start_scheduler(app: &tauri::App) {
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
             let failed = fired.result.failed();
-            let body: String = if failed {
-                fired.result.error.clone()
-            } else {
-                fired.result.text.chars().take(160).collect()
-            };
+            let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
                 id: format!("sched:{}:{}", fired.id, nyx_core::now_ms()),
@@ -5068,6 +5123,7 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
             {
@@ -5496,6 +5552,7 @@ pub fn run() {
             commands::chat_history::chat_tab_restore_deleted,
             commands::chat_history::clear_chat,
             commands::chat_history::forget_message,
+            commands::chat_history::record_chat_feedback,
             commands::chat_history::stage_attachment,
             commands::chat_history::stage_attachment_paths,
             commands::chat_history::pick_attachments,
@@ -5524,6 +5581,8 @@ pub fn run() {
             commands::memory::approve_memory_row,
             commands::memory::set_memory_writes,
             commands::memory::pause_memory_row,
+            commands::memory::pin_memory_row,
+            commands::memory::rollback_soul_memory,
             commands::memory::add_personal_fact,
             commands::memory::export_personal,
             commands::memory::export_memory_wiki,
@@ -5558,24 +5617,17 @@ pub fn run() {
             commands::connectors::save_connector_key,
             commands::connectors::mcp_app_initialize,
             commands::connectors::mcp_app_call_tool,
-            commands::code::code_repo,
-            commands::code::code_diff,
             commands::code::code_turn_mark,
             commands::code::code_range_changes,
             commands::code::code_range_diff,
             commands::code::code_range_undo,
             commands::code::code_range_keep,
-            commands::code::code_builtins,
             commands::code::code_test_plan,
             commands::code::code_test_run,
-            commands::code::code_run_stop,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
             commands::code::code_activity_list,
-            code_rollback::code_revert_list,
-            code_rollback::code_revert_plan,
-            code_rollback::code_revert_run,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             board_watch_cmd::board_watch_view,
@@ -5583,22 +5635,11 @@ pub fn run() {
             board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
             commands::code::code_projects,
-            commands::code::code_project_open,
-            commands::code::code_project_pick,
             commands::chat_project::chat_project_get,
             commands::chat_project::chat_project_attach,
             commands::chat_project::chat_project_pick,
             commands::chat_project::chat_project_detach,
-            commands::code::code_project_new,
-            commands::code::code_project_link_remote,
-            commands::code::code_project_set_branch,
-            commands::code::code_project_rules,
-            commands::code::claude_sessions_list,
-            commands::code::claude_session_import,
-            commands::code::claude_session_pick,
             commands::code::code_session_plan,
-            commands::code::code_session_left,
-            commands::code::code_session_resume,
             commands::code::get_code_ship,
             commands::code::save_code_ship,
             commands::code::vstack_sync_status,
@@ -5677,6 +5718,8 @@ pub fn run() {
             commands::skills::preview_skill_install,
             commands::skills::confirm_skill_install,
             commands::skills::take_skill_install_offer,
+            commands::pulse::get_growth,
+            commands::pulse::growth_act,
             commands::pulse::get_learned,
             commands::pulse::learned_act,
             commands::pulse::learned_say,
@@ -5734,6 +5777,11 @@ pub fn run() {
             commands::pulse::set_pulse_weather_enabled,
             commands::pulse::set_pulse_weather_units,
             commands::pulse::set_pulse_weather_place,
+            commands::personal_locations::get_personal_locations,
+            commands::personal_locations::search_personal_locations,
+            commands::personal_locations::add_personal_location,
+            commands::personal_locations::set_active_personal_location,
+            commands::personal_locations::remove_personal_location,
             commands::imagine::get_imagine,
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,
@@ -5762,6 +5810,13 @@ pub fn run() {
             commands::models::wait_openrouter_sign_in,
             commands::models::stop_openrouter_sign_in,
             commands::models::openrouter_sign_in_status,
+            commands::models::chatgpt_plan_status,
+            commands::models::start_chatgpt_sign_in,
+            commands::models::wait_chatgpt_sign_in,
+            commands::models::chatgpt_sign_in_status,
+            commands::models::stop_chatgpt_sign_in,
+            commands::models::allow_chatgpt_plan,
+            commands::models::sign_out_chatgpt_plan,
             commands::models::allow_ai_provider,
             commands::models::remove_ai_provider,
             commands::models::bench_ai_model,
@@ -6174,6 +6229,7 @@ fn quit_steps() {
     channels::stop_all();
     wake_word::stop_capture_loop();
     home_matter::stop_bridge();
+    let _ = nyx_agent::outbound_hooks::flush(nyx_agent::outbound_hooks::SHUTDOWN_TIMEOUT);
 }
 
 /// A Windows update ends the process from inside the updater (it starts the
@@ -6273,11 +6329,10 @@ mod command_tests {
         );
     }
 
-    /// A queued card's turn is untyped, so it never stops on the online or
-    /// offline ask (or the heavy skill one) and never holds the queue. A
-    /// typed ask that stops keeps its files in the tray for the answer's
-    /// re-send, and stops before its card shows as running. A source check:
-    /// the turn needs the running app.
+    /// A queued card's turn is untyped, so it never stops on the heavy skill
+    /// ask and never holds the queue. A typed ask that stops keeps its files
+    /// in the tray for the answer's re-send, and stops before its card shows
+    /// as running. A source check: the turn needs the running app.
     #[test]
     fn only_typed_turns_ask_and_an_ask_keeps_files_and_the_card_free() {
         let src = super::all_command_sources();
@@ -6288,8 +6343,7 @@ mod command_tests {
         };
         let asks = at("let asks = !typed.as_str().trim().is_empty();");
         let heavy = at("if coding && asks {");
-        let reason = at("if let Some(pf) = asks .then(|| {");
-        assert!(asks < heavy && heavy < reason, "{turn}");
+        assert!(asks < heavy, "{turn}");
         let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
         let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
         let began = at("card_chat::turn_began(&conversation_id);");
@@ -8244,5 +8298,48 @@ mod lan_listeners_tests {
         assert!(!companions.view().on);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod scheduled_run_alert_body_tests {
+    use super::scheduled_run_alert_body;
+    use crate::automations::RunResult;
+
+    fn result(text: &str, error: &str, stop: &str) -> RunResult {
+        RunResult {
+            text: text.into(),
+            error: error.into(),
+            stop: stop.into(),
+            delivery: nyx_core::Delivery::Lost,
+        }
+    }
+
+    #[test]
+    fn failed_scheduled_run_alert_body_uses_failure_reason() {
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "",
+                "Add an xAI API key in Settings first.",
+                "error"
+            )),
+            "Add an xAI API key in Settings first."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "NOT VERIFIED: cargo test still failing after 3 attempts",
+                "",
+                "verification_exhausted:Verification failed after 3 attempts (`cargo test`).",
+            )),
+            "Verification failed after 3 attempts (`cargo test`)."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("", "", "error")),
+            "Scheduled run failed."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("Disk is 91% full.", "", "end_turn")),
+            "Disk is 91% full."
+        );
     }
 }

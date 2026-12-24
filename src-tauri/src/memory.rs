@@ -80,6 +80,12 @@ pub struct Row {
     pub learned: String,
     /// What to keep watching, validating, or improving going forward.
     pub continue_learning: String,
+    /// User pinned this card so auto-reflection must leave it alone.
+    pub pinned: bool,
+    /// Typed or edited by the user.
+    pub user_edited: bool,
+    /// Rolling summary slot key when present.
+    pub slot_key: Option<String>,
 }
 
 /// The groups a line can be added to, as (key the page sends, name it shows).
@@ -297,6 +303,9 @@ fn learned_rows() -> Vec<Row> {
             why_saved: row.why_saved,
             learned: row.learned,
             continue_learning: row.continue_learning,
+            pinned: row.pinned,
+            user_edited: row.user_edited,
+            slot_key: row.slot_key,
         })
         .collect()
 }
@@ -355,6 +364,13 @@ pub fn pause_row(workspace: &Path, id: &str, paused: bool) -> Result<Notes, Stri
     if let Some(text) = text {
         drop_dream_cards(Some(&text))?;
     }
+    load(workspace)
+}
+
+/// Pin or unpin a Personal card so dialogue reflection cannot overwrite it.
+pub fn pin_row(workspace: &Path, id: &str, pinned: bool) -> Result<Notes, String> {
+    let store = open_store()?;
+    nyx_core::amr::pin_node(&store, id, pinned).map_err(|err| err.to_string())?;
     load(workspace)
 }
 
@@ -1159,6 +1175,15 @@ pub fn tab_file(name: &str) -> Result<(String, u64), String> {
     Ok((body, at))
 }
 
+/// Pending SelfManage SOUL.md change the Memory page can roll back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoulRollback {
+    pub reason: String,
+    pub seq: u64,
+    pub can_rollback: bool,
+}
+
 /// The three Memory page tabs (global config folder), plus the one-time tidy offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1175,6 +1200,8 @@ pub struct MemoryFiles {
     /// Old chat lines still in MEMORY.md, offered once for removal.
     pub raw_lines: Vec<String>,
     pub raw_tidy_done: bool,
+    /// Auto SOUL.md change waiting for a one-click Rollback, when any.
+    pub soul_rollback: Option<SoulRollback>,
 }
 
 fn prev_exists(name: &str) -> bool {
@@ -1200,6 +1227,14 @@ pub fn load_files() -> Result<MemoryFiles, String> {
         let _ = patch_app(&[(RAW_TIDY_KEY, true.into())]);
         raw_tidy_done = true;
     }
+    let soul_rollback = nyx_agent::personal_evolve::soul_rollback_info(
+        &nyx_agent::perm::config_dir(),
+    )
+    .map(|info| SoulRollback {
+        reason: info.reason,
+        seq: info.seq,
+        can_rollback: info.can_rollback,
+    });
     Ok(MemoryFiles {
         soul: read(&soul)?,
         user: read(&user)?,
@@ -1212,7 +1247,15 @@ pub fn load_files() -> Result<MemoryFiles, String> {
         memory_prev: prev_exists("MEMORY.md"),
         raw_lines,
         raw_tidy_done,
+        soul_rollback,
     })
+}
+
+/// Roll back the latest SelfManage SOUL.md ChangeLedger write.
+pub fn rollback_soul() -> Result<MemoryFiles, String> {
+    let cfg = nyx_agent::perm::config_dir();
+    nyx_agent::personal_evolve::undo_soul_change(&cfg).map_err(|err| err.to_string())?;
+    load_files()
 }
 
 /// Save one Memory tab. `base` is the editor's starting text (stale-edit check).
@@ -1356,7 +1399,7 @@ pub fn reflect(config_dir: &Path, chat_id: Option<&str>) -> Result<ReflectResult
 
 /// The model Reflect asks first: the signed-in one online, else Local AI when
 /// it runs. `None` leaves the chats to the rules.
-fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static str)> {
+pub(crate) fn reflect_client(config_dir: &Path) -> Option<(nyx_agent::XaiClient, &'static str)> {
     if let Ok((client, _)) = crate::model_client() {
         let client = crate::with_service_tier(client, config_dir);
         return Some((client, nyx_agent::DEFAULT_MODEL));

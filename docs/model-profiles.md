@@ -25,6 +25,7 @@ Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-son
 | `input`, `output` | Modalities |
 | `tools`, `structured`, `reasoning` | Tool calling, structured output, reasoning |
 | `efforts`, `default_effort` | Reference only; efforts are applied from a provider's own listing |
+| `thinking_off` | `false` when adaptive thinking is always on: Nyx never asks to turn it off and sends Low effort with a larger `max_tokens` instead |
 | `trains`, `retains`, `moderated` | Data policy |
 | `expires`, `hosts`, `probation`, `speed_tps` | Lifecycle and speed priors |
 | `source`, `verified` | Where the facts came from and the day they were checked |

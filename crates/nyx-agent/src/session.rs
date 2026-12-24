@@ -118,6 +118,180 @@ pub struct TurnThought {
     pub text: String,
 }
 
+/// A turn's tool calls and runs of reply text counted as its events stream,
+/// and its thoughts with how many of each came before them. The last run of
+/// text stays at hand: a dropped draft leaves the reply and is kept as a
+/// thought where it streamed, as the chat shows it.
+#[derive(Debug, Default)]
+pub(crate) struct ThoughtMarks {
+    calls: HashSet<String>,
+    texts: usize,
+    in_text: bool,
+    run: Option<TextRun>,
+    /// A draft just became a thought: new thinking starts its own.
+    sealed: bool,
+    pub(crate) thoughts: Vec<TurnThought>,
+}
+
+#[derive(Debug)]
+struct TextRun {
+    /// `thoughts.len()`, calls and runs of text before the run started.
+    at: usize,
+    calls: usize,
+    texts: usize,
+    text: String,
+}
+
+impl ThoughtMarks {
+    /// Reply text; true when it starts a new run.
+    pub(crate) fn text(&mut self, delta: &str) -> bool {
+        let fresh = !self.in_text;
+        if fresh {
+            self.run = Some(TextRun {
+                at: self.thoughts.len(),
+                calls: self.calls.len(),
+                texts: self.texts,
+                text: String::new(),
+            });
+            self.texts += 1;
+            self.in_text = true;
+        }
+        if let Some(run) = &mut self.run {
+            run.text.push_str(delta);
+        }
+        fresh
+    }
+
+    pub(crate) fn thought(&mut self, delta: &str) {
+        self.in_text = false;
+        let (calls, texts) = (self.calls.len(), self.texts);
+        match self.thoughts.last_mut() {
+            Some(last) if !self.sealed && (last.calls, last.texts) == (calls, texts) => {
+                last.text.push_str(delta)
+            }
+            _ => self.thoughts.push(TurnThought {
+                calls,
+                texts,
+                text: delta.to_string(),
+            }),
+        }
+        self.sealed = false;
+    }
+
+    /// A tool card; true the first time its id shows.
+    pub(crate) fn tool(&mut self, id: &str) -> bool {
+        self.in_text = false;
+        self.calls.insert(id.to_string())
+    }
+
+    /// A model step ended: the next reply text is a new run.
+    pub(crate) fn end_step(&mut self) {
+        self.in_text = false;
+    }
+
+    /// The last run of text left the reply: it no longer counts as one,
+    /// and its words are kept as a thought where the run started.
+    pub(crate) fn draft_dropped(&mut self) {
+        self.in_text = false;
+        self.sealed = true;
+        let Some(run) = self.run.take() else { return };
+        self.texts = self.texts.saturating_sub(1);
+        let at = run.at.min(self.thoughts.len());
+        for later in &mut self.thoughts[at..] {
+            later.texts = later.texts.saturating_sub(1);
+        }
+        if !run.text.trim().is_empty() {
+            self.thoughts.insert(
+                at,
+                TurnThought {
+                    calls: run.calls,
+                    texts: run.texts,
+                    text: run.text,
+                },
+            );
+        }
+    }
+
+    /// Counts one loop event.
+    pub(crate) fn note(&mut self, event: &crate::LoopEvent) {
+        match event {
+            crate::LoopEvent::Text(delta) => {
+                self.text(delta);
+            }
+            crate::LoopEvent::Thought(delta) => self.thought(delta),
+            crate::LoopEvent::Tool { id, .. } => {
+                self.tool(id);
+            }
+            crate::LoopEvent::DraftDropped => self.draft_dropped(),
+            crate::LoopEvent::Meter { .. } => self.end_step(),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a saved item counts as a tool call or as a run of reply text.
+/// A discarded draft's stub is neither: its run left the reply.
+fn counted(item: &InputItem) -> (bool, bool) {
+    match item {
+        InputItem::FunctionCall { .. } => (true, false),
+        InputItem::Message { role, content } if role == "assistant" => (
+            false,
+            !nyx_core::is_discarded_attempt_text(&message_text(content)),
+        ),
+        _ => (false, false),
+    }
+}
+
+/// How many of `thoughts`, in order, [`with_thoughts`] places among `items`.
+fn thoughts_placed(items: &[InputItem], thoughts: &[TurnThought]) -> usize {
+    let (mut calls, mut texts, mut placed) = (0, 0, 0);
+    for item in items {
+        let (call, text) = counted(item);
+        if call || text {
+            while thoughts
+                .get(placed)
+                .is_some_and(|t| t.calls <= calls && t.texts <= texts)
+            {
+                placed += 1;
+            }
+        }
+        calls += usize::from(call);
+        texts += usize::from(text);
+    }
+    placed
+}
+
+/// The thoughts that go after `saved`, a turn's items already written, with
+/// their counts taken past those items, so a save of the rest places each
+/// where it streamed. The thoughts placed among `saved` were written with it.
+pub(crate) fn thoughts_after(saved: &[InputItem], thoughts: &[TurnThought]) -> Vec<TurnThought> {
+    let (mut calls, mut texts) = (0, 0);
+    for item in saved {
+        let (call, text) = counted(item);
+        calls += usize::from(call);
+        texts += usize::from(text);
+    }
+    thoughts[thoughts_placed(saved, thoughts)..]
+        .iter()
+        .map(|t| TurnThought {
+            calls: t.calls.saturating_sub(calls),
+            texts: t.texts.saturating_sub(texts),
+            text: t.text.clone(),
+        })
+        .collect()
+}
+
+/// The thoughts a mid-turn save of `turn[saved..]` writes: those placed among
+/// it, counted past `turn[..saved]`.
+pub(crate) fn thoughts_between(
+    turn: &[InputItem],
+    saved: usize,
+    thoughts: &[TurnThought],
+) -> Vec<TurnThought> {
+    let upto = thoughts_placed(turn, thoughts);
+    thoughts_after(&turn[..saved.min(turn.len())], &thoughts[..upto])
+}
+
 /// Session line type of a saved thought ([`Record::Thought`]).
 const THOUGHT_RECORD: &str = "thought";
 const REACTION_RECORD: &str = "reaction";
@@ -222,6 +396,11 @@ fn history_gen() -> &'static AtomicU64 {
 /// Bumps when a native session is written, renamed, forked, or deleted.
 pub fn history_generation() -> u64 {
     history_gen().load(Ordering::Relaxed)
+}
+
+/// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
+pub fn notify_history_changed() {
+    bump_history();
 }
 
 fn bump_history() {
@@ -359,6 +538,8 @@ fn safe_id(id: &str) -> Result<&str, String> {
         || id.contains('\\')
         || id.contains("..")
         || id.contains('\0')
+        || id.starts_with('.')
+        || id.ends_with('.')
     {
         return Err("bad session id".into());
     }
@@ -764,8 +945,7 @@ fn with_thoughts(id: &str, items: &[InputItem], thoughts: &[TurnThought]) -> Vec
     let mut thoughts = thoughts.iter().peekable();
     let (mut calls, mut texts) = (0, 0);
     for item in items {
-        let call = matches!(item, InputItem::FunctionCall { .. });
-        let text = matches!(item, InputItem::Message { role, .. } if role == "assistant");
+        let (call, text) = counted(item);
         if call || text {
             while let Some(thought) = thoughts.next_if(|t| t.calls <= calls && t.texts <= texts) {
                 out.extend(thought_record(id, &thought.text));
@@ -1229,8 +1409,10 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     }
     let _ = crate::harness::span_retention::remove_session_spans(&crate::perm::config_dir(), &id);
     drop(_lock);
-    let media = sessions_dir().join(&id);
-    if media.is_dir() {
+    let root = sessions_dir();
+    let media = root.join(&id);
+    let real_dir = fs::symlink_metadata(&media).is_ok_and(|meta| meta.is_dir());
+    if real_dir && media != root {
         let _ = fs::remove_dir_all(&media);
     }
     crate::tasks::forget_session(&id);
@@ -3095,6 +3277,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_draft_is_saved_as_a_thought_where_it_streamed() {
+        let (_dir, _guard) = isolated("dropped-draft");
+        let id = "native-dropped-draft";
+        // A refusal streamed, left the reply (and the history), and the
+        // answer came from the next try.
+        let mut marks = ThoughtMarks::default();
+        marks.text("I can't help ");
+        marks.text("with that.");
+        marks.end_step();
+        marks.draft_dropped();
+        marks.thought("Answer it here.");
+        marks.text("Sure: 42.");
+        // A failed draft leaves its stub in the history, which is no reply.
+        marks.end_step();
+        marks.text("Done already.");
+        marks.draft_dropped();
+        let items = [
+            user("what is it?"),
+            assistant("Sure: 42."),
+            assistant(nyx_core::DISCARDED_ATTEMPT),
+            user("note: check it"),
+            assistant("Checked: 42."),
+        ];
+        marks.thought("Check it first.");
+        marks.text("Checked: 42.");
+        record_turn_with(
+            id,
+            "/work",
+            "grok-4.7",
+            &items,
+            &marks.thoughts,
+            &Usage::default(),
+            "",
+            "what is it?",
+        )
+        .unwrap();
+        assert_eq!(
+            shown(id),
+            pairs(&[
+                ("user", "what is it?"),
+                ("thought", "I can't help with that."),
+                ("thought", "Answer it here."),
+                ("assistant", "Sure: 42."),
+                ("user", "note: check it"),
+                ("thought", "Done already."),
+                ("thought", "Check it first."),
+                ("assistant", "Checked: 42."),
+            ])
+        );
+    }
+
+    #[test]
     fn a_turns_thoughts_are_saved_where_they_were_shown_and_never_go_to_the_model() {
         let (_dir, _guard) = isolated("thoughts-saved");
         let id = "native-thoughts-saved";
@@ -4947,6 +5181,42 @@ mod tests {
             "hi",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn dot_ids_are_refused_and_delete_keeps_sibling_sessions() {
+        let (cfg, _guard) = isolated("dot-ids");
+        for bad in [".", " . ", "...", ".hidden", "trailing.", "a/b", "..", ""] {
+            assert_eq!(safe_id(bad), Err("bad session id".to_string()), "{bad:?}");
+        }
+        assert_eq!(safe_id("shell-ok.1"), Ok("shell-ok.1"));
+        say_hi("shell-sibling");
+        let sibling_media = sessions_dir().join("shell-sibling");
+        fs::create_dir_all(&sibling_media).unwrap();
+
+        assert_eq!(delete_session("."), Err("bad session id".to_string()));
+        assert_eq!(delete_session(" . "), Err("bad session id".to_string()));
+
+        assert!(session_file("shell-sibling").unwrap().is_file());
+        assert!(sibling_media.is_dir());
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_session_does_not_follow_a_media_symlink() {
+        let (cfg, _guard) = isolated("media-link");
+        let outside = cfg.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        say_hi("shell-linked");
+        std::os::unix::fs::symlink(&outside, sessions_dir().join("shell-linked")).unwrap();
+
+        assert_eq!(delete_session("shell-linked"), Ok(()));
+
+        assert!(!session_file("shell-linked").unwrap().exists());
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&cfg);
     }
 
     #[test]

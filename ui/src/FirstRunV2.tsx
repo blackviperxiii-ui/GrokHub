@@ -60,6 +60,7 @@ export function FirstRunV2({
   const [progress, setProgress] = useState<FirstRunV2Progress>(() => loadFirstRunV2());
   const [onboardPending, setOnboardPending] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
   const [apps, setApps] = useState<CatalogRow[] | null>(null);
   const [pickedApps, setPickedApps] = useState<Set<string>>(() => new Set());
   const [skills, setSkills] = useState<SkillRow[] | null>(null);
@@ -263,7 +264,7 @@ export function FirstRunV2({
         <>
           <p>
             Pull notes from OpenClaw, Hermes, Claude Code, Cursor or Codex when they are on this
-            computer. Nothing is saved until you review in Get to know you.
+            computer. Add notes saves the merged drafts into USER.md, SOUL.md and MEMORY.md.
           </p>
           {sources.length === 0 ? (
             <p className="note">No importable workspace found on this computer.</p>
@@ -317,7 +318,7 @@ export function FirstRunV2({
       body = (
         <>
           <p>
-            The left rail opens Chat, Code, Pulse and more. Press Ctrl+K for the palette. Connectors
+            The left rail opens Home, Chat, Pulse and more. Press Ctrl+K for the palette. Connectors
             and Skills sit under Make.
           </p>
           <p className="note">Next, pick a first task — or skip and explore on your own.</p>
@@ -385,6 +386,7 @@ export function FirstRunV2({
   async function importSource(source: ImportSource) {
     setBusy(true);
     setError(null);
+    setStatus(null);
     try {
       const draft = await onboard({
         act: "draft",
@@ -411,8 +413,18 @@ export function FirstRunV2({
         drafts: draft.drafts,
         source: source.id,
       });
-      if (next?.note) setError(next.note);
-      else setError(`Added notes from ${source.label}. Review them in Settings → Personal.`);
+      if (!next?.drafts) {
+        setError(next?.note ?? "Could not import notes.");
+        return;
+      }
+      const saved = await onboard({ act: "save", drafts: next.drafts });
+      if (!saved?.saved) {
+        setError(saved?.note ?? next.note ?? "Could not save imported notes.");
+        return;
+      }
+      if (next.note) setError(next.note);
+      else if (saved.note) setError(saved.note);
+      else setStatus(`Saved notes from ${source.label}.`);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -437,6 +449,11 @@ export function FirstRunV2({
         <StepTracker steps={TRACK_STEPS} current={step} label="First-run steps" />
         {body}
         {error && <p className="note warn">{error}</p>}
+        {status && !error && (
+          <p className="note" role="status">
+            {status}
+          </p>
+        )}
         <div className="first-run-foot">
           <button type="button" className="chip first-run-skip" onClick={skipAll}>
             Skip setup

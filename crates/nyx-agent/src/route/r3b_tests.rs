@@ -926,6 +926,100 @@ fn effort_maps_per_provider_golden_bodies() {
     );
 }
 
+/// Claude 5.6 always thinks: reasoning off goes as Low effort with room
+/// to think, never as a request that turns thinking off, and a strict
+/// schema never reaches it (its structured outputs are not a strict match).
+#[test]
+fn claude_5_6_never_turns_thinking_off_and_gets_no_strict_schema() {
+    let mut req = turn("none");
+    req.text_format = Some(crate::client::TextFormat {
+        name: "shape",
+        schema: r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+    });
+    for (model, effort) in [
+        ("claude-opus-5-6", "none"),
+        ("claude-sonnet-5-6", "minimal"),
+    ] {
+        let body = request_body(
+            ProviderKind::Anthropic,
+            model,
+            Some(effort),
+            &req,
+            Some(128_000),
+        );
+        assert_eq!(body["output_config"], json!({"effort": "low"}), "{model}");
+        assert_eq!(body["max_tokens"], json!(32_000), "{model}");
+        let wire = body.to_string();
+        for banned in ["\"thinking\"", "\"strict\"", "output_format", "json_schema"] {
+            assert!(!wire.contains(banned), "{model}: {banned} in {wire}");
+        }
+        // A normal effort passes through untouched.
+        let high = request_body(ProviderKind::Anthropic, model, Some("high"), &req, None);
+        assert_eq!(high["output_config"], json!({"effort": "high"}), "{model}");
+        assert_eq!(high["max_tokens"], json!(32_000), "{model}");
+    }
+    // A model that can still think less keeps the old shape.
+    let old = request_body(
+        ProviderKind::Anthropic,
+        "claude-sonnet-5-5",
+        Some("none"),
+        &req,
+        Some(128_000),
+    );
+    assert!(old.get("output_config").is_none());
+    assert_eq!(old["max_tokens"], json!(8192));
+    assert!(providers::always_thinks("anthropic/claude-opus-5.6"));
+    assert!(!providers::always_thinks("claude-opus-5-5"));
+}
+
+/// Claude 5.6 no longer streams thinking summaries: one that comes whole
+/// on its block's start still reaches the chat and the turn.
+#[test]
+fn a_thinking_summary_that_arrives_whole_still_reaches_the_chat() {
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Check the weather first.\",\"signature\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Sunny.\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (dir, _wire) = sse_setup("anthropic-whole-thinking", sse);
+    save_registry(&dir, &fleet()).unwrap();
+    let mut thought: Vec<String> = Vec::new();
+    let out = providers::stream_model(
+        &dir,
+        "chat:default",
+        AN_MODEL,
+        Some("high"),
+        &hello(),
+        CALL_DATA,
+        "conv-1:12",
+        &CancelToken::new(),
+        &mut |ev| {
+            if let StreamEvent::ReasoningDelta(t) = ev {
+                thought.push(t);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(thought, ["Check the weather first."]);
+    assert_eq!(out.reasoning, "Check the weather first.");
+    assert_eq!(out.text, "Sunny.");
+}
+
 #[test]
 fn replies_map_back_to_turns() {
     let t = providers::parse_openai_reply(r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c9","type":"function","function":{"name":"weather","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":1},"prompt_tokens_details":{"cached_tokens":4},"cost":0.001}}"#).unwrap();
@@ -2353,7 +2447,6 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
 #[test]
 fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
     use nyx_core::adult_guard::{ADULT_VOICE, LOCAL_ONLY_MISSING};
-    use nyx_core::personality::EXPLICIT_SAFETY_LINE;
     let (dir, wire) = setup("adult-unload");
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     save_registry(&dir, &fleet()).unwrap();
@@ -2362,8 +2455,10 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
         role: role.into(),
         content: vec![ContentPart::InputText(text.into())],
     };
-    let system =
-        format!("RULES\n\nPersonality: Whore mode. Flirty. {ADULT_VOICE}\n{EXPLICIT_SAFETY_LINE}");
+    let system = format!(
+        "RULES\n\nPersonality: Muse. Flirty. {ADULT_VOICE}\n{}",
+        nyx_core::personality::SAFETY_LINE
+    );
     let history = vec![
         say("system", &system),
         say("user", "wanna have some sexy time"),

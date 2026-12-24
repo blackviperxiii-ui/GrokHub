@@ -412,8 +412,6 @@ pub struct ChatTail {
     pub identity: String,
     /// This session's intentions block.
     pub intentions: String,
-    /// The personality allows explicit talk (picks the safety closer).
-    pub explicit: bool,
 }
 
 /// Max bytes for formatted contextual `<learned-context>` recall in a turn tail.
@@ -605,7 +603,7 @@ pub fn chat_volatile_tail(tail: &ChatTail) -> String {
         }
     }
     if closer {
-        parts.push(nyx_core::talk::safety_closer(tail.explicit).to_string());
+        parts.push(nyx_core::talk::VOLATILE_SAFETY_CLOSER.to_string());
     }
     parts.join("\n\n")
 }
@@ -698,7 +696,8 @@ pub fn system_prompt_chat_parts(stable_rules: &str, volatile_tail: &str) -> Stri
     chat_prompt(stable_rules, "", volatile_tail)
 }
 
-/// [`system_prompt_chat_parts`] with `personality` under the rules.
+/// [`system_prompt_chat_parts`] with `personality` under the rules, and the
+/// learned reply style ([`crate::behavior_prompt`]) first in the suffix.
 fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> String {
     let mut prefix = fixed_prompt(false);
     for part in [stable_rules.trim(), personality.trim()] {
@@ -717,7 +716,7 @@ fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> St
         prefix.push_str(&chat_skills);
     }
     let suffix = DynamicTail {
-        volatile: volatile_tail.to_string(),
+        volatile: with_learned_style(&crate::behavior_prompt::live_style_block(), volatile_tail),
         ..DynamicTail::default()
     }
     .render();
@@ -726,6 +725,20 @@ fn chat_prompt(stable_rules: &str, personality: &str, volatile_tail: &str) -> St
         suffix,
     }
     .render()
+}
+
+/// `style` (one `<learned-style>` block) ahead of `volatile`, so the safety
+/// closer that ends `volatile` still comes last. A tail that already carries
+/// a learned-style block keeps only its own.
+fn with_learned_style(style: &str, volatile: &str) -> String {
+    let volatile = volatile.trim();
+    if style.is_empty() || volatile.contains(crate::behavior_prompt::STYLE_OPEN) {
+        return volatile.to_string();
+    }
+    if volatile.is_empty() {
+        return style.to_string();
+    }
+    format!("{style}\n\n{volatile}")
 }
 
 /// Chat prompt from a [`ChatTail`]: the [`system_prompt_chat_parts`] prefix
@@ -746,7 +759,6 @@ pub fn system_prompt_from_chat(stable_rules: &str, tail: &ChatTail, _workspace: 
                 notes: tail.notes.clone(),
                 identity: tail.identity.clone(),
                 intentions: tail.intentions.clone(),
-                explicit: tail.explicit,
             };
             chat_volatile_tail(&enriched)
         }
@@ -773,7 +785,7 @@ pub fn system_prompt_with(
         stable_rules,
         volatile_tail,
         workspace,
-        nyx_core::user_home().as_deref(),
+        crate::skills::discovery_home().as_deref(),
         profile,
         need,
     )
@@ -969,9 +981,7 @@ pub(crate) const PROMPT_GROWTH_BUDGET: usize = 1792;
 /// Bytes this charter and the default voice add over [`TEMPLATE_BYTES_BEFORE`].
 pub(crate) fn prompt_prefix_growth() -> usize {
     let template = template_body().len().saturating_sub(TEMPLATE_BYTES_BEFORE);
-    let voice = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID)
-        .prompt_block()
-        .len();
+    let voice = nyx_core::personality::nyx().prompt_block().len();
     template + voice
 }
 
@@ -1252,7 +1262,6 @@ mod tests {
             learned: "LEARNED".into(),
             identity: "IDENTITY".into(),
             intentions: "INTENTIONS".into(),
-            explicit: false,
         });
         let at = |needle: &str| full.find(needle).unwrap();
         assert!(
@@ -1817,35 +1826,64 @@ mod tests {
     }
 
     #[test]
-    fn nyx_identity_stays_in_the_common_prompt_for_every_personality() {
+    fn nyx_identity_stays_in_the_common_prompt() {
         let dir = fixture_workspace("voice-identity");
-        let identity = "Stay Nyx across voices and models. Skip canned face/voice disclaimers;";
-        for voice in nyx_core::personality::builtins() {
-            let tail = ChatTail {
-                voice: voice.prompt_block(),
-                ..Default::default()
-            };
-            let chat = system_prompt_from_chat("", &tail, &dir);
-            assert!(
-                chat.starts_with("You are Nyx inside Nyx Agent."),
-                "{}",
-                voice.id
-            );
-            assert!(chat.contains(identity), "{}", voice.id);
-            let assembled = assemble(
-                "",
-                &tail.voice,
-                &DynamicTail::default(),
-                &dir,
-                None,
-                PromptProfile::Chat,
-                PromptNeed::NO_TOOLS,
-            );
-            assert!(assembled.prefix.contains(identity), "{}", voice.id);
-            assert!(assembled.prefix.contains("name models only if asked"));
-        }
+        let identity = "Stay Nyx across models; SOUL.md and learned tone shape how you talk, never who you are. Skip canned face/voice disclaimers;";
+        let voice = nyx_core::personality::nyx();
+        let tail = ChatTail {
+            voice: voice.prompt_block(),
+            ..Default::default()
+        };
+        let chat = system_prompt_from_chat("", &tail, &dir);
+        assert!(
+            chat.starts_with("You are Nyx inside Nyx Agent."),
+            "{}",
+            voice.id
+        );
+        assert!(chat.contains(identity), "{}", voice.id);
+        let assembled = assemble(
+            "",
+            &tail.voice,
+            &DynamicTail::default(),
+            &dir,
+            None,
+            PromptProfile::Chat,
+            PromptNeed::NO_TOOLS,
+        );
+        assert!(assembled.prefix.contains(identity), "{}", voice.id);
+        assert!(assembled.prefix.contains("name models only if asked"));
         assert!(lean_template_body().contains(identity));
         assert!(no_tool_template_body().contains(identity));
+    }
+
+    #[test]
+    fn learned_style_rides_after_the_boundary_and_leaves_the_prefix_alone() {
+        let dir = crate::harness::test_dir("prompt-learned-style");
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let tail = ChatTail {
+            voice: "PERSONALITY_MARK".into(),
+            notes: "NOTES_MARK".into(),
+            ..Default::default()
+        };
+        let before = system_prompt_from_chat("Cabin rule.", &tail, &dir);
+        assert!(
+            !before.contains(crate::behavior_prompt::STYLE_OPEN),
+            "{before}"
+        );
+        let playbook = crate::harness::snippet_path(&dir, crate::behavior_prompt::PLAYBOOK);
+        std::fs::create_dir_all(playbook.parent().unwrap()).unwrap();
+        std::fs::write(&playbook, "- Name the file you changed.\n").unwrap();
+        let after = system_prompt_from_chat("Cabin rule.", &tail, &dir);
+        let prefix = |p: &str| p[..p.find(DYNAMIC_BOUNDARY).unwrap()].to_string();
+        assert_eq!(prefix(&before), prefix(&after));
+        let at = |n: &str| after.find(n).unwrap();
+        assert!(at("PERSONALITY_MARK") < at(DYNAMIC_BOUNDARY));
+        assert!(at(DYNAMIC_BOUNDARY) < at(crate::behavior_prompt::STYLE_OPEN));
+        assert!(at("- Name the file you changed.") < at("NOTES_MARK"));
+        assert_eq!(after.matches(crate::behavior_prompt::STYLE_OPEN).count(), 1);
+        // The safety closer still ends the tail.
+        let closer = nyx_core::talk::VOLATILE_SAFETY_CLOSER;
+        assert!(at(crate::behavior_prompt::STYLE_CLOSE) < at(closer));
     }
 
     #[test]
@@ -2146,6 +2184,9 @@ mod tests {
             why_saved: String::new(),
             learned: String::new(),
             continue_learning: String::new(),
+            pinned: false,
+            user_edited: false,
+            slot_key: None,
         };
         let soul_row = MemoryRow {
             id: "mem-soul".into(),

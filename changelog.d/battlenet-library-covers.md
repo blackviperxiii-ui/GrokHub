@@ -1,1 +1,0 @@
-- Library: Battle.net games show real cover art, and Steam covers fall back when the tall portrait is missing.

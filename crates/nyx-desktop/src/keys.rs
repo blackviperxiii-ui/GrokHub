@@ -49,6 +49,35 @@ pub(crate) fn vk_mods(combo: &KeyCombo) -> Vec<u16> {
     mods
 }
 
+/// A planned Windows text key. The backend maps Return to VK_RETURN and
+/// Unicode to KEYEVENTF_UNICODE, then adds KEYEVENTF_KEYUP for the release.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsTextKey {
+    Return,
+    Unicode(u16),
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_text_events(text: &str, mut emit: impl FnMut(WindowsTextKey, bool)) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if ch == '\r' || ch == '\n' {
+            emit(WindowsTextKey::Return, false);
+            emit(WindowsTextKey::Return, true);
+        } else {
+            let mut units = [0u16; 2];
+            for &mut unit in ch.encode_utf16(&mut units) {
+                emit(WindowsTextKey::Unicode(unit), false);
+                emit(WindowsTextKey::Unicode(unit), true);
+            }
+        }
+    }
+}
+
 #[cfg(any(unix, test))]
 pub(crate) fn keysym_of(key: &KeyName) -> u32 {
     match key {
@@ -175,6 +204,48 @@ pub(crate) fn evdev_mods(combo: &KeyCombo) -> Vec<u16> {
 mod tests {
     use super::*;
     use nyx_core::desktop_mcp::{parse_key_combo, KeyName};
+
+    #[test]
+    fn windows_text_crlf_emits_one_return_press_release() {
+        use WindowsTextKey::{Return, Unicode};
+        for text in ["a\r\nb", "a\rb", "a\nb"] {
+            let mut events = Vec::new();
+            windows_text_events(text, |key, up| events.push((key, up)));
+            assert_eq!(
+                events,
+                [
+                    (Unicode(b'a' as u16), false),
+                    (Unicode(b'a' as u16), true),
+                    (Return, false),
+                    (Return, true),
+                    (Unicode(b'b' as u16), false),
+                    (Unicode(b'b' as u16), true),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn windows_text_preserves_repeated_breaks_and_utf16_surrogates() {
+        use WindowsTextKey::{Return, Unicode};
+        let mut events = Vec::new();
+        windows_text_events("\r\n\n\r😀", |key, up| events.push((key, up)));
+        assert_eq!(
+            events,
+            [
+                (Return, false),
+                (Return, true),
+                (Return, false),
+                (Return, true),
+                (Return, false),
+                (Return, true),
+                (Unicode(0xd83d), false),
+                (Unicode(0xd83d), true),
+                (Unicode(0xde00), false),
+                (Unicode(0xde00), true),
+            ],
+        );
+    }
 
     #[test]
     fn desktop_mcp_vk_table() {

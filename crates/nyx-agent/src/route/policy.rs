@@ -394,7 +394,12 @@ pub fn approved(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> bo
         CostClass::NewProvider => {
             split_provider_model(id).is_some_and(|(p, _)| spend.providers.iter().any(|x| x == p))
         }
-        class => allowed(class, &route_key(id, RouteOpts::default()), spend),
+        class => {
+            if crate::chatgpt_plan::is_model(id) && !spend.chatgpt_plan {
+                return false;
+            }
+            allowed(class, &route_key(id, RouteOpts::default()), spend)
+        }
     }
 }
 
@@ -807,6 +812,40 @@ mod tests {
     }
 
     #[test]
+    fn grok_code_fast_catalog_profile_accepts_text_but_rejects_an_image() {
+        use nyx_core::model_registry::{card, ModelMeta, ModelRecord, ModelState};
+
+        let id = "grok-code-fast-1";
+        let mut meta = ModelMeta {
+            id: id.into(),
+            api_shape: Some("responses".into()),
+            ..ModelMeta::default()
+        };
+        card::fill(&mut meta, &[]);
+        let mut reg = Registry::default();
+        reg.models.insert(
+            id.into(),
+            ModelRecord {
+                meta,
+                state: ModelState::Live,
+                ..ModelRecord::default()
+            },
+        );
+        let profiles = BTreeMap::new();
+        assert!(fits_any_cost(&reg, &profiles, id, Fit::default(), 10));
+        assert!(!fits_any_cost(
+            &reg,
+            &profiles,
+            id,
+            Fit {
+                needs_image: true,
+                ..Fit::default()
+            },
+            10
+        ));
+    }
+
+    #[test]
     fn hyphenated_versions_share_family_and_fallback_chain() {
         assert_eq!(
             family("anthropic/claude-sonnet-5-5"),
@@ -821,6 +860,14 @@ mod tests {
                 "anthropic/claude-sonnet-5-4".to_string(),
                 "anthropic/claude-sonnet-5-3".to_string(),
             ]
+        );
+        // Claude 5.6 heads its family's chain.
+        assert_eq!(
+            fallback_chain(
+                "anthropic/claude-opus-5-6",
+                &["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-6"]
+            ),
+            vec!["anthropic/claude-opus-5-5".to_string()]
         );
     }
 }

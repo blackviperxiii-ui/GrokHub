@@ -175,6 +175,8 @@ impl HttpLocalRuntime {
         Self::agent_with(nyx_core::http::Opts {
             connect: std::time::Duration::from_secs(5),
             read: Some(Self::READ_TIMEOUT),
+            redirects: 0,
+            resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
         })
     }
@@ -232,6 +234,10 @@ impl HttpLocalRuntime {
                 crate::circuit_breaker::global().record_failure(&cb_key);
                 Ok(resp)
             }
+            Ok(resp) if (300..400).contains(&resp.status()) => {
+                crate::circuit_breaker::global().record_failure(&cb_key);
+                reject_redirect(resp)
+            }
             Ok(resp) => {
                 crate::circuit_breaker::global().record_success(&cb_key);
                 Ok(resp)
@@ -263,7 +269,7 @@ impl HttpLocalRuntime {
     ) -> Result<String, String> {
         let _busy = self.call_busy();
         let resp = self.post_chat(messages, false, None, slot, lean)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
             self.note_chat_load_error(status, &body);
@@ -312,7 +318,7 @@ impl HttpLocalRuntime {
             .header("Content-Type", "application/json")
             .send_json(body)
             .map_err(request_failed_http)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let err_body = resp.into_string().unwrap_or_default();
             return Err(status_message(status, &err_body));
@@ -504,13 +510,16 @@ impl HttpLocalRuntime {
         let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: std::time::Duration::from_secs(2),
             read: Some(std::time::Duration::from_secs(2)),
+            redirects: 0,
+            resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
         });
         let v: Value = agent
             .get(&self.props_url())
             .header("Authorization", &format!("Bearer {}", self.token))
             .call()
-            .ok()?
+            .ok()
+            .and_then(|r| reject_redirect(r).ok())?
             .into_json()
             .ok()?;
         n_ctx_from_props(&v)
@@ -546,7 +555,7 @@ impl HttpLocalRuntime {
             return Err("cancelled".into());
         }
         let result = match sent {
-            Ok(resp) if resp.status() >= 400 => {
+            Ok(resp) if resp.status() >= 300 => {
                 let code = resp.status();
                 let body = resp.into_string().unwrap_or_default();
                 Err(StatusBody { code, body })
@@ -614,7 +623,7 @@ impl LocalRuntime for HttpLocalRuntime {
     ) -> Result<String, String> {
         let _busy = self.call_busy();
         let resp = self.post_chat(messages, true, effort, None, None)?;
-        if resp.status() >= 400 {
+        if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
             self.note_chat_load_error(status, &body);
@@ -971,6 +980,19 @@ fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
         }
     }
     changed
+}
+
+/// The zero-hop HTTP facade returns redirect responses for callers to inspect.
+pub(super) fn reject_redirect(
+    response: nyx_core::http::Response,
+) -> Result<nyx_core::http::Response, String> {
+    if (300..400).contains(&response.status()) {
+        return Err(format!(
+            "local model HTTP {}: redirect refused",
+            response.status()
+        ));
+    }
+    Ok(response)
 }
 
 fn status_message(code: u16, body: &str) -> String {
@@ -1605,6 +1627,7 @@ impl FleetGpuRuntime {
         let opts = nyx_core::http::Opts {
             connect: self.connect_timeout,
             read: Some(self.idle_timeout),
+            redirects: 0,
             ..Default::default()
         };
         if let Some(fp) = self.peer.cert_fingerprint.as_deref() {
@@ -1616,7 +1639,10 @@ impl FleetGpuRuntime {
         if nyx_core::offline::enabled() {
             return Err("offline mode blocks Cloudflare Fleet tunnel".into());
         }
-        Ok(HttpLocalRuntime::agent_with(opts))
+        Ok(HttpLocalRuntime::agent_with(nyx_core::http::Opts {
+            public_only: true,
+            ..opts
+        }))
     }
 
     fn post_compute(
@@ -1649,7 +1675,7 @@ impl FleetGpuRuntime {
             None => send(),
         };
         match res {
-            Ok(resp) if resp.status() >= 400 => {
+            Ok(resp) if !(200..300).contains(&resp.status()) => {
                 let code = resp.status();
                 let text = resp.into_string().unwrap_or_default();
                 Err(self.fail_peer(status_message(code, &text)))
@@ -2416,6 +2442,67 @@ mod tests {
         assert_eq!(vecs, vec![vec![0.5, 0.5], vec![0.25, 0.75]]);
     }
 
+    #[test]
+    fn local_embeddings_refuse_307_without_replaying_the_request() {
+        use std::io::{BufRead, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", source.local_addr().unwrap());
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/unexpected", target.local_addr().unwrap());
+
+        // If a regression follows the redirect, reply with valid embeddings
+        // so the test fails promptly instead of waiting for a long read timeout.
+        let target_thread = std::thread::spawn(move || {
+            let Some(mut tcp) = accept_fixture(&target) else {
+                return false;
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            read_request(&mut tcp);
+            write_status(&mut tcp, 200, r#"{"data":[{"index":0,"embedding":[0.5]}]}"#);
+            true
+        });
+        fn read_request(tcp: &mut std::net::TcpStream) {
+            let mut reader = std::io::BufReader::new(tcp);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+        }
+        let source_thread = std::thread::spawn(move || {
+            let mut tcp = accept_fixture(&source).expect("embedding client did not connect");
+            tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            read_request(&mut tcp);
+            let body = r#"{"data":[{"index":0,"embedding":[0.5]}]}"#;
+            write!(
+                tcp,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+        let rt = HttpLocalRuntime::new(base, "test-token").with_model("embed");
+        let result = rt.embed(&["test".into()], Some("embed"));
+        source_thread.join().unwrap();
+        assert!(
+            !target_thread.join().unwrap(),
+            "redirect target was contacted"
+        );
+        assert!(result.unwrap_err().contains("307"));
+    }
+
     const CONTEXT_400: &str =
         r#"{"error":{"message":"the request exceeds the available context size"}}"#;
 
@@ -2991,6 +3078,112 @@ mod tests {
         assert_eq!(out.calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
         let hits = server.join().unwrap();
         assert_eq!(hits.len(), 2);
+    }
+
+    /// A failed client setup must not leave a fixture blocking forever in accept.
+    fn accept_fixture(listener: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    tcp.set_nonblocking(false).unwrap();
+                    return Some(tcp);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("fixture accept: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_gpu_runtime_refuses_redirect_without_dialing_the_target() {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _guard = super::super::fleet_compute::client_registry_test_lock();
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let fingerprint = nyx_core::http::cert_sha256_fingerprint(made.cert.der());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.cert.der().clone()], key.into())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("https://{}", listener.local_addr().unwrap());
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = format!("https://{}/unexpected", target.local_addr().unwrap());
+        let serve = std::thread::spawn(move || {
+            let tcp = accept_fixture(&listener).expect("Fleet runtime did not connect");
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut stream = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream.read_exact(&mut vec![0; len]).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"not a success"}}]}"#;
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            stream.get_mut().flush().unwrap();
+        });
+
+        let rt = FleetGpuRuntime::new(super::super::fleet_compute::FleetGpuPeer {
+            hub_id: "redirect-test".into(),
+            hub_name: "test".into(),
+            base_url,
+            token: "test-token".into(),
+            cert_fingerprint: Some(fingerprint),
+            cf_access: None,
+            status: nyx_core::fleet::ComputeStatus {
+                tier: "T3".into(),
+                models: vec!["test-model".into()],
+                available_slots: 1,
+                busy: false,
+                paused_for_game: false,
+            },
+            seen_at_ms: 0,
+        })
+        .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+        let err = rt
+            .post_compute(&json!({"messages":[]}), None)
+            .err()
+            .unwrap();
+        serve.join().unwrap();
+        assert!(err.contains("307"), "{err}");
+        assert!(matches!(
+            target.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]

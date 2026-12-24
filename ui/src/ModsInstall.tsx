@@ -33,6 +33,7 @@ import {
   type ModSheet,
 } from "./modsInstallApi";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { useModalFocus } from "./ui";
 
 export const NO_INSTALLED = `No mods found for this game yet. Mods ${PRODUCT_NAME} installs will list here too.`;
@@ -41,6 +42,11 @@ export const ON_SHEET = "Waiting for you on the sheet.";
 /** The drawer's line when the source lists no file for the mod. */
 export function noFiles(sourceLabel: string): string {
   return `${sourceLabel} lists no files for this mod.`;
+}
+
+/** The line when "I downloaded it" can't be offered for a browser download. */
+export function pickupFailed(sourceLabel: string, why: string): string {
+  return `Couldn't get ready to pick up this download, so use Download on ${sourceLabel} again. ${why}`;
 }
 
 /** "by farmer on Nexus Mods", or "on Nexus Mods" when the source names no
@@ -76,7 +82,7 @@ export function useInstall() {
         if (seq === seqRef.current) setStep({ kind: "ready", sheet });
       },
       (err) => {
-        if (seq === seqRef.current) setStep({ kind: "failed", text: String(err) });
+        if (seq === seqRef.current) setStep({ kind: "failed", text: errorText(err) });
       },
     );
   }
@@ -90,7 +96,7 @@ export function useInstall() {
         setGeneration((g) => g + 1);
       },
       (err) => {
-        if (seq === seqRef.current) setStep({ kind: "failed", text: String(err) });
+        if (seq === seqRef.current) setStep({ kind: "failed", text: errorText(err) });
       },
     );
   }
@@ -340,6 +346,7 @@ function FileActions({
   reload: () => void;
 }) {
   const o = file.offer;
+  const [waitFailed, setWaitFailed] = useState<{ url: string; why: string } | null>(null);
   const start = () =>
     install.plan(
       `Getting ${mod.name} ready…`,
@@ -378,9 +385,10 @@ function FileActions({
             url={o.url}
             className="quiet"
             onOpened={() => {
+              setWaitFailed(null);
               void modsWaitForBrowser(game, source, mod.id, file.id).then(
                 reload,
-                () => {},
+                (err) => setWaitFailed({ url: o.url, why: errorText(err) }),
               );
             }}
           >
@@ -398,6 +406,11 @@ function FileActions({
             >
               I downloaded it
             </button>
+          )}
+          {!file.waiting && waitFailed?.url === o.url && (
+            <p className="note" role="status">
+              {pickupFailed(sourceLabel, waitFailed.why)}
+            </p>
           )}
         </>
       );
@@ -529,7 +542,7 @@ export function ModDrawerPanel({
             blocked: null,
             needs: [],
             about: mod.summary,
-            note: String(err),
+            note: errorText(err),
           },
         }),
     );
@@ -647,7 +660,7 @@ export function InstalledTab({
     let live = true;
     modsInstalled(game.id).then(
       (view) => live && setGot({ key, view }),
-      (err) => live && setGot({ key, note: String(err) }),
+      (err) => live && setGot({ key, note: errorText(err) }),
     );
     return () => {
       live = false;

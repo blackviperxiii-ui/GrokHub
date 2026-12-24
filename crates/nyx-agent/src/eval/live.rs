@@ -1146,7 +1146,9 @@ impl LiveOpts {
             return None;
         }
         match self.routing_arm {
-            Some(RoutingArm::AlwaysFlagship) => Some((FLAGSHIP_MODEL.into(), Some(FLAGSHIP_EFFORT.into()))),
+            Some(RoutingArm::AlwaysFlagship) => {
+                Some((FLAGSHIP_MODEL.into(), Some(FLAGSHIP_EFFORT.into())))
+            }
             Some(RoutingArm::Fixed) => Some((self.model.clone(), self.effort.clone())),
             _ => None,
         }
@@ -1284,16 +1286,12 @@ pub fn app_system_at(
     adult: Option<nyx_core::personality::Heat>,
 ) -> String {
     let stable = nyx_core::cabin_rules::cabin_static_rules(false);
-    let personality = nyx_core::personality::gated(
-        nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID),
-        false,
-    );
+    let personality = nyx_core::personality::nyx();
     crate::system_prompt_from_chat(
         &stable,
         &crate::ChatTail {
             voice: personality.prompt_block_for(adult),
             identity: crate::identity_blocks(config_dir),
-            explicit: personality.explicit,
             ..Default::default()
         },
         workspace,
@@ -1646,7 +1644,9 @@ pub fn run_live_with(
     };
     let k = opts.k.max(1);
     let mut report = LiveReport {
-        model: opts.fixed_grok_baseline().map_or_else(|| opts.model.clone(), |(m, _)| m),
+        model: opts
+            .fixed_grok_baseline()
+            .map_or_else(|| opts.model.clone(), |(m, _)| m),
         provider: opts.provider,
         ab: flag.map(|f| f.name.to_string()),
         mde: opts.mde,
@@ -1674,8 +1674,12 @@ pub fn run_live_with(
         Arc::new(CallDeadline::new(client, opts.call_timeout));
     let fixed = opts.fixed_grok_baseline();
     let capped = Arc::new(
-        Capped::for_provider(limited, opts.provider, budget_ticks.saturating_sub(earlier_ticks))
-            .with_fixed(fixed),
+        Capped::for_provider(
+            limited,
+            opts.provider,
+            budget_ticks.saturating_sub(earlier_ticks),
+        )
+        .with_fixed(fixed),
     );
     let retrying = Arc::new(Retrying::new(capped.clone(), opts.retry));
     let guarded: Arc<dyn ModelClient + Send + Sync> = retrying.clone();
@@ -2082,15 +2086,24 @@ pub fn routing_score(attempts: &[Attempt]) -> RoutingScore {
     }
     let spent: i64 = attempts.iter().map(|a| a.usage.cost_in_usd_ticks).sum();
     s.per_solved_ticks = (s.solved > 0).then(|| spent / s.solved as i64);
-    let total_tokens: u128 = attempts.iter().map(|a| {
-        u128::from(a.usage.input_tokens) + u128::from(a.usage.output_tokens) + u128::from(a.usage.reasoning_tokens)
-    }).sum();
+    let total_tokens: u128 = attempts
+        .iter()
+        .map(|a| {
+            u128::from(a.usage.input_tokens)
+                + u128::from(a.usage.output_tokens)
+                + u128::from(a.usage.reasoning_tokens)
+        })
+        .sum();
     s.per_solved_tokens = (s.solved > 0).then(|| total_tokens / s.solved as u128);
     let mut elapsed: Vec<_> = attempts.iter().map(|a| a.wall_ms).collect();
     elapsed.sort_unstable();
-    let percentile = |p| elapsed.len().checked_mul(p)
-        .and_then(|n| n.div_ceil(100).checked_sub(1))
-        .and_then(|i| elapsed.get(i).copied());
+    let percentile = |p| {
+        elapsed
+            .len()
+            .checked_mul(p)
+            .and_then(|n| n.div_ceil(100).checked_sub(1))
+            .and_then(|i| elapsed.get(i).copied())
+    };
     s.wall_p50_ms = percentile(50);
     // A tail estimate with fewer than 20 attempts is essentially the max.
     s.wall_p95_ms = (elapsed.len() >= 20).then(|| percentile(95)).flatten();
@@ -2121,9 +2134,12 @@ fn render_routing(a: &[Attempt]) -> String {
         share(s.over, s.scored),
         s.unset,
         s.per_solved_ticks.map(usd).unwrap_or_else(|| "n/a".into()),
-        s.per_solved_tokens.map_or_else(|| "n/a".to_string(), |n| n.to_string()),
-        s.wall_p50_ms.map_or_else(|| "n/a".to_string(), |n| n.to_string()),
-        s.wall_p95_ms.map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+        s.per_solved_tokens
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+        s.wall_p50_ms
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
+        s.wall_p95_ms
+            .map_or_else(|| "n/a".to_string(), |n| n.to_string()),
         usd(s.cost_ticks),
         usd(s.flagship_ticks),
         ratio(s.cost_ticks as f64, s.flagship_ticks as f64),

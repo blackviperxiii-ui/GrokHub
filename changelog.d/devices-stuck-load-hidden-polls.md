@@ -1,0 +1,1 @@
+- Devices: Join and Companions show Couldn't load with Try again when their first read fails, the page stops reading and polling while it is off screen, Sign out all browsers says Signing out only while it signs out, paired computers' Last used keeps ageing, and the combined share copy button reads Copy invite.

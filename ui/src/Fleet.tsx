@@ -128,7 +128,7 @@ function Machines({
     return (
       <div className="fleet-empty">
         <p className="empty">
-          No machines reported yet. Open Devices → Share with another computer to link another PC, or refresh in a moment.
+          No machines reported yet. On another computer, open Devices → Join another computer, or refresh in a moment.
         </p>
       </div>
     );
@@ -280,6 +280,8 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   const [periodPct, setPeriodPct] = useState("");
   const [periodDay, setPeriodDay] = useState("");
   const [bad, setBad] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const editBtn = useRef<HTMLButtonElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
   /** Set when the form closes, so focus goes back to the button once it is on screen again. */
@@ -302,12 +304,14 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
   }
 
   function cancel() {
+    if (savingRef.current) return;
     focusEditBtn.current = true;
     setEditing(false);
     setBad(false);
   }
 
   async function save() {
+    if (savingRef.current) return;
     const shortPct = pctValue(windowPct);
     const longPct = pctValue(periodPct);
     if (shortPct === undefined || longPct === undefined) {
@@ -315,10 +319,17 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
       return;
     }
     setBad(false);
-    // Stay open on a failed save, so what was typed is still there to try again.
-    if (await onSave({ ...row, windowPct: shortPct, periodPct: longPct, periodResetsAtMs: dayMs(periodDay) })) {
-      focusEditBtn.current = true;
-      setEditing(false);
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      // Stay open on a failed save, so what was typed is still there to try again.
+      if (await onSave({ ...row, windowPct: shortPct, periodPct: longPct, periodResetsAtMs: dayMs(periodDay) })) {
+        focusEditBtn.current = true;
+        setEditing(false);
+      }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }
 
@@ -364,9 +375,11 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
           className="fleet-edit-form"
           onKeyDown={(e) => {
             if (e.key === "Escape") {
+              if (savingRef.current) return;
               e.stopPropagation();
               cancel();
             } else if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+              if (e.nativeEvent.isComposing) return;
               e.preventDefault();
               void save();
             }
@@ -410,10 +423,10 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
       <div className="card-buttons">
         {editing ? (
           <>
-            <button type="button" className="primary" onClick={() => void save()}>
-              Save
+            <button type="button" className="primary" disabled={saving} onClick={() => void save()}>
+              {saving ? "Saving…" : "Save"}
             </button>
-            <button type="button" className="quiet" onClick={cancel}>
+            <button type="button" className="quiet" disabled={saving} onClick={cancel}>
               Cancel
             </button>
           </>
@@ -533,6 +546,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
 
   const onlineCount = machines?.filter((m) => m.online).length ?? 0;
   const detected = detectCodingPlans({ usage, rows });
+  const showPlansError = usageFailed && usage === null;
 
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
@@ -554,21 +568,33 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
         </div>
         <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
       </section>
-      {detected.any && (
+      {(detected.any || showPlansError) && (
         <section className="fleet-section" aria-labelledby="fleet-plans-head">
           <div className="fleet-section-head">
             <h2 id="fleet-plans-head">Coding plans</h2>
-            <span className="fleet-section-meta">
-              {detected.count} {detected.count === 1 ? "plan" : "plans"}
-            </span>
+            {detected.any && (
+              <span className="fleet-section-meta">
+                {detected.count} {detected.count === 1 ? "plan" : "plans"}
+              </span>
+            )}
           </div>
-          <div className="fleet-plans">
-            {detected.claude && <Claude usage={usage} failed={usageFailed} now={now} />}
-            {detected.grok && <Grok usage={usage} failed={usageFailed} now={now} />}
-            {detected.visibleRows.map((row) => (
-              <ManualCard key={row.id} row={row} now={now} onSave={save} />
-            ))}
-          </div>
+          {showPlansError && (
+            <div className="fleet-empty">
+              <p className="empty">Couldn’t load coding plan usage.</p>
+              <button type="button" className="quiet" onClick={() => void refresh()}>
+                Try again
+              </button>
+            </div>
+          )}
+          {detected.any && (
+            <div className="fleet-plans">
+              {detected.claude && <Claude usage={usage} failed={usageFailed} now={now} />}
+              {detected.grok && <Grok usage={usage} failed={usageFailed} now={now} />}
+              {detected.visibleRows.map((row) => (
+                <ManualCard key={row.id} row={row} now={now} onSave={save} />
+              ))}
+            </div>
+          )}
         </section>
       )}
     </PageShell>

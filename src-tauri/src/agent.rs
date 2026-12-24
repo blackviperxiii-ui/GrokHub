@@ -2095,9 +2095,11 @@ mod tests {
 
         fn tool_output(&self) -> Option<String> {
             let requests = self.requests.lock().expect("requests");
-            requests.last()?.input.iter().find_map(|item| match item {
-                InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
-                _ => None,
+            requests.iter().rev().find_map(|req| {
+                req.input.iter().rev().find_map(|item| match item {
+                    InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
+                    _ => None,
+                })
             })
         }
     }
@@ -3118,12 +3120,12 @@ mod tests {
             })
         );
         nyx_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-heretic-q4_k_m".into());
+        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-q4_k_m".into());
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
                 text: "Qwen3-Coder 30B-A3B".into(),
-                model: Some("qwen3-coder-30b-a3b-heretic-q4_k_m".into()),
+                model: Some("qwen3-coder-30b-a3b-q4_k_m".into()),
                 under_bar: false,
                 warning: None,
             })
@@ -3576,18 +3578,7 @@ mod tests {
             );
             assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
             // The chat's history carries earlier turns' outputs: read this one's.
-            let requests = client.requests.lock().expect("requests");
-            requests
-                .last()
-                .expect("a request")
-                .input
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    InputItem::FunctionCallOutput { output, .. } => Some(output.clone()),
-                    _ => None,
-                })
-                .expect("tool output")
+            client.tool_output().expect("tool output")
         };
 
         let plain = "chat-proj-plain";
@@ -3640,7 +3631,7 @@ mod tests {
                 personality: stored.into(),
                 ..crate::settings::ShellSettings::default()
             };
-            let voice = crate::personality::voice(&cfg, &settings);
+            let voice = crate::personality::voice(&settings);
             assert!(!voice.is_empty());
             let prompt = system_prompt(ws, false, &voice);
             assert!(prompt.contains(&voice), "{prompt}");
@@ -3685,17 +3676,18 @@ mod tests {
             mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
-            voice: crate::personality::voice(&config, &settings),
-            voice_session: Some(crate::personality::voice_config(&config, &settings, 0)),
+            voice: crate::personality::voice(&settings),
+            voice_session: Some(crate::personality::voice_config(&settings, 0)),
             suggestions: true,
             lead: false,
         };
         assert_eq!(nyx_agent::voice_session::active_voice(id), None);
         let result = session.prompt("hello", Vec::new(), route, Box::new(|_| {}));
         assert!(result.is_ok(), "{result:?}");
+        // A legacy pick still speaks as Nyx.
         assert_eq!(
             nyx_agent::voice_session::active_voice(id).as_deref(),
-            Some("pirate")
+            Some("nyx")
         );
         nyx_agent::voice_session::forget(id);
     }

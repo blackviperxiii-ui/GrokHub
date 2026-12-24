@@ -664,14 +664,10 @@ impl DesktopOps for ScriptedDesktop {
     }
 }
 
-/// A voice chat's settings as the app registers them: the default voice,
-/// pinned, no dynamic hand-off, adults-only off.
+/// A voice chat's settings as the app registers them: Nyx, adults-only off.
 pub fn voice_config() -> crate::voice_session::VoiceConfig {
     crate::voice_session::VoiceConfig {
-        home: nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID),
-        roster: Vec::new(),
-        dynamic: false,
-        pinned: true,
+        home: nyx_core::personality::nyx(),
         adult: None,
         utc_offset_min: 0,
     }

@@ -1084,7 +1084,7 @@ fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
         use nyx_core::model_registry::profile::{
             is_native_tool_allowlisted, ModelProfile, ProbeResult, RuntimeSettings,
         };
-        let id = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        let id = "qwen3-coder-30b-a3b-q4_k_m";
         let meta = ModelMeta {
             id: id.into(),
             tool_calling: None,
@@ -1171,7 +1171,7 @@ fn code_local_only_picks_coding_tagged_models_never_hermes() {
 
     assert!(is_coding_local_id("local:qwen3-coder:30b"));
     assert!(is_coding_local_id("local:devstral-small2:24b"));
-    assert!(is_coding_local_id("qwen3-coder-30b-a3b-heretic-q4_k_m"));
+    assert!(is_coding_local_id("qwen3-coder-30b-a3b-q4_k_m"));
     assert!(!is_coding_local_id("local:hermes:14b"));
     assert!(!is_coding_local_id("nous-hermes4-14b-abliterated-q4_k_m"));
     assert!(!is_coding_local_id("local:gpt-oss:20b"));
@@ -1289,24 +1289,23 @@ fn every_catalog_coding_model_is_abliterated() {
         !coding.is_empty(),
         "catalog must list at least one coding model"
     );
-    let mut missing = Vec::new();
     for m in &coding {
-        if m.abliterated.is_none() {
-            missing.push(m.id);
+        let official = nyx_core::local_setup::is_official_build(m);
+        if official {
+            assert!(m.abliterated.is_none(), "{}", m.id);
+        } else {
+            assert!(m.abliterated.is_some(), "{}", m.id);
         }
     }
-    assert!(
-        missing.is_empty(),
-        "coding models without abliterated/heretic: {missing:?}"
-    );
     // Literal ids the Code pool names (Order 0.096).
     let ids: Vec<_> = coding.iter().map(|m| m.id).collect();
     assert!(ids.iter().any(|id| id.contains("qwen3-coder")));
     assert!(ids.iter().any(|id| id.contains("devstral")));
-    assert!(ids.contains(&"qwen3-coder-30b-a3b-heretic-q4_k_m"));
-    assert!(ids.contains(&"devstral-small2-24b-abliterated-q4_k_m"));
+    assert!(ids.contains(&"qwen3-coder-30b-a3b-q4_k_m"));
+    assert!(ids.contains(&"devstral-small2-24b-q4_k_m"));
     assert!(!ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!ids.contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
+    assert!(ids.contains(&"qwen2.5-coder-7b-instruct-q4_k_m"));
     assert!(!ids.iter().any(|id| id.contains("hermes")));
 }
 
@@ -1314,20 +1313,21 @@ fn every_catalog_coding_model_is_abliterated() {
 fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     use crate::route::local::{best_local_for_heavy, is_coding_local_id};
 
-    // Cut Qwen2.5-Coder-7B stays excluded from coding picks.
+    // The heretic Qwen2.5-Coder-7B row stays cut. The official instruct row is a coding pick.
     assert!(!is_coding_local_id("qwen2.5-coder-7b-heretic-q4_k_m"));
-    assert!(!is_coding_local_id("local:qwen2.5-coder:7b"));
+    assert!(is_coding_local_id("qwen2.5-coder-7b-instruct-q4_k_m"));
+    assert!(is_coding_local_id("local:qwen2.5-coder:7b"));
     assert!(!is_coding_local_id(
         "Qwen2.5-Coder-7B-Instruct-heretic.Q4_K_M.gguf"
     ));
 
     // KEEP coding rows (and their local:/filename aliases) qualify.
-    assert!(is_coding_local_id("qwen3-coder-30b-a3b-heretic-q4_k_m"));
+    assert!(is_coding_local_id("qwen3-coder-30b-a3b-q4_k_m"));
     assert!(is_coding_local_id("local:qwen3-coder:30b"));
     assert!(is_coding_local_id(
-        "Qwen3-Coder-30B-A3B-Instruct-Heretic.Q4_K_M.gguf"
+        "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
     ));
-    assert!(is_coding_local_id("devstral-small2-24b-abliterated-q4_k_m"));
+    assert!(is_coding_local_id("devstral-small2-24b-q4_k_m"));
     // Cut gpt-oss catalog id is no longer a coding pick.
     assert!(!is_coding_local_id("openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!is_coding_local_id("local:gpt-oss:20b"));
@@ -1341,7 +1341,7 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
         ..ModelMeta::default()
     };
     let coder = ModelMeta {
-        id: "qwen3-coder-30b-a3b-heretic-q4_k_m".into(),
+        id: "qwen3-coder-30b-a3b-q4_k_m".into(),
         context_length: Some(32_768),
         tool_calling: Some(true),
         ..ModelMeta::default()
@@ -1362,12 +1362,12 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
         best_local_for_heavy(
             &[
                 "gemma-4-e4b-it-abliterated-q4_k",
-                "qwen3-coder-30b-a3b-heretic-q4_k_m"
+                "qwen3-coder-30b-a3b-q4_k_m"
             ],
             &profiles,
             &reg,
         ),
-        Some("qwen3-coder-30b-a3b-heretic-q4_k_m")
+        Some("qwen3-coder-30b-a3b-q4_k_m")
     );
 
     // Code local-only routing picks the KEEP coder row.
@@ -1393,5 +1393,5 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     };
     let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
     assert!(!route.no_route);
-    assert_eq!(route.model, "qwen3-coder-30b-a3b-heretic-q4_k_m");
+    assert_eq!(route.model, "qwen3-coder-30b-a3b-q4_k_m");
 }

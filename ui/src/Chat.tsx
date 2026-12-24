@@ -59,12 +59,14 @@ import {
   steerChat,
   tellMain,
   toggleMessageReaction,
+  recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
   type ElicitAction,
   type ImagineKind,
   type ImagineTile,
   type ReactionEntry,
+  type RegenDirection,
   type ReplyRef,
   type SavedFile,
   type SessionMode,
@@ -77,6 +79,7 @@ import {
   type Transcript,
   type TurnRead,
 } from "./api";
+import { copyText } from "./features/clipboard/copyText";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { engineStripChips, QuickChips, useChipRow, type StripChip } from "./Chips";
 import { ChatTabs } from "./ChatTabs";
@@ -116,7 +119,7 @@ import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
-import { useMinWidth } from "./useMinWidth";
+import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";
@@ -178,6 +181,7 @@ import {
   foldOf,
   onlyFoldsChanged,
   startsCollapsed,
+  thoughtsShown,
   THOUGHT_LABEL,
   THOUGHT_ROW_LABEL,
   type Fold,
@@ -229,7 +233,9 @@ export type Item =
   /** The model's thinking before or between replies. `fold` is set once the
    * person collapses or expands it (thoughts.ts). The chat saves its text,
    * never its fold. */
-  | { kind: "thought"; text: string; fold?: Fold }
+  /** `draft` marks a reply draft a repair retry dropped: it is kept as a
+   * thought, and new thinking starts a thought of its own. */
+  | { kind: "thought"; text: string; fold?: Fold; draft?: true }
   | {
       kind: "tool";
       id: string;
@@ -532,15 +538,19 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
-    // A repair retry drops the attempt that made no tool call. A tool card
-    // after that text does not commit it; text that already followed a tool
-    // stays in its own bubble.
+    // A repair retry drops the attempt that made no tool call. Its bubble
+    // folds into a thought where it stood, so the reply never flashes and
+    // vanishes; the turn's save keeps it there too. A tool card after that
+    // text does not commit it; text that already followed a tool stays in
+    // its own bubble.
     case "draftDropped": {
       let end = items.length - 1;
       while (end >= 0 && (items[end].kind === "tool" || items[end].kind === "thought")) end -= 1;
       const item = end >= 0 ? items[end] : undefined;
       if (item?.kind === "assistant" && item.streaming) {
-        return items.filter((_, i) => i !== end);
+        if (!item.text.trim()) return items.filter((_, i) => i !== end);
+        const thought: Item = { kind: "thought", text: item.text, draft: true };
+        return items.map((it, i) => (i === end ? thought : it));
       }
       return items;
     }
@@ -551,7 +561,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "thought": {
       const at = liveStart(items);
       const above = items[at - 1];
-      if (above?.kind === "thought") {
+      if (above?.kind === "thought" && !above.draft) {
         return [...items.slice(0, at - 1), { ...above, text: above.text + event.text }, ...items.slice(at)];
       }
       return [...items.slice(0, at), { kind: "thought", text: event.text }, ...items.slice(at)];
@@ -876,6 +886,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu,
   onReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
 }: {
   text: string;
@@ -888,6 +900,8 @@ const AssistantBubble = memo(function AssistantBubble({
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
@@ -934,6 +948,12 @@ const AssistantBubble = memo(function AssistantBubble({
               activeEmojis={activeEmojis}
               onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
+              onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
+              onRegenerate={
+                onRegenerate
+                  ? (direction) => onRegenerate(msgId, shown, direction)
+                  : undefined
+              }
             />
           </Suspense>
         )}
@@ -1339,6 +1359,8 @@ function LogItem({
   onReply,
   onJumpReply,
   onToggleReaction,
+  onCopy,
+  onRegenerate,
   onSpeak,
   onAnswerCard,
   onConfirm,
@@ -1365,6 +1387,8 @@ function LogItem({
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
+  onCopy?: (msgId: string, text: string) => void;
+  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
@@ -1420,6 +1444,8 @@ function LogItem({
               onMenu={menu}
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
+              onCopy={busy || item.streaming ? undefined : onCopy}
+              onRegenerate={busy || item.streaming ? undefined : onRegenerate}
               onSpeak={item.streaming ? undefined : onSpeak}
             />
           </div>
@@ -1436,6 +1462,8 @@ function LogItem({
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
+          onCopy={busy || item.streaming ? undefined : onCopy}
+          onRegenerate={busy || item.streaming ? undefined : onRegenerate}
           onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
@@ -1741,6 +1769,8 @@ type VirtualRowHandlers = {
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
+  copyReply: (msgId: string, text: string) => void;
+  regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
   speakRemote: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
@@ -1875,6 +1905,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
+        onCopy={canAct ? handlers.copyReply : undefined}
+        onRegenerate={canAct ? handlers.regenerateReply : undefined}
         onSpeak={remote ? handlers.speakRemote : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
@@ -3115,7 +3147,7 @@ function ChatInner({
   // Thoughts start collapsed in every chat, matching Used N tools.
   const thoughtsFolded = startsCollapsed();
   const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
-  const showThinking = settings?.showThinking !== false;
+  const showThinking = thoughtsShown(settings, embedded);
   const {
     rows: virtualRows,
     itemToRow,
@@ -3746,10 +3778,56 @@ function ChatInner({
   }
 
   /** Stop: the reply ends, and any line held for after it comes back to the
-   * box instead of sending. */
+   * box instead of sending. When some assistant text already landed, record
+   * stop-after-output against that turn. */
   function stopReply() {
+    const streaming = [...items]
+      .reverse()
+      .find((it) => it.kind === "assistant" && it.streaming);
+    const msgIds = computeRowMsgIds(items);
+    if (streaming?.kind === "assistant") {
+      const idx = items.lastIndexOf(streaming);
+      const msgId = idx >= 0 ? msgIds[idx] : undefined;
+      if (msgId && streaming.text.trim()) {
+        void recordChatFeedback(conversationId, msgId, "stop", {
+          replyText: streaming.text,
+        }).catch(() => {});
+      }
+    }
     heldBackToBox();
     void cancelChat(conversationId);
+  }
+
+  const REGEN_HINT: Record<RegenDirection, string> = {
+    shorter: "Make it shorter.",
+    more_direct: "Be more direct.",
+    deeper: "Go deeper.",
+    different_angle: "Try a different angle.",
+  };
+
+  async function copyReply(msgId: string, text: string) {
+    if (!(await copyText(text))) return;
+    void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
+  }
+
+  async function regenerateReply(msgId: string, text: string, direction?: RegenDirection) {
+    if (busyRef.current) return;
+    void recordChatFeedback(conversationId, msgId, "regenerate", {
+      replyText: text,
+      direction,
+    }).catch(() => {});
+    const last = [...items].reverse().find((it) => it.kind === "user");
+    if (!last || last.kind !== "user") return;
+    const base = last.sent ?? last.text;
+    const ask = direction ? `${base}\n\n(${REGEN_HINT[direction]})` : base;
+    await deliver(
+      ask,
+      [],
+      false,
+      undefined,
+      false,
+      direction ? `${base} · ${REGEN_HINT[direction]}` : undefined,
+    );
   }
 
   /** Sets fields on the ask `id`. */
@@ -3999,9 +4077,9 @@ function ChatInner({
           // A typed side question: beside the reply when one runs, else just answered.
           if (!text) setItems((now) => [...now, { kind: "slash", command, text: BTW_HINT }]);
           else if (busyRef.current && !remote) void askOnTheSide(text);
-          else void deliver(text, [], false, "chat");
+          else void deliver(text, files, files.length ? "files" : false, "chat");
         } else if (text) {
-          void deliver(text, [], false, effect.mode);
+          void deliver(text, files, files.length ? "files" : false, effect.mode);
         } else {
           nextAs.current = effect.mode;
           setItems((now) => [
@@ -4398,6 +4476,12 @@ function ChatInner({
     toggleReaction: (msgId, emoji) => {
       void handleToggleReaction(msgId, emoji);
     },
+    copyReply: (msgId, text) => {
+      void copyReply(msgId, text);
+    },
+    regenerateReply: (msgId, text, direction) => {
+      void regenerateReply(msgId, text, direction);
+    },
     speakRemote: (id, text) => {
       void speakRemoteMsg(id, text);
     },
@@ -4428,6 +4512,12 @@ function ChatInner({
       jumpReply: jumpToMessage,
       toggleReaction: (msgId, emoji) => {
         void handleToggleReaction(msgId, emoji);
+      },
+      copyReply: (msgId, text) => {
+        void copyReply(msgId, text);
+      },
+      regenerateReply: (msgId, text, direction) => {
+        void regenerateReply(msgId, text, direction);
       },
       speakRemote: (id, text) => {
         void speakRemoteMsg(id, text);
@@ -4469,6 +4559,15 @@ function ChatInner({
   const stableToggleReaction = useCallback((msgId: string, emoji: string) => {
     rawRowHandlersRef.current.toggleReaction(msgId, emoji);
   }, []);
+  const stableCopyReply = useCallback((msgId: string, text: string) => {
+    rawRowHandlersRef.current.copyReply(msgId, text);
+  }, []);
+  const stableRegenerateReply = useCallback(
+    (msgId: string, text: string, direction?: RegenDirection) => {
+      rawRowHandlersRef.current.regenerateReply(msgId, text, direction);
+    },
+    [],
+  );
   const stableSpeakRemote = useCallback((id: string, text: string) => {
     rawRowHandlersRef.current.speakRemote(id, text);
   }, []);
@@ -4519,6 +4618,8 @@ function ChatInner({
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
+      copyReply: stableCopyReply,
+      regenerateReply: stableRegenerateReply,
       speakRemote: stableSpeakRemote,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
@@ -4537,6 +4638,8 @@ function ChatInner({
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
+      stableCopyReply,
+      stableRegenerateReply,
       stableSpeakRemote,
       stableAnswerCard,
       stableSettleConfirm,

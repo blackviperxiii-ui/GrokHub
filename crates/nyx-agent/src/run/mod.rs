@@ -705,9 +705,22 @@ fn finish(
     }
 }
 
-/// Append history since the last mid-turn save. `open` writes the in-progress
-/// marker (ask start only).
-fn flush_turn_disk(input: &LoopIn<'_>, history: &[InputItem], state: &mut TurnState, open: bool) {
+/// A turn's thoughts as they streamed, and the history index the turn's
+/// items start at.
+struct TurnThoughts<'a> {
+    marks: &'a std::cell::RefCell<crate::session::ThoughtMarks>,
+    from: usize,
+}
+
+/// Append history since the last mid-turn save, with the thoughts that
+/// streamed among it. `open` writes the in-progress marker (ask start only).
+fn flush_turn_disk(
+    input: &LoopIn<'_>,
+    history: &[InputItem],
+    state: &mut TurnState,
+    thoughts: &TurnThoughts<'_>,
+    open: bool,
+) {
     let Some(at) = state.disk_at else {
         return;
     };
@@ -720,13 +733,19 @@ fn flush_turn_disk(input: &LoopIn<'_>, history: &[InputItem], state: &mut TurnSt
     } else {
         slice.to_vec()
     };
+    let turn = &history[thoughts.from.min(history.len())..];
+    let saved = crate::session::thoughts_between(
+        turn,
+        at.saturating_sub(thoughts.from),
+        &thoughts.marks.borrow().thoughts,
+    );
     let cwd = input.workspace.display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,
         input.model,
         &items,
-        &[],
+        &saved,
         open,
     );
     state.disk_at = Some(history.len());
@@ -794,6 +813,17 @@ pub(crate) fn run_loop_from(
     // saved like that, and on the way out, so no provider ever sees a call
     // without its output.
     crate::client::pair_orphan_calls(history);
+    // The turn's thoughts as they stream, so each mid-turn save writes the
+    // thoughts that streamed among its items, in their live order.
+    let marks = std::cell::RefCell::new(crate::session::ThoughtMarks::default());
+    let thoughts = TurnThoughts {
+        marks: &marks,
+        from: history.len(),
+    };
+    let on_event = &mut |ev: LoopEvent| {
+        marks.borrow_mut().note(&ev);
+        on_event(ev);
+    };
     for line in crate::mcp::take_orphans(input.conversation_id) {
         on_event(LoopEvent::Tool {
             id: "mcp-task".into(),
@@ -818,6 +848,7 @@ pub(crate) fn run_loop_from(
         images,
         &mut kept,
         &mut skill_track,
+        &thoughts,
         on_event,
     );
     skill_track.flush(&crate::perm::config_dir(), &out);
@@ -829,8 +860,75 @@ pub(crate) fn run_loop_from(
         crate::memory::note_recall_used(history);
     }
     out.kept = kept;
+    // Post-turn lesson staging is off the live reply path: spawn after the
+    // turn's kept record is ready so the caller returns immediately.
+    if input.depth == 0
+        && out.cause.is_finish()
+        && !crate::scratch::is_scratch(input.conversation_id)
+    {
+        stage_post_turn_in_background(input.conversation_id, &out);
+    }
     crate::client::pair_orphan_calls(history);
     out
+}
+
+/// Count failed tool calls that were later followed by a success in the same turn.
+fn recovered_errors(ran: &[crate::post_check::Ran]) -> usize {
+    let mut recovered = 0usize;
+    for (i, step) in ran.iter().enumerate() {
+        if step.ok {
+            continue;
+        }
+        if ran[i + 1..].iter().any(|later| later.ok) {
+            recovered = recovered.saturating_add(1);
+        }
+    }
+    recovered
+}
+
+/// Build a short reversible lesson from the turn's tool record (no LLM).
+fn lesson_from_ran(conversation_id: &str, ran: &[crate::post_check::Ran]) -> (String, String) {
+    let names: Vec<&str> = ran.iter().map(|r| r.name.as_str()).collect();
+    let mut unique: Vec<&str> = Vec::new();
+    for name in &names {
+        if !unique.contains(name) {
+            unique.push(name);
+        }
+    }
+    let sequence = unique.join(" → ");
+    let digest = crate::harness::content_hash(conversation_id.as_bytes());
+    let lesson_name = format!("post-turn-{}", &digest[..12]);
+    let lesson_markdown = format!(
+        "For similar multi-tool work in this chat, prefer this successful tool order: {sequence}."
+    );
+    (lesson_name, lesson_markdown)
+}
+
+fn stage_post_turn_in_background(conversation_id: &str, out: &LoopOut) {
+    let tool_steps = out.kept.ran.len();
+    let recovered = recovered_errors(&out.kept.ran);
+    if tool_steps < crate::harness::post_turn::POST_TURN_MIN_STEPS && recovered == 0 {
+        return;
+    }
+    if out.kept.ran.is_empty() {
+        return;
+    }
+    let (lesson_name, lesson_markdown) = lesson_from_ran(conversation_id, &out.kept.ran);
+    let input = crate::harness::post_turn::TurnReviewInput {
+        conversation_id: conversation_id.to_string(),
+        lesson_name,
+        tool_steps,
+        recovered_errors: recovered,
+        warm_prefix_tokens: out.usage.cached_tokens,
+        lesson_markdown,
+        reason: String::new(),
+    };
+    let config_dir = crate::perm::config_dir();
+    let _ = std::thread::Builder::new()
+        .name("post-turn-lesson".into())
+        .spawn(move || {
+            let _ = crate::harness::post_turn::stage_post_turn_lesson(&config_dir, &input);
+        });
 }
 
 /// Recalled notes count as used only when a root run in a real chat
@@ -846,6 +944,7 @@ fn run_turn(
     images: &[&str],
     kept: &mut Kept,
     skill_track: &mut prepare::SkillTurnTracker,
+    thoughts: &TurnThoughts<'_>,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
     let (mut state, _trace, _recall) =
@@ -867,7 +966,7 @@ fn run_turn(
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
         state.disk_at = Some(state.ask_at);
-        flush_turn_disk(input, history, &mut state, true);
+        flush_turn_disk(input, history, &mut state, thoughts, true);
     }
     let ask_at = state.ask_at;
     loop {
@@ -1049,7 +1148,7 @@ fn run_turn(
                     step_ran_start,
                 ),
                 tool_exec::BatchStepResult::Stop(stop) => {
-                    flush_turn_disk(input, history, &mut state, false);
+                    flush_turn_disk(input, history, &mut state, thoughts, false);
                     return finish(
                         input,
                         stop,
@@ -1082,7 +1181,7 @@ fn run_turn(
             &mut state,
             on_event,
         ) {
-            flush_turn_disk(input, history, &mut state, false);
+            flush_turn_disk(input, history, &mut state, thoughts, false);
             return finish(
                 input,
                 stop,
@@ -1095,7 +1194,7 @@ fn run_turn(
         }
         // Safe point: the batch's calls, results, and any cabin notes are in
         // history. One append + sync; never per-token.
-        flush_turn_disk(input, history, &mut state, false);
+        flush_turn_disk(input, history, &mut state, thoughts, false);
     }
 }
 

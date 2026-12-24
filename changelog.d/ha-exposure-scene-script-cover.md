@@ -1,0 +1,1 @@
+- Route `scene` service calls and `homeassistant.turn_on`/`toggle` calls targeting `scene.*` or `script.*` through `scene_exposure` / `script_exposure` with case normalization, add cycle and depth protection to script traversal, and fail closed when `cover.set_cover_position` has a missing, negative, or unparseable position.

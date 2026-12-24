@@ -18,6 +18,7 @@ import {
   type TeamPage,
 } from "./teamApi";
 import { ago } from "./Devices";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
@@ -253,6 +254,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
   const { note, ok, fail, clear } = useNote();
   const tasksSeq = useRef(0);
   const pollErrRef = useRef<string | null>(null);
+  /** Set while a save or remove is in flight, so a second click starts nothing. */
+  const running = useRef(false);
   const noteRef = useRef(note);
 
   useEffect(() => {
@@ -299,7 +302,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
         (err: unknown) => {
           if (!live || seq !== tasksSeq.current) return;
           setTasks((kept) => kept ?? []);
-          const msg = String(err);
+          const msg = errorText(err);
           if (pollErrRef.current !== msg) {
             pollErrRef.current = msg;
             fail(err);
@@ -317,6 +320,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
   }, [shown, fail, clear]);
 
   async function run(work: () => Promise<TeamPage>, done: string) {
+    if (running.current) return false;
+    running.current = true;
     setBusy(true);
     try {
       setPage(await work());
@@ -327,6 +332,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
       fail(err);
       return false;
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }

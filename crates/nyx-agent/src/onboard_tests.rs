@@ -218,6 +218,44 @@ fn openclaw_files_are_added_below_for_review_and_tools_stay_out() {
     assert_eq!(got.soul, "# Soul\n\n## From OpenClaw SOUL.md\n\nBe calm.\n");
 }
 
+#[test]
+fn auto_setup_tone_survives_import_without_completing_onboarding() {
+    let (dir, _guard) = temp_cfg("auto-setup-import");
+    assert!(crate::personal_evolve::set_soul_tone(&dir, "playful").unwrap());
+    let chosen = read(&dir, "SOUL.md");
+    assert_eq!(chosen, SOUL_WANT);
+    assert!(oi::is_seed(&chosen));
+    assert!(pending(&dir));
+
+    let home = workspace(&dir, &[("SOUL.md", "Be calm.")]);
+    let base = draft(&dir, &Answers::default(), NOW);
+    let got = openclaw_import(&home, &base).unwrap().drafts;
+    assert_eq!(
+        got.soul,
+        format!(
+            "{}\n\n## From OpenClaw SOUL.md\n\nBe calm.\n",
+            chosen.trim_end()
+        )
+    );
+    // Imports are still for review; the existing tone is untouched on disk.
+    assert_eq!(read(&dir, "SOUL.md"), chosen);
+    assert!(pending(&dir));
+
+    let edited = "# Soul\n\n- Never use emoji.\n";
+    let edited_base = Drafts {
+        soul: edited.into(),
+        ..base
+    };
+    let got = openclaw_import(&home, &edited_base).unwrap().drafts;
+    assert_eq!(
+        got.soul,
+        format!(
+            "{}\n\n## From OpenClaw SOUL.md\n\nBe calm.\n",
+            edited.trim_end()
+        )
+    );
+}
+
 /// A workspace under `dir/home` holding `files`.
 fn workspace(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
     let home = dir.join("home");

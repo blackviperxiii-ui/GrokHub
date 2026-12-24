@@ -107,12 +107,14 @@ pub use task_pref::{
 pub use user_model::{
     add_fact, approval_samples, approve_node, best_per_category, calibrate_reflect_min,
     canonical_topic, edit_node, forget_node, is_raw_chat_noise_node, mark_recall_used, memory_rows,
-    memory_text, pause_node, personal_export, purge_raw_chat_noise, reflect_diff,
-    reflect_threshold_log, reject_node, search_rows, stale_rows, strip_forgotten,
-    supersede_same_topic, topic_slug, undo_forget_node, undo_raw_chat_noise_cleanup, user_md_view,
-    wipe_user_model, ApprovalSample, MemoryRow, NoiseCleanupReport, PersonalGroup, ReflectDiff,
-    SourceLink, UserForget, WipeReport, NEAR_DUP_COSINE, PROPOSED_TAG, REFLECT_MIN_CONFIDENCE,
-    USER_MD_HEAD, USER_PER_CATEGORY,
+    memory_text, node_is_pinned, node_is_protected, node_is_user_edited, node_slot_key,
+    pause_node, personal_export, personal_slot_id, pin_node, purge_raw_chat_noise, reflect_diff,
+    reflect_threshold_log, reject_node, search_rows, slot_tag, stale_rows, strip_forgotten,
+    supersede_same_topic, topic_slug, undo_forget_node, undo_raw_chat_noise_cleanup,
+    upsert_personal_slot, user_md_view, wipe_user_model, ApprovalSample, MemoryRow,
+    NoiseCleanupReport, PersonalGroup, ReflectDiff, SlotUpsert, SourceLink, UserForget,
+    WipeReport, DIALOGUE_REFLECT_SOURCE, NEAR_DUP_COSINE, PINNED_TAG, PROPOSED_TAG,
+    REFLECT_MIN_CONFIDENCE, SLOT_TAG_PREFIX, USER_MD_HEAD, USER_PER_CATEGORY,
 };
 pub use wiki::{WikiReport, WIKI_DIR};
 pub use write::{
@@ -2042,6 +2044,8 @@ Glow stays white.
             edges: vec![],
             skills: vec![],
             prefs: vec![],
+            chats: vec![],
+            attachments: vec![],
         };
         store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
         let exported = store

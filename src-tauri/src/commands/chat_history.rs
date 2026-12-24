@@ -397,6 +397,32 @@ pub(crate) async fn search_steps(
     off_main(move || history::step_search(&dir, &query)).await
 }
 
+/// Implicit / UI chat feedback: stop-after-output, regenerate (+ optional
+/// direction chip), or copy. Ids only; never reply text. Learning-paused
+/// writes are skipped by the recorder.
+#[tauri::command]
+pub(crate) async fn record_chat_feedback(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    message_id: String,
+    kind: String,
+    direction: Option<String>,
+    reply_text: Option<String>,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        history::record_feedback(
+            &dir,
+            &conversation_id,
+            &message_id,
+            &kind,
+            direction.as_deref(),
+            reply_text.as_deref(),
+        )
+    })
+    .await?
+}
+
 /// A bubble's Delete message…, after the page asked. The ask `text` goes
 /// alone; with `reply` its reply goes whole. A reply still running refuses.
 /// The idle worker ends, so the next message resumes from the trimmed file.

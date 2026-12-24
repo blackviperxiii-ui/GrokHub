@@ -541,7 +541,7 @@ mod tests {
     /// Qwen3-Coder 30B-A3B must not route as text-only.
     #[test]
     fn catalog_tools_badge_allowlists_qwen3_coder_and_tool_calling_false_stays_text() {
-        let id = "qwen3-coder-30b-a3b-heretic-q4_k_m";
+        let id = "qwen3-coder-30b-a3b-q4_k_m";
         let meta = ModelMeta {
             id: id.into(),
             tool_calling: None,

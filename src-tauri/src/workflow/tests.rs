@@ -164,12 +164,10 @@ fn advance_restarts_a_blocked_workflow() {
     check(&dir, &id, None, NOW);
     check(&dir, &id, None, NOW);
     let mut at = NOW;
-    let mut last = CheckEnd::Retry;
-    for _ in 0..3 {
-        last = check(&dir, &id, None, at).end;
-        at += 10_000_000;
-    }
-    assert_eq!(last, CheckEnd::Blocked);
+    assert_eq!(check(&dir, &id, None, at).end, CheckEnd::Retry);
+    at += 10_000_000;
+    assert_eq!(check(&dir, &id, None, at).end, CheckEnd::Blocked);
+    at += 10_000_000;
     assert_eq!(cards(&dir).unwrap()[0].status, BoardStatus::Blocked);
     let feed = crate::pulse::cards(&dir).unwrap();
     let blocked = feed

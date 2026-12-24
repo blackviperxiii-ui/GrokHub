@@ -467,6 +467,20 @@ pub fn outcome(
         .get(&key)
         .and_then(|row| row.iter().find(|c| c.id == id))
         .cloned()?;
+    // Anticipation × is rating-neutral: clear the offer only, never teach
+    // chip memory / learn::hub. Accept still raises trust.
+    if nyx_core::anticipation::is_chip_id(id) {
+        if picked {
+            nyx_core::learn::hub::note_all(nyx_core::anticipation::accept_signals(id, now));
+        }
+        let _ = nyx_core::anticipation::update_store(dir, |store| {
+            nyx_core::anticipation::dismiss_at(store, id, now);
+            Ok(())
+        });
+        held.shown.remove(&key);
+        drop(held);
+        return Some(chip);
+    }
     let _mem_guard = CHIP_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mem = nyx_core::load_chip_memory(dir);
     mem.ranker.last = held.ranked.clone();
@@ -512,6 +526,68 @@ pub fn wire_follow_ups(ups: &FollowUps) -> Vec<Chip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "shell-chips-anticipate-{name}-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn anticipation_dismiss_writes_nothing_to_learn_hub() {
+        let dir = tmp("dismiss");
+        let learn = dir.join("learn");
+        std::fs::create_dir_all(&learn).unwrap();
+        let mut store = nyx_core::anticipation::OpenLoopsStore::default();
+        nyx_core::anticipation::ingest(
+            &mut store,
+            &[nyx_core::anticipation::LoopDraft {
+                key: "pack".into(),
+                summary: "Pack for the trip".into(),
+                status: "open".into(),
+            }],
+            &[],
+            1_000,
+        );
+        nyx_core::anticipation::save(&dir, &store).unwrap();
+        let id = format!(
+            "{}loop:{}",
+            nyx_core::anticipation::CHIP_PREFIX,
+            store.loops[0].key
+        );
+        let chip = QuickChip {
+            id: id.clone(),
+            label: "Pack".into(),
+            value: "About: Pack for the trip".into(),
+            kind: nyx_core::ChipKind::Chat,
+            score: 0.9,
+            hint: "Open loop".into(),
+            primary: false,
+        };
+        let rows = Mutex::new(Rows::default());
+        {
+            let mut held = rows.lock().unwrap();
+            held.shown
+                .insert(shown_key(COMPOSER, false), vec![chip.clone()]);
+        }
+        // Hub not started: note_all is a no-op, but dismiss must not create
+        // reactions.json and must only touch open_loops.json.
+        let got = outcome(&dir, &rows, COMPOSER, &id, false, (10, 1, 2_000), false);
+        assert_eq!(got.as_ref().map(|c| c.id.as_str()), Some(id.as_str()));
+        assert!(!dir.join(nyx_core::reactions::FILE_NAME).exists());
+        let after = nyx_core::anticipation::load(&dir);
+        assert!(after.dismissed.iter().any(|d| d == &store.loops[0].key));
+        assert_eq!(
+            after.loops[0].status,
+            nyx_core::anticipation::LoopStatus::Closed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_game_note_chip_opens_the_note_dialog_and_a_guides_chip_stays_out() {

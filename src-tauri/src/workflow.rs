@@ -85,15 +85,6 @@ fn template(config_dir: &Path, id: &str) -> Result<Template, String> {
     workflow_store::find(config_dir, id).ok_or_else(|| format!("There is no workflow called {id}."))
 }
 
-/// The voice check-ins speak in: the active personality, as chat uses it.
-fn voice(config_dir: &Path) -> nyx_core::personality::Personality {
-    let settings = crate::settings::load(config_dir);
-    nyx_core::personality::gated(
-        nyx_core::personality::lookup(&crate::personality::dir(config_dir), &settings.personality),
-        settings.explicit_personalities,
-    )
-}
-
 /// A Blocked workflow goes to Pulse's needs-you list, through the feed every
 /// failed run already uses.
 fn post_blocked(config_dir: &Path, id: &str, title: &str, text: &str, now: u64) {
@@ -363,7 +354,7 @@ fn run_check(
             },
             Outcome::Blocked => CheckIn::Blocked { step, reason },
         };
-        let text = checkin::voiced(&c, Some(&voice(config_dir)));
+        let text = checkin::voiced(&c, Some(&nyx_core::personality::nyx()));
         if out == Outcome::Blocked {
             post_blocked(config_dir, id, &j.title, &text, now);
         }

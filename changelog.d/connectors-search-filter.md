@@ -1,1 +1,0 @@
-- Connectors: with six or more installed, search by name, detail, or account and filter All, Needs attention, or Off.

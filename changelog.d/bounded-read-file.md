@@ -1,0 +1,1 @@
+- Refuse special files in `read_file` and cap bytes read even when a regular file grows during the read.

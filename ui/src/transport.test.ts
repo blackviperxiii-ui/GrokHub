@@ -310,6 +310,60 @@ describe("transport (web app)", () => {
     }
   });
 
+  it("keeps reading and advances the reconnect cursor when a subscriber throws", async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const opened: (string | null)[] = [];
+    let push: (text: string) => void = () => {};
+    let close: () => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/hello")) return Response.json({ kind: "grokhub-remote", version: 1 });
+        if (url.endsWith("/call/send_chat")) {
+          return Response.json({ ok: true, value: "end_turn", seq: 12 });
+        }
+        opened.push(new Headers(init?.headers).get("Last-Event-ID"));
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            push = (text) => controller.enqueue(new TextEncoder().encode(text));
+            close = () => controller.close();
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+      }),
+    );
+    const stops: Array<() => void> = [];
+    try {
+      await pair(CODE, BASE);
+      const got: unknown[] = [];
+      const event = "test://throwing-listener";
+      stops.push(await subscribe(event, () => { throw new Error("listener"); }));
+      stops.push(await subscribe(event, (payload) => got.push(payload)));
+      const frame = (id: number, payload: string) =>
+        `id: ${id}\ndata: ${JSON.stringify({ event, payload })}\n\n`;
+      const sent = call("send_chat");
+      push(frame(11, "first"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(got).toEqual(["first"]);
+      push("id: 12\ndata: null\n\n" + frame(13, "second"));
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(sent).resolves.toBe("end_turn");
+      expect(got).toEqual(["first", "second"]);
+      expect(log).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(opened).toEqual([null]); // no reconnect while the stream is healthy
+      close();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(opened).toEqual([null, "13"]);
+    } finally {
+      stops.forEach((stop) => stop());
+      unpair();
+      log.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("remembers a phone via /remember, keeps token on UNREACHABLE, clears only on 401", async () => {
     const persistent = "nyxp_persistent_abc123";
     let allowPersistent = true;

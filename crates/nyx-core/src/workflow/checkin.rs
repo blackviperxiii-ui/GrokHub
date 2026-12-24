@@ -116,7 +116,7 @@ pub fn voiced(c: &CheckIn, voice: Option<&Personality>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::personality::{builtin, builtins, DEFAULT_ID};
+    use crate::personality::nyx;
 
     fn failed() -> CheckIn {
         CheckIn::Failed {
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn nyx_adds_her_opener_and_keeps_the_facts() {
-        let nyx = builtin(DEFAULT_ID);
+        let nyx = nyx();
         assert_eq!(nyx.id, "nyx");
         let line = voiced(&failed(), Some(&nyx));
         assert!(line.contains(&failed().plain()), "{line}");
@@ -175,13 +175,11 @@ mod tests {
     }
 
     #[test]
-    fn every_voice_keeps_the_plain_facts() {
+    fn nyx_keeps_the_plain_facts() {
         let c = CheckIn::Blocked {
             step: "Launch".into(),
             reason: "3 failed checks".into(),
         };
-        for p in builtins() {
-            assert!(voiced(&c, Some(&p)).contains(&c.plain()), "{}", p.id);
-        }
+        assert!(voiced(&c, Some(&nyx())).contains(&c.plain()));
     }
 }

@@ -383,6 +383,7 @@ pub(super) fn stream_and_decode_step(
                     });
                     state.stall.forget_seen();
                     state.turns_since_compact = 0;
+                    state.prompt_mark = None;
                     state.overflow_compacted = true;
                     return StepOutcome::RetryStep;
                 }

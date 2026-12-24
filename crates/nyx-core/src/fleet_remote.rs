@@ -5,21 +5,28 @@
 //! hub-only tunnel ingress generation, Access challenge handling, and default
 //! off settings with literal fixtures and zero live CLI/network side effects.
 
+use std::ffi::{OsStr, OsString};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::fleet_lan::{is_other_network, NetIface};
+use crate::fleet_lan::{is_other_network, live_ifaces_passive, NetIface};
 use crate::fleet_reconnect::{parse_tailscale_status_json, TailscalePeer};
+use crate::proc_util;
 use crate::state::write_private_synced;
+
+const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILSCALE_PROBE_CAP: u64 = 512 * 1024;
 
 /// Settings filename in `config_dir` (never holds tokens or secrets).
 pub const REMOTE_FILE: &str = "fleet-remote.json";
 
-/// Maximum online Tailscale peers probed per scan to keep discovery bounded.
-pub const MAX_TAILSCALE_PROBES: usize = 24;
+/// Probes in flight at once when scanning a tailnet. Every online peer is
+/// probed; this only bounds the threads and sockets one scan holds.
+pub const MAX_PARALLEL_PROBES: usize = 8;
 
 /// Official download/setup URLs shown only when neither tool is installed.
 pub const TAILSCALE_DOWNLOAD_URL: &str = "https://tailscale.com/download";
@@ -63,12 +70,27 @@ pub fn save_remote_settings(
         .map_err(|e| e.to_string())
 }
 
+/// Distinct Tailscale client states the Devices card can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TailscaleLinkState {
+    #[default]
+    NotInstalled,
+    ServiceUnreachable,
+    Stopped,
+    NeedsLogin,
+    Running,
+    CheckFailed,
+}
+
 /// Detected Tailscale client + tailnet peer summary.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TailscaleClientStatus {
     pub installed: bool,
     pub running: bool,
+    #[serde(default)]
+    pub state: TailscaleLinkState,
     pub self_dns_name: Option<String>,
     pub self_ips: Vec<String>,
     pub online_peers: usize,
@@ -76,23 +98,133 @@ pub struct TailscaleClientStatus {
     pub peers: Vec<TailscalePeer>,
 }
 
-/// Parse `tailscale status --json` stdout (`None` when CLI is absent/unreachable).
-pub fn parse_tailscale_status(raw: Option<&str>) -> TailscaleClientStatus {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return TailscaleClientStatus::default();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(text) else {
-        // Binary answered with non-JSON status text: installed, not running cleanly.
-        return TailscaleClientStatus {
-            installed: true,
-            ..Default::default()
-        };
-    };
-    let backend = val
-        .get("BackendState")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let running = backend.eq_ignore_ascii_case("Running");
+impl Default for TailscaleClientStatus {
+    fn default() -> Self {
+        Self {
+            installed: false,
+            running: false,
+            state: TailscaleLinkState::NotInstalled,
+            self_dns_name: None,
+            self_ips: Vec::new(),
+            online_peers: 0,
+            peers: Vec::new(),
+        }
+    }
+}
+
+fn tailscale_bin_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["tailscale.exe", "tailscale"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["tailscale"]
+    }
+}
+
+fn is_cli_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// OS install locations checked after PATH.
+pub fn tailscale_fallback_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        paths.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+        paths.push(PathBuf::from(
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ));
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            paths.push(
+                PathBuf::from(program_files)
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+            );
+        }
+        if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") {
+            paths.push(
+                PathBuf::from(program_files_x86)
+                    .join("Tailscale")
+                    .join("tailscale.exe"),
+            );
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join("Tailscale").join("tailscale.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        paths.push(PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ));
+        paths.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+        paths.push(PathBuf::from("/usr/local/bin/tailscale"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        paths.push(PathBuf::from("/usr/bin/tailscale"));
+        paths.push(PathBuf::from("/usr/local/bin/tailscale"));
+    }
+    paths
+}
+
+/// PATH first, then the given fallback files.
+pub fn find_tailscale_cli_from(path_var: Option<&OsStr>, fallbacks: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in tailscale_bin_names() {
+                let candidate = dir.join(name);
+                if is_cli_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    fallbacks.iter().find(|path| is_cli_file(path)).cloned()
+}
+
+/// Shared Tailscale CLI finder used by fleet detection, hub join, and cert fetch.
+pub fn find_tailscale_cli() -> Option<PathBuf> {
+    let path_var: Option<OsString> = std::env::var_os("PATH");
+    find_tailscale_cli_from(path_var.as_deref(), &tailscale_fallback_paths())
+}
+
+/// CLI path, or the bare name so a last-chance PATH spawn still runs.
+pub fn tailscale_cli_or_name() -> PathBuf {
+    find_tailscale_cli().unwrap_or_else(|| PathBuf::from(tailscale_bin_names()[0]))
+}
+
+fn tailscale_adapter_present(ifaces: &[NetIface]) -> bool {
+    ifaces.iter().any(|iface| {
+        let name = iface.name.to_ascii_lowercase();
+        name == "tailscale0" || name.contains("tailscale")
+    })
+}
+
+fn json_object(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(Value::is_object)
+        .or_else(|| {
+            let start = trimmed.find('{')?;
+            let end = trimmed.rfind('}')?;
+            (end > start)
+                .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+                .flatten()
+                .filter(Value::is_object)
+        })
+}
+
+fn fill_from_status_json(text: &str, val: &Value) -> TailscaleClientStatus {
     let self_node = val.get("Self").unwrap_or(&Value::Null);
     let self_dns_name = self_node
         .get("DNSName")
@@ -110,16 +242,151 @@ pub fn parse_tailscale_status(raw: Option<&str>) -> TailscaleClientStatus {
                 .collect()
         })
         .unwrap_or_default();
-    let peers = parse_tailscale_status_json(text);
+    let json_text = serde_json::to_string(val).unwrap_or_else(|_| text.to_string());
+    let peers = parse_tailscale_status_json(&json_text);
     let online_peers = peers.iter().filter(|p| p.online).count();
     TailscaleClientStatus {
         installed: true,
-        running,
+        running: false,
+        state: TailscaleLinkState::Stopped,
         self_dns_name,
         self_ips,
         online_peers,
         peers,
     }
+}
+
+fn state_from_backend(backend: &str) -> TailscaleLinkState {
+    if backend.eq_ignore_ascii_case("Running") {
+        TailscaleLinkState::Running
+    } else if backend.eq_ignore_ascii_case("NeedsLogin")
+        || backend.eq_ignore_ascii_case("NeedsMachineAuth")
+    {
+        TailscaleLinkState::NeedsLogin
+    } else if backend.eq_ignore_ascii_case("Stopped") || backend.eq_ignore_ascii_case("NoState") {
+        TailscaleLinkState::Stopped
+    } else {
+        TailscaleLinkState::CheckFailed
+    }
+}
+
+fn text_has_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn installed_status(state: TailscaleLinkState) -> TailscaleClientStatus {
+    TailscaleClientStatus {
+        installed: true,
+        running: state == TailscaleLinkState::Running,
+        state,
+        ..Default::default()
+    }
+}
+
+/// Classify a Tailscale probe from CLI presence, adapter proof, timeout, and captured streams.
+pub fn classify_tailscale_probe(
+    cli_found: bool,
+    adapter_present: bool,
+    timed_out: bool,
+    _success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> TailscaleClientStatus {
+    if !cli_found && !adapter_present {
+        return TailscaleClientStatus::default();
+    }
+    if !cli_found || timed_out {
+        return installed_status(TailscaleLinkState::CheckFailed);
+    }
+
+    if let Some(val) = json_object(stdout).or_else(|| json_object(stderr)) {
+        let source = if json_object(stdout).is_some() {
+            stdout
+        } else {
+            stderr
+        };
+        let backend = val
+            .get("BackendState")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut status = fill_from_status_json(source, &val);
+        status.state = state_from_backend(backend);
+        status.running = status.state == TailscaleLinkState::Running;
+        return status;
+    }
+
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if text_has_any(
+        &combined,
+        &[
+            "failed to connect to local tailscaled",
+            "failed to connect to local tailscale",
+            "is the tailscale service running",
+            "tailscaled is not running",
+            "cannot connect to local tailscaled",
+        ],
+    ) {
+        return installed_status(TailscaleLinkState::ServiceUnreachable);
+    }
+    if text_has_any(
+        &combined,
+        &["needslogin", "needs login", "logged out", "not logged in"],
+    ) {
+        return installed_status(TailscaleLinkState::NeedsLogin);
+    }
+    if text_has_any(
+        &combined,
+        &["tailscale is stopped", "backendstate\": \"stopped"],
+    ) {
+        return installed_status(TailscaleLinkState::Stopped);
+    }
+    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        return installed_status(TailscaleLinkState::CheckFailed);
+    }
+    installed_status(TailscaleLinkState::CheckFailed)
+}
+
+/// Probe Tailscale using an explicit PATH and fallback list. Tests pass a stub CLI here.
+pub fn detect_tailscale_from(
+    path_var: Option<&OsStr>,
+    fallbacks: &[PathBuf],
+    ifaces: &[NetIface],
+) -> TailscaleClientStatus {
+    let adapter = tailscale_adapter_present(ifaces);
+    let Some(cli) = find_tailscale_cli_from(path_var, fallbacks) else {
+        return classify_tailscale_probe(false, adapter, false, false, "", "");
+    };
+    let mut cmd = proc_util::command(&cli);
+    cmd.args(["status", "--json"]);
+    match proc_util::capture_within(&mut cmd, TAILSCALE_PROBE_TIMEOUT, TAILSCALE_PROBE_CAP) {
+        Some(captured) => classify_tailscale_probe(
+            true,
+            adapter,
+            false,
+            captured.success,
+            &captured.stdout,
+            &captured.stderr,
+        ),
+        None => classify_tailscale_probe(true, adapter, true, false, "", ""),
+    }
+}
+
+/// Live Tailscale detection: PATH, OS fallbacks, then `tailscale status --json`.
+pub fn detect_tailscale() -> TailscaleClientStatus {
+    let path_var = std::env::var_os("PATH");
+    detect_tailscale_from(
+        path_var.as_deref(),
+        &tailscale_fallback_paths(),
+        &live_ifaces_passive(),
+    )
+}
+
+/// Parse `tailscale status --json` stdout (`None` when CLI is absent/unreachable).
+pub fn parse_tailscale_status(raw: Option<&str>) -> TailscaleClientStatus {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TailscaleClientStatus::default();
+    };
+    classify_tailscale_probe(true, false, false, true, text, "")
 }
 
 /// Build MagicDNS-first + 100.x join-probe candidates for online tailnet peers.
@@ -128,7 +395,7 @@ pub fn tailscale_probe_targets(
     port: u16,
 ) -> Vec<(TailscalePeer, Vec<String>)> {
     let mut out = Vec::new();
-    for peer in peers.iter().filter(|p| p.online).take(MAX_TAILSCALE_PROBES) {
+    for peer in peers.iter().filter(|p| p.online) {
         let mut addrs = Vec::new();
         if let Some(dns) = peer.dns_name.as_deref().filter(|s| !s.is_empty()) {
             addrs.push(format!("{dns}:{port}"));
@@ -146,6 +413,37 @@ pub fn tailscale_probe_targets(
         }
     }
     out
+}
+
+/// Run `probe` over every item with at most `width` in flight, keeping the
+/// input order in the result. Each worker takes the next unclaimed item, so
+/// one slow peer holds one slot, not the whole scan.
+pub fn probe_bounded<T, R, F>(items: &[T], width: usize, probe: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..width.clamp(1, items.len().max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else {
+                    break;
+                };
+                let out = probe(item);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect()
 }
 
 /// Detected Cloudflare Zero Trust WARP client + private network adapter summary.
@@ -465,6 +763,7 @@ mod tests {
         let status = parse_tailscale_status(Some(json));
         assert!(status.installed);
         assert!(status.running);
+        assert_eq!(status.state, TailscaleLinkState::Running);
         assert_eq!(
             status.self_dns_name.as_deref(),
             Some("laptop.tailnet.ts.net")
@@ -526,6 +825,160 @@ mod tests {
         );
     }
 
+    fn write_stub(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn finder_returns_cli_that_exists_only_at_a_fallback_path() {
+        let dir =
+            std::env::temp_dir().join(format!("nyx-ts-fallback-{}-{}", std::process::id(), "only"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stub = write_stub(&dir, "tailscale", "#!/bin/sh\nexit 0\n");
+        let found =
+            find_tailscale_cli_from(Some(std::ffi::OsStr::new("")), std::slice::from_ref(&stub));
+        assert_eq!(found.as_deref(), Some(stub.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finder_prefers_path_over_fallback_and_returns_none_when_missing() {
+        let dir = std::env::temp_dir().join(format!("nyx-ts-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path_dir = dir.join("path");
+        let fallback_dir = dir.join("fallback");
+        let on_path = write_stub(&path_dir, "tailscale", "#!/bin/sh\nexit 0\n");
+        let fallback = write_stub(&fallback_dir, "tailscale", "#!/bin/sh\nexit 0\n");
+        let found = find_tailscale_cli_from(Some(path_dir.as_os_str()), &[fallback]);
+        assert_eq!(found.as_deref(), Some(on_path.as_path()));
+        assert_eq!(
+            find_tailscale_cli_from(Some(std::ffi::OsStr::new("")), &[]),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn probe(
+        cli_found: bool,
+        adapter_present: bool,
+        timed_out: bool,
+        success: bool,
+        stdout: &str,
+        stderr: &str,
+    ) -> TailscaleClientStatus {
+        classify_tailscale_probe(
+            cli_found,
+            adapter_present,
+            timed_out,
+            success,
+            stdout,
+            stderr,
+        )
+    }
+
+    #[test]
+    fn classify_not_installed_when_cli_and_adapter_are_absent() {
+        let status = probe(false, false, false, false, "", "");
+        assert_eq!(status.state, TailscaleLinkState::NotInstalled);
+        assert!(!status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_adapter_without_cli_is_installed_check_failed() {
+        let status = probe(false, true, false, false, "", "");
+        assert_eq!(status.state, TailscaleLinkState::CheckFailed);
+        assert!(status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_timeout_is_check_failed_not_missing() {
+        let status = probe(true, false, true, false, "", "");
+        assert_eq!(status.state, TailscaleLinkState::CheckFailed);
+        assert!(status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_service_unreachable_from_daemon_stderr() {
+        let status = probe(
+            true,
+            false,
+            false,
+            false,
+            "",
+            "failed to connect to local tailscaled; it doesn't appear to be running",
+        );
+        assert_eq!(status.state, TailscaleLinkState::ServiceUnreachable);
+        assert!(status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_stopped_from_backend_state() {
+        let json = r#"{"BackendState":"Stopped","Self":{"DNSName":"","TailscaleIPs":[]}}"#;
+        let status = probe(true, false, false, false, json, "");
+        assert_eq!(status.state, TailscaleLinkState::Stopped);
+        assert!(status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_needs_login_from_backend_state() {
+        let json = r#"{"BackendState":"NeedsLogin"}"#;
+        let status = probe(true, false, false, false, json, "Logged out.");
+        assert_eq!(status.state, TailscaleLinkState::NeedsLogin);
+        assert!(status.installed);
+        assert!(!status.running);
+    }
+
+    #[test]
+    fn classify_running_keeps_self_name_from_nonzero_json() {
+        let json = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "laptop.tailnet.ts.net.",
+                "TailscaleIPs": ["100.64.0.5"]
+            },
+            "Peer": {}
+        }"#;
+        let status = probe(true, false, false, false, json, "warning: something");
+        assert_eq!(status.state, TailscaleLinkState::Running);
+        assert!(status.installed);
+        assert!(status.running);
+        assert_eq!(
+            status.self_dns_name.as_deref(),
+            Some("laptop.tailnet.ts.net")
+        );
+    }
+
+    #[test]
+    fn detect_uses_cli_found_only_at_fallback_path() {
+        let dir = std::env::temp_dir().join(format!("nyx-ts-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stub = write_stub(
+            &dir,
+            "tailscale",
+            "#!/bin/sh\nprintf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"box.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]},\"Peer\":{}}'\n",
+        );
+        let status = detect_tailscale_from(Some(std::ffi::OsStr::new("")), &[stub], &[]);
+        assert_eq!(status.state, TailscaleLinkState::Running);
+        assert!(status.running);
+        assert_eq!(status.self_dns_name.as_deref(), Some("box.tailnet.ts.net"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn detects_cloudflare_access_html_wall_and_shows_hint_when_no_tools() {
         assert!(is_cloudflare_access_challenge(
@@ -549,5 +1002,35 @@ mod tests {
         );
         assert!(!view.away_from_home);
         assert_eq!(view.no_tools_hint.as_deref(), Some(NO_TOOLS_HINT));
+    }
+
+    #[test]
+    fn probe_targets_cover_every_online_peer_and_probes_run_bounded_in_order() {
+        let peers: Vec<TailscalePeer> = (0..40)
+            .map(|i| TailscalePeer {
+                host_name: format!("box{i}"),
+                dns_name: Some(format!("box{i}.tail.ts.net")),
+                ips: vec![format!("100.64.0.{i}")],
+                online: i % 4 != 0,
+            })
+            .collect();
+        let targets = tailscale_probe_targets(&peers, 18766);
+        assert_eq!(targets.len(), 30, "every online peer, no fixed cap");
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let out = probe_bounded(&targets, 4, |(peer, _)| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            live.fetch_sub(1, Ordering::SeqCst);
+            peer.host_name.clone()
+        });
+        let expected: Vec<String> = targets.iter().map(|(p, _)| p.host_name.clone()).collect();
+        assert_eq!(out, expected);
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&peak), "peak in flight: {peak}");
+        assert!(probe_bounded(&[] as &[u8], 4, |_| 1).is_empty());
     }
 }

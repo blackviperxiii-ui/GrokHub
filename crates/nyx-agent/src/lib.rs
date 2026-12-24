@@ -3,6 +3,7 @@
 mod agent_message;
 mod auto_review;
 pub mod batch;
+pub mod behavior_prompt;
 pub mod board_github;
 pub mod board_notion;
 pub mod board_obsidian;
@@ -12,6 +13,7 @@ pub mod cache_watch;
 pub mod channels_email;
 pub mod channels_net;
 pub mod chat_skills;
+pub mod chatgpt_plan;
 pub mod check_decide;
 mod checkpoint;
 pub mod circuit_breaker;
@@ -26,6 +28,8 @@ mod config_file;
 pub mod credit_guard;
 mod denials;
 pub mod device;
+pub mod dialogue_reflect;
+pub mod personal_evolve;
 mod diet;
 pub mod dream_gate;
 mod dream_model;
@@ -39,6 +43,7 @@ pub mod file_checkpoint;
 pub mod fleet_keys;
 mod gate;
 pub mod grounding;
+pub mod growth;
 pub mod harness;
 mod held;
 mod hooks;
@@ -238,7 +243,8 @@ pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
-    list_sessions, load_session, local_title, merge_history, message_pairs, reaction_rows,
+    list_sessions, load_session, local_title, merge_history, message_pairs, notify_history_changed,
+    reaction_rows,
     record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
     session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
     usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,

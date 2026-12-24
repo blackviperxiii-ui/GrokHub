@@ -1,1 +1,0 @@
-- Chat's shell runs git commands (clone, checkout, commit, push, reset, worktree and gh) instead of refusing them and pointing at Code.

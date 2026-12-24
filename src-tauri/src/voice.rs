@@ -142,19 +142,16 @@ pub fn whisper_path() -> Option<PathBuf> {
 pub(crate) struct ChatNeed {
     /// Its newest step ran on this computer.
     pub here: bool,
-    /// It must stay on this computer: an 18+ voice spoke a step of it, or
-    /// the voice every chat speaks in is 18+. The second is read from the
-    /// saved settings, so it holds from launch, before any step ran.
+    /// It must stay on this computer: an 18+ voice spoke a step of it.
     pub must_stay: bool,
 }
 
 /// `chat`'s need (empty: no chat). A chat with no step since launch reads
-/// as online unless its voice is 18+.
-pub(crate) fn chat_need(config_dir: &Path, chat: &str) -> ChatNeed {
+/// as online: Nyx's own voice is never 18+.
+pub(crate) fn chat_need(chat: &str) -> ChatNeed {
     ChatNeed {
         here: local_live::runs_here(chat),
-        must_stay: local_live::must_stay_here(chat)
-            || crate::personality::speaks_18_plus(config_dir, &crate::settings::load(config_dir)),
+        must_stay: local_live::must_stay_here(chat),
     }
 }
 
@@ -162,8 +159,8 @@ pub(crate) fn chat_need(config_dir: &Path, chat: &str) -> ChatNeed {
 /// need alone (the rest of the plan is the same for every chat). In-memory
 /// and settings reads only, so a move to a chat that runs here drops a
 /// stream before any keychain read.
-pub(crate) fn chat_may_stream(config_dir: &Path, chat: &str) -> bool {
-    let need = chat_need(config_dir, chat);
+pub(crate) fn chat_may_stream(chat: &str) -> bool {
+    let need = chat_need(chat);
     !need.here && !need.must_stay
 }
 
@@ -179,7 +176,7 @@ fn hearing_ready(parakeet: bool, whisper: bool, need: ChatNeed) -> bool {
 pub(crate) fn stt_env(config_dir: &Path, models: &Path, chat: &str) -> VoiceEnv {
     host::sync(config_dir);
     connectivity::sync_from_core();
-    let need = chat_need(config_dir, chat);
+    let need = chat_need(chat);
     let parakeet = ve::installed(config_dir) && ve::speech_model(models).is_some();
     VoiceEnv {
         loopback_override: loopback_override(
@@ -1111,65 +1108,32 @@ mod tests {
 
     #[test]
     fn a_chat_reads_as_here_from_its_newest_step_and_keeps_its_mic_off_xai() {
-        let config = temp_dir("need-here");
         nyx_agent::route::local_live::note_step_here("need-c1", true, false);
         assert_eq!(
-            chat_need(&config, "need-c1"),
+            chat_need("need-c1"),
             ChatNeed {
                 here: true,
                 must_stay: false
             }
         );
-        assert!(!chat_may_stream(&config, "need-c1"));
+        assert!(!chat_may_stream("need-c1"));
         nyx_agent::route::local_live::note_step_here("need-c2", false, true);
         assert_eq!(
-            chat_need(&config, "need-c2"),
+            chat_need("need-c2"),
             ChatNeed {
                 here: false,
                 must_stay: true
             }
         );
-        assert!(!chat_may_stream(&config, "need-c2"));
+        assert!(!chat_may_stream("need-c2"));
         assert_eq!(
-            chat_need(&config, "need-cloud"),
+            chat_need("need-cloud"),
             ChatNeed {
                 here: false,
                 must_stay: false
             }
         );
-        assert!(chat_may_stream(&config, "need-cloud"));
-    }
-
-    #[test]
-    fn an_18_plus_voice_keeps_a_chat_here_from_launch_before_any_step() {
-        let config = temp_dir("need-adult");
-        let settings = crate::settings::ShellSettings {
-            personality: "whore".into(),
-            explicit_personalities: true,
-            adult_confirmed: true,
-            ..crate::settings::load(&config)
-        };
-        crate::settings::save(&config, &settings).expect("saved");
-        assert!(crate::personality::speaks_18_plus(&config, &settings));
-        assert_eq!(
-            chat_need(&config, "adult-never-stepped"),
-            ChatNeed {
-                here: false,
-                must_stay: true
-            }
-        );
-        assert!(!chat_may_stream(&config, ""));
-        let env = VoiceEnv {
-            has_xai_auth: true,
-            local_enabled: true,
-            local_ai_capable: false,
-            chat_must_stay: chat_need(&config, "").must_stay,
-            ..Default::default()
-        };
-        assert_eq!(
-            voice_route::plan_stage(&voice_route::VoiceRouteConfig::default(), StageKind::Stt, &env),
-            StagePlan::Blocked("Speech to text in this 18+ chat stay on this computer, and the on-device speech model (Parakeet or whisper) isn't downloaded. Install it in Settings → Local AI.".into())
-        );
+        assert!(chat_may_stream("need-cloud"));
     }
 
     #[test]

@@ -572,13 +572,21 @@ fn the_running_rows_say_nothing_loads_while_local_ai_is_off() {
 
 #[test]
 fn optional_makers_follow_the_defaults_and_are_never_preselected() {
+    let expected_optional = ls::local_models()
+        .iter()
+        .filter(|m| m.is_chat() && m.optional)
+        .count();
+    assert!(expected_optional > 0);
     for m in [
         machine(Vec::new(), 8_192),
         machine(vec![gpu("RTX 4090", 24_576)], 65_536),
         apple(16_384),
     ] {
         let (_, selected, picker) = page(&m);
-        assert_eq!(picker.models.iter().filter(|r| r.optional).count(), 11);
+        assert_eq!(
+            picker.models.iter().filter(|r| r.optional).count(),
+            expected_optional
+        );
         assert!(!picker.models.iter().any(|r| r.optional && r.preselected));
         assert!(!ls::model_by_id(&selected).is_some_and(|x| x.optional));
         // Within a bucket, no optional row sits above a default one.
