@@ -1372,6 +1372,9 @@ mod tests {
         use super::super::*;
         use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
 
+        const CASCADE: &str = "nvidia-nemotron-labs-cascade-3-30b";
+        const CASCADE_A3B: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b";
+
         fn local(id: &str, code: Option<u8>, tools: Option<bool>) -> (String, ModelRecord) {
             let mut meta = ModelMeta::bare(id);
             meta.tool_calling = tools;
@@ -1441,16 +1444,16 @@ mod tests {
         fn dynamic_on_picks_the_best_capable_local_model() {
             let r = reg(vec![
                 local("devstral-small2", Some(70), Some(true)),
-                local("qwen3-coder-30b", Some(88), Some(true)),
-                local("qwen3-coder-30b-a3b", Some(95), Some(false)),
+                local(CASCADE, Some(88), Some(true)),
+                local(CASCADE_A3B, Some(95), Some(false)),
                 local("muse-glimmer-30b", Some(95), Some(true)),
             ]);
             let p = worker_model(&cfg("ac1"), &ask(true, false), &r, &BTreeMap::new());
-            assert_eq!(p.model, "qwen3-coder-30b");
+            assert_eq!(p.model, CASCADE);
             assert_eq!(p.rule, "worker:capable_local");
             // A capable model already loaded wins a tie, so nothing swaps in.
             let r = reg(vec![
-                local("qwen3-coder-30b", Some(88), Some(true)),
+                local(CASCADE, Some(88), Some(true)),
                 local("devstral-small2-24b", Some(88), Some(true)),
             ]);
             let mut warm = ask(true, false);
@@ -1492,7 +1495,7 @@ mod tests {
         #[test]
         fn dynamic_off_keeps_the_parent_and_honors_worker_model() {
             let dir = cfg("ac2");
-            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local(CASCADE, Some(88), Some(true))]);
             let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
             nyx_core::app_json::patch(
@@ -1512,12 +1515,12 @@ mod tests {
             let r = reg(vec![
                 local("devstral-small2", Some(40), Some(true)),
                 local("devstral", None, Some(true)),
-                local("qwen3-coder-30b-a3b", Some(90), Some(false)),
+                local(CASCADE_A3B, Some(90), Some(false)),
                 local("muse-glimmer-30b", Some(90), Some(true)),
             ]);
             let p = worker_model(&cfg("ac3"), &ask(true, false), &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
-            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local(CASCADE, Some(88), Some(true))]);
             let mut paused = ask(true, false);
             paused.device_ready = false;
             let p = worker_model(&cfg("ac3b"), &paused, &r, &BTreeMap::new());
@@ -1535,10 +1538,10 @@ mod tests {
             let dir = cfg("unrunnable");
             nyx_core::app_json::patch(
                 &dir,
-                &[(WORKER_MODEL_KEY, serde_json::json!("qwen3-coder-30b"))],
+                &[(WORKER_MODEL_KEY, serde_json::json!(CASCADE))],
             )
             .unwrap();
-            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local(CASCADE, Some(88), Some(true))]);
             let mut paused = ask(false, false);
             paused.device_ready = false;
             let p = worker_model(&dir, &paused, &r, &BTreeMap::new());
@@ -1546,7 +1549,7 @@ mod tests {
             let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
             assert_eq!(
                 (p.model.as_str(), p.rule),
-                ("qwen3-coder-30b", "worker:setting")
+                (CASCADE, "worker:setting")
             );
             // A catalog model that isn't downloaded has no live row, so it's skipped.
             nyx_core::app_json::patch(
@@ -1572,11 +1575,11 @@ mod tests {
                 ],
             )
             .unwrap();
-            let r = reg(vec![local("qwen3-coder-30b", Some(88), Some(true))]);
+            let r = reg(vec![local(CASCADE, Some(88), Some(true))]);
             let mut a = ask(true, true);
             a.explore = true;
             let p = worker_model(&dir, &a, &r, &BTreeMap::new());
-            assert_eq!(p.model, "qwen3-coder-30b");
+            assert_eq!(p.model, CASCADE);
             assert!(crate::route::local::is_local_model(&r, &p.model));
             let p = worker_model(&dir, &ask(true, false), &r, &BTreeMap::new());
             assert_eq!(p.model, "grok-4-fast");
@@ -1636,7 +1639,7 @@ mod tests {
             .unwrap();
             let r = reg(vec![
                 online("grok-4-fast"),
-                local("qwen3-coder-30b", Some(88), Some(true)),
+                local(CASCADE, Some(88), Some(true)),
             ]);
             let mut strong = ask(true, false);
             strong.rung = Some(Rung::Lead);
@@ -1655,12 +1658,12 @@ mod tests {
             small.device_ready = true;
             let r = reg(vec![
                 online("grok-4-fast"),
-                local("qwen3-coder-30b", Some(88), Some(true)),
+                local(CASCADE, Some(88), Some(true)),
             ]);
             let p = worker_model(&cfg("cheap-local-b"), &small, &r, &BTreeMap::new());
             assert_eq!(
                 (p.model.as_str(), p.rule),
-                ("qwen3-coder-30b", "worker:capable_local")
+                (CASCADE, "worker:capable_local")
             );
         }
 
