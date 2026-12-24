@@ -1,0 +1,1 @@
+- Format `ErrorReports` timestamps in the user's local timezone with short zone label instead of hardcoded Central Time, require `ConfirmRow` confirmation before `Clear`, guard `open(id)` against out-of-order responses with `aria-current="true"` on the active row, and disable `Copy Markdown` and `Export zip` when the list is empty.
