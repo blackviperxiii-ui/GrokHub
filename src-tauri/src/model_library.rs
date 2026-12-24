@@ -1626,7 +1626,7 @@ mod tests {
     fn a_device_reply_offers_one_better_model_per_task_and_reads_this_pc_only_when_needed() {
         // Qwen3 Coder 30B codes at 90, ahead of Qwen 3.6 at 85, and this
         // 12 GB GPU still has room for it.
-        const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
+        const CODER: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
         let dir = config("offer");
         let read = std::cell::Cell::new(0);
         let pc_rows = || {

@@ -978,10 +978,10 @@ Push with `git push origin <branch>` on its own.",
             system_text(&wire)
         };
 
-        // AC-1 + AC-4: Local only, on-device step, Qwen3-Coder 30B-A3B.
+        // AC-1 + AC-4: Local only, on-device step, NVIDIA Nemotron-Labs Cascade-3 30B-A3B.
         let local = {
             let _on_device = crate::route::live::StepOnDeviceForTests::set(true);
-            build("qwen3-coder-30b-a3b-q4_k_m")
+            build("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m")
         };
         assert!(local.contains("## Tool Examples"), "{local}");
         assert!(local.contains(SLIM_SKILLS_MARKER));

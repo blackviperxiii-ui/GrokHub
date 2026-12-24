@@ -325,11 +325,10 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
     // Curated non-Gemma pairs: Simple same-vocab drafters, Qwen4 MTP, and
-    // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
-    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row,
-    // and again when Ministral 3 8B Reasoning joined the curated set.
-    assert_eq!(others.len(), 9, "{others:?}");
-    assert_eq!(simple.len(), 6, "{others:?}");
+    // Muse Glimmer 1.5 DFlash and Lightning MTP. Cascade replaces the
+    // old Qwen3-Coder slot but has no compatible draft heads.
+    assert_eq!(others.len(), 8, "{others:?}");
+    assert_eq!(simple.len(), 5, "{others:?}");
     assert!(
         others
             .iter()
@@ -794,6 +793,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen4-35b-a3b-mtp"),
     ),
     (
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
+        "nemotron-cascade3",
+        Err("no draft model shares its vocabulary"),
+    ),
+    (
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
@@ -802,11 +806,6 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
         "nemotron3.5",
         Ok("nvidia-nemotron3.5-lightning-30b-a3b-mtp"),
-    ),
-    (
-        "qwen3-coder-30b-a3b-q4_k_m",
-        "qwen3",
-        Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
@@ -881,15 +880,15 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
         })
         .collect();
     assert_eq!(seen, AUDIT);
-    assert_eq!(pairs().len(), 12);
+    assert_eq!(pairs().len(), 11);
 }
 
 #[test]
 fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason() {
     let m = |id| local_setup::model_by_id(id).unwrap();
-    let coder = m("qwen3-coder-30b-a3b-q4_k_m");
+    let coder = m("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m");
     let qwen3_06 = m("qwen3-0.6b-heretic-drafter-q4_k_m");
-    assert_eq!(compatible(coder, qwen3_06), Ok(()));
+    assert_eq!(compatible(coder, qwen3_06), Err(Mismatch::OtherVocab));
     assert_eq!(Mismatch::OtherVocab.reason(), "it uses another vocabulary");
     assert_eq!(
         compatible(coder, m("gemma-4-e2b-it-abliterated-mtp")),

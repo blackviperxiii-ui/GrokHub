@@ -439,7 +439,7 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "qwen3-coder-30b-a3b-q4_k_m"
+key = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
 search = 55
 source = "https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md"
 verified = "2026-12-17"

@@ -49,7 +49,7 @@ const CHAT_MODELS: [&str; 3] = [
     "gemma-4-26b-a4b-it-abliterated-q4_k",
 ];
 const CODE_MODELS: [&str; 3] = [
-    "qwen3-coder-30b-a3b-q4_k_m",
+    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
     "devstral-small2-24b-q4_k_m",
     "qwen2.5-coder-7b-instruct-q4_k_m",
 ];

@@ -852,6 +852,14 @@ pub fn is_official_build(m: &LocalModel) -> bool {
         return false;
     }
     let owner = m.repo.split('/').next().unwrap_or("");
+    // This pinned community quant uses clean publisher weights, rather than a
+    // modified/abliterated checkpoint. Do not classify the uploader wholesale.
+    if m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+        && m.repo == "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+        && m.sha256 == "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a"
+    {
+        return true;
+    }
     OFFICIAL_PUBLISHERS
         .iter()
         .any(|p| p.eq_ignore_ascii_case(owner))
@@ -1248,7 +1256,7 @@ mod tests {
         ));
         for id in [
             "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1282,7 +1290,7 @@ mod tests {
         ];
         const OFFICIAL: &[&str] = &[
             "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1423,7 +1431,7 @@ mod tests {
             "qwen4-35b-a3b-mtp",
             "muse-glimmer-1.5-30b-q4_k",
             "muse-glimmer-1.5-30b-dflash",
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1442,8 +1450,8 @@ mod tests {
                 assert!(m.abliterated.is_none(), "{}", m.id);
                 let want = match m.id {
                     "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
-                    "qwen3-coder-30b-a3b-q4_k_m"
-                    | "qwen4-35b-a3b-mtp"
+                    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" => "bartowski",
+                    "qwen4-35b-a3b-mtp"
                     | "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
                     | "nvidia-nemotron3.5-lightning-30b-a3b-mtp" => "ggml-org",
                     "qwen2.5-coder-7b-instruct-q4_k_m" => "Qwen",
@@ -1578,7 +1586,7 @@ mod tests {
         assert!(model_by_id("allenai-olmo3-7b-instruct-heretic-q4_k_s").is_none());
         assert!(model_by_id("hf-smollm3-3b-heretic-q4_k_m").is_none());
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| {
+            model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").map(|m| {
                 (
                     m.tier,
                     m.optional,
@@ -1590,7 +1598,7 @@ mod tests {
             Some((
                 "T4",
                 true,
-                "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
+                "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a",
                 UseCase::Coding,
                 true,
             ))
@@ -1625,7 +1633,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| m.ctx_default),
+            model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").map(|m| m.ctx_default),
             Some(32_768)
         );
         // AC-3: Muse 1.5 (official Meta GGUF) and Hermes stay in the catalog.
@@ -2009,7 +2017,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 21);
+        assert_eq!(v_base, 22);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -2313,9 +2321,9 @@ place = "disk"
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
             "qwen4-35b-a3b-uncensored-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
             "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
-            "qwen3-coder-30b-a3b-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",
             "devstral-small2-24b-q4_k_m",

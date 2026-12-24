@@ -2467,7 +2467,7 @@ describe("Chat", () => {
   });
 
   describe("model badge on the page", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     /** What the page shows: replies and badges, in document order. */
@@ -2495,13 +2495,13 @@ describe("Chat", () => {
     const FIVE = [QWEN, QWEN, GROK, GROK, QWEN];
     const FIVE_ON_PAGE = [
       "reply:Reply 1.",
-      "badge:Qwen3-Coder 30B-A3B",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 2.",
       "reply:Reply 3.",
       "badge:Grok 4.7",
       "reply:Reply 4.",
       "reply:Reply 5.",
-      "badge:Qwen3-Coder 30B-A3B",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
     ];
 
     it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
@@ -2527,12 +2527,12 @@ describe("Chat", () => {
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
-      expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
+      expect(onPage()).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B", "reply:Reply 2."]);
       await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
       await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
-      expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
+      expect(onPage()).toEqual(["reply:Reply 3.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
   });
 });
@@ -2633,7 +2633,7 @@ describe("applyEvent", () => {
   });
 
   describe("model badge: the first reply, then only a change of model", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
@@ -2660,7 +2660,7 @@ describe("applyEvent", () => {
       for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
         "reply:Reply 3.",
       ]);
@@ -2673,13 +2673,13 @@ describe("applyEvent", () => {
       });
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
         "reply:Reply 3.",
         "badge:Grok 4.7",
         "reply:Reply 4.",
         "reply:Reply 5.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
@@ -2699,7 +2699,7 @@ describe("applyEvent", () => {
       for (const n of [1, 2]) before = reply(before, n, QWEN);
       const fresh = reply([], 1, QWEN);
       expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
-      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B"]);
+      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
 
     it("a hidden repeat takes its under-bar marker and warning with it", () => {

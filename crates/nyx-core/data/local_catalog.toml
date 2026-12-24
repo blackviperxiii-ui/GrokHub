@@ -80,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 21
+version = 22
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -121,6 +121,47 @@ min_llama_build = 12_969
 min_budget = { gpu = 8_192, unified = 38_912, cpu = 38_912 }
 tok_s = { gpu = 45, unified = 30, cpu = 15 }
 drafter = "qwen4-35b-a3b-mtp"
+
+[[model]]
+# Bartowski imatrix quant of NVIDIA's clean, non-abliterated publisher weights.
+id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+name = "NVIDIA Nemotron-Labs Cascade-3 30B-A3B"
+vocab = "nemotron-cascade3"
+repo = "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+revision = "c7f1d2f6a84bee199e8f31f2d7ae92b308beb1f5"
+uploader = "bartowski"
+evidence = "published"
+file = "Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf"
+sha256 = "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a"
+download_mb = 23581
+quant = "Q4_K_M"
+license = "OpenMDW-1.1"
+license_url = "https://openmdw.ai/license/1-1/"
+kind = "chat"
+use_case = "coding"
+optional = true
+badges = ["tools", "moe", "reasoning"]
+skills = { quality = 80, chat = 58, code = 90, reason = 80, write = 52, long = 80, adult = 40 }
+tier = "T4"
+route = "local:small"
+ctx_default = 32768
+params_b = 30
+active_b = 3
+ctx_max = 1_048_576
+run_mb = 25117 # 23581 weights + conservative 1536 MiB KV/state and compute reserve; not measured
+needs_avx2 = true
+min_llama_build = 13_560
+min_budget = { gpu = 8192, unified = 26624, cpu = 26624 }
+tok_s = { gpu = 42, unified = 28, cpu = 15 }
+gaming_safe = false
+estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
+best_for = ["code", "hard_code", "agentic", "tools", "reasoning"]
+avoid_for = ["vision", "chat_quick", "adult"]
+speed_tier = "standard"
+cost_efficiency = 50
+tool_reliability = 85
+why = "Clean local coding specialist with switchable reasoning and tool use."
+uncensored = false
 
 # Qwen4-35B-A3B (Apache-2.0 multimodal MoE: 35B total, 3B active, 1M context).
 # It needs llama.cpp b12969 or newer (`qwen4_moe`), so every row below is
@@ -219,48 +260,6 @@ tool_reliability = 85
 why = "Stock hybrid Mamba-MoE reasoner for hard offline and tool work."
 uncensored = false
 drafter = "nvidia-nemotron3.5-lightning-30b-a3b-mtp"
-
-[[model]]
-# Official ggml-org quant of Qwen's Qwen3-Coder-30B-A3B-Instruct. Publisher
-# stock, not abliterated, so refusal routing never treats it as uncensored.
-id = "qwen3-coder-30b-a3b-q4_k_m"
-name = "Qwen3-Coder 30B-A3B"
-vocab = "qwen3"
-repo = "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF"
-revision = "ef85c7f175f00be8af4e1de0c14e59ce7e5d0db3"
-uploader = "ggml-org"
-evidence = "published"
-file = "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
-sha256 = "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335"
-download_mb = 17155
-quant = "Q4_K_M"
-license = "Apache-2.0"
-license_url = "https://www.apache.org/licenses/LICENSE-2.0"
-kind = "chat"
-use_case = "coding"
-optional = true
-badges = ["tools", "moe"]
-skills = { quality = 80, chat = 58, code = 90, reason = 74, write = 52, long = 70, adult = 40 }
-tier = "T4"
-route = "local:small"
-ctx_default = 32768
-params_b = 30.5
-active_b = 3.3
-ctx_max = 262_144
-run_mb = 19155   # 17155 weights + 1400 KV (same ~43 KiB/tok budget as at 16384, doubled for 32768) + 600
-needs_avx2 = true
-drafter = "qwen3-0.6b-heretic-drafter-q4_k_m"
-min_budget = { gpu = 8192, unified = 19456, cpu = 19456 }
-tok_s = { gpu = 48, unified = 32, cpu = 18 }
-tok_s_tier = { T4 = 208 }
-gaming_safe = false
-estimate = ["params_b", "active_b", "ctx_max", "tok_s_tier"]
-best_for = ["code", "tools"]
-avoid_for = ["chat_quick", "vision", "adult"]
-speed_tier = "standard"
-cost_efficiency = 50
-tool_reliability = 90
-why = "Official local coding specialist when tools and edits matter."
 
 [[model]]
 id = "gemma-4-26b-a4b-it-abliterated-q4_k"
@@ -968,7 +967,7 @@ quant = "Q4_K_M"
 license = "Apache-2.0"
 kind = "drafter"
 use_case = "coding"
-pairs_with = "qwen3-coder-30b-a3b-q4_k_m"
+pairs_with = "hermes-4.3-36b-heretic-i1-iq4_xs"
 abliterated = { by = "bruhmoment4242", method = "heretic" }
 badges = []
 tier = "T1"
