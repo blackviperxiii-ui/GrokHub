@@ -1247,6 +1247,7 @@ mod tests {
             model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap()
         ));
         for id in [
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "qwen3-coder-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
@@ -1269,7 +1270,6 @@ mod tests {
             "nous-hermes4-14b-abliterated-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "qwen4-35b-a3b-uncensored-q4_k_m",
         ];
         const DEDICATED: &[&str] = &[
@@ -1278,10 +1278,10 @@ mod tests {
             "nous-hermes4-14b-abliterated-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "qwen4-35b-a3b-uncensored-q4_k_m",
         ];
         const OFFICIAL: &[&str] = &[
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "qwen3-coder-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
@@ -1402,7 +1402,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 33, "catalog parsed");
+        assert_eq!(all.len(), 34, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1418,6 +1418,8 @@ mod tests {
         // Meta Muse Glimmer 1.5, official coding rows, official Ministral
         // 3 8B and 14B Reasoning).
         const OFFICIAL_STOCK: &[&str] = &[
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+            "nvidia-nemotron3.5-lightning-30b-a3b-mtp",
             "qwen4-35b-a3b-mtp",
             "muse-glimmer-1.5-30b-q4_k",
             "muse-glimmer-1.5-30b-dflash",
@@ -1440,7 +1442,10 @@ mod tests {
                 assert!(m.abliterated.is_none(), "{}", m.id);
                 let want = match m.id {
                     "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
-                    "qwen3-coder-30b-a3b-q4_k_m" | "qwen4-35b-a3b-mtp" => "ggml-org",
+                    "qwen3-coder-30b-a3b-q4_k_m"
+                    | "qwen4-35b-a3b-mtp"
+                    | "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
+                    | "nvidia-nemotron3.5-lightning-30b-a3b-mtp" => "ggml-org",
                     "qwen2.5-coder-7b-instruct-q4_k_m" => "Qwen",
                     "devstral-small2-24b-q4_k_m" => "unsloth",
                     "mistral-ministral3-14b-reasoning-q4_k_m"
@@ -2004,7 +2009,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 20);
+        assert_eq!(v_base, 21);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -2078,7 +2083,6 @@ bytes = 3221225472
     #[test]
     fn new_rows_must_use_trusted_uploaders() {
         const GRANDFATHERED: &[&str] = &[
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
@@ -2272,12 +2276,45 @@ place = "disk"
     }
 
     #[test]
+    fn lightning_stock_and_its_heads_use_verified_pinned_artifacts() {
+        let target = model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+        let draft = model_by_id(target.drafter.unwrap()).unwrap();
+        let base = "https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF/resolve/75d8aba6a80eb9481ae3802f39ed8abb06d6e2e0/";
+        assert_eq!(
+            crate::model_download::download_url(target),
+            format!("{base}{}", target.file)
+        );
+        assert_eq!(
+            crate::model_download::download_url(draft),
+            format!("{base}{}", draft.file)
+        );
+        assert_eq!(
+            target.sha256,
+            "b09a3de2c7459c63590e23f4ddc52670d12dc7c28fd834e71cb6c917423b133b"
+        );
+        assert_eq!(
+            draft.sha256,
+            "04a4dd5c6fe79d12683be47faf186885fa1bc6930ce3eed0585d3038c1cad0f1"
+        );
+        assert_eq!((target.download_mb, draft.download_mb), (18_023, 1_103));
+        assert_eq!(
+            (target.min_llama_build, draft.min_llama_build),
+            (Some(13_560), Some(13_560))
+        );
+        assert_eq!(draft.pairs_with, Some(target.id));
+        assert_eq!(draft.kind, ModelKind::Drafter);
+        assert_eq!(target.profile.ctx_max, Some(262_144));
+        assert!(!target.uncensored);
+        assert!(is_official_build(target));
+    }
+
+    #[test]
     fn curated_chat_and_big_ids_match_the_keep_list() {
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
             "qwen4-35b-a3b-uncensored-q4_k_m",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "qwen3-coder-30b-a3b-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",
