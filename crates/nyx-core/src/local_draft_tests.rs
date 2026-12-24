@@ -325,11 +325,10 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
     // Curated non-Gemma pairs: Simple same-vocab drafters, Qwen4 MTP, and
-    // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
-    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row,
-    // and again when Ministral 3 8B Reasoning joined the curated set.
-    assert_eq!(others.len(), 9, "{others:?}");
-    assert_eq!(simple.len(), 6, "{others:?}");
+    // Muse Glimmer 1.5 DFlash and Lightning MTP. Cascade replaces the
+    // old Qwen3-Coder slot but has no compatible draft heads.
+    assert_eq!(others.len(), 8, "{others:?}");
+    assert_eq!(simple.len(), 5, "{others:?}");
     assert!(
         others
             .iter()

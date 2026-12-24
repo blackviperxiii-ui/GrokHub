@@ -459,7 +459,8 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
                 matches!(
                     owner,
                     "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
-                ),
+                ) || (owner == "bartowski"
+                    && m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"),
                 "{}",
                 m.id
             );
