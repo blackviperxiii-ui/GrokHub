@@ -361,6 +361,47 @@ mod tests {
     }
 
     #[test]
+    fn new_cloud_profiles_fill_paid_routing_without_overriding_listed_prices() {
+        for (id, in_price, out_price, cached, modes, thinking_off, best_for) in [
+            (
+                "openrouter/deepseek/deepseek-v4.1-flash-1214",
+                200,
+                1_000,
+                180,
+                vec!["text", "image"],
+                true,
+                "bulk",
+            ),
+            (
+                "openrouter/minimax/minimax-m4",
+                8_000,
+                31_000,
+                500,
+                vec!["text", "image", "video"],
+                false,
+                "hard_code",
+            ),
+        ] {
+            let mut meta = ModelMeta::bare(id);
+            fill(&mut meta, &[SourceKind::OpenAiCompatible]);
+            assert_eq!(meta.card.route, Some(Route::OpenRouterPaid));
+            assert_eq!(meta.prices.prompt, Some(in_price));
+            assert_eq!(meta.prices.completion, Some(out_price));
+            assert_eq!(meta.prices.cached, Some(cached));
+            assert_eq!(meta.input_modalities.as_ref().unwrap(), &modes);
+            assert_eq!(meta.context_length, Some(1_048_576));
+            assert_eq!(meta.max_output, Some(943_718));
+            assert_eq!(meta.tool_calling, Some(true));
+            assert_eq!(meta.reasoning, Some(true));
+            assert!(meta.card.best_for.iter().any(|task| task == best_for));
+            assert_eq!(builtin::get(id).unwrap().thinking_off, Some(thinking_off));
+            meta.prices.prompt = Some(123);
+            fill(&mut meta, &[SourceKind::OpenAiCompatible]);
+            assert_eq!(meta.prices.prompt, Some(123), "live listing wins");
+        }
+    }
+
+    #[test]
     fn fill_never_overwrites_what_a_listing_said() {
         let mut meta = ModelMeta {
             id: "openrouter/anthropic/claude-sonnet-5.5".into(),

@@ -1911,3 +1911,67 @@ source = "openrouter.ai/api/v1/models"
 verified = "2026-12-24"
 estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
+
+[[model]]
+key = "deepseek/deepseek-v4.1-flash-1214"
+name = "DeepSeek: DeepSeek V4.1 Flash 1214"
+provider = "openrouter"
+tier = "paid"
+intelligence = 40
+roles = ["bulk", "cheap_code", "long_context"]
+caps = { chat = 77, code = 85, tools = 82, reasoning = 78, long_context = 100, vision = 75 }
+best_for = ["code", "agentic", "tools", "chat", "bulk"]
+avoid_for = ["hardest"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 82
+why = "Low-cost coding and tool-use stand-in with a large context window."
+prompt = 200
+cached = 180
+completion = 1_000
+context = 1_048_576
+max_output = 943_718
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+efforts = ["max", "high", "low", "none"]
+default_effort = "high"
+thinking_off = true
+moderated = false
+source = "openrouter.ai/api/v1/models (including Artificial Analysis Intelligence Index)"
+verified = "2026-12-24"
+estimate = ["roles", "caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+
+[[model]]
+key = "minimax/minimax-m4"
+name = "MiniMax: MiniMax M4"
+provider = "openrouter"
+tier = "frontier"
+intelligence = 43
+roles = ["escalation", "never_default", "agentic"]
+caps = { chat = 82, code = 86, tools = 85, reasoning = 87, long_context = 96, vision = 87 }
+best_for = ["agentic", "hard_code", "reasoning", "vision", "long_context"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 85
+why = "Multimodal reasoning escalation for complex, long-running agentic work."
+prompt = 8_000
+cached = 500
+completion = 31_000
+context = 1_048_576
+max_output = 943_718
+input = ["text", "image", "video"]
+output = ["text"]
+tools = true
+structured = true
+reasoning = true
+efforts = ["max", "xhigh", "high", "medium", "low"]
+default_effort = "max"
+thinking_off = false
+moderated = false
+source = "openrouter.ai/api/v1/models (including Artificial Analysis Intelligence Index)"
+verified = "2026-12-24"
+estimate = ["roles", "caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
