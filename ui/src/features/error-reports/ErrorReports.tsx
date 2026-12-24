@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   clearErrorReports,
   exportErrorReports,
@@ -7,7 +7,7 @@ import {
   type ErrorReport,
   type ErrorReportsPage,
 } from "../../api";
-import { StatusLine, useNote } from "../../ui";
+import { ConfirmRow, StatusLine, useNote } from "../../ui";
 import { copyText } from "../clipboard/copyText";
 
 export const ERROR_REPORTS_NOTE =
@@ -57,12 +57,15 @@ function categoryLabel(category: ErrorReport["category"]): string {
   }
 }
 
-function whenCt(ms: number): string {
+function whenLocal(ms: number): string {
   try {
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Chicago",
-      dateStyle: "medium",
-      timeStyle: "short",
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
     }).format(new Date(ms));
   } catch {
     return String(ms);
@@ -73,9 +76,20 @@ function whenCt(ms: number): string {
 export function ErrorReports() {
   const [page, setPage] = useState<ErrorReportsPage | null>(null);
   const [selected, setSelected] = useState<ErrorReport | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const openSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const { note, ok, fail, clear } = useNote();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -98,10 +112,15 @@ export function ErrorReports() {
   }, [attempt, fail]);
 
   async function open(id: string) {
+    const seq = ++openSeqRef.current;
+    setSelectedId(id);
     try {
-      setSelected(await getErrorReport(id));
+      const got = await getErrorReport(id);
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
+      setSelected(got);
       ok(null);
     } catch (err) {
+      if (!mountedRef.current || openSeqRef.current !== seq) return;
       fail(err);
     }
   }
@@ -136,9 +155,13 @@ export function ErrorReports() {
     setBusy(true);
     try {
       setPage(await clearErrorReports());
+      openSeqRef.current += 1;
+      setSelectedId(null);
       setSelected(null);
+      setConfirmClear(false);
       ok("Cleared local reports");
     } catch (err) {
+      setConfirmClear(false);
       fail(err);
     } finally {
       setBusy(false);
@@ -180,33 +203,54 @@ export function ErrorReports() {
     );
   }
 
+  const empty = page.reports.length === 0;
+
   return (
     <div className="error-reports" aria-label="Error reports">
       <p className="note">{page.note || ERROR_REPORTS_NOTE}</p>
       <div className="card-buttons">
-        <button type="button" disabled={busy} onClick={() => void exportZip(false)}>
+        <button type="button" disabled={busy || empty} onClick={() => void exportZip(false)}>
           Copy Markdown
         </button>
-        <button type="button" disabled={busy} onClick={() => void exportZip(true)}>
+        <button type="button" disabled={busy || empty} onClick={() => void exportZip(true)}>
           Export zip
         </button>
-        <button type="button" disabled={busy || page.reports.length === 0} onClick={() => void clearAll()}>
+        <button
+          type="button"
+          disabled={busy || empty || confirmClear}
+          onClick={() => setConfirmClear(true)}
+        >
           Clear
         </button>
       </div>
+      {confirmClear && (
+        <ConfirmRow
+          question="Clear all local error reports?"
+          detail="This cannot be undone."
+          action="Clear reports"
+          busy={busy}
+          onConfirm={() => void clearAll()}
+          onCancel={() => setConfirmClear(false)}
+        />
+      )}
       <StatusLine note={note} className="note" />
-      {page.reports.length === 0 ? (
+      {empty ? (
         <p className="note">No error reports yet.</p>
       ) : (
         <ul className="rows" aria-label="Error report list">
           {page.reports.map((row) => (
             <li key={row.id}>
-              <button type="button" className="error-report-row" onClick={() => void open(row.id)}>
+              <button
+                type="button"
+                className="error-report-row"
+                aria-current={selectedId === row.id ? "true" : undefined}
+                onClick={() => void open(row.id)}
+              >
                 <span>
                   {categoryLabel(row.category)} · {outcomeLabel(row.outcome)}
                   {row.count > 1 ? ` · ×${row.count}` : ""}
                 </span>
-                <span className="note">{whenCt(row.occurredAtMs)} CT</span>
+                <span className="note">{whenLocal(row.occurredAtMs)}</span>
                 <span className="note">{row.message}</span>
               </button>
             </li>
@@ -220,7 +264,7 @@ export function ErrorReports() {
           </h3>
           <dl>
             <dt>When</dt>
-            <dd>{whenCt(selected.occurredAtMs)} CT</dd>
+            <dd>{whenLocal(selected.occurredAtMs)}</dd>
             <dt>App</dt>
             <dd>
               {selected.appVersion} ({selected.commit})
@@ -259,7 +303,14 @@ export function ErrorReports() {
             >
               Copy JSON
             </button>
-            <button type="button" onClick={() => setSelected(null)}>
+            <button
+              type="button"
+              onClick={() => {
+                openSeqRef.current += 1;
+                setSelectedId(null);
+                setSelected(null);
+              }}
+            >
               Close
             </button>
           </div>
