@@ -2313,8 +2313,8 @@ place = "disk"
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
             "qwen4-35b-a3b-uncensored-q4_k_m",
-            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "qwen3-coder-30b-a3b-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",

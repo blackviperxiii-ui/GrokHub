@@ -330,8 +330,19 @@ fn lightning_stock_replaces_the_retired_heretic_only_after_verified_download() {
             OLD_BODY,
         )
     };
+    // Small, valid GGUF header so the real download scanner and hash
+    // verification both run; no fabricated model weights or live service.
+    let mut body = b"GGUF".to_vec();
+    body.extend(3u32.to_le_bytes());
+    body.extend(0u64.to_le_bytes());
+    body.extend(1u64.to_le_bytes());
+    body.extend(20u64.to_le_bytes());
+    body.extend(b"general.architecture");
+    body.extend(8u32.to_le_bytes());
+    body.extend(14u64.to_le_bytes());
+    body.extend(b"nemotron_h_moe");
     let new = LocalModel {
-        sha256: leak(sha256_hex(NEW_BODY)),
+        sha256: leak(sha256_hex(&body)),
         download_mb: 1,
         ..*live
     };
@@ -354,10 +365,10 @@ fn lightning_stock_replaces_the_retired_heretic_only_after_verified_download() {
     assert_eq!(md::installed(&dir).unwrap().id, old.id);
     assert!(!dir.join(new.file).exists());
     assert_eq!(pending(&cfg).len(), 1);
-    env.serve(new.file, NEW_BODY);
+    env.serve(new.file, &body);
     assert!(!run(&cfg, &dirs(&cfg), &env, 2_000).is_empty());
     assert!(!dir.join(old.file).exists());
-    assert_eq!(fs::read(dir.join(new.file)).unwrap(), NEW_BODY);
+    assert_eq!(fs::read(dir.join(new.file)).unwrap(), body);
     assert_eq!(md::installed(&dir).unwrap().id, new.id);
     assert!(pending(&cfg).is_empty());
     let _ = fs::remove_dir_all(&cfg);
