@@ -55,13 +55,13 @@ fn row(id: &str, name: &str, file: &str, quant: &str, body: &[u8]) -> LocalModel
         parts: &[],
         skills: Default::default(),
         profile: Default::default(),
-            best_for: &[],
-            avoid_for: &[],
-            speed_tier: None,
-            cost_efficiency: None,
-            tool_reliability: None,
-            why: None,
-            uncensored: false,
+        best_for: &[],
+        avoid_for: &[],
+        speed_tier: None,
+        cost_efficiency: None,
+        tool_reliability: None,
+        why: None,
+        uncensored: false,
         template_file: None,
         template_sha256: None,
         evidence: Default::default(),
@@ -654,4 +654,56 @@ fn multi_hop_chain_written_unflattened_and_dropped_successor_do_not_strand() {
     assert!(!dir2.join("old.bin").exists());
     assert_eq!(pending(&cfg2), Vec::new());
     let _ = fs::remove_dir_all(&cfg2);
+}
+
+#[test]
+fn cascade_replacement_keeps_qwen_until_download_is_verified() {
+    let cfg = tmp("cascade-upgrade");
+    let dir = cfg.join("models");
+    fs::create_dir_all(&dir).unwrap();
+    let mut old = row(
+        "qwen3-coder-30b-a3b-q4_k_m",
+        "Qwen",
+        "old.bin",
+        "Q4_K_M",
+        OLD_BODY,
+    );
+    old.repo = "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF";
+    let live =
+        crate::local_setup::model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").unwrap();
+    let mut body = b"GGUF".to_vec();
+    body.extend(3u32.to_le_bytes());
+    body.extend(0u64.to_le_bytes());
+    body.extend(1u64.to_le_bytes());
+    body.extend(20u64.to_le_bytes());
+    body.extend(b"general.architecture");
+    body.extend(8u32.to_le_bytes());
+    body.extend(14u64.to_le_bytes());
+    body.extend(b"nemotron_h_moe");
+    let new = LocalModel {
+        sha256: leak(sha256_hex(&body)),
+        download_mb: 1,
+        ..*live
+    };
+    fs::write(dir.join(old.file), OLD_BODY).unwrap();
+    md::activate(&dir, &old).unwrap();
+    let retired = retire(&[old], &[new]);
+    assert_eq!(retired[0].replaced_by.as_deref(), Some(new.id));
+    record(&cfg, retired);
+    let mut env = Fake::new(&[new]);
+    env.serve(new.file, b"wrong model bytes");
+    env.engine_build = Some(13_559);
+    run(&cfg, &dirs(&cfg), &env, 500);
+    assert!(env.opened().is_empty());
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    env.engine_build = Some(13_560);
+    run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    assert!(!pending(&cfg).is_empty());
+    env.serve(new.file, &body);
+    run(&cfg, &dirs(&cfg), &env, 2_000);
+    assert_eq!(fs::read(dir.join(new.file)).unwrap(), body);
+    assert!(!dir.join(old.file).exists());
+    assert!(pending(&cfg).is_empty());
+    let _ = fs::remove_dir_all(&cfg);
 }

@@ -1553,7 +1553,7 @@ mod tests {
                 &dir,
                 &[(
                     WORKER_MODEL_KEY,
-                    serde_json::json!("qwen3-coder-30b-a3b-q4_k_m"),
+                    serde_json::json!("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"),
                 )],
             )
             .unwrap();

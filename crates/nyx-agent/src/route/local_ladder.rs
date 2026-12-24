@@ -222,7 +222,7 @@ mod tests {
     const CHAT_LIGHT: &str = "gemma-4-e2b-it-abliterated-q4_k";
     const CHAT_STANDARD: &str = "gemma-4-26b-a4b-it-abliterated-q4_k";
     const CODE_LIGHT: &str = "devstral-small2-24b-q4_k_m";
-    const CODE_STANDARD: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const CODE_STANDARD: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
     const CLOUD_MODEL: &str = "grok-4.7";
 
     struct FakeRt;

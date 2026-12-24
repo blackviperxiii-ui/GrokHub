@@ -1098,8 +1098,8 @@ mod tests {
         note_cloud_reply(id, "some-unlisted-model");
         assert_eq!(take_line(id).as_deref(), Some("some-unlisted-model"));
         assert_eq!(take_model(id).as_deref(), Some("some-unlisted-model"));
-        keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        keep_model(id, "qwen3-coder-30b-a3b-q4_k_m".into());
+        keep_line(id, "NVIDIA Nemotron-Labs Cascade-3 30B-A3B".into());
+        keep_model(id, "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into());
         forget_line(id);
         assert_eq!(take_line(id), None);
         assert_eq!(take_model(id), None);

@@ -1032,7 +1032,7 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
-        "qwen3-coder-30b-a3b-q4_k_m",
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "muse-glimmer-1.5-30b-q4_k",
         "devstral-small2-24b-q4_k_m",
@@ -1160,4 +1160,23 @@ fn current_backend_picker_does_not_borrow_another_engine_build() {
     let unknown = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}Unknown");
     history.insert_measured(&unknown, model, Some(13_368), 80.0, None);
     assert!(history.for_verified_engine(&unknown, 13_368).is_empty());
+}
+
+#[test]
+fn cascade_coding_row_requires_compatible_engine_and_memory() {
+    let id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
+    for (build, ram, expected_hidden) in [
+        (13_559, 65_536, true),
+        (13_560, 16_384, true),
+        (13_560, 65_536, false),
+    ] {
+        let p = Profile {
+            llama_build: Some(build),
+            ..cpu_only(ram)
+        };
+        let rows = score(&p, local_models(), &BenchCache::new());
+        let item = rows.iter().find(|r| r.model.id == id).unwrap();
+        assert_eq!(item.bucket == H, expected_hidden);
+        assert!(!item.preselected);
+    }
 }
