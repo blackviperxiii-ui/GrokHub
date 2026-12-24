@@ -1,0 +1,1 @@
+- Fire PostCompact hooks only for successful compaction and recheck model-specific long-context limits on background adoption.

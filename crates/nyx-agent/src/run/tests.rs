@@ -2400,6 +2400,290 @@ fn distinct_searches_that_all_miss_redirect_after_six_idle_steps_and_stop_after_
 }
 
 #[test]
+fn post_compact_hook_runs_only_after_success() {
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Success,
+        Failed,
+        Cancelled,
+    }
+    struct Compactor(Outcome);
+    impl ModelClient for Compactor {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            match self.0 {
+                Outcome::Success => Ok(crate::TurnOutput {
+                    text: "<summary>Earlier work.</summary>".into(),
+                    ..Default::default()
+                }),
+                Outcome::Failed => Err(ClientError::Protocol("summary failed".into())),
+                Outcome::Cancelled => Err(ClientError::Cancelled),
+            }
+        }
+    }
+    for (name, result) in [
+        ("success", Outcome::Success),
+        ("failed", Outcome::Failed),
+        ("cancelled", Outcome::Cancelled),
+    ] {
+        let dir = workspace(&format!("post-compact-{name}"));
+        let _config = crate::perm::ConfigGuard::set(dir.join("config"));
+        let session = format!("post-compact-{name}");
+        let _hook = crate::hooks::install_test_hooks(
+            &session,
+            vec![crate::hooks::TestHook {
+                event: "PostCompact".into(),
+                matcher: String::new(),
+                command: if cfg!(windows) {
+                    "Set-Content -LiteralPath post.txt -Value post".into()
+                } else {
+                    "printf post > post.txt".into()
+                },
+                timeout: std::time::Duration::from_secs(5),
+                source_dir: dir.clone(),
+            }],
+        );
+        let client = Compactor(result);
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: "test/model",
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 0,
+            usage_base: Usage::default(),
+            cancel: &CancelToken::new(),
+            steer: &SteerQueue::new(),
+            halt: &NeverHalt,
+            gate: Gate::phase_readonly(),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 1,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = vec![msg("user", "earlier work")];
+        let pass = compact::run_compact_pass(
+            &input,
+            &mut history,
+            0,
+            &[],
+            &[],
+            &mut Usage::default(),
+            &mut |_| {},
+        );
+        match result {
+            Outcome::Success => assert!(matches!(pass, compact::CompactPass::Ok { .. })),
+            Outcome::Failed => assert!(matches!(pass, compact::CompactPass::Failed)),
+            Outcome::Cancelled => assert!(matches!(pass, compact::CompactPass::Cancelled)),
+        }
+        assert_eq!(
+            dir.join("post.txt").exists(),
+            matches!(result, Outcome::Success)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn background_compaction_rechecks_model_long_context_threshold() {
+    use nyx_core::model_registry::profile::{write_profile, ModelProfile, ProbeResult};
+    use nyx_core::model_registry::{ModelMeta, Prices};
+    let dir = workspace("bg-compact-long-threshold");
+    let config = dir.join("config");
+    let _config = crate::perm::ConfigGuard::set(&config);
+    let model = "test/long-threshold";
+    let mut profile = ModelProfile::build(
+        &ModelMeta {
+            id: model.into(),
+            prices: Prices {
+                long_context_threshold: Some(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ProbeResult::default(),
+        1,
+    );
+    write_profile(&config, &mut profile).unwrap();
+    let client = Arc::new(Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::text("<summary>Background summary.</summary>"),
+            ScriptTurn::text("<summary>Second summary.</summary>"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    });
+    let session = "bg-compact-long-threshold";
+    let input = LoopIn {
+        client: &*client,
+        workspace: &dir,
+        model,
+        effort: None,
+        system: "",
+        conversation_id: session,
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        // No window/price-step trigger; only the model-specific threshold.
+        context_length: 0,
+        tasks: None,
+        depth: 1,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = vec![msg("user", "old ask"), msg("assistant", "old reply")];
+    let key = crate::prefix_guard::run_key(session, 1, None);
+    crate::compact::bg::forget(&key);
+    crate::compact::bg::start_unless_fresh(&key, &history, || crate::compact::bg::Start {
+        key: key.clone(),
+        client: client.clone(),
+        model: model.into(),
+        effort: None,
+        conversation_id: session.into(),
+        history: history.clone(),
+        modified_paths: Vec::new(),
+        tools: Vec::new(),
+    });
+    history.push(msg("user", &"recent details ".repeat(200)));
+    let ask_at = 2;
+    let mut state = TurnState::new(&input, "continue", false, None, false, ask_at);
+    let stop = compact::maybe_compact_before_step(
+        &input,
+        &mut history,
+        &config,
+        ask_at,
+        &[],
+        &mut state,
+        &mut |_| {},
+    );
+    assert!(stop.is_none());
+    assert_eq!(
+        client.seen.lock().unwrap().len(),
+        2,
+        "long-context limit still exceeded after adopting background result"
+    );
+    assert!(state.compacted_once.is_some());
+    assert!(!crate::compact::bg::has(&key));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_overflow_compaction_clears_stale_prompt_mark() {
+    struct OverflowThenSummary(AtomicUsize);
+    impl ModelClient for OverflowThenSummary {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(ClientError::Protocol(
+                    "HTTP 400: maximum context length exceeded".into(),
+                )),
+                1 => Ok(crate::TurnOutput {
+                    text: "<summary>Earlier work summarized.</summary>".into(),
+                    ..Default::default()
+                }),
+                _ => panic!("unexpected extra model call"),
+            }
+        }
+    }
+
+    let dir = workspace("overflow-prompt-mark");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let client = OverflowThenSummary(AtomicUsize::new(0));
+    let input = LoopIn {
+        client: &client,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "overflow-prompt-mark/a1",
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 10_000,
+        tasks: None,
+        depth: 1,
+        agent_id: Some("a1"),
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let ask = "continue";
+    let mut history = vec![msg("user", "earlier work"), msg("user", ask)];
+    let mut state = TurnState::new(&input, ask, false, None, false, 1);
+    let stale = Some((99_999, 1));
+    state.prompt_mark = stale;
+    state.turns_since_compact = 2;
+    let prepared = prepare::PreparedRequest {
+        req: ResponsesRequest {
+            text_format: None,
+            model: input.model.into(),
+            effort: None,
+            input: history.clone(),
+            conversation_id: input.conversation_id.into(),
+            tools: Vec::new(),
+            hosted_search: false,
+            call_timeout: None,
+        },
+        sent_len: history.len(),
+        remember: false,
+        hold_stream: false,
+        class: "chat:default",
+        hybrid_text: false,
+        _require_tool: None,
+    };
+    let outcome = stream::stream_and_decode_step(
+        &input,
+        &mut history,
+        ask,
+        1,
+        &[],
+        prepared,
+        &mut state,
+        &mut |_| {},
+    );
+    assert!(matches!(outcome, stream::StepOutcome::RetryStep));
+    assert_eq!(client.0.load(Ordering::SeqCst), 2);
+    assert!(state.overflow_compacted);
+    assert_eq!(state.turns_since_compact, 0);
+    assert_eq!(state.prompt_mark, None);
+    assert!(!history.is_empty());
+    let fresh = crate::compact::trigger_tokens(&history, state.prompt_mark);
+    assert_eq!(fresh, crate::compact::estimate_input_tokens(&history));
+    assert!(crate::compact::trigger_tokens(&history, stale) > fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_compaction_makes_every_look_new_again() {
     // A listing seen before the compaction, and six after it that bring
     // back the same "(empty)": only the first after it is new, so five
@@ -9127,7 +9411,7 @@ fn with_the_stable_prompt_the_style_rides_in_the_user_turn() {
     use nyx_core::talk::{TalkStyle, VOLATILE_SAFETY_CLOSER};
     let dir = workspace("talk-stable");
     let conv = format!("talk-stable-{}", std::process::id());
-    let voice = nyx_core::personality::builtin("pirate").prompt_block();
+    let voice = nyx_core::personality::nyx().prompt_block();
     let system = format!("CABIN RULES\n\n{voice}\n\n{VOLATILE_SAFETY_CLOSER}");
     let script = scripted(vec![turn("Ahoy!", Vec::new()), turn("Fixed.", Vec::new())]);
     let mut history = Vec::new();
@@ -9441,11 +9725,7 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
     ];
     // An 18+ voice only ever runs on this computer's model, never this
     // scripted online one, so the others are checked here.
-    let personalities: Vec<_> = nyx_core::personality::builtins()
-        .into_iter()
-        .filter(|p| !p.explicit)
-        .collect();
-    assert!(personalities.len() > 10);
+    let personalities = [nyx_core::personality::nyx()];
     let dir = workspace("talk-approval");
     let conv = format!("talk-approval-{}", std::process::id());
     let mut cards = Vec::new();
@@ -14029,7 +14309,11 @@ fn natural_hybrid_chat_sends_one_reduced_cloud_request_or_the_unmodified_ask() {
         assert_eq!(out.stop, StopReason::EndTurn, "{name}");
         assert_eq!(stub.calls(), 1, "{name}");
         assert_eq!(seen.len(), 1, "{name}");
-        assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()], "{name}");
+        assert_eq!(
+            ToolListRecord::lists(),
+            vec![Vec::<String>::new()],
+            "{name}"
+        );
         let (wire, _) = crate::route::live::last_user_text(&seen[0]);
         if reduced {
             assert!(wire.starts_with("Give the main takeaways as bullets"));
@@ -14057,16 +14341,31 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
                     12 => detail,
                     _ => "Ordinary notes used to contextualize the report",
                 };
-                format!("{marker} row {i}: {evidence}. {}", "The review used the same sampling plan. ".repeat(4))
+                format!(
+                    "{marker} row {i}: {evidence}. {}",
+                    "The review used the same sampling plan. ".repeat(4)
+                )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let a = source("alpha", "Net gain was 21 units", "No change to the follow-up window");
-    let b = source("beta", "Net gain was 34 units", "Follow-up window was doubled");
+    let a = source(
+        "alpha",
+        "Net gain was 21 units",
+        "No change to the follow-up window",
+    );
+    let b = source(
+        "beta",
+        "Net gain was 34 units",
+        "Follow-up window was doubled",
+    );
     let ask = format!("Compare these sources:\nSource A:\n{a}\n\nSource B:\n{b}");
     for (mode, steps, reduced) in [
-        ("hybrid", vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")], true),
+        (
+            "hybrid",
+            vec![Some("[1,8,13,16]"), Some("[1,8,13,16]")],
+            true,
+        ),
         ("cloud", vec![None], false),
         ("mid-failure", vec![Some("[1,8,13,16]"), None], false),
     ] {
@@ -14089,7 +14388,12 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
         assert_eq!(seen.len(), 1, "{mode}");
         assert_eq!(ToolListRecord::lists(), vec![Vec::<String>::new()]);
         let (wire, _) = crate::route::live::last_user_text(&seen[0]);
-        for fact in ["120 observations", "21 units", "34 units", "window was doubled"] {
+        for fact in [
+            "120 observations",
+            "21 units",
+            "34 units",
+            "window was doubled",
+        ] {
             assert!(wire.contains(fact), "missing comparison evidence: {mode}");
         }
         if reduced {

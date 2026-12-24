@@ -1,0 +1,1 @@
+- Add a `Try again` retry button, unmount cleanup guards, and stale preview/`savedToken` clearing on chat selection change in `Diagnostics`; add a loading status message and numeric run counts beside area bars in `SelfImprove`.

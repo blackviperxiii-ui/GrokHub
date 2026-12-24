@@ -1,8 +1,8 @@
-//! Per-chat voice state: which voice speaks this turn (dynamic chat), whether
-//! the reply gets a quip slot, and the chat's heat. The cabin and the shell
-//! register each chat's voice settings; the Brief step ([`step`]) works out the
-//! turn and leaves one note for the turn's volatile block ([`turn_block`]), so
-//! the cached system prefix never changes from turn to turn.
+//! Per-chat voice state: whether the reply gets a quip slot, and the chat's
+//! heat. Nyx is the one voice and never hands a chat to another. The cabin and
+//! the shell register each chat's voice settings; the Brief step ([`step`])
+//! works out the turn and leaves one note for the turn's volatile block
+//! ([`turn_block`]), so the cached system prefix never changes from turn to turn.
 //!
 //! Background runs never move the voice or quip.
 
@@ -12,19 +12,13 @@ use std::sync::Mutex;
 use nyx_core::conversation::{self, Tell};
 use nyx_core::personality::{Heat, Personality};
 use nyx_core::quips::{self, Moment, Planner, Trigger};
-use nyx_core::voice_flow::{self, Flow, Signals};
+use nyx_core::voice_flow;
 
 /// A chat's voice settings, as its app publishes them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceConfig {
-    /// The chat's own voice (its system prompt already carries it).
+    /// The chat's voice, Nyx (its system prompt already carries it).
     pub home: Personality,
-    /// Voices dynamic chat may hand the conversation to (the visible presets).
-    pub roster: Vec<Personality>,
-    /// Dynamic chat on (Settings → Personality).
-    pub dynamic: bool,
-    /// The chat's voice was picked by hand for this chat: it never moves.
-    pub pinned: bool,
     /// Adults-only on, at this heat; `None` with it off.
     pub adult: Option<Heat>,
     /// Minutes east of UTC on this computer, for late-night quips.
@@ -41,11 +35,8 @@ impl VoiceConfig {
 
 struct Session {
     cfg: VoiceConfig,
-    flow: Flow,
     quips: Planner,
     heat: Option<Heat>,
-    /// "Talk like a pirate" style asks pin the voice for the rest of the chat.
-    asked_style: bool,
 }
 
 /// Chats kept at once; the oldest registration goes first past this.
@@ -124,18 +115,13 @@ fn seed_of(id: &str) -> u64 {
     })
 }
 
-/// Registers or updates a chat's voice settings. Flow and quip timing carry
-/// over while the home voice stays the same; a new home voice starts fresh.
+/// Registers or updates a chat's voice settings. Quip timing carries over.
 pub fn register(conversation_id: &str, cfg: VoiceConfig) {
     if conversation_id.is_empty() {
         return;
     }
     let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = all.iter_mut().find(|(id, _)| id == conversation_id) {
-        if s.cfg.home.id != cfg.home.id {
-            s.flow = Flow::new(&cfg.home.id);
-            s.asked_style = false;
-        }
         if s.cfg.adult != cfg.adult {
             s.heat = cfg.adult;
         }
@@ -146,10 +132,8 @@ pub fn register(conversation_id: &str, cfg: VoiceConfig) {
         all.remove(0);
     }
     let session = Session {
-        flow: Flow::new(&cfg.home.id),
         quips: Planner::new(seed_of(conversation_id)),
         heat: cfg.adult,
-        asked_style: false,
         cfg,
     };
     all.push((conversation_id.to_string(), session));
@@ -176,7 +160,7 @@ pub fn active_voice(conversation_id: &str) -> Option<String> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|(id, _)| id == conversation_id)
-        .map(|(_, s)| s.flow.voice().to_string())
+        .map(|(_, s)| s.cfg.home.id.clone())
 }
 
 /// The chat's heat now ("roast me harder" moves it inside the dial).
@@ -205,22 +189,6 @@ pub struct TurnView<'a> {
     /// The earlier ask a go-on line ("keep going", "you stopped again keep
     /// going") carries on, when this turn is one.
     pub carried: Option<&'a str>,
-}
-
-/// "Talk like a pirate", "be more like Gandalf": the user picked a style
-/// in words, so the voice holds still.
-fn asks_for_a_style(text: &str) -> bool {
-    let low = text.to_lowercase();
-    [
-        "talk like",
-        "speak like",
-        "act like",
-        "pretend to be",
-        "be more like",
-        "sound like",
-    ]
-    .iter()
-    .any(|w| low.contains(w))
 }
 
 /// Most open to-do rows a resume note lists.
@@ -256,7 +224,7 @@ fn resume_note(conversation_id: &str, ask: &str) -> String {
 /// foreground chat gets the conversation core's cue, registered or not, so
 /// the core holds in both shells; a registered chat's voice lines come first.
 /// A Code tab chat keeps its work voice when the person is frustrated or
-/// urgent: no steady cue, no hand-off to another voice. A go-on turn also
+/// urgent: no steady cue. A go-on turn also
 /// carries the earlier ask and the open to-do rows.
 pub fn step(conversation_id: &str, view: TurnView) -> String {
     let block = if view.background || conversation_id.is_empty() {
@@ -280,7 +248,7 @@ pub fn step(conversation_id: &str, view: TurnView) -> String {
         }
         let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         let voice = match all.iter_mut().find(|(id, _)| id == conversation_id) {
-            Some((_, s)) => s.step(view, code),
+            Some((_, s)) => s.step(view),
             None => String::new(),
         };
         let resume = view
@@ -315,7 +283,7 @@ pub fn turn_block(conversation_id: &str) -> Option<String> {
 }
 
 impl Session {
-    fn step(&mut self, view: TurnView, code: bool) -> String {
+    fn step(&mut self, view: TurnView) -> String {
         let hour = view
             .hour
             .unwrap_or_else(|| self.cfg.local_hour(nyx_core::now_ms()));
@@ -334,56 +302,18 @@ impl Session {
                 ));
             }
         }
-        if asks_for_a_style(view.text) {
-            self.asked_style = true;
-        }
         let low_mood = view.mood == "low";
         let frustrated = view.mood == "frustrated";
-        let signals = Signals {
-            text: view.text,
-            repair: view.intent == "repair",
-            task: matches!(view.intent, "task" | "research" | "repair"),
-            question: view.intent == "question",
-            creative: view.intent == "creative",
-            low_mood,
-            // A Code tab chat never hands its work to another voice over a mood.
-            frustrated: frustrated && !code,
-            adult: self.heat.is_some()
-                && nyx_core::adult_guard::check(view.text) == nyx_core::adult_guard::Risk::Explicit,
-            hour,
-        };
-        let pinned = self.cfg.pinned || !self.cfg.dynamic || self.asked_style;
-        let moved = self.flow.step(&signals, &self.cfg.roster, pinned);
-        let home = moved.voice == self.cfg.home.id;
-        let voice = if home {
-            self.cfg.home.clone()
-        } else {
-            self.cfg
-                .roster
-                .iter()
-                .find(|p| p.id == moved.voice)
-                .cloned()
-                .unwrap_or_else(|| self.cfg.home.clone())
-        };
-        if !home {
-            lines.push(format!(
-                "For this part of the chat speak as {} instead of {}. {}",
-                voice.name.trim(),
-                self.cfg.home.name.trim(),
-                voice.prompt_block_for(self.heat)
-            ));
-        } else if let Some(h) = self.heat.filter(|h| Some(*h) != self.cfg.adult) {
+        let voice = &self.cfg.home;
+        if let Some(h) = self.heat.filter(|h| Some(*h) != self.cfg.adult) {
             // Moved in chat off the setting the system prompt carries: this
             // turn's note has the heat now. Heat alone never tags a chat 18+.
             lines.push(h.line().to_string());
         }
-        if moved.switched {
-            lines.push(voice_flow::handoff_line(voice.name.trim()));
-        }
         if low_mood {
             lines.push(voice_flow::LOW_MOOD_TONE.to_string());
         }
-        lines.push(voice_flow::depth_note(&voice));
+        lines.push(voice_flow::depth_note(voice));
         let serious = view.intent == "repair"
             || view.care == "critical"
             || low_mood
@@ -409,14 +339,10 @@ impl Session {
 mod tests {
     use super::*;
     use crate::code_guard;
-    use nyx_core::personality::{builtin, builtins};
 
-    fn cfg(home: &str, adult: Option<Heat>) -> VoiceConfig {
+    fn cfg(adult: Option<Heat>) -> VoiceConfig {
         VoiceConfig {
-            home: builtin(home),
-            roster: builtins().into_iter().filter(|p| !p.explicit).collect(),
-            dynamic: true,
-            pinned: false,
+            home: nyx_core::personality::nyx(),
             adult,
             utc_offset_min: 0,
         }
@@ -447,7 +373,7 @@ mod tests {
         );
         forget("vs-none");
         assert_eq!(turn_block("vs-none"), None);
-        register("vs-bg", cfg("nyx", None));
+        register("vs-bg", cfg(None));
         let mut bg = view("still broken error crash", "repair", "frustrated");
         bg.background = true;
         assert_eq!(step("vs-bg", bg), "");
@@ -455,72 +381,44 @@ mod tests {
     }
 
     #[test]
-    fn every_turn_carries_the_depth_note_and_a_switch_brings_the_guest_voice() {
+    fn every_turn_carries_the_depth_note_and_never_hands_off_to_another_voice() {
         let id = "vs-flow";
-        register(id, cfg("nyx", None));
+        register(id, cfg(None));
         let first = step(id, view("lol what's up", "chat", "calm"));
-        assert!(first.contains("Stay in voice:"), "{first}");
+        assert!(first.contains("Stay in voice: Nyx."), "{first}");
         assert_eq!(turn_block(id).as_deref(), Some(first.as_str()));
-        step(id, view("game crashed with an error", "repair", "calm"));
-        let fix = step(
-            id,
-            view("still broken, driver error again", "repair", "calm"),
-        );
-        assert_eq!(active_voice(id).as_deref(), Some("chief-engineer"));
-        assert!(fix.contains("speak as Chief Engineer instead of"), "{fix}");
-        assert!(fix.contains("no announcement"), "{fix}");
-        assert!(!fix.contains("Quip slot"), "no jokes while fixing: {fix}");
+        for text in [
+            "game crashed with an error",
+            "still broken, driver error again",
+            "explain how a cpu cache works",
+            "talk like a pirate",
+        ] {
+            let note = step(id, view(text, "repair", "calm"));
+            assert_eq!(active_voice(id).as_deref(), Some("nyx"), "{text}");
+            assert!(note.contains("Stay in voice: Nyx."), "{note}");
+            assert!(!note.contains("speak as"), "{note}");
+            assert!(!note.contains("Quip slot"), "no jokes while fixing: {note}");
+        }
         forget(id);
         assert_eq!(active_voice(id), None);
     }
 
     #[test]
-    fn a_low_mood_stays_sarcastic_sidekick() {
-        let id = "vs-low-sidekick";
-        register(id, cfg("sarcastic-sidekick", None));
-        let home = step(id, view("hey, what's up", "chat", "calm"));
-        assert!(home.contains("Stay in voice: Sarcastic Sidekick"), "{home}");
-        assert!(!home.contains("speak as Gentle Listener"), "{home}");
+    fn a_low_mood_softens_nyx_without_a_new_voice() {
+        let id = "vs-low";
+        register(id, cfg(None));
         let note = step(id, view("been sick since friday", "chat", "low"));
-        assert_eq!(active_voice(id).as_deref(), Some("sarcastic-sidekick"));
-        assert!(note.contains("Stay in voice: Sarcastic Sidekick"), "{note}");
-        assert!(
-            note.contains("They sound low or unwell: be gentler inside your own voice; no jokes at their expense; keep your usual style."),
-            "{note}"
-        );
-        assert!(!note.contains("speak as Gentle Listener"), "{note}");
-        assert!(!note.contains("Follow only these"), "{note}");
+        assert_eq!(active_voice(id).as_deref(), Some("nyx"));
+        assert!(note.contains("Stay in voice: Nyx."), "{note}");
+        assert!(note.contains(voice_flow::LOW_MOOD_TONE), "{note}");
+        assert!(!note.contains("speak as"), "{note}");
         forget(id);
-    }
-
-    #[test]
-    fn a_pin_or_dynamic_off_or_a_style_ask_holds_the_voice() {
-        for (id, pinned, dynamic, text) in [
-            ("vs-pin", true, true, "error crash broken"),
-            ("vs-off", false, false, "error crash broken"),
-            (
-                "vs-style",
-                false,
-                true,
-                "talk like a pirate, the build has an error",
-            ),
-        ] {
-            let mut c = cfg("nyx", None);
-            c.pinned = pinned;
-            c.dynamic = dynamic;
-            register(id, c);
-            for _ in 0..5 {
-                step(id, view(text, "repair", "calm"));
-            }
-            assert_eq!(active_voice(id).as_deref(), Some("nyx"), "{id}");
-            forget(id);
-        }
     }
 
     #[test]
     fn roast_me_harder_moves_heat_inside_the_dial_only_with_adults_only_on() {
         let id = "vs-heat";
-        register(id, cfg("nyx", Some(Heat::Cheeky)));
+        register(id, cfg(Some(Heat::Cheeky)));
         let note = step(id, view("roast me harder", "chat", "calm"));
         assert_eq!(heat(id), Some(Heat::Spicy));
         assert!(note.contains("Heat for this chat is now spicy."), "{note}");
@@ -537,7 +435,7 @@ mod tests {
         forget(id);
 
         let id = "vs-heat-off";
-        register(id, cfg("nyx", None));
+        register(id, cfg(None));
         let note = step(id, view("roast me harder", "chat", "calm"));
         assert_eq!(heat(id), None);
         assert!(!note.contains("Heat for this chat"));
@@ -548,7 +446,7 @@ mod tests {
     #[test]
     fn quips_come_in_casual_chat_and_never_on_a_frustrated_turn() {
         let id = "vs-quips";
-        register(id, cfg("nyx", Some(Heat::Spicy)));
+        register(id, cfg(Some(Heat::Spicy)));
         let mut slots = 0;
         for _ in 0..20 {
             if step(id, view("lol we died again", "chat", "calm")).contains("Quip slot") {
@@ -564,20 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn a_new_home_voice_starts_the_flow_fresh() {
-        let id = "vs-home";
-        register(id, cfg("nyx", None));
-        step(id, view("error", "repair", "calm"));
-        step(id, view("error again", "repair", "calm"));
-        assert_eq!(active_voice(id).as_deref(), Some("chief-engineer"));
-        register(id, cfg("pirate", None));
-        assert_eq!(active_voice(id).as_deref(), Some("pirate"));
-        forget(id);
-    }
-
-    #[test]
     fn the_local_hour_follows_the_offset() {
-        let mut c = cfg("nyx", None);
+        let mut c = cfg(None);
         // 2026-01-01 00:30 UTC.
         let now = 1_767_227_400_000;
         assert_eq!(c.local_hour(now), 0);
@@ -588,36 +474,21 @@ mod tests {
     }
 
     #[test]
-    fn an_18_plus_turn_with_adults_only_on_hands_off_to_the_adults_only_voice() {
-        let with_adult = |adult: Option<Heat>| VoiceConfig {
-            roster: builtins(),
-            ..cfg("nyx", adult)
-        };
+    fn an_18_plus_turn_with_adults_only_on_stays_nyx() {
         let id = "vs-adult";
-        register(id, with_adult(Some(Heat::Cheeky)));
+        register(id, cfg(Some(Heat::Cheeky)));
         step(id, view("hey", "chat", "calm"));
         let note = step(id, view("talk dirty to me, I'm horny", "chat", "calm"));
-        assert_eq!(active_voice(id).as_deref(), Some("whore"));
-        assert!(note.contains("speak as Whore instead of Nyx"), "{note}");
-        // The guest note tags the turn 18+, so it runs on the local model.
-        let turn = crate::prefix_cache::user_message_text(&note, "hey");
-        assert!(nyx_core::adult_guard::explicit_conversation([(
-            "user",
-            turn.as_str()
-        )]));
-        forget(id);
-        // Adults-only off: no hand-off.
-        let id = "vs-adult-off";
-        register(id, with_adult(None));
-        step(id, view("talk dirty to me, I'm horny", "chat", "calm"));
         assert_eq!(active_voice(id).as_deref(), Some("nyx"));
+        assert!(!note.contains("speak as"), "{note}");
+        assert!(note.contains("Stay in voice: Nyx."), "{note}");
         forget(id);
     }
 
     #[test]
     fn a_chat_turned_up_in_chat_still_routes_anywhere() {
         let id = "vs-route";
-        register(id, cfg("nyx", Some(Heat::Cheeky)));
+        register(id, cfg(Some(Heat::Cheeky)));
         for text in ["hey", "roast me harder", "go harder"] {
             let note = step(id, view(text, "chat", "calm"));
             let turn = crate::prefix_cache::user_message_text(&note, text);
@@ -633,7 +504,7 @@ mod tests {
     #[test]
     fn a_slipped_reply_is_named_once_in_the_next_turns_note() {
         let id = "vs-talk";
-        register(id, cfg("nyx", None));
+        register(id, cfg(None));
         let first = step(id, view("yo", "chat", "calm"));
         assert!(first.ends_with(nyx_core::conversation::SHORT), "{first}");
         note_reply(id, "Certainly! Task complete.", false);
@@ -661,7 +532,7 @@ mod tests {
     fn a_turn_after_one_that_came_up_empty_is_told_and_cleared_by_a_success() {
         use nyx_core::conversation::CAME_UP_EMPTY;
         let id = "vs-empty";
-        register(id, cfg("nyx", None));
+        register(id, cfg(None));
         step(id, view("find the patch notes for 2.1", "research", "calm"));
         note_reply(id, "I couldn't find patch notes for 2.1 anywhere.", true);
         let thanks = step(id, view("ah ok thanks", "chat", "calm"));
@@ -698,7 +569,7 @@ mod tests {
         let steady = nyx_core::conversation::STEADY;
         let mut frustrated = view("you stopped again keep going", "task", "frustrated");
         frustrated.care = "careful";
-        register("vs-code-frustrated", cfg("nyx", None));
+        register("vs-code-frustrated", cfg(None));
         code_chat("vs-code-frustrated");
         let work = step("vs-code-frustrated", frustrated);
         assert_eq!(
@@ -714,7 +585,7 @@ mod tests {
             Some(work.as_str())
         );
         // The same turn in a chat tab keeps the steady cue.
-        register("vs-chat-frustrated", cfg("nyx", None));
+        register("vs-chat-frustrated", cfg(None));
         let chat = step("vs-chat-frustrated", frustrated);
         assert!(chat.ends_with(steady), "{chat}");
         assert!(chat.contains("stressed"), "{chat}");

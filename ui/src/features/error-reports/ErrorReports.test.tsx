@@ -83,14 +83,125 @@ describe("ErrorReports", () => {
     expect(detail).toHaveTextContent("Reload UI pane");
   });
 
-  it("exports zip and clears", async () => {
+  it("exports zip and clears after confirmation", async () => {
     render(<ErrorReports />);
     await screen.findByText(ERROR_REPORTS_NOTE);
     await userEvent.click(screen.getByRole("button", { name: "Export zip" }));
     await waitFor(() => expect(api.exportErrorReports).toHaveBeenCalledWith(true));
     await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(api.clearErrorReports).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Clear reports" }));
     await waitFor(() => expect(api.clearErrorReports).toHaveBeenCalled());
     expect(await screen.findByText("No error reports yet.")).toBeInTheDocument();
+  });
+
+  it("formats list and detail timestamps in the user's local timezone without CT", async () => {
+    const ts = 1_700_000_000_000;
+    const RealDateTimeFormat = Intl.DateTimeFormat;
+    const spy = vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (locales, options) {
+      return new RealDateTimeFormat(locales, options);
+    });
+    const expected = new RealDateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(new Date(ts));
+
+    try {
+      api.getErrorReports.mockResolvedValue(page({ reports: [report({ occurredAtMs: ts })] }));
+      api.getErrorReport.mockResolvedValue(report({ occurredAtMs: ts }));
+      render(<ErrorReports />);
+
+      const row = await screen.findByRole("button", { name: /Interface · Healed/ });
+      expect(row).toHaveTextContent(expected);
+      expect(row.textContent).not.toMatch(/ CT\b/);
+
+      expect(spy).toHaveBeenCalled();
+      for (const [, opts] of spy.mock.calls) {
+        expect(opts?.timeZone).not.toBe("America/Chicago");
+        expect(opts?.timeZoneName).toBe("short");
+      }
+
+      await userEvent.click(row);
+      const detail = await screen.findByLabelText("Error report detail");
+      expect(detail).toHaveTextContent(expected);
+      expect(detail.textContent).not.toMatch(/ CT\b/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("requires confirmation before clearing and Keep cancels without deleting", async () => {
+    render(<ErrorReports />);
+    await screen.findByText(ERROR_REPORTS_NOTE);
+
+    const clearBtn = screen.getByRole("button", { name: "Clear" });
+    await userEvent.click(clearBtn);
+    expect(clearBtn).toBeDisabled();
+    expect(screen.getByRole("group", { name: "Clear all local error reports?" })).toBeInTheDocument();
+    expect(api.clearErrorReports).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Clear all local error reports?" })).toBeNull();
+    expect(api.clearErrorReports).not.toHaveBeenCalled();
+    expect(clearBtn).not.toBeDisabled();
+
+    await userEvent.click(clearBtn);
+    await userEvent.click(screen.getByRole("button", { name: "Clear reports" }));
+    await waitFor(() => expect(api.clearErrorReports).toHaveBeenCalledTimes(1));
+  });
+
+  it("ignores stale open responses and tracks active row with aria-current", async () => {
+    const r1 = report({ id: "er-1", message: "first error", fingerprint: "fp-1" });
+    const r2 = report({ id: "er-2", message: "second error", fingerprint: "fp-2" });
+    let resolveFirst!: (val: ErrorReport) => void;
+    let resolveSecond!: (val: ErrorReport) => void;
+    api.getErrorReports.mockResolvedValue(page({ reports: [r1, r2] }));
+    api.getErrorReport
+      .mockReturnValueOnce(new Promise((res) => { resolveFirst = res; }))
+      .mockReturnValueOnce(new Promise((res) => { resolveSecond = res; }));
+
+    render(<ErrorReports />);
+    const row1 = await screen.findByRole("button", { name: /first error/ });
+    const row2 = screen.getByRole("button", { name: /second error/ });
+
+    await userEvent.click(row1);
+    expect(row1).toHaveAttribute("aria-current", "true");
+    expect(row2).not.toHaveAttribute("aria-current");
+
+    await userEvent.click(row2);
+    expect(row2).toHaveAttribute("aria-current", "true");
+    expect(row1).not.toHaveAttribute("aria-current");
+
+    resolveSecond(r2);
+    const detail = await screen.findByLabelText("Error report detail");
+    expect(detail).toHaveTextContent("fp-2");
+    expect(detail).toHaveTextContent("second error");
+
+    // Stale first response must not overwrite newer selection
+    resolveFirst(r1);
+    await Promise.resolve();
+    await waitFor(() => {
+      expect(screen.getByLabelText("Error report detail")).toHaveTextContent("fp-2");
+    });
+    expect(screen.getByLabelText("Error report detail")).not.toHaveTextContent("fp-1");
+
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByLabelText("Error report detail")).toBeNull();
+    expect(row1).not.toHaveAttribute("aria-current");
+    expect(row2).not.toHaveAttribute("aria-current");
+  });
+
+  it("disables Copy Markdown, Export zip, and Clear when there are no reports", async () => {
+    api.getErrorReports.mockResolvedValue(page({ reports: [] }));
+    render(<ErrorReports />);
+    expect(await screen.findByText("No error reports yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy Markdown" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Export zip" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Clear" })).toBeDisabled();
   });
 
   it("shows a loading skeleton while fetching and Try again on load failure", async () => {

@@ -1147,25 +1147,14 @@ export function initScript(theme = "ops-dark") {
         case "get_code":
         case "code_page":
           return { repos: [], sessions: [], note: "" };
-        case "code_repo":
-          return fix.codeRepo;
         case "code_projects":
-        case "code_project_open":
-        case "code_project_new":
           return fix.codeProjects;
-        case "code_project_pick":
-          return null;
-        case "code_builtins":
-          return emptyList;
         case "code_test_plan":
           return fix.codeTestPlan;
         case "code_session_bind":
           return fix.codeRepo.workspace;
         case "code_session_lead":
           return false;
-        case "code_session_left":
-          return null;
-        case "code_diff":
         case "code_range_diff":
           return { path: "", text: "", cut: false };
         case "code_range_changes":

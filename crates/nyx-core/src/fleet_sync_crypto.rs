@@ -39,6 +39,7 @@ const PAIR_SALT_DOMAIN: &[u8] = b"nyx:fleet-sync-pair-salt:v1";
 const PAIR_INFO_DOMAIN: &[u8] = b"nyx:fleet-sync-root:v1";
 const EPOCH_SALT_DOMAIN: &[u8] = b"nyx:fleet-sync-epoch-salt:v1";
 const EPOCH_INFO_DOMAIN: &[u8] = b"nyx:fleet-sync-epoch:v1";
+const LINK_TOKEN_DOMAIN: &[u8] = b"nyx:fleet-mesh-link-token:v1";
 const RATCHET_INFO_DOMAIN: &[u8] = b"nyx:fleet-sync-ratchet:v1";
 const WRAP_CHUNK_PREFIX: &str = "epoch-key-wrap:";
 
@@ -176,6 +177,35 @@ impl SyncRootKey {
         okm.fill(&mut out)
             .map_err(|_| SyncCryptoError::KeyDerivationFailed)?;
         Ok(SyncEpochKey { epoch, key: out })
+    }
+
+    /// Bearer token `peer_id` uses to call `hub_id`'s hub on a mesh link that
+    /// `hub_id` opened back to it. Both ends derive it from the shared pairing
+    /// root key, so no new secret crosses the wire or lands in the keychain.
+    pub fn derive_link_token(
+        &self,
+        hub_id: &str,
+        peer_id: &str,
+    ) -> Result<String, SyncCryptoError> {
+        let hub = hub_id.trim();
+        let peer = peer_id.trim();
+        if hub.is_empty() || peer.is_empty() || hub == peer {
+            return Err(SyncCryptoError::InvalidPairBinding);
+        }
+        let mut info = Vec::with_capacity(64);
+        info.extend_from_slice(LINK_TOKEN_DOMAIN);
+        push_lp(&mut info, hub.as_bytes());
+        push_lp(&mut info, peer.as_bytes());
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, LINK_TOKEN_DOMAIN);
+        let prk = salt.extract(&self.0);
+        let info_ref = [info.as_slice()];
+        let okm = prk
+            .expand(&info_ref, HkdfKeyLen(SYNC_KEY_LEN))
+            .map_err(|_| SyncCryptoError::KeyDerivationFailed)?;
+        let mut out = Zeroizing::new([0u8; SYNC_KEY_LEN]);
+        okm.fill(out.as_mut())
+            .map_err(|_| SyncCryptoError::KeyDerivationFailed)?;
+        Ok(format!("mesh_{}", hex::encode(out.as_ref())))
     }
 
     /// Forward-ratchet this root key to `next_epoch` when revoking `revoked_peer_id`.
@@ -786,5 +816,19 @@ mod tests {
         assert!(lost_pair_a_e2
             .open_chunk(new_epoch, &aad_e2, &sealed_e2)
             .is_err());
+    }
+
+    #[test]
+    fn link_tokens_are_shared_by_both_ends_and_bound_to_direction() {
+        let root = SyncRootKey::from_bytes([9u8; SYNC_KEY_LEN]);
+        let other = SyncRootKey::from_bytes([8u8; SYNC_KEY_LEN]);
+        let a = root.derive_link_token("hub-a", "hub-b").unwrap();
+        assert_eq!(a, root.derive_link_token(" hub-a ", "hub-b").unwrap());
+        assert!(a.starts_with("mesh_"));
+        assert_eq!(a.len(), "mesh_".len() + 64);
+        assert_ne!(a, root.derive_link_token("hub-b", "hub-a").unwrap());
+        assert_ne!(a, other.derive_link_token("hub-a", "hub-b").unwrap());
+        assert!(root.derive_link_token("hub-a", "hub-a").is_err());
+        assert!(root.derive_link_token("", "hub-b").is_err());
     }
 }

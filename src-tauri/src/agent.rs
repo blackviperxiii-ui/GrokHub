@@ -3631,7 +3631,7 @@ mod tests {
                 personality: stored.into(),
                 ..crate::settings::ShellSettings::default()
             };
-            let voice = crate::personality::voice(&cfg, &settings);
+            let voice = crate::personality::voice(&settings);
             assert!(!voice.is_empty());
             let prompt = system_prompt(ws, false, &voice);
             assert!(prompt.contains(&voice), "{prompt}");
@@ -3676,17 +3676,18 @@ mod tests {
             mode: PermMode::Auto,
             desktop: false,
             session: SessionMode::Chat,
-            voice: crate::personality::voice(&config, &settings),
-            voice_session: Some(crate::personality::voice_config(&config, &settings, 0)),
+            voice: crate::personality::voice(&settings),
+            voice_session: Some(crate::personality::voice_config(&settings, 0)),
             suggestions: true,
             lead: false,
         };
         assert_eq!(nyx_agent::voice_session::active_voice(id), None);
         let result = session.prompt("hello", Vec::new(), route, Box::new(|_| {}));
         assert!(result.is_ok(), "{result:?}");
+        // A legacy pick still speaks as Nyx.
         assert_eq!(
             nyx_agent::voice_session::active_voice(id).as_deref(),
-            Some("pirate")
+            Some("nyx")
         );
         nyx_agent::voice_session::forget(id);
     }

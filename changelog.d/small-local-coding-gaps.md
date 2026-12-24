@@ -1,1 +1,0 @@
-- Local catalog: replace two redundant small chat rows with official Qwen2.5-Coder 7B and Ministral 3 8B Reasoning GGUFs, keeping Gemma 4 E2B and E4B for low-RAM chat and refusal routing.

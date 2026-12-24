@@ -222,19 +222,115 @@ fn strip_sql_comments(sql: &str) -> Option<String> {
     Some(out)
 }
 
-fn extract_virtual_table_module(sql: &str) -> Option<String> {
+fn collapsed_sql(sql: &str) -> Option<String> {
     let cleaned = strip_sql_comments(sql)?;
-    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(cleaned.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn is_create_virtual_table_sql(sql: &str) -> bool {
+    let collapsed = match collapsed_sql(sql) {
+        Some(s) => s,
+        None => sql.to_string(),
+    };
     let lower = collapsed.to_ascii_lowercase();
-    if !lower.starts_with("create virtual table ") {
+    let Some(rest) = lower.strip_prefix("create virtual table") else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn take_sql_keyword<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
+    let input = input.trim_start();
+    if input.len() < keyword.len() {
         return None;
     }
-    let idx = lower.find(" using ")?;
-    let after = collapsed[idx + " using ".len()..].trim_start();
-    let module: String = after
+    let head = input.get(..keyword.len())?;
+    let rest = input.get(keyword.len()..)?;
+    if !head.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    if rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn parse_sql_ident(input: &str) -> Option<(String, &str)> {
+    let input = input.trim_start();
+    let first = input.chars().next()?;
+    match first {
+        '"' | '`' => {
+            let quote = first;
+            let mut name = String::new();
+            let mut consumed = first.len_utf8();
+            let mut chars = input[consumed..].chars();
+            loop {
+                let ch = chars.next()?;
+                consumed += ch.len_utf8();
+                if ch == quote {
+                    let mut lookahead = chars.clone();
+                    if lookahead.next() == Some(quote) {
+                        chars.next();
+                        consumed += quote.len_utf8();
+                        name.push(quote);
+                        continue;
+                    }
+                    return Some((name, &input[consumed..]));
+                }
+                name.push(ch);
+            }
+        }
+        '[' => {
+            let rest = &input[1..];
+            let end = rest.find(']')?;
+            Some((rest[..end].to_string(), &rest[end + 1..]))
+        }
+        c if c.is_ascii_alphabetic() || c == '_' => {
+            let mut end = first.len_utf8();
+            for ch in input[end..].chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            Some((input[..end].to_string(), &input[end..]))
+        }
+        _ => None,
+    }
+}
+
+fn skip_qualified_sql_ident(input: &str) -> Option<&str> {
+    let (_, rest) = parse_sql_ident(input)?;
+    let rest = rest.trim_start();
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (_, rest) = parse_sql_ident(after_dot)?;
+        Some(rest)
+    } else {
+        Some(rest)
+    }
+}
+
+fn extract_virtual_table_module(sql: &str) -> Option<String> {
+    let collapsed = collapsed_sql(sql)?;
+    let rest = take_sql_keyword(&collapsed, "create")?;
+    let rest = take_sql_keyword(rest, "virtual")?;
+    let rest = take_sql_keyword(rest, "table")?;
+    let rest = if let Some(after_if) = take_sql_keyword(rest, "if") {
+        let after_not = take_sql_keyword(after_if, "not")?;
+        take_sql_keyword(after_not, "exists")?
+    } else {
+        rest
+    };
+    let rest = skip_qualified_sql_ident(rest)?;
+    let rest = take_sql_keyword(rest, "using")?;
+    let (module, _) = parse_sql_ident(rest)?;
     (!module.is_empty()).then(|| module.to_ascii_lowercase())
 }
 
@@ -361,14 +457,24 @@ fn validate_sqlite_readonly_and_scan(
                         obj.name
                     ));
                 }
-                if let Some(module) = extract_virtual_table_module(&obj.sql) {
-                    if module != "fts5" {
-                        return Err(format!(
-                            "Quarantined: untrusted_sql_schema: virtual table `{}` uses disallowed module `{module}` (only fts5 allowed)",
-                            obj.name
-                        ));
+                if is_create_virtual_table_sql(&obj.sql) {
+                    match extract_virtual_table_module(&obj.sql) {
+                        Some(module) if module == "fts5" => {
+                            fts_tables.push(obj.name.clone());
+                        }
+                        Some(module) => {
+                            return Err(format!(
+                                "Quarantined: untrusted_sql_schema: virtual table `{}` uses disallowed module `{module}` (only fts5 allowed)",
+                                obj.name
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "Quarantined: untrusted_sql_schema: virtual table `{}` uses disallowed module `<unparsed>` (only fts5 allowed)",
+                                obj.name
+                            ));
+                        }
                     }
-                    fts_tables.push(obj.name.clone());
                 } else {
                     raw_tables.push(obj.name.clone());
                 }
@@ -931,5 +1037,106 @@ mod tests {
             extract_virtual_table_module("CREATE VIRTUAL TABLE t -- hi\nUSING evil_ext(a)"),
             Some("evil_ext".into())
         );
+    }
+
+    #[test]
+    fn extract_virtual_table_module_reads_quoted_and_tight_using() {
+        assert_eq!(
+            extract_virtual_table_module(r#"CREATE VIRTUAL TABLE "t1"USING fts4(body)"#),
+            Some("fts4".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module(r#"CREATE VIRTUAL TABLE t2 USING "fts4"(body)"#),
+            Some("fts4".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module("CREATE VIRTUAL TABLE t3 USING [fts4](body)"),
+            Some("fts4".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module("CREATE VIRTUAL TABLE t4 USING `fts4`(body)"),
+            Some("fts4".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module(r#"CREATE VIRTUAL TABLE t7 USING "fts5"(body)"#),
+            Some("fts5".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS main.t USING fts4(body)"
+            ),
+            Some("fts4".into())
+        );
+        assert_eq!(
+            extract_virtual_table_module("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)"),
+            None
+        );
+    }
+
+    fn mixed_fts5_and_virtual(sql_virtual: &str) -> String {
+        format!(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+             {sql_virtual};
+             INSERT INTO docs (id, body) VALUES (1, 'Harmless text');
+             INSERT INTO docs_fts (body) VALUES ('Harmless text');"
+        )
+    }
+
+    #[test]
+    fn quoted_or_tight_using_non_fts5_virtual_tables_are_quarantined() {
+        let root = temp_dir("quoted-vt");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        let cases = [
+            (
+                "tight-using",
+                r#"CREATE VIRTUAL TABLE "t1"USING fts4(body)"#,
+            ),
+            (
+                "quoted-mod",
+                r#"CREATE VIRTUAL TABLE t2 USING "fts4"(body)"#,
+            ),
+            ("bracket-mod", "CREATE VIRTUAL TABLE t3 USING [fts4](body)"),
+            ("backtick-mod", "CREATE VIRTUAL TABLE t4 USING `fts4`(body)"),
+        ];
+        for (id, sql) in cases {
+            let db = root.join(format!("{id}.sqlite"));
+            build_sqlite_fixture(&db, &mixed_fts5_and_virtual(sql));
+            let manifest = manifest_for(id, &db, "MIT");
+            let err = install_knowledge_pack_from_file(&cfg, &db, &manifest, None).unwrap_err();
+            assert!(
+                err.contains("disallowed module"),
+                "{id}: expected quarantine, got {err}"
+            );
+            assert!(
+                !cfg.join(format!("knowledge/{id}")).exists(),
+                "{id}: rejected pack must never touch active knowledge/"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quoted_fts5_virtual_table_still_installs() {
+        let root = temp_dir("quoted-fts5");
+        let cfg = root.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let src = root.join("quoted-fts5.sqlite");
+        build_sqlite_fixture(
+            &src,
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE VIRTUAL TABLE docs_fts USING \"fts5\"(body);
+             INSERT INTO docs (id, body) VALUES (1, 'Quoted fts5 body');
+             INSERT INTO docs_fts (body) VALUES ('Quoted fts5 body');",
+        );
+        let manifest = manifest_for("quoted-fts5", &src, "MIT");
+        let out = install_knowledge_pack_from_file(&cfg, &src, &manifest, None)
+            .expect("quoted fts5 pack");
+        assert_eq!(out.fts_tables, vec!["docs_fts".to_string()]);
+        assert_eq!(out.content_tables, vec!["docs".to_string()]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

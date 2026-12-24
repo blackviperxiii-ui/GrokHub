@@ -19,12 +19,15 @@ fn temp(tag: &str) -> (PathBuf, nyx_agent::perm::ConfigGuard) {
 }
 
 fn run(dir: &Path, a: Act) -> Reply {
-    act(dir, None, "concise-pro", a, NOW).unwrap()
+    act(dir, None, a, NOW).unwrap()
 }
 
 #[test]
 fn a_fresh_profile_shows_the_stage_and_save_writes_the_files_and_rows() {
     let (dir, _g) = temp("save");
+    // Auto Setup wrote its Talk answer to SOUL.md.
+    let soul = nyx_core::onboard_identity::with_tone("", "direct").unwrap();
+    fs::write(dir.join("memory").join("SOUL.md"), soul).unwrap();
     let first = run(&dir, Act::View);
     assert!(first.pending);
     assert_eq!((first.stage, first.step), (Stage::Pending, Step::Welcome));
@@ -53,11 +56,16 @@ fn a_fresh_profile_shows_the_stage_and_save_writes_the_files_and_rows() {
     let review = run(&dir, Act::Draft { answers });
     let drafts = review.drafts.expect("drafts");
     assert_eq!(drafts.user, "# User\n\n- Call me: Sam\n");
+    assert_eq!(
+        drafts.soul,
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n"
+    );
     let done = run(&dir, Act::Save { drafts });
+    // Auto Setup already wrote this Tone line, so Save leaves SOUL.md as it is.
     assert_eq!(
         done.saved,
         Some(Saved {
-            files: vec!["USER.md".into(), "SOUL.md".into(), "MEMORY.md".into()],
+            files: vec!["USER.md".into(), "MEMORY.md".into()],
             skipped: vec![],
             rows: 2,
             amr: true,
@@ -97,7 +105,6 @@ fn openclaw_without_a_workspace_says_so_and_keeps_the_drafts() {
     let r = act(
         &dir,
         Some(&dir.join("no-home")),
-        "",
         Act::Openclaw {
             drafts: base.clone(),
             source: None,
@@ -181,7 +188,6 @@ fn openclaw_notes_are_appended_for_review_and_nothing_is_written() {
     let r = act(
         &dir,
         Some(&home),
-        "",
         Act::Openclaw {
             drafts: base,
             source: None,
@@ -220,7 +226,6 @@ fn an_existing_user_file_is_unchanged_until_save() {
     let r = act(
         &dir,
         Some(&home),
-        "",
         Act::Openclaw {
             drafts: Drafts {
                 user: "# User\n\n- Real note\n".into(),
@@ -264,7 +269,6 @@ fn import(dir: &Path, home: &Path) -> Reply {
     let base = act(
         dir,
         Some(home),
-        "nyx",
         Act::Draft {
             answers: Answers::default(),
         },
@@ -275,7 +279,6 @@ fn import(dir: &Path, home: &Path) -> Reply {
     act(
         dir,
         Some(home),
-        "nyx",
         Act::Openclaw {
             drafts,
             source: None,
@@ -319,7 +322,7 @@ fn a_second_import_adds_nothing_new() {
     let (dir, _g) = finished("import-twice");
     let home = fixture_home("twice");
     let first = import(&dir, &home).drafts.expect("drafts");
-    let done = act(&dir, Some(&home), "nyx", Act::Save { drafts: first }, NOW).unwrap();
+    let done = act(&dir, Some(&home), Act::Save { drafts: first }, NOW).unwrap();
     assert_eq!(
         done.saved.map(|s| s.files),
         Some(vec!["USER.md".to_string(), "SOUL.md".to_string()])
@@ -340,7 +343,7 @@ fn a_second_import_adds_nothing_new() {
         Some("The OpenClaw notes are already in these files; nothing was added.")
     );
     let drafts = second.drafts.expect("drafts");
-    let again = act(&dir, Some(&home), "nyx", Act::Save { drafts }, NOW).unwrap();
+    let again = act(&dir, Some(&home), Act::Save { drafts }, NOW).unwrap();
     assert_eq!(again.saved.map(|s| s.files), Some(vec![]));
 }
 
@@ -384,7 +387,7 @@ fn a_file_too_big_to_change_is_named_in_review_and_left_alone_by_save() {
 #[test]
 fn a_tone_the_person_cleared_stays_cleared_when_review_resumes() {
     let (dir, _g) = temp("tone");
-    let nyx = |a: Act| act(&dir, None, "nyx", a, NOW).unwrap();
+    let nyx = |a: Act| act(&dir, None, a, NOW).unwrap();
     // Before the soul step the voice picked now is where it starts.
     assert_eq!(nyx(Act::View).answers.tone, "friendly");
     // Past it, an empty tone is the person's answer: Review was reached
@@ -424,7 +427,7 @@ fn a_file_that_is_not_text_is_named_in_review_and_left_alone_by_save() {
         drafts.user,
         "# User\n\n## From OpenClaw USER.md\n\nLikes tea.\n"
     );
-    let done = act(&dir, Some(&home), "nyx", Act::Save { drafts }, NOW).unwrap();
+    let done = act(&dir, Some(&home), Act::Save { drafts }, NOW).unwrap();
     assert_eq!(
         done.saved,
         Some(Saved {
@@ -458,7 +461,7 @@ fn two_saves_at_once_both_finish_and_the_old_text_is_kept() {
         };
         let save = || {
             let (dir, drafts) = (dir.clone(), drafts.clone());
-            std::thread::spawn(move || act(&dir, None, "nyx", Act::Save { drafts }, NOW))
+            std::thread::spawn(move || act(&dir, None, Act::Save { drafts }, NOW))
         };
         let (a, b) = (save(), save());
         let got = [a.join().unwrap(), b.join().unwrap()].map(|r| r.map(|reply| reply.saved));

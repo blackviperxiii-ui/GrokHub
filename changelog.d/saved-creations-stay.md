@@ -1,1 +1,0 @@
-- Library: Creations you save or Make stay put. Only living wall covers rotate in the 20-cover wall, and each Creation has a Remove button on the desktop.

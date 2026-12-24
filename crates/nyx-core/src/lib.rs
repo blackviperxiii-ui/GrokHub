@@ -11,6 +11,7 @@ pub mod amr;
 pub mod app_json;
 pub mod app_lock;
 pub mod at_context;
+pub mod anticipation;
 pub mod attach;
 pub mod audio_check;
 pub mod auto_fix;
@@ -43,6 +44,7 @@ pub mod channel;
 pub mod chat;
 pub mod chat_job;
 pub mod chat_meta;
+pub mod chat_signals;
 pub mod chat_view;
 pub mod chatgpt_siwc;
 pub mod chip_health;
@@ -164,6 +166,8 @@ pub mod local_starter;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod mesh_chat;
+pub mod mesh_sync;
 pub mod mission;
 pub mod model_download;
 pub mod model_drop;
@@ -197,6 +201,7 @@ pub mod panel_spec;
 pub mod paths;
 pub mod pc_health;
 pub mod pc_health_advice;
+pub mod personal_locations;
 pub mod personality;
 pub mod pii;
 pub mod pkce;
@@ -406,6 +411,12 @@ pub use chat_job::{
     job_error_goes_to_chat, job_is_scratch, kick_messages_for_job, last_user_for_job,
     persist_user_turn, push_bound_message, upsert_assistant_turn, worker_gone_status, ChatRunPhase,
     ChatSendKind,
+};
+pub use chat_signals::{
+    already_recorded, append_signal as append_chat_signal, classify_user_message,
+    detect_correction_kind, is_accept, is_reask, read_signals as read_chat_signals, record_cue,
+    record_ui_action, ChatCue, ChatSignal, CorrectionKind, RegenDirection, UiAction, REASK_JACCARD,
+    REASK_WINDOW_MS, SIGNAL_CAP as CHAT_SIGNAL_CAP,
 };
 pub use chat_view::{
     apply_session_thought_act, assistant_prose, bubble_delete, chat_find_label, chat_find_rows,

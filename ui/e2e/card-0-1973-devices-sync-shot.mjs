@@ -192,7 +192,7 @@ async function main() {
   await page.getByRole("option", { name: "Devices", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
   await page.keyboard.press("Enter");
 
-  const fleetList = page.getByRole("list", { name: "Fleet links" });
+  const fleetList = page.getByRole("list", { name: "Paired devices" });
   try {
     await fleetList.waitFor({ state: "visible", timeout: 15_000 });
   } catch (err) {

@@ -1,0 +1,1 @@
+- Refuse backup restore and undo when any ancestor parent folder of a target path is a symlink or Windows junction (or resolves outside the snapshot workspace), covering regular files, directories, symlinks, and created entries.

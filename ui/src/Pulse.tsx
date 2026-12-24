@@ -270,6 +270,7 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
 export function Pulse({
   onRun,
   onOpenInterests,
+  onOpenPersonal,
   onOpenModel,
   remote = false,
 }: {
@@ -277,6 +278,8 @@ export function Pulse({
   onRun: (text: string, conversationId?: string) => void;
   /** Settings → Pulse, where interests are added. */
   onOpenInterests?: () => void;
+  /** Personal → Locations, where weather places are saved. */
+  onOpenPersonal?: () => void;
   /** Settings → Local AI's model library, on a catalog model. Left out
    * where local models don't run. */
   onOpenModel?: (id: string) => void;
@@ -836,9 +839,15 @@ export function Pulse({
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
       {page?.weatherNote && tab === "feed" && (
-        <p className="note" role="status">
-          {page.weatherNote}
-        </p>
+        onOpenPersonal ? (
+          <button type="button" className="note" onClick={onOpenPersonal}>
+            {page.weatherNote}
+          </button>
+        ) : (
+          <p className="note" role="status">
+            {page.weatherNote}
+          </p>
+        )
       )}
       {tab === "feed" && (
         <ul

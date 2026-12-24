@@ -1,4 +1,4 @@
-import { subscribePersonalChanges } from "./personalChanges";
+import { subscribePersonalChanges } from "./features/memory/personalChanges";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   PERSONAL_ADD_GROUPS,
@@ -15,8 +15,10 @@ import {
   getMemory,
   getMemoryFiles,
   pauseMemoryRow,
+  pinMemoryRow,
   reflectMemory,
   restoreMemoryFile,
+  rollbackSoulMemory,
   saveMemory,
   saveMemoryFile,
   searchMemory,
@@ -38,6 +40,7 @@ import "./features/memory/Memory.css";
 import { setDirtySource } from "./features/code/editorDirty";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { ToastStack } from "./features/toasts/ToastStack";
+import { Locations } from "./features/personal-locations/Locations";
 import { MemoryMap } from "./MemoryMap";
 import { NO_NOTICES, pushNotice, spendAction, type Notice } from "./notices";
 import { OPEN_EVENT } from "./onboardApi";
@@ -160,6 +163,8 @@ export function rowMeta(row: MemoryRow): string {
   const bits: string[] = [];
   if (row.paused) bits.push("Paused, not used");
   else if (row.proposed) bits.push("A guess, not used");
+  if (row.pinned) bits.push("Pinned");
+  if (row.userEdited) bits.push("Edited by you");
   bits.push(row.source);
   const day = (row.updated ?? "").slice(0, 10);
   if (day) bits.push(day);
@@ -262,8 +267,12 @@ function applySavedScope(
 export function Memory({
   onForget,
   restored,
+  onOpenGrowth,
+  soulFocus,
 }: {
   onForget?: (id: string, text: string) => void;
+  onOpenGrowth?: () => void;
+  soulFocus?: { n: number };
   restored?: { notes: MemoryNotes; n: number } | null;
 } = {}) {
   const [notes, setNotes] = useState<MemoryNotes | null>(null);
@@ -272,7 +281,10 @@ export function Memory({
     global: { base: "", draft: "" },
   });
   const [memFiles, setMemFiles] = useState<MemoryFiles | null>(null);
-  const [tab, setTab] = useState<MemoryTab>("MEMORY.md");
+  const [tab, setTab] = useState<MemoryTab>(soulFocus ? "SOUL.md" : "MEMORY.md");
+  const [soulRequest, setSoulRequest] = useState(soulFocus?.n);
+  const soulTabRef = useRef<HTMLButtonElement>(null);
+  const soulFocused = useRef<number | undefined>(undefined);
   const [tabFiles, setTabFiles] = useState<Record<MemoryTab, File>>(EMPTY_TAB_FILES);
   const [tabConflicts, setTabConflicts] = useState<Partial<Record<MemoryTab, SaveConflict>>>({});
   const [notesConflicts, setNotesConflicts] = useState<Partial<Record<Scope, SaveConflict>>>({});
@@ -302,6 +314,21 @@ export function Memory({
   const [factGroup, setFactGroup] = useState<PersonalGroupKey>("about");
   const [wipeAsk, setWipeAsk] = useState(false);
   const [restoreAsk, setRestoreAsk] = useState<MemoryTab | null>(null);
+  if (soulFocus && soulFocus.n !== soulRequest) {
+    setSoulRequest(soulFocus.n);
+    setTab("SOUL.md");
+    setRestoreAsk(null);
+  }
+  const notesReady = notes !== null;
+  useEffect(() => {
+    if (!soulFocus || !notesReady || tab !== "SOUL.md" || soulFocused.current === soulFocus.n) return;
+    const button = soulTabRef.current;
+    if (!button) return;
+    soulFocused.current = soulFocus.n;
+    button.scrollIntoView?.({ block: "center" });
+    button.focus({ preventScroll: true });
+  }, [soulFocus, notesReady, tab]);
+
   const [personalView, setPersonalView] = useState<"list" | "map">("list");
   const personalViews = ["list", "map"] as const;
   const { onKeyDown: onPersonalTabsKeyDown } = useRovingTabs({
@@ -500,6 +527,20 @@ export function Memory({
       setTabConflicts((now) => ({ ...now, [startedTab]: undefined }));
       showFiles(next, [startedTab]);
       ok(`Restored ${startedTab} to the copy from before its last change.`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rollbackSoul() {
+    setBusy(true);
+    try {
+      const next = await rollbackSoulMemory();
+      setTabConflicts((now) => ({ ...now, "SOUL.md": undefined }));
+      showFiles(next, ["SOUL.md"]);
+      ok("SOUL.md restored to the previous copy.");
     } catch (err) {
       fail(err);
     } finally {
@@ -907,7 +948,13 @@ export function Memory({
     const learned = line.learned?.trim() ?? "";
     const continueLearning = line.continueLearning?.trim() ?? "";
     const hasContextDetails = Boolean(whySaved || learned || continueLearning || line.corrects);
-    const stateLabel = line.paused ? "Paused" : line.proposed ? "Guess" : "In use";
+    const stateLabel = line.paused
+      ? "Paused"
+      : line.pinned
+        ? "Pinned"
+        : line.proposed
+          ? "Guess"
+          : "In use";
     const editable = notes.writesOn && !busy && Boolean(draft.trim()) && draft.trim() !== line.text;
     const saveEdit = () => {
       if (editable) void apply(editMemoryRow(line.id, draft.trim()), "Saved in your words.");
@@ -921,7 +968,7 @@ export function Memory({
     return (
       <li
         key={line.id}
-        className={`card memory-card${line.paused ? " paused" : ""}${line.proposed ? " proposed" : ""}`}
+        className={`card memory-card${line.paused ? " paused" : ""}${line.proposed ? " proposed" : ""}${line.pinned ? " pinned" : ""}`}
       >
         <div className="memory-card-head">
           <div className="memory-card-badges">
@@ -1043,6 +1090,22 @@ export function Memory({
                 </button>
                 <button
                   type="button"
+                  className="quiet"
+                  aria-label={`${line.pinned ? "Unpin" : "Pin"} ${line.text}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void apply(
+                      pinMemoryRow(line.id, !line.pinned),
+                      line.pinned
+                        ? "Unpinned. Later reflection may update this card."
+                        : "Pinned. Later reflection will leave this card alone.",
+                    )
+                  }
+                >
+                  {line.pinned ? "Unpin" : "Pin"}
+                </button>
+                <button
+                  type="button"
                   className="quiet danger"
                   aria-label={`Forget ${line.text}`}
                   disabled={busy}
@@ -1065,6 +1128,7 @@ export function Memory({
       </PageHead>
       {inShell() && (
         <div className="memory-hero-actions">
+          {onOpenGrowth && <button type="button" className="quiet" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
           <button type="button" className="quiet" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
             Get to know you
           </button>
@@ -1105,6 +1169,7 @@ export function Memory({
           </div>
         </dl>
       </section>
+      <Locations />
       <Toggle
         checked={notes.writesOn}
         disabled={busy}
@@ -1331,6 +1396,7 @@ export function Memory({
                 key={name}
                 type="button"
                 role="tab"
+                ref={name === "SOUL.md" ? soulTabRef : undefined}
                 aria-selected={tab === name}
                 tabIndex={tab === name ? 0 : -1}
                 className={tab === name ? "chip on" : "chip"}
@@ -1382,6 +1448,18 @@ export function Memory({
             Generated from About you, so it can't be edited here. Change a fact above and this file
             follows.
           </p>
+        )}
+        {memFiles?.soulRollback?.canRollback && tab === "SOUL.md" && (
+          <div className="memory-noise-banner" role="group" aria-label="SOUL auto-update rollback">
+            <p className="note">
+              {PRODUCT_NAME} updated SOUL.md from repeated chat signals
+              {memFiles.soulRollback.reason ? ` (${memFiles.soulRollback.reason})` : ""}. Rollback
+              restores the previous bytes.
+            </p>
+            <button type="button" className="quiet" disabled={busy} onClick={() => void rollbackSoul()}>
+              Rollback
+            </button>
+          </div>
         )}
         {memFiles && tab !== "MEMORY.md" && !tabFile.draft.trim() && (
           <p className="note">

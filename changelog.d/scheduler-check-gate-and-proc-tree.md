@@ -1,0 +1,1 @@
+- Gate automation `check_command` execution in `scheduler::tick_as` (and `tick_live`) through halt state, `web_origin`, and `nyx_agent::harness::classify`, and isolate `nyx_core::proc_util::{output_within, capture_within}` children in a process group (Unix) or Job Object (Windows) terminated on timeout.

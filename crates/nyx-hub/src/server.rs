@@ -51,6 +51,14 @@ struct SyncDeltaPushRequest {
     envelope: SyncEnvelope,
     #[serde(default)]
     since: Option<u64>,
+    #[serde(default, rename = "itemsSince")]
+    items_since: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncBlobPushRequest {
+    envelope: SyncEnvelope,
 }
 
 fn os_amr_store(config_dir: &Path) -> Arc<Mutex<AmrStore>> {
@@ -92,7 +100,7 @@ fn os_sync_backend() -> SyncKeyBackend {
     Arc::new(nyx_agent::fleet_keys::os_backend())
 }
 
-fn test_sync_backend() -> SyncKeyBackend {
+pub(crate) fn test_sync_backend() -> SyncKeyBackend {
     Arc::new(MemorySyncBackend::default())
 }
 
@@ -692,6 +700,14 @@ fn handle(
         p.last_heartbeat_ms = now;
     }
     let peer = st.peer_for_token(&token).cloned().ok_or(())?;
+    if peer.mesh_link && !crate::mesh_link::route_open_to_link(&method, &path) {
+        drop(st);
+        return send_json(
+            req,
+            403,
+            json!({ "ok": false, "error": "A mesh link may only sync." }),
+        );
+    }
 
     if let Some(door) = door.filter(|_| path == a2a_route::A2A_PATH || path.starts_with("/a2a/v1/"))
     {
@@ -877,11 +893,50 @@ fn handle(
             }),
         );
     }
+    if method == Method::Post && path == "/v1/fleet/mesh-link" {
+        drop(st);
+        let body = match read_json_capped(&mut req, FLEET_MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let advert: crate::mesh_link::MeshLinkAdvert = match serde_json::from_value(body) {
+            Ok(advert) => advert,
+            Err(_) => return reject_body(req, "Invalid mesh link."),
+        };
+        let Some(cfg) = amr_store.and_then(|lock| {
+            lock.lock()
+                .ok()
+                .and_then(|s| s.root().parent().map(Path::to_path_buf))
+        }) else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "AMR sync store is unavailable on this hub." }),
+            );
+        };
+        return match crate::mesh_link::accept_advert(
+            &cfg,
+            &**sync_keys,
+            &peer,
+            &advert,
+            nyx_core::now_ms(),
+        ) {
+            Ok(linked) => send_json(req, 200, json!({ "ok": true, "linked": linked })),
+            Err((status, why)) => send_json(req, status, json!({ "ok": false, "error": why })),
+        };
+    }
     if method == Method::Post && path == "/v1/fleet/unpair" {
         let removed = st.unpair_peer(&peer.id);
         let new_epoch = st.sync_epoch.max(1);
         drop(st);
         if removed {
+            if let Some(cfg) = amr_store.and_then(|lock| {
+                lock.lock()
+                    .ok()
+                    .and_then(|s| s.root().parent().map(Path::to_path_buf))
+            }) {
+                crate::mesh_link::drop_mesh_link(&cfg, &**sync_keys, &peer.id);
+            }
             let _ = nyx_agent::fleet_keys::store_sync_root_key(&**sync_keys, &peer.id, None);
             if let Some(door) = door {
                 door.recheck(state);
@@ -898,8 +953,8 @@ fn handle(
         let hub_id = st.device_id.clone();
         let sync_epoch = st.sync_epoch.max(1);
         drop(st);
-        let since = match parse_since_cursor(&url) {
-            Ok(since) => since,
+        let (since, page_bytes) = match parse_sync_query(&url) {
+            Ok(query) => query,
             Err(msg) => return reject_body(req, msg),
         };
         let Some(store_lock) = amr_store else {
@@ -924,17 +979,18 @@ fn handle(
             Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
         };
         let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ms = nyx_core::now_ms();
-        let mut delta = match store.export_delta_since(since, &hub_id) {
-            Ok(delta) => delta,
-            Err(e) => return send_json(req, 500, json!({ "ok": false, "error": e.to_string() })),
+        let page = match export_sync_page(&store, since, &hub_id, page_bytes) {
+            Ok(page) => page,
+            Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
         };
-        if let Err(why) = attach_skills_and_prefs(&store, &mut delta, now_ms) {
-            return send_json(req, 500, json!({ "ok": false, "error": why }));
-        }
-        let envelope = match store
-            .seal_delta(&delta, &root_key, sync_epoch, &hub_id, &hub_id, &peer.id)
-        {
+        let envelope = match store.seal_delta(
+            &page.delta,
+            &root_key,
+            sync_epoch,
+            &hub_id,
+            &hub_id,
+            &peer.id,
+        ) {
             Ok(env) => env,
             Err(e) => return send_json(req, 500, json!({ "ok": false, "error": e.to_string() })),
         };
@@ -944,8 +1000,11 @@ fn handle(
             200,
             json!({
                 "ok": true,
-                "since": since,
-                "nextCursor": delta.next_cursor,
+                "since": since.amr,
+                "itemsSince": since.items,
+                "nextCursor": page.next.amr,
+                "nextItemsCursor": page.next.items,
+                "more": page.more,
                 "syncEpoch": sync_epoch,
                 "envelope": envelope,
             }),
@@ -1012,19 +1071,35 @@ fn handle(
                     return send_json(req, 400, json!({ "ok": false, "error": e.to_string() }))
                 }
             };
-        let mut merged = match store.merge_delta(&incoming, now_ms) {
-            Ok(summary) => summary,
-            Err(nyx_core::amr::AmrError::Paused(why)) => {
-                return send_json(
-                    req,
-                    423,
-                    json!({ "ok": false, "error": format!("Private memory is locked: {why}") }),
-                );
-            }
-            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e.to_string() })),
+        let Some(cfg) = store.root().parent().map(Path::to_path_buf) else {
+            return send_json(
+                req,
+                500,
+                json!({ "ok": false, "error": "AMR store has no config dir." }),
+            );
         };
-        if let Err(why) = merge_incoming_skills_and_prefs(&store, &incoming, &mut merged, now_ms) {
-            return send_json(req, 500, json!({ "ok": false, "error": why }));
+        let report = match nyx_core::mesh_sync::apply_page(&store, &cfg, &incoming, now_ms) {
+            Ok(report) => report,
+            Err(nyx_core::mesh_sync::MeshError::Locked(why)) => {
+                return send_json(req, 423, json!({ "ok": false, "error": why }));
+            }
+            Err(
+                nyx_core::mesh_sync::MeshError::Failed(why)
+                | nyx_core::mesh_sync::MeshError::Unavailable(why),
+            ) => {
+                return send_json(req, 400, json!({ "ok": false, "error": why }));
+            }
+        };
+        let mut merged = report.memory;
+        merged.skills_synced = report.skills_applied;
+        merged.skills_quarantined = report.quarantined_skills.len();
+        merged.prefs_synced = report.prefs_applied;
+        merged.chats_synced = report.chats_applied;
+        merged.chats_deleted = report.chats_deleted;
+        merged.attachments_synced = report.attachments_applied;
+        merged.attachments_deleted = report.attachments_deleted;
+        if report.chats_applied > 0 || report.chats_deleted > 0 {
+            nyx_agent::notify_history_changed();
         }
         let cursor = store.sync_cursor();
         let mut resp = json!({
@@ -1032,30 +1107,192 @@ fn handle(
             "syncEpoch": sync_epoch,
             "cursor": cursor,
             "merged": merged,
+            "missingBlobs": report.missing_blobs,
         });
         if let Some(since) = push.since {
-            let mut delta = match store.export_delta_since(since, &hub_id) {
-                Ok(delta) => delta,
+            let since = nyx_core::mesh_sync::SyncCursor {
+                amr: since,
+                items: push.items_since.unwrap_or(0),
+            };
+            let bytes = push
+                .items_since
+                .map(|_| nyx_core::mesh_sync::LEGACY_PAGE_BYTES);
+            let page = match export_sync_page(&store, since, &hub_id, bytes) {
+                Ok(page) => page,
+                Err(e) => return send_json(req, e.0, json!({ "ok": false, "error": e.1 })),
+            };
+            let env = match store.seal_delta(
+                &page.delta,
+                &root_key,
+                sync_epoch,
+                &hub_id,
+                &hub_id,
+                &peer.id,
+            ) {
+                Ok(env) => env,
                 Err(e) => {
                     return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
                 }
             };
-            if let Err(why) = attach_skills_and_prefs(&store, &mut delta, now_ms) {
-                return send_json(req, 500, json!({ "ok": false, "error": why }));
-            }
-            let env =
-                match store.seal_delta(&delta, &root_key, sync_epoch, &hub_id, &hub_id, &peer.id) {
-                    Ok(env) => env,
-                    Err(e) => {
-                        return send_json(req, 500, json!({ "ok": false, "error": e.to_string() }));
-                    }
-                };
-            resp["since"] = json!(since);
-            resp["nextCursor"] = json!(delta.next_cursor);
+            resp["since"] = json!(since.amr);
+            resp["nextCursor"] = json!(page.next.amr);
+            resp["nextItemsCursor"] = json!(page.next.items);
+            resp["more"] = json!(page.more);
             resp["envelope"] = json!(env);
         }
         drop(store);
         return send_json(req, 200, resp);
+    }
+
+    if method == Method::Get && path == "/v1/sync/blob" {
+        let hub_id = st.device_id.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        drop(st);
+        let (sha256, offset, max_bytes) = match parse_blob_query(&url) {
+            Ok(q) => q,
+            Err(msg) => return reject_body(req, msg),
+        };
+        let Some(store_lock) = amr_store else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "AMR sync store is unavailable on this hub." }),
+            );
+        };
+        let root_key = match nyx_agent::fleet_keys::load_sync_root_key(&**sync_keys, &peer.id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return send_json(
+                    req,
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "E2EE sync key missing for this device — re-pair to sync."
+                    }),
+                );
+            }
+            Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
+        };
+        let cfg = {
+            let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+            store.root().parent().map(Path::to_path_buf)
+        };
+        let Some(cfg) = cfg else {
+            return send_json(
+                req,
+                500,
+                json!({ "ok": false, "error": "AMR store has no config dir." }),
+            );
+        };
+        let chunk =
+            match nyx_core::mesh_chat::read_local_blob_chunk(&cfg, &sha256, offset, max_bytes) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    return send_json(req, 404, json!({ "ok": false, "error": "blob not found" }));
+                }
+                Err(why) => return send_json(req, 400, json!({ "ok": false, "error": why })),
+            };
+        let envelope = match nyx_core::mesh_chat::seal_blob_chunk(
+            &chunk, &root_key, sync_epoch, &hub_id, &hub_id, &peer.id,
+        ) {
+            Ok(env) => env,
+            Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
+        };
+        return send_json(
+            req,
+            200,
+            json!({
+                "ok": true,
+                "syncEpoch": sync_epoch,
+                "envelope": envelope,
+            }),
+        );
+    }
+
+    if method == Method::Post && path == "/v1/sync/blob" {
+        let hub_id = st.device_id.clone();
+        let sync_epoch = st.sync_epoch.max(1);
+        drop(st);
+        let Some(store_lock) = amr_store else {
+            return send_json(
+                req,
+                503,
+                json!({ "ok": false, "error": "AMR sync store is unavailable on this hub." }),
+            );
+        };
+        let body = match read_json_capped(&mut req, MAX_BODY) {
+            Ok(body) => body,
+            Err(e) => return reject_body(req, e),
+        };
+        let push: SyncBlobPushRequest = match serde_json::from_value(body) {
+            Ok(push) => push,
+            Err(_) => return reject_body(req, "Invalid sync blob payload."),
+        };
+        if push.envelope.epoch != sync_epoch {
+            return send_json(
+                req,
+                409,
+                json!({
+                    "ok": false,
+                    "error": "Sync epoch mismatch — refresh or re-pair device.",
+                    "syncEpoch": sync_epoch,
+                }),
+            );
+        }
+        let root_key = match nyx_agent::fleet_keys::load_sync_root_key(&**sync_keys, &peer.id) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return send_json(
+                    req,
+                    403,
+                    json!({
+                        "ok": false,
+                        "error": "E2EE sync key missing for this device — re-pair to sync."
+                    }),
+                );
+            }
+            Err(why) => return send_json(req, 500, json!({ "ok": false, "error": why })),
+        };
+        let expected_aad = SyncChunkAad {
+            hub_id: hub_id.clone(),
+            sender_id: peer.id.clone(),
+            recipient_id: hub_id.clone(),
+            chunk_id: push.envelope.chunk_id.clone(),
+            seq: push.envelope.seq,
+        };
+        let chunk = match nyx_core::mesh_chat::open_sealed_blob_chunk(
+            &push.envelope,
+            &root_key,
+            sync_epoch,
+            &expected_aad,
+        ) {
+            Ok(chunk) => chunk,
+            Err(why) => return send_json(req, 400, json!({ "ok": false, "error": why })),
+        };
+        let cfg = {
+            let store = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+            store.root().parent().map(Path::to_path_buf)
+        };
+        let Some(cfg) = cfg else {
+            return send_json(
+                req,
+                500,
+                json!({ "ok": false, "error": "AMR store has no config dir." }),
+            );
+        };
+        let (complete, written) = match nyx_core::mesh_sync::apply_blob_chunk(&cfg, &chunk) {
+            Ok(res) => res,
+            Err(e) => return send_json(req, 400, json!({ "ok": false, "error": e.to_string() })),
+        };
+        return send_json(
+            req,
+            200,
+            json!({
+                "ok": true,
+                "complete": complete,
+                "written": written,
+            }),
+        );
     }
 
     if method == Method::Post && path == "/v1/frame" {
@@ -1119,62 +1356,108 @@ pub(crate) fn url_path(url: &str) -> String {
     }
 }
 
-fn parse_since_cursor(url: &str) -> Result<u64, &'static str> {
+/// `since`, `itemsSince` and `maxBytes` from a `/v1/sync/delta` query. No
+/// `maxBytes` (`None`) means an older build that reads at most 64 KiB of a
+/// reply and keeps no items cursor (see `export_legacy_page`).
+fn parse_sync_query(
+    url: &str,
+) -> Result<(nyx_core::mesh_sync::SyncCursor, Option<usize>), &'static str> {
+    let mut since = nyx_core::mesh_sync::SyncCursor::default();
+    let mut page_bytes = None;
     let raw = url.split('#').next().unwrap_or(url);
     let Some((_, query)) = raw.split_once('?') else {
-        return Ok(0);
+        return Ok((since, page_bytes));
+    };
+    let number = |v: &str| -> Result<u64, &'static str> {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| "Invalid since sync cursor.")
     };
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "since"
-        {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                return Ok(0);
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "since" => since.amr = number(v)?,
+            "itemsSince" => since.items = number(v)?,
+            "maxBytes" => {
+                page_bytes = Some(usize::try_from(number(v)?).unwrap_or(usize::MAX).clamp(
+                    nyx_core::mesh_sync::MIN_PAGE_BYTES,
+                    nyx_core::mesh_sync::MAX_PAGE_BYTES,
+                ));
             }
-            return trimmed
-                .parse::<u64>()
-                .map_err(|_| "Invalid since sync cursor.");
+            _ => {}
         }
     }
-    Ok(0)
+    Ok((since, page_bytes))
 }
 
-/// Attach skills and allowlisted `app.json` preferences from the hub config
-/// directory (`store.root().parent()`) to an outgoing encrypted sync delta.
-fn attach_skills_and_prefs(
-    store: &AmrStore,
-    delta: &mut nyx_core::hub_sync::AmrDelta,
-    now_ms: u64,
-) -> Result<(), String> {
-    let Some(cfg) = store.root().parent() else {
-        return Ok(());
+/// `sha256`, `offset` and `maxBytes` from a `/v1/sync/blob` query.
+fn parse_blob_query(url: &str) -> Result<(String, u64, usize), &'static str> {
+    let mut sha256 = String::new();
+    let mut offset = 0u64;
+    let mut max_bytes = nyx_core::mesh_chat::BLOB_CHUNK_BYTES;
+    let raw = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = raw.split_once('?') else {
+        return Err("Missing blob hash.");
     };
-    delta.skills = nyx_core::skill::export_sync_skills(&cfg.join("skills"));
-    delta.prefs = nyx_core::app_json::export_safe_app_prefs(cfg, now_ms)?;
-    Ok(())
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "sha256" => sha256 = v.trim().to_string(),
+            "offset" => {
+                let t = v.trim();
+                if !t.is_empty() {
+                    offset = t.parse::<u64>().map_err(|_| "Invalid blob offset.")?;
+                }
+            }
+            "maxBytes" => {
+                let t = v.trim();
+                if !t.is_empty() {
+                    let parsed = t.parse::<u64>().map_err(|_| "Invalid blob maxBytes.")?;
+                    max_bytes = usize::try_from(parsed).unwrap_or(usize::MAX).clamp(
+                        nyx_core::mesh_chat::MIN_BLOB_CHUNK_BYTES,
+                        nyx_core::mesh_chat::MAX_BLOB_CHUNK_BYTES,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !nyx_core::mesh_chat::valid_sha256_hex(&sha256) {
+        return Err("Invalid blob hash.");
+    }
+    Ok((sha256, offset, max_bytes))
 }
 
-/// Apply incoming synced skills (with mandatory verification/quarantine) and
-/// allowlisted `app.json` preferences into the hub config directory.
-fn merge_incoming_skills_and_prefs(
+/// One page of this peer's memory, skills, supported settings, chats and
+/// attachment records after `since`. Older peers omit the page-byte budget
+/// and receive legacy pages without chats or attachments.
+fn export_sync_page(
     store: &AmrStore,
-    delta: &nyx_core::hub_sync::AmrDelta,
-    summary: &mut nyx_core::hub_sync::AmrMergeSummary,
-    now_ms: u64,
-) -> Result<(), String> {
+    since: nyx_core::mesh_sync::SyncCursor,
+    hub_id: &str,
+    page_bytes: Option<usize>,
+) -> Result<nyx_core::mesh_sync::SyncPage, (u16, String)> {
     let Some(cfg) = store.root().parent() else {
-        return Ok(());
+        return Err((500, "AMR store has no config dir.".into()));
     };
-    if !delta.skills.is_empty() {
-        let report = nyx_core::skill::merge_sync_skills(&cfg.join("skills"), &delta.skills)?;
-        summary.skills_synced = report.applied;
-        summary.skills_quarantined = report.quarantined;
+    let now = nyx_core::now_ms();
+    match page_bytes {
+        Some(bytes) => nyx_core::mesh_sync::export_page(store, cfg, since, hub_id, now, bytes),
+        None => nyx_core::mesh_sync::export_legacy_page(store, cfg, since.amr, hub_id, now),
     }
-    if !delta.prefs.is_empty() {
-        summary.prefs_synced = nyx_core::app_json::merge_safe_app_prefs(cfg, &delta.prefs, now_ms)?;
-    }
-    Ok(())
+    .map_err(|e| match e {
+        nyx_core::mesh_sync::MeshError::Locked(why) => (423, why),
+        nyx_core::mesh_sync::MeshError::Failed(why)
+        | nyx_core::mesh_sync::MeshError::Unavailable(why) => (500, why),
+    })
 }
 
 pub(crate) fn bearer(req: &Request) -> String {
@@ -3316,7 +3599,8 @@ mod tests {
         assert!(applied_prefs >= 2);
         let peer_app = nyx_core::app_json::read(&peer_cfg).unwrap();
         assert_eq!(peer_app["theme"], "ops-dark");
-        assert_eq!(peer_app["personality"], "direct");
+        // Nyx is the only voice: a personality pick syncs as empty.
+        assert_eq!(peer_app["personality"], "");
         assert_eq!(peer_app["preferred_model"], "peer-local-model");
         assert_eq!(peer_app["AccessMode"], "safe");
         assert_eq!(peer_app["ConsentLedger"], json!([]));

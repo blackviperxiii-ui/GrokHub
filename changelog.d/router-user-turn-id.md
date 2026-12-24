@@ -1,1 +1,0 @@
-- Auto Router: treat consecutive identical submitted messages as separate turns, while retries and request rewrites stay on their original turn.

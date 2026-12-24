@@ -120,7 +120,16 @@ pub fn is_seed(doc: &str) -> bool {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    body == [MEMORY_SEED_LINE]
+    if body == [MEMORY_SEED_LINE] {
+        return true;
+    }
+    match body.as_slice() {
+        [line] => {
+            let line = line.trim_start_matches("- ").trim();
+            TONES.into_iter().any(|t| tone_line(t) == Some(line))
+        }
+        _ => false,
+    }
 }
 
 /// One safe line from an answer: trimmed, joined onto one line, clipped,
@@ -140,16 +149,57 @@ pub fn clean(text: &str) -> String {
     masked
 }
 
-/// The tone Auto Setup's Talk answer or a personality id stands for, so the
-/// soul step starts from it. Empty for a voice the person made.
-pub fn tone_for_personality(id: &str) -> &'static str {
-    match id {
-        "" | "nyx" | "default" => "friendly",
-        "concise-pro" => "direct",
-        "sarcastic-sidekick" => "playful",
-        _ => "",
-    }
+/// The tone `SOUL.md`'s Tone line stands for, so Auto Setup's Talk answer
+/// and the soul step start from it: `friendly` with no Tone line. None when
+/// the person wrote a Tone line of their own, which stays theirs.
+pub fn soul_tone(soul: &str) -> Option<&'static str> {
+    let mut lines = soul
+        .lines()
+        .map(|l| l.trim().trim_start_matches("- ").trim())
+        .filter(|l| l.starts_with("Tone:"));
+    let Some(line) = lines.next() else {
+        return Some("friendly");
+    };
+    TONES.into_iter().find(|t| tone_line(t) == Some(line))
 }
+
+/// `soul` with Auto Setup's Talk answer as its Tone line: an earlier answer's
+/// line is swapped in place, else the line is added as onboarding adds one.
+/// None for a tone word it doesn't know or a Tone line the person wrote.
+/// Setting the tone it already has returns `soul` unchanged.
+pub fn with_tone(soul: &str, tone: &str) -> Option<String> {
+    let line = tone_line(tone)?;
+    let had = soul_tone(soul)?;
+    let ours = |l: &str| {
+        TONES
+            .into_iter()
+            .any(|t| tone_line(t) == Some(l.trim().trim_start_matches("- ").trim()))
+    };
+    if soul.lines().any(ours) {
+        if had == tone {
+            return Some(soul.to_string());
+        }
+        let mut out: String = soul
+            .lines()
+            .map(|l| {
+                if ours(l) {
+                    format!("- {line}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if soul.ends_with('\n') {
+            out.push('\n');
+        }
+        return Some(out);
+    }
+    Some(merged(soul, "# Soul", &[line.to_string()]))
+}
+
+/// The tones the Talk answer and the soul step offer.
+const TONES: [&str; 3] = ["friendly", "direct", "playful"];
 
 fn tone_line(tone: &str) -> Option<&'static str> {
     Some(match tone {

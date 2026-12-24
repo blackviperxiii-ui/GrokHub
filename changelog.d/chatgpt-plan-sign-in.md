@@ -1,1 +1,0 @@
-- Settings → AI models can sign in with ChatGPT so chats use the user's own plan, with tokens kept in the keyring.

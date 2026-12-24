@@ -342,10 +342,23 @@ pub(crate) async fn get_fleet_links(
 #[tauri::command]
 pub(crate) async fn unpair_fleet_peer(
     state: State<'_, ShellState>,
+    share: State<'_, Arc<hub_share::HubShare>>,
     hub_id: String,
 ) -> Result<Vec<hub_join::FleetLinkView>, String> {
     let dir = state.config_dir.clone();
-    off_main(move || hub_join::unpair_peer(&dir, &hub_id)).await?
+    let share: Arc<hub_share::HubShare> = Arc::clone(share.inner());
+    off_main(move || {
+        let local_id = share.fleet().0;
+        // A mesh link row is the other computer's own join here: ending it
+        // ends that pairing on this hub too, so no access is left behind.
+        let mesh = hub_join::is_mesh_link(&dir, &hub_id);
+        let links = hub_join::unpair_peer(&dir, &hub_id, &local_id);
+        if mesh {
+            let _ = share.unpair_peer(&hub_id);
+        }
+        links
+    })
+    .await?
 }
 
 #[tauri::command]

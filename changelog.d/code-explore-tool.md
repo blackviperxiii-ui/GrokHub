@@ -1,1 +1,0 @@
-- Code: deferred `code_explore` looks up a symbol in the local code graph and returns definition, callers, callees, and impact.

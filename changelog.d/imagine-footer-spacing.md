@@ -1,0 +1,1 @@
+- Use the shared spacing scale for the Imagine tile footer.

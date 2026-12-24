@@ -73,25 +73,109 @@ pub fn reply_sentiment(text: &str) -> Option<(Sentiment, i8)> {
         .then_some((Sentiment::Positive, 1))
 }
 
-/// An answer's shape as tags, read from its text in memory: `short` (under
-/// 400 characters), `long` (over 1500), `code` (a fenced block), `list` (three
-/// or more bullet or numbered lines) and `emoji` (three or more emoji). Only
-/// the tags leave this function, never a word of the answer.
+/// An answer's shape as `tone:*` tag ids, read from its text in memory.
+///
+/// One length: `terse` (under 400 characters), `detailed` (over 1500) or
+/// `balanced`. Its structure: `code` (a fenced block), `tables` (a Markdown
+/// table), `bullets` (three or more list lines), or `prose` when it has none
+/// of those. Its style: `playful` (three or more emoji), `warm` (a kind
+/// phrase), `direct` (it opens on the answer, with no filler or warmth), and
+/// how it ends: `proactive_next_step` (an offer of what to do next) or
+/// `asked_clarifying_q` (a question back). Only the tags leave this function,
+/// never a word of the answer.
 pub fn tone_features(text: &str) -> Vec<&'static str> {
     let text = text.trim();
     let chars = text.chars().count();
-    let list_lines = text.lines().filter(|l| is_list_line(l)).count();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lower = text.to_lowercase();
+    let length = match chars {
+        c if c < 400 => "terse",
+        c if c > 1500 => "detailed",
+        _ => "balanced",
+    };
+    let code = text.contains("```");
+    let tables = lines.iter().any(|l| is_table_rule(l))
+        && lines
+            .iter()
+            .filter(|l| l.trim_start().starts_with('|'))
+            .count()
+            >= 3;
+    let bullets = lines.iter().filter(|l| is_list_line(l)).count() >= 3;
     let emoji = text.chars().filter(|&c| is_emoji(c)).count();
+    let warm = WARM_PHRASES.iter().any(|p| lower.contains(p));
+    let opener = lines
+        .first()
+        .map(|l| l.trim().to_lowercase())
+        .unwrap_or_default();
+    let direct = !warm
+        && emoji == 0
+        && chars <= 1500
+        && !FILLER_OPENERS.iter().any(|f| opener.starts_with(f));
+    let closer = lines
+        .last()
+        .map(|l| l.trim().to_lowercase())
+        .unwrap_or_default();
+    let offers = OFFER_PHRASES.iter().any(|p| closer.contains(p));
     [
-        ("short", chars < 400),
-        ("long", chars > 1500),
-        ("code", text.contains("```")),
-        ("list", list_lines >= 3),
-        ("emoji", emoji >= 3),
+        (length, true),
+        ("code", code),
+        ("tables", tables),
+        ("bullets", bullets),
+        ("prose", !code && !tables && !bullets),
+        ("playful", emoji >= 3),
+        ("warm", warm),
+        ("direct", direct),
+        ("proactive_next_step", offers),
+        ("asked_clarifying_q", !offers && closer.ends_with('?')),
     ]
     .into_iter()
     .filter_map(|(tag, on)| on.then_some(tag))
     .collect()
+}
+
+/// Kind phrases that make an answer `warm`.
+const WARM_PHRASES: &[&str] = &[
+    "glad",
+    "happy to help",
+    "hope this helps",
+    "you've got this",
+    "you got this",
+    "no worries",
+    "don't worry",
+    "good luck",
+    "nice work",
+    "great question",
+];
+
+/// Openers that keep an answer from being `direct`.
+const FILLER_OPENERS: &[&str] = &[
+    "sure",
+    "of course",
+    "certainly",
+    "absolutely",
+    "great question",
+    "good question",
+    "happy to",
+    "okay so",
+    "well,",
+];
+
+/// Closing-line phrases that offer a next step.
+const OFFER_PHRASES: &[&str] = &[
+    "want me to",
+    "shall i",
+    "should i ",
+    "i can also",
+    "if you'd like",
+    "if you want, i",
+    "next step",
+    "let me know if",
+];
+
+/// A Markdown table's header rule, like `|---|:--:|`.
+fn is_table_rule(line: &str) -> bool {
+    let l = line.trim();
+    l.starts_with('|') && l.contains("---") && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
 fn is_list_line(line: &str) -> bool {
@@ -416,17 +500,32 @@ mod tests {
 
     #[test]
     fn tone_features_tag_an_answers_shape() {
-        assert_eq!(tone_features("Sure, here you go."), ["short"]);
         assert_eq!(
-            tone_features("Use this:\n```rust\nfn main() {}\n```"),
-            ["short", "code"]
+            tone_features("Run `cargo test`."),
+            ["terse", "prose", "direct"]
         );
-        let long_list = format!("- one\n* two\n3. three\n{}", "x".repeat(1600));
-        assert_eq!(tone_features(&long_list), ["long", "list"]);
-        let medium = format!("{} 🔥🎉❤️", "a".repeat(500));
-        assert_eq!(tone_features(&medium), ["emoji"]);
-        // Two list lines and two emoji are below the bar.
-        let plain = format!("- a\n- b\n{} 🔥🎉", "a".repeat(500));
-        assert!(tone_features(&plain).is_empty());
+        assert_eq!(
+            tone_features("Sure, use this:\n```rust\nfn main() {}\n```"),
+            ["terse", "code"]
+        );
+        let long_list = format!("{}\n- one\n* two\n3. three", "x".repeat(1600));
+        assert_eq!(tone_features(&long_list), ["detailed", "bullets"]);
+        let table = "| a | b |\n|---|:-:|\n| 1 | 2 |\nHope this helps!";
+        assert_eq!(tone_features(table), ["terse", "tables", "warm"]);
+        let medium = format!("{} 🔥🎉❤️\nWant me to set it up?", "a".repeat(500));
+        assert_eq!(
+            tone_features(&medium),
+            ["balanced", "prose", "playful", "proactive_next_step"]
+        );
+        // Two list lines and two emoji are below the bar; a closing
+        // question that offers nothing asks back.
+        let plain = format!(
+            "- a\n- b\n{} 🔥🎉\nWhich version are you on?",
+            "a".repeat(500)
+        );
+        assert_eq!(
+            tone_features(&plain),
+            ["balanced", "prose", "asked_clarifying_q"]
+        );
     }
 }

@@ -431,12 +431,12 @@ fn the_eval_sends_the_apps_chat_prompt() {
     std::fs::create_dir_all(dir.join("ws")).unwrap();
     std::fs::create_dir_all(dir.join("cfg")).unwrap();
     let system = app_system(&dir.join("ws"), &dir.join("cfg"));
-    let nyx = nyx_core::personality::builtin(nyx_core::personality::DEFAULT_ID);
+    let nyx = nyx_core::personality::nyx();
     // Cabin rules first, then the personality in the cached prefix. No closer
     // until identity or notes join the dynamic suffix.
     let stable = nyx_core::cabin_rules::cabin_static_rules(false);
     let voice = nyx.prompt_block();
-    let closer = nyx_core::talk::safety_closer(nyx.explicit);
+    let closer = nyx_core::talk::safety_closer(false);
     assert!(!voice.is_empty());
     let (s, v) = (
         system.find(stable.trim()).expect("stable rules"),
@@ -1743,7 +1743,11 @@ fn fixed_baseline_counts_the_model_and_effort_that_were_actually_sent() {
             assert_eq!(req.model, FLAGSHIP_MODEL);
             assert_eq!(req.effort.as_deref(), Some(FLAGSHIP_EFFORT));
             Ok(TurnOutput {
-                usage: Usage { input_tokens: 10, output_tokens: 3, ..Usage::default() },
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 3,
+                    ..Usage::default()
+                },
                 ..TurnOutput::default()
             })
         }
@@ -1762,15 +1766,23 @@ fn fixed_baseline_counts_the_model_and_effort_that_were_actually_sent() {
     opts.routing_arm = Some(RoutingArm::AlwaysFlagship);
     let cap = Capped::for_provider(Arc::new(Wire), Provider::Grok, 1_000_000_000)
         .with_fixed(opts.fixed_grok_baseline());
-    let out = cap.stream(&original, &CancelToken::new(), &mut |_| {}).unwrap();
+    let out = cap
+        .stream(&original, &CancelToken::new(), &mut |_| {})
+        .unwrap();
     let got = cap.take_usage();
     assert_eq!(got.picks[0].model, FLAGSHIP_MODEL);
     assert_eq!(got.picks[0].effort.as_deref(), Some(FLAGSHIP_EFFORT));
-    assert_eq!(got.usage.cost_in_usd_ticks, turn_cost(FLAGSHIP_MODEL, &out.usage));
+    assert_eq!(
+        got.usage.cost_in_usd_ticks,
+        turn_cost(FLAGSHIP_MODEL, &out.usage)
+    );
     assert_eq!(original.model, "grok-code-fast-1");
     opts.routing_arm = Some(RoutingArm::Fixed);
     opts.effort = Some("low".into());
-    assert_eq!(opts.fixed_grok_baseline(), Some((original.model, original.effort)));
+    assert_eq!(
+        opts.fixed_grok_baseline(),
+        Some((original.model, original.effort))
+    );
     opts.provider = Provider::Local;
     assert_eq!(opts.fixed_grok_baseline(), None);
 }

@@ -88,29 +88,29 @@ fn main() {
         }
         Launch::McpSelf => {
             let dir = nyx_core::paths::config_dir();
-            std::process::exit(nyx_agent::self_manage::mcp::run_stdio(&dir));
+            exit_after_flush(nyx_agent::self_manage::mcp::run_stdio(&dir));
         }
         Launch::McpDesktop => {
             nyx_desktop::host::install_standalone();
-            std::process::exit(nyx_desktop::run_stdio());
+            exit_after_flush(nyx_desktop::run_stdio());
         }
         Launch::McpCua => {
             nyx_desktop::host::install_standalone();
-            std::process::exit(nyx_desktop::run_cua_stdio());
+            exit_after_flush(nyx_desktop::run_cua_stdio());
         }
         Launch::McpBridge => {
             let dir = nyx_core::paths::config_dir();
-            std::process::exit(nyx_hub::mcp_bridge::run_stdio(&dir));
+            exit_after_flush(nyx_hub::mcp_bridge::run_stdio(&dir));
         }
         Launch::Doctor { fix } => {
             let dir = nyx_core::paths::config_dir();
             let (text, ok) =
                 nyx_hub::doctor::report(&nyx_hub::doctor::gather(&dir, hub_port(), fix));
             print!("{text}");
-            std::process::exit(if ok { 0 } else { 1 });
+            exit_after_flush(if ok { 0 } else { 1 });
         }
         Launch::OAuth => {
-            std::process::exit(nyx_hub::oauth_cli::run(
+            exit_after_flush(nyx_hub::oauth_cli::run(
                 &nyx_agent::xai_keychain::Keychain,
                 &std::thread::sleep,
                 &mut std::io::stdout(),
@@ -133,22 +133,22 @@ fn main() {
             );
         }
         Launch::BenchLocal => {
-            std::process::exit(nyx_agent::route::local_bench::run_cli());
+            exit_after_flush(nyx_agent::route::local_bench::run_cli());
         }
         Launch::RoutineRun => {
-            std::process::exit(nyx_agent::routine_run::run_cli(
+            exit_after_flush(nyx_agent::routine_run::run_cli(
                 &args[3..],
                 &nyx_core::paths::config_dir(),
             ));
         }
         Launch::RoutineManage => {
-            std::process::exit(nyx_agent::routine_consent::run_cli(
+            exit_after_flush(nyx_agent::routine_consent::run_cli(
                 &args[2..],
                 &nyx_core::paths::config_dir(),
             ));
         }
         Launch::Node => {
-            std::process::exit(nyx_hub::node_client::run_cli(&args[2..]));
+            exit_after_flush(nyx_hub::node_client::run_cli(&args[2..]));
         }
         Launch::Serve => {
             let port = hub_port();
@@ -159,6 +159,13 @@ fn main() {
             }
         }
     }
+    let _ = nyx_agent::outbound_hooks::flush(nyx_agent::outbound_hooks::SHUTDOWN_TIMEOUT);
+}
+
+/// A CLI command can return via process::exit before the dispatcher finishes.
+fn exit_after_flush(code: i32) -> ! {
+    let _ = nyx_agent::outbound_hooks::flush(nyx_agent::outbound_hooks::SHUTDOWN_TIMEOUT);
+    std::process::exit(code)
 }
 
 fn hub_port() -> u16 {

@@ -9,7 +9,7 @@ import {
   subscribe,
   type UnlistenFn,
 } from "./transport";
-import { announcePersonalWrite } from "./personalChanges";
+import { announcePersonalWrite } from "./features/memory/personalChanges";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
@@ -541,6 +541,26 @@ export function toggleMessageReaction(
     conversationId,
     messageId,
     emoji,
+  });
+}
+
+/** Stop / regenerate / copy feedback for an assistant reply. */
+export type ChatFeedbackKind = "stop" | "copy" | "regenerate";
+
+export type RegenDirection = "shorter" | "more_direct" | "deeper" | "different_angle";
+
+export function recordChatFeedback(
+  conversationId: string,
+  messageId: string,
+  kind: ChatFeedbackKind,
+  opts?: { direction?: RegenDirection; replyText?: string },
+): Promise<boolean> {
+  return invoke<boolean>("record_chat_feedback", {
+    conversationId,
+    messageId,
+    kind,
+    direction: opts?.direction ?? null,
+    replyText: opts?.replyText ?? null,
   });
 }
 
@@ -1432,6 +1452,12 @@ export interface MemoryRow {
   learned?: string;
   /** What to keep watching, validating, or improving going forward. */
   continueLearning?: string;
+  /** Pinned so auto-reflection cannot overwrite this card. */
+  pinned?: boolean;
+  /** Typed or edited by the user. */
+  userEdited?: boolean;
+  /** Rolling summary slot key when present. */
+  slotKey?: string | null;
 }
 
 /** The one-time About you cleanup, while its Undo lasts. */
@@ -1649,6 +1675,11 @@ export function pauseMemoryRow(
   return announcePersonalWrite(invoke<MemoryNotes>("pause_memory_row", { id, paused }));
 }
 
+/** Pin or unpin a Personal card so dialogue reflection cannot overwrite it. */
+export function pinMemoryRow(id: string, pinned: boolean): Promise<MemoryNotes> {
+  return announcePersonalWrite(invoke<MemoryNotes>("pin_memory_row", { id, pinned }));
+}
+
 /** The groups a line can be added to: the key sent, and the name shown. */
 export const PERSONAL_ADD_GROUPS = [
   ["about", "About you"],
@@ -1731,6 +1762,13 @@ export function wipePersonal(): Promise<PersonalWiped> {
   return announcePersonalWrite(invoke<PersonalWiped>("wipe_personal"));
 }
 
+/** Pending auto SOUL.md change the Memory page can roll back. */
+export interface SoulRollback {
+  reason: string;
+  seq: number;
+  canRollback: boolean;
+}
+
 /** SOUL / USER / MEMORY tabs in the config memory folder. */
 export interface MemoryFiles {
   soul: string;
@@ -1745,6 +1783,8 @@ export interface MemoryFiles {
   /** Old chat lines still in MEMORY.md, offered once for removal. */
   rawLines: string[];
   rawTidyDone: boolean;
+  /** Auto SOUL.md change waiting for Rollback, when any. */
+  soulRollback?: SoulRollback | null;
 }
 
 export type MemoryTab = "SOUL.md" | "USER.md" | "MEMORY.md";
@@ -1763,6 +1803,11 @@ export function saveMemoryFile(
 
 export function restoreMemoryFile(name: MemoryTab): Promise<MemoryFiles> {
   return invoke<MemoryFiles>("restore_memory_file", { name });
+}
+
+/** Roll back the latest SelfManage SOUL.md ChangeLedger write. */
+export function rollbackSoulMemory(): Promise<MemoryFiles> {
+  return invoke<MemoryFiles>("rollback_soul_memory");
 }
 
 export interface ReflectResult {
@@ -4086,6 +4131,9 @@ export interface FleetLink {
   lastSyncError?: string | null;
   syncState?: "idle" | "synced" | "offline_queued" | "paused" | "error";
   quarantinedSkills?: string[];
+  /** True when this row is the other computer's hub opened back after it
+   * joined here (mesh link), not a join made on this computer. */
+  meshLink?: boolean;
 }
 
 /** Optional background link service status (src-tauri/src/fleet_service/mod.rs). */
@@ -4118,9 +4166,18 @@ export function setFleetService(on: boolean): Promise<FleetServiceView> {
   return invoke<FleetServiceView>("set_fleet_service", { on });
 }
 
+export type TailscaleLinkState =
+  | "notInstalled"
+  | "serviceUnreachable"
+  | "stopped"
+  | "needsLogin"
+  | "running"
+  | "checkFailed";
+
 export interface TailscaleClientStatus {
   installed: boolean;
   running: boolean;
+  state: TailscaleLinkState;
   selfDnsName: string | null;
   selfIps: string[];
   onlinePeers: number;
@@ -4392,18 +4449,17 @@ export interface Preset {
 
 export interface PersonalityPage {
   presets: Preset[];
-  /** The default for every chat. */
+  /** Nyx is the single voice for all chats. */
   current: string;
   /** Custom files that could not be used. */
   problems: string[];
-  /** Adults-only personalities: off leaves the explicit presets out. On only
-   * once the 18+ check was answered yes. */
+  /** Adults-only is enabled only once the 18+ check was answered yes. */
   explicit: boolean;
   /** The switch was turned on before the 18+ check: nothing changed; ask it. */
   ageCheck: boolean;
   /** How crude the jokes get while adults-only is on. */
   heat: Heat;
-  /** Another voice can step in while the topic calls for it. */
+  /** Legacy compatibility field; Nyx is the only voice. */
   dynamicChat: boolean;
 }
 
@@ -6349,18 +6405,6 @@ export interface CodeChanged {
   staged: boolean;
 }
 
-/** Code tab: the workspace's repo, read only. */
-export interface CodeRepo {
-  workspace: string;
-  isRepo: boolean;
-  branch: string | null;
-  upstream: string | null;
-  ahead: number;
-  behind: number;
-  files: CodeChanged[];
-  more: boolean;
-}
-
 export interface CodeDiff {
   path: string;
   text: string;
@@ -6406,102 +6450,8 @@ export interface CodeProjects {
   projects: CodeProject[];
 }
 
-/** Discovered repo rules for orchestrator helpers (Order 918.5 / 918.95). */
-export interface RepoRulesBundle {
-  projectId: string;
-  workspace: string;
-  remoteUrl?: string | null;
-  preferredBranch: string;
-  activeBranch?: string | null;
-  sync?: CodeProjectSync | null;
-  files: Array<{
-    path: string;
-    kind: string;
-    excerpt?: string | null;
-    bytes: number;
-  }>;
-  promptBlock: string;
-}
-
-/** One Claude Code session row for the Code tab import picker. */
-export interface ClaudeSessionRow {
-  id: string;
-  title: string;
-  cwd?: string | null;
-  path: string;
-  turnCount: number;
-  updatedMs: number;
-  matchesWorkspace: boolean;
-}
-
-/** Sanitized Claude Code session context ready for a Code thread. */
-export interface ClaudeImport {
-  title: string;
-  cwd?: string | null;
-  turns: Array<{ role: string; text: string }>;
-  files: string[];
-  context: string;
-}
-
-/** Recent Claude Code sessions matching the open workspace. */
-export function claudeSessionsList(): Promise<ClaudeSessionRow[]> {
-  return invoke<ClaudeSessionRow[]>("claude_sessions_list");
-}
-
-/** Import one Claude Code session JSONL into sanitized context text. */
-export function claudeSessionImport(path: string): Promise<ClaudeImport> {
-  return invoke<ClaudeImport>("claude_session_import", { path });
-}
-
-/** System file picker for a Claude Code `.jsonl`; null when cancelled. */
-export function claudeSessionPick(): Promise<ClaudeImport | null> {
-  return invoke<ClaudeImport | null>("claude_session_pick");
-}
-
 export function codeProjects(): Promise<CodeProjects> {
   return invoke<CodeProjects>("code_projects");
-}
-
-/** Switch to a project from the list, or open a folder by path; the app then works in it. */
-export function codeProjectOpen(path: string): Promise<CodeProjects> {
-  return invoke<CodeProjects>("code_project_open", { path });
-}
-
-/** The system folder picker, then that folder opens; null when the picker was closed. */
-export function codeProjectPick(): Promise<CodeProjects | null> {
-  return invoke<CodeProjects | null>("code_project_pick");
-}
-
-/** Make a project in the work folder and open it. */
-export function codeProjectNew(name: string): Promise<CodeProjects> {
-  return invoke<CodeProjects>("code_project_new", { name });
-}
-
-/** Clone (or reuse) a remote git URL under the work root and open it. */
-export function codeProjectLinkRemote(
-  url: string,
-  preferredBranch?: string | null,
-): Promise<CodeProjects> {
-  return invoke<CodeProjects>("code_project_link_remote", {
-    url,
-    preferredBranch: preferredBranch ?? null,
-  });
-}
-
-/** Set or clear the per-project preferred working branch. */
-export function codeProjectSetBranch(
-  projectId: string,
-  branch?: string | null,
-): Promise<CodeProjects> {
-  return invoke<CodeProjects>("code_project_set_branch", {
-    projectId,
-    branch: branch ?? null,
-  });
-}
-
-/** Discovered repo rules for the open project — same shape helpers receive. */
-export function codeProjectRules(): Promise<RepoRulesBundle> {
-  return invoke<RepoRulesBundle>("code_project_rules");
 }
 
 /** The session's saved plan, as last shown or edited; null when it has none. */
@@ -6509,71 +6459,11 @@ export function codeSessionPlan(conversationId: string): Promise<string | null> 
   return invoke<string | null>("code_session_plan", { conversationId });
 }
 
-/** Where a Code tab session left off. Null when it has no checkpoint. */
-export interface CodeLeftOff {
-  /** First user ask (Order 0.109); omitted on older checkpoints. */
-  ask?: string;
-  goal: string;
-  next: string;
-  blocker: string;
-}
-
-export function codeSessionLeft(conversationId: string): Promise<CodeLeftOff | null> {
-  return invoke<CodeLeftOff | null>("code_session_left", { conversationId });
-}
-
-/** The message Resume sends for this session's checkpoint. */
-export function codeSessionResume(conversationId: string): Promise<string> {
-  return invoke<string>("code_session_resume", { conversationId });
-}
-
-export function codeRepo(): Promise<CodeRepo> {
-  return invoke<CodeRepo>("code_repo");
-}
-
-export function codeDiff(path: string): Promise<CodeDiff> {
-  return invoke<CodeDiff>("code_diff", { path });
-}
-
-/** A Code tab diff range beyond "Uncommitted". */
-export type CodeRange = "turn" | "branch";
-
 /** The files a range changed. `base` names what the branch range compares with. */
 export interface CodeRangeChanges {
   files: CodeChanged[];
   more: boolean;
   base: string | null;
-}
-
-/** Marks the start of an agent turn: "Last turn" compares with this. */
-export function codeTurnMark(): Promise<void> {
-  return invoke<void>("code_turn_mark");
-}
-
-export function codeRangeChanges(range: CodeRange): Promise<CodeRangeChanges> {
-  return invoke<CodeRangeChanges>("code_range_changes", { range });
-}
-
-export function codeRangeDiff(path: string, range: CodeRange): Promise<CodeDiff> {
-  return invoke<CodeDiff>("code_range_diff", { path, range });
-}
-
-/** A same-name project, user, cabin or plugin skill that shadows a built-in. */
-export interface CodeOverriddenBy {
-  scope: "project" | "user" | "cabin" | "plugin" | string;
-  name: string;
-}
-
-/** Code tab: one built-in skill, always listed, even when overridden. */
-export interface CodeBuiltin {
-  name: string;
-  description: string;
-  body: string;
-  overriddenBy: CodeOverriddenBy | null;
-}
-
-export function codeBuiltins(): Promise<CodeBuiltin[]> {
-  return invoke<CodeBuiltin[]>("code_builtins");
 }
 
 /** Code tab: the test command to show. A run needs no confirm. */
@@ -6594,14 +6484,6 @@ export interface CodeTestResult {
   changedFiles: boolean;
 }
 
-/** A redacted chunk of test output, or the end of the run. */
-export interface CodeRunChunk {
-  text: string;
-  done: boolean;
-  exit: number | null;
-  cut: boolean;
-}
-
 /** With `conversationId`, for the folder that session works in. */
 export function codeTestPlan(command?: string | null, conversationId?: string): Promise<CodeTestPlan> {
   return invoke<CodeTestPlan>("code_test_plan", { command: command ?? null, conversationId: conversationId ?? null });
@@ -6617,18 +6499,6 @@ export function codeTestRun(command: string, conversationId?: string): Promise<C
 export type ShellLineVerdict =
   | { verdict: "queue"; command: string; prompt: string }
   | { verdict: "blocked"; command: string; message: string };
-
-export function onCodeRun(
-  handler: (chunk: CodeRunChunk) => void,
-): Promise<UnlistenFn> {
-  return subscribe<CodeRunChunk>("code-run", handler);
-}
-
-/** Stop the running test or deploy and everything it started (desktop app
- * only). Resolves to false when nothing was running. */
-export function codeRunStop(): Promise<boolean> {
-  return invoke<boolean>("code_run_stop");
-}
 
 /** Settings → Code → Pushes and PRs (`shell.json` → `codeShip`). Nothing
  * asks: the rails decide. */
@@ -7235,7 +7105,7 @@ export function nyxTiles(ids: string[]): Promise<Record<string, string>> {
 /** Alert emitted over SSE when a run finishes or needs the user's attention. */
 export interface RemoteAlert {
   id: string;
-  kind: "needs_you" | "run_done" | "automation_done";
+  kind: "needs_you" | "run_done" | "run_error" | "automation_done";
   title: string;
   body: string;
   conversationId?: string | null;

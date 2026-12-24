@@ -32,6 +32,7 @@ import { openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
+import { COMPANION_NAME } from "./brand";
 import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
 import type { Section } from "./sections";
@@ -333,7 +334,8 @@ function PersonalityTile({
   const inner = (
     <>
       {url && <NyxCard className="home-nyx" url={url} path={tile.picture} draggable={false} />}
-      <span className="home-strong">{tile.name || "Default voice"}</span>
+      <span className="home-strong">{COMPANION_NAME}</span>
+      <span className="home-muted">How Nyx responds</span>
     </>
   );
   return remote ? (

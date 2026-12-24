@@ -1,0 +1,1 @@
+- Reject invalid negative Matter brightness levels or cover positions without invoking the device.

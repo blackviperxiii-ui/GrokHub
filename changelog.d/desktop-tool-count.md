@@ -1,1 +1,0 @@
-- Keep the MCP forty-tool test on the nine native desktop tools, including screen_controls and set_control_text.

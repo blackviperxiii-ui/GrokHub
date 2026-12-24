@@ -192,6 +192,8 @@ pub fn fetch_thinking(host: &str, port: u16, token: &str, timeout: Duration) -> 
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: timeout,
         read: Some(timeout),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let resp = agent

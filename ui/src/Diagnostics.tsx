@@ -30,18 +30,33 @@ export function Diagnostics() {
   const [shown, setShown] = useState<DiagnosticsPreview | null>(null);
   const [savedToken, setSavedToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { note, ok, fail } = useNote();
+  const [attempt, setAttempt] = useState(0);
+  const { note, ok, fail, clear } = useNote();
 
   useEffect(() => {
+    let live = true;
     getDiagnostics().then(
       (next) => {
+        if (!live) return;
         if (next && typeof next === "object") setPage(next);
         else fail("Diagnostics aren't available here.");
       },
-      fail,
+      (err) => {
+        if (live) fail(err);
+      },
     );
-    listChats().then((rows) => setChats(Array.isArray(rows) ? rows : []), () => setChats([]));
-  }, [fail]);
+    listChats().then(
+      (rows) => {
+        if (live) setChats(Array.isArray(rows) ? rows : []);
+      },
+      () => {
+        if (live) setChats([]);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [attempt, fail]);
 
   async function change(mode: boolean, includeLogs: boolean) {
     if (busy) return;
@@ -106,7 +121,21 @@ export function Diagnostics() {
 
   if (!page) {
     return note ? (
-      <StatusLine note={note} className="note" />
+      <div className="labs" role="group" aria-label="Diagnostics">
+        <StatusLine note={note} className="note" />
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              clear();
+              setAttempt((n) => n + 1);
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      </div>
     ) : (
       <p className="note settings-loading" role="status">
         Loading diagnostics…
@@ -135,7 +164,14 @@ export function Diagnostics() {
           <div className="labs-row">
             <label>
               Chat to include
-              <select value={chat} onChange={(e) => setChat(e.target.value)}>
+              <select
+                value={chat}
+                onChange={(e) => {
+                  setChat(e.target.value);
+                  setShown(null);
+                  setSavedToken(null);
+                }}
+              >
                 <option value="">{NO_CHAT}</option>
                 {chats.map((row) => (
                   <option key={row.id} value={row.id}>

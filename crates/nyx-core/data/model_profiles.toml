@@ -5,7 +5,7 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-12-21"
+updated = "2026-12-24"
 
 [[model]]
 key = "grok-4.7"
@@ -297,11 +297,84 @@ output = ["text"]
 tools = true
 reasoning = true
 default_effort = "high"
+thinking_off = false
 cutoff = "2026-06"
 source = "platform.claude.com (models, pricing) + Artificial Analysis Intelligence Index v5.0.1"
 verified = "2026-11-12"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Adaptive thinking is always on."
+
+[[model]]
+key = "claude-opus-5.6"
+name = "Claude Opus 5.6"
+provider = "anthropic"
+mirror = "anthropic/claude-opus-5.6"
+aliases = ["claude-opus-5-6"]
+tier = "frontier"
+intelligence = 60
+roles = ["hardest", "escalation", "never_default"]
+caps = { chat = 96, code = 99, tools = 96, reasoning = 99, long_context = 100, vision = 95 }
+best_for = ["hardest", "reasoning", "hard_code"]
+avoid_for = ["chat_quick", "bulk", "classification"]
+speed_tier = "slow"
+cost_efficiency = 12
+tool_reliability = 96
+why = "Escalation-only Claude; never default."
+prompt = 40_000
+cached = 2_000
+cache_write = 50_000
+completion = 200_000
+context = 1_000_000
+max_output = 128_000
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = false
+reasoning = true
+default_effort = "medium"
+thinking_off = false
+cutoff = "2026-10"
+source = "platform.claude.com (models, pricing)"
+verified = "2026-12-21"
+estimate = ["intelligence", "caps", "cached", "cache_write", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+pin = ["structured"]
+note = "Adaptive thinking is always on; Low effort for low latency. Structured outputs are not a strict schema match. Fast mode ($8/$40) coming soon on Claude Platform."
+
+[[model]]
+key = "claude-sonnet-5.6"
+name = "Claude Sonnet 5.6"
+provider = "anthropic"
+mirror = "anthropic/claude-sonnet-5.6"
+aliases = ["claude-sonnet-5-6"]
+tier = "flagship"
+intelligence = 55
+roles = ["hard_code", "long"]
+caps = { chat = 95, code = 98, tools = 95, reasoning = 95, long_context = 100, vision = 95 }
+best_for = ["code", "long_context", "tools", "design", "plan", "reasoning"]
+avoid_for = ["chat_quick", "bulk"]
+speed_tier = "standard"
+cost_efficiency = 45
+tool_reliability = 96
+why = "Strong coding/long workhorse; skip for tiny chat."
+prompt = 20_000
+cached = 1_000
+cache_write = 25_000
+completion = 100_000
+context = 1_000_000
+max_output = 128_000
+input = ["text", "image"]
+output = ["text"]
+tools = true
+structured = false
+reasoning = true
+default_effort = "high"
+thinking_off = false
+cutoff = "2026-10"
+source = "platform.claude.com (models, pricing)"
+verified = "2026-12-21"
+estimate = ["intelligence", "caps", "cached", "cache_write", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
+pin = ["structured"]
+note = "Adaptive thinking is always on; Low effort for low latency. Structured outputs are not a strict schema match."
 
 [[model]]
 key = "claude-opus-5.5"
@@ -493,7 +566,7 @@ reasoning = true
 moderated = false
 hosts = 40
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-21"
+verified = "2026-12-24"
 estimate = ["caps", "hosts", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -510,9 +583,9 @@ speed_tier = "fast"
 cost_efficiency = 82
 tool_reliability = 86
 why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 420
-cached = 410
-completion = 1_840
+prompt = 750
+cached = 150
+completion = 2_500
 context = 1_048_576
 max_output = 943_718
 input = ["text", "image", "video"]
@@ -522,7 +595,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-21"
+verified = "2026-12-24"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -551,7 +624,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-21"
+verified = "2026-12-24"
 estimate = ["caps", "roles", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -568,9 +641,9 @@ speed_tier = "fast"
 cost_efficiency = 85
 tool_reliability = 85
 why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 750
-cached = 75
-completion = 3_000
+prompt = 1_500
+cached = 150
+completion = 6_000
 context = 1_048_576
 max_output = 524_288
 input = ["text", "image", "video"]
@@ -580,7 +653,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-21"
+verified = "2026-11-26"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -1058,9 +1131,9 @@ speed_tier = "fast"
 cost_efficiency = 75
 tool_reliability = 80
 why = "Long-context OpenRouter coding specialist."
-prompt = 2_298
-cached = 1_720
-completion = 89_910
+prompt = 3_000
+cached = 1_500
+completion = 80_000
 context = 1_048_576
 max_output = 943_718
 input = ["text", "image", "video"]
@@ -1070,7 +1143,7 @@ structured = true
 reasoning = true
 moderated = false
 source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-21"
+verified = "2026-12-24"
 estimate = ["caps", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
@@ -1651,7 +1724,6 @@ probation = true
 source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
 estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
-gone_since = "2026-12-21"
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1752,7 +1824,15 @@ key = "prime-intellect/intellect-4:free"
 name = "Prime Intellect: INTELLECT-4 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_048_576
@@ -1766,29 +1846,8 @@ moderated = false
 hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
-verified = "2026-12-21"
-note = "Added by the weekly updater; on a tryout until the router has measured it."
-
-[[model]]
-key = "scaledown/toolcall-fast:free"
-name = "ScaleDown: Toolcall Fast (free)"
-provider = "openrouter"
-tier = "free"
-roles = ["probation"]
-prompt = 0
-completion = 0
-context = 100_000
-max_output = 90_000
-input = ["text"]
-output = ["text"]
-tools = true
-structured = false
-reasoning = false
-moderated = false
-hosts = 1
-probation = true
-source = "openrouter.ai/api/v1/models"
-verified = "2026-12-21"
+verified = "2026-12-24"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1796,7 +1855,15 @@ key = "z-ai/glm-5.3:free"
 name = "Z.ai: GLM 5.3 (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_048_576
@@ -1810,7 +1877,8 @@ moderated = false
 hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
-verified = "2026-12-21"
+verified = "2026-12-24"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
@@ -1818,7 +1886,15 @@ key = "~z-ai/glm-latest:free"
 name = "Z.ai: GLM Latest (free)"
 provider = "openrouter"
 tier = "free"
+intelligence = 12
 roles = ["probation"]
+caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
+best_for = ["chat_quick", "bulk"]
+avoid_for = ["hardest", "sensitive", "long_reasoning"]
+speed_tier = "fast"
+cost_efficiency = 95
+tool_reliability = 65
+why = "Free allowance first for tiny work; never for long or sensitive turns."
 prompt = 0
 completion = 0
 context = 1_048_576
@@ -1832,5 +1908,6 @@ moderated = false
 hosts = 1
 probation = true
 source = "openrouter.ai/api/v1/models"
-verified = "2026-12-21"
+verified = "2026-12-24"
+estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "Added by the weekly updater; on a tryout until the router has measured it."

@@ -37,7 +37,7 @@ pub const GROK_CLI_AUTH_RESPONSE_HEADER: (&str, &str) =
 pub const GROK_CLI_CLIENT_ID_HEADER: (&str, &str) = ("x-grok-client-identifier", "grok-shell");
 pub const GROK_CLI_CLIENT_MODE_HEADER: (&str, &str) = ("x-grok-client-mode", "interactive");
 
-/// Automatic pause duration (24 hours) after 401/403/404/426 or non-JSON responses.
+/// Automatic pause duration (24 hours) after redirects, 401/403/404/426, or non-JSON responses.
 pub const AUTO_TRIP_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Quiet note shown in Settings when the auto-trip pause is active.
@@ -177,6 +177,7 @@ impl GrokCliProxyClient {
         let agent = http::agent(http::Opts {
             connect: Duration::from_secs(20),
             read: Some(idle.saturating_mul(5) / 2 + Duration::from_secs(5)),
+            redirects: 0,
             ..Default::default()
         });
         Self {
@@ -275,6 +276,13 @@ impl GrokCliProxyClient {
         })?;
 
         let status = response.status();
+        if (300..400).contains(&status) {
+            note_trip(nyx_core::now_ms());
+            return Err(ProxyError::Tripped {
+                status,
+                message: "Grok CLI proxy redirects are not allowed".into(),
+            });
+        }
         if status >= 400 {
             let retry_after = retry_after_header(&response);
             let parsed = read_error_parts(response);
@@ -517,6 +525,54 @@ pub(crate) mod tests {
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
         assert_eq!(official_calls.load(Ordering::SeqCst), 0);
         reset_state();
+    }
+
+    #[test]
+    fn mocked_307_refuses_location_trips_pause_and_skips_next_ask() {
+        let _lock = TEST_GUARD.lock().unwrap();
+        reset_state();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/unchecked", destination.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let request = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
+            assert!(request.is_ok());
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let client =
+            GrokCliProxyClient::new("oauth-tok-test", &temp_config(), Duration::from_secs(1))
+                .with_loopback_base(&base)
+                .unwrap();
+        let first = client.try_stream(&sample_req(), &CancelToken::new(), &mut |_| {});
+        let paused = is_paused(nyx_core::now_ms());
+        let second = client.try_stream(&sample_req(), &CancelToken::new(), &mut |_| {});
+        reset_state();
+
+        assert!(matches!(
+            first,
+            Err(ProxyError::Tripped { status: 307, .. })
+        ));
+        assert!(paused);
+        assert!(matches!(
+            second,
+            Err(ProxyError::Fallback(ClientError::Protocol(_)))
+        ));
+        server.join().unwrap();
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

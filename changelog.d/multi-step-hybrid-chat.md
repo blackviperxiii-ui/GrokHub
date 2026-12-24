@@ -1,1 +1,0 @@
-- Chat: Auto can process two or three pasted sources or Markdown sections locally, one at a time, then use the normal online model to compare, synthesize, or summarize their main points. If any local step fails, the complete original request is used instead.

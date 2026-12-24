@@ -2577,6 +2577,43 @@ mod tests {
         assert!(post.snooze && post.delete, "{post:?}");
     }
 
+    /// Standing rule: Pulse Dismiss (×) clears the card and writes nothing to
+    /// reactions.json or learn::hub. Only Not this / dislike / Less train.
+    #[test]
+    fn pulse_dismiss_writes_nothing_to_reactions_or_learn_hub() {
+        let d = dirs("dismiss-neutral", &sample());
+        let learn = d.config.join("learn");
+        std::fs::create_dir_all(&learn).expect("learn");
+        let beliefs = learn.join("beliefs.json");
+        let signals = learn.join("signals.jsonl");
+        // Fresh config: no prior reactions or learn files.
+        assert!(!reactions_path(&d.config).exists());
+        assert!(!beliefs.exists());
+        assert!(!signals.exists());
+
+        let page = act(&d.config, "post-1", Act::Dismiss, &day(), NOW).expect("dismiss");
+        assert!(page.feed.is_empty(), "{page:?}");
+        assert!(
+            !reactions_path(&d.config).exists(),
+            "Dismiss × must not create reactions.json"
+        );
+        assert!(
+            !beliefs.exists(),
+            "Dismiss × must not write learn beliefs"
+        );
+        assert!(
+            !signals.exists(),
+            "Dismiss × must not append learn signals"
+        );
+        // Explicit Not this does train reactions.
+        let d2 = dirs("not-this-trains", &sample());
+        act(&d2.config, "idea-1", Act::NotInterested, &day(), NOW).expect("not interested");
+        assert!(
+            reactions_path(&d2.config).exists(),
+            "Not interested must write reactions.json"
+        );
+    }
+
     #[test]
     fn open_snooze_and_dismiss_feed_card_taste_lightly() {
         let mut cards = sample();

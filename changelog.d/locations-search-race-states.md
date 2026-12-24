@@ -1,0 +1,1 @@
+- Locations: an older slow search can no longer overwrite newer results or reopen them after you clear the box or pick a place, a failed save keeps your search and label, and the screen shows Searching, No matching places found, No saved locations yet, and a Try again alert when saved places fail to load.

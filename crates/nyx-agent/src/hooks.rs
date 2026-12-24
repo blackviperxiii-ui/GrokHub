@@ -268,7 +268,7 @@ fn runnable(hooks: Vec<Loaded>, trusted: bool) -> Vec<Loaded> {
         .collect()
 }
 
-const TRUST_FILE: &str = "trusted_folders.json";
+pub(crate) const TRUST_FILE: &str = "trusted_folders.json";
 
 fn trust_key(workspace: &Path) -> String {
     fs::canonicalize(workspace)

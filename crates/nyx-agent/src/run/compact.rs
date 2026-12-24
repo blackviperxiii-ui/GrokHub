@@ -55,16 +55,10 @@ pub(super) fn maybe_compact_before_step(
     // Compact when the context fills (or before a long-context price step).
     // Re-arm after at least one new turn since the last successful compact.
     let trigger = crate::compact::trigger_tokens(history, state.prompt_mark);
-    let long = crate::route::live::crosses_long_context(
-        &crate::perm::app_config_dir(),
-        input.model,
-        trigger,
-    );
     // xAI bills the whole request at about 2x from 200k prompt tokens, so a
     // Grok chat compacts before that, whatever the model's window.
     let projected = crate::compact::projected_prompt_tokens(history, state.prompt_mark);
-    let step = crate::compact::crosses_price_step(input.model, input.context_length, projected);
-    let over = crate::compact::needs_auto_compact_at(trigger, input.context_length) || long || step;
+    let over = prompt_over_limit(input, trigger, projected);
     let rearmed = state.compacted_once.is_none() || state.turns_since_compact >= 1;
     let may_compact = over && rearmed;
     if may_compact {
@@ -95,12 +89,11 @@ pub(super) fn maybe_compact_before_step(
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
                     let now = crate::compact::trigger_tokens(history, None);
-                    let still = crate::compact::needs_auto_compact_at(now, input.context_length)
-                        || crate::compact::crosses_price_step(
-                            input.model,
-                            input.context_length,
-                            crate::compact::projected_prompt_tokens(history, None),
-                        );
+                    let still = prompt_over_limit(
+                        input,
+                        now,
+                        crate::compact::projected_prompt_tokens(history, None),
+                    );
                     if !(background && still) {
                         break;
                     }
@@ -136,6 +129,19 @@ pub(super) fn maybe_compact_before_step(
         }
     }
     None
+}
+
+// Use the same trigger before compaction and after adopting a background
+// result. A provider's model-specific threshold may be lower than the
+// context window or the fixed xAI price step.
+fn prompt_over_limit(input: &LoopIn<'_>, trigger: u64, projected: u64) -> bool {
+    crate::compact::needs_auto_compact_at(trigger, input.context_length)
+        || crate::route::live::crosses_long_context(
+            &crate::perm::app_config_dir(),
+            input.model,
+            trigger,
+        )
+        || crate::compact::crosses_price_step(input.model, input.context_length, projected)
 }
 
 /// `last_tools` is the tool list of the chat's last request, so a summary
@@ -199,15 +205,15 @@ pub(super) fn run_compact_pass(
             last_tools,
         )
     };
-    crate::hooks::on_compact(input.conversation_id, input.workspace, false);
-    crate::outbound_hooks::emit_turn(
-        &crate::perm::config_dir(),
-        "PostCompact",
-        input.conversation_id,
-        serde_json::json!({}),
-    );
     match compact_result {
         Ok(done) => {
+            crate::hooks::on_compact(input.conversation_id, input.workspace, false);
+            crate::outbound_hooks::emit_turn(
+                &crate::perm::config_dir(),
+                "PostCompact",
+                input.conversation_id,
+                serde_json::json!({}),
+            );
             crate::prefix_guard::note_compaction(&crate::prefix_guard::run_key(
                 input.conversation_id,
                 input.depth,

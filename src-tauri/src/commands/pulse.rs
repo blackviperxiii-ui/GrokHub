@@ -24,6 +24,29 @@ pub(crate) async fn learned_act(
     off_main(move || nyx_core::learn::view::act(act, nyx_core::now_ms())).await?
 }
 
+/// Local-only private learning timeline; not part of paired-web commands.
+#[tauri::command]
+pub(crate) async fn get_growth(
+    state: State<'_, ShellState>,
+) -> Result<Vec<nyx_agent::growth::Entry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || nyx_agent::growth::list(&dir, nyx_core::now_ms())).await
+}
+
+#[tauri::command]
+pub(crate) async fn growth_act(
+    state: State<'_, ShellState>,
+    id: String,
+    action: nyx_agent::growth::Action,
+) -> Result<Vec<nyx_agent::growth::Entry>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        nyx_agent::growth::act(&dir, &id, action, nyx_agent::harness::UndoAsk::from_click())?;
+        Ok(nyx_agent::growth::list(&dir, nyx_core::now_ms()))
+    })
+    .await?
+}
+
 /// The fault report, and backup and move: one of the page's four `/learned`
 /// lines, answered with the text the cabin's chat shows. Nothing is sent.
 #[tauri::command]

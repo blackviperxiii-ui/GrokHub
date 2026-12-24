@@ -1,1 +1,0 @@
-- Auto Router: lock grok-4.20-multi-agent to explicit user picks and tool-free deep multi-angle research, tighten casual research and attention gates, stabilize everyday chat with session hysteresis and deterministic non-bandit routing, and skip retired gone_since models.

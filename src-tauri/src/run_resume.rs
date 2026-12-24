@@ -253,8 +253,14 @@ pub fn run(
     workspace: std::path::PathBuf,
 ) -> RunResult {
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
-    if job.gate.desktop {
-        let desk = crate::agent::native_desktop();
+    let origin = job.gate.origin.and(nyx_agent::web_origin::of_in(
+        config_dir,
+        Some(&job.session_id),
+    ));
+    if job.gate.with_origin(origin).gate().desktop
+        && crate::settings::load(config_dir).desktop_control
+    {
+        let desk = resume_desktop();
         let _ = DesktopOps::call(desk.as_ref(), "screenshot", &serde_json::json!({}));
     }
     let done = unattended::run(unattended::Job {
@@ -291,6 +297,14 @@ pub fn run(
         _ => settle(config_dir, &job.card_id, job.attempt, &end, &result.text),
     }
     result
+}
+
+fn resume_desktop() -> Box<dyn DesktopOps> {
+    #[cfg(test)]
+    if let Some(desk) = tests::watch_desktop() {
+        return desk;
+    }
+    crate::agent::native_desktop()
 }
 
 /// How a resumed run ended: `/bg stop` or Halt stops it, so its card waits in

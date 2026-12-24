@@ -1,0 +1,1 @@
+- Devices: keep Join/Pair after the first computer, list every paired mesh peer with search and per-peer Sync now / Retry.

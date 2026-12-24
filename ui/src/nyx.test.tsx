@@ -402,7 +402,7 @@ function preset(id: string, name: string, custom = false): Preset {
 }
 
 describe("Personality tiles", () => {
-  it("show each voice's picture, and none for a voice with no art", async () => {
+  it("shows Nyx art only, ignoring retired preset art", async () => {
     api.getPersonalities.mockResolvedValue({
       current: "nyx",
       presets: [preset("nyx", "Nyx"), preset("pirate", "Pirate"), preset("pirate-copy", "Pirate copy", true)],
@@ -414,19 +414,18 @@ describe("Personality tiles", () => {
     });
     desktop.call.mockReset().mockImplementation((command, args) => {
       expect(command).toBe("nyx_tiles");
-      expect(args).toEqual({ ids: ["nyx", "pirate", "pirate-copy"] });
+      expect(args).toEqual({ ids: ["nyx"] });
       return Promise.resolve({
         nyx: "brand/nyx-hanging-out.jpg",
         pirate: "brand/nyx/defaults/pirate/1.jpg",
       });
     });
     render(<Personality />);
-    const pirate = await screen.findByRole("listitem", { name: "Pirate" });
-    await waitFor(() => expect(pirate.querySelector(".persona-thumb")).not.toBeNull());
-    const pirateThumb = pirate.querySelector(".persona-thumb");
-    expect(pirateThumb?.getAttribute("poster") ?? pirateThumb?.getAttribute("src")).toContain("pirate/1.jpg");
-    const nyxThumb = screen.getByRole("listitem", { name: "Nyx" }).querySelector(".persona-thumb");
+    const nyx = await screen.findByRole("region", { name: "Nyx" });
+    await waitFor(() => expect(nyx.querySelector(".persona-thumb")).not.toBeNull());
+    const nyxThumb = nyx.querySelector(".persona-thumb");
     expect(nyxThumb?.getAttribute("poster") ?? nyxThumb?.getAttribute("src")).toContain("nyx-hanging-out.jpg");
-    expect(screen.getByRole("listitem", { name: "Pirate copy" }).querySelector(".persona-thumb")).toBeNull();
+    expect(screen.queryByText("Pirate")).toBeNull();
+    expect(screen.queryByText("Pirate copy")).toBeNull();
   });
 });

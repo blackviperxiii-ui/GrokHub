@@ -94,6 +94,18 @@ describe("QuickChips", () => {
     expect(screen.queryByRole("button", { name: "One" })).toBeNull();
   });
 
+  it("routes × on anticipate chips through onHide like any other chip", async () => {
+    // Shell chip_outcome treats anticipate:* × as rating-neutral; the strip
+    // still uses the same onHide path.
+    const onHide = vi.fn();
+    const chips = engineStripChips([
+      chip("anticipate:loop:pack", "Pack for the trip"),
+    ]);
+    render(<QuickChips chips={chips} onTap={vi.fn()} onHide={onHide} />);
+    await userEvent.click(screen.getByRole("button", { name: "Hide Pack for the trip" }));
+    expect(onHide).toHaveBeenCalledWith(chips[0]);
+  });
+
   it("centers a lone chip on the strip ±1px", () => {
     expect(stylesCss).toMatch(/\.quick-chips-items\s*\{[^}]*justify-content:\s*center/s);
     const chips: StripChip[] = [{ id: "a", label: "Alone", hideable: false }];

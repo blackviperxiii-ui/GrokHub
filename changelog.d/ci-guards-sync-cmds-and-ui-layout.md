@@ -1,0 +1,1 @@
+- Fix `scripts/ci-guards.sh` failures: convert 8 sync `#[tauri::command]` handlers (`chat_handoff`, `held_followups`, `memory`) to `async fn` + `off_main()`, move `personalChanges.{ts,test.ts}` to `ui/src/features/memory/` and `useMinWidth.{ts,test.tsx}` to `ui/src/features/rail/`, and shrink `unbounded-commands` baseline from 35 to 32.
