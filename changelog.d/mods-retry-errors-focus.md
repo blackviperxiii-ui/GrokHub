@@ -1,0 +1,1 @@
+- Mods now offers Retry when a list, New finds or search fails, shows plain error messages, says when it could not get ready to pick up a browser download, ignores double clicks on Not for me and Hide suggestions, and returns keyboard focus after closing a For you mod.

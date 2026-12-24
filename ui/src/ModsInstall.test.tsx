@@ -249,6 +249,24 @@ describe("the install sheet", () => {
     expect(files.queryByText("Couldn't open browser.")).not.toBeInTheDocument();
   });
 
+  it("says when it can't wait for a browser download, and clears that once Download works", async () => {
+    const user = userEvent.setup();
+    inst.modsWaitForBrowser.mockRejectedValueOnce(new Error("Couldn't reach the source: timed out"));
+    render(<Drawer />);
+    const files = within(await screen.findByRole("region", { name: "Files" }));
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    expect(await files.findByRole("status")).toHaveTextContent(
+      /^Couldn't get ready to pick up this download, so use Download on Nexus Mods again\. Couldn't reach the source: timed out$/,
+    );
+    expect(files.queryByRole("button", { name: "I downloaded it" })).not.toBeInTheDocument();
+    expect(inst.modsFiles).toHaveBeenCalledTimes(1);
+
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    await waitFor(() => expect(inst.modsFiles).toHaveBeenCalledTimes(2));
+    await screen.findByRole("region", { name: "Files" });
+    expect(screen.queryByText(/Couldn't get ready to pick up/)).not.toBeInTheDocument();
+  });
+
   it("unsubscribes onModsJob even when the component unmounts before subscribe resolves", async () => {
     const unlisten = vi.fn();
     let resolveSub: (fn: () => void) => void = () => {};
@@ -269,6 +287,41 @@ describe("the install sheet", () => {
     await user.click(files.getByRole("button", { name: "Install" }));
     expect(await screen.findByText("Close Stardew Valley first.")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("error lines", () => {
+  const why = new Error("Close Stardew Valley first.");
+
+  it("a failed plan and a failed confirm show the plain message", async () => {
+    const user = userEvent.setup();
+    inst.modsPlanInstall.mockRejectedValueOnce(why);
+    render(<Drawer />);
+    const files = within(await screen.findByRole("region", { name: "Files" }));
+    await user.click(files.getByRole("button", { name: "Install" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. OK$/),
+    );
+
+    inst.modsConfirm.mockRejectedValueOnce(why);
+    await user.click(files.getByRole("button", { name: "Install" }));
+    const sheet = within(await screen.findByRole("dialog"));
+    await user.click(sheet.getByRole("button", { name: "Install" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. OK$/),
+    );
+  });
+
+  it("a failed file list and a failed Installed read show the plain message", async () => {
+    inst.modsFiles.mockRejectedValueOnce(why);
+    const { unmount } = render(<Drawer />);
+    expect((await screen.findByRole("button", { name: "Retry" })).parentElement).toHaveTextContent(
+      /^Close Stardew Valley first\. Retry$/,
+    );
+    unmount();
+    inst.modsInstalled.mockRejectedValueOnce(why);
+    render(<Installed />);
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. Retry$/);
   });
 });
 
