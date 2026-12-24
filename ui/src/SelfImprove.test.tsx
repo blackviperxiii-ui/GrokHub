@@ -135,4 +135,24 @@ describe("SelfImprove", () => {
     expect(await screen.findByText("Reverted by you: Use ctrl+s in deploy")).toBeInTheDocument();
     expect(quietSwitch).not.toBeDisabled();
   });
+
+  it("shows a loading status message while fetching and displays numeric run counts", async () => {
+    let resolveView!: (v: SelfImproveView) => void;
+    api.getSelfImprove.mockReturnValueOnce(new Promise((res) => { resolveView = res; }));
+    render(<SelfImprove />);
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading self-improvement…");
+
+    resolveView(
+      view({
+        bars: [
+          { domain: "system", runs: 4 },
+          { domain: "files", runs: 1 },
+        ],
+      }),
+    );
+    const bars = within(await screen.findByRole("list", { name: "Runs by area" }));
+    expect(bars.getByText("4 runs")).toBeInTheDocument();
+    expect(bars.getByText("1 run")).toBeInTheDocument();
+  });
 });
