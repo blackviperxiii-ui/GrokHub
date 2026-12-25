@@ -624,10 +624,21 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
             ));
         }
     }
-    if p.free_disk_mb < disk_needed_mb(m) {
+    // CAD profiles are intended for image-assisted work. Budget the paired
+    // projector's disk footprint as well as the model (the row's mem_mb
+    // already includes its estimated runtime memory).
+    let disk_need = if crate::local_setup::use_case(m.id) == crate::local_setup::UseCase::Cad3d {
+        let Some(projector) = m.projector.and_then(crate::local_setup::model_by_id) else {
+            return wont_fit("A matching CAD vision projector is unavailable.".into());
+        };
+        disk_needed_mb(m).saturating_add(crate::local_setup::total_download_mb(projector))
+    } else {
+        disk_needed_mb(m)
+    };
+    if p.free_disk_mb < disk_need {
         return wont_fit(format!(
             "Needs {} of free disk; this PC has {}.",
-            size_label(disk_needed_mb(m)),
+            size_label(disk_need),
             size_label(p.free_disk_mb)
         ));
     }
