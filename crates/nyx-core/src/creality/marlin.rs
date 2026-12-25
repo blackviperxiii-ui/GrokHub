@@ -139,21 +139,31 @@ fn temp(reply: &str, mark: &str) -> Option<Temp> {
 
 /// Start `file` from the SD card. Marlin answers `ok` to a file it can't
 /// open too, so only its own "File selected" leads to a start.
-pub(super) fn start(path: &Path, file: &str, wait: Duration) -> Result<(), ControlError> {
+/// `stop` calls it off up to the start itself.
+pub(super) fn start(
+    path: &Path,
+    file: &str,
+    wait: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ControlError> {
     let mut port = serial::open(path).map_err(|e| ControlError::not_sent(e.to_string()))?;
-    start_on(&mut port, file, wait)
+    start_on(&mut port, file, wait, stop)
 }
 
 pub(super) fn start_on(
     port: &mut dyn Port,
     file: &str,
     wait: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), ControlError> {
     let missing = || ControlError::refused(format!("{file} did not open on the SD card"));
     ask(port, "M115", REPLY).map_err(|e| ControlError::not_sent(e.why()))?;
     let opened = ask(port, &format!("M23 {file}"), wait).map_err(|_| missing())?;
     if !opened.contains("File selected") {
         return Err(missing());
+    }
+    if stop() {
+        return Err(ControlError::not_sent("it was stopped first"));
     }
     ask(port, "M24", wait).map(drop).map_err(maybe_ran)
 }
@@ -166,20 +176,32 @@ fn maybe_ran(e: ControlError) -> ControlError {
     }
 }
 
-/// Run `lines` in order, each once. Stops at the first that is not confirmed.
-pub(super) fn run(path: &Path, lines: &[&str], wait: Duration) -> Result<(), ControlError> {
+/// Run `lines` in order, each once. Ends at the first that is not confirmed,
+/// or when `stop` says so.
+pub(super) fn run(
+    path: &Path,
+    lines: &[&str],
+    wait: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ControlError> {
     let mut port = serial::open(path).map_err(|e| ControlError::not_sent(e.to_string()))?;
-    run_on(&mut port, lines, wait)
+    run_on(&mut port, lines, wait, stop)
 }
 
 pub(super) fn run_on(
     port: &mut dyn Port,
     lines: &[&str],
     wait: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), ControlError> {
     // A board that just reset drops what it hears first.
     ask(port, "M115", REPLY).map_err(|e| ControlError::not_sent(e.why()))?;
-    lines
-        .iter()
-        .try_for_each(|line| ask(port, line, wait).map(drop).map_err(maybe_ran))
+    for (nth, line) in lines.iter().enumerate() {
+        match (stop(), nth) {
+            (true, 0) => return Err(ControlError::not_sent("it was stopped first")),
+            (true, _) => return Err(ControlError::unknown("it was stopped part way")),
+            _ => ask(port, line, wait).map(drop).map_err(maybe_ran)?,
+        }
+    }
+    Ok(())
 }

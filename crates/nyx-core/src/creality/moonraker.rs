@@ -41,7 +41,8 @@ fn parse(body: &Value) -> Option<Telemetry> {
         Some("paused") => JobState::Paused,
         Some("complete") => JobState::Complete,
         Some("cancelled") => JobState::Stopped,
-        Some("error") => JobState::Error,
+        // Klipper is ready, so this is how the last print ended.
+        Some("error") => JobState::Stopped,
         _ => JobState::Unknown,
     };
     let temp = |heater: &str| {

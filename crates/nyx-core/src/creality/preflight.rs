@@ -196,10 +196,11 @@ pub fn preflight(target: &Target, ask: PreflightAsk) -> Result<Preflight, String
             "Name the sliced file as it is on the printer: no folder, quotes or line breaks, and up to {MAX_NAME} characters."
         ));
     }
-    if snap.fingerprint.bucket == Bucket::Marlin && !super::control::plain_name(file) {
+    if snap.fingerprint.bucket == Bucket::Marlin
+        && (!super::control::plain_name(file) || file.contains(' '))
+    {
         return Err(
-            "Over USB the file name can have only plain letters, digits, spaces and . _ - + ( )."
-                .into(),
+            "Over USB the file name can have only plain letters, digits and . _ - + ( ).".into(),
         );
     }
     let found = find_file(target, &snap.fingerprint, file)?;
@@ -208,7 +209,7 @@ pub fn preflight(target: &Target, ask: PreflightAsk) -> Result<Preflight, String
 
 /// Characters that show nothing or turn the text around them.
 pub fn hides(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{e0000}'..='\u{e007f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// A sliced file as the printer has it.
@@ -265,13 +266,19 @@ pub(super) fn find_file(
                             "consumables",
                             "filamentWeight",
                             "material",
+                            "file_size",
+                            "create_time",
                         ],
                     ),
                 })
             })
         }
         Bucket::OctoPrint => {
-            octoprint::has_file(*ip, ports.octoprint, target.key.as_deref(), file).then(named)
+            let entry = octoprint::file(*ip, ports.octoprint, target.key.as_deref(), file);
+            entry.map(|entry| OnPrinter {
+                record: record(&entry, &["size", "date", "hash"]),
+                ..named()
+            })
         }
         Bucket::Halot | Bucket::Marlin => None,
     })

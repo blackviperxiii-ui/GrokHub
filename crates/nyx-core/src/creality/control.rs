@@ -258,9 +258,15 @@ pub fn act(
         Link::Usb { path } => {
             let lines = action.gcode();
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let ran = marlin::run(path, &lines, MARLIN_WAIT);
-            if jog && ran.is_err() {
-                let _ = marlin::run(path, &["G90"], MARLIN_WAIT);
+            let ran = marlin::run(path, &lines, MARLIN_WAIT, stop);
+            let after: &[&str] = match action {
+                Action::Jog { .. } => &["G90"],
+                // The heaters go off even when the stop was not confirmed.
+                Action::Cancel => &["M104 S0", "M140 S0"],
+                _ => &[],
+            };
+            if ran.is_err() && !after.is_empty() {
+                let _ = marlin::run(path, after, MARLIN_WAIT, &|| false);
             }
             return ran.map(|()| Sent { confirmed: true });
         }
@@ -268,7 +274,14 @@ pub fn act(
     };
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
-        return act_stock(&mut ws, &action, pace);
+        halted(stop)?;
+        let sent = act_stock(&mut ws, &action, pace);
+        if jog && sent.is_err() {
+            if let Ok(mut ws) = stock::Session::open(ip, ports.stock) {
+                let _ = ws.set(json!({"gcodeCmd": "G90"}));
+            }
+        }
+        return sent;
     }
     let sent = match now.fingerprint.bucket {
         Bucket::Halot => halot::command(
@@ -401,13 +414,19 @@ fn temps_fit(asked: [Option<f32>; 3], limits: Limits) -> Result<(), ControlError
 /// would start a print past its checks or replace the firmware, and a heater
 /// target past its limit.
 fn gcode_lines(code: &str, limits: Limits) -> Result<Vec<String>, ControlError> {
-    // Pick, start, write, run or resume a file; loops and stored commands
-    // that could hold one of those; flash firmware.
-    let barred = |m: u32| {
-        matches!(
-            m,
-            23 | 24 | 28 | 32 | 98 | 808 | 810..=819 | 928 | 997 | 1000
-        )
+    // A list of what may go out, because firmware keeps adding codes that
+    // run files, drive pins or store other commands.
+    let known = |letter: &str, code: u32| match letter {
+        "G" => matches!(code, 0..=4 | 10..=12 | 21 | 27..=30 | 34 | 90..=92),
+        // Motors, extrusion mode, heaters, fans, reports, limits, speed,
+        // sound, waits, leveling and saved settings.
+        "M" => matches!(
+            code,
+            17 | 18 | 20 | 73 | 82..=84 | 104..=107 | 109 | 114 | 115 | 117 | 119 | 140 | 141
+                | 190 | 191 | 201 | 203..=205 | 211 | 220 | 221 | 290 | 300 | 303 | 400 | 412
+                | 420 | 500 | 501 | 503 | 851 | 900
+        ),
+        _ => code <= 255,
     };
     let mut lines = Vec::new();
     for raw in code.lines() {
@@ -418,34 +437,39 @@ fn gcode_lines(code: &str, limits: Limits) -> Result<Vec<String>, ControlError> 
         let word = line.split_whitespace().next().unwrap_or("");
         let (letter, number) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
         let plain = matches!(letter, "G" | "M" | "T")
-            && number.parse::<f32>().is_ok()
-            && number.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            && (1..=4).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit());
         if !plain || line.len() > 120 || !line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
             return Err(ControlError::refused(format!(
                 "{:?} is not a plain G, M or T command",
                 line.chars().take(40).collect::<String>()
             )));
         }
-        let whole: u32 = number.split('.').next().unwrap_or("").parse().unwrap_or(0);
-        if letter == "M" && barred(whole) {
+        let code: u32 = number.parse().unwrap_or(u32::MAX);
+        if !known(letter, code) {
             return Err(ControlError::refused(format!(
-                "{word} would start a print or change the firmware without the print checks"
+                "{word} is not one of the commands Nyx sends. Run it at the printer"
             )));
         }
-        let max = match (letter, whole) {
+        let max = match (letter, code) {
             ("M", 104 | 109 | 303) => Some(cap(limits.nozzle, HOTTEST.0)),
             ("M", 140 | 190) => Some(cap(limits.bed, HOTTEST.1)),
             ("M", 141 | 191) => Some(cap(limits.chamber, HOTTEST.2)),
             _ => None,
         };
-        // Every number on a heater line counts, whatever letter it follows.
-        let hottest = line[word.len()..]
-            .split(|c: char| !c.is_ascii_digit() && c != '.')
-            .filter_map(|n| n.parse::<f32>().ok())
-            .fold(0.0, f32::max);
-        if max.is_some_and(|max| hottest > max) {
+        // A heater line is letters with plain numbers, and every number is
+        // held to the cap, whatever letter it follows.
+        let fits = |max: f32| {
+            line[word.len()..].split_whitespace().all(|part| {
+                let number = part.trim_start_matches(|c: char| c.is_ascii_uppercase());
+                part.len() == number.len() + 1
+                    && number.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && number.parse::<f32>().is_ok_and(|n| n <= max)
+            })
+        };
+        if max.is_some_and(|max| !fits(max)) {
             return Err(ControlError::refused(format!(
-                "{line} is hotter than the printer allows"
+                "{line} is hotter than the printer allows, or not a plain temperature"
             )));
         }
         lines.push(line.to_string());
@@ -619,7 +643,8 @@ pub fn start(
     halted(stop)?;
     let (ip, ports) = match &target.link {
         Link::Usb { path } => {
-            return marlin::start(path, &file, MARLIN_WAIT).map(|()| Sent { confirmed: true });
+            return marlin::start(path, &file, MARLIN_WAIT, stop)
+                .map(|()| Sent { confirmed: true });
         }
         Link::Lan { ip, ports } => (*ip, *ports),
     };
@@ -790,26 +815,32 @@ pub fn watch_slots(
     let began = Instant::now();
     let mut lost_since = None;
     let mut ran = false;
-    let mut layer = 0;
+    // The layer this print is on. The last print's layer can stay on show
+    // while this one gets ready, so it counts only once it was seen to move.
+    let mut layer: Option<u32> = None;
+    let mut moved = false;
     while !over() {
         match snapshot(target) {
             Ok(now) if seen.same_printer(&now.fingerprint) => {
                 lost_since = None;
-                let at_layer = now.telemetry.layer.unwrap_or(0);
                 let state = now.telemetry.state;
+                let at_layer = now.telemetry.layer.unwrap_or(0);
+                let back = state == JobState::Printing && layer.is_some_and(|l| at_layer < l);
                 // Ready again, or back on an earlier layer: that print is
                 // over, and the next one was not approved with these spools.
-                if (state.ready() && (ran || began.elapsed() >= pace.quiet))
-                    || (state == JobState::Printing && at_layer < layer)
-                {
+                if (state.ready() && (ran || began.elapsed() >= pace.quiet)) || (back && moved) {
                     return SlotWatch::Over;
                 }
                 ran |= state.busy();
-                layer = layer.max(at_layer);
-                if let Some(at) = slot_fault(&now, plan).filter(|_| !over()) {
+                if state == JobState::Printing {
+                    moved |= at_layer == 0 || layer.is_some_and(|l| at_layer != l);
+                    layer = Some(at_layer);
+                }
+                let wrong = slot_fault(&now, plan).filter(|_| moved && !over());
+                if let Some(at) = wrong {
                     return SlotWatch::Wrong {
                         at,
-                        paused: pause_once(target, pace),
+                        paused: pause_once(target, plan, pace),
                     };
                 }
             }
@@ -824,13 +855,19 @@ pub fn watch_slots(
     SlotWatch::Over
 }
 
-fn pause_once(target: &Target, pace: Pace) -> bool {
+fn pause_once(target: &Target, plan: &SlotPlan, pace: Pace) -> bool {
     let Link::Lan { ip, ports } = &target.link else {
         return false;
     };
     stock::Session::open(*ip, ports.stock)
         .map_err(ControlError::not_sent)
-        .and_then(|mut ws| act_stock(&mut ws, &Action::Pause, pace))
+        .and_then(|mut ws| {
+            let now = ws.telemetry();
+            if now.state != JobState::Printing || now.file.as_deref() != Some(&plan.file) {
+                return Err(ControlError::refused("that print is not running any more"));
+            }
+            act_stock(&mut ws, &Action::Pause, pace)
+        })
         .is_ok_and(|sent| sent.confirmed)
 }
 

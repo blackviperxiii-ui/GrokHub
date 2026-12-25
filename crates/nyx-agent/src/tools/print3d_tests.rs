@@ -498,6 +498,8 @@ fn a_wrong_spool_pauses_the_print_and_tells_the_chat() {
         run_at(&ctx, None, START, &json!({}), PACE)
     });
     assert!(!started.failed, "{}", started.text);
+    // The watch looks at the print before its first layer.
+    std::thread::sleep(Duration::from_millis(500));
     {
         let mut state = bed.state.lock().unwrap();
         state.insert("layer".into(), json!(1));
@@ -583,6 +585,20 @@ fn a_new_file_or_address_while_the_card_is_up_starts_nothing() {
     Bed::fleet(9).save(&bed.dir).unwrap();
     let out = bed.call(&Person::presses("Start print"), START, json!({}));
     assert!(out.text.contains("at another address now"), "{}", out.text);
+    assert_eq!(bed.told(), [""; 0]);
+}
+
+#[test]
+fn a_file_on_its_way_holds_off_checks_and_starts() {
+    let bed = Bed::new("sending", "PLA", true);
+    assert!(!bed.check().failed);
+    let held = Busy::hold("K2", "127.0.0.1".into()).unwrap();
+    let person = Person::presses("Start print");
+    let out = bed.call(&person, START, json!({}));
+    assert!(out.text.contains("on its way to K2"), "{}", out.text);
+    assert!(bed.check().text.contains("on its way to K2"));
+    drop(held);
+    assert!(!bed.check().failed);
     assert_eq!(bed.told(), [""; 0]);
 }
 

@@ -615,22 +615,31 @@ fn a_wrong_slot_pauses_the_print_once_and_never_cancels_it() {
     let (target, seen) = (checks.printer().0.clone(), checks.printer().1.clone());
     let plan = checks.slot_plan().unwrap();
     start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap();
-    {
+    let show = |layer: i64, from_wrong: i64| {
         let mut state = fake.state.lock().unwrap();
-        state.insert("layer".into(), json!(1));
-        state["boxsInfo"]["materialBoxs"][1]["materials"][1]["selected"] = json!(1);
-    }
+        state.insert("layer".into(), json!(layer));
+        state["boxsInfo"]["materialBoxs"][1]["materials"][1]["selected"] = json!(from_wrong);
+    };
+    // The last print's layer is still on show while this one purges.
+    show(200, 1);
     let wrong = SlotRef {
         box_id: 1,
         slot_id: 1,
     };
-    assert_eq!(
-        watch_slots(&target, &seen, &plan, PACE, &GO),
-        SlotWatch::Wrong {
-            at: wrong,
-            paused: true
-        }
-    );
+    let end = std::thread::scope(|s| {
+        let watch = s.spawn(|| watch_slots(&target, &seen, &plan, PACE, &GO));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fake.count("pause"), 0);
+        show(0, 0);
+        std::thread::sleep(Duration::from_millis(500));
+        show(1, 1);
+        watch.join().unwrap()
+    });
+    let paused = SlotWatch::Wrong {
+        at: wrong,
+        paused: true,
+    };
+    assert_eq!(end, paused);
     assert_eq!(fake.count(r#"set {"pause":1}"#), 1);
     assert_eq!(fake.count("stop"), 0);
 }
@@ -722,10 +731,12 @@ fn the_watch_ends_with_its_own_print() {
         // The same without the stop being seen: it is back on layer 1.
         &[("state", 1), ("layer", 1)][..],
     ] {
-        set(&[("state", 1), ("layer", 7)], 0);
+        set(&[("state", 1), ("layer", 6)], 0);
         let end = std::thread::scope(|s| {
             let watch = s.spawn(|| watch_slots(&target, &seen, &plan, slow, &GO));
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(Duration::from_millis(500));
+            set(&[("state", 1), ("layer", 7)], 0);
+            std::thread::sleep(Duration::from_millis(500));
             set(next, 1);
             watch.join().unwrap()
         });
@@ -804,6 +815,35 @@ fn another_file_or_printer_since_the_checks_starts_nothing() {
         "{swapped}"
     );
 
+    // OctoPrint tells files of one name apart by their hash.
+    let mut octo = Fake::new();
+    let hash = std::sync::Arc::new(std::sync::Mutex::new("one"));
+    let now = std::sync::Arc::clone(&hash);
+    octo.ports.octoprint = octo.http(move |line, _| match line {
+        "GET /api/version" => Some((200, json!({"text": "OctoPrint 1.11.0"}))),
+        "GET /api/printer?exclude=sd" => Some((
+            200,
+            json!({"state": {"flags": {"operational": true, "ready": true}}}),
+        )),
+        "GET /api/files/local/cube.gcode" => Some((
+            200,
+            json!({"name": "cube.gcode", "hash": *now.lock().unwrap()}),
+        )),
+        l if l.starts_with("POST") => Some((204, json!({}))),
+        _ => None,
+    });
+    let permit = StartPermit::new(receipt(&octo, ask()), tapped()).unwrap();
+    *hash.lock().unwrap() = "two";
+    assert!(matches!(
+        start(permit, PACE, &GO),
+        Err(ControlError::Refused(_))
+    ));
+    assert_eq!(octo.heard(), [""; 0]);
+    let permit = StartPermit::new(receipt(&octo, ask()), tapped()).unwrap();
+    // It answers before the print has begun, so that is not a sign it did.
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: false }));
+    assert_eq!(octo.count("POST /api/files/local/cube.gcode"), 1);
+
     let moved = go(&|| *MAC.lock().unwrap() = "aa:bb:cc:00:00:02");
     assert!(moved.contains("not the one that was approved"), "{moved}");
     assert_eq!(fake.count("set "), 0);
@@ -830,7 +870,7 @@ fn a_file_name_can_t_carry_a_command_or_hide_on_the_card() {
     }
     // And the last place before the wire, whatever got past the first.
     let mut port = Script::new(|_| V3_SE);
-    let went = marlin::run_on(&mut port, &["M23 a\nM24"], Duration::from_millis(100));
+    let went = marlin::run_on(&mut port, &["M23 a\nM24"], Duration::from_millis(100), &GO);
     assert!(matches!(went, Err(ControlError::NotSent(_))), "{went:?}");
     assert_eq!(port.heard, ["M115"]);
 }
@@ -842,7 +882,7 @@ fn a_usb_print_starts_only_when_its_file_opened() {
         "M115" => V3_SE,
         _ => "open failed, File: cube.gco.\nok\n",
     });
-    let went = marlin::start_on(&mut gone, "cube.gco", wait);
+    let went = marlin::start_on(&mut gone, "cube.gco", wait, &GO);
     assert!(matches!(went, Err(ControlError::Refused(_))), "{went:?}");
     assert_eq!(gone.heard, ["M115", "M23 cube.gco"]);
 
@@ -851,8 +891,14 @@ fn a_usb_print_starts_only_when_its_file_opened() {
         "M24" => "ok\n",
         _ => "File opened: cube.gco Size: 9\nFile selected\nok\n",
     });
-    assert_eq!(marlin::start_on(&mut there, "cube.gco", wait), Ok(()));
+    assert_eq!(marlin::start_on(&mut there, "cube.gco", wait, &GO), Ok(()));
     assert_eq!(there.heard, ["M115", "M23 cube.gco", "M24"]);
+
+    // Stop pressed while the file opened.
+    there.heard.clear();
+    let went = marlin::start_on(&mut there, "cube.gco", wait, &|| true);
+    assert!(matches!(went, Err(ControlError::NotSent(_))), "{went:?}");
+    assert_eq!(there.heard, ["M115", "M23 cube.gco"]);
 }
 
 // --- Other commands ---
@@ -979,6 +1025,13 @@ fn raw_g_code_can_t_start_a_print_past_its_checks() {
         "M1000",
         "M28 auto0.g",
         "M810 M24",
+        "M65559 cube.gcode",
+        "M30 cube.gcode",
+        "M42 P1 S255",
+        "M118 //action:start",
+        "G26 H240",
+        "M104 S400.0.0",
+        "M140 S9e9",
         "M104 S321",
         "M109 R900",
         "M140 S121",
@@ -1031,7 +1084,7 @@ fn a_usb_line_with_no_ok_is_not_sent_again() {
         _ => "ok\n",
     });
     let wait = Duration::from_millis(100);
-    let went = marlin::run_on(&mut port, &["M23 cube.gcode", "M24"], wait);
+    let went = marlin::run_on(&mut port, &["M23 cube.gcode", "M24"], wait, &GO);
     assert!(matches!(went, Err(ControlError::Unknown(_))), "{went:?}");
     assert_eq!(port.heard, ["M115", "M23 cube.gcode"]);
 
@@ -1040,7 +1093,7 @@ fn a_usb_line_with_no_ok_is_not_sent_again() {
         _ => "Error:Unknown command\nok\n",
     });
     // The head may have moved before the error.
-    let went = marlin::run_on(&mut port, &["G29"], wait);
+    let went = marlin::run_on(&mut port, &["G29"], wait, &GO);
     assert!(matches!(went, Err(ControlError::Unknown(_))), "{went:?}");
 }
 

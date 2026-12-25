@@ -269,6 +269,12 @@ fn telemetry(state: &Map<String, Value>, fault: Option<String>) -> Telemetry {
             (Some(4.0), _) => JobState::Stopped,
             (Some(0.0), None) => JobState::Idle,
             (Some(0.0), Some(_)) if progress >= Some(100.0) => JobState::Complete,
+            // A job that starts sets its heaters; a stopped one leaves its name.
+            (Some(0.0), Some(_))
+                if n("targetNozzleTemp") == Some(0.0) && n("targetBedTemp0") == Some(0.0) =>
+            {
+                JobState::Idle
+            }
             // Between states: starting a job, or finishing a move after a stop.
             (Some(0.0 | 7.0 | 9.0), _) => JobState::Preparing,
             _ => JobState::Unknown,

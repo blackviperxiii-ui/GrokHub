@@ -65,13 +65,12 @@ fn parse(printer: &Value, job: &Value) -> Option<Telemetry> {
     })
 }
 
-/// Whether OctoPrint has the sliced file `name`.
-pub(super) fn has_file(ip: IpAddr, port: u16, key: Option<&str>, name: &str) -> bool {
+/// OctoPrint's record of the sliced file `name`, when it has one.
+pub(super) fn file(ip: IpAddr, port: u16, key: Option<&str>, name: &str) -> Option<Value> {
     get(
         ip,
         port,
         &format!("/api/files/local/{}", super::http::encode(name)),
         key,
     )
-    .is_some()
 }

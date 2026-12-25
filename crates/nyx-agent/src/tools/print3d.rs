@@ -53,7 +53,7 @@ struct Bench {
     /// Checks that passed and have not started a print, by chat and printer,
     /// with the lines their card shows.
     receipts: BTreeMap<(String, String), (Receipt, String, u64)>,
-    /// Counts what changed under a printer's name: a new file, a new address.
+    /// Counts, by address, what changed at a printer: a new file, a new name.
     /// Checks from before the count moved are void, even once their card is
     /// up.
     changes: BTreeMap<String, u64>,
@@ -66,21 +66,49 @@ struct Bench {
     watched: BTreeMap<String, String>,
     /// USB printers a person let Nyx connect to since the app started.
     usb: BTreeSet<PathBuf>,
+    /// Addresses a file or a start is on its way to.
+    busy: BTreeSet<String>,
 }
 
 static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
 
 impl Bench {
-    /// Void every check and remembered file for `printer`, in every chat.
-    fn changed(&mut self, printer: &str) {
-        *self.changes.entry(printer.to_string()).or_default() += 1;
-        self.receipts.retain(|(_, p), _| p != printer);
-        self.jobs.retain(|(_, p), _| p != printer);
+    /// Void every check and remembered file for the printer called `name` at
+    /// `at`, in every chat and under every name it is saved as.
+    fn changed(&mut self, name: &str, at: &str) {
+        *self.changes.entry(at.to_string()).or_default() += 1;
+        self.receipts
+            .retain(|(_, n), (r, ..)| n != name && place(r.printer().0) != at);
+        self.jobs.retain(|(_, n), _| n != name);
     }
 
-    fn count(&self, printer: &str) -> u64 {
-        self.changes.get(printer).copied().unwrap_or(0)
+    fn count(&self, at: &str) -> u64 {
+        self.changes.get(at).copied().unwrap_or(0)
     }
+}
+
+/// Holds a printer while a file or a start is on its way to it, so neither
+/// crosses the other.
+struct Busy(String);
+
+impl Busy {
+    fn hold(name: &str, at: String) -> Result<Self, String> {
+        if bench(|b| b.busy.insert(at.clone())) {
+            Ok(Self(at))
+        } else {
+            Err(busy(name))
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        bench(|b| b.busy.remove(&self.0));
+    }
+}
+
+fn busy(name: &str) -> String {
+    format!("A file or a start is on its way to {name} from Nyx right now, so nothing was started. Wait for it to end.")
 }
 
 fn bench<R>(use_it: impl FnOnce(&mut Bench) -> R) -> R {
@@ -339,11 +367,15 @@ fn preflight(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
     usb_open(&target)?;
     let file = str_field(args, "file");
     let key = (ctx.session.unwrap_or("").to_string(), name.clone());
+    let at = place(&target);
+    if bench(|b| b.busy.contains(&at)) {
+        return Err(busy(&name));
+    }
     let (job, count) = bench(|b| {
         // New checks replace old ones, passed or not.
         b.receipts.remove(&key);
         let job = b.jobs.get(&key).filter(|(of, _)| *of == file);
-        (job.map(|(_, job)| job.clone()), b.count(&name))
+        (job.map(|(_, job)| job.clone()), b.count(&at))
     });
     let ask = PreflightAsk {
         file,
@@ -450,7 +482,8 @@ fn add(args: &Value) -> Result<String, String> {
         .known(&config)
         .into_iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(&name));
-    let was = old.as_ref().map(|(n, _)| n.clone());
+    let was = old.as_ref().map(|(n, t)| (n.clone(), place(t)));
+    let at = place(&target);
     if let Some((_, old)) = old.filter(|(_, old)| old.link != target.link) {
         let ask = format!(
             "Point {name} at another printer?\n\n• Now: {}\n• New: {}",
@@ -469,6 +502,13 @@ fn add(args: &Value) -> Result<String, String> {
         if !mcp::confirm(CARD, &ask, "Connect") {
             return Err("The person didn't connect it. Nothing was opened.".into());
         }
+    }
+    if args.get("octoprint").and_then(Value::as_bool) == Some(true) {
+        target.key = mcp::ask_secret(
+            CARD,
+            "Paste this OctoPrint's API key. It is in OctoPrint under Settings, Application Keys.",
+            "API key",
+        );
     }
     let print = creality::probe(&target).map_err(|e| e.to_string())?;
     if print.bucket == creality::Bucket::Halot {
@@ -489,8 +529,8 @@ fn add(args: &Value) -> Result<String, String> {
     fleet.save(&config)?;
     bench(|b| {
         // The saved name may have been typed in another case.
-        for name in [Some(&name), was.as_ref()].into_iter().flatten() {
-            b.changed(name);
+        for (name, at) in was.iter().chain([&(name.clone(), at)]) {
+            b.changed(name, at);
             b.plans.remove(name);
         }
     });
@@ -519,9 +559,12 @@ fn upload(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
     let key = (ctx.session.unwrap_or("").to_string(), name.clone());
     // Checks don't outlive a new file, in any chat, nor do any that ran while
     // it was on its way.
-    bench(|b| b.changed(&name));
+    let at = place(&target);
+    let held = Busy::hold(&name, at.clone())?;
+    bench(|b| b.changed(&name, &at));
     let sent = creality::upload(&target, &file, &bytes);
-    bench(|b| b.changed(&name));
+    bench(|b| b.changed(&name, &at));
+    drop(held);
     sent.map_err(|e| e.to_string())?;
     let uses = match &job {
         Some(job) => job
@@ -590,13 +633,16 @@ fn start(ctx: &ToolCtx<'_>, args: &Value, pace: Pace) -> Result<String, String> 
             "The person didn't start it, so nothing was sent to {name}. Don't ask again unless they do."
         ));
     }
-    if bench(|b| b.count(&name)) != count {
+    let at = place(&target);
+    let held = Busy::hold(&name, at.clone())?;
+    if bench(|b| b.count(&at)) != count {
         return Err(format!(
             "A file or the address of {name} changed while the card was up, so nothing was started. Run {PREFLIGHT} again."
         ));
     }
     let sent = StartPermit::new(receipt, UserTap::on_card(shown))
         .and_then(|permit| creality::start(permit, pace, ctx.stop));
+    drop(held);
     // A start that may have gone through is watched like one that did.
     if !matches!(
         sent,
@@ -726,7 +772,9 @@ fn action(args: &Value) -> Result<(Action, String, &'static str), String> {
                 ("nozzle", n("nozzle")),
                 ("bed", n("bed")),
                 ("chamber", n("chamber")),
-            ];
+            ]
+            // Whole degrees, so the card and the printer agree.
+            .map(|(what, t)| (what, t.map(f32::round)));
             let list: Vec<String> = temps
                 .iter()
                 .filter_map(|(what, t)| Some(format!("{what} to {:.0} °C", (*t)?)))
@@ -845,7 +893,8 @@ pub fn add_schema() -> Value {
         json!({
             "name": {"type": "string", "description": "What the person calls it."},
             "address": {"type": "string", "description": "IP address, like 192.168.1.40."},
-            "usb": {"type": "string", "description": "USB port, like /dev/ttyUSB0 or COM3."}
+            "usb": {"type": "string", "description": "USB port, like /dev/ttyUSB0 or COM3."},
+            "octoprint": {"type": "boolean", "description": "It runs OctoPrint. Asks the person for its API key on a card; never ask for the key in chat."}
         }),
         &["name"],
     )
