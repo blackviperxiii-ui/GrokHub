@@ -2439,7 +2439,7 @@ mod tests {
             .iter()
             .map(|(n, _)| n.to_string())
             .collect();
-        assert_eq!(want.len(), 28);
+        assert_eq!(want.len(), 31);
         want.sort();
         fs::create_dir_all(repo.join(".grok/skills/repo-lint")).unwrap();
         fs::write(
@@ -2473,6 +2473,52 @@ mod tests {
         assert!(!ok.failed, "{}", ok.text);
         assert!(ok.text.contains("source=\"chat\""), "{}", ok.text);
         assert!(ok.text.contains("TL;DR"), "{}", ok.text);
+
+        // Print Lab ships as an on-demand app-owned Chat skill, not a
+        // generated upstream vstack entry (which Chat refuses).
+        for (name, markers) in [
+            (
+                "print-lab",
+                [
+                    "print3d_preflight",
+                    "native one-tap approval",
+                    "Never auto-retry",
+                ],
+            ),
+            (
+                "creality-tuning",
+                ["enableSelfTest: 1", "enableSelfTest: 0", "wrong CFS slot"],
+            ),
+            (
+                "blender-splitting",
+                [
+                    "blender_inspect_scene",
+                    "Cleave as GUI co-pilot only",
+                    "Never buy it",
+                ],
+            ),
+        ] {
+            assert!(want.iter().any(|n| n == name));
+            assert!(!BUILTIN_ALWAYS_ON.contains(&name));
+            assert!(!is_vstack_skill_name(name));
+            let loaded = tool_run_for_session(
+                &repo,
+                Some(chat_session),
+                &serde_json::json!({ "name": name }),
+            );
+            assert!(!loaded.failed, "{name}: {}", loaded.text);
+            assert!(loaded.text.contains("source=\"chat\""), "{}", loaded.text);
+            for marker in markers {
+                assert!(loaded.text.contains(marker), "{name}: missing {marker}");
+            }
+        }
+        let index = crate::chat_skills::reminder(&cfg.join("skills"));
+        assert!(index.contains("- print-lab:"));
+        assert!(index.contains("- creality-tuning:"));
+        assert!(index.contains("- blender-splitting:"));
+        assert!(!index.contains("enableSelfTest: 1"));
+        assert!(!index.contains("print3d_preflight"));
+        assert!(!index.contains("Cleave as GUI co-pilot only"));
 
         let denied = tool_run_for_session(
             &repo,

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `(folder, SKILL.md)` for every preloaded Chat skill: wave 1, then wave 2.
+/// `(folder, SKILL.md)` for every preloaded Chat skill: waves 1–2, then Print Lab.
 pub const CHAT_SKILLS: &[(&str, &str)] = &[
     (
         "write-and-edit",
@@ -126,6 +126,18 @@ pub const CHAT_SKILLS: &[(&str, &str)] = &[
         "habit-and-goal-coach",
         include_str!("../assets/chat-skills/habit-and-goal-coach/SKILL.md"),
     ),
+    (
+        "print-lab",
+        include_str!("../assets/chat-skills/print-lab/SKILL.md"),
+    ),
+    (
+        "creality-tuning",
+        include_str!("../assets/chat-skills/creality-tuning/SKILL.md"),
+    ),
+    (
+        "blender-splitting",
+        include_str!("../assets/chat-skills/blender-splitting/SKILL.md"),
+    ),
 ];
 
 pub const CHAT_SKILL_REFUSED: &str = "chat skills are only available in Chat";
@@ -231,9 +243,9 @@ mod tests {
     }
 
     #[test]
-    fn all_twenty_eight_skills_ship_wave_one_first() {
+    fn all_thirty_one_skills_ship_wave_one_first() {
         let names: Vec<&str> = CHAT_SKILLS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 31);
         assert_eq!(
             names[..8],
             [
@@ -270,6 +282,9 @@ mod tests {
                 "money-literacy",
                 "journal-and-reflect",
                 "habit-and-goal-coach",
+                "print-lab",
+                "creality-tuning",
+                "blender-splitting",
             ]
         );
     }
@@ -381,11 +396,11 @@ mod tests {
         let d = dir("chat-skills-reminder");
         let all = reminder(&d);
         assert!(all.starts_with("<chat_skills>"));
-        assert_eq!(all.matches("\n- ").count(), 28, "{all}");
+        assert_eq!(all.matches("\n- ").count(), 31, "{all}");
         assert!(all.contains("- game-master: "));
         set_removed_in(&d, "game-master", true).unwrap();
         let fewer = reminder(&d);
-        assert_eq!(fewer.matches("\n- ").count(), 27, "{fewer}");
+        assert_eq!(fewer.matches("\n- ").count(), 30, "{fewer}");
         assert!(!fewer.contains("game-master"));
         assert!(all.len() < 3_400, "reminder is {} bytes", all.len());
         let _ = fs::remove_dir_all(&d);
