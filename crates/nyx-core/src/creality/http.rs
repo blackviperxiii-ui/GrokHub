@@ -141,9 +141,17 @@ fn answered(sent: Result<u16, Error>) -> Result<(), ControlError> {
         Ok(code) => Err(ControlError::refused(format!(
             "the printer answered HTTP {code}"
         ))),
-        Err(Error::Status { code, body, .. }) => Err(ControlError::refused(format!(
-            "the printer refused it (HTTP {code}): {}",
-            body.chars().take(200).collect::<String>()
+        // Turned away at the door: wrong address, key or state.
+        Err(Error::Status { code, .. }) if matches!(code, 401 | 403 | 404 | 409) => Err(
+            ControlError::refused(format!("the printer refused it (HTTP {code})")),
+        ),
+        // Klipper answers an error after the lines before it already ran.
+        Err(Error::Status { code, body, .. }) => Err(ControlError::unknown(format!(
+            "the printer answered with an error (HTTP {code}): {}",
+            body.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(200)
+                .collect::<String>()
         ))),
         Err(Error::Transport {
             kind: TransportKind::Dns | TransportKind::Connect,

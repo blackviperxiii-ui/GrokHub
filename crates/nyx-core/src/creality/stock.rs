@@ -5,6 +5,7 @@
 //! `{"method":"get"}` with more of them, and takes `{"method":"set"}` with no
 //! answer of its own. A frame of `{"ModeCode":"heart_beat"}` wants `ok` back.
 
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -35,9 +36,35 @@ const STATUS_KEYS: [&str; 5] = [
     "bedTemp0",
 ];
 
+/// A stream whose reads end at `until`, however slowly bytes come: one
+/// WebSocket read can take many socket reads.
+struct Timed {
+    tcp: TcpStream,
+    until: Instant,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// A text WebSocket to a printer that hands back JSON objects.
 pub(super) struct JsonSocket {
-    ws: WebSocket<TcpStream>,
+    ws: WebSocket<Timed>,
 }
 
 impl JsonSocket {
@@ -48,13 +75,20 @@ impl JsonSocket {
         let _ = tcp.set_nodelay(true);
         tcp.set_read_timeout(Some(FIRST_FRAME)).map_err(gone)?;
         tcp.set_write_timeout(Some(REPLY)).map_err(gone)?;
+        let stream = Timed {
+            tcp,
+            until: Instant::now() + FIRST_FRAME,
+        };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME))
             .max_frame_size(Some(MAX_FRAME));
         let (ws, _) =
-            tungstenite::client::client_with_config(format!("ws://{addr}/"), tcp, Some(config))
+            tungstenite::client::client_with_config(format!("ws://{addr}/"), stream, Some(config))
                 .map_err(|_| "The printer did not open its status channel.".to_string())?;
-        ws.get_ref().set_read_timeout(Some(TICK)).map_err(gone)?;
+        ws.get_ref()
+            .tcp
+            .set_read_timeout(Some(TICK))
+            .map_err(gone)?;
         Ok(Self { ws })
     }
 
@@ -66,6 +100,7 @@ impl JsonSocket {
 
     /// The next JSON object before `until`, or `None` once it passes.
     pub(super) fn next(&mut self, until: Instant) -> Result<Option<Map<String, Value>>, String> {
+        self.ws.get_mut().until = until;
         while Instant::now() < until {
             let text = match self.ws.read() {
                 Ok(Message::Text(text)) => text,
@@ -74,7 +109,7 @@ impl JsonSocket {
                 Err(tungstenite::Error::Io(e))
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
                     continue

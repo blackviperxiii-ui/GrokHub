@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::preflight::{Plan, Receipt};
+use super::preflight::{find_file, Plan, Receipt};
 use super::router::{Bucket, Fingerprint};
 use super::telemetry::{JobState, Limits, Snapshot};
-use super::{halot, http, marlin, moonraker, snapshot, stock, Link, SlotRef, Target};
+use super::{halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
 
 /// How long a card may wait for its tap. Past it the printer may no longer be
 /// as the card described it.
@@ -190,7 +190,8 @@ pub struct Pace {
     pub confirm: Duration,
     /// Between looks while a print runs.
     pub poll: Duration,
-    /// How long the printer may be idle or silent before the watch ends.
+    /// How long the printer may take to begin, or be silent, before the
+    /// watch ends.
     pub quiet: Duration,
 }
 
@@ -224,8 +225,21 @@ fn recheck(target: &Target, seen: &Fingerprint) -> Result<Snapshot, ControlError
     Ok(now)
 }
 
-/// Run one approved action, once.
-pub fn act(permit: ActionPermit, pace: Pace) -> Result<Sent, ControlError> {
+/// The person pressed Stop after the tap and before the command went out.
+fn halted(stop: &dyn Fn() -> bool) -> Result<(), ControlError> {
+    if stop() {
+        return Err(ControlError::not_sent("it was stopped first"));
+    }
+    Ok(())
+}
+
+/// Run one approved action, once. `stop` calls it off up to the moment it is
+/// sent.
+pub fn act(
+    permit: ActionPermit,
+    pace: Pace,
+    stop: &dyn Fn() -> bool,
+) -> Result<Sent, ControlError> {
     let ActionPermit {
         target,
         seen,
@@ -235,12 +249,20 @@ pub fn act(permit: ActionPermit, pace: Pace) -> Result<Sent, ControlError> {
     tap.check()?;
     let now = recheck(&target, &seen)?;
     allowed(&action, &now)?;
+    halted(stop)?;
     let key = target.key.as_deref();
+    // A failed move must not leave the printer reading later moves as
+    // relative ones.
+    let jog = matches!(action, Action::Jog { .. });
     let (ip, ports) = match &target.link {
         Link::Usb { path } => {
             let lines = action.gcode();
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            return marlin::run(path, &lines, MARLIN_WAIT).map(|()| Sent { confirmed: true });
+            let ran = marlin::run(path, &lines, MARLIN_WAIT);
+            if jog && ran.is_err() {
+                let _ = marlin::run(path, &["G90"], MARLIN_WAIT);
+            }
+            return ran.map(|()| Sent { confirmed: true });
         }
         Link::Lan { ip, ports } => (*ip, *ports),
     };
@@ -269,7 +291,12 @@ pub fn act(permit: ActionPermit, pace: Pace) -> Result<Sent, ControlError> {
                     http::encode(&action.gcode().join("\n"))
                 ),
             };
-            http::post(ip, ports.moonraker, &path, None, None)
+            let sent = http::post(ip, ports.moonraker, &path, None, None);
+            if jog && sent.is_err() {
+                let back = "/printer/gcode/script?script=G90";
+                let _ = http::post(ip, ports.moonraker, back, None, None);
+            }
+            sent
         }
         Bucket::OctoPrint => {
             let (path, body) = match action {
@@ -284,7 +311,9 @@ pub fn act(permit: ActionPermit, pace: Pace) -> Result<Sent, ControlError> {
             Err(ControlError::not_sent("the printer stopped answering"))
         }
     };
-    sent.map(|()| Sent { confirmed: true })
+    // OctoPrint answers once it has queued a command, not once it ran.
+    let confirmed = now.fingerprint.bucket != Bucket::OctoPrint;
+    sent.map(|()| Sent { confirmed })
 }
 
 /// Whether `action` makes sense on the printer as `now` shows it. [`act`]
@@ -331,7 +360,7 @@ pub fn allowed(action: &Action, now: &Snapshot) -> Result<(), ControlError> {
         }
         Action::Home(_) => state.ready(),
         Action::Gcode(code) => {
-            gcode_lines(code)?;
+            gcode_lines(code, now.telemetry.limits)?;
             state.ready()
         }
     };
@@ -340,6 +369,12 @@ pub fn allowed(action: &Action, now: &Snapshot) -> Result<(), ControlError> {
     } else {
         no(format!("the printer is {}", state.label()))
     }
+}
+
+fn cap(limit: Option<f32>, hottest: f32) -> f32 {
+    limit
+        .filter(|l| *l > 0.0)
+        .map_or(hottest, |l| l.min(hottest))
 }
 
 fn temps_fit(asked: [Option<f32>; 3], limits: Limits) -> Result<(), ControlError> {
@@ -352,9 +387,7 @@ fn temps_fit(asked: [Option<f32>; 3], limits: Limits) -> Result<(), ControlError
         ("chamber", limits.chamber, HOTTEST.2),
     ];
     for (t, (what, limit, hottest)) in asked.into_iter().zip(caps) {
-        let max = limit
-            .filter(|l| *l > 0.0)
-            .map_or(hottest, |l| l.min(hottest));
+        let max = cap(limit, hottest);
         if t.is_some_and(|t| !(0.0..=max).contains(&t)) {
             return Err(ControlError::refused(format!(
                 "the {what} takes 0 to {max:.0} °C"
@@ -364,11 +397,18 @@ fn temps_fit(asked: [Option<f32>; 3], limits: Limits) -> Result<(), ControlError
     Ok(())
 }
 
-/// Split raw G-code, turning down what is not a plain numbered command and
-/// what would start a print past its checks or replace the firmware.
-fn gcode_lines(code: &str) -> Result<Vec<String>, ControlError> {
-    // Select, start, resume or run a file; flash firmware.
-    const BARRED: [&str; 5] = ["M23", "M24", "M32", "M98", "M997"];
+/// Split raw G-code, turning down what is not a plain numbered command, what
+/// would start a print past its checks or replace the firmware, and a heater
+/// target past its limit.
+fn gcode_lines(code: &str, limits: Limits) -> Result<Vec<String>, ControlError> {
+    // Pick, start, write, run or resume a file; loops and stored commands
+    // that could hold one of those; flash firmware.
+    let barred = |m: u32| {
+        matches!(
+            m,
+            23 | 24 | 28 | 32 | 98 | 808 | 810..=819 | 928 | 997 | 1000
+        )
+    };
     let mut lines = Vec::new();
     for raw in code.lines() {
         let line = raw.split(';').next().unwrap_or("").trim();
@@ -386,14 +426,26 @@ fn gcode_lines(code: &str) -> Result<Vec<String>, ControlError> {
                 line.chars().take(40).collect::<String>()
             )));
         }
-        let whole = number
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('0');
-        if BARRED.contains(&format!("{letter}{whole}").as_str()) {
+        let whole: u32 = number.split('.').next().unwrap_or("").parse().unwrap_or(0);
+        if letter == "M" && barred(whole) {
             return Err(ControlError::refused(format!(
                 "{word} would start a print or change the firmware without the print checks"
+            )));
+        }
+        let max = match (letter, whole) {
+            ("M", 104 | 109 | 303) => Some(cap(limits.nozzle, HOTTEST.0)),
+            ("M", 140 | 190) => Some(cap(limits.bed, HOTTEST.1)),
+            ("M", 141 | 191) => Some(cap(limits.chamber, HOTTEST.2)),
+            _ => None,
+        };
+        // Every number on a heater line counts, whatever letter it follows.
+        let hottest = line[word.len()..]
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter_map(|n| n.parse::<f32>().ok())
+            .fold(0.0, f32::max);
+        if max.is_some_and(|max| hottest > max) {
+            return Err(ControlError::refused(format!(
+                "{line} is hotter than the printer allows"
             )));
         }
         lines.push(line.to_string());
@@ -406,7 +458,21 @@ fn gcode_lines(code: &str) -> Result<Vec<String>, ControlError> {
     Ok(lines)
 }
 
+/// G-code without its comments and blank lines.
+fn bare_lines(code: &str) -> Vec<String> {
+    code.lines()
+        .map(|l| l.split(';').next().unwrap_or("").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 impl Action {
+    /// Raw G-code, kept to the lines that go out, so a card shows exactly
+    /// those.
+    pub fn raw(code: &str) -> Self {
+        Self::Gcode(bare_lines(code).join("\n"))
+    }
+
     /// The lines for a printer that takes G-code. Pause and cancel are
     /// Marlin's SD card commands.
     fn gcode(&self) -> Vec<String> {
@@ -437,8 +503,9 @@ impl Action {
                 }
                 vec!["G91".into(), format!("{line} F{speed}"), "G90".into()]
             }
-            // Checked in `allowed` before anything is sent.
-            Self::Gcode(code) => gcode_lines(code).unwrap_or_default(),
+            // `allowed` turned down anything that is not one plain command a
+            // line, before anything is sent.
+            Self::Gcode(code) => bare_lines(code),
         }
     }
 }
@@ -520,13 +587,19 @@ fn watch_for(
     })
 }
 
-/// Start one approved print, once.
-pub fn start(permit: StartPermit, pace: Pace) -> Result<Sent, ControlError> {
+/// Start one approved print, once. `stop` calls it off up to the moment the
+/// start is sent.
+pub fn start(
+    permit: StartPermit,
+    pace: Pace,
+    stop: &dyn Fn() -> bool,
+) -> Result<Sent, ControlError> {
     permit.check()?;
     let Receipt {
         target,
         fingerprint,
         file,
+        record,
         plan,
         ..
     } = permit.receipt;
@@ -537,11 +610,16 @@ pub fn start(permit: StartPermit, pace: Pace) -> Result<Sent, ControlError> {
             now.telemetry.state.label()
         )));
     }
+    let there = find_file(&target, &fingerprint, &file).map_err(ControlError::not_sent)?;
+    if there.is_none_or(|f| f.record != record) {
+        return Err(ControlError::refused(
+            "the file on the printer changed since the checks. Run them again",
+        ));
+    }
+    halted(stop)?;
     let (ip, ports) = match &target.link {
         Link::Usb { path } => {
-            let select = format!("M23 {file}");
-            return marlin::run(path, &[&select, "M24"], MARLIN_WAIT)
-                .map(|()| Sent { confirmed: true });
+            return marlin::start(path, &file, MARLIN_WAIT).map(|()| Sent { confirmed: true });
         }
         Link::Lan { ip, ports } => (*ip, *ports),
     };
@@ -583,6 +661,7 @@ pub fn start(permit: StartPermit, pace: Pace) -> Result<Sent, ControlError> {
                 Some(json!({"colorMatch": {"path": path, "list": list}})),
                 json!({"multiColorPrint": {"gcode": path, "enableSelfTest": self_test.wire()}}),
                 pace,
+                stop,
             )
         }
         Plan::Spool { path, self_test } => start_stock(
@@ -590,6 +669,7 @@ pub fn start(permit: StartPermit, pace: Pace) -> Result<Sent, ControlError> {
             None,
             json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
             pace,
+            stop,
         ),
         Plan::Moonraker => done(http::post(
             ip,
@@ -598,13 +678,14 @@ pub fn start(permit: StartPermit, pace: Pace) -> Result<Sent, ControlError> {
             None,
             None,
         )),
-        Plan::OctoPrint => done(http::post(
+        Plan::OctoPrint => http::post(
             ip,
             ports.octoprint,
             &format!("/api/files/local/{}", http::encode(&file)),
             target.key.as_deref(),
             Some(&json!({"command": "select", "print": true})),
-        )),
+        )
+        .map(|()| Sent { confirmed: false }),
         Plan::Sd => Err(ControlError::not_sent("that printer is not on USB")),
     }
 }
@@ -619,6 +700,7 @@ fn start_stock(
     color_match: Option<Value>,
     go: Value,
     pace: Pace,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Sent, ControlError> {
     let Link::Lan { ip, ports } = &target.link else {
         return Err(ControlError::not_sent("that printer is not on the network"));
@@ -644,19 +726,21 @@ fn start_stock(
             state.label()
         )));
     }
+    halted(stop)?;
     ws.set(go)?;
     watch_for(&mut ws, pace.confirm, |s| s.telemetry().state.busy())
 }
 
 /// The spools a started print should feed from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SlotPlan {
     pub file: String,
-    pub slots: Vec<SlotRef>,
+    pub slots: Vec<Slot>,
 }
 
 /// The CFS slot a printing job feeds from when it is not one of the slots
-/// the job was started with. Read only.
+/// the job was started with. Read only. A slot with the same material and
+/// color is fine: the printer moves to one when a spool runs out.
 ///
 /// It says so only from the first layer on: while the printer gets ready it
 /// may load and purge through other slots.
@@ -669,15 +753,18 @@ pub fn slot_fault(now: &Snapshot, plan: &SlotPlan) -> Option<SlotRef> {
     {
         return None;
     }
-    let at = now.cfs.as_ref()?.selected()?.at;
-    (!plan.slots.contains(&at)).then_some(at)
+    let from = now.cfs.as_ref()?.selected()?;
+    let planned = plan
+        .slots
+        .iter()
+        .any(|s| s.at == from.at || (s.material == from.material && s.color == from.color));
+    (!planned).then_some(from.at)
 }
 
 /// What the watch over a started print saw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SlotWatch {
-    /// The print ended, or was paused or replaced by a person, with no wrong
-    /// slot seen.
+    /// The print ended or another took its place, with no wrong slot seen.
     Over,
     /// It fed from the wrong slot, and the watch sent one pause.
     Wrong {
@@ -691,24 +778,39 @@ pub enum SlotWatch {
 
 /// Look after a started CFS print until it ends: a wrong slot pauses it once,
 /// never cancels it. This is the only command that goes out without its own
-/// tap; it can only pause, and only the print the person started.
-pub fn watch_slots(target: &Target, seen: &Fingerprint, plan: &SlotPlan, pace: Pace) -> SlotWatch {
-    let mut idle_since = None;
+/// tap; it can only pause, and only the print the person started. `over`
+/// ends the watch from outside, once a newer print is started.
+pub fn watch_slots(
+    target: &Target,
+    seen: &Fingerprint,
+    plan: &SlotPlan,
+    pace: Pace,
+    over: &dyn Fn() -> bool,
+) -> SlotWatch {
+    let began = Instant::now();
     let mut lost_since = None;
-    loop {
+    let mut ran = false;
+    let mut layer = 0;
+    while !over() {
         match snapshot(target) {
             Ok(now) if seen.same_printer(&now.fingerprint) => {
                 lost_since = None;
-                if let Some(at) = slot_fault(&now, plan) {
+                let at_layer = now.telemetry.layer.unwrap_or(0);
+                let state = now.telemetry.state;
+                // Ready again, or back on an earlier layer: that print is
+                // over, and the next one was not approved with these spools.
+                if (state.ready() && (ran || began.elapsed() >= pace.quiet))
+                    || (state == JobState::Printing && at_layer < layer)
+                {
+                    return SlotWatch::Over;
+                }
+                ran |= state.busy();
+                layer = layer.max(at_layer);
+                if let Some(at) = slot_fault(&now, plan).filter(|_| !over()) {
                     return SlotWatch::Wrong {
                         at,
                         paused: pause_once(target, pace),
                     };
-                }
-                if now.telemetry.state.busy() {
-                    idle_since = None;
-                } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= pace.quiet {
-                    return SlotWatch::Over;
                 }
             }
             _ => {
@@ -719,6 +821,7 @@ pub fn watch_slots(target: &Target, seen: &Fingerprint, plan: &SlotPlan, pace: P
         }
         std::thread::sleep(pace.poll);
     }
+    SlotWatch::Over
 }
 
 fn pause_once(target: &Target, pace: Pace) -> bool {
@@ -731,12 +834,16 @@ fn pause_once(target: &Target, pace: Pace) -> bool {
         .is_ok_and(|sent| sent.confirmed)
 }
 
+/// A file name that means the same in a path, a form and a G-code line.
+pub(super) fn plain_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ._-+()".contains(&b))
+        && !name.starts_with('.')
+}
+
 /// Put a sliced file on the printer. It starts nothing.
 pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlError> {
-    let plain = name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b" ._-+()".contains(&b));
-    if !plain || name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".gcode") {
+    if !plain_name(name) || !name.to_ascii_lowercase().ends_with(".gcode") {
         return Err(ControlError::refused(
             "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode",
         ));

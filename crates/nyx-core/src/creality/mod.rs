@@ -47,7 +47,7 @@ pub use discover::{discover, Found, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
 pub use job::{JobFacts, ToolNeed};
 pub use preflight::{
-    preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
+    hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
 };
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
 pub use telemetry::{snapshot, JobState, Limits, Snapshot, Telemetry, Temp};

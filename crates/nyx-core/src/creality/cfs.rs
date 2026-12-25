@@ -37,7 +37,12 @@ pub struct SlotRef {
 
 impl fmt::Display for SlotRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "box {} slot {}", self.box_id, self.slot_id + 1)
+        write!(
+            f,
+            "box {} slot {}",
+            self.box_id,
+            self.slot_id.saturating_add(1)
+        )
     }
 }
 

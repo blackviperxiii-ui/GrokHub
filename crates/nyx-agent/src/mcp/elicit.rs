@@ -233,8 +233,8 @@ fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
 }
 
 /// Ask the person to press `yes` on a card in this chat. True only for that
-/// exact button: a typed reply, any other answer, no card and an unattended
-/// run are all false.
+/// answer (the button, or its exact words typed): anything else, no card and
+/// an unattended run are all false.
 pub(crate) fn confirm(server: &str, message: &str, yes: &str) -> bool {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

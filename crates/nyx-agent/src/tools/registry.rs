@@ -1120,6 +1120,8 @@ mod tests {
     /// (-> chat/agent 16_635, plan/ask 11_586, background 12_040).
     /// Deferred `code_explore` adds its index line to `tool_search`
     /// (+77 bytes -> plan/ask 11_759; chat/agent and background stay under).
+    /// `print3d` adds its tag and the `print3d_printers` index line (+78 bytes
+    /// -> plan/ask 11_837; chat/agent and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1145,7 +1147,7 @@ mod tests {
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_759,
+                11_837,
             ),
             (
                 "background",

@@ -106,7 +106,10 @@ pub fn probe(target: &Target) -> Result<Fingerprint, ProbeError> {
     };
     if moonraker::answers(ip, ports.moonraker) {
         let ws = stock::Session::open(ip, ports.stock).ok();
-        let model = ws.as_ref().and_then(stock::Session::model);
+        let model = ws
+            .as_ref()
+            .and_then(stock::Session::model)
+            .or_else(|| moonraker::hostname(ip, ports.moonraker).filter(|_| info.mac.is_none()));
         return Ok(found(Bucket::Moonraker, ws.is_some(), model));
     }
     if let Ok(ws) = stock::Session::open(ip, ports.stock) {

@@ -18,9 +18,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use nyx_core::creality::{
-    self, Action, ActionPermit, Axes, BoxKind, Feed, Fleet, FleetPrinter, JobFacts, Link, Pace,
-    Ports, PreflightAsk, Receipt, SelfTest, SlotPlan, SlotRef, SlotState, SlotWatch, Snapshot,
-    StartPermit, Target, UserTap, Verdict,
+    self, Action, ActionPermit, Axes, BoxKind, ControlError, Feed, Fingerprint, Fleet,
+    FleetPrinter, JobFacts, Link, Pace, Ports, PreflightAsk, Receipt, SelfTest, SlotPlan, SlotRef,
+    SlotState, SlotWatch, Snapshot, StartPermit, Target, UserTap, Verdict,
 };
 use serde_json::{json, Value};
 
@@ -41,6 +41,7 @@ pub const PHYSICAL: [&str; 4] = [ADD, UPLOAD, START, CONTROL];
 
 const CARD: &str = "3D printer";
 /// A sliced file past this is not sent from here.
+const MAX_FOUND: usize = 16;
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 
 /// What this app remembers about printers between calls. None of it is
@@ -51,7 +52,14 @@ struct Bench {
     jobs: BTreeMap<(String, String), (String, JobFacts)>,
     /// Checks that passed and have not started a print, by chat and printer,
     /// with the lines their card shows.
-    receipts: BTreeMap<(String, String), (Receipt, String)>,
+    receipts: BTreeMap<(String, String), (Receipt, String, u64)>,
+    /// Counts what changed under a printer's name: a new file, a new address.
+    /// Checks from before the count moved are void, even once their card is
+    /// up.
+    changes: BTreeMap<String, u64>,
+    /// Counts each printer's starts, so an older print's watch ends when a
+    /// newer print begins.
+    starts: BTreeMap<String, u64>,
     /// The spools each printer's last started print should use.
     plans: BTreeMap<String, SlotPlan>,
     /// How the watch over that print ended, when it ended badly.
@@ -61,6 +69,19 @@ struct Bench {
 }
 
 static BENCH: Mutex<Option<Bench>> = Mutex::new(None);
+
+impl Bench {
+    /// Void every check and remembered file for `printer`, in every chat.
+    fn changed(&mut self, printer: &str) {
+        *self.changes.entry(printer.to_string()).or_default() += 1;
+        self.receipts.retain(|(_, p), _| p != printer);
+        self.jobs.retain(|(_, p), _| p != printer);
+    }
+
+    fn count(&self, printer: &str) -> u64 {
+        self.changes.get(printer).copied().unwrap_or(0)
+    }
+}
 
 fn bench<R>(use_it: impl FnOnce(&mut Bench) -> R) -> R {
     let mut held: MutexGuard<'_, Option<Bench>> = BENCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -124,7 +145,7 @@ fn run_at(
         ADD => add(args),
         UPLOAD => upload(ctx, args),
         START => start(ctx, args, pace),
-        CONTROL => control(args, pace),
+        CONTROL => control(ctx, args, pace),
         other => Err(format!("unknown tool `{other}`")),
     };
     // A plain error: no kind, so the loop never tries the call again.
@@ -182,6 +203,7 @@ fn line(text: &str) -> String {
 
 fn one_line(text: &str, max: usize) -> String {
     text.chars()
+        .filter(|c| !creality::hides(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
         .collect()
@@ -200,32 +222,42 @@ fn printers(args: &Value) -> Result<String, String> {
         })
         .collect();
     if args.get("find").and_then(Value::as_bool) == Some(true) {
-        let found = creality::discover(creality::SCAN_WINDOW)?;
-        for f in &found {
-            let target = Target {
-                link: lan(f.ip),
-                key: None,
-            };
-            let what = match creality::probe(&target) {
-                Ok(p) => {
-                    let model = p
-                        .model
-                        .as_deref()
-                        .map_or(String::new(), |m| format!(" {}", line(m)));
-                    format!("{}{model}", p.bucket.label())
-                }
-                Err(why) => why.to_string(),
-            };
-            out.push(format!("Found: {} at {}: {what}", line(&f.name), f.ip));
-        }
-        if found.is_empty() {
+        let mut found = creality::discover(creality::SCAN_WINDOW)?;
+        // Anything on the network can announce itself, so look at a few.
+        found.truncate(MAX_FOUND);
+        let lines: Vec<String> = std::thread::scope(|s| {
+            let asked: Vec<_> = found.iter().map(|f| s.spawn(|| found_line(f))).collect();
+            asked.into_iter().filter_map(|a| a.join().ok()).collect()
+        });
+        if lines.is_empty() {
             out.push("No printer announced itself on this network. One can still be saved by its IP address.".into());
+        } else {
+            // These names come from whatever is on the network.
+            out.push(super::fence::fence("network", &lines.join("\n")));
         }
     }
     if out.is_empty() {
         out.push("No 3D printer is saved. Set find to look on this network.".into());
     }
     Ok(out.join("\n"))
+}
+
+fn found_line(f: &creality::Found) -> String {
+    let target = Target {
+        link: lan(f.ip),
+        key: None,
+    };
+    let what = match creality::probe(&target) {
+        Ok(p) => {
+            let model = p
+                .model
+                .as_deref()
+                .map_or(String::new(), |m| format!(" {}", line(m)));
+            format!("{}{model}", p.bucket.label())
+        }
+        Err(why) => why.to_string(),
+    };
+    format!("Found: {} at {}: {what}", line(&f.name), f.ip)
 }
 
 fn status(args: &Value) -> Result<String, String> {
@@ -307,11 +339,11 @@ fn preflight(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
     usb_open(&target)?;
     let file = str_field(args, "file");
     let key = (ctx.session.unwrap_or("").to_string(), name.clone());
-    let job = bench(|b| {
+    let (job, count) = bench(|b| {
         // New checks replace old ones, passed or not.
         b.receipts.remove(&key);
-        let (uploaded, job) = b.jobs.get(&key)?;
-        (*uploaded == file).then(|| job.clone())
+        let job = b.jobs.get(&key).filter(|(of, _)| *of == file);
+        (job.map(|(_, job)| job.clone()), b.count(&name))
     });
     let ask = PreflightAsk {
         file,
@@ -350,7 +382,7 @@ fn preflight(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
         Some(SelfTest::Off) => lines.push("• It skips leveling and calibration.".into()),
         None => {}
     }
-    bench(|b| b.receipts.insert(key, (receipt, lines.join("\n"))));
+    bench(|b| b.receipts.insert(key, (receipt, lines.join("\n"), count)));
     Ok(format!(
         "{name} is ready to start.\n{checks}\nCall {START} next: it shows these on a card, and the print starts only when the person presses Start print there."
     ))
@@ -367,12 +399,12 @@ fn feed(args: &Value) -> Result<Feed, String> {
         .map(|row| {
             let n = |key: &str| row.get(key).and_then(Value::as_i64);
             // The model counts from 1, the way the printer's screen does.
-            let filament = n("filament").and_then(|f| u8::try_from(f - 1).ok())?;
+            let filament = n("filament")?.checked_sub(1)?;
             Some((
-                filament,
+                u8::try_from(filament).ok()?,
                 SlotRef {
                     box_id: n("box")?,
-                    slot_id: n("slot")? - 1,
+                    slot_id: n("slot")?.checked_sub(1)?,
                 },
             ))
         })
@@ -382,6 +414,14 @@ fn feed(args: &Value) -> Result<Feed, String> {
 }
 
 // --- Acting ---
+
+/// Where a printer is, for a card.
+fn place(target: &Target) -> String {
+    match &target.link {
+        Link::Lan { ip, .. } => ip.to_string(),
+        Link::Usb { path } => one_line(&path.to_string_lossy(), 80),
+    }
+}
 
 fn lan(ip: IpAddr) -> Link {
     Link::Lan {
@@ -404,6 +444,23 @@ fn add(args: &Value) -> Result<String, String> {
         _ => return Err("Give the printer's IP address or its USB port, not both.".into()),
     };
     let mut target = Target { link, key: None };
+    let config = crate::perm::config_dir();
+    let mut fleet = Fleet::load(&config)?;
+    let old = fleet
+        .known(&config)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(&name));
+    let was = old.as_ref().map(|(n, _)| n.clone());
+    if let Some((_, old)) = old.filter(|(_, old)| old.link != target.link) {
+        let ask = format!(
+            "Point {name} at another printer?\n\n• Now: {}\n• New: {}",
+            place(&old),
+            place(&target)
+        );
+        if !mcp::confirm(CARD, &ask, "Change it") {
+            return Err(format!("The person didn't change it. {name} is as it was."));
+        }
+    }
     if let Link::Usb { path } = &target.link {
         let ask = format!(
             "Connect to {name} on {}?\n\n• Connecting over USB can restart an older printer, so do this only while it isn't printing.",
@@ -421,8 +478,6 @@ fn add(args: &Value) -> Result<String, String> {
             "Access token",
         );
     }
-    let config = crate::perm::config_dir();
-    let mut fleet = Fleet::load(&config)?;
     if let Link::Usb { path } = &target.link {
         bench(|b| b.usb.insert(path.clone()));
     }
@@ -432,6 +487,13 @@ fn add(args: &Value) -> Result<String, String> {
         key: target.key,
     });
     fleet.save(&config)?;
+    bench(|b| {
+        // The saved name may have been typed in another case.
+        for name in [Some(&name), was.as_ref()].into_iter().flatten() {
+            b.changed(name);
+            b.plans.remove(name);
+        }
+    });
     let model = print
         .model
         .map_or(String::new(), |m| format!(" It calls itself {}.", line(&m)));
@@ -455,13 +517,12 @@ fn upload(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
     };
     let (bytes, job) = read_sliced(&path)?;
     let key = (ctx.session.unwrap_or("").to_string(), name.clone());
-    // Checks made against the old file don't hold for the new one, in any chat.
-    bench(|b| {
-        b.receipts.retain(|(_, printer), _| *printer != name);
-        b.jobs
-            .retain(|(_, printer), (of, _)| *printer != name || *of != file);
-    });
-    creality::upload(&target, &file, &bytes).map_err(|e| e.to_string())?;
+    // Checks don't outlive a new file, in any chat, nor do any that ran while
+    // it was on its way.
+    bench(|b| b.changed(&name));
+    let sent = creality::upload(&target, &file, &bytes);
+    bench(|b| b.changed(&name));
+    sent.map_err(|e| e.to_string())?;
     let uses = match &job {
         Some(job) => job
             .tools
@@ -469,7 +530,7 @@ fn upload(ctx: &ToolCtx<'_>, args: &Value) -> Result<String, String> {
             .map(|t| {
                 format!(
                     "Filament {}: {} {}{}",
-                    t.tool + 1,
+                    u16::from(t.tool) + 1,
                     line(t.material.as_deref().unwrap_or("unknown")),
                     t.color.as_deref().unwrap_or(""),
                     t.grams.map_or(String::new(), |g| format!(", {g:.0} g")),
@@ -498,56 +559,56 @@ fn read_sliced(path: &Path) -> Result<(Vec<u8>, Option<JobFacts>), String> {
 }
 
 fn start(ctx: &ToolCtx<'_>, args: &Value, pace: Pace) -> Result<String, String> {
-    let (name, _) = printer(args)?;
+    let (name, saved) = printer(args)?;
     let key = (ctx.session.unwrap_or("").to_string(), name.clone());
     // Taken out before the card goes up: whatever happens next, these checks
     // start at most one print.
-    let (receipt, checks) = bench(|b| b.receipts.remove(&key)).ok_or_else(|| {
+    let (receipt, checks, count) = bench(|b| b.receipts.remove(&key)).ok_or_else(|| {
         format!(
             "There are no fresh checks for {name}, so nothing was started. Run {PREFLIGHT} first."
         )
     })?;
-    let file = line(receipt.file());
+    // Whole: the checks turned down a name too long for a card.
+    let file = one_line(receipt.file(), usize::MAX);
     let (target, seen) = (receipt.printer().0.clone(), receipt.printer().1.clone());
+    if saved != target {
+        return Err(format!(
+            "{name} is at another address now, so nothing was started. Run {PREFLIGHT} again."
+        ));
+    }
     let plan = receipt.slot_plan();
     let shown = Instant::now();
     if !mcp::confirm(
         CARD,
-        &format!("Start printing {file} on {name}?\n\n{checks}"),
+        &format!(
+            "Start printing {file} on {name}?\n\n• Printer: {}\n{checks}",
+            place(&target)
+        ),
         "Start print",
     ) {
         return Err(format!(
             "The person didn't start it, so nothing was sent to {name}. Don't ask again unless they do."
         ));
     }
-    let sent = StartPermit::new(receipt, UserTap::on_card(shown))
-        .and_then(|permit| creality::start(permit, pace))
-        .map_err(|e| {
-            format!("{name}: {e}. Don't start it again by yourself; tell the person and let them decide.")
-        })?;
-    bench(|b| {
-        b.watched.remove(&name);
-        match &plan {
-            Some(plan) => b.plans.insert(name.clone(), plan.clone()),
-            None => b.plans.remove(&name),
-        }
-    });
-    if let Some(plan) = plan {
-        let (name, tasks) = (name.clone(), ctx.tasks.clone());
-        std::thread::spawn(move || {
-            let Some(text) = watched(
-                &name,
-                &plan,
-                creality::watch_slots(&target, &seen, &plan, pace),
-            ) else {
-                return;
-            };
-            bench(|b| b.watched.insert(name, text.clone()));
-            if let Some(tasks) = tasks {
-                tasks.tell(text);
-            }
-        });
+    if bench(|b| b.count(&name)) != count {
+        return Err(format!(
+            "A file or the address of {name} changed while the card was up, so nothing was started. Run {PREFLIGHT} again."
+        ));
     }
+    let sent = StartPermit::new(receipt, UserTap::on_card(shown))
+        .and_then(|permit| creality::start(permit, pace, ctx.stop));
+    // A start that may have gone through is watched like one that did.
+    if !matches!(
+        sent,
+        Err(ControlError::NotSent(_) | ControlError::Refused(_))
+    ) {
+        watch(ctx, &name, target, seen, plan, pace);
+    }
+    let sent = sent.map_err(|e| {
+        format!(
+            "{name}: {e}. Don't start it again by yourself; tell the person and let them decide."
+        )
+    })?;
     Ok(if sent.confirmed {
         format!("{name} started {file}.")
     } else {
@@ -555,6 +616,48 @@ fn start(ctx: &ToolCtx<'_>, args: &Value, pace: Pace) -> Result<String, String> 
             "The start went out to {name}, but it hasn't shown that it began. Look with {STATUS}. Never start it again to find out."
         )
     })
+}
+
+/// Watch which spool the print just started feeds from, until it ends or a
+/// newer print starts.
+fn watch(
+    ctx: &ToolCtx<'_>,
+    name: &str,
+    target: Target,
+    seen: Fingerprint,
+    plan: Option<SlotPlan>,
+    pace: Pace,
+) {
+    let nth = bench(|b| {
+        b.watched.remove(name);
+        match &plan {
+            Some(plan) => b.plans.insert(name.to_string(), plan.clone()),
+            None => b.plans.remove(name),
+        };
+        let nth = b.starts.entry(name.to_string()).or_default();
+        *nth += 1;
+        *nth
+    });
+    let Some(plan) = plan else {
+        return;
+    };
+    let (name, tasks) = (name.to_string(), ctx.tasks.clone());
+    std::thread::spawn(move || {
+        let newer = || bench(|b| b.starts.get(&name).copied()) != Some(nth);
+        let end = creality::watch_slots(&target, &seen, &plan, pace, &newer);
+        if newer() {
+            return;
+        }
+        let text = watched(&name, &plan, end);
+        bench(|b| {
+            b.plans.remove(&name);
+            b.watched
+                .extend(text.clone().map(|text| (name.clone(), text)));
+        });
+        if let (Some(tasks), Some(text)) = (tasks, text) {
+            tasks.tell(text);
+        }
+    });
 }
 
 /// What to tell the chat when the watch over a print ends badly.
@@ -574,7 +677,7 @@ fn watched(name: &str, plan: &SlotPlan, end: SlotWatch) -> Option<String> {
     }
 }
 
-fn control(args: &Value, pace: Pace) -> Result<String, String> {
+fn control(ctx: &ToolCtx<'_>, args: &Value, pace: Pace) -> Result<String, String> {
     let (name, target) = printer(args)?;
     let (action, ask, yes) = action(args)?;
     let code = match &action {
@@ -585,14 +688,18 @@ fn control(args: &Value, pace: Pace) -> Result<String, String> {
     // Say no before a card that could only end in one.
     creality::allowed(&action, &now).map_err(|e| format!("{name}: {e}."))?;
     let shown = Instant::now();
-    let card = format!("{ask} on {name}?{code}\n\n• Now: {}", summary(&now));
+    let card = format!(
+        "{ask} on {name}?{code}\n\n• Printer: {}\n• Now: {}",
+        place(&target),
+        summary(&now)
+    );
     if !mcp::confirm(CARD, &card, yes) {
         return Err(format!(
             "The person didn't say yes, so nothing was sent to {name}. Don't ask again unless they do."
         ));
     }
     let sent = ActionPermit::new(target, now.fingerprint, action, UserTap::on_card(shown))
-        .and_then(|permit| creality::act(permit, pace))
+        .and_then(|permit| creality::act(permit, pace, ctx.stop))
         .map_err(|e| {
             format!("{name}: {e}. Don't send it again by yourself; tell the person and let them decide.")
         })?;
@@ -653,7 +760,7 @@ fn action(args: &Value) -> Result<(Action, String, &'static str), String> {
             )
         }
         "gcode" => (
-            Action::Gcode(str_field(args, "gcode")),
+            Action::raw(&str_field(args, "gcode")),
             "Send this G-code".into(),
             "Send G-code",
         ),

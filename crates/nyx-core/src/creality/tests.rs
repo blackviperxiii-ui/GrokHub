@@ -11,6 +11,8 @@ const PACE: Pace = Pace {
     poll: Duration::from_millis(20),
     quiet: Duration::from_millis(400),
 };
+/// Nobody pressed Stop.
+const GO: fn() -> bool = || false;
 const V3_SE: &str = "FIRMWARE_NAME:Marlin 2.1.2 (Apr 13 2023) SOURCE_CODE_URL:github.com/MarlinFirmware/Marlin PROTOCOL_VERSION:1.0 MACHINE_TYPE:Ender-3 V3 KE EXTRUDER_COUNT:1\nCap:AUTOLEVEL:1\nok\n";
 
 fn web(fake: &Fake, model: &'static str, mac: &'static str) -> u16 {
@@ -127,6 +129,7 @@ fn run(fake: &Fake, action: Action) -> Result<Sent, ControlError> {
     act(
         ActionPermit::new(target, seen, action, tapped()).unwrap(),
         PACE,
+        &GO,
     )
 }
 
@@ -236,7 +239,10 @@ fn every_connect_probes_again() {
     assert_eq!(probe(&target).unwrap().bucket, Bucket::Moonraker);
     // A command approved for the printer as it was does not go out.
     let permit = ActionPermit::new(target, stock, Action::Home(Axes::All), tapped()).unwrap();
-    assert!(matches!(act(permit, PACE), Err(ControlError::Refused(_))));
+    assert!(matches!(
+        act(permit, PACE, &GO),
+        Err(ControlError::Refused(_))
+    ));
     assert_eq!(fake.count("set "), 0);
 }
 
@@ -349,11 +355,11 @@ fn a_clean_set_of_checks_leaves_a_receipt_and_asks_for_the_plate() {
     let receipt = done.receipt.unwrap();
     // The nearest color wins: red wants slot 1, not the blue PLA in slot 4.
     assert_eq!(
-        receipt.slot_plan().unwrap().slots,
-        [SlotRef {
+        receipt.slot_plan().unwrap().slots[0].at,
+        SlotRef {
             box_id: 1,
             slot_id: 0
-        }]
+        }
     );
     assert_eq!(fake.count("set "), 0);
 }
@@ -450,7 +456,7 @@ G1 X1 E1
 fn a_cfs_print_sends_the_match_waits_and_then_starts_once_with_the_self_test_on() {
     let fake = k2("PLA", prints);
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
-    assert_eq!(start(permit, PACE), Ok(Sent { confirmed: true }));
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
     let path = "/mnt/UDISK/printer_data/gcodes/cube.gcode";
     let sets: Vec<Value> = fake
         .heard()
@@ -486,7 +492,7 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
         ..ask()
     };
     let permit = StartPermit::new(receipt(&fake, holder), tapped()).unwrap();
-    start(permit, PACE).unwrap();
+    start(permit, PACE, &GO).unwrap();
     let start: Value =
         serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap()).unwrap();
     assert_eq!(
@@ -508,7 +514,7 @@ fn a_refused_match_never_reaches_the_start() {
         true
     });
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
-    let why = start(permit, PACE).unwrap_err();
+    let why = start(permit, PACE, &GO).unwrap_err();
     assert!(matches!(why, ControlError::Refused(_)), "{why:?}");
     assert_eq!(fake.count("multiColorPrint"), 0);
 }
@@ -517,7 +523,7 @@ fn a_refused_match_never_reaches_the_start() {
 fn a_start_that_gets_no_answer_is_never_sent_again() {
     let fake = k2("PLA", |set, _| set.get("multiColorPrint").is_none());
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
-    assert_eq!(start(permit, PACE), Ok(Sent { confirmed: false }));
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: false }));
     assert_eq!(fake.count("multiColorPrint"), 1);
 
     // Over HTTP a hang-up is "may have run", and it is one request too.
@@ -539,7 +545,10 @@ fn a_start_that_gets_no_answer_is_never_sent_again() {
         _ => Some((0, json!({}))),
     });
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
-    assert!(matches!(start(permit, PACE), Err(ControlError::Unknown(_))));
+    assert!(matches!(
+        start(permit, PACE, &GO),
+        Err(ControlError::Unknown(_))
+    ));
     assert_eq!(
         fake.heard(),
         ["POST /printer/print/start?filename=cube.gcode "]
@@ -580,7 +589,7 @@ fn a_start_is_refused_when_the_printer_changed_since_the_checks() {
         };
         let permit = StartPermit::new(receipt(fake, ask()), tapped()).unwrap();
         change(&mut fake.state.lock().unwrap());
-        start(permit, PACE).unwrap_err().to_string()
+        start(permit, PACE, &GO).unwrap_err().to_string()
     };
     let busy = go(&fake, &|s| {
         s.insert("state".into(), json!(1));
@@ -605,7 +614,7 @@ fn a_wrong_slot_pauses_the_print_once_and_never_cancels_it() {
     let checks = receipt(&fake, ask());
     let (target, seen) = (checks.printer().0.clone(), checks.printer().1.clone());
     let plan = checks.slot_plan().unwrap();
-    start(StartPermit::new(checks, tapped()).unwrap(), PACE).unwrap();
+    start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap();
     {
         let mut state = fake.state.lock().unwrap();
         state.insert("layer".into(), json!(1));
@@ -616,7 +625,7 @@ fn a_wrong_slot_pauses_the_print_once_and_never_cancels_it() {
         slot_id: 1,
     };
     assert_eq!(
-        watch_slots(&target, &seen, &plan, PACE),
+        watch_slots(&target, &seen, &plan, PACE, &GO),
         SlotWatch::Wrong {
             at: wrong,
             paused: true
@@ -629,13 +638,7 @@ fn a_wrong_slot_pauses_the_print_once_and_never_cancels_it() {
 #[test]
 fn the_right_slot_and_another_file_are_left_alone() {
     let fake = k2("PLA", prints);
-    let plan = SlotPlan {
-        file: "cube.gcode".into(),
-        slots: vec![SlotRef {
-            box_id: 1,
-            slot_id: 0,
-        }],
-    };
+    let plan = receipt(&fake, ask()).slot_plan().unwrap();
     let show = |file: &str, layer: i64, slot: usize| {
         let mut state = fake.state.lock().unwrap();
         state.insert("state".into(), json!(1));
@@ -665,7 +668,237 @@ fn the_right_slot_and_another_file_are_left_alone() {
     );
 }
 
+/// The printer moves to a slot with the same filament when one runs out.
+#[test]
+fn a_refill_from_the_same_filament_is_not_a_wrong_slot() {
+    let fake = k2("PLA", prints);
+    let plan = receipt(&fake, ask()).slot_plan().unwrap();
+    let mut state = fake.state.lock().unwrap();
+    state.insert("state".into(), json!(1));
+    state.insert("printFileName".into(), json!("/x/cube.gcode"));
+    state.insert("layer".into(), json!(9));
+    let slots = &mut state["boxsInfo"]["materialBoxs"][1]["materials"];
+    slots[3]["selected"] = json!(1);
+    slots[3]["color"] = json!("#0ff0000");
+    drop(state);
+    let look = || slot_fault(&snapshot(&fake.target()).unwrap(), &plan);
+    assert_eq!(look(), None);
+    fake.state.lock().unwrap()["boxsInfo"]["materialBoxs"][1]["materials"][3]["color"] =
+        json!("#00000ff");
+    assert_eq!(
+        look(),
+        Some(SlotRef {
+            box_id: 1,
+            slot_id: 3
+        })
+    );
+}
+
+/// The next print was not approved with this one's spools, whoever started it.
+#[test]
+fn the_watch_ends_with_its_own_print() {
+    let fake = k2("PLA", prints);
+    let checks = receipt(&fake, ask());
+    let (target, seen) = (checks.printer().0.clone(), checks.printer().1.clone());
+    let plan = checks.slot_plan().unwrap();
+    let set = |fields: &[(&str, i64)], slot: usize| {
+        let mut state = fake.state.lock().unwrap();
+        state.insert("printFileName".into(), json!("/x/cube.gcode"));
+        for (key, value) in fields {
+            state.insert((*key).into(), json!(value));
+        }
+        for at in 0..2 {
+            state["boxsInfo"]["materialBoxs"][1]["materials"][at]["selected"] =
+                json!(i64::from(at == slot));
+        }
+    };
+    let slow = Pace {
+        quiet: Duration::from_secs(20),
+        ..PACE
+    };
+    for next in [
+        // Stopped, and then the same file again from another slot.
+        &[("state", 4), ("layer", 7)][..],
+        // The same without the stop being seen: it is back on layer 1.
+        &[("state", 1), ("layer", 1)][..],
+    ] {
+        set(&[("state", 1), ("layer", 7)], 0);
+        let end = std::thread::scope(|s| {
+            let watch = s.spawn(|| watch_slots(&target, &seen, &plan, slow, &GO));
+            std::thread::sleep(Duration::from_millis(700));
+            set(next, 1);
+            watch.join().unwrap()
+        });
+        assert_eq!(end, SlotWatch::Over, "{next:?}");
+    }
+    // A newer print ends it from outside, wrong slot or not.
+    set(&[("state", 1), ("layer", 7)], 1);
+    assert_eq!(
+        watch_slots(&target, &seen, &plan, slow, &|| true),
+        SlotWatch::Over
+    );
+    assert_eq!(fake.count("set "), 0);
+}
+
+// --- Between the tap and the command ---
+
+#[test]
+fn stop_calls_off_a_start_until_it_is_sent() {
+    let fake = k2("PLA", prints);
+    let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+    let off = start(permit, PACE, &|| true);
+    assert!(matches!(off, Err(ControlError::NotSent(_))), "{off:?}");
+    assert_eq!(fake.count("set "), 0);
+
+    // Pressed while the printer takes the match in.
+    let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+    let off = start(permit, PACE, &|| fake.count("colorMatch") > 0);
+    assert!(matches!(off, Err(ControlError::NotSent(_))), "{off:?}");
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn a_print_someone_else_just_started_is_left_alone() {
+    let fake = k2("PLA", |set, state| {
+        if set.get("colorMatch").is_some() {
+            state.insert("state".into(), json!(1));
+        }
+        true
+    });
+    let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+    let why = start(permit, PACE, &GO).unwrap_err();
+    assert_eq!(why, ControlError::Refused("the printer is printing".into()));
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+/// A stock printer with `cube.gcode` in its own listing.
+fn stock_one(mac: &'static std::sync::Mutex<&'static str>) -> Fake {
+    let mut fake = Fake::new();
+    let mut state = idle();
+    state.insert(
+        "retGcodeFileInfo2".into(),
+        json!([{"path": "/usr/data/printer_data/gcodes/cube.gcode", "timeCost": 600,
+                "material": "PLA", "filamentWeight": "10.0"}]),
+    );
+    *fake.state.lock().unwrap() = state;
+    fake.ports.stock = fake.stock(prints);
+    fake.ports.web =
+        fake.http(move |_, _| Some((200, json!({"model": "F001", "mac": *mac.lock().unwrap()}))));
+    fake
+}
+
+#[test]
+fn another_file_or_printer_since_the_checks_starts_nothing() {
+    static MAC: std::sync::Mutex<&str> = std::sync::Mutex::new("aa:bb:cc:00:00:01");
+    let fake = stock_one(&MAC);
+    let go = |change: &dyn Fn()| {
+        let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+        change();
+        start(permit, PACE, &GO).unwrap_err().to_string()
+    };
+    let swapped = go(&|| {
+        fake.state.lock().unwrap()["retGcodeFileInfo2"][0]["timeCost"] = json!(9000);
+    });
+    assert!(
+        swapped.contains("the file on the printer changed"),
+        "{swapped}"
+    );
+
+    let moved = go(&|| *MAC.lock().unwrap() = "aa:bb:cc:00:00:02");
+    assert!(moved.contains("not the one that was approved"), "{moved}");
+    assert_eq!(fake.count("set "), 0);
+}
+
+#[test]
+fn a_file_name_can_t_carry_a_command_or_hide_on_the_card() {
+    let fake = k2("PLA", prints);
+    let long = format!("{}.gcode", "a".repeat(100));
+    for bad in [
+        "cube.gcode\nM104 S300",
+        "cube\r.gcode",
+        "a\u{202e}edocg.gcode",
+        "a\";b.gcode",
+        "../cube.gcode",
+        &long,
+        "",
+    ] {
+        let ask = PreflightAsk {
+            file: bad.into(),
+            ..PreflightAsk::default()
+        };
+        assert!(preflight(&fake.target(), ask).is_err(), "{bad:?}");
+    }
+    // And the last place before the wire, whatever got past the first.
+    let mut port = Script::new(|_| V3_SE);
+    let went = marlin::run_on(&mut port, &["M23 a\nM24"], Duration::from_millis(100));
+    assert!(matches!(went, Err(ControlError::NotSent(_))), "{went:?}");
+    assert_eq!(port.heard, ["M115"]);
+}
+
+#[test]
+fn a_usb_print_starts_only_when_its_file_opened() {
+    let wait = Duration::from_millis(100);
+    let mut gone = Script::new(|line| match line {
+        "M115" => V3_SE,
+        _ => "open failed, File: cube.gco.\nok\n",
+    });
+    let went = marlin::start_on(&mut gone, "cube.gco", wait);
+    assert!(matches!(went, Err(ControlError::Refused(_))), "{went:?}");
+    assert_eq!(gone.heard, ["M115", "M23 cube.gco"]);
+
+    let mut there = Script::new(|line| match line {
+        "M115" => V3_SE,
+        "M24" => "ok\n",
+        _ => "File opened: cube.gco Size: 9\nFile selected\nok\n",
+    });
+    assert_eq!(marlin::start_on(&mut there, "cube.gco", wait), Ok(()));
+    assert_eq!(there.heard, ["M115", "M23 cube.gco", "M24"]);
+}
+
 // --- Other commands ---
+
+#[test]
+fn a_command_needs_a_fresh_tap() {
+    let fake = k2("PLA", |_, _| true);
+    let target = fake.target();
+    let seen = probe(&target).unwrap();
+    let old = Instant::now().checked_sub(TAP_TTL + Duration::from_secs(1));
+    let stale = UserTap::on_card(old.expect("the machine has been up for a while"));
+    assert!(ActionPermit::new(target, seen, Action::Home(Axes::All), stale).is_err());
+}
+
+/// Klipper runs the lines before a bad one and then answers with an error.
+#[test]
+fn an_error_after_a_command_went_out_is_never_called_not_run() {
+    let mut fake = Fake::new();
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        l if l.starts_with("GET /printer/objects") => Some((
+            200,
+            json!({"result": {"status": {
+                "webhooks": {"state": "ready"}, "print_stats": {"state": "standby"}}}}),
+        )),
+        l if l.starts_with("POST") => Some((400, json!({"error": "Must home axis first"}))),
+        _ => None,
+    });
+    let went = run(&fake, Action::Gcode("M104 S200\nG1 X10".into()));
+    assert!(matches!(went, Err(ControlError::Unknown(_))), "{went:?}");
+    // A move that failed half way does not leave the printer in relative mode.
+    let jog = Action::Jog {
+        x: 5.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    assert!(matches!(run(&fake, jog), Err(ControlError::Unknown(_))));
+    assert_eq!(
+        fake.heard(),
+        [
+            "POST /printer/gcode/script?script=M104%20S200%0AG1%20X10 ",
+            "POST /printer/gcode/script?script=G91%0AG1%20X5.00%20F3000%0AG90 ",
+            "POST /printer/gcode/script?script=G90 ",
+        ]
+    );
+}
 
 #[test]
 fn moving_heating_and_g_code_wait_for_the_running_print() {
@@ -743,6 +976,12 @@ fn raw_g_code_can_t_start_a_print_past_its_checks() {
         "m24",
         "M32 cube.gcode",
         "M997",
+        "M1000",
+        "M28 auto0.g",
+        "M810 M24",
+        "M104 S321",
+        "M109 R900",
+        "M140 S121",
         "SDCARD_PRINT_FILE FILENAME=cube.gcode",
         "RESUME",
         "N1 M24*5",
@@ -800,8 +1039,9 @@ fn a_usb_line_with_no_ok_is_not_sent_again() {
         "M115" => V3_SE,
         _ => "Error:Unknown command\nok\n",
     });
+    // The head may have moved before the error.
     let went = marlin::run_on(&mut port, &["G29"], wait);
-    assert!(matches!(went, Err(ControlError::Refused(_))), "{went:?}");
+    assert!(matches!(went, Err(ControlError::Unknown(_))), "{went:?}");
 }
 
 // --- Uploads ---
@@ -896,5 +1136,5 @@ fn a_serial_port_opens_and_answers_like_a_printer() {
     assert_eq!(snap.telemetry.state, JobState::Idle);
     let permit =
         ActionPermit::new(target, snap.fingerprint, Action::Home(Axes::Xy), tapped()).unwrap();
-    assert_eq!(act(permit, PACE), Ok(Sent { confirmed: true }));
+    assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
 }

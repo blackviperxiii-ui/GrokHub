@@ -18,6 +18,9 @@ const MAX_REPLY: usize = 64 * 1024;
 
 /// Send one line and collect what comes back up to `ok`.
 fn ask(port: &mut dyn Port, line: &str, wait: Duration) -> Result<String, ControlError> {
+    if line.chars().any(char::is_control) {
+        return Err(ControlError::not_sent("a command must be one line"));
+    }
     port.write_all(format!("{line}\n").as_bytes())
         .and_then(|()| port.flush())
         .map_err(|_| ControlError::unknown("the USB port closed"))?;
@@ -134,6 +137,35 @@ fn temp(reply: &str, mark: &str) -> Option<Temp> {
     Some(Temp { now, target })
 }
 
+/// Start `file` from the SD card. Marlin answers `ok` to a file it can't
+/// open too, so only its own "File selected" leads to a start.
+pub(super) fn start(path: &Path, file: &str, wait: Duration) -> Result<(), ControlError> {
+    let mut port = serial::open(path).map_err(|e| ControlError::not_sent(e.to_string()))?;
+    start_on(&mut port, file, wait)
+}
+
+pub(super) fn start_on(
+    port: &mut dyn Port,
+    file: &str,
+    wait: Duration,
+) -> Result<(), ControlError> {
+    let missing = || ControlError::refused(format!("{file} did not open on the SD card"));
+    ask(port, "M115", REPLY).map_err(|e| ControlError::not_sent(e.why()))?;
+    let opened = ask(port, &format!("M23 {file}"), wait).map_err(|_| missing())?;
+    if !opened.contains("File selected") {
+        return Err(missing());
+    }
+    ask(port, "M24", wait).map(drop).map_err(maybe_ran)
+}
+
+/// A line that was written may have run in part before Marlin's error.
+fn maybe_ran(e: ControlError) -> ControlError {
+    match e {
+        ControlError::Refused(why) => ControlError::Unknown(why),
+        other => other,
+    }
+}
+
 /// Run `lines` in order, each once. Stops at the first that is not confirmed.
 pub(super) fn run(path: &Path, lines: &[&str], wait: Duration) -> Result<(), ControlError> {
     let mut port = serial::open(path).map_err(|e| ControlError::not_sent(e.to_string()))?;
@@ -149,5 +181,5 @@ pub(super) fn run_on(
     ask(port, "M115", REPLY).map_err(|e| ControlError::not_sent(e.why()))?;
     lines
         .iter()
-        .try_for_each(|line| ask(port, line, wait).map(drop))
+        .try_for_each(|line| ask(port, line, wait).map(drop).map_err(maybe_ran))
 }

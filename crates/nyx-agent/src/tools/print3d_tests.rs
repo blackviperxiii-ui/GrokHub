@@ -62,6 +62,12 @@ impl Bed {
             state: Arc::new(Mutex::new(state)),
             sets: Arc::default(),
         };
+        Self::fleet(bed.serve(answers)).save(&bed.dir).unwrap();
+        bed
+    }
+
+    /// K2, on this loopback port.
+    fn fleet(stock: u16) -> Fleet {
         let mut fleet = Fleet::default();
         fleet.put(FleetPrinter {
             name: "K2".into(),
@@ -70,15 +76,14 @@ impl Bed {
                 ports: Ports {
                     web: 1,
                     moonraker: 1,
-                    stock: bed.serve(answers),
+                    stock,
                     halot: 1,
                     octoprint: 1,
                 },
             },
             key: None,
         });
-        fleet.save(&bed.dir).unwrap();
-        bed
+        fleet
     }
 
     fn serve(&self, answers: bool) -> u16 {
@@ -227,6 +232,7 @@ fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
         "{card}"
     );
     for shown in [
+        "• Printer: 127.0.0.1",
         "• Material: filament 1 (PLA, #ff0000) from box 1 slot 1: PLA #ff0000",
         "• You confirm: The plate is on, clean and empty.",
         "• It levels and calibrates first.",
@@ -381,7 +387,10 @@ fn a_background_job_can_read_a_printer_and_not_touch_it() {
         .text
         .starts_with("Saved: K2 at 127.0.0.1"));
     for name in PHYSICAL {
-        assert!(call(name, "{}").failed, "{name}");
+        assert_eq!(
+            call(name, "{}").text,
+            format!("tool_set_outside: `{name}` is not in this job's tool set.")
+        );
     }
 }
 
@@ -462,7 +471,7 @@ fn each_control_waits_for_its_own_tap() {
     assert_eq!(out.text, "K2 did it.");
     assert_eq!(
         person.asked(),
-        ["Pause the print on K2?\n\n• Now: Creality OS F008, printing"]
+        ["Pause the print on K2?\n\n• Printer: 127.0.0.1\n• Now: Creality OS F008, printing"]
     );
     assert_eq!(bed.told(), ["pause"]);
 
@@ -524,8 +533,154 @@ fn a_usb_printer_is_not_opened_before_a_person_says_so() {
         out.text
     );
     let no = Person::new(Some(ElicitAnswer::Decline));
-    let out = bed.call(&no, ADD, json!({"name": "SE", "usb": "/dev/ttyUSB0"}));
+    let out = bed.call(
+        &no,
+        ADD,
+        json!({"name": "SE", "usb": bed.dir.join("ttyUSB0")}),
+    );
     assert!(out.text.contains("Nothing was opened"), "{}", out.text);
+}
+
+/// A person whose card stays up while `meanwhile` happens.
+fn press_after(
+    bed: &Bed,
+    label: &str,
+    meanwhile: &dyn Fn(),
+    call: &dyn Fn() -> ToolOutput,
+) -> ToolOutput {
+    let mut emit = |_: ElicitView| {};
+    let mut wait = |_: &str| {
+        meanwhile();
+        ElicitAnswer::Accept(json!({"answer": label}))
+    };
+    mcp::with_elicit(true, &bed.session, &mut emit, &mut wait, call)
+}
+
+#[test]
+fn a_new_file_or_address_while_the_card_is_up_starts_nothing() {
+    let bed = Bed::new("meanwhile", "PLA", true);
+    let start = || run_at(&bed.ctx(None), None, START, &json!({}), PACE);
+
+    // Another chat sends a file. Even one the printer didn't take counts.
+    std::fs::write(bed.dir.join("cube.gcode"), "T0\n; filament_type = ABS\n").unwrap();
+    let upload = || {
+        let other = ToolCtx {
+            session: Some("another-chat"),
+            ..bed.ctx(None)
+        };
+        run_at(&other, None, UPLOAD, &json!({"path": "cube.gcode"}), PACE);
+    };
+    assert!(!bed.check().failed);
+    let out = press_after(&bed, "Start print", &upload, &start);
+    assert!(
+        out.text.contains("changed while the card was up"),
+        "{}",
+        out.text
+    );
+
+    // The name was pointed at another printer since the checks.
+    assert!(!bed.check().failed);
+    Bed::fleet(9).save(&bed.dir).unwrap();
+    let out = bed.call(&Person::presses("Start print"), START, json!({}));
+    assert!(out.text.contains("at another address now"), "{}", out.text);
+    assert_eq!(bed.told(), [""; 0]);
+}
+
+#[test]
+fn a_saved_name_moves_to_another_address_only_on_a_tap() {
+    let bed = Bed::new("repoint", "PLA", true);
+    let no = Person::new(Some(ElicitAnswer::Decline));
+    let out = bed.call(&no, ADD, json!({"name": "k2", "address": "127.0.0.2"}));
+    assert!(
+        out.failed && out.text.contains("is as it was"),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        no.asked(),
+        ["Point k2 at another printer?\n\n• Now: 127.0.0.1\n• New: 127.0.0.2"]
+    );
+    let saved = Fleet::load(&bed.dir).unwrap();
+    assert_eq!(saved.printers[0].name, "K2");
+}
+
+/// The first print's watch must not judge the second by the first's spools.
+#[test]
+fn a_newer_print_is_not_paused_by_the_watch_over_the_last_one() {
+    let bed = Bed::new("newer", "PLA", true);
+    let person = Person::presses("Start print");
+    let select = |slot: usize| {
+        let mut state = bed.state.lock().unwrap();
+        for at in 0..2 {
+            state["boxsInfo"]["materialBoxs"][0]["materials"][at]["selected"] =
+                json!(i64::from(at == slot));
+        }
+    };
+    select(0);
+    assert!(!bed.check().failed);
+    assert!(!bed.call(&person, START, json!({})).failed);
+
+    // Stopped, and the same file again: now from slot 2, which holds PLA too,
+    // in another color.
+    {
+        let mut state = bed.state.lock().unwrap();
+        state.insert("state".into(), json!(4));
+        state["boxsInfo"]["materialBoxs"][0]["materials"][1]["type"] = json!("PLA");
+        state["boxsInfo"]["materialBoxs"][0]["materials"][1]["color"] = json!("#000ff00");
+    }
+    let args = json!({"file": "cube.gcode", "slots": [{"filament": 1, "box": 1, "slot": 2}]});
+    assert!(!bed.call(&Person::new(None), PREFLIGHT, args).failed);
+    select(1);
+    assert!(!bed.call(&person, START, json!({})).failed);
+    bed.state.lock().unwrap().insert("layer".into(), json!(3));
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        !bed.told().contains(&"pause".to_string()),
+        "{:?}",
+        bed.told()
+    );
+}
+
+/// A saved step was agreed to for another print, on another day.
+#[test]
+fn a_routine_never_runs_a_printer_whoever_approved_it() {
+    struct Yes;
+    impl crate::routine_run::Approve for Yes {
+        fn approve(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+    let bed = Bed::new("routine", "PLA", true);
+    assert!(!bed.check().failed);
+    let routine = nyx_core::routine::Routine::parse(
+        r#"{"version":1,"name":"print","steps":[{"id":"s","tool":"print3d_start","args":{}}]}"#,
+    )
+    .unwrap();
+    let person = Person::presses("Start print");
+    let report = person.at(&bed.session, || {
+        crate::routine_run::run_in_session(
+            &crate::routine_run::RunSpec {
+                routine: &routine,
+                dir: &bed.dir,
+                workspace: &bed.dir,
+                inputs: Map::new(),
+                dry_run: false,
+                approve: Some(&Yes),
+                desktop: None,
+                stop: &|| false,
+                brain: None,
+                words: None,
+            },
+            Some(&bed.session),
+        )
+    });
+    assert!(
+        report.text().contains("it acts on a real machine"),
+        "{}",
+        report.text()
+    );
+    assert!(person.asked().is_empty());
+    assert_eq!(bed.told(), [""; 0]);
 }
 
 /// The tap is what a start or a command rests on, so only the code that shows

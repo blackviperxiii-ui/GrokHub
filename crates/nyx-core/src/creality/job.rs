@@ -74,6 +74,18 @@ impl JobFacts {
         Ok(lists.facts(used, Some(bytes)))
     }
 
+    /// Whether a printer's reading of one filament fits this file.
+    pub(super) fn like(&self, theirs: &Self) -> bool {
+        let ([a], [b]) = (&self.tools[..], &theirs.tools[..]) else {
+            return self.tools.len() == theirs.tools.len();
+        };
+        let near = match (a.grams, b.grams) {
+            (Some(a), Some(b)) => (a - b).abs() <= 1.0,
+            _ => true,
+        };
+        near && a.material == b.material
+    }
+
     /// Moonraker's own reading of the file.
     pub(super) fn from_moonraker(meta: &Value) -> Option<Self> {
         let mut lists = Lists::default();
@@ -115,7 +127,9 @@ impl JobFacts {
                 tool: 0,
                 material: Some(text("material")?),
                 color: text("materialColors").and_then(|c| color(&c)),
-                grams: text("filamentWeight").and_then(|g| g.parse().ok()),
+                grams: text("filamentWeight")
+                    .and_then(|g| g.parse().ok())
+                    .filter(|g: &f32| g.is_finite()),
                 nozzle_temp: None,
             }],
             bytes: None,
@@ -129,6 +143,7 @@ impl Lists {
             value
                 .split([',', ';'])
                 .filter_map(|v| v.trim().parse::<f32>().ok())
+                .filter(|n| n.is_finite())
                 .collect::<Vec<_>>()
         };
         let words = || {

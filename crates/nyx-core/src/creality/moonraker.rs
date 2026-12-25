@@ -14,6 +14,13 @@ pub(super) fn answers(ip: IpAddr, port: u16) -> bool {
     })
 }
 
+/// The computer's name, to tell apart printers that give no other.
+pub(super) fn hostname(ip: IpAddr, port: u16) -> Option<String> {
+    let info = get(ip, port, "/printer/info", None)?;
+    let name = info.pointer("/result/hostname")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 pub(super) fn status(ip: IpAddr, port: u16) -> Option<Telemetry> {
     parse(&get(
         ip,

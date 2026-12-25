@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use serde_json::Value;
 
 use super::cfs::{Cfs, Slot, SlotRef};
 use super::control::SlotPlan;
@@ -19,6 +20,8 @@ pub const RECEIPT_TTL: Duration = Duration::from_secs(600);
 /// Extra filament a print may use for purging and priming.
 const PURGE: f32 = 1.1;
 const PURGE_PER_CHANGE_G: f32 = 5.0;
+/// The longest file name shown whole on a card.
+const MAX_NAME: usize = 100;
 /// A full spool. The CFS reports what is left as a share of one.
 const SPOOL_G: f32 = 1000.0;
 
@@ -47,13 +50,12 @@ pub enum SelfTest {
 }
 
 impl SelfTest {
-    /// On unless the job prints a flexible filament or the person said no:
-    /// the calibration lines smear soft filament.
+    /// On unless the job prints TPU or the person said no: the calibration
+    /// lines smear soft filament.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
-        let soft = materials.iter().any(|m| {
-            let m = m.to_ascii_uppercase();
-            m.contains("TPU") || m.contains("TPE")
-        });
+        let soft = materials
+            .iter()
+            .any(|m| m.to_ascii_uppercase().contains("TPU"));
         if soft || opt_out {
             Self::Off
         } else {
@@ -126,6 +128,9 @@ pub struct Receipt {
     pub(super) target: Target,
     pub(super) fingerprint: Fingerprint,
     pub(super) file: String,
+    /// The printer's own record of the file, to notice another one put in
+    /// its place.
+    pub(super) record: String,
     pub(super) plan: Plan,
     pub(super) issued: Instant,
 }
@@ -152,7 +157,7 @@ impl Receipt {
         };
         Some(SlotPlan {
             file: self.file.clone(),
-            slots: slots.iter().map(|(_, s)| s.at).collect(),
+            slots: slots.iter().map(|(_, s)| s.clone()).collect(),
         })
     }
 
@@ -183,48 +188,92 @@ impl Checks {
 pub fn preflight(target: &Target, ask: PreflightAsk) -> Result<Preflight, String> {
     let snap = super::snapshot(target)?;
     let file = ask.file.trim();
-    if file.is_empty() || file.contains('/') || file.contains('\\') {
-        return Err("Name the sliced file as it is on the printer, without a folder.".into());
+    // The name goes into a command and onto the card, so it has to read the
+    // same in both.
+    let odd = |c: char| c.is_control() || "/\\\";".contains(c) || hides(c);
+    if file.is_empty() || file.chars().count() > MAX_NAME || file.chars().any(odd) {
+        return Err(format!(
+            "Name the sliced file as it is on the printer: no folder, quotes or line breaks, and up to {MAX_NAME} characters."
+        ));
     }
-    let (path, seen) = find_file(target, &snap, file)?;
-    Ok(judge(target, snap, &ask, file, path, seen))
+    if snap.fingerprint.bucket == Bucket::Marlin && !super::control::plain_name(file) {
+        return Err(
+            "Over USB the file name can have only plain letters, digits, spaces and . _ - + ( )."
+                .into(),
+        );
+    }
+    let found = find_file(target, &snap.fingerprint, file)?;
+    Ok(judge(target, snap, &ask, file, found))
 }
 
-/// The file on the printer: the path a Creality start command wants, and what
-/// the printer read from it. `None` for the path when the file is not there.
-fn find_file(
+/// Characters that show nothing or turn the text around them.
+pub fn hides(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// A sliced file as the printer has it.
+pub(super) struct OnPrinter {
+    /// What a Creality start command wants.
+    path: String,
+    /// What the printer read from it.
+    job: Option<JobFacts>,
+    /// Changes when another file takes its name.
+    pub(super) record: String,
+}
+
+/// Look the file up on the printer. `None` when it is not there.
+pub(super) fn find_file(
     target: &Target,
-    snap: &Snapshot,
+    print: &Fingerprint,
     file: &str,
-) -> Result<(Option<String>, Option<JobFacts>), String> {
-    let Link::Lan { ip, ports } = &target.link else {
-        // Marlin has no quick, sure way to look a name up; the start command
-        // itself fails when the file is missing.
-        return Ok((Some(file.to_string()), None));
+) -> Result<Option<OnPrinter>, String> {
+    let named = || OnPrinter {
+        path: file.to_string(),
+        job: None,
+        record: String::new(),
     };
-    Ok(match snap.fingerprint.bucket {
-        Bucket::Moonraker => match moonraker::file(*ip, ports.moonraker, file) {
-            Some(meta) => (
-                moonraker::gcode_root(*ip, ports.moonraker).map(|root| format!("{root}/{file}")),
-                JobFacts::from_moonraker(&meta),
-            ),
-            None => (None, None),
-        },
-        Bucket::CrealityOs => match stock::Session::open(*ip, ports.stock)?.file(file) {
-            Some(entry) => (
-                entry
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-                JobFacts::from_listing(&entry),
-            ),
-            None => (None, None),
-        },
-        Bucket::OctoPrint => {
-            let there = octoprint::has_file(*ip, ports.octoprint, target.key.as_deref(), file);
-            (there.then(|| file.to_string()), None)
+    let record = |entry: &Value, keys: &[&str]| {
+        keys.iter()
+            .map(|k| format!("{k}={}\n", entry.get(*k).unwrap_or(&Value::Null)))
+            .collect::<String>()
+    };
+    let Link::Lan { ip, ports } = &target.link else {
+        // Marlin has no sure way to look a name up; see the "File" check.
+        return Ok(Some(named()));
+    };
+    Ok(match print.bucket {
+        Bucket::Moonraker => {
+            let meta = moonraker::file(*ip, ports.moonraker, file);
+            let root = moonraker::gcode_root(*ip, ports.moonraker);
+            meta.zip(root).map(|(meta, root)| OnPrinter {
+                path: format!("{root}/{file}"),
+                job: JobFacts::from_moonraker(&meta),
+                record: record(&meta, &["size", "modified"]),
+            })
         }
-        Bucket::Halot | Bucket::Marlin => (None, None),
+        Bucket::CrealityOs => {
+            let entry = stock::Session::open(*ip, ports.stock)?.file(file);
+            entry.and_then(|entry| {
+                Some(OnPrinter {
+                    path: entry.get("path")?.as_str()?.to_string(),
+                    job: JobFacts::from_listing(&entry),
+                    record: record(
+                        &entry,
+                        &[
+                            "path",
+                            "timeCost",
+                            "consumables",
+                            "filamentWeight",
+                            "material",
+                        ],
+                    ),
+                })
+            })
+        }
+        Bucket::OctoPrint => {
+            octoprint::has_file(*ip, ports.octoprint, target.key.as_deref(), file).then(named)
+        }
+        Bucket::Halot | Bucket::Marlin => None,
     })
 }
 
@@ -233,8 +282,7 @@ fn judge(
     snap: Snapshot,
     ask: &PreflightAsk,
     file: &str,
-    path: Option<String>,
-    seen: Option<JobFacts>,
+    found: Option<OnPrinter>,
 ) -> Preflight {
     let mut checks = Checks(Vec::new());
     if snap.fingerprint.bucket == Bucket::Halot {
@@ -262,15 +310,24 @@ fn judge(
         },
         detail,
     );
-    if path.is_some() {
-        checks.add("File", Verdict::Pass, format!("{file} is on the printer."));
-    } else {
-        checks.add(
+    match &found {
+        // Marlin can't be asked. The start stops when the file won't open.
+        Some(_) if snap.fingerprint.bucket == Bucket::Marlin => checks.add(
+            "File",
+            Verdict::Confirm,
+            format!("{file} is on the printer's SD card."),
+        ),
+        Some(_) => checks.add("File", Verdict::Pass, format!("{file} is on the printer.")),
+        None => checks.add(
             "File",
             Verdict::Fail,
             format!("{file} is not on the printer. Upload it first."),
-        );
+        ),
     }
+    let (seen, place) = match found {
+        Some(f) => (f.job, Some((f.path, f.record))),
+        None => (None, None),
+    };
 
     let job = match (&ask.job, seen) {
         (Some(ours), Some(theirs))
@@ -283,6 +340,9 @@ fn judge(
             );
             None
         }
+        // The printer read something else from the file, so it is not the one
+        // that was uploaded: a slicer can send another under the same name.
+        (Some(ours), Some(theirs)) if theirs.bytes.is_none() && !ours.like(&theirs) => Some(theirs),
         (Some(ours), _) => Some(ours.clone()),
         (None, theirs) => theirs,
     };
@@ -294,8 +354,8 @@ fn judge(
     );
 
     let failed = checks.0.iter().any(|c| c.verdict == Verdict::Fail);
-    let receipt = match (failed, path, feed) {
-        (false, Some(path), Some(feed)) => {
+    let receipt = match (failed, place, feed) {
+        (false, Some((path, record)), Some(feed)) => {
             let materials: Vec<&str> = job
                 .iter()
                 .flat_map(|j| j.tools.iter().filter_map(|t| t.material.as_deref()))
@@ -324,6 +384,7 @@ fn judge(
                 target: target.clone(),
                 fingerprint: snap.fingerprint,
                 file: file.to_string(),
+                record,
                 plan,
                 issued: Instant::now(),
             })
@@ -353,6 +414,14 @@ fn feed(
         Feed::Slots(slots) => Some(Some(slots)),
     };
     let Some(asked) = asked else {
+        // A printer that says nothing about a CFS may still have one.
+        if snap.cfs.is_none() && (snap.fingerprint.creality_ws || snap.fingerprint.mac.is_some()) {
+            checks.add(
+                "Filament changer",
+                Verdict::Confirm,
+                "The printer reported no CFS, so this prints from the spool holder.",
+            );
+        }
         spool_holder(cfs, job, checks);
         return Some(Vec::new());
     };
@@ -423,8 +492,11 @@ fn same_material(a: &str, b: &str) -> bool {
 fn describe(need: &ToolNeed) -> String {
     let material = need.material.as_deref().unwrap_or("unknown material");
     match &need.color {
-        Some(color) => format!("filament {} ({material}, {color})", need.tool + 1),
-        None => format!("filament {} ({material})", need.tool + 1),
+        Some(color) => format!(
+            "filament {} ({material}, {color})",
+            u16::from(need.tool) + 1
+        ),
+        None => format!("filament {} ({material})", u16::from(need.tool) + 1),
     }
 }
 
