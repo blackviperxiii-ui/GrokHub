@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nyx-mesh-worker"
+version = "0.1.0"
+description = "Out-of-process mesh inspection, repair, and plane-split sidecar for Nyx Agent"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "manifold3d>=3.0",
+    "trimesh>=4.4",
+    "numpy>=1.26",
+    "networkx>=3.0",
+]
+
+[project.scripts]
+mesh-worker = "mesh_worker.main:main"
+
+[tool.setuptools.packages.find]
+include = ["mesh_worker*"]

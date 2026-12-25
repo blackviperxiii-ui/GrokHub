@@ -1,0 +1,1 @@
+- Add managed out-of-process OrcaSlicer v2.5.4 CLI support (`--slice=0`, `--flag=0/1`, `--` before files), native MIT `lib3mf` 3MF/STL I/O, the sealed Python `sidecars/mesh-worker` (`manifold3d` + `trimesh`) JSON-RPC pipeline, `proc_util::capture_cancellable`, and cancellable `bg_runs::start_job`/`cancel_run`.
