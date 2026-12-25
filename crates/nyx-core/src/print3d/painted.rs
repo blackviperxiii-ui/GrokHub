@@ -86,7 +86,7 @@ impl Painted {
                 models.push((name, xml));
             }
         }
-        let (form, parts) = parts(&models, palette.len())?;
+        let (form, parts) = parts(&models)?;
         Ok(Painted {
             palette,
             parts,
@@ -338,25 +338,15 @@ fn defaults(xml: &str) -> Result<BTreeMap<(String, Option<String>), State>, Stri
 type Parts = BTreeMap<PartId, Vec<Triangle>>;
 
 /// The parts, and the form their high filaments are written in. No code says
-/// which form it uses. The wrong one nearly always fails to read some code to
-/// its last digit; if both read them all, the one that names only filaments
-/// the palette has is right.
-fn parts(models: &[(Arc<str>, String)], filaments: usize) -> Result<(HighForm, Parts), String> {
-    let fixed = parts_in(models, HighForm::Fixed);
-    let top = |parts: &Parts| {
-        let paint = parts.values().flatten().filter_map(|t| t.paint.as_ref());
-        let states = paint.flat_map(Paint::states);
-        usize::from(states.filter_map(State::slot).max().unwrap_or(0))
-    };
-    // Below filament 17 the two forms are the same.
-    let settled = |parts: &Parts| top(parts) < 17 || top(parts) <= filaments;
-    if !fixed.as_ref().is_ok_and(settled)
-        && let Ok(chained) = parts_in(models, HighForm::Chained)
-        && (fixed.is_err() || settled(&chained))
-    {
-        return Ok((HighForm::Chained, chained));
-    }
-    fixed.map(|parts| (HighForm::Fixed, parts))
+/// which form it uses. The slicers that write this attribute chain, so that
+/// is the form unless some code can only be read the other way.
+fn parts(models: &[(Arc<str>, String)]) -> Result<(HighForm, Parts), String> {
+    parts_in(models, HighForm::Chained)
+        .map(|parts| (HighForm::Chained, parts))
+        .or_else(|e| match parts_in(models, HighForm::Fixed) {
+            Ok(parts) => Ok((HighForm::Fixed, parts)),
+            Err(_) => Err(e),
+        })
 }
 
 fn parts_in(models: &[(Arc<str>, String)], form: HighForm) -> Result<Parts, String> {

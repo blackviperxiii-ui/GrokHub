@@ -42,9 +42,11 @@ impl State {
 /// code says which is meant; below 17 both read the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HighForm {
-    /// `E`, then two digits, low one first, added to 17.
+    /// `E`, then two digits, low one first, added to 17. PrusaSlicer's newer
+    /// form.
     Fixed,
-    /// Each `F` adds 15 and reads on, so `E` alone is 17.
+    /// Each `F` adds 15 and reads on, so `E` alone is 17. Bambu Studio and
+    /// OrcaSlicer.
     Chained,
 }
 
