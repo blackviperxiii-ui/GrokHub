@@ -242,10 +242,11 @@ pub(super) fn find_file(
         // Marlin has no sure way to look a name up; see the "File" check.
         return Ok(Some(named()));
     };
+    let key = target.key.as_deref();
     Ok(match print.bucket {
         Bucket::Moonraker => {
-            let meta = moonraker::file(*ip, ports.moonraker, file);
-            let root = moonraker::gcode_root(*ip, ports.moonraker);
+            let meta = moonraker::file(*ip, ports.moonraker, key, file);
+            let root = moonraker::gcode_root(*ip, ports.moonraker, key);
             meta.zip(root).map(|(meta, root)| OnPrinter {
                 path: format!("{root}/{file}"),
                 job: JobFacts::from_moonraker(&meta),
@@ -274,7 +275,7 @@ pub(super) fn find_file(
             })
         }
         Bucket::OctoPrint => {
-            let entry = octoprint::file(*ip, ports.octoprint, target.key.as_deref(), file);
+            let entry = octoprint::file(*ip, ports.octoprint, key, file);
             entry.map(|entry| OnPrinter {
                 record: record(&entry, &["size", "date", "hash"]),
                 ..named()
@@ -344,6 +345,18 @@ fn judge(
                 "File",
                 Verdict::Fail,
                 "The file on the printer is not the one that was uploaded. Upload it again.",
+            );
+            None
+        }
+        // The printer sums the file up as one filament, which can't say what
+        // a job of several needs.
+        (Some(ours), Some(theirs))
+            if theirs.bytes.is_none() && !ours.like(&theirs) && ours.tools.len() > 1 =>
+        {
+            checks.add(
+                "File",
+                Verdict::Fail,
+                "The printer reads another filament list from this file than the one uploaded. Upload it again.",
             );
             None
         }

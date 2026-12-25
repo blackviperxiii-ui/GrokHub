@@ -47,6 +47,7 @@ impl Bed {
         };
         let Value::Object(state) = json!({
             "state": 0, "nozzleTemp": 25, "bedTemp0": 25, "printFileName": "", "model": "F008",
+            "targetNozzleTemp": 0, "targetBedTemp0": 0, "printProgress": 0,
             "boxsInfo": {"materialBoxs": [{"id": 1, "type": 0, "materials": [
                 slot(0, material, 0), slot(1, "PETG", 0)]}]},
             "retGcodeFileInfo2": [{
@@ -471,7 +472,7 @@ fn each_control_waits_for_its_own_tap() {
     assert_eq!(out.text, "K2 did it.");
     assert_eq!(
         person.asked(),
-        ["Pause the print on K2?\n\n• Printer: 127.0.0.1\n• Now: Creality OS F008, printing"]
+        ["Pause the print on K2?\n\n• Printer: 127.0.0.1\n• Now: Creality OS F008, printing, 0 %"]
     );
     assert_eq!(bed.told(), ["pause"]);
 

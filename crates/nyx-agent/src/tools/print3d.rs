@@ -744,7 +744,7 @@ fn control(ctx: &ToolCtx<'_>, args: &Value, pace: Pace) -> Result<String, String
             "The person didn't say yes, so nothing was sent to {name}. Don't ask again unless they do."
         ));
     }
-    let sent = ActionPermit::new(target, now.fingerprint, action, UserTap::on_card(shown))
+    let sent = ActionPermit::new(target, now, action, UserTap::on_card(shown))
         .and_then(|permit| creality::act(permit, pace, ctx.stop))
         .map_err(|e| {
             format!("{name}: {e}. Don't send it again by yourself; tell the person and let them decide.")

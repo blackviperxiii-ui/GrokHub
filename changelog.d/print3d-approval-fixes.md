@@ -1,0 +1,1 @@
+- 3D printers: stopping, pausing or resuming now works only on the print the card showed, a file with several filaments is never checked as if it had one, a Moonraker printer behind an API key works, and USB printers open on Windows.

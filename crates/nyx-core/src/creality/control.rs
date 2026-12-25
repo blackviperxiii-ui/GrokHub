@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use super::preflight::{find_file, Plan, Receipt};
 use super::router::{Bucket, Fingerprint};
-use super::telemetry::{JobState, Limits, Snapshot};
+use super::telemetry::{JobState, Limits, Snapshot, Telemetry};
 use super::{halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
 
 /// How long a card may wait for its tap. Past it the printer may no longer be
@@ -131,16 +131,16 @@ pub enum Action {
 #[derive(Debug)]
 pub struct ActionPermit {
     target: Target,
-    seen: Fingerprint,
+    seen: Snapshot,
     action: Action,
     tap: UserTap,
 }
 
 impl ActionPermit {
-    /// `seen` is the printer the card named.
+    /// `seen` is the printer and the job the card showed.
     pub fn new(
         target: Target,
-        seen: Fingerprint,
+        seen: Snapshot,
         action: Action,
         tap: UserTap,
     ) -> Result<Self, ControlError> {
@@ -225,6 +225,16 @@ fn recheck(target: &Target, seen: &Fingerprint) -> Result<Snapshot, ControlError
     Ok(now)
 }
 
+/// What was approved for one print never reaches another.
+fn same_job(seen: &Telemetry, now: &Telemetry) -> Result<(), ControlError> {
+    if !seen.same_job(now) {
+        return Err(ControlError::refused(
+            "another print started since the card was up",
+        ));
+    }
+    Ok(())
+}
+
 /// The person pressed Stop after the tap and before the command went out.
 fn halted(stop: &dyn Fn() -> bool) -> Result<(), ControlError> {
     if stop() {
@@ -247,7 +257,8 @@ pub fn act(
         tap,
     } = permit;
     tap.check()?;
-    let now = recheck(&target, &seen)?;
+    let now = recheck(&target, &seen.fingerprint)?;
+    same_job(&seen.telemetry, &now.telemetry)?;
     allowed(&action, &now)?;
     halted(stop)?;
     let key = target.key.as_deref();
@@ -274,6 +285,7 @@ pub fn act(
     };
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
+        same_job(&seen.telemetry, &ws.telemetry())?;
         halted(stop)?;
         let sent = act_stock(&mut ws, &action, pace);
         if jog && sent.is_err() {
@@ -304,10 +316,10 @@ pub fn act(
                     http::encode(&action.gcode().join("\n"))
                 ),
             };
-            let sent = http::post(ip, ports.moonraker, &path, None, None);
+            let sent = http::post(ip, ports.moonraker, &path, key, None);
             if jog && sent.is_err() {
                 let back = "/printer/gcode/script?script=G90";
-                let _ = http::post(ip, ports.moonraker, back, None, None);
+                let _ = http::post(ip, ports.moonraker, back, key, None);
             }
             sent
         }
@@ -700,7 +712,7 @@ pub fn start(
             ip,
             ports.moonraker,
             &format!("/printer/print/start?filename={}", http::encode(&file)),
-            None,
+            target.key.as_deref(),
             None,
         )),
         Plan::OctoPrint => http::post(
@@ -745,7 +757,7 @@ fn start_stock(
     }
     // Someone may have started a print at the printer meanwhile.
     let state = ws.telemetry().state;
-    if matches!(state, JobState::Printing | JobState::Paused) {
+    if !state.ready() {
         return Err(ControlError::refused(format!(
             "the printer is {}",
             state.label()
@@ -837,11 +849,10 @@ pub fn watch_slots(
                     layer = Some(at_layer);
                 }
                 let wrong = slot_fault(&now, plan).filter(|_| moved && !over());
-                if let Some(at) = wrong {
-                    return SlotWatch::Wrong {
-                        at,
-                        paused: pause_once(target, plan, pace),
-                    };
+                // `None` when the print ended meanwhile: the next look says so.
+                let paused = wrong.and_then(|at| Some((at, pause_once(target, &now, plan, pace)?)));
+                if let Some((at, paused)) = paused {
+                    return SlotWatch::Wrong { at, paused };
                 }
             }
             _ => {
@@ -855,20 +866,31 @@ pub fn watch_slots(
     SlotWatch::Over
 }
 
-fn pause_once(target: &Target, plan: &SlotPlan, pace: Pace) -> bool {
+/// Send one pause, and say whether the printer was seen pausing. `None`, with
+/// nothing sent, when a second look doesn't show the print of `seen` feeding
+/// from a wrong slot: the status and the CFS come one after the other, so one
+/// look can show two prints.
+fn pause_once(target: &Target, seen: &Snapshot, plan: &SlotPlan, pace: Pace) -> Option<bool> {
     let Link::Lan { ip, ports } = &target.link else {
-        return false;
+        return Some(false);
     };
-    stock::Session::open(*ip, ports.stock)
-        .map_err(ControlError::not_sent)
-        .and_then(|mut ws| {
-            let now = ws.telemetry();
-            if now.state != JobState::Printing || now.file.as_deref() != Some(&plan.file) {
-                return Err(ControlError::refused("that print is not running any more"));
-            }
-            act_stock(&mut ws, &Action::Pause, pace)
-        })
-        .is_ok_and(|sent| sent.confirmed)
+    let Ok(mut ws) = stock::Session::open(*ip, ports.stock) else {
+        return Some(false);
+    };
+    let cfs = ws.cfs();
+    if ws.refresh().is_err() {
+        return Some(false);
+    }
+    let now = Snapshot {
+        fingerprint: seen.fingerprint.clone(),
+        telemetry: ws.telemetry(),
+        cfs,
+    };
+    if !seen.telemetry.same_job(&now.telemetry) {
+        return None;
+    }
+    slot_fault(&now, plan)?;
+    Some(act_stock(&mut ws, &Action::Pause, pace).is_ok_and(|sent| sent.confirmed))
 }
 
 /// A file name that means the same in a path, a form and a G-code line.
@@ -905,13 +927,13 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
                 *ip,
                 ports.moonraker,
                 "/server/files/upload",
-                None,
+                key,
                 &root,
                 name,
                 bytes,
             )?;
             // Read back, so a cut-off copy is caught here and not mid-print.
-            let size = moonraker::file(*ip, ports.moonraker, name)
+            let size = moonraker::file(*ip, ports.moonraker, key, name)
                 .and_then(|m| m.get("size").and_then(Value::as_u64));
             match size {
                 Some(size) if size != bytes.len() as u64 => Err(ControlError::refused(

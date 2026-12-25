@@ -116,6 +116,27 @@ impl Telemetry {
     }
 }
 
+impl Telemetry {
+    /// Whether what runs `now` is the job this read showed. A job that went
+    /// back is the same file started over. A fault that cleared leaves the job
+    /// the same one. True when nothing runs now.
+    pub(super) fn same_job(&self, now: &Self) -> bool {
+        let less = |was: Option<f32>, is: Option<f32>, slack: f32| {
+            was.zip(is).is_some_and(|(was, is)| is + slack < was)
+        };
+        // While a job gets ready the last one's numbers can stay on show.
+        let counts = matches!(self.state, JobState::Printing | JobState::Paused);
+        let back = counts
+            && (less(self.progress_pct, now.progress_pct, 1.0)
+                || less(
+                    self.layer.map(|l| l as f32),
+                    now.layer.map(|l| l as f32),
+                    0.0,
+                ));
+        !now.state.busy() || (!self.state.ready() && self.file == now.file && !back)
+    }
+}
+
 /// One read of a printer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
@@ -146,7 +167,7 @@ pub(super) fn read(target: &Target, fingerprint: Fingerprint) -> Result<Snapshot
                 (ws.telemetry(), cfs)
             }
             Bucket::Moonraker => (
-                moonraker::status(*ip, ports.moonraker).ok_or_else(quiet)?,
+                moonraker::status(*ip, ports.moonraker, key).ok_or_else(quiet)?,
                 None,
             ),
             Bucket::Halot => (halot::status(*ip, ports.halot, key)?, None),
