@@ -35,8 +35,9 @@ MAX_WAIT_SECONDS = 600
 class _Job:
     """A request on its way to the main thread and back."""
 
-    def __init__(self, ask):
+    def __init__(self, ask, conn):
         self.ask = ask
+        self.conn = conn
         self.answer = None
         self.done = threading.Event()
         self._lock = threading.Lock()
@@ -108,7 +109,8 @@ class Bridge:
                 job = self._jobs.get_nowait()
             except queue.Empty:
                 return
-            if not job.take():
+            # Checked again here: the app may have hung up a moment ago.
+            if not job.take() or _hung_up(job.conn):
                 continue
             try:
                 job.answer = self._work(job.ask)
@@ -193,7 +195,7 @@ class Bridge:
             return {"ok": True, **self._hello()}
         wait = ask.get("wait")
         wait = wait if isinstance(wait, (int, float)) and wait > 0 else 60
-        job = _Job(ask)
+        job = _Job(ask, conn)
         self._jobs.put(job)
         until = time.monotonic() + min(wait, MAX_WAIT_SECONDS)
         # An app that hangs up, as Stop makes it do, takes its request back.
