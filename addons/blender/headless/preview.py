@@ -33,11 +33,18 @@ VIEWS = {
 }
 
 
+def rendered(collection):
+    """Objects in a collection that renders, down through its children."""
+    if collection.hide_render:
+        return set()
+    return set(collection.objects).union(*(rendered(child) for child in collection.children))
+
+
 def shown(source, layer):
     """What the file's own scene would render, lights and cameras aside."""
     skip = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}
     return [
-        o for o in source.objects
+        o for o in rendered(source.collection)
         if o.type not in skip and not o.hide_render and o.visible_get(view_layer=layer)
     ]
 

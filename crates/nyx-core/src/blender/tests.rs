@@ -479,6 +479,24 @@ while at < len(own):
     }
 
     #[test]
+    fn a_relative_config_folder_works_too() {
+        let tmp = Scratch::new("relative");
+        let here = std::env::current_dir().unwrap();
+        let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        let config = up.join(tmp.0.strip_prefix("/").unwrap());
+        assert!(config.is_relative() && config.is_dir());
+        let run = ScriptRun {
+            script: "print('ran')",
+            blend: None,
+            args: &[],
+            cwd: &tmp.0,
+            timeout: Duration::from_secs(30),
+        };
+        let ended = run_script(&config, &blender(&tmp), &run, &|| false).unwrap();
+        assert_eq!(ended.stdout.trim(), "ran", "{ended:?}");
+    }
+
+    #[test]
     fn a_blender_that_is_too_old_is_never_started() {
         let tmp = Scratch::new("old");
         let old = Blender {
@@ -673,6 +691,11 @@ fluid.domain_settings.cache_directory = os.path.join(folder, 'fluid')
 bpy.ops.mesh.primitive_uv_sphere_add(radius=1, location=(4, 0, 0))
 bpy.context.object.name = 'Ball'
 bpy.context.scene.unit_settings.scale_length = 0.001
+helpers = bpy.data.collections.new('Helpers')
+helpers.hide_render = True
+bpy.context.scene.collection.children.link(helpers)
+helpers.objects.link(bpy.data.objects.new('Cutter', domain.data))
+bpy.data.objects['Cutter'].location = (0, 90, 0)
 bpy.ops.wm.save_as_mainfile(filepath=file)";
 
     #[test]
@@ -697,7 +720,7 @@ bpy.ops.wm.save_as_mainfile(filepath=file)";
         fs::create_dir_all(&marks).unwrap();
 
         let seen = inspect(&tmp.0, &app, &file, &|| false).unwrap();
-        assert_eq!(seen["objectCount"], 2, "{seen}");
+        assert_eq!(seen["objectCount"], 3, "{seen}");
         assert_eq!(seen["units"]["toMillimetres"], 1.0, "{seen}");
         assert_eq!(seen["embeddedScripts"][0], "start.py", "{seen}");
         assert_eq!(seen["fluidsSkipped"][0], "Cube", "{seen}");
@@ -707,7 +730,10 @@ bpy.ops.wm.save_as_mainfile(filepath=file)";
             size: 128,
             timeout: Duration::from_secs(120),
         };
-        render(&tmp.0, &app, &ask, &|| false).unwrap();
+        let shown = render(&tmp.0, &app, &ask, &|| false).unwrap();
+        // The cutter is in a collection that doesn't render.
+        assert_eq!(shown.objects, 2);
+        assert!(shown.size[1] < 3.0, "{shown:?}");
         let left: Vec<_> = fs::read_dir(&marks).unwrap().flatten().collect();
         assert!(left.is_empty(), "{left:?}");
     }

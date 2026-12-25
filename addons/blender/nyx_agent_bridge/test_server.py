@@ -95,7 +95,7 @@ class BridgeTest(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", self.session["port"]), timeout=5) as conn:
             conn.sendall(line + b"\n")
             time.sleep(0.3)
-        time.sleep(0.5)
+        # At once, before the thread that waits for the answer can notice.
         self.bridge.pump()
         self.assertEqual(self.seen, [])
 

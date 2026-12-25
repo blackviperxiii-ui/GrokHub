@@ -180,7 +180,11 @@ impl JobDir {
         let dir = jobs.join(fresh_id());
         std::fs::create_dir_all(&dir)
             .map_err(|e| Failure::NotStarted(format!("couldn't make {}: {e}", dir.display())))?;
-        Ok(Self(dir))
+        // Blender starts in another folder, where a relative path means
+        // something else.
+        std::path::absolute(&dir)
+            .map(Self)
+            .map_err(|e| Failure::NotStarted(format!("couldn't find {}: {e}", dir.display())))
     }
 
     pub(super) fn path(&self) -> &Path {
