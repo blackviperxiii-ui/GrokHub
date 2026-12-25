@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use super::preflight::{find_file, Plan, Receipt};
 use super::router::{Bucket, Fingerprint};
-use super::telemetry::{JobState, Limits, Snapshot};
+use super::telemetry::{JobState, Limits, Snapshot, Telemetry};
 use super::{halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
 
 /// How long a card may wait for its tap. Past it the printer may no longer be
@@ -131,16 +131,16 @@ pub enum Action {
 #[derive(Debug)]
 pub struct ActionPermit {
     target: Target,
-    seen: Fingerprint,
+    seen: Snapshot,
     action: Action,
     tap: UserTap,
 }
 
 impl ActionPermit {
-    /// `seen` is the printer the card named.
+    /// `seen` is the printer and the job the card showed.
     pub fn new(
         target: Target,
-        seen: Fingerprint,
+        seen: Snapshot,
         action: Action,
         tap: UserTap,
     ) -> Result<Self, ControlError> {
@@ -225,6 +225,16 @@ fn recheck(target: &Target, seen: &Fingerprint) -> Result<Snapshot, ControlError
     Ok(now)
 }
 
+/// What was approved for one print never reaches another.
+fn same_job(seen: &Telemetry, now: &Telemetry) -> Result<(), ControlError> {
+    if !seen.same_job(now) {
+        return Err(ControlError::refused(
+            "another print started since the card was up",
+        ));
+    }
+    Ok(())
+}
+
 /// The person pressed Stop after the tap and before the command went out.
 fn halted(stop: &dyn Fn() -> bool) -> Result<(), ControlError> {
     if stop() {
@@ -247,7 +257,8 @@ pub fn act(
         tap,
     } = permit;
     tap.check()?;
-    let now = recheck(&target, &seen)?;
+    let now = recheck(&target, &seen.fingerprint)?;
+    same_job(&seen.telemetry, &now.telemetry)?;
     allowed(&action, &now)?;
     halted(stop)?;
     let key = target.key.as_deref();
@@ -274,6 +285,7 @@ pub fn act(
     };
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
+        same_job(&seen.telemetry, &ws.telemetry())?;
         halted(stop)?;
         let sent = act_stock(&mut ws, &action, pace);
         if jog && sent.is_err() {
@@ -304,10 +316,10 @@ pub fn act(
                     http::encode(&action.gcode().join("\n"))
                 ),
             };
-            let sent = http::post(ip, ports.moonraker, &path, None, None);
+            let sent = http::post(ip, ports.moonraker, &path, key, None);
             if jog && sent.is_err() {
                 let back = "/printer/gcode/script?script=G90";
-                let _ = http::post(ip, ports.moonraker, back, None, None);
+                let _ = http::post(ip, ports.moonraker, back, key, None);
             }
             sent
         }
@@ -700,7 +712,7 @@ pub fn start(
             ip,
             ports.moonraker,
             &format!("/printer/print/start?filename={}", http::encode(&file)),
-            None,
+            target.key.as_deref(),
             None,
         )),
         Plan::OctoPrint => http::post(
@@ -745,7 +757,7 @@ fn start_stock(
     }
     // Someone may have started a print at the printer meanwhile.
     let state = ws.telemetry().state;
-    if matches!(state, JobState::Printing | JobState::Paused) {
+    if !state.ready() {
         return Err(ControlError::refused(format!(
             "the printer is {}",
             state.label()
@@ -905,13 +917,13 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
                 *ip,
                 ports.moonraker,
                 "/server/files/upload",
-                None,
+                key,
                 &root,
                 name,
                 bytes,
             )?;
             // Read back, so a cut-off copy is caught here and not mid-print.
-            let size = moonraker::file(*ip, ports.moonraker, name)
+            let size = moonraker::file(*ip, ports.moonraker, key, name)
                 .and_then(|m| m.get("size").and_then(Value::as_u64));
             match size {
                 Some(size) if size != bytes.len() as u64 => Err(ControlError::refused(

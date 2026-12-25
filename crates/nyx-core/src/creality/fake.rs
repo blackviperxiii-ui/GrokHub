@@ -80,15 +80,27 @@ impl Fake {
         &self,
         answer: impl Fn(&str, &str) -> Option<(u16, Value)> + Send + 'static,
     ) -> u16 {
+        self.http_for(None, answer)
+    }
+
+    /// [`Self::http`] that answers 401 to a request without `key`.
+    pub fn http_for(
+        &self,
+        key: Option<&'static str>,
+        answer: impl Fn(&str, &str) -> Option<(u16, Value)> + Send + 'static,
+    ) -> u16 {
         let log = Arc::clone(&self.log);
         listen(move |stream| {
-            let Some((line, body)) = request(&stream) else {
+            let Some((line, body, sent)) = request(&stream) else {
                 return;
             };
             if !line.starts_with("GET") {
                 note(&log, format!("{line} {body}"));
             }
-            let (code, reply) = answer(&line, &body).unwrap_or((404, json!({})));
+            let (code, reply) = match key {
+                Some(key) if sent != key => (401, json!({})),
+                _ => answer(&line, &body).unwrap_or((404, json!({}))),
+            };
             if code == 0 {
                 return;
             }
@@ -193,13 +205,14 @@ fn listen(serve: impl Fn(TcpStream) + Send + 'static) -> u16 {
     port
 }
 
-/// One request: `METHOD /path` and its body.
-fn request(stream: &TcpStream) -> Option<(String, String)> {
+/// One request: `METHOD /path`, its body and its API key.
+fn request(stream: &TcpStream) -> Option<(String, String, String)> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let line = line.rsplit_once(" HTTP/")?.0.to_string();
     let mut length = 0;
+    let mut key = String::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).ok()?;
@@ -210,10 +223,13 @@ fn request(stream: &TcpStream) -> Option<(String, String)> {
         if let Some(n) = header.strip_prefix("content-length:") {
             length = n.trim().parse().ok()?;
         }
+        if let Some(k) = header.strip_prefix("x-api-key:") {
+            key = k.trim().to_string();
+        }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    Some((line, String::from_utf8_lossy(&body).into_owned()))
+    Some((line, String::from_utf8_lossy(&body).into_owned(), key))
 }
 
 /// A USB printer that answers each line from a script.

@@ -74,16 +74,19 @@ impl JobFacts {
         Ok(lists.facts(used, Some(bytes)))
     }
 
-    /// Whether a printer's reading of one filament fits this file.
+    /// Whether a printer's reading of one filament fits this file. It may
+    /// sum up several filaments of one material, and then only the weight
+    /// shows that it means this file.
     pub(super) fn like(&self, theirs: &Self) -> bool {
-        let ([a], [b]) = (&self.tools[..], &theirs.tools[..]) else {
+        let [their] = &theirs.tools[..] else {
             return self.tools.len() == theirs.tools.len();
         };
-        let near = match (a.grams, b.grams) {
+        let ours: Option<f32> = self.tools.iter().map(|t| t.grams).sum();
+        let near = match (ours, their.grams) {
             (Some(a), Some(b)) => (a - b).abs() <= 1.0,
-            _ => true,
+            _ => self.tools.len() == 1,
         };
-        near && a.material == b.material
+        near && self.tools.iter().all(|t| t.material == their.material)
     }
 
     /// Moonraker's own reading of the file.

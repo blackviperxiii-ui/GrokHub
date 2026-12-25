@@ -7,26 +7,26 @@ use serde_json::Value;
 use super::http::{encode, get};
 use super::telemetry::{base_name, num, JobState, Telemetry, Temp};
 
-pub(super) fn answers(ip: IpAddr, port: u16) -> bool {
-    get(ip, port, "/server/info", None).is_some_and(|v| {
+pub(super) fn answers(ip: IpAddr, port: u16, key: Option<&str>) -> bool {
+    get(ip, port, "/server/info", key).is_some_and(|v| {
         v.pointer("/result/klippy_state")
             .is_some_and(Value::is_string)
     })
 }
 
 /// The computer's name, to tell apart printers that give no other.
-pub(super) fn hostname(ip: IpAddr, port: u16) -> Option<String> {
-    let info = get(ip, port, "/printer/info", None)?;
+pub(super) fn hostname(ip: IpAddr, port: u16, key: Option<&str>) -> Option<String> {
+    let info = get(ip, port, "/printer/info", key)?;
     let name = info.pointer("/result/hostname")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
 
-pub(super) fn status(ip: IpAddr, port: u16) -> Option<Telemetry> {
+pub(super) fn status(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Telemetry> {
     parse(&get(
         ip,
         port,
         "/printer/objects/query?webhooks&print_stats&display_status&virtual_sdcard&extruder&heater_bed",
-        None,
+        key,
     )?)
 }
 
@@ -85,20 +85,20 @@ fn parse(body: &Value) -> Option<Telemetry> {
 
 /// What Moonraker read from the sliced file `name`, or `None` when the
 /// printer has no such file.
-pub(super) fn file(ip: IpAddr, port: u16, name: &str) -> Option<Value> {
+pub(super) fn file(ip: IpAddr, port: u16, key: Option<&str>, name: &str) -> Option<Value> {
     get(
         ip,
         port,
         &format!("/server/files/metadata?filename={}", encode(name)),
-        None,
+        key,
     )?
     .get("result")
     .cloned()
 }
 
 /// The folder sliced files are kept in, as the printer itself names it.
-pub(super) fn gcode_root(ip: IpAddr, port: u16) -> Option<String> {
-    let roots = get(ip, port, "/server/files/roots", None)?;
+pub(super) fn gcode_root(ip: IpAddr, port: u16, key: Option<&str>) -> Option<String> {
+    let roots = get(ip, port, "/server/files/roots", key)?;
     let root = roots
         .get("result")?
         .as_array()?

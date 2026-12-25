@@ -55,6 +55,7 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 pub(super) fn open(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Devices::Communication::{
         GetCommState, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY, ONESTOPBIT,
@@ -69,6 +70,8 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        // Windows opens a port only for one program at a time.
+        .share_mode(0)
         .open(full)?;
     let handle = file.as_raw_handle() as _;
     let ok = |code: i32| {

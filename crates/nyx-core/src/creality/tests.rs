@@ -125,7 +125,7 @@ fn tapped() -> UserTap {
 
 fn run(fake: &Fake, action: Action) -> Result<Sent, ControlError> {
     let target = fake.target();
-    let seen = probe(&target).unwrap();
+    let seen = snapshot(&target).unwrap();
     act(
         ActionPermit::new(target, seen, action, tapped()).unwrap(),
         PACE,
@@ -232,8 +232,8 @@ fn every_connect_probes_again() {
             .then(|| (200, json!({"result": {"klippy_state": "ready"}})))
     });
     let target = fake.target();
-    let stock = probe(&target).unwrap();
-    assert_eq!(stock.bucket, Bucket::CrealityOs);
+    let stock = snapshot(&target).unwrap();
+    assert_eq!(stock.fingerprint.bucket, Bucket::CrealityOs);
 
     rooted.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(probe(&target).unwrap().bucket, Bucket::Moonraker);
@@ -770,16 +770,62 @@ fn stop_calls_off_a_start_until_it_is_sent() {
 
 #[test]
 fn a_print_someone_else_just_started_is_left_alone() {
-    let fake = k2("PLA", |set, state| {
-        if set.get("colorMatch").is_some() {
-            state.insert("state".into(), json!(1));
+    // It may be printing already, or still heating and leveling (7).
+    for (state, label) in [(1, "printing"), (7, "getting ready")] {
+        let fake = k2("PLA", move |set, now| {
+            if set.get("colorMatch").is_some() {
+                now.insert("state".into(), json!(state));
+            }
+            true
+        });
+        let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+        let why = start(permit, PACE, &GO).unwrap_err();
+        assert_eq!(
+            why,
+            ControlError::Refused(format!("the printer is {label}"))
+        );
+        assert_eq!(fake.count("multiColorPrint"), 0);
+    }
+}
+
+/// The card said `a.gcode` on layer 40. Only that print may be stopped.
+#[test]
+fn a_stop_approved_for_one_print_never_reaches_another() {
+    let fake = k2("PLA", |set, now| {
+        if set.get("stop").is_some() {
+            now.insert("state".into(), json!(4));
         }
         true
     });
-    let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
-    let why = start(permit, PACE, &GO).unwrap_err();
-    assert_eq!(why, ControlError::Refused("the printer is printing".into()));
-    assert_eq!(fake.count("multiColorPrint"), 0);
+    let show = |state: i64, file: &str, layer: i64| {
+        let mut now = fake.state.lock().unwrap();
+        now.insert("state".into(), json!(state));
+        now.insert("printFileName".into(), json!(file));
+        now.insert("layer".into(), json!(layer));
+    };
+    let go = |change: &dyn Fn()| {
+        show(1, "/x/a.gcode", 40);
+        let target = fake.target();
+        let seen = snapshot(&target).unwrap();
+        let permit = ActionPermit::new(target, seen, Action::Cancel, tapped()).unwrap();
+        change();
+        act(permit, PACE, &GO)
+    };
+    for (file, layer) in [("/x/b.gcode", 40), ("/x/a.gcode", 2)] {
+        assert_eq!(
+            go(&|| show(1, file, layer)),
+            Err(ControlError::Refused(
+                "another print started since the card was up".into()
+            )),
+            "{file} {layer}"
+        );
+    }
+    assert_eq!(fake.count("set "), 0);
+    assert_eq!(
+        go(&|| show(1, "/x/a.gcode", 41)),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(fake.count("set "), 1);
 }
 
 /// A stock printer with `cube.gcode` in its own listing.
@@ -796,6 +842,65 @@ fn stock_one(mac: &'static std::sync::Mutex<&'static str>) -> Fake {
     fake.ports.web =
         fake.http(move |_, _| Some((200, json!({"model": "F001", "mac": *mac.lock().unwrap()}))));
     fake
+}
+
+/// The listing names one material and one weight, whatever the file holds.
+#[test]
+fn a_job_of_two_filaments_is_never_cut_down_to_what_the_listing_says() {
+    static MAC: std::sync::Mutex<&str> = std::sync::Mutex::new("aa:bb:cc:00:00:03");
+    let fake = stock_one(&MAC);
+    let two = |second: &str, grams: &str| PreflightAsk {
+        job: JobFacts::from_gcode(
+            format!("T0\nT1\n; filament_type = PLA;{second}\n; filament used [g] = {grams}\n")
+                .as_bytes(),
+        )
+        .unwrap(),
+        ..ask()
+    };
+    for (second, grams) in [("PETG", "6.0, 4.0"), ("PLA", "60.0, 4.0")] {
+        let why = failed(&fake, two(second, grams));
+        assert!(why.contains("another filament list"), "{why}");
+    }
+    // Two spools of PLA that add up to the listed 10 g are that file.
+    let why = failed(&fake, two("PLA", "6.0, 4.0"));
+    assert!(!why.contains("another filament list"), "{why}");
+}
+
+#[test]
+fn a_moonraker_behind_a_key_gets_it_with_every_request() {
+    let mut fake = Fake::new();
+    fake.ports.moonraker = fake.http_for(Some("abc123"), |line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        "GET /server/files/roots" => Some((
+            200,
+            json!({"result": [{"name": "gcodes", "path": "/home/user/gcodes"}]}),
+        )),
+        "GET /server/files/metadata?filename=cube.gcode" => {
+            Some((200, json!({"result": {"size": 5, "filament_type": "PLA"}})))
+        }
+        l if l.starts_with("GET /printer/objects") => Some((
+            200,
+            json!({"result": {"status": {
+                "webhooks": {"state": "ready"}, "print_stats": {"state": "standby"}}}}),
+        )),
+        l if l.starts_with("POST") => Some((200, json!({}))),
+        _ => None,
+    });
+    assert!(probe(&fake.target()).is_err());
+    let target = Target {
+        key: Some("abc123".into()),
+        ..fake.target()
+    };
+    assert_eq!(probe(&target).unwrap().bucket, Bucket::Moonraker);
+    upload(&target, "cube.gcode", b"G28\n;").unwrap();
+    let checks = preflight(&target, ask()).unwrap();
+    let permit = StartPermit::new(checks.receipt.unwrap(), tapped()).unwrap();
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
+    let seen = snapshot(&target).unwrap();
+    let home = Action::Home(Axes::All);
+    let permit = ActionPermit::new(target, seen, home, tapped()).unwrap();
+    assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
+    assert_eq!(fake.count("POST /printer/"), 2);
 }
 
 #[test]
@@ -907,7 +1012,7 @@ fn a_usb_print_starts_only_when_its_file_opened() {
 fn a_command_needs_a_fresh_tap() {
     let fake = k2("PLA", |_, _| true);
     let target = fake.target();
-    let seen = probe(&target).unwrap();
+    let seen = snapshot(&target).unwrap();
     let old = Instant::now().checked_sub(TAP_TTL + Duration::from_secs(1));
     let stale = UserTap::on_card(old.expect("the machine has been up for a while"));
     assert!(ActionPermit::new(target, seen, Action::Home(Axes::All), stale).is_err());
@@ -1187,7 +1292,6 @@ fn a_serial_port_opens_and_answers_like_a_printer() {
     let snap = snapshot(&target).unwrap();
     assert_eq!(snap.fingerprint.bucket, Bucket::Marlin);
     assert_eq!(snap.telemetry.state, JobState::Idle);
-    let permit =
-        ActionPermit::new(target, snap.fingerprint, Action::Home(Axes::Xy), tapped()).unwrap();
+    let permit = ActionPermit::new(target, snap, Action::Home(Axes::Xy), tapped()).unwrap();
     assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
 }
