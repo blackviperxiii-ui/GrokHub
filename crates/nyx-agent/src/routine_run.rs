@@ -591,6 +591,10 @@ impl Runner<'_> {
         if chat_only && tools::set::is_code_only_tool(tool) {
             return Err(tools::set::chat_code_tool_refusal(tool));
         }
+        // A saved step was agreed to on another day, for another print.
+        if gate::is_physical(tool) {
+            return Err(gate::physical_refusal(tool));
+        }
         let class = gate::class_of(
             &self.gate,
             tool,

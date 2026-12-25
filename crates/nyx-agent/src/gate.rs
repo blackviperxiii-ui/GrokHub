@@ -47,6 +47,10 @@ const READONLY: &[&str] = &[
     "home_list_devices",
     "home_get_state",
     "home_list_services",
+    // Read a 3D printer, and check that a print can start.
+    "print3d_printers",
+    "print3d_status",
+    "print3d_preflight",
     // Checks a panel spec for the chat to draw; only on with generative UI.
     "show_panel",
 ];
@@ -74,6 +78,11 @@ const CONTROL: &[&str] = &[
     "home_arm",
     "home_disarm",
     "home_run_scene",
+    // Act on a 3D printer: only for a person who is here (see `is_physical`).
+    "print3d_add",
+    "print3d_upload",
+    "print3d_start",
+    "print3d_control",
     "spawn_subagent",
     "send_subagent_message",
     "merge_subagent_work",
@@ -343,6 +352,22 @@ pub fn is_media(name: &str) -> bool {
     MEDIA.contains(&name)
 }
 
+/// A tool that heats, moves or feeds a real machine. It runs only while a
+/// person is here to see the machine and say yes: with nobody here no mode,
+/// latch, saved rule, routine consent or auto-review runs it. The tool itself
+/// then asks for a tap (`crate::tools::print3d`).
+pub fn is_physical(name: &str) -> bool {
+    crate::tools::print3d::PHYSICAL.contains(&name)
+}
+
+/// The refusal of an [`is_physical`] step with nobody here.
+pub fn physical_refusal(name: &str) -> String {
+    format!(
+        "Tool `{name}` was not executed: it acts on a real machine, so it runs only in a chat \
+         with the person at this computer. Tell them what is ready and let them start it."
+    )
+}
+
 /// The look-only screenshot ([`crate::tools::LOOK_AT_SCREEN`]).
 pub fn is_look(name: &str) -> bool {
     name == crate::tools::LOOK_AT_SCREEN
@@ -439,6 +464,9 @@ pub(crate) fn decide_in(
     if !is_known(name) {
         return Decision::Refuse(format!("unknown tool `{name}`"));
     }
+    if is_physical(name) && !gate.attended {
+        return Decision::Refuse(physical_refusal(name));
+    }
     if is_look(name) {
         // A look reads the screen and changes nothing, so it needs no desktop
         // control. Halt and a locked screen still stop it. It runs when someone
@@ -532,6 +560,9 @@ pub fn class_of(
     workspace: &Path,
     policy: Option<&crate::perm::Policy>,
 ) -> Class {
+    if is_physical(name) && !gate.attended {
+        return Class::Refused(physical_refusal(name));
+    }
     let present = Gate {
         mode: PermMode::Auto,
         attended: true,
@@ -577,6 +608,9 @@ fn decide_with_in(
     strict: bool,
 ) -> Decision {
     let _lap = crate::timing::lap("harness:gate_decide_with");
+    if is_physical(name) && !gate.attended {
+        return Decision::Refuse(physical_refusal(name));
+    }
     // Harness kernel: the hard class picks an auto-backup before soft Always /
     // MCP / policy. Access is applied by the cabin when building Gate
     // (Readonly ⇒ desktop=false).

@@ -1,0 +1,307 @@
+//! Stock Creality OS over its WebSocket (`:9999`): K1, K2, Hi, V3 KE, CR-10
+//! SE, and the CFS side of a K2 Plus.
+//!
+//! The printer streams partial JSON frames that add up to its state, answers
+//! `{"method":"get"}` with more of them, and takes `{"method":"set"}` with no
+//! answer of its own. A frame of `{"ModeCode":"heart_beat"}` wants `ok` back.
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, WebSocket};
+
+use super::cfs::Cfs;
+use super::control::ControlError;
+use super::telemetry::{base_name, num, JobState, Limits, Telemetry, Temp};
+
+const CONNECT: Duration = Duration::from_millis(800);
+/// How long the first status frame may take after the handshake.
+const FIRST_FRAME: Duration = Duration::from_secs(3);
+const REPLY: Duration = Duration::from_secs(3);
+/// One socket read; the loops above it keep the real deadline.
+const TICK: Duration = Duration::from_millis(100);
+/// A full file listing is about 1 MB for a thousand files.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// Keys only a Creality OS status frame carries. Another service on the same
+/// port does not count as a printer.
+const STATUS_KEYS: [&str; 5] = [
+    "nozzleTemp",
+    "printProgress",
+    "deviceState",
+    "printLeftTime",
+    "bedTemp0",
+];
+
+/// A stream whose reads end at `until`, however slowly bytes come: one
+/// WebSocket read can take many socket reads.
+struct Timed {
+    tcp: TcpStream,
+    until: Instant,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// A text WebSocket to a printer that hands back JSON objects.
+pub(super) struct JsonSocket {
+    ws: WebSocket<Timed>,
+}
+
+impl JsonSocket {
+    pub(super) fn open(ip: IpAddr, port: u16) -> Result<Self, String> {
+        let gone = |_| "The printer did not answer.".to_string();
+        let addr = SocketAddr::new(ip, port);
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT).map_err(gone)?;
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(FIRST_FRAME)).map_err(gone)?;
+        tcp.set_write_timeout(Some(REPLY)).map_err(gone)?;
+        let stream = Timed {
+            tcp,
+            until: Instant::now() + FIRST_FRAME,
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_FRAME))
+            .max_frame_size(Some(MAX_FRAME));
+        let (ws, _) =
+            tungstenite::client::client_with_config(format!("ws://{addr}/"), stream, Some(config))
+                .map_err(|_| "The printer did not open its status channel.".to_string())?;
+        ws.get_ref()
+            .tcp
+            .set_read_timeout(Some(TICK))
+            .map_err(gone)?;
+        Ok(Self { ws })
+    }
+
+    pub(super) fn send(&mut self, body: &Value) -> Result<(), String> {
+        self.ws
+            .send(Message::text(body.to_string()))
+            .map_err(|_| "The printer closed the connection.".to_string())
+    }
+
+    /// The next JSON object before `until`, or `None` once it passes.
+    pub(super) fn next(&mut self, until: Instant) -> Result<Option<Map<String, Value>>, String> {
+        self.ws.get_mut().until = until;
+        while Instant::now() < until {
+            let text = match self.ws.read() {
+                Ok(Message::Text(text)) => text,
+                Ok(Message::Close(_)) => return Err("The printer closed the connection.".into()),
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => return Err("The printer closed the connection.".into()),
+            };
+            let Ok(Value::Object(frame)) = serde_json::from_str(text.as_str()) else {
+                continue;
+            };
+            if frame.get("ModeCode").and_then(Value::as_str) == Some("heart_beat") {
+                self.ws
+                    .send(Message::text("ok"))
+                    .map_err(|_| "The printer closed the connection.".to_string())?;
+                continue;
+            }
+            return Ok(Some(frame));
+        }
+        Ok(None)
+    }
+}
+
+/// One connection, with every field the printer has sent on it so far.
+pub(super) struct Session {
+    socket: JsonSocket,
+    state: Map<String, Value>,
+}
+
+impl Session {
+    /// Connect and wait for a status frame. An open port that never sends
+    /// one is not a Creality printer.
+    pub(super) fn open(ip: IpAddr, port: u16) -> Result<Self, String> {
+        let mut session = Self {
+            socket: JsonSocket::open(ip, port)?,
+            state: Map::new(),
+        };
+        session.get("ReqPrinterPara")?;
+        let seen = session.pump(FIRST_FRAME, |s| {
+            STATUS_KEYS.iter().any(|k| s.state.contains_key(*k)) && s.state.contains_key("state")
+        })?;
+        if !seen {
+            return Err("The printer sent no status.".into());
+        }
+        Ok(session)
+    }
+
+    fn get(&mut self, key: &str) -> Result<(), String> {
+        self.socket
+            .send(&json!({"method": "get", "params": {key: 1}}))
+    }
+
+    /// Send a `set`. Once it is on the wire there is no telling whether the
+    /// printer acted, so a failure is never "not sent".
+    pub(super) fn set(&mut self, params: Value) -> Result<(), ControlError> {
+        self.socket
+            .send(&json!({"method": "set", "params": params}))
+            .map_err(ControlError::unknown)
+    }
+
+    /// Take in frames for `wait`, or until `done` says so. True when it did.
+    pub(super) fn pump(
+        &mut self,
+        wait: Duration,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<bool, String> {
+        let until = Instant::now() + wait;
+        loop {
+            if done(self) {
+                return Ok(true);
+            }
+            match self.socket.next(until)? {
+                Some(frame) => self.state.extend(frame),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// The CFS as it is now. `None` when the printer has none to report.
+    pub(super) fn cfs(&mut self) -> Option<Cfs> {
+        self.state.remove("boxsInfo");
+        self.get("boxsInfo").ok()?;
+        self.pump(REPLY, |s| s.state.contains_key("boxsInfo"))
+            .ok()?;
+        Cfs::parse(self.state.get("boxsInfo")?)
+    }
+
+    /// The printer's entry for the sliced file `name`: its full path and what
+    /// it knows about the job.
+    pub(super) fn file(&mut self, name: &str) -> Option<Value> {
+        self.state.remove("retGcodeFileInfo2");
+        self.get("reqGcodeFile").ok()?;
+        self.pump(REPLY, |s| s.state.contains_key("retGcodeFileInfo2"))
+            .ok()?;
+        self.state
+            .remove("retGcodeFileInfo2")?
+            .as_array()?
+            .iter()
+            .find(|e| {
+                e.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with('/') && base_name(p).as_deref() == Some(name))
+            })
+            .cloned()
+    }
+
+    pub(super) fn model(&self) -> Option<String> {
+        let model = self.state.get("model")?.as_str()?.trim();
+        (!model.is_empty()).then(|| model.to_string())
+    }
+
+    /// The fault code on the last frames, when there is one.
+    pub(super) fn fault(&self) -> Option<String> {
+        let err = self.state.get("err")?;
+        let code = err.get("errcode").map_or_else(|| num(err), num)?;
+        let key = err.get("key").and_then(num).unwrap_or(0.0);
+        (code != 0.0).then(|| format!("printer fault {code} (key {key})"))
+    }
+
+    /// Forget an old fault, so [`Self::fault`] answers for what comes next.
+    pub(super) fn clear_fault(&mut self) {
+        self.state.remove("err");
+    }
+
+    pub(super) fn telemetry(&self) -> Telemetry {
+        telemetry(&self.state, self.fault())
+    }
+}
+
+/// Read the merged frames. `lightSw` is the light (a `led` key means nothing
+/// here), `printLeftTime` is the time left, and `humbnail` and
+/// `nozzleMaterailStatus` are spelled the way the firmware sends them.
+fn telemetry(state: &Map<String, Value>, fault: Option<String>) -> Telemetry {
+    let n = |key: &str| state.get(key).and_then(num);
+    let temp = |now: &str, target: &str| {
+        Some(Temp {
+            now: n(now)? as f32,
+            target: n(target).unwrap_or(0.0) as f32,
+        })
+    };
+    let count = |key: &str| n(key).filter(|v| *v > 0.0).map(|v| v as u32);
+    let file = state
+        .get("printFileName")
+        .and_then(Value::as_str)
+        .and_then(base_name);
+    let progress = n("printProgress").or_else(|| n("dProgress"));
+    let left = n("printLeftTime").filter(|s| *s > 0.0);
+    let job = if fault.is_some() {
+        JobState::Error
+    } else if n("withSelfTest").is_some_and(|t| (1.0..100.0).contains(&t)) {
+        JobState::Preparing
+    } else {
+        match (n("state"), &file) {
+            // 100 % with time left is still printing: it rounds up early.
+            (Some(1.0), Some(_)) if progress >= Some(100.0) && left.is_none() => JobState::Complete,
+            (Some(1.0), _) => JobState::Printing,
+            (Some(5.0), _) => JobState::Paused,
+            (Some(2.0), _) => JobState::Complete,
+            (Some(4.0), _) => JobState::Stopped,
+            (Some(0.0), None) => JobState::Idle,
+            (Some(0.0), Some(_)) if progress >= Some(100.0) => JobState::Complete,
+            // A job that starts sets its heaters; a stopped one leaves its name.
+            (Some(0.0), Some(_))
+                if n("targetNozzleTemp") == Some(0.0) && n("targetBedTemp0") == Some(0.0) =>
+            {
+                JobState::Idle
+            }
+            // Between states: starting a job, or finishing a move after a stop.
+            (Some(0.0 | 7.0 | 9.0), _) => JobState::Preparing,
+            _ => JobState::Unknown,
+        }
+    };
+    Telemetry {
+        file,
+        progress_pct: progress.map(|p| p as f32),
+        eta_secs: left.map(|s| s as u64),
+        layer: count("layer"),
+        layers: count("TotalLayer"),
+        nozzle: temp("nozzleTemp", "targetNozzleTemp"),
+        bed: temp("bedTemp0", "targetBedTemp0"),
+        chamber: temp("boxTemp", "targetBoxTemp"),
+        limits: Limits {
+            nozzle: n("maxNozzleTemp").map(|t| t as f32),
+            bed: n("maxBedTemp").map(|t| t as f32),
+            chamber: n("maxBoxTemp").map(|t| t as f32),
+        },
+        light: n("lightSw").map(|v| v != 0.0),
+        message: fault,
+        thumbnail: state
+            .get("humbnail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        nozzle_material_status: n("nozzleMaterailStatus").map(|v| v as i64),
+        ..Telemetry::new(job)
+    }
+}

@@ -227,6 +227,13 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
             key,
             mind,
         } => match classify(name, arguments) {
+            // Nyx never starts a machine on its own idea, however well
+            // earlier ideas like it went.
+            _ if crate::gate::is_physical(name) => {
+                return GateOutcome::Refuse {
+                    reason: crate::gate::physical_refusal(name),
+                }
+            }
             HardHit::None => return proactive_outcome(name, key, mind),
             hit => hit,
         },

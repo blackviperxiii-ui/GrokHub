@@ -992,6 +992,12 @@ impl TaskHub {
         !self.lock().notices.is_empty()
     }
 
+    /// Tell the chat something that happened while nothing of its ran.
+    pub(crate) fn tell(&self, text: String) {
+        self.push_notice(Notice::new(text));
+        self.mark();
+    }
+
     fn push_notice(&self, note: Notice) {
         if note.head.is_empty() && note.body.is_empty() {
             return;

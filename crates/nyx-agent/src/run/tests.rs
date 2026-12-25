@@ -10326,6 +10326,29 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"agent":"researcher","message":"Which router has the best range?"}"#,
             "researcher: Which router has the best range?",
         ),
+        ("print3d_printers", r#"{"find":true}"#, ALL),
+        ("print3d_status", r#"{"printer":"K2"}"#, ALL),
+        (
+            "print3d_preflight",
+            r#"{"printer":"K2","file":"cube.gcode"}"#,
+            ALL,
+        ),
+        (
+            "print3d_add",
+            r#"{"name":"K2","address":"192.168.1.40"}"#,
+            ALL,
+        ),
+        (
+            "print3d_upload",
+            r#"{"printer":"K2","path":"cube.gcode"}"#,
+            ALL,
+        ),
+        ("print3d_start", r#"{"printer":"K2"}"#, ALL),
+        (
+            "print3d_control",
+            r#"{"printer":"K2","action":"gcode","gcode":"G28"}"#,
+            ALL,
+        ),
     ];
     for (name, arguments, line) in rows {
         let line = if *line == ALL { arguments } else { line };
@@ -10348,7 +10371,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 105);
+    assert_eq!(native.len(), 112);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
