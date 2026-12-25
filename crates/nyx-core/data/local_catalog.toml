@@ -80,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 23
+version = 24
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -1415,7 +1415,7 @@ badges = []
 tier = "T4"
 route = "local:small"
 ctx_default = 8192
-run_mb = 987
+run_mb = 986
 needs_avx2 = true
 min_llama_build = 13695
 min_budget = {}
@@ -1444,7 +1444,7 @@ badges = []
 tier = "T3"
 route = "local:small"
 ctx_default = 8192
-run_mb = 987
+run_mb = 986
 needs_avx2 = true
 min_llama_build = 13695
 min_budget = {}
@@ -1473,7 +1473,7 @@ badges = []
 tier = "T2"
 route = "local:small"
 ctx_default = 8192
-run_mb = 1008
+run_mb = 1007
 needs_avx2 = true
 min_llama_build = 13695
 min_budget = {}
@@ -1502,7 +1502,7 @@ badges = []
 tier = "T2"
 route = "local:small"
 ctx_default = 8192
-run_mb = 1272
+run_mb = 1271
 needs_avx2 = true
 min_llama_build = 13695
 min_budget = {}
