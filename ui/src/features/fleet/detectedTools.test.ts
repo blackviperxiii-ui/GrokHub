@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FleetRow, FleetUsage } from "../../api";
 import {
+  BLENDER_MISSING_NOTE,
+  blenderStatusLine,
+  blenderVersionSupported,
+  cleaveStatusLine,
   detectCodingPlans,
   detectDeveloperSettings,
   hasManualRowActivity,
   loadCodeTabOpened,
   loadShowDeveloperSettings,
   markCodeTabOpened,
+  parseBlenderStatus,
   resetDeveloperSettingsFlags,
   saveShowDeveloperSettings,
 } from "./detectedTools";
@@ -65,6 +70,53 @@ describe("detectCodingPlans", () => {
     expect(out.antigravity).toBe(true);
     expect(out.count).toBe(3);
     expect(out.visibleRows.map((r) => r.id)).toEqual(["cursor", "antigravity"]);
+  });
+});
+
+describe("parseBlenderStatus", () => {
+  it("treats a missing or empty payload as Blender not installed", () => {
+    expect(parseBlenderStatus(null)).toEqual({
+      kind: "missing",
+      note: "Blender status could not be read.",
+    });
+    expect(parseBlenderStatus({ found: false })).toEqual({
+      kind: "missing",
+      note: BLENDER_MISSING_NOTE,
+    });
+    expect(parseBlenderStatus({ found: true })).toEqual({
+      kind: "missing",
+      note: BLENDER_MISSING_NOTE,
+    });
+  });
+
+  it("shows version, supported range, and live or idle bridge", () => {
+    expect(blenderVersionSupported("4.2.3")).toBe(true);
+    expect(blenderVersionSupported("5.2.0")).toBe(true);
+    expect(blenderVersionSupported("4.1.1")).toBe(false);
+    expect(blenderVersionSupported("5.3.0")).toBe(false);
+
+    const live = parseBlenderStatus({
+      found: true,
+      version: "4.2.3",
+      bridge: "live",
+      cleaveInstalled: false,
+    });
+    expect(live).toEqual({
+      kind: "found",
+      version: "4.2.3",
+      supported: true,
+      bridge: "live",
+      cleaveInstalled: false,
+    });
+    expect(blenderStatusLine(live)).toBe("Blender 4.2.3. Bridge live.");
+    expect(cleaveStatusLine(live)).toBe("Cleave is not installed. Nyx Agent never buys add-ons.");
+
+    const idle = parseBlenderStatus({ version: "5.1.0", bridge: "idle", cleaveInstalled: true });
+    expect(blenderStatusLine(idle)).toBe("Blender 5.1.0. Bridge idle.");
+    expect(cleaveStatusLine(idle)).toBe("Cleave is installed. Nyx Agent never buys add-ons.");
+
+    const old = parseBlenderStatus({ version: "3.6.0" });
+    expect(blenderStatusLine(old)).toBe("Blender 3.6.0 is outside 4.2–5.2. Bridge idle.");
   });
 });
 

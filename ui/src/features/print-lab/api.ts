@@ -87,6 +87,10 @@ export function printLabPreview(name?: string): Promise<PreviewAsset> {
   return call<PreviewAsset>("print_lab_preview", { name: name ?? null });
 }
 
+export function printLabBlenderPreviews(name?: string): Promise<unknown> {
+  return call<unknown>("print_lab_blender_previews", { name: name ?? null });
+}
+
 export function printLabFilament(): Promise<FilamentLedger> {
   return call<FilamentLedger>("print_lab_filament");
 }

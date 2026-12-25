@@ -1,0 +1,1 @@
+- Fleet shows detected Blender version and bridge status, and Print Lab shows headless Workbench, Cycles, split, and connector previews. Missing Blender stubs in place. Nyx Agent never buys Cleave.

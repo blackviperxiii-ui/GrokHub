@@ -9,6 +9,7 @@ vi.mock("./api", () => ({
   printLabTelemetry: vi.fn(),
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),
+  printLabBlenderPreviews: vi.fn(),
   printLabFilament: vi.fn(),
 }));
 
@@ -53,6 +54,7 @@ describe("PrintLab", () => {
       calibrationDefault: true,
     });
     vi.mocked(api.printLabModels).mockResolvedValue([]);
+    vi.mocked(api.printLabBlenderPreviews).mockRejectedValue("command print_lab_blender_previews not found");
     vi.mocked(api.printLabFilament).mockResolvedValue({
       spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
     });
@@ -66,6 +68,8 @@ describe("PrintLab", () => {
     expect(screen.getByRole("tab", { name: "Printers & CFS" })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Filament Ledger" })).toBeVisible();
     expect(screen.getByText("Viewport pane")).toBeVisible();
+    expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Slicer" }));
     expect(screen.getByText(/Slicing stays in a later phase/)).toBeVisible();

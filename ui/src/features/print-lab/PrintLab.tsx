@@ -12,6 +12,7 @@ import {
   type FleetCard,
   type TelemetryView,
 } from "./api";
+import { HeadlessPreviews } from "./HeadlessPreviews";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
 
@@ -189,7 +190,12 @@ export function PrintLab() {
         ))}
       </div>
       <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
-        {tab === "viewport" && <Viewport />}
+        {tab === "viewport" && (
+          <>
+            <Viewport />
+            <HeadlessPreviews />
+          </>
+        )}
         {tab === "slicer" && <SlicerTab />}
         {tab === "printers" && <PrintersTab />}
         {tab === "filament" && <FilamentTab />}

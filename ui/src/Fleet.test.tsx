@@ -12,6 +12,12 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+const blender = vi.hoisted(() => ({
+  fetchBlenderStatus: vi.fn(),
+}));
+
+vi.mock("./features/fleet/blenderTools", () => blender);
+
 import { Fleet, GROK_RESET, machineLine, NO_CLAUDE, NO_GROK, NO_OTHERS, PCT_ONLY, pctValue, resetsIn, ROLLING_NOTE, seenLine, tokens, tokensLine, usedOf } from "./Fleet";
 
 const MINUTE = 60_000;
@@ -63,6 +69,10 @@ beforeEach(() => {
   api.fleetMachines.mockResolvedValue([DESK, LAPTOP]);
   api.fleetUsage.mockResolvedValue(USAGE);
   api.getFleetRows.mockResolvedValue(ACTIVE_ROWS);
+  blender.fetchBlenderStatus.mockResolvedValue({
+    kind: "missing",
+    note: "Blender is not installed on this computer.",
+  });
 });
 
 describe("Fleet lines", () => {
@@ -136,6 +146,20 @@ describe("Fleet page", () => {
 
     expect(screen.getByLabelText("Cursor")).toHaveTextContent("You filled this in 1 min ago.");
     expect(screen.getByLabelText("Antigravity")).toHaveTextContent("You filled this in 1 min ago.");
+  });
+
+  it("shows detected Blender version and bridge status on Fleet", async () => {
+    blender.fetchBlenderStatus.mockResolvedValue({
+      kind: "found",
+      version: "4.2.3",
+      supported: true,
+      bridge: "idle",
+      cleaveInstalled: false,
+    });
+    render(<Fleet />);
+    expect(await screen.findByLabelText("Blender")).toHaveTextContent("Blender 4.2.3. Bridge idle.");
+    expect(screen.getByRole("heading", { name: "Detected tools" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
   });
 
   it("hides Coding plans cards until the matching tool is detected", async () => {
