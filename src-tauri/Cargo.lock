@@ -2585,6 +2585,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lib3mf"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8863f3398d0b284571a22edfe8e22d3966b5b4c43e1a48f2187094c1e9c37067"
+dependencies = [
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+ "urlencoding",
+ "zip",
+]
+
+[[package]]
 name = "libappindicator"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3170,6 +3182,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "if-addrs 0.16.0",
+ "lib3mf",
  "libc",
  "mdns-sd",
  "minisign-verify",
@@ -5891,6 +5904,12 @@ dependencies = [
  "serde",
  "serde_derive",
 ]
+
+[[package]]
+name = "urlencoding"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "urlpattern"

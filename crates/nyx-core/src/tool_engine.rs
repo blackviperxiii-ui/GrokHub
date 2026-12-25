@@ -46,6 +46,11 @@ pub fn engine_for(kind: crate::local_setup::ModelKind) -> Option<&'static Tool> 
     }
 }
 
+/// The managed out-of-process OrcaSlicer CLI helper tool.
+pub fn orca_slicer() -> &'static Tool {
+    &crate::print3d::slicer::ORCA_SLICER
+}
+
 impl Tool {
     pub fn asset_for(&self, key: &str) -> Option<PlatformAsset> {
         self.builds
@@ -124,13 +129,28 @@ impl Tool {
         let fmt = asset
             .archive_format()
             .ok_or_else(|| fail("archive".into()))?;
-        rd::extract_archive(&part, fmt, &staging).map_err(fail)?;
-        let root = if self.one_top_folder {
-            only_dir(&staging).ok_or_else(|| fail("unexpected archive layout".into()))?
-        } else {
-            staging.clone()
-        };
         let program = self.program_rel();
+        let root = if fmt == rd::ArchiveFormat::AppImage {
+            let target = staging.join(&program);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
+            }
+            fs::copy(&part, &target).map_err(|e| fail(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| fail(e.to_string()))?;
+            }
+            staging.clone()
+        } else {
+            rd::extract_archive(&part, fmt, &staging).map_err(fail)?;
+            if self.one_top_folder {
+                only_dir(&staging).ok_or_else(|| fail("unexpected archive layout".into()))?
+            } else {
+                staging.clone()
+            }
+        };
         if !root.join(&program).is_file() {
             let _ = fs::remove_dir_all(&staging);
             return Err(fail(format!(
@@ -327,6 +347,54 @@ mod tests {
         assert!(
             matches!(out, Err(Outcome::Failed(ref e)) if e.contains("missing")),
             "{out:?}"
+        );
+        assert!(!tool.installed(&other));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn an_appimage_installs_executable_and_refuses_bad_checksum() {
+        let tool = Tool {
+            name: "slicer-test",
+            version: "v1.0",
+            program: "orca-slicer",
+            one_top_folder: true,
+            builds: &[],
+        };
+        let cfg = tmp("appimage");
+        let body = b"#!/bin/sh\necho ok\n".to_vec();
+        let a = asset(&body, "appimage");
+        let got = tool
+            .install(
+                &cfg,
+                &a,
+                &Served(body.clone()),
+                &Control::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(got, tool.program_path(&cfg));
+        assert!(tool.installed(&cfg));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&got).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+        let bad = PlatformAsset {
+            sha256: "0".repeat(64),
+            ..a
+        };
+        let other = cfg.join("other");
+        assert_eq!(
+            tool.install(
+                &other,
+                &bad,
+                &Served(body),
+                &Control::default(),
+                &mut |_| {}
+            ),
+            Err(Outcome::BadChecksum)
         );
         assert!(!tool.installed(&other));
         let _ = fs::remove_dir_all(&cfg);

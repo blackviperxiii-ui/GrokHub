@@ -35,6 +35,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tar = "0.4"
 bzip2 = "0.6"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Native 3MF reading and writing (MIT, pure Rust, no unsafe).
+lib3mf = { version = "0.1.7", default-features = false }
 # Diagnostics: the real Desktop (Windows known folder / OneDrive, XDG user dirs).
 dirs = ">=6, <8"
 ureq = { workspace = true }
