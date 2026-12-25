@@ -458,3 +458,37 @@ pub fn slice_headless(
         stderr: captured.stderr,
     })
 }
+
+/// Slice only a mesh that passed the mandatory repair gate ([`super::cad::RepairedMesh`]).
+/// Refuses tampered files or requests referencing any other unverified input path.
+pub fn slice_repaired(
+    binary: &Path,
+    repaired: &super::cad::RepairedMesh,
+    req: &SliceRequest,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
+    repaired
+        .verify_intact()
+        .map_err(|e| SliceError::InvalidRequest(format!("mandatory repair gate: {e}")))?;
+    if req.inputs.is_empty() {
+        return Err(SliceError::InvalidRequest(
+            "mandatory repair gate: SliceRequest has no inputs".into(),
+        ));
+    }
+    let expected_canon = fs::canonicalize(repaired.repaired_path()).ok();
+    for input in &req.inputs {
+        let exact = input == repaired.repaired_path();
+        let canon = match (&expected_canon, fs::canonicalize(input).ok()) {
+            (Some(a), Some(b)) => a == &b,
+            _ => false,
+        };
+        if !exact && !canon {
+            return Err(SliceError::InvalidRequest(format!(
+                "mandatory repair gate: input `{}` does not match verified repaired mesh `{}`",
+                input.display(),
+                repaired.repaired_path().display()
+            )));
+        }
+    }
+    slice_headless(binary, req, cancelled)
+}

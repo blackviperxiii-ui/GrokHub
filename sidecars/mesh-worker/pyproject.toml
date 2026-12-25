@@ -15,6 +15,11 @@ dependencies = [
     "networkx>=3.0",
 ]
 
+[project.optional-dependencies]
+cad = [
+    "build123d>=0.10; python_version >= '3.12'",
+]
+
 [project.scripts]
 mesh-worker = "mesh_worker.main:main"
 

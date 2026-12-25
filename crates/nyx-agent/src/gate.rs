@@ -53,6 +53,8 @@ const READONLY: &[&str] = &[
     "print3d_preflight",
     // Reads a model or the open scene; runs nothing the file holds.
     "blender_inspect_scene",
+    // Read-only CAD / Gen3D readiness probe.
+    "cad_status",
     // Checks a panel spec for the chat to draw; only on with generative UI.
     "show_panel",
 ];
@@ -63,6 +65,10 @@ const EDIT: &[&str] = &[
     // (`crate::tools::blender::is_script`).
     "blender_run_script",
     "blender_render_preview",
+    // Parametric CAD, local Gen3D, and mandatory mesh repair export.
+    "cad_compile",
+    "cad_gen3d",
+    "cad_repair_export",
 ];
 const SHELL: &[&str] = &["run_terminal_command"];
 const CONTROL: &[&str] = &[

@@ -51,6 +51,11 @@ pub fn orca_slicer() -> &'static Tool {
     &crate::print3d::slicer::ORCA_SLICER
 }
 
+/// The managed out-of-process OpenSCAD CLI helper tool.
+pub fn openscad() -> &'static Tool {
+    &crate::print3d::cad::OPENSCAD
+}
+
 impl Tool {
     pub fn asset_for(&self, key: &str) -> Option<PlatformAsset> {
         self.builds

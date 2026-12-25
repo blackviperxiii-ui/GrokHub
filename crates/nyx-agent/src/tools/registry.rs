@@ -42,6 +42,7 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         | "blender_run_script"
         | "blender_render_preview"
         | "blender_install_bridge" => Some("blender"),
+        "cad_status" | "cad_compile" | "cad_gen3d" | "cad_repair_export" => Some("cad"),
         _ => None,
     }
 }
@@ -673,7 +674,7 @@ fn tool_search_schema(index: &str) -> Value {
         "name": TOOL_SEARCH,
         "description": format!(
             "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop, print3d, blender). Returns matching index lines; then call \
+             (cron, image, desktop, print3d, blender, cad). Returns matching index lines; then call \
              {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
              lists rare toolsets ({sets}). Full deferred index:\n{index}"
         ),
@@ -1128,6 +1129,8 @@ mod tests {
     /// -> plan/ask 11_837; chat/agent and background stay under).
     /// `blender` adds its tag and the `blender_inspect_scene` index line
     /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
+    /// `cad` adds its tag and four deferred index lines (+295 bytes -> chat/agent 16_981,
+    /// +73 bytes -> plan/ask 12_003; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1141,19 +1144,19 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_686,
+                16_981,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_686,
+                16_981,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_930,
+                12_003,
             ),
             (
                 "background",

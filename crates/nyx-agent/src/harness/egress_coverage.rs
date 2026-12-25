@@ -93,6 +93,8 @@ const WRAPPED: &[(&str, usize, &str)] = &[
     ("nyx-core/src/home_assistant.rs", 1, "Home Assistant local control: offline::check_url / LAN host check before each http::agent call (Order 973)"),
     ("nyx-core/src/at_context.rs", 1, "@url: fetch_url (expand_at_context on a desktop chat turn): offline::check_url + public_http_url before the GET, then a public_only agent (public_only_resolve on every hop, at most 3 redirects)"),
     ("nyx-core/src/skills_hub.rs", 1, "hub_agent (Skills Hub search, SKILL.md fetch and install GETs): get_text runs ensure_public_https first (offline::refuse, https only, public_http_url), then a public_only agent (public_only_resolve on every hop, at most 2 redirects)"),
+    ("nyx-core/src/print3d/gen3d.rs", 1, "local ComfyUI ROCm Gen3D: loopback-only /system_stats, /prompt, /history, /view with offline::check_url and loopback_only_resolve; no egress line (on-device)"),
+    ("nyx-agent/src/tools/cad.rs", 1, "local VLM CAD 4-view critique: loopback-only chat/completions with offline::check_url and loopback_only_resolve; no egress line (on-device)"),
 ];
 
 /// The part of a source file that ships: CRLF normalized, `#[cfg(test)] mod …` cut off.

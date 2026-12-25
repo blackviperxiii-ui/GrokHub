@@ -236,6 +236,7 @@ pub const FORBIDDEN_INSTALLER_NAMES: &[&str] = &[
     "mesh_worker",
     "orcaslicer",
     "orca-slicer",
+    "openscad",
     "manifold3d",
 ];
 
@@ -377,6 +378,7 @@ mod tests {
         assert!(installer_forbids("mesh_worker"));
         assert!(installer_forbids("orcaslicer"));
         assert!(installer_forbids("orca-slicer"));
+        assert!(installer_forbids("openscad"));
         assert!(installer_forbids("manifold3d"));
     }
 

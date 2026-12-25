@@ -137,6 +137,8 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/creality/http.rs", 1, "3D printers at an IP on this network only (router::probe's is_lan_ip check runs before every request), no redirects"),
     ("crates/nyx-core/src/creality/stock.rs", 1, "a 3D printer's WebSocket at an IP on this network only, after the same is_lan_ip check"),
     ("crates/nyx-core/src/blender/bridge.rs", 1, "the Nyx add-on in a Blender the person has open: 127.0.0.1 only, on the port in its session file"),
+    ("crates/nyx-core/src/print3d/gen3d.rs", 1, "local ComfyUI ROCm Gen3D: validate_loopback_base_url + offline::check_url + loopback_only_resolve, no redirects (on-device)"),
+    ("crates/nyx-agent/src/tools/cad.rs", 1, "local VLM CAD 4-view critique: validate_loopback_vlm_url + offline::check_url + loopback_only_resolve, no redirects (on-device)"),
     // Game companions: loopback game clients only (game-data paths are not changed).
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),
