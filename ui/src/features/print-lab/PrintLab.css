@@ -41,3 +41,23 @@
   margin: 0 0 8px;
   padding-left: 18px;
 }
+
+.print-lab-previews {
+  margin-top: 16px;
+}
+
+.print-lab-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 12px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.print-lab-preview-grid img {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}

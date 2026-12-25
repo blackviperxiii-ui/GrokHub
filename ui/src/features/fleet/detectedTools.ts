@@ -1,4 +1,5 @@
 import type { FleetRow, FleetUsage } from "../../api";
+import { PRODUCT_NAME } from "../../brand";
 
 export type DetectedPlanTool = "claude" | "grok" | "cursor" | "antigravity";
 
@@ -45,6 +46,90 @@ export function detectCodingPlans({ usage, rows, installed }: ToolDetectionInput
     any: count > 0,
     loading: usage === null && rows === null,
   };
+}
+
+export const BLENDER_VERSION_MIN = "4.2";
+export const BLENDER_VERSION_MAX = "5.2";
+export const BLENDER_MISSING_NOTE = "Blender is not installed on this computer.";
+
+export type BlenderBridge = "idle" | "live";
+
+export type DetectedBlender =
+  | { kind: "missing"; note: string }
+  | {
+      kind: "found";
+      version: string;
+      supported: boolean;
+      bridge: BlenderBridge;
+      cleaveInstalled: boolean;
+    };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function parseBlenderVersion(version: string): { major: number; minor: number } | null {
+  const match = /^(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]) };
+}
+
+export function blenderVersionSupported(version: string): boolean {
+  const parsed = parseBlenderVersion(version);
+  if (!parsed) return false;
+  if (parsed.major < 4 || (parsed.major === 4 && parsed.minor < 2)) return false;
+  if (parsed.major > 5 || (parsed.major === 5 && parsed.minor > 2)) return false;
+  return true;
+}
+
+export function parseBlenderStatus(raw: unknown): DetectedBlender {
+  if (!isRecord(raw)) {
+    return { kind: "missing", note: "Blender status could not be read." };
+  }
+  if (raw.found === false) {
+    const note = typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : BLENDER_MISSING_NOTE;
+    return { kind: "missing", note };
+  }
+  const version = typeof raw.version === "string" ? raw.version.trim() : "";
+  if (!version) {
+    return { kind: "missing", note: BLENDER_MISSING_NOTE };
+  }
+  return {
+    kind: "found",
+    version,
+    supported: blenderVersionSupported(version),
+    bridge: raw.bridge === "live" ? "live" : "idle",
+    cleaveInstalled: raw.cleaveInstalled === true,
+  };
+}
+
+export function blenderStatusUnavailable(_err: unknown): DetectedBlender {
+  return { kind: "missing", note: BLENDER_MISSING_NOTE };
+}
+
+export function blenderStatusLine(status: DetectedBlender): string {
+  switch (status.kind) {
+    case "missing":
+      return status.note;
+    case "found": {
+      const support = status.supported
+        ? `Blender ${status.version}`
+        : `Blender ${status.version} is outside ${BLENDER_VERSION_MIN}–${BLENDER_VERSION_MAX}`;
+      const bridge = status.bridge === "live" ? "Bridge live" : "Bridge idle";
+      return `${support}. ${bridge}.`;
+    }
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+export function cleaveStatusLine(status: DetectedBlender): string {
+  if (status.kind === "found" && status.cleaveInstalled) {
+    return `Cleave is installed. ${PRODUCT_NAME} never buys add-ons.`;
+  }
+  return `Cleave is not installed. ${PRODUCT_NAME} never buys add-ons.`;
 }
 
 export const SHOW_DEVELOPER_SETTINGS_KEY = "nyx-show-developer-settings";

@@ -10,6 +10,7 @@ import {
   type UsageTokens,
 } from "./api";
 import { ago } from "./Devices";
+import { DetectedBlenderCard } from "./features/fleet/DetectedBlenderCard";
 import { detectCodingPlans } from "./features/fleet/detectedTools";
 import { startPoll } from "./features/poll/startPoll";
 import { UsageMeter } from "./Progress";
@@ -449,6 +450,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [usageFailed, setUsageFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const [toolTick, setToolTick] = useState(0);
   const { note, fail, clear } = useNote();
   const machinesSeq = useRef(0);
   const usageSeq = useRef(0);
@@ -525,6 +527,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
     clear();
     try {
       await Promise.all([readMachines(), readUsage(), readRows()]);
+      setToolTick((tick) => tick + 1);
     } finally {
       setBusy(false);
     }
@@ -568,6 +571,7 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
         </div>
         <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
       </section>
+      <DetectedBlenderCard refreshKey={toolTick} />
       {(detected.any || showPlansError) && (
         <section className="fleet-section" aria-labelledby="fleet-plans-head">
           <div className="fleet-section-head">
