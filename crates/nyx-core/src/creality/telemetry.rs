@@ -126,12 +126,13 @@ impl Telemetry {
         };
         // While a job gets ready the last one's numbers can stay on show.
         let counts = matches!(self.state, JobState::Printing | JobState::Paused);
-        let back = counts && (less(self.progress_pct, now.progress_pct, 1.0)
-            || less(
-                self.layer.map(|l| l as f32),
-                now.layer.map(|l| l as f32),
-                0.0,
-            );
+        let back = counts
+            && (less(self.progress_pct, now.progress_pct, 1.0)
+                || less(
+                    self.layer.map(|l| l as f32),
+                    now.layer.map(|l| l as f32),
+                    0.0,
+                ));
         !now.state.busy() || (!self.state.ready() && self.file == now.file && !back)
     }
 }
