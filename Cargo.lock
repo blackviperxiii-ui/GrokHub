@@ -1953,6 +1953,7 @@ dependencies = [
  "sha2",
  "tar",
  "toml",
+ "tungstenite",
  "ureq",
  "url",
  "windows",

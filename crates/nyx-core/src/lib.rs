@@ -64,6 +64,7 @@ pub mod connectivity;
 pub mod connector;
 pub mod consult;
 pub mod context;
+pub mod creality;
 pub mod daily_drop;
 pub mod defect_ledger;
 pub mod desktop_entry;

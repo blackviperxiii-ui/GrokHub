@@ -48,8 +48,10 @@ pub enum HardClass {
     /// `gh pr merge` or a `gh api` call that is not plainly a GET
     /// ([`ships`]). A plain commit is not here: it stays routine.
     Ship,
-    /// Unlocking a lock, opening a garage/gate/door, or disarming an alarm.
-    /// Asks the person first even under Always; refused when nobody is here.
+    /// Unlocking a lock, opening a garage/gate/door, or disarming an alarm,
+    /// and heating, moving or starting a 3D printer. The printer's tools ask
+    /// the person first even under Always, and are refused when nobody is
+    /// here (`gate::is_physical`).
     PhysicalAccess,
 }
 
@@ -1593,6 +1595,9 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
     }
     if name == crate::tools::control::MERGE_WORK {
         return Some(HardClass::MergeWork);
+    }
+    if crate::gate::is_physical(name) {
+        return Some(HardClass::PhysicalAccess);
     }
     if touches_mod_root(name, arguments) {
         return Some(HardClass::IrreversibleOs);

@@ -229,10 +229,43 @@ fn elicit_result(answer: ElicitAnswer) -> Value {
 }
 
 fn ask(server: &str, id: &Value, params: &Value) -> ElicitAnswer {
+    show(view_for(server, id, params))
+}
+
+/// Ask the person to press `yes` on a card in this chat. True only for that
+/// exact button: a typed reply, any other answer, no card and an unattended
+/// run are all false.
+pub(crate) fn confirm(server: &str, message: &str, yes: &str) -> bool {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = json!(format!("{server}-confirm-{}-{nth}", nyx_core::now_ms()));
+    let params = json!({
+        "message": message,
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string", "title": "Your answer"}},
+            "required": ["answer"]
+        }
+    });
+    let mut view = view_for(server, &id, &params);
+    view.options = [yes, "Not now"]
+        .map(|label| nyx_core::wire::ElicitChoice {
+            label: label.to_string(),
+            description: String::new(),
+            recommended: false,
+        })
+        .to_vec();
+    match show(view) {
+        ElicitAnswer::Accept(content) => content["answer"].as_str() == Some(yes),
+        ElicitAnswer::Decline | ElicitAnswer::Cancel => false,
+    }
+}
+
+/// Put a card up in this run's chat and wait for its answer.
+fn show(view: ElicitView) -> ElicitAnswer {
     if !attended() {
         return ElicitAnswer::Decline;
     }
-    let view = view_for(server, id, params);
     let wait_id = view.id.clone();
     let secret_field = view.field_name.clone().filter(|_| view.secret);
     let emitted = HOOK.with(|slot| {

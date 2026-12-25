@@ -27,6 +27,7 @@ pub(crate) mod output_budget;
 mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
+pub(crate) mod print3d;
 pub(crate) mod ptc;
 pub mod rank;
 mod read_file;
@@ -469,6 +470,9 @@ pub fn dispatch_for_job(
         | home_assistant::ARM
         | home_assistant::DISARM
         | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
+        print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
+            print3d::run(ctx, set, name, &args)
+        }
         crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
         crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
@@ -610,6 +614,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         | home_assistant::LIST_DEVICES
         | home_assistant::GET_STATE
         | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
+        print3d::PRINTERS | print3d::STATUS | print3d::PREFLIGHT => {
+            print3d::run(ctx, None, name, args)
+        }
         other => ToolOutput::err(format!("{READ_ONLY_PHASE}: `{other}` is not available.")),
     }
 }

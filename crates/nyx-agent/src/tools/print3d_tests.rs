@@ -1,0 +1,557 @@
+//! The printer in these tests is a loopback WebSocket that answers like stock
+//! Creality OS. No real printer is ever contacted.
+
+use std::cell::RefCell;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Map;
+use tungstenite::Message;
+
+use super::*;
+use crate::gate::{self, Class, Decision, Gate, PermMode};
+use crate::mcp::{ElicitAnswer, ElicitView};
+use crate::perm::ConfigGuard;
+use crate::tools::dispatch_for_job;
+
+const PACE: Pace = Pace {
+    match_to_start: Duration::from_millis(50),
+    confirm: Duration::from_millis(400),
+    poll: Duration::from_millis(20),
+    quiet: Duration::from_millis(300),
+};
+
+type State = Arc<Mutex<Map<String, Value>>>;
+
+/// A saved printer called K2, on a loopback port, with a chat to use it from.
+struct Bed {
+    dir: PathBuf,
+    session: String,
+    state: State,
+    sets: Arc<Mutex<Vec<Value>>>,
+    _config: ConfigGuard,
+}
+
+impl Bed {
+    /// `material` is what `cube.gcode` needs and what CFS slot 1 holds.
+    /// `answers` false makes the printer hang up on a start.
+    fn new(tag: &str, material: &str, answers: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!("print3d-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = |id: i64, material: &str, selected: i64| {
+            json!({"id": id, "type": material, "color": "#0ff0000", "state": 2, "percent": 80,
+                   "minTemp": 190, "maxTemp": 240, "selected": selected})
+        };
+        let Value::Object(state) = json!({
+            "state": 0, "nozzleTemp": 25, "bedTemp0": 25, "printFileName": "", "model": "F008",
+            "boxsInfo": {"materialBoxs": [{"id": 1, "type": 0, "materials": [
+                slot(0, material, 0), slot(1, "PETG", 0)]}]},
+            "retGcodeFileInfo2": [{
+                "name": "cube.gcode", "path": "/mnt/UDISK/printer_data/gcodes/cube.gcode",
+                "material": material, "materialColors": "#FF0000", "filamentWeight": "12.5"}],
+        }) else {
+            unreachable!()
+        };
+        let bed = Self {
+            session: format!("print3d-{tag}"),
+            _config: ConfigGuard::set(&dir),
+            dir,
+            state: Arc::new(Mutex::new(state)),
+            sets: Arc::default(),
+        };
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "K2".into(),
+            link: Link::Lan {
+                ip: Ipv4Addr::LOCALHOST.into(),
+                ports: Ports {
+                    web: 1,
+                    moonraker: 1,
+                    stock: bed.serve(answers),
+                    halot: 1,
+                    octoprint: 1,
+                },
+            },
+            key: None,
+        });
+        fleet.save(&bed.dir).unwrap();
+        bed
+    }
+
+    fn serve(&self, answers: bool) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (state, sets) = (Arc::clone(&self.state), Arc::clone(&self.sets));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (state, sets) = (Arc::clone(&state), Arc::clone(&sets));
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    while let Ok(Message::Text(text)) = ws.read() {
+                        let ask: Value = serde_json::from_str(text.as_str()).unwrap();
+                        let mut now = state.lock().unwrap();
+                        if ask["method"] == "set" {
+                            let set = &ask["params"];
+                            sets.lock().unwrap().push(set.clone());
+                            let starts = set.get("multiColorPrint").is_some();
+                            if starts && !answers {
+                                return;
+                            }
+                            if starts {
+                                now.insert("state".into(), json!(1));
+                                now.insert("printFileName".into(), json!("/x/cube.gcode"));
+                            }
+                            if set.get("pause") == Some(&json!(1)) {
+                                now.insert("state".into(), json!(5));
+                            }
+                        }
+                        let frame = Value::Object(now.clone()).to_string();
+                        drop(now);
+                        let _ = ws.send(Message::text(frame));
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// What the printer was told to do, by command name.
+    fn told(&self) -> Vec<String> {
+        let sets = self.sets.lock().unwrap();
+        sets.iter()
+            .flat_map(|s| s.as_object().unwrap().keys().cloned())
+            .collect()
+    }
+
+    fn start(&self) -> Value {
+        let sets = self.sets.lock().unwrap();
+        sets.iter()
+            .find_map(|s| s.get("multiColorPrint").cloned())
+            .expect("a start went out")
+    }
+
+    fn call(&self, person: &Person, name: &str, args: Value) -> ToolOutput {
+        person.at(&self.session, || {
+            run_at(&self.ctx(None), None, name, &args, PACE)
+        })
+    }
+
+    fn ctx<'a>(&'a self, owner: Option<&'a str>) -> ToolCtx<'a> {
+        ToolCtx {
+            workspace: &self.dir,
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner,
+            session: Some(&self.session),
+        }
+    }
+
+    /// The checks, with nobody needed.
+    fn check(&self) -> ToolOutput {
+        let nobody = Person::new(None);
+        self.call(&nobody, PREFLIGHT, json!({"file": "cube.gcode"}))
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Who is at the app: nobody (`None`), or a person who gives every card this
+/// answer.
+struct Person {
+    says: Option<ElicitAnswer>,
+    cards: RefCell<Vec<ElicitView>>,
+}
+
+impl Person {
+    fn new(says: Option<ElicitAnswer>) -> Self {
+        Self {
+            says,
+            cards: RefCell::default(),
+        }
+    }
+
+    fn presses(label: &str) -> Self {
+        Self::new(Some(ElicitAnswer::Accept(json!({"answer": label}))))
+    }
+
+    fn at<R>(&self, session: &str, body: impl FnOnce() -> R) -> R {
+        let mut emit = |view: ElicitView| self.cards.borrow_mut().push(view);
+        let mut wait = |_: &str| self.says.clone().unwrap_or(ElicitAnswer::Decline);
+        mcp::with_elicit(self.says.is_some(), session, &mut emit, &mut wait, body)
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.cards
+            .borrow()
+            .iter()
+            .map(|c| c.message.clone())
+            .collect()
+    }
+}
+
+#[test]
+fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
+    let bed = Bed::new("start", "PLA", true);
+    let person = Person::presses("Start print");
+
+    // No checks yet: no card, nothing sent.
+    let out = bed.call(&person, START, json!({}));
+    assert!(
+        out.failed && out.text.contains("no fresh checks"),
+        "{}",
+        out.text
+    );
+    assert!(person.asked().is_empty());
+
+    let checks = bed.check();
+    assert!(!checks.failed, "{}", checks.text);
+    assert_eq!(bed.told(), [""; 0]);
+
+    let out = bed.call(&person, START, json!({}));
+    assert_eq!(out.text, "K2 started cube.gcode.");
+    assert_eq!(bed.told(), ["colorMatch", "multiColorPrint"]);
+    assert_eq!(bed.start()["enableSelfTest"], json!(1));
+    let card = &person.asked()[0];
+    assert!(
+        card.starts_with("Start printing cube.gcode on K2?"),
+        "{card}"
+    );
+    for shown in [
+        "• Material: filament 1 (PLA, #ff0000) from box 1 slot 1: PLA #ff0000",
+        "• You confirm: The plate is on, clean and empty.",
+        "• It levels and calibrates first.",
+    ] {
+        assert!(card.contains(shown), "{shown:?} is not in {card}");
+    }
+    let labels: Vec<String> = person.cards.borrow()[0]
+        .options
+        .iter()
+        .map(|o| o.label.clone())
+        .collect();
+    assert_eq!(labels, ["Start print", "Not now"]);
+}
+
+#[test]
+fn tpu_starts_with_the_self_test_off() {
+    let bed = Bed::new("tpu", "TPU", true);
+    assert!(!bed.check().failed);
+    let out = bed.call(&Person::presses("Start print"), START, json!({}));
+    assert!(!out.failed, "{}", out.text);
+    assert_eq!(bed.start()["enableSelfTest"], json!(0));
+}
+
+#[test]
+fn anything_but_the_exact_button_starts_nothing_and_uses_up_the_checks() {
+    let bed = Bed::new("no-tap", "PLA", true);
+    for says in [
+        ElicitAnswer::Decline,
+        ElicitAnswer::Cancel,
+        ElicitAnswer::Accept(json!({})),
+        ElicitAnswer::Accept(json!({"answer": "Not now"})),
+        ElicitAnswer::Accept(json!({"answer": "sure, start print"})),
+        ElicitAnswer::Accept(json!({"token": "Start print"})),
+    ] {
+        assert!(!bed.check().failed);
+        let person = Person::new(Some(says.clone()));
+        let out = bed.call(&person, START, json!({}));
+        assert!(out.failed, "{says:?}");
+        assert_eq!(person.asked().len(), 1);
+        let again = bed.call(&Person::presses("Start print"), START, json!({}));
+        assert!(again.text.contains("no fresh checks"), "{}", again.text);
+    }
+    assert_eq!(bed.told(), [""; 0]);
+}
+
+#[test]
+fn a_failed_or_unclear_start_is_never_sent_again() {
+    let bed = Bed::new("replay", "PLA", false);
+    let person = Person::presses("Start print");
+    assert!(!bed.check().failed);
+    let out = bed.call(&person, START, json!({}));
+    assert!(
+        out.text.contains("Never start it again to find out"),
+        "{}",
+        out.text
+    );
+    // The same call again finds its checks spent.
+    let again = bed.call(&person, START, json!({}));
+    assert!(again.failed && again.text.contains("no fresh checks"));
+    assert_eq!(person.asked().len(), 1);
+    assert_eq!(bed.told(), ["colorMatch", "multiColorPrint"]);
+
+    // A refused start is spent too, and carries no kind for the loop's
+    // retry of passing errors to act on.
+    assert!(!bed.check().failed);
+    bed.state.lock().unwrap().insert("state".into(), json!(1));
+    let refused = bed.call(&person, START, json!({}));
+    assert!(
+        refused.failed && refused.text.contains("the printer is printing"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(refused.error_kind, None);
+    assert_eq!(bed.told().len(), 2);
+}
+
+#[test]
+fn failed_checks_leave_nothing_to_start() {
+    let bed = Bed::new("mismatch", "PLA", true);
+    assert!(!bed.check().failed);
+    let slots = json!([{"filament": 1, "box": 1, "slot": 2}]);
+    let nobody = Person::new(None);
+    let out = bed.call(
+        &nobody,
+        PREFLIGHT,
+        json!({"file": "cube.gcode", "slots": slots}),
+    );
+    assert!(
+        out.failed && out.text.contains("The materials don't match"),
+        "{}",
+        out.text
+    );
+    // The passed checks before them are gone too.
+    let start = bed.call(&Person::presses("Start print"), START, json!({}));
+    assert!(start.text.contains("no fresh checks"), "{}", start.text);
+    assert_eq!(bed.told(), [""; 0]);
+}
+
+/// Each row would run if [`here`] let it: the tap is there and the checks
+/// passed. Reading stays open to all of them.
+#[test]
+fn only_the_chat_a_person_is_in_may_act() {
+    let bed = Bed::new("where", "PLA", true);
+    let person = Person::presses("Start print");
+    let nobody = Person::new(None);
+    let job = ToolSet::only([START, CONTROL, STATUS]);
+    let act = |who: &Person, owner: Option<&str>, set: Option<&ToolSet>| {
+        assert!(!bed.check().failed);
+        for (name, args) in [
+            (START, json!({})),
+            (CONTROL, json!({"action": "home"})),
+            (UPLOAD, json!({"path": "cube.gcode"})),
+            (ADD, json!({"name": "New", "address": "127.0.0.1"})),
+        ] {
+            let out = who.at(&bed.session, || {
+                run_at(&bed.ctx(owner), set, name, &args, PACE)
+            });
+            assert!(
+                out.failed && out.text.contains("nothing was sent"),
+                "{name}: {}",
+                out.text
+            );
+        }
+        let read = who.at(&bed.session, || {
+            run_at(&bed.ctx(owner), set, STATUS, &json!({}), PACE)
+        });
+        assert_eq!(read.text.lines().next(), Some("K2: Creality OS F008, idle"));
+    };
+    act(&nobody, None, None);
+    act(&person, Some("helper-1"), None);
+    act(&person, None, Some(&job));
+    crate::web_origin::start_run(&bed.dir, &bed.session, RunOrigin::Browser).unwrap();
+    act(&person, None, None);
+    assert_eq!(bed.told(), [""; 0]);
+    assert!(person.asked().is_empty());
+}
+
+#[test]
+fn a_background_job_can_read_a_printer_and_not_touch_it() {
+    let bed = Bed::new("background", "PLA", true);
+    let set = ToolSet::background();
+    let nobody = Person::new(None);
+    let call = |name: &str, args: &str| {
+        nobody.at(&bed.session, || {
+            dispatch_for_job(&bed.ctx(None), name, args, Some(&set))
+        })
+    };
+    assert!(call(STATUS, "{}")
+        .text
+        .starts_with("K2: Creality OS F008, idle"));
+    assert!(call(PRINTERS, "{}")
+        .text
+        .starts_with("Saved: K2 at 127.0.0.1"));
+    for name in PHYSICAL {
+        assert!(call(name, "{}").failed, "{name}");
+    }
+}
+
+#[test]
+fn with_nobody_here_no_mode_latch_rule_or_consent_lets_a_printer_tool_run() {
+    let ws = Path::new("/home/user/prints");
+    let allow_all = crate::perm::Policy {
+        rules: vec![],
+        grants: PHYSICAL.iter().map(|n| n.to_string()).collect(),
+    };
+    for name in PHYSICAL {
+        for mode in [PermMode::Auto, PermMode::Always] {
+            for latched in [false, true] {
+                let mut gate = Gate {
+                    mode,
+                    readonly_session: false,
+                    attended: false,
+                    desktop: true,
+                };
+                let refused = gate::physical_refusal(name);
+                for policy in [None, Some(&allow_all)] {
+                    assert_eq!(
+                        gate::decide_with(&gate, name, "{}", latched, None, ws, policy),
+                        Decision::Refuse(refused.clone())
+                    );
+                    // Never Soft, which auto-review or a routine could clear.
+                    assert_eq!(
+                        gate::class_of(&gate, name, "{}", latched, None, ws, policy),
+                        Class::Refused(refused.clone())
+                    );
+                }
+                assert_eq!(
+                    gate::decide(&gate, name, latched, None),
+                    Decision::Refuse(refused)
+                );
+                gate.attended = true;
+                assert_eq!(gate::decide(&gate, name, latched, None), Decision::Run);
+                gate.readonly_session = true;
+                assert!(matches!(
+                    gate::decide(&gate, name, latched, None),
+                    Decision::Refuse(_)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn nyx_s_own_ideas_never_run_a_printer() {
+    use crate::harness::{decide, GateOutcome, MindCheck, Step};
+    let mind = MindCheck::new(Arc::new(crate::harness::SystemClock));
+    let outcome = decide(Step::Proactive {
+        name: START,
+        arguments: "{}",
+        key: "print",
+        mind: &mind,
+    });
+    assert!(matches!(outcome, GateOutcome::Refuse { .. }), "{outcome:?}");
+}
+
+#[test]
+fn each_control_waits_for_its_own_tap() {
+    let bed = Bed::new("control", "PLA", true);
+    bed.state.lock().unwrap().insert("state".into(), json!(1));
+    let no = Person::new(Some(ElicitAnswer::Decline));
+    let out = bed.call(&no, CONTROL, json!({"action": "pause"}));
+    assert!(out.failed);
+    assert_eq!(bed.told(), [""; 0]);
+
+    // One that can't run now gets no card.
+    let person = Person::presses("Home it");
+    let out = bed.call(&person, CONTROL, json!({"action": "home"}));
+    assert!(out.text.contains("the printer is printing"), "{}", out.text);
+    assert!(person.asked().is_empty());
+
+    let person = Person::presses("Pause print");
+    let out = bed.call(&person, CONTROL, json!({"action": "pause"}));
+    assert_eq!(out.text, "K2 did it.");
+    assert_eq!(
+        person.asked(),
+        ["Pause the print on K2?\n\n• Now: Creality OS F008, printing"]
+    );
+    assert_eq!(bed.told(), ["pause"]);
+
+    // The card shows the G-code it would send, whole.
+    bed.state.lock().unwrap().insert("state".into(), json!(0));
+    let person = Person::presses("Send G-code");
+    let args = json!({"action": "gcode", "gcode": "G28\nM106 S255"});
+    bed.call(&person, CONTROL, args);
+    assert!(person.asked()[0].starts_with("Send this G-code on K2?\n\nG28\nM106 S255\n\n"));
+    assert_eq!(bed.told(), ["pause", "gcodeCmd", "gcodeCmd"]);
+}
+
+#[test]
+fn a_wrong_spool_pauses_the_print_and_tells_the_chat() {
+    let bed = Bed::new("spool", "PLA", true);
+    let hub = crate::tasks::hub_for(&bed.session);
+    assert!(!bed.check().failed);
+    let person = Person::presses("Start print");
+    let started = person.at(&bed.session, || {
+        let ctx = ToolCtx {
+            tasks: Some(Arc::clone(&hub)),
+            ..bed.ctx(None)
+        };
+        run_at(&ctx, None, START, &json!({}), PACE)
+    });
+    assert!(!started.failed, "{}", started.text);
+    {
+        let mut state = bed.state.lock().unwrap();
+        state.insert("layer".into(), json!(1));
+        state["boxsInfo"]["materialBoxs"][0]["materials"][1]["selected"] = json!(1);
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while !hub.has_notices() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let told = format!("{:?}", hub.drain_notices());
+    assert!(told.contains("Nyx paused cube.gcode on K2"), "{told}");
+    assert!(told.contains("box 1 slot 2"), "{told}");
+    assert_eq!(bed.told(), ["colorMatch", "multiColorPrint", "pause"]);
+}
+
+#[test]
+fn a_usb_printer_is_not_opened_before_a_person_says_so() {
+    let bed = Bed::new("usb", "PLA", true);
+    let mut fleet = Fleet::default();
+    fleet.put(FleetPrinter {
+        name: "SE".into(),
+        link: Link::Usb {
+            path: bed.dir.join("ttyUSB0"),
+        },
+        key: None,
+    });
+    fleet.save(&bed.dir).unwrap();
+    let nobody = Person::new(None);
+    let out = bed.call(&nobody, STATUS, json!({}));
+    assert!(
+        out.failed && out.text.contains("Connect it first"),
+        "{}",
+        out.text
+    );
+    let no = Person::new(Some(ElicitAnswer::Decline));
+    let out = bed.call(&no, ADD, json!({"name": "SE", "usb": "/dev/ttyUSB0"}));
+    assert!(out.text.contains("Nothing was opened"), "{}", out.text);
+}
+
+/// The tap is what a start or a command rests on, so only the code that shows
+/// the card may make one.
+#[test]
+fn taps_are_made_only_here() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut makers = Vec::new();
+    let mut dirs = vec![
+        crates.to_path_buf(),
+        crates.parent().unwrap().join("src-tauri/src"),
+    ];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.file_name().is_some_and(|n| n != "target") {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                if text.contains("UserTap::on_card(") {
+                    makers.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    makers.sort();
+    // The other two are tests: this file, and the core's.
+    assert_eq!(makers, ["print3d.rs", "print3d_tests.rs", "tests.rs"]);
+}

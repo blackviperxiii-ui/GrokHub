@@ -36,6 +36,8 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         }
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => Some("desktop"),
+        "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
+        | "print3d_upload" | "print3d_start" | "print3d_control" => Some("print3d"),
         _ => None,
     }
 }
@@ -667,7 +669,7 @@ fn tool_search_schema(index: &str) -> Value {
         "name": TOOL_SEARCH,
         "description": format!(
             "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop). Returns matching index lines; then call \
+             (cron, image, desktop, print3d). Returns matching index lines; then call \
              {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
              lists rare toolsets ({sets}). Full deferred index:\n{index}"
         ),
@@ -676,7 +678,7 @@ fn tool_search_schema(index: &str) -> Value {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring match against name, blurb, or toolset (e.g. cron, image, desktop)."
+                    "description": "Substring match against name, blurb, or toolset (e.g. cron, print3d)."
                 },
                 "limit": {
                     "type": "integer",

@@ -53,6 +53,9 @@ qrcode = { version = "0.15", default-features = false, features = ["std", "svg"]
 mdns-sd = "0.23.0"
 # Local adapter names and IPs for Fleet share address pick.
 if-addrs = "0.16"
+# Creality printers' status and command channel: plain `ws://` on the LAN, so
+# no TLS features. Already in the tree through nyx-agent.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 # `@file:` opens without waiting on a FIFO (`O_NONBLOCK`). Already in the tree.
 [target.'cfg(unix)'.dependencies]
@@ -65,6 +68,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
 ] }
 windows-sys = { version = "0.61", features = [
+    # USB printers' serial ports.
+    "Win32_Devices_Communication",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
