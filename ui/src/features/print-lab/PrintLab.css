@@ -1,0 +1,43 @@
+.print-lab-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.print-lab-tabs [aria-selected="true"] {
+  font-weight: 600;
+}
+
+.print-lab-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 12px;
+}
+
+.print-lab-fleet {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.print-lab-card {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.print-lab-webcam {
+  min-height: 96px;
+  display: grid;
+  place-items: center;
+  margin: 8px 0;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.print-lab-slots {
+  margin: 0 0 8px;
+  padding-left: 18px;
+}

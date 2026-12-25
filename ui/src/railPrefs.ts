@@ -19,7 +19,7 @@ export const RAIL_SECTIONS: readonly RailSectionDef[] = [
     label: "Work",
     views: ["workboard", "automations", "agents", "team", "objectives"],
   },
-  { id: "make", label: "Make", views: ["skills", "connectors", "marketplace", "mods"] },
+  { id: "make", label: "Make", views: ["skills", "connectors", "marketplace", "mods", "print-lab"] },
   { id: "you", label: "You", views: ["memory", "pulse", "journal", "history"] },
   { id: "pc", label: "PC", views: ["devices", "fleet", "updates"] },
 ];

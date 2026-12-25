@@ -57,6 +57,7 @@
     "@dnd-kit/core": "6.3.1",
     "@floating-ui/react-dom": "2.1.9",
     "@lezer/highlight": "1.2.5",
+    "@react-three/fiber": "9.8.2",
     "@shikijs/langs": "4.6.1",
     "@tanstack/react-virtual": "3.15.3",
     "@tauri-apps/api": "2.13.0",
@@ -68,7 +69,10 @@
     "react-dom": "19.3.1",
     "remend": "1.5.2",
     "shiki": "4.6.1",
-    "thinking-orbs": "0.3.2"
+    "thinking-orbs": "0.3.2",
+    "three": "0.182.0",
+    "three-bvh-csg": "0.0.18",
+    "three-mesh-bvh": "0.9.18"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
@@ -83,6 +87,7 @@
     "@testing-library/user-event": "14.6.15",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "@types/three": "0.182.0",
     "@vitejs/plugin-react": "6.3.1",
     "eslint": "10.17.0",
     "eslint-plugin-react-hooks": "7.1.1",

@@ -41,6 +41,9 @@ pub struct Capabilities {
     /// The Mods page: this computer's moddable games, browse, search and
     /// For you. Desktops only.
     pub mods: bool,
+    /// The Print Lab page: 3D viewport, fleet cards and the filament ledger.
+    /// Desktops only.
+    pub print_lab: bool,
     /// The top bar's minimize, maximize and close buttons. On Linux and
     /// Windows the main window has no system title bar, so the app draws
     /// them; macOS keeps its own window buttons.
@@ -75,6 +78,7 @@ pub fn for_env(os: &str, wayland: bool) -> Capabilities {
         code: desktop,
         auto_setup: desktop,
         mods: desktop,
+        print_lab: desktop,
         window_controls: matches!(os, "linux" | "windows"),
     }
 }
@@ -128,6 +132,7 @@ mod tests {
             auto_setup: true,
             code: true,
             mods: true,
+            print_lab: true,
             window_controls: true,
         };
         assert_eq!(for_os("linux"), all);
@@ -160,6 +165,7 @@ mod tests {
             auto_setup: false,
             code: false,
             mods: false,
+            print_lab: false,
             window_controls: false,
         };
         assert_eq!(for_os("android"), none);
@@ -232,6 +238,7 @@ mod tests {
                 "autoSetup": false,
                 "code": false,
                 "mods": false,
+                "printLab": false,
                 "windowControls": false,
             })
         );

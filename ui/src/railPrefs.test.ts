@@ -68,6 +68,7 @@ describe("railPrefs", () => {
       "connectors",
       "marketplace",
       "mods",
+      "print-lab",
     ]);
 
     const desktop: Capabilities = {
