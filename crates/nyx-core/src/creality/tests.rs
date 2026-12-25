@@ -826,6 +826,22 @@ fn a_stop_approved_for_one_print_never_reaches_another() {
         Ok(Sent { confirmed: true })
     );
     assert_eq!(fake.count("set "), 1);
+
+    // The card came up during a fault, which cleared before the tap.
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("err".into(), json!({"errcode": 2001, "key": 1}));
+    show(1, "/x/a.gcode", 40);
+    let target = fake.target();
+    let seen = snapshot(&target).unwrap();
+    assert_eq!(seen.telemetry.state, JobState::Error);
+    let permit = ActionPermit::new(target, seen, Action::Cancel, tapped()).unwrap();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("err".into(), json!({"errcode": 0, "key": 0}));
+    assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
 }
 
 /// A stock printer with `cube.gcode` in its own listing.

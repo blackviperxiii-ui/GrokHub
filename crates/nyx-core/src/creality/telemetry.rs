@@ -118,7 +118,8 @@ impl Telemetry {
 
 impl Telemetry {
     /// Whether what runs `now` is the job this read showed. A job that went
-    /// back is the same file started over. True when nothing runs now.
+    /// back is the same file started over. A fault that cleared leaves the job
+    /// the same one. True when nothing runs now.
     pub(super) fn same_job(&self, now: &Self) -> bool {
         let less = |was: Option<f32>, is: Option<f32>, slack: f32| {
             was.zip(is).is_some_and(|(was, is)| is + slack < was)
@@ -129,7 +130,7 @@ impl Telemetry {
                 now.layer.map(|l| l as f32),
                 0.0,
             );
-        !now.state.busy() || (self.state.busy() && self.file == now.file && !back)
+        !now.state.busy() || (!self.state.ready() && self.file == now.file && !back)
     }
 }
 
