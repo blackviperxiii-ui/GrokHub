@@ -84,6 +84,8 @@ pub enum ArchiveFormat {
     /// The speech engine's archives.
     TarBz2,
     Zip,
+    /// Single-file Linux AppImage executable (e.g. OrcaSlicer).
+    AppImage,
 }
 
 impl PlatformAsset {
@@ -92,6 +94,7 @@ impl PlatformAsset {
             "tar.gz" => Some(ArchiveFormat::TarGz),
             "tar.bz2" => Some(ArchiveFormat::TarBz2),
             "zip" => Some(ArchiveFormat::Zip),
+            "appimage" => Some(ArchiveFormat::AppImage),
             _ => None,
         }
     }
@@ -937,6 +940,20 @@ pub(crate) fn extract_archive(
             extract_tar(bzip2::read::BzDecoder::new(file), into)
         }
         ArchiveFormat::Zip => extract_zip(archive, into),
+        ArchiveFormat::AppImage => {
+            let name = archive
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("app.AppImage"));
+            let dest = into.join(name);
+            fs::copy(archive, &dest).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1532,6 +1549,7 @@ mod tests {
             ArchiveFormat::TarGz => "tar.gz",
             ArchiveFormat::TarBz2 => "tar.bz2",
             ArchiveFormat::Zip => "zip",
+            ArchiveFormat::AppImage => "appimage",
         };
         Manifest {
             version: "test".into(),

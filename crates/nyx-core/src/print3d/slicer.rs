@@ -1,0 +1,390 @@
+//! Managed, pinned out-of-process OrcaSlicer CLI runner.
+//!
+//! OrcaSlicer is AGPL-3.0: it is never linked into or bundled with Nyx Agent.
+//! Users download the pinned release into `{config}/bin/orcaslicer`, and every
+//! slice runs as a separate cancellable subprocess with `--` before input paths.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model_download::{Control, Progress};
+use crate::proc_util::{capture_cancellable, command, CaptureOutcome};
+use crate::runtime_download::{Fetch, Outcome, PlatformAsset};
+use crate::ssrf::runtime_download_url_ok;
+use crate::tool_engine::{Build, Tool};
+
+use super::threemf::{read_3mf, ThreeMfInfo};
+
+/// Pinned OrcaSlicer release version.
+pub const ORCA_VERSION: &str = "v2.5.4";
+
+const STDOUT_CAP: u64 = 1024 * 1024;
+
+/// Managed OrcaSlicer tool definition installed under `{config}/bin/orcaslicer`.
+pub const ORCA_SLICER: Tool = Tool {
+    name: "orcaslicer",
+    version: ORCA_VERSION,
+    program: "orca-slicer",
+    one_top_folder: true,
+    builds: &[
+        Build {
+            key: "linux-x86_64",
+            url: "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.4/OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.4.AppImage",
+            size: 201_214_456,
+            sha256: "aea86c5739040cec064a9e39b60ed3ac2eaa9e8955d2f5a72a2dc021cb91f594",
+            format: "appimage",
+        },
+        Build {
+            key: "linux-aarch64",
+            url: "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.4/OrcaSlicer_Linux_AppImage_Ubuntu2404_aarch64_V2.5.4.AppImage",
+            size: 196_995_592,
+            sha256: "e776090e702561546c2efb37f87de89622e966005c461285238417a09b072ec1",
+            format: "appimage",
+        },
+        Build {
+            key: "windows-x86_64",
+            url: "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.4/OrcaSlicer_Windows_V2.5.4_x64_portable.zip",
+            size: 202_134_508,
+            sha256: "8378dc73f1915dd7bb7dae8fcb6c660e6e8aa875e47cdc4ba5340d344bebcf2d",
+            format: "zip",
+        },
+        Build {
+            key: "windows-aarch64",
+            url: "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.4/OrcaSlicer_Windows_V2.5.4_arm64_portable.zip",
+            size: 184_631_159,
+            sha256: "c13b13607daa02bdd0bfb7bd3a339eb5735e88a92214e63c4b6afa5118631fd1",
+            format: "zip",
+        },
+    ],
+};
+
+pub fn asset_for(key: &str) -> Option<PlatformAsset> {
+    ORCA_SLICER.asset_for(key)
+}
+
+pub fn cli_path(config_dir: &Path) -> PathBuf {
+    ORCA_SLICER.program_path(config_dir)
+}
+
+pub fn installed(config_dir: &Path) -> bool {
+    ORCA_SLICER.installed(config_dir)
+}
+
+/// Download, verify SHA-256, and install OrcaSlicer for `key`; a no-op once installed.
+pub fn download(
+    config_dir: &Path,
+    key: &str,
+    fetch: &dyn Fetch,
+    ctl: &Control,
+    on: &mut dyn FnMut(Progress),
+) -> Result<PathBuf, Outcome> {
+    ORCA_SLICER.download(config_dir, key, fetch, ctl, on)
+}
+
+/// Check that every pinned build URL is on the HTTPS allowlist with a valid SHA-256.
+pub fn validate_builds() -> Result<(), String> {
+    for b in ORCA_SLICER.builds {
+        runtime_download_url_ok(b.url).map_err(|e| format!("{}: {e}", b.key))?;
+        if b.sha256.len() != 64 || !b.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{}: sha256 must be 64 hex digits", b.key));
+        }
+        if ORCA_SLICER
+            .asset_for(b.key)
+            .and_then(|a| a.archive_format())
+            .is_none()
+        {
+            return Err(format!("{}: unknown format {}", b.key, b.format));
+        }
+    }
+    Ok(())
+}
+
+/// Parameters for one headless OrcaSlicer CLI invocation.
+#[derive(Debug, Clone)]
+pub struct SliceRequest {
+    pub inputs: Vec<PathBuf>,
+    pub output_3mf: PathBuf,
+    pub output_dir: Option<PathBuf>,
+    pub machine_profile: Option<PathBuf>,
+    pub process_profile: Option<PathBuf>,
+    pub filament_profiles: Vec<PathBuf>,
+    /// `0` slices all plates; `1..` slices a single plate.
+    pub plate: u32,
+    pub arrange: Option<bool>,
+    pub orient: Option<bool>,
+    pub allow_rotations: Option<bool>,
+    pub datadir: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+impl Default for SliceRequest {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            output_3mf: PathBuf::new(),
+            output_dir: None,
+            machine_profile: None,
+            process_profile: None,
+            filament_profiles: Vec::new(),
+            plate: 0,
+            arrange: None,
+            orient: None,
+            allow_rotations: None,
+            datadir: None,
+            timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Errors returned by [`build_cli_args`] or [`slice_headless`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SliceError {
+    InvalidRequest(String),
+    Cancelled,
+    TimedOut,
+    SpawnFailed(String),
+    Failed { detail: String },
+    MissingOutput(PathBuf),
+    InvalidOutput(String),
+}
+
+impl std::fmt::Display for SliceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(msg) => write!(f, "invalid slice request: {msg}"),
+            Self::Cancelled => write!(f, "slicing cancelled"),
+            Self::TimedOut => write!(f, "slicing timed out"),
+            Self::SpawnFailed(msg) => write!(f, "failed to launch OrcaSlicer: {msg}"),
+            Self::Failed { detail } => write!(f, "OrcaSlicer failed: {detail}"),
+            Self::MissingOutput(p) => write!(f, "OrcaSlicer did not create {}", p.display()),
+            Self::InvalidOutput(msg) => write!(f, "invalid sliced 3MF output: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SliceError {}
+
+/// Result of a completed headless slice.
+#[derive(Debug, Clone, Serialize)]
+pub struct SliceResult {
+    pub output_3mf: PathBuf,
+    pub info: ThreeMfInfo,
+    pub result_json: Option<serde_json::Value>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawResultJson {
+    return_code: Option<i64>,
+    error_string: Option<String>,
+}
+
+fn join_profile_list(paths: &[&Path], flag: &str) -> Result<String, SliceError> {
+    let mut joined = Vec::with_capacity(paths.len());
+    for p in paths {
+        let s = p
+            .to_str()
+            .ok_or_else(|| SliceError::InvalidRequest(format!("{flag} path is not valid UTF-8")))?;
+        if s.is_empty() {
+            return Err(SliceError::InvalidRequest(format!("{flag} path is empty")));
+        }
+        if s.contains(';') {
+            return Err(SliceError::InvalidRequest(format!(
+                "{flag} path must not contain ';': {s}"
+            )));
+        }
+        joined.push(s);
+    }
+    Ok(joined.join(";"))
+}
+
+fn resolve_output_dir(req: &SliceRequest) -> Option<PathBuf> {
+    req.output_dir.clone().or_else(|| {
+        req.output_3mf
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    })
+}
+
+/// Build OrcaSlicer CLI arguments using `--flag=0/1` form and `--` before input files.
+pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
+    if req.inputs.is_empty() {
+        return Err(SliceError::InvalidRequest(
+            "at least one input file is required".into(),
+        ));
+    }
+    if req.output_3mf.as_os_str().is_empty() {
+        return Err(SliceError::InvalidRequest(
+            "output_3mf path is empty".into(),
+        ));
+    }
+    let mut args = vec![OsString::from(format!("--slice={}", req.plate))];
+    if let Some(arrange) = req.arrange {
+        args.push(OsString::from(format!("--arrange={}", u8::from(arrange))));
+    }
+    if let Some(orient) = req.orient {
+        args.push(OsString::from(format!("--orient={}", u8::from(orient))));
+    }
+    if let Some(allow_rot) = req.allow_rotations {
+        args.push(OsString::from(format!(
+            "--allow-rotations={}",
+            u8::from(allow_rot)
+        )));
+    }
+    if let Some(datadir) = &req.datadir {
+        args.push(OsString::from("--datadir"));
+        args.push(datadir.as_os_str().to_os_string());
+    }
+    let mut settings: Vec<&Path> = Vec::new();
+    if let Some(machine) = req.machine_profile.as_deref() {
+        settings.push(machine);
+    }
+    if let Some(process) = req.process_profile.as_deref() {
+        settings.push(process);
+    }
+    if !settings.is_empty() {
+        args.push(OsString::from("--load-settings"));
+        args.push(OsString::from(join_profile_list(
+            &settings,
+            "--load-settings",
+        )?));
+    }
+    if !req.filament_profiles.is_empty() {
+        let fil_refs: Vec<&Path> = req.filament_profiles.iter().map(PathBuf::as_path).collect();
+        args.push(OsString::from("--load-filaments"));
+        args.push(OsString::from(join_profile_list(
+            &fil_refs,
+            "--load-filaments",
+        )?));
+    }
+    let out_dir = resolve_output_dir(req);
+    if let Some(dir) = &out_dir {
+        args.push(OsString::from("--outputdir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    // OrcaSlicer joins `--export-3mf` relative to `--outputdir` when given a bare filename.
+    let export_arg = if out_dir.is_some() {
+        req.output_3mf
+            .file_name()
+            .map(OsString::from)
+            .unwrap_or_else(|| req.output_3mf.as_os_str().to_os_string())
+    } else {
+        req.output_3mf.as_os_str().to_os_string()
+    };
+    args.push(OsString::from("--export-3mf"));
+    args.push(export_arg);
+    args.push(OsString::from("--"));
+    for input in &req.inputs {
+        args.push(input.as_os_str().to_os_string());
+    }
+    Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_launch_binary(binary: &Path) -> (PathBuf, bool) {
+    let app_run = binary
+        .parent()
+        .map(|p| p.join("squashfs-root/AppRun"))
+        .filter(|p| p.is_file());
+    if let Some(run) = app_run {
+        return (run, false);
+    }
+    let is_appimage = binary
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+        || binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "orca-slicer");
+    (
+        binary.to_path_buf(),
+        is_appimage && !Path::new("/dev/fuse").exists(),
+    )
+}
+
+/// Run OrcaSlicer CLI strictly out-of-process with cooperative cancellation.
+pub fn slice_headless(
+    binary: &Path,
+    req: &SliceRequest,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
+    let args = build_cli_args(req)?;
+    let out_dir = resolve_output_dir(req);
+    if let Some(dir) = &out_dir {
+        fs::create_dir_all(dir)
+            .map_err(|e| SliceError::InvalidRequest(format!("create outputdir: {e}")))?;
+    }
+    let resolved_out = match (&out_dir, req.output_3mf.is_relative()) {
+        (Some(dir), true) => dir.join(
+            req.output_3mf
+                .file_name()
+                .unwrap_or(req.output_3mf.as_os_str()),
+        ),
+        _ => req.output_3mf.clone(),
+    };
+
+    #[cfg(target_os = "linux")]
+    let (launch, extract_and_run) = linux_launch_binary(binary);
+    #[cfg(not(target_os = "linux"))]
+    let (launch, extract_and_run) = (binary.to_path_buf(), false);
+
+    let mut cmd = command(&launch);
+    cmd.args(&args);
+    if extract_and_run {
+        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+
+    let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
+        CaptureOutcome::Completed(c) => c,
+        CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
+        CaptureOutcome::TimedOut => return Err(SliceError::TimedOut),
+        CaptureOutcome::SpawnFailed(msg) => return Err(SliceError::SpawnFailed(msg)),
+    };
+
+    let result_json = out_dir
+        .as_ref()
+        .map(|d| d.join("result.json"))
+        .filter(|p| p.is_file())
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+    if !captured.success {
+        let from_json = result_json
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<RawResultJson>(v.clone()).ok())
+            .and_then(|r| {
+                r.error_string
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.return_code.map(|c| format!("return_code={c}")))
+            });
+        let detail = from_json
+            .or_else(|| {
+                (!captured.stderr.trim().is_empty()).then(|| captured.stderr.trim().to_string())
+            })
+            .or_else(|| {
+                (!captured.stdout.trim().is_empty()).then(|| captured.stdout.trim().to_string())
+            })
+            .unwrap_or_else(|| "non-zero exit status".into());
+        return Err(SliceError::Failed { detail });
+    }
+
+    if !resolved_out.is_file() {
+        return Err(SliceError::MissingOutput(resolved_out));
+    }
+    let info = read_3mf(&resolved_out).map_err(SliceError::InvalidOutput)?;
+
+    Ok(SliceResult {
+        output_3mf: resolved_out,
+        info,
+        result_json,
+        stdout: captured.stdout,
+        stderr: captured.stderr,
+    })
+}

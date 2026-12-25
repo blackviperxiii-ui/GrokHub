@@ -92,7 +92,7 @@ pub fn silence_windows_hard_errors() {
 }
 
 #[cfg(unix)]
-fn isolate_process_tree(cmd: &mut Command) {
+pub(crate) fn isolate_process_tree(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: `setsid` is async-signal-safe and runs only in the forked child.
     // The new session leader's process group ID equals the child PID.
@@ -107,17 +107,17 @@ fn isolate_process_tree(cmd: &mut Command) {
 }
 
 #[cfg(not(unix))]
-fn isolate_process_tree(_cmd: &mut Command) {}
+pub(crate) fn isolate_process_tree(_cmd: &mut Command) {}
 
 #[cfg(unix)]
-struct TreeGuard {
+pub(crate) struct TreeGuard {
     pgid: i32,
     armed: bool,
 }
 
 #[cfg(unix)]
 impl TreeGuard {
-    fn attach(child: &std::process::Child) -> Self {
+    pub(crate) fn attach(child: &std::process::Child) -> Self {
         let pgid = i32::try_from(child.id()).unwrap_or(0);
         Self {
             pgid,
@@ -125,7 +125,7 @@ impl TreeGuard {
         }
     }
 
-    fn kill_now(&mut self) {
+    pub(crate) fn kill_now(&mut self) {
         if self.armed {
             self.armed = false;
             unsafe {
@@ -134,7 +134,7 @@ impl TreeGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -147,14 +147,14 @@ impl Drop for TreeGuard {
 }
 
 #[cfg(windows)]
-struct TreeGuard {
+pub(crate) struct TreeGuard {
     job: windows_sys::Win32::Foundation::HANDLE,
     armed: bool,
 }
 
 #[cfg(windows)]
 impl TreeGuard {
-    fn attach(child: &std::process::Child) -> Self {
+    pub(crate) fn attach(child: &std::process::Child) -> Self {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
@@ -189,7 +189,7 @@ impl TreeGuard {
         }
     }
 
-    fn kill_now(&mut self) {
+    pub(crate) fn kill_now(&mut self) {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         if self.armed && !self.job.is_null() {
             self.armed = false;
@@ -199,7 +199,7 @@ impl TreeGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -218,17 +218,17 @@ impl Drop for TreeGuard {
 }
 
 #[cfg(not(any(unix, windows)))]
-struct TreeGuard;
+pub(crate) struct TreeGuard;
 
 #[cfg(not(any(unix, windows)))]
 impl TreeGuard {
-    fn attach(_child: &std::process::Child) -> Self {
+    pub(crate) fn attach(_child: &std::process::Child) -> Self {
         Self
     }
 
-    fn kill_now(&mut self) {}
+    pub(crate) fn kill_now(&mut self) {}
 
-    fn disarm(&mut self) {}
+    pub(crate) fn disarm(&mut self) {}
 }
 
 /// Run `cmd` and return its stdout if it exits successfully and its stdout
@@ -327,6 +327,93 @@ pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<
     };
     tree.disarm();
     Some(Captured {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Outcome of [`capture_cancellable`].
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    Completed(Captured),
+    Cancelled,
+    TimedOut,
+    SpawnFailed(String),
+}
+
+/// Run `cmd` like [`capture_within`], polling `cancelled` while waiting and
+/// killing the entire process tree immediately on cancellation or timeout.
+pub fn capture_cancellable(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancelled: impl Fn() -> bool,
+) -> CaptureOutcome {
+    if cancelled() {
+        return CaptureOutcome::Cancelled;
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_windows_console(cmd);
+    isolate_process_tree(cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return CaptureOutcome::SpawnFailed(err.to_string()),
+    };
+    let mut tree = TreeGuard::attach(&child);
+    let Some(stdout_pipe) = child.stdout.take() else {
+        tree.kill_now();
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::SpawnFailed("child stdout unavailable".into());
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        tree.kill_now();
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::SpawnFailed("child stderr unavailable".into());
+    };
+    let stdout = drain_capped(stdout_pipe, cap);
+    let stderr = drain_capped(stderr_pipe, cap);
+    let start = Instant::now();
+    let status = loop {
+        if cancelled() {
+            tree.kill_now();
+            let _ = child.kill();
+            let _ = child.wait();
+            return CaptureOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                tree.kill_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return CaptureOutcome::TimedOut;
+            }
+            Err(err) => {
+                tree.kill_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return CaptureOutcome::SpawnFailed(err.to_string());
+            }
+        }
+    };
+    let Ok(stdout) = stdout.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return CaptureOutcome::TimedOut;
+    };
+    let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return CaptureOutcome::TimedOut;
+    };
+    tree.disarm();
+    CaptureOutcome::Completed(Captured {
         success: status.success(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
@@ -800,5 +887,30 @@ mod tests {
         };
         pos == 0
             || !line.as_bytes()[pos - 1].is_ascii_alphanumeric() && line.as_bytes()[pos - 1] != b'_'
+    }
+
+    #[test]
+    fn capture_cancellable_stops_running_subprocess_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        #[cfg(windows)]
+        let mut cmd = shell("ping -n 30 127.0.0.1 >nul");
+        #[cfg(not(windows))]
+        let mut cmd = shell("sleep 30");
+        let start = Instant::now();
+        let out = capture_cancellable(&mut cmd, Duration::from_secs(30), 4096, || {
+            cancel.load(Ordering::SeqCst)
+        });
+        let elapsed = start.elapsed();
+        stopper.join().unwrap();
+        assert!(matches!(out, CaptureOutcome::Cancelled), "{out:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     }
 }
