@@ -1043,6 +1043,10 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "gemma-4-e4b-it-abliterated-q4_k",
         "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
+        "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+        "qwen3.6-35b-a3b-cad-ud-iq3_s",
+        "qwen3.5-9b-cad-q4_k_m",
+        "qwen3-vl-8b-instruct-cad-q4_k_m",
     ];
     let mut got: Vec<&str> = local_models()
         .iter()
