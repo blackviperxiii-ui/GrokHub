@@ -426,8 +426,8 @@ mod tests {
     fn models_are_chat_artifacts_and_preview_is_scoped_to_the_chat() {
         use base64::Engine;
         let d = dirs("model3d");
-        let id = "model-chat";
-        write_session(&d.config, id, "3D design", "");
+        let id = "shell-model-chat";
+        write_session(&d.config, id, "3D design", "Created a fixture model.");
         let attach = d.config.join("sessions").join(id).join("attach");
         let media = d.config.join("sessions").join(id).join("media");
         std::fs::create_dir_all(&attach).unwrap();
