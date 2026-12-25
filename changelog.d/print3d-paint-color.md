@@ -1,0 +1,1 @@
+- 3D printing: Nyx can read the colours painted onto a 3MF in Bambu Studio or OrcaSlicer and put them back after an edit that keeps the mesh. A remeshed part comes out unpainted and is named. Nothing in the app uses it yet.
