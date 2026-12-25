@@ -437,3 +437,88 @@ fn live_mesh_worker_repair_and_split() {
 
     client.shutdown();
 }
+
+#[test]
+fn bundled_creality_profiles_prepare_isolated_cli_request() {
+    use super::profiles::CrealityProfiles;
+    let c = CrealityProfiles::bundled().unwrap();
+    let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
+    let tmp = Scratch::new("bundled-profiles");
+    let dir = tmp.0.join("fresh");
+    let mut req = SliceRequest {
+        inputs: vec![tmp.0.join("input.stl")],
+        output_3mf: tmp.0.join("out/sliced.3mf"),
+        ..SliceRequest::default()
+    };
+    resolved.prepare_slice(&mut req, &dir).unwrap();
+    let machine: serde_json::Value =
+        serde_json::from_slice(&fs::read(req.machine_profile.as_ref().unwrap()).unwrap()).unwrap();
+    assert_eq!(machine["printer_model"], "Creality K2 Plus");
+    assert!(machine.get("inherits").is_none());
+    assert_eq!(req.datadir, Some(dir.join("orca-data")));
+    assert_eq!(req.filament_profiles, vec![dir.join("filament-0.json")]);
+    let args = build_cli_args(&req).unwrap();
+    assert!(args.iter().any(|a| a == "--load-settings"));
+    assert!(args.iter().any(|a| a == "--load-filaments"));
+    assert!(args.iter().any(|a| a == "--datadir"));
+    assert!(resolved.prepare_slice(&mut req, &dir).is_err());
+    assert!(resolved
+        .prepare_slice(&mut req, PathBuf::from("relative").as_path())
+        .is_err());
+    assert!(resolved
+        .prepare_slice(&mut req, &tmp.0.join("unsafe;name"))
+        .is_err());
+}
+
+#[test]
+#[ignore = "requires pinned NYX_TEST_ORCA_BIN and NYX_TEST_SAMPLE_STL"]
+fn live_bundled_k2_plus_profile_slice() {
+    use super::profiles::CrealityProfiles;
+    use std::io::Read;
+    let bin = PathBuf::from(std::env::var("NYX_TEST_ORCA_BIN").expect("NYX_TEST_ORCA_BIN"));
+    let sample = PathBuf::from(std::env::var("NYX_TEST_SAMPLE_STL").expect("NYX_TEST_SAMPLE_STL"));
+    let tmp = Scratch::new("bundled-live-orca");
+    let c = CrealityProfiles::bundled().unwrap();
+    let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
+    let mut req = SliceRequest {
+        inputs: vec![sample],
+        output_3mf: tmp.0.join("out/sliced.3mf"),
+        arrange: Some(true),
+        timeout: Duration::from_secs(120),
+        ..SliceRequest::default()
+    };
+    resolved
+        .prepare_slice(&mut req, &tmp.0.join("profiles"))
+        .unwrap();
+    let done = slice_headless(&bin, &req, || false).expect("live bundle slice");
+    assert_eq!(done.info.triangle_count, 12);
+    assert!(done.info.job_facts.is_some());
+    assert!(!done.info.gcode_entries.is_empty());
+    let mut zip = zip::ZipArchive::new(fs::File::open(&done.output_3mf).unwrap()).unwrap();
+    let mut settings = String::new();
+    zip.by_name("Metadata/project_settings.config")
+        .unwrap()
+        .read_to_string(&mut settings)
+        .unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["printer_model"], "Creality K2 Plus");
+    assert_eq!(
+        settings["printer_settings_id"],
+        "Creality K2 Plus 0.4 nozzle"
+    );
+    assert_eq!(
+        settings["print_settings_id"],
+        "0.16mm Optimal @Creality K2 Plus 0.4 nozzle"
+    );
+    assert_eq!(
+        settings["filament_settings_id"],
+        serde_json::json!(["Generic PLA @K2 Plus-all"])
+    );
+    assert_eq!(settings["printable_height"], "350");
+    assert_eq!(settings["layer_height"], "0.16");
+    assert_eq!(settings["nozzle_temperature"], serde_json::json!(["220"]));
+    println!(
+        "K2 Plus: {} triangles, {:?}, {:?}",
+        done.info.triangle_count, done.info.gcode_entries, done.info.job_facts
+    );
+}

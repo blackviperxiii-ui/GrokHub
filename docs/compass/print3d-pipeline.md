@@ -11,11 +11,13 @@
 
 ## Key files
 - `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`.
+- `crates/nyx-core/src/print3d/profiles.rs`: version-matched Creality data, exact preset selection and isolated `prepare_slice`.
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`.
 - `crates/nyx-core/src/print3d/mesh_worker.rs` and `crates/nyx-core/data/mesh_worker_sidecar.json`.
 - `crates/nyx-core/src/proc_util.rs`: `capture_cancellable`, `CaptureOutcome`.
 
 ## Change recipe
+- Profile refresh: match `ORCA_VERSION`, regenerate with `scripts/bundle-creality-profiles.py`, and run the bundled K2 Plus live slice test.
 - New slicer option: add to `SliceRequest` and `build_cli_args` using `--flag=0/1` form before `--`.
 - New mesh-worker op: add to `sidecars/mesh-worker/mesh_worker/ops.py`, dispatch in `main.py`, wrap in `MeshWorkerClient`.
 
