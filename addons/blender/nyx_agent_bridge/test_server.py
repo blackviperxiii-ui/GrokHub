@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
+import server
 from server import MAX_REQUEST, SESSION_FILE, Bridge
 
 
@@ -96,6 +97,13 @@ class BridgeTest(unittest.TestCase):
             conn.sendall(line + b"\n")
             time.sleep(0.3)
         # At once, before the thread that waits for the answer can notice.
+        self.bridge.pump()
+        self.assertEqual(self.seen, [])
+
+    def test_a_request_that_timed_out_and_closed_does_not_break_the_pump(self):
+        closed = socket.socket()
+        closed.close()
+        self.bridge._jobs.put(server._Job({"op": "run"}, closed))
         self.bridge.pump()
         self.assertEqual(self.seen, [])
 
