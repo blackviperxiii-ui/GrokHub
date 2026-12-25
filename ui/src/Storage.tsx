@@ -1,5 +1,6 @@
 import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
+import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { getStorage, storageBringOver, storageOpen, storageReset, type StorageAnswer, type StorageView } from "./storageApi";
 import { ConfirmRow } from "./ui";
 
@@ -8,15 +9,31 @@ import { ConfirmRow } from "./ui";
  * versions used. Reset and Bring them over ask first. */
 export function Storage() {
   const [view, setView] = useState<StorageView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [asking, setAsking] = useState<"reset" | "bring" | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    getStorage().then(setView, (err) => setStatus(errorText(err)));
-  }, []);
+    let alive = true;
+    getStorage().then(
+      (got) => {
+        if (!alive) return;
+        setLoadError(null);
+        setView(got);
+      },
+      (err) => {
+        if (alive) setLoadError(errorText(err));
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [attempt]);
 
   async function run(work: () => Promise<StorageAnswer>) {
+    if (busy) return;
     setBusy(true);
     setAsking(null);
     try {
@@ -31,71 +48,92 @@ export function Storage() {
   }
 
   async function open(key: string) {
+    if (busy) return;
+    setBusy(true);
     try {
       await storageOpen(key);
+      setStatus(null);
     } catch (err) {
       setStatus(errorText(err));
+    } finally {
+      setBusy(false);
     }
   }
-
-  if (!view) return status ? <p className="note">{status}</p> : null;
 
   return (
     <section className="storage-section" aria-label="Storage">
       <h2>Storage</h2>
-      <p className="note">{view.filesLine}</p>
-      <ul className="storage-rows" aria-label="Folders">
-        {[...view.folders, view.models].map((f) => (
-          <li key={f.key} className="storage-row" aria-label={f.line}>
-            <span className="card-status">{f.line}</span>
-            <button type="button" className="quiet" onClick={() => void open(f.key)}>
-              Open
-            </button>
-          </li>
-        ))}
-      </ul>
-      {view.canReset &&
-        (asking === "reset" ? (
-          <ConfirmRow
-            question="Reset to the default folder?"
-            detail="New files go there again. Files already saved stay where they are."
-            action="Reset"
-            busy={busy}
-            onConfirm={() => void run(storageReset)}
-            onCancel={() => setAsking(null)}
-          />
-        ) : (
-          <div className="card-buttons">
-            <button type="button" className="quiet" disabled={busy} onClick={() => setAsking("reset")}>
-              Reset to default
-            </button>
-          </div>
-        ))}
-      {view.waiting && (
+      {loadError ? (
+        <ErrorCard
+          message={loadError}
+          label="Storage error"
+          onRetry={() => {
+            setLoadError(null);
+            setView(null);
+            setAttempt((n) => n + 1);
+          }}
+        />
+      ) : !view ? (
+        <p className="note" role="status" aria-busy="true">
+          Loading…
+        </p>
+      ) : (
         <>
-          <p className="note">{view.waiting}</p>
-          {asking === "bring" ? (
-            <ConfirmRow
-              question="Bring them over?"
-              detail={view.moves.join("; ")}
-              action="Bring them over"
-              busy={busy}
-              onConfirm={() => void run(storageBringOver)}
-              onCancel={() => setAsking(null)}
-            />
-          ) : (
-            <div className="card-buttons">
-              <button type="button" className="quiet" disabled={busy} onClick={() => setAsking("bring")}>
-                Bring them over
-              </button>
-            </div>
+          <p className="note">{view.filesLine}</p>
+          <ul className="storage-rows" aria-label="Folders">
+            {[...view.folders, view.models].map((f) => (
+              <li key={f.key} className="storage-row" aria-label={f.line}>
+                <span className="card-status">{f.line}</span>
+                <button type="button" className="quiet" disabled={busy} onClick={() => void open(f.key)}>
+                  Open
+                </button>
+              </li>
+            ))}
+          </ul>
+          {view.canReset &&
+            (asking === "reset" ? (
+              <ConfirmRow
+                question="Reset to the default folder?"
+                detail="New files go there again. Files already saved stay where they are."
+                action="Reset"
+                busy={busy}
+                onConfirm={() => void run(storageReset)}
+                onCancel={() => setAsking(null)}
+              />
+            ) : (
+              <div className="card-buttons">
+                <button type="button" className="quiet" disabled={busy} onClick={() => setAsking("reset")}>
+                  Reset to default
+                </button>
+              </div>
+            ))}
+          {view.waiting && (
+            <>
+              <p className="note">{view.waiting}</p>
+              {asking === "bring" ? (
+                <ConfirmRow
+                  question="Bring them over?"
+                  detail={view.moves.join("; ")}
+                  action="Bring them over"
+                  busy={busy}
+                  onConfirm={() => void run(storageBringOver)}
+                  onCancel={() => setAsking(null)}
+                />
+              ) : (
+                <div className="card-buttons">
+                  <button type="button" className="quiet" disabled={busy} onClick={() => setAsking("bring")}>
+                    Bring them over
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+          {status && (
+            <p className="note" role="status">
+              {status}
+            </p>
           )}
         </>
-      )}
-      {status && (
-        <p className="note" role="status">
-          {status}
-        </p>
       )}
     </section>
   );
