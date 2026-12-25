@@ -15,6 +15,7 @@
 pub mod mesh_worker;
 pub mod paint;
 pub mod painted;
+pub mod profiles;
 pub mod slicer;
 pub mod threemf;
 
@@ -25,6 +26,7 @@ pub use mesh_worker::{
     MeshCheck, MeshCheckItem, MeshInspect, MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest,
     WorkerError, WorkerLaunch,
 };
+pub use profiles::{CrealityProfiles, ResolvedProfiles};
 pub use slicer::{
     build_cli_args, slice_headless, SliceError, SliceRequest, SliceResult, ORCA_SLICER,
     ORCA_VERSION,
