@@ -1,0 +1,1 @@
+- Always render the `Storage` section and heading with a `Loading…` status line while loading, an `ErrorCard` with `Retry` on load failure, an `alive` unmount guard, and `busy`/stale-status guards on `Open` and folder actions.
