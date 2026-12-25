@@ -8,6 +8,7 @@ import sys
 import traceback
 from typing import Any
 
+from .cad_brep import compile_brep, probe_build123d
 from .ops import check_mesh, inspect_mesh, plane_split_mesh, repair_mesh
 from .split_fit import K2_PLUS_VOLUME_MM, split_to_fit
 
@@ -89,6 +90,23 @@ def _dispatch(method: str, params: dict[str, Any]) -> tuple[Any, bool]:
                 params["path"],
                 build_volume_mm=_tuple3(params.get("build_volume_mm"), (250.0, 250.0, 250.0)),
                 overhang_deg=float(params.get("overhang_deg", 45.0)),
+            ),
+            False,
+        )
+    if method == "cad_capabilities":
+        return probe_build123d(), False
+    if method == "compile_brep":
+        raw_params = params.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            raise ValueError("params must be an object")
+        return (
+            compile_brep(
+                params["script"],
+                params["stl_path"],
+                step_path=params.get("step_path"),
+                params=raw_params,
+                tolerance_mm=float(params.get("tolerance_mm", 0.05)),
+                angular_tolerance_deg=float(params.get("angular_tolerance_deg", 5.0)),
             ),
             False,
         )

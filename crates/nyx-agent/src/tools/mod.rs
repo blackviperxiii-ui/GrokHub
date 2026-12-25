@@ -3,6 +3,7 @@
 pub(crate) mod batch;
 pub(crate) mod blender;
 pub(crate) mod board_cards;
+pub(crate) mod cad;
 mod code_explore;
 pub(crate) mod coding;
 pub(crate) mod connections;
@@ -477,6 +478,7 @@ pub fn dispatch_for_job(
         blender::RUN_SCRIPT | blender::PREVIEW | blender::INSTALL_BRIDGE => {
             blender::run(ctx, name, &args)
         }
+        cad::COMPILE | cad::GEN3D | cad::REPAIR_EXPORT => cad::run(ctx, name, &args),
         crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
         crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
@@ -622,6 +624,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
             print3d::run(ctx, None, name, args)
         }
         blender::INSPECT => blender::run(ctx, name, args),
+        cad::STATUS => cad::run(ctx, name, args),
         other => ToolOutput::err(format!("{READ_ONLY_PHASE}: `{other}` is not available.")),
     }
 }
@@ -674,6 +677,9 @@ pub fn needs_workspace(name: &str) -> bool {
             | "run_terminal_command"
             | "run_tool_script"
             | "blender_run_script"
+            | cad::COMPILE
+            | cad::GEN3D
+            | cad::REPAIR_EXPORT
     )
 }
 

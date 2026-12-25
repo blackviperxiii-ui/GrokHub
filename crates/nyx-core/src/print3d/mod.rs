@@ -12,6 +12,8 @@
 //! slicers saved. No slicer source was read or copied, and none may be: the
 //! slicers that share this code are AGPL.
 
+pub mod cad;
+pub mod gen3d;
 pub mod mesh_worker;
 pub mod paint;
 pub mod painted;
@@ -21,18 +23,33 @@ pub mod split;
 pub mod threemf;
 
 #[cfg(test)]
+mod cad_tests;
+#[cfg(test)]
 mod split_tests;
 #[cfg(test)]
 mod tests;
 
+pub use cad::{
+    build_openscad_args, compile_openscad, download_openscad, export_repaired_3mf, find_openscad,
+    openscad_asset_for, openscad_cli_path, openscad_installed, parse_bracket_spec,
+    render_bracket_build123d, render_bracket_scad, run_cad_loop, run_mandatory_repair,
+    validate_openscad_builds, BracketSpec, CadBackend, CadLoopConfig, CadLoopDrivers, CadLoopError,
+    CadLoopOutcome, CritiqueFn, CritiqueVerdict, HostCadDrivers, IterationRecord, OpenScadError,
+    OpenScadRequest, OpenScadResult, RepairGateError, RepairedMesh, OPENSCAD, OPENSCAD_VERSION,
+};
+pub use gen3d::{
+    build_comfy_workflow, generate_and_repair, generate_raw_mesh, probe_comfyui, select_model,
+    validate_loopback_base_url, ComfyUiStatus, Gen3dError, Gen3dLicenseKind, Gen3dLicensePolicy,
+    Gen3dModel, Gen3dOutcome, DEFAULT_COMFYUI_URL, DEFAULT_GEN3D_MODEL_ID, GEN3D_MODELS,
+};
 pub use mesh_worker::{
-    MeshCheck, MeshCheckItem, MeshInspect, MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest,
-    WorkerError, WorkerLaunch,
+    BrepCompileRequest, BrepCompileResult, CadCapabilities, MeshCheck, MeshCheckItem, MeshInspect,
+    MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
 pub use profiles::{CrealityProfiles, ResolvedProfiles};
 pub use slicer::{
-    build_cli_args, export_stls, export_stls_args, slice_headless, SliceError, SliceRequest,
-    SliceResult, ORCA_SLICER, ORCA_VERSION,
+    build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired, SliceError,
+    SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
 };
 pub use split::{
     split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,

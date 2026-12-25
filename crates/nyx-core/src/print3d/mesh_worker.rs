@@ -272,6 +272,45 @@ pub struct MeshCheck {
     pub metrics: MeshInspect,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CadCapabilities {
+    pub available: bool,
+    pub version: Option<String>,
+    pub license: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrepCompileRequest {
+    pub script: String,
+    pub stl_path: PathBuf,
+    pub step_path: Option<PathBuf>,
+    pub params: serde_json::Map<String, Value>,
+    pub tolerance_mm: f64,
+    pub angular_tolerance_deg: f64,
+}
+
+impl Default for BrepCompileRequest {
+    fn default() -> Self {
+        Self {
+            script: String::new(),
+            stl_path: PathBuf::new(),
+            step_path: None,
+            params: serde_json::Map::new(),
+            tolerance_mm: 0.05,
+            angular_tolerance_deg: 5.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrepCompileResult {
+    pub stl_path: String,
+    pub step_path: Option<String>,
+    pub volume_mm3: f64,
+    pub bounds_mm: MeshBounds,
+    pub build123d_version: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerError {
     SpawnFailed(String),
@@ -491,6 +530,27 @@ impl MeshWorkerClient {
         serde_json::from_value(val).map_err(|e| WorkerError::Protocol(e.to_string()))
     }
 
+    pub fn repair_for_volume(
+        &mut self,
+        input_path: &Path,
+        output_path: &Path,
+        build_volume_mm: [f64; 3],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<MeshRepair, WorkerError> {
+        let val = self.call(
+            "repair",
+            json!({
+                "input_path": input_path,
+                "output_path": output_path,
+                "build_volume_mm": build_volume_mm,
+            }),
+            timeout,
+            cancelled,
+        )?;
+        serde_json::from_value(val).map_err(|e| WorkerError::Protocol(e.to_string()))
+    }
+
     pub fn plane_split(
         &mut self,
         req: &SplitRequest,
@@ -557,6 +617,37 @@ impl MeshWorkerClient {
                 "path": path,
                 "build_volume_mm": build_volume_mm,
                 "overhang_deg": overhang_deg,
+            }),
+            timeout,
+            cancelled,
+        )?;
+        serde_json::from_value(val).map_err(|e| WorkerError::Protocol(e.to_string()))
+    }
+
+    pub fn cad_capabilities(
+        &mut self,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CadCapabilities, WorkerError> {
+        let val = self.call("cad_capabilities", json!({}), timeout, cancelled)?;
+        serde_json::from_value(val).map_err(|e| WorkerError::Protocol(e.to_string()))
+    }
+
+    pub fn compile_brep(
+        &mut self,
+        req: &BrepCompileRequest,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BrepCompileResult, WorkerError> {
+        let val = self.call(
+            "compile_brep",
+            json!({
+                "script": req.script,
+                "stl_path": req.stl_path,
+                "step_path": req.step_path,
+                "params": req.params,
+                "tolerance_mm": req.tolerance_mm,
+                "angular_tolerance_deg": req.angular_tolerance_deg,
             }),
             timeout,
             cancelled,

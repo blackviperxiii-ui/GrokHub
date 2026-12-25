@@ -5,10 +5,10 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    blender, code_explore, connections, control, desktop, glob, grep, home_assistant, list_dir,
-    local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file, repo_map,
-    run_routine, save_routine, search_replace, session_search, shell, show_panel, web_fetch,
-    web_search, write,
+    blender, cad, code_explore, connections, control, desktop, glob, grep, home_assistant,
+    list_dir, local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file,
+    repo_map, run_routine, save_routine, search_replace, session_search, shell, show_panel,
+    web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -108,7 +108,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 31] = [
+    static DEFS: [ToolDef; 32] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -320,6 +320,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: always,
         },
         ToolDef {
+            name: cad::STATUS,
+            blurb: "Check local CAD and Gen3D readiness",
+            defer: true,
+            schema: cad::status_schema,
+            visible: always,
+        },
+        ToolDef {
             name: ptc::NAME,
             blurb: "Run a multi-tool Python script",
             defer: true,
@@ -333,7 +340,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 45] = [
+    static DEFS: [ToolDef; 48] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -615,6 +622,27 @@ pub fn action_defs() -> &'static [ToolDef] {
             defer: true,
             schema: blender::install_bridge_schema,
             visible: blender_here,
+        },
+        ToolDef {
+            name: cad::COMPILE,
+            blurb: "Compile parametric CAD and export watertight 3MF",
+            defer: true,
+            schema: cad::compile_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: cad::GEN3D,
+            blurb: "Generate local 3D mesh via ComfyUI ROCm and repair",
+            defer: true,
+            schema: cad::gen3d_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: cad::REPAIR_EXPORT,
+            blurb: "Repair a mesh and export verified watertight 3MF",
+            defer: true,
+            schema: cad::repair_export_schema,
+            visible: not_readonly,
         },
         ToolDef {
             name: show_panel::SHOW_PANEL,
