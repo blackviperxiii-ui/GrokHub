@@ -207,10 +207,21 @@ pub fn set_removed_in(skills_dir: &Path, name: &str, removed: bool) -> Result<()
 
 /// The Chat prompt block naming the skills the user still has. Empty when all
 /// were removed.
-pub fn reminder(skills_dir: &Path) -> String {
+pub fn reminder(skills_dir: &Path, print_lab_available: bool) -> String {
     let removed = removed_in(skills_dir);
     let mut out = String::new();
     for (folder, text) in CHAT_SKILLS {
+        // Specialty playbooks remain discoverable in Skills and the skill tool,
+        // but do not add tokens to unrelated Chat prompts on machines without
+        // printing tools. Only advertise them when the workspace can use them.
+        if !print_lab_available
+            && matches!(
+                *folder,
+                "print-lab" | "creality-tuning" | "blender-splitting"
+            )
+        {
+            continue;
+        }
         if removed.contains(&key(folder)) {
             continue;
         }
@@ -394,12 +405,17 @@ mod tests {
     #[test]
     fn reminder_lists_kept_skills_and_drops_removed_ones() {
         let d = dir("chat-skills-reminder");
-        let all = reminder(&d);
+        let all = reminder(&d, true);
         assert!(all.starts_with("<chat_skills>"));
+        let compact = reminder(&d, false);
+        assert_eq!(compact.matches("\n- ").count(), 28);
+        assert!(!compact.contains("print-lab"));
+        assert!(!compact.contains("creality-tuning"));
+        assert!(!compact.contains("blender-splitting"));
         assert_eq!(all.matches("\n- ").count(), 31, "{all}");
         assert!(all.contains("- game-master: "));
         set_removed_in(&d, "game-master", true).unwrap();
-        let fewer = reminder(&d);
+        let fewer = reminder(&d, true);
         assert_eq!(fewer.matches("\n- ").count(), 30, "{fewer}");
         assert!(!fewer.contains("game-master"));
         assert!(all.len() < 3_400, "reminder is {} bytes", all.len());
@@ -412,11 +428,11 @@ mod tests {
         set_removed_in(&d, "recipe-and-meals", true).unwrap();
         // An update only swaps the compiled-in text; it never writes the file.
         let before = fs::read_to_string(removed_file(&d)).unwrap();
-        let _fresh_text = reminder(&d);
+        let _fresh_text = reminder(&d, true);
         let _again = body("recipe-and-meals");
         assert_eq!(fs::read_to_string(removed_file(&d)).unwrap(), before);
         assert!(is_removed_in(&d, "recipe-and-meals"));
-        assert!(!reminder(&d).contains("recipe-and-meals"));
+        assert!(!reminder(&d, true).contains("recipe-and-meals"));
         let _ = fs::remove_dir_all(&d);
     }
 }

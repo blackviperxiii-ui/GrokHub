@@ -797,7 +797,8 @@ pub fn reminder(skills: &[Skill]) -> String {
 
 /// The Chat prompt's list of preloaded Chat skills the user still has.
 pub fn chat_reminder() -> String {
-    crate::chat_skills::reminder(&cabin_skills_dir())
+    let print_lab_available = crate::tools::print3d::known() || crate::tools::blender::installed();
+    crate::chat_skills::reminder(&cabin_skills_dir(), print_lab_available)
 }
 
 pub const CODE_CHAT_SKILL_REFUSED: &str = crate::chat_skills::CHAT_SKILL_REFUSED;
@@ -2512,7 +2513,7 @@ mod tests {
                 assert!(loaded.text.contains(marker), "{name}: missing {marker}");
             }
         }
-        let index = crate::chat_skills::reminder(&cfg.join("skills"));
+        let index = crate::chat_skills::reminder(&cfg.join("skills"), true);
         assert!(index.contains("- print-lab:"));
         assert!(index.contains("- creality-tuning:"));
         assert!(index.contains("- blender-splitting:"));
