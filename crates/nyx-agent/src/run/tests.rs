@@ -10357,6 +10357,26 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
         ),
         ("blender_render_preview", r#"{"file":"hook.stl"}"#, ALL),
         ("blender_install_bridge", "{}", ALL),
+        (
+            "cad_status",
+            r#"{"comfyui_url":"http://127.0.0.1:8188"}"#,
+            ALL,
+        ),
+        (
+            "cad_compile",
+            r#"{"prompt":"L-bracket","backend":"openscad","output_3mf":"bracket.3mf"}"#,
+            ALL,
+        ),
+        (
+            "cad_gen3d",
+            r#"{"prompt":"vase","image_path":"vase.png","model":"triposg","output_3mf":"vase.3mf"}"#,
+            ALL,
+        ),
+        (
+            "cad_repair_export",
+            r#"{"input_mesh":"part.stl","output_3mf":"part.3mf","render_preview":true}"#,
+            ALL,
+        ),
     ];
     for (name, arguments, line) in rows {
         let line = if *line == ALL { arguments } else { line };
@@ -10379,7 +10399,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 116);
+    assert_eq!(native.len(), 120);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
