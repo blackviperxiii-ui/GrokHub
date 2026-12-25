@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
-import { disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
+import { zipSync } from "three/examples/jsm/libs/fflate.module.js";
+import { check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
 
 function bytes(text: string): ArrayBuffer {
   return new TextEncoder().encode(text).buffer as ArrayBuffer;
@@ -20,6 +21,29 @@ describe("3D artifact loader", () => {
     expect(meshes).toBe(2);
     expect(meshSizeMm(model).x).toBe(11);
     disposeMesh(model);
+  });
+  it("loads an actual self-contained 3MF triangle", async () => {
+    const encode = (value: string) => new TextEncoder().encode(value);
+    const zip = zipSync({
+      "_rels/.rels": encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
+      "3D/model.model": encode('<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>'),
+    });
+    const model = await loadMesh("3mf", zip.buffer as ArrayBuffer, true);
+    expect(meshSizeMm(model)).toEqual({x:2,y:3,z:0});
+    disposeMesh(model);
+  });
+  it("checks 3MF archive expansion before the loader allocates or inflates", () => {
+    const zip = zipSync({ "3D/model.model": new Uint8Array([1, 2, 3]) });
+    const data = zip.buffer as ArrayBuffer;
+    expect(() => check3mfArchive(data)).not.toThrow();
+    const view = new DataView(data);
+    for (let offset = 0; offset < data.byteLength - 28; offset++) {
+      if (view.getUint32(offset, true) === 0x02014b50) {
+        view.setUint32(offset + 24, 129 * 1024 * 1024, true);
+        break;
+      }
+    }
+    expect(() => check3mfArchive(data)).toThrow(/too large/);
   });
   it("refuses a GLTF external buffer instead of fetching it", async () => {
     const fetchMock = vi.fn();

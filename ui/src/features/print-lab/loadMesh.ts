@@ -3,6 +3,7 @@ import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+import { unzipSync } from "three/examples/jsm/libs/fflate.module.js";
 import type { ModelFormat } from "./decode";
 
 function meshFromGeometry(geometry: THREE.BufferGeometry): THREE.Mesh {
@@ -16,6 +17,29 @@ function firstMesh(root: THREE.Object3D): THREE.Object3D {
     if (!found && child instanceof THREE.Mesh) found = child;
   });
   return found ?? root;
+}
+
+/** Inspect the directory without inflating any entry. The preview loader
+ * inflates ZIP contents in memory, so the compressed file cap alone is
+ * insufficient for an untrusted 3MF attachment. */
+export function check3mfArchive(bytes: ArrayBuffer) {
+  if (bytes.byteLength < 22) throw new Error("Invalid 3MF archive.");
+  let entries = 0;
+  let expanded = 0;
+  unzipSync(new Uint8Array(bytes), {
+    filter: (entry) => {
+      entries += 1;
+      expanded += entry.originalSize;
+      if (entries > 2048 || expanded > 128 * 1024 * 1024) {
+        throw new Error("3MF archive is too large to preview safely.");
+      }
+      if (entry.name.startsWith("/") || entry.name.includes("\\") ||
+          entry.name.split("/").some((part) => part === ".." || part === "__proto__" || part === "constructor")) {
+        throw new Error("Invalid file path in 3MF archive.");
+      }
+      return false;
+    },
+  });
 }
 
 export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = false): Promise<THREE.Object3D> {
@@ -37,6 +61,7 @@ export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = 
       return pick(new OBJLoader(manager).parse(text));
     }
     case "3mf": {
+      check3mfArchive(bytes);
       return pick(new ThreeMFLoader(manager).parse(bytes));
     }
     case "glb": {
