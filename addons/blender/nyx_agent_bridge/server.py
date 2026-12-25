@@ -51,8 +51,8 @@ class _Job:
 
 
 def _hung_up(conn):
-    conn.setblocking(False)
     try:
+        conn.setblocking(False)
         return conn.recv(1, socket.MSG_PEEK) == b""
     except BlockingIOError:
         return False
@@ -109,8 +109,9 @@ class Bridge:
                 job = self._jobs.get_nowait()
             except queue.Empty:
                 return
-            # Checked again here: the app may have hung up a moment ago.
-            if not job.take() or _hung_up(job.conn):
+            # Checked again here: the app may have hung up a moment ago. It
+            # comes before `take`, since what is taken has to run.
+            if _hung_up(job.conn) or not job.take():
                 continue
             try:
                 job.answer = self._work(job.ask)
