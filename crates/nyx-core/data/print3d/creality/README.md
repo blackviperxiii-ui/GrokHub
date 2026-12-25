@@ -25,7 +25,7 @@ python3 scripts/bundle-creality-profiles.py /tmp/orca-profile-source
 The loader resolves settings into a fresh per-job directory, exposes compatible
 process/material choices, and feeds the files to the existing CLI runner. It
 requires an exact printer/nozzle and never substitutes a generic printer.
-Ten upstream machine defaults name a missing process, and five nozzle
+Eleven upstream machine defaults name a missing process, and five nozzle
 variants have no compatible filament in this pinned index. The loader reports
 missing/incompatible selections instead of guessing. The K2 Plus 0.4/0.6/0.8
 generic PLA default points at an incompatible K2-wide entry; we choose the
