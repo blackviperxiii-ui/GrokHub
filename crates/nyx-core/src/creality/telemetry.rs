@@ -124,7 +124,9 @@ impl Telemetry {
         let less = |was: Option<f32>, is: Option<f32>, slack: f32| {
             was.zip(is).is_some_and(|(was, is)| is + slack < was)
         };
-        let back = less(self.progress_pct, now.progress_pct, 1.0)
+        // While a job gets ready the last one's numbers can stay on show.
+        let counts = matches!(self.state, JobState::Printing | JobState::Paused);
+        let back = counts && (less(self.progress_pct, now.progress_pct, 1.0)
             || less(
                 self.layer.map(|l| l as f32),
                 now.layer.map(|l| l as f32),

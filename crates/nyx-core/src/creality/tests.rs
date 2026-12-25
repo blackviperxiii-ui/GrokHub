@@ -827,6 +827,15 @@ fn a_stop_approved_for_one_print_never_reaches_another() {
     );
     assert_eq!(fake.count("set "), 1);
 
+    // The card came up while the printer got ready (7), with the last
+    // print's layer still on show.
+    let target = fake.target();
+    show(7, "/x/a.gcode", 80);
+    let seen = snapshot(&target).unwrap();
+    let permit = ActionPermit::new(target, seen, Action::Cancel, tapped()).unwrap();
+    show(1, "/x/a.gcode", 2);
+    assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
+
     // The card came up during a fault, which cleared before the tap.
     fake.state
         .lock()
