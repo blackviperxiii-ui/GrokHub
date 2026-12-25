@@ -25,6 +25,7 @@ pub mod backup_nudge;
 pub mod battlenet;
 pub mod battlenet_api;
 pub mod bg_task;
+pub mod blender;
 pub mod blueprint_catalog;
 pub mod brain_policy;
 pub mod brand;

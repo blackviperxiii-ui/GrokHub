@@ -10349,6 +10349,14 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"printer":"K2","action":"gcode","gcode":"G28"}"#,
             ALL,
         ),
+        ("blender_inspect_scene", r#"{"file":"hook.stl"}"#, ALL),
+        (
+            "blender_run_script",
+            r#"{"script":"import bpy","args":["20"]}"#,
+            ALL,
+        ),
+        ("blender_render_preview", r#"{"file":"hook.stl"}"#, ALL),
+        ("blender_install_bridge", "{}", ALL),
     ];
     for (name, arguments, line) in rows {
         let line = if *line == ALL { arguments } else { line };
@@ -10371,7 +10379,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 112);
+    assert_eq!(native.len(), 116);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

@@ -1,0 +1,1 @@
+- Nyx Agent can work with Blender 4.2 to 5.2: read a 3D model, run a Python script in Blender with no window and get its exit code, and render four views for Print Lab on your graphics card. An optional add-on lets it look at the scene you have open. It stays off until you start it in Blender, and running scripts there is a separate switch.

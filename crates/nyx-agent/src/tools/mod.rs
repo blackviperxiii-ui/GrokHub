@@ -1,6 +1,7 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
 pub(crate) mod batch;
+pub(crate) mod blender;
 pub(crate) mod board_cards;
 mod code_explore;
 pub(crate) mod coding;
@@ -473,6 +474,9 @@ pub fn dispatch_for_job(
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
             print3d::run(ctx, set, name, &args)
         }
+        blender::RUN_SCRIPT | blender::PREVIEW | blender::INSTALL_BRIDGE => {
+            blender::run(ctx, name, &args)
+        }
         crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
         crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
         "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
@@ -617,6 +621,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         print3d::PRINTERS | print3d::STATUS | print3d::PREFLIGHT => {
             print3d::run(ctx, None, name, args)
         }
+        blender::INSPECT => blender::run(ctx, name, args),
         other => ToolOutput::err(format!("{READ_ONLY_PHASE}: `{other}` is not available.")),
     }
 }
@@ -668,6 +673,7 @@ pub fn needs_workspace(name: &str) -> bool {
             | "search_replace"
             | "run_terminal_command"
             | "run_tool_script"
+            | "blender_run_script"
     )
 }
 
@@ -842,7 +848,8 @@ fn push_parts(todo: &mut Vec<std::ffi::OsString>, path: &Path) {
 }
 
 /// The files only the person changes: the consent ledger, the routine
-/// consent store and the trusted-folders list, in this config folder and,
+/// consent store, the trusted-folders list and the one that names the
+/// Blender to start, in this config folder and,
 /// in a named agent's turn, in the app's own one too, plus any folder's
 /// stored-text marks. The write and edit tools refuse them however the
 /// path is spelled, through a symlinked folder or a dangling link too; a
@@ -878,7 +885,14 @@ pub(crate) fn person_only_file(config_dir: &Path, path: &Path) -> Option<String>
         .iter()
         .map(|d| d.join(crate::hooks::TRUST_FILE))
         .collect();
-    hit(&trust).then(|| "only your click changes which folders are trusted".to_string())
+    if hit(&trust) {
+        return Some("only your click changes which folders are trusted".to_string());
+    }
+    let blender: Vec<PathBuf> = dirs
+        .iter()
+        .map(|d| d.join(nyx_core::blender::detect::CONFIG_FILE))
+        .collect();
+    hit(&blender).then(|| "only you choose which program is started as Blender".to_string())
 }
 
 /// A folder's `.grokhub/tainted-files`, by its resolved, lowercased path.

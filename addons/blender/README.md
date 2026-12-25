@@ -1,31 +1,38 @@
-# Nyx Agent Bridge for Blender
+# Nyx Agent and Blender
 
-Nyx Agent ships this add-on under `addons/blender/nyx_agent_bridge/`. Install it in Blender 4.2 through 5.2 with **Edit → Preferences → Add-ons**, or with:
+Everything in this folder is Python that Blender runs, under GPL-3.0-or-later like Blender itself. Nyx Agent always starts Blender as a separate program and never links to it.
+
+- `headless/`: the app's own two scripts, `inspect.py` and `preview.py`. Nyx Agent runs them in a Blender with no window. They need no install.
+- `nyx_agent_bridge/`: the add-on, for work in the Blender you have open. It is optional.
+
+## Install the add-on
+
+Ask Nyx Agent to add its bridge to Blender, or do it by hand in Blender 4.2 through 5.2:
 
 ```sh
-blender --command extension install-file addons/blender/nyx_agent_bridge --repo user_default --enable
+cd addons/blender/nyx_agent_bridge
+blender --command extension build --output-dir /tmp
+blender --command extension install-file /tmp/nyx_agent_bridge-0.2.0.zip --repo user_default --enable
 ```
-
-Copy the folder by hand into Blender's extensions or add-ons directory when you install without the app.
 
 ## What it does
 
-The add-on draws a **Nyx Agent** sidebar in the 3D View. It shows the running Blender version, whether the live bridge is idle or connected, and whether Cleave is already installed. **Refresh status** writes `nyx_agent_bridge_status.json` in Blender's user config folder.
+The add-on draws a **Nyx Agent** sidebar in the 3D View (press N). It shows the running Blender version, whether the live bridge is on, and whether Cleave is already installed.
+
+- **Start bridge** lets Nyx Agent on this computer look at the open scene until you press **Stop bridge** or quit Blender.
+- **Let it run scripts** lets it change the scene too. It turns off whenever the bridge stops. **Edit > Undo** takes a script's change back.
+- **Refresh status** writes `nyx_agent_bridge_status.json` in Blender's user config folder.
+
+The bridge listens on 127.0.0.1 only. Each start picks a new port and a new secret and writes them to `nyx_agent_bridge_session.json` in Blender's user config folder. A request without the secret gets no answer.
 
 Nyx Agent never buys Cleave or any other add-on. The panel only reports what is already on the computer.
 
-The live socket or MCP bridge is owned by the Blender runner. Until that runner is present, the panel reports **Bridge idle**.
+## What the app's pages read
 
-## Status shape
+Fleet's **Detected tools** card calls `blender_status`:
 
 ```json
-{
-  "found": true,
-  "addon": "nyx_agent_bridge",
-  "version": "4.2.3",
-  "bridge": "idle",
-  "cleaveInstalled": false
-}
+{ "found": true, "version": "5.2.6", "bridge": "live", "cleaveInstalled": false }
 ```
 
-The Fleet **Detected tools** card reads `blender_status` when the runner is on the build, and otherwise shows that Blender is not installed. Print Lab reads `print_lab_blender_previews` for Workbench, Cycles, split, and connector images.
+Print Lab calls `print_lab_blender_previews` and gets the newest Workbench or Cycles preview as `{ "shots": [{ "kind", "name", "mime", "bytesBase64" }] }`. The pictures are in `blender/previews/` under the app's config folder.

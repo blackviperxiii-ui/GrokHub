@@ -29,6 +29,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [creality](creality.md) | `crates/nyx-core/src/creality/`: 3D printer router, print checks, and the tap-gated print3d tools |
 | [print3d](print3d.md) | `crates/nyx-core/src/print3d/`: the paint in a 3MF, read, kept through edits, and written back |
 | [print3d-pipeline](print3d-pipeline.md) | `crates/nyx-core/src/print3d/` and `sidecars/mesh-worker/`: OrcaSlicer CLI, `lib3mf` I/O, mesh worker |
+| [blender](blender.md) | `crates/nyx-core/src/blender/` and `addons/blender/`: headless runs, four-view previews, the live bridge add-on |
 | [home-assistant](home-assistant.md) | Order 973: first-class Home Assistant list/read/control with consent |
 | [home-lan](home-lan.md) | Order 0.143: read-only Matter/Thread mDNS scan and Thread doctor |
 | [matter-sidecar](matter-sidecar.md) | Order 0.144: Matter controller sidecar, lazy download, sealed fabric credentials |

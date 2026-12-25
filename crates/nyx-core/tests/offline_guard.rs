@@ -136,6 +136,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/fleet_lan.rs", 1, "default_route_ip binds an ephemeral UDP socket to read the local interface IP via TEST-NET-1 (sends nothing); mDNS discovery stays on link-local LAN"),
     ("crates/nyx-core/src/creality/http.rs", 1, "3D printers at an IP on this network only (router::probe's is_lan_ip check runs before every request), no redirects"),
     ("crates/nyx-core/src/creality/stock.rs", 1, "a 3D printer's WebSocket at an IP on this network only, after the same is_lan_ip check"),
+    ("crates/nyx-core/src/blender/bridge.rs", 1, "the Nyx add-on in a Blender the person has open: 127.0.0.1 only, on the port in its session file"),
     // Game companions: loopback game clients only (game-data paths are not changed).
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
     ("crates/nyx-core/src/game_watch_rl.rs", 1, "Rocket League Stats API on 127.0.0.1, read only"),

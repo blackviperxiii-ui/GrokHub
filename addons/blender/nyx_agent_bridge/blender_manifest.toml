@@ -1,10 +1,14 @@
 schema_version = "1.0.0"
 
 id = "nyx_agent_bridge"
-version = "0.1.0"
+version = "0.2.0"
 name = "Nyx Agent Bridge"
-tagline = "Shows Nyx Agent bridge status in Blender"
+tagline = "Lets Nyx Agent on this computer see the open scene"
 maintainer = "Nyx Agent"
 type = "add-on"
 blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Listen on 127.0.0.1 for Nyx Agent on this computer"
+files = "Write the bridge's status and session files"

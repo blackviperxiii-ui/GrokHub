@@ -5,9 +5,10 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    code_explore, connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai,
-    lsp, media, models_check, mods, preference, print3d, ptc, read_file, repo_map, run_routine,
-    save_routine, search_replace, session_search, shell, show_panel, web_fetch, web_search, write,
+    blender, code_explore, connections, control, desktop, glob, grep, home_assistant, list_dir,
+    local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file, repo_map,
+    run_routine, save_routine, search_replace, session_search, shell, show_panel, web_fetch,
+    web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -68,6 +69,15 @@ fn print3d_action_on(gate: &Gate) -> bool {
     look_on(gate) && print3d::known()
 }
 
+/// Only with Blender on this computer, so other lists stay as they were.
+fn blender_on(gate: &Gate) -> bool {
+    not_readonly(gate) && blender::installed()
+}
+
+fn blender_here(gate: &Gate) -> bool {
+    look_on(gate) && blender::installed()
+}
+
 /// Only once the person has a routine the chat may start, so other lists stay
 /// as they were.
 fn routines_on(gate: &Gate) -> bool {
@@ -98,7 +108,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 30] = [
+    static DEFS: [ToolDef; 31] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -303,6 +313,13 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: print3d_on,
         },
         ToolDef {
+            name: blender::INSPECT,
+            blurb: "Read a 3D model with Blender",
+            defer: true,
+            schema: blender::inspect_schema,
+            visible: always,
+        },
+        ToolDef {
             name: ptc::NAME,
             blurb: "Run a multi-tool Python script",
             defer: true,
@@ -316,7 +333,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 42] = [
+    static DEFS: [ToolDef; 45] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -577,6 +594,27 @@ pub fn action_defs() -> &'static [ToolDef] {
             defer: true,
             schema: print3d::control_schema,
             visible: print3d_action_on,
+        },
+        ToolDef {
+            name: blender::RUN_SCRIPT,
+            blurb: "Run a Python script in Blender",
+            defer: true,
+            schema: blender::run_script_schema,
+            visible: blender_on,
+        },
+        ToolDef {
+            name: blender::PREVIEW,
+            blurb: "Render four views of a 3D model",
+            defer: true,
+            schema: blender::preview_schema,
+            visible: blender_on,
+        },
+        ToolDef {
+            name: blender::INSTALL_BRIDGE,
+            blurb: "Add Nyx's bridge to the person's Blender",
+            defer: true,
+            schema: blender::install_bridge_schema,
+            visible: blender_here,
         },
         ToolDef {
             name: show_panel::SHOW_PANEL,
