@@ -35,6 +35,7 @@ pub struct Artifact {
 pub enum Kind {
     Image,
     Video,
+    Model3d,
     File,
     Link,
 }
@@ -120,6 +121,8 @@ fn scan_dir(dir: &Path, chat: &ChatRow, media_only: bool) -> Vec<Artifact> {
             Kind::Image
         } else if video_mime(&name).is_some() {
             Kind::Video
+        } else if crate::print_lab::format_of(&path).is_some() {
+            Kind::Model3d
         } else if media_only {
             continue;
         } else {
@@ -333,11 +336,35 @@ fn resolve_file(config_dir: &Path, path: &str) -> Result<(PathBuf, Option<String
     // Media files must still look like media; attach can be anything listed.
     if parts.get(2).is_some_and(|f| *f == "media") {
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if picture_mime(name).is_none() && video_mime(name).is_none() {
+        if picture_mime(name).is_none()
+            && video_mime(name).is_none()
+            && crate::print_lab::format_of(&file).is_none()
+        {
             return Err(NOT_OURS.into());
         }
     }
     Ok((file, chat))
+}
+
+/// Return only a model belonging to a chat artifact folder. The preview
+/// endpoint does not resolve a link or accept an arbitrary local path.
+pub(crate) fn model_preview(
+    config_dir: &Path,
+    path: &str,
+) -> Result<crate::print_lab::PreviewAsset, String> {
+    use base64::Engine;
+    let (file, _) = resolve_file(config_dir, path)?;
+    let format = crate::print_lab::format_of(&file).ok_or("Not a supported 3D model.")?;
+    let bytes = crate::print_lab::read_model_bytes(&file)?;
+    Ok(crate::print_lab::PreviewAsset {
+        name: file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_owned(),
+        format: format.to_owned(),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
 }
 
 #[cfg(test)]
@@ -393,6 +420,41 @@ mod tests {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         bytes.resize(64, 7);
         bytes
+    }
+
+    #[test]
+    fn models_are_chat_artifacts_and_preview_is_scoped_to_the_chat() {
+        use base64::Engine;
+        let d = dirs("model3d");
+        let id = "model-chat";
+        write_session(&d.config, id, "3D design", "");
+        let attach = d.config.join("sessions").join(id).join("attach");
+        let media = d.config.join("sessions").join(id).join("media");
+        std::fs::create_dir_all(&attach).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let bytes = b"solid fixture\nendsolid fixture\n";
+        let model = attach.join("part.STL");
+        std::fs::write(&model, bytes).unwrap();
+        std::fs::write(media.join("sculpt.obj"), b"v 0 0 0").unwrap();
+        let external = d.config.join("elsewhere.stl");
+        std::fs::write(&external, bytes).unwrap();
+        let items = list(&d.config);
+        assert_eq!(items.iter().filter(|r| r.kind == Kind::Model3d).count(), 2);
+        let preview = model_preview(&d.config, &model.to_string_lossy()).unwrap();
+        assert_eq!(preview.format, "stl");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(preview.bytes_base64)
+                .unwrap(),
+            bytes
+        );
+        assert!(model_preview(&d.config, &external.to_string_lossy()).is_err());
+        let huge = attach.join("too-large.stl");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(model_preview(&d.config, &huge.to_string_lossy()).is_err());
     }
 
     #[test]

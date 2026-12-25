@@ -18,7 +18,15 @@ function firstMesh(root: THREE.Object3D): THREE.Object3D {
   return found ?? root;
 }
 
-export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE.Object3D> {
+export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = false): Promise<THREE.Object3D> {
+  // A chat model is untrusted data. GLB may refer to external buffers or textures.
+  // Only self-contained model bytes, embedded data and loader-owned blobs are allowed.
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => {
+    if (/^(blob:|data:)/i.test(url)) return url;
+    throw new Error("External model resources are not allowed in previews.");
+  });
+  const pick = (root: THREE.Object3D) => whole ? root : firstMesh(root);
   switch (format) {
     case "stl": {
       const geometry = new STLLoader().parse(bytes);
@@ -26,14 +34,14 @@ export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer): Promise
     }
     case "obj": {
       const text = new TextDecoder().decode(bytes);
-      return firstMesh(new OBJLoader().parse(text));
+      return pick(new OBJLoader(manager).parse(text));
     }
     case "3mf": {
-      return firstMesh(new ThreeMFLoader().parse(bytes));
+      return pick(new ThreeMFLoader(manager).parse(bytes));
     }
     case "glb": {
-      const gltf = await new GLTFLoader().parseAsync(bytes, "");
-      return firstMesh(gltf.scene);
+      const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");
+      return pick(gltf.scene);
     }
     default: {
       const _exhaustive: never = format;
@@ -47,4 +55,16 @@ export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: n
   const size = new THREE.Vector3();
   box.getSize(size);
   return { x: size.x, y: size.y, z: size.z };
+}
+
+/** Preview instances own their parsed resources. Drop them when a model closes. */
+export function disposeMesh(root: THREE.Object3D) {
+  root.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    child.geometry.dispose();
+    for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
+      for (const value of Object.values(material)) if (value instanceof THREE.Texture) value.dispose();
+      material.dispose();
+    }
+  });
 }

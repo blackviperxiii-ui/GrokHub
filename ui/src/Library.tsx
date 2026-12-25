@@ -39,6 +39,7 @@ import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
 import { safeExternalUrl } from "./external";
 import { inShell } from "./transport";
+import { ModelArtifactPreview } from "./features/print-lab/ModelArtifactPreview";
 
 export type LibraryTab =
   | "all"
@@ -97,6 +98,8 @@ export function artifactKindLabel(kind: ChatArtifact["kind"]): string {
       return "Image";
     case "video":
       return "Video";
+    case "model3d":
+      return "3D model";
     case "file":
       return "File";
     case "link":
@@ -663,6 +666,15 @@ function ArtifactsGallery({
                   {artifactKindLabel(item.kind)}
                   {item.chatTitle ? ` · ${item.chatTitle}` : ""}
                 </span>
+                {item.kind === "model3d" && inShell() && open?.item.id === item.id && (
+                  <div className="artifact-model-preview">
+                    <ModelArtifactPreview key={open.attempt} path={item.path} />
+                    <div className="card-media-actions">
+                      <button type="button" className="quiet" onClick={() => void run(() => openChatArtifact(item.path))}>Open original</button>
+                      <button type="button" className="quiet" onClick={() => setOpen(null)}>Close preview</button>
+                    </div>
+                  </div>
+                )}
                 <div className="card-media-actions">
                   {onOpenChat && (
                     <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
@@ -670,7 +682,7 @@ function ArtifactsGallery({
                     </button>
                   )}
                   <button type="button" className="quiet" onClick={() => openArtifact(item)}>
-                    Open
+                    {item.kind === "model3d" && inShell() ? "Preview 3D model" : "Open"}
                   </button>
                   {item.kind !== "link" && typeof revealChatArtifact === "function" && (
                     <button
@@ -737,7 +749,7 @@ function ArtifactsGallery({
           }}
         />
       )}
-      {open && open.item.kind !== "image" && open.item.kind !== "video" && (
+      {open && open.item.kind !== "image" && open.item.kind !== "video" && !(open.item.kind === "model3d" && inShell()) && (
         <ArtifactDialog
           name={open.item.name}
           onOpen={() =>

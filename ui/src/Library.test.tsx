@@ -74,6 +74,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./features/print-lab/ModelArtifactPreview", () => ({ ModelArtifactPreview: ({path}: {path: string}) => <div role="img" aria-label={`3D preview for ${path}`} /> }));
 
 import {
   filterGames,
@@ -1070,6 +1071,25 @@ describe("Library", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("folder is gone");
     expect(screen.getByRole("status")).not.toHaveTextContent("[object Object]");
     expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+  });
+
+  it("opens and closes a 3D artifact inline in the desktop gallery", async () => {
+    const path = "/home/user/.config/NyxAgent/sessions/model-chat/attach/part.stl";
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([{ id:"model-chat:attach:part.stl", kind:"model3d", name:"part.stl", path, chatId:"model-chat", chatTitle:"Design chat", created:1700000000000 }]);
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", {name:"Artifacts"}));
+      await screen.findByRole("button", {name:"Open part.stl"});
+      expect(screen.queryByRole("img",{name:`3D preview for ${path}`})).toBeNull();
+      await userEvent.click(screen.getByRole("button",{name:"Preview 3D model"}));
+      expect(screen.getByRole("img",{name:`3D preview for ${path}`})).toBeVisible();
+      expect(api.openChatArtifact).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button",{name:"Close preview"}));
+      expect(screen.queryByRole("img",{name:`3D preview for ${path}`})).toBeNull();
+    } finally { delete win.__TAURI_INTERNALS__; }
   });
 
   it("saves image and video artifacts to Library and hides the button on file and link rows", async () => {

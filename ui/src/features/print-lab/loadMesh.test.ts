@@ -1,0 +1,38 @@
+import { describe, expect, it, vi } from "vitest";
+import * as THREE from "three";
+import { disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
+
+function bytes(text: string): ArrayBuffer {
+  return new TextEncoder().encode(text).buffer as ArrayBuffer;
+}
+
+describe("3D artifact loader", () => {
+  it("renders an actual ASCII STL and measures its finite bounds", async () => {
+    const model = await loadMesh("stl", bytes("solid triangle\nfacet normal 0 0 1\n outer loop\n vertex 0 0 0\n vertex 2 0 0\n vertex 0 3 0\n endloop\nendfacet\nendsolid triangle\n"), true);
+    expect(model).toBeInstanceOf(THREE.Mesh);
+    expect(meshSizeMm(model)).toEqual({x:2,y:3,z:0});
+    disposeMesh(model);
+  });
+  it("preserves all objects in a multi-part OBJ preview", async () => {
+    const model = await loadMesh("obj", bytes("o first\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no second\nv 10 0 0\nv 11 0 0\nv 10 1 0\nf 4 5 6\n"), true);
+    let meshes = 0;
+    model.traverse((child) => { if (child instanceof THREE.Mesh) meshes++; });
+    expect(meshes).toBe(2);
+    expect(meshSizeMm(model).x).toBe(11);
+    disposeMesh(model);
+  });
+  it("refuses a GLTF external buffer instead of fetching it", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const model = JSON.stringify({
+        asset:{version:"2.0"}, buffers:[{uri:"https://example.invalid/external.bin",byteLength:36}],
+        bufferViews:[{buffer:0,byteLength:36}],
+        accessors:[{bufferView:0,componentType:5126,count:3,type:"VEC3",min:[0,0,0],max:[1,1,1]}],
+        meshes:[{primitives:[{attributes:{POSITION:0}}]}],nodes:[{mesh:0}],scenes:[{nodes:[0]}],scene:0,
+      });
+      await expect(loadMesh("glb", bytes(model), true)).rejects.toThrow(/External model resources/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+});

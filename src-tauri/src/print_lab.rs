@@ -21,6 +21,7 @@ const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
 pub struct FleetCard {
     pub name: String,
     pub link: String,
+    pub lan: bool,
     pub k2_plus: bool,
 }
 
@@ -62,6 +63,8 @@ pub struct TelemetryView {
     pub file: Option<String>,
     pub progress_pct: Option<f32>,
     pub eta_secs: Option<u64>,
+    pub layer: Option<u32>,
+    pub layers: Option<u32>,
     pub nozzle: Option<TempView>,
     pub bed: Option<TempView>,
     pub chamber: Option<TempView>,
@@ -127,6 +130,7 @@ pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
         .map(|(name, target)| FleetCard {
             k2_plus: is_k2_plus(None, &name),
             link: link_label(&target.link),
+            lan: matches!(&target.link, Link::Lan { .. }),
             name,
         })
         .collect();
@@ -169,6 +173,8 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         file,
         progress_pct,
         eta_secs,
+        layer,
+        layers,
         nozzle,
         bed,
         chamber,
@@ -185,6 +191,8 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         file,
         progress_pct,
         eta_secs,
+        layer,
+        layers,
         nozzle: temp_view(nozzle),
         bed: temp_view(bed),
         chamber: temp_view(chamber),
@@ -206,6 +214,8 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         file: None,
         progress_pct: None,
         eta_secs: None,
+        layer: None,
+        layers: None,
         nozzle: None,
         bed: None,
         chamber: None,
@@ -226,6 +236,15 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
         return Err("That printer isn't in the saved fleet.".into());
     };
     let k2_plus = is_k2_plus(None, &found);
+    // This endpoint may be polled with nobody here. Opening USB can restart
+    // a board mid-print; leave the explicit Connect approval to print3d.
+    if matches!(&target.link, Link::Usb { .. }) {
+        return Ok(unreachable(
+            &found,
+            k2_plus,
+            "USB telemetry needs an explicit connection in Chat.".into(),
+        ));
+    }
     match nyx_core::creality::snapshot(&target) {
         Ok(snap) => Ok(telemetry_from_snapshot(&found, snap)),
         Err(error) => Ok(unreachable(&found, k2_plus, error)),
@@ -236,7 +255,7 @@ fn models_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(MODELS_DIR)
 }
 
-fn format_of(path: &Path) -> Option<&'static str> {
+pub(crate) fn format_of(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     MODEL_EXTS.iter().copied().find(|allowed| *allowed == ext)
 }
@@ -324,6 +343,31 @@ fn cube_stl() -> Vec<u8> {
     out
 }
 
+/// Read a regular model with a hard cap even if it grows during the read.
+pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() || meta.len() > PREVIEW_MAX_BYTES {
+        return Err("That model is not a regular file under 32 MiB.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
+    if !file
+        .metadata()
+        .map_err(|_| "Couldn't read the model.")?
+        .is_file()
+    {
+        return Err("That model is not a regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Couldn't read the model.")?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is too large to preview.".into());
+    }
+    Ok(bytes)
+}
+
 pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAsset, String> {
     let (file_name, format, bytes) = match name.map(str::trim).filter(|n| !n.is_empty()) {
         None => ("cube.stl".to_string(), "stl".to_string(), cube_stl()),
@@ -332,11 +376,7 @@ pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAss
             let format = format_of(&path)
                 .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ and GLB files.".to_string())?
                 .to_string();
-            let meta = std::fs::metadata(&path).map_err(|_| format!("Couldn't read {name}."))?;
-            if meta.len() > PREVIEW_MAX_BYTES {
-                return Err("That model is too large to preview.".into());
-            }
-            let bytes = std::fs::read(&path).map_err(|_| format!("Couldn't read {name}."))?;
+            let bytes = read_model_bytes(&path)?;
             (name.to_string(), format, bytes)
         }
     };
@@ -447,6 +487,68 @@ mod tests {
         assert_eq!(view.printers[0].name, "K2 Plus");
         assert_eq!(view.printers[0].link, "192.168.1.40");
         assert!(view.printers[0].k2_plus);
+        assert!(view.printers[0].lan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_supplies_active_print_layer_eta_and_temperatures() {
+        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, Temp};
+        let snapshot = Snapshot {
+            fingerprint: Fingerprint {
+                bucket: Bucket::CrealityOs,
+                creality_ws: true,
+                mac: None,
+                model: Some("K2 Plus".into()),
+            },
+            telemetry: Telemetry {
+                state: JobState::Printing,
+                file: Some("fixture.gcode".into()),
+                progress_pct: Some(33.0),
+                eta_secs: Some(123),
+                layer: Some(3),
+                layers: Some(9),
+                nozzle: Some(Temp {
+                    now: 211.,
+                    target: 215.,
+                }),
+                bed: Some(Temp {
+                    now: 59.,
+                    target: 60.,
+                }),
+                chamber: None,
+                limits: Limits::default(),
+                light: None,
+                message: None,
+                thumbnail: None,
+                nozzle_material_status: None,
+            },
+            cfs: None,
+        };
+        let view = telemetry_from_snapshot("K2", snapshot);
+        assert_eq!(view.state.as_deref(), Some("printing"));
+        assert_eq!((view.layer, view.layers), (Some(3), Some(9)));
+        assert_eq!(view.eta_secs, Some(123));
+        assert_eq!(view.nozzle.unwrap().target, 215.0);
+        assert!(view.reachable);
+    }
+
+    #[test]
+    fn background_telemetry_never_opens_a_saved_usb_printer() {
+        let dir = temp_dir("usb");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "USB printer".into(),
+            link: Link::Usb {
+                path: dir.join("absent-port"),
+            },
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+        assert!(!fleet_view(&dir).unwrap().printers[0].lan);
+        let view = telemetry_view(&dir, "USB printer").unwrap();
+        assert!(!view.reachable);
+        assert!(view.error.unwrap().contains("explicit connection"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

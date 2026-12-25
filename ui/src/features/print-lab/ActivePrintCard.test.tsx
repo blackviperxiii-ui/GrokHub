@@ -1,0 +1,60 @@
+import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RailProvider } from "../rail/RailContext";
+import { layoutRail } from "../rail/railLayout";
+import { ActivePrintCard, printActionRequest, useActivePrints } from "./ActivePrintCard";
+import * as api from "./api";
+import type { TelemetryView } from "./api";
+
+vi.mock("./api", () => ({ printLabFleet: vi.fn(), printLabTelemetry: vi.fn() }));
+const job: TelemetryView = {
+  name: "K2 Plus", reachable: true, error: null, model: "K2 Plus", bucket: "Moonraker", state: "printing",
+  file: "fixture.gcode", progressPct: 42, etaSecs: 125, layer: 4, layers: 10,
+  nozzle: { now: 210, target: 215 }, bed: { now: 59, target: 60 }, chamber: null,
+  thumbnail: null, slots: [], k2Plus: true, calibrationDefault: true,
+};
+describe("Active Print rail", () => {
+  beforeEach(() => vi.resetAllMocks());
+  it("renders only active reachable jobs and preserves the request boundary", async () => {
+    const user = userEvent.setup();
+    const onRequest = vi.fn();
+    const view = render(<RailProvider bounds={{ width: 320, height: 480 }}>
+      <ActivePrintCard prints={[job, {...job, name: "Offline", reachable: false}]} onRequest={onRequest} />
+    </RailProvider>);
+    expect(screen.getByRole("region", {name: "Active Print"})).toHaveAttribute("data-rail-card", "active-print");
+    expect(screen.getByText(/42% · Layer 4\/10 · 3m left/)).toBeVisible();
+    expect(screen.getByText(/Nozzle 210\/215 °C/)).toBeVisible();
+    expect(screen.queryByText(/Offline/)).toBeNull();
+    await user.click(screen.getByRole("button", {name: "Pause"}));
+    await user.click(screen.getByRole("button", {name: "Cancel"}));
+    expect(onRequest.mock.calls).toEqual([["pause",job],["cancel",job]]);
+    expect(printActionRequest("cancel",job)).toContain('exact file still match');
+    expect(printActionRequest("pause",job)).toContain('"fixture.gcode"');
+    view.rerender(<RailProvider bounds={{width: 320,height: 480}}><ActivePrintCard prints={[{...job,state:"finished"}]} onRequest={onRequest}/></RailProvider>);
+    expect(screen.queryByRole("region",{name:"Active Print"})).toBeNull();
+  });
+  it("uses core priority ahead of filler but never displaces critical", () => {
+    const cards = [
+      {id:"critical", priority:10, value:"critical" as const, hasContent:true,minHeight:50,maxHeight:50},
+      {id:"active-print", priority:1,value:"core" as const,hasContent:true,minHeight:164,maxHeight:184},
+      {id:"filler", priority:0,value:"filler" as const,hasContent:true,minHeight:65,maxHeight:65},
+    ];
+    const result = layoutRail(cards,{width:320,height:240});
+    expect(result.critical.visible).toBe(true);
+    expect(result["active-print"].visible).toBe(true);
+    expect(result.filler.visible).toBe(false);
+  });
+  it("polls only saved LAN printers and removes stale data immediately when hidden", async () => {
+    vi.mocked(api.printLabFleet).mockResolvedValue({printers:[
+      {name:"K2 Plus",link:"127.0.0.1",lan:true,k2Plus:true},
+      {name:"USB",link:"COM3",lan:false,k2Plus:false}
+    ]});
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(job);
+    const hook = renderHook(({enabled}) => useActivePrints(enabled),{initialProps:{enabled:true}});
+    await waitFor(() => expect(hook.result.current).toEqual([job]));
+    expect(api.printLabTelemetry).toHaveBeenCalledExactlyOnceWith("K2 Plus");
+    hook.rerender({enabled:false});
+    expect(hook.result.current).toEqual([]);
+  });
+});
