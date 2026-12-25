@@ -1,0 +1,1 @@
+- Fix Command palette `Enter` handling so pressing `Enter` on the `Close` button closes the palette (including with zero matching rows), ignore `Enter` during IME composition, and clamp the active index to `>= 0`.
