@@ -17,8 +17,11 @@ pub mod paint;
 pub mod painted;
 pub mod profiles;
 pub mod slicer;
+pub mod split;
 pub mod threemf;
 
+#[cfg(test)]
+mod split_tests;
 #[cfg(test)]
 mod tests;
 
@@ -28,8 +31,12 @@ pub use mesh_worker::{
 };
 pub use profiles::{CrealityProfiles, ResolvedProfiles};
 pub use slicer::{
-    build_cli_args, slice_headless, SliceError, SliceRequest, SliceResult, ORCA_SLICER,
-    ORCA_VERSION,
+    build_cli_args, export_stls, export_stls_args, slice_headless, SliceError, SliceRequest,
+    SliceResult, ORCA_SLICER, ORCA_VERSION,
+};
+pub use split::{
+    split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,
+    SplitPart, SplitRoute, FALLBACK_ORDER, K2_PLUS_BUILD_MM, PLA_DOWEL_CLEARANCE_MM,
 };
 pub use threemf::{
     read_3mf, read_3mf_bytes, read_stl, stl_to_3mf, write_3mf, BoundsMm, MeshData, ThreeMfInfo,

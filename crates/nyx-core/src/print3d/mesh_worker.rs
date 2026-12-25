@@ -517,6 +517,32 @@ impl MeshWorkerClient {
         serde_json::from_value(val).map_err(|e| WorkerError::Protocol(e.to_string()))
     }
 
+    pub fn split_to_fit(
+        &mut self,
+        input_path: &Path,
+        output_dir: &Path,
+        build_volume_mm: [f64; 3],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, WorkerError> {
+        self.call(
+            "split_to_fit",
+            json!({
+                "input_path": input_path,
+                "output_dir": output_dir,
+                "build_volume_mm": build_volume_mm,
+                "add_dowels": true,
+                "dowel_diameter_mm": 4.0,
+                "dowel_depth_mm": 6.0,
+                "dowel_clearance_mm": 0.2,
+                "dowel_count": 2,
+                "format": "stl",
+            }),
+            timeout,
+            cancelled,
+        )
+    }
+
     pub fn check(
         &mut self,
         path: &Path,

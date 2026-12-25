@@ -9,6 +9,7 @@ import traceback
 from typing import Any
 
 from .ops import check_mesh, inspect_mesh, plane_split_mesh, repair_mesh
+from .split_fit import K2_PLUS_VOLUME_MM, split_to_fit
 
 
 def _send(obj: dict[str, Any]) -> None:
@@ -62,6 +63,22 @@ def _dispatch(method: str, params: dict[str, Any]) -> tuple[Any, bool]:
                 dowel_count=int(params.get("dowel_count", 2)),
                 file_format=str(params.get("format", "stl")),
                 build_volume_mm=_tuple3(params.get("build_volume_mm"), (250.0, 250.0, 250.0)),
+                overhang_deg=float(params.get("overhang_deg", 45.0)),
+            ),
+            False,
+        )
+    if method == "split_to_fit":
+        return (
+            split_to_fit(
+                params["input_path"],
+                params["output_dir"],
+                build_volume_mm=_tuple3(params.get("build_volume_mm"), K2_PLUS_VOLUME_MM),
+                add_dowels=bool(params.get("add_dowels", True)),
+                dowel_diameter_mm=float(params.get("dowel_diameter_mm", 4.0)),
+                dowel_depth_mm=float(params.get("dowel_depth_mm", 6.0)),
+                dowel_clearance_mm=float(params.get("dowel_clearance_mm", 0.2)),
+                dowel_count=int(params.get("dowel_count", 2)),
+                file_format=str(params.get("format", "stl")),
                 overhang_deg=float(params.get("overhang_deg", 45.0)),
             ),
             False,

@@ -309,6 +309,76 @@ fn linux_launch_binary(binary: &Path) -> (PathBuf, bool) {
     )
 }
 
+/// Build `--export-stls` args. OrcaSlicer CLI has no plane-cut action.
+pub fn export_stls_args(input: &Path, output_dir: &Path) -> Result<Vec<OsString>, SliceError> {
+    if input.as_os_str().is_empty() {
+        return Err(SliceError::InvalidRequest("input path is empty".into()));
+    }
+    if output_dir.as_os_str().is_empty() {
+        return Err(SliceError::InvalidRequest("output dir is empty".into()));
+    }
+    Ok(vec![
+        OsString::from("--export-stls"),
+        output_dir.as_os_str().to_os_string(),
+        OsString::from("--"),
+        input.as_os_str().to_os_string(),
+    ])
+}
+
+/// Export each object in a multi-object model as its own STL, out of process.
+pub fn export_stls(
+    binary: &Path,
+    input: &Path,
+    output_dir: &Path,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<PathBuf>, SliceError> {
+    fs::create_dir_all(output_dir)
+        .map_err(|e| SliceError::InvalidRequest(format!("create outputdir: {e}")))?;
+    let args = export_stls_args(input, output_dir)?;
+    #[cfg(target_os = "linux")]
+    let (launch, extract_and_run) = linux_launch_binary(binary);
+    #[cfg(not(target_os = "linux"))]
+    let (launch, extract_and_run) = (binary.to_path_buf(), false);
+    let mut cmd = command(&launch);
+    cmd.args(&args);
+    if extract_and_run {
+        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+    let captured = match capture_cancellable(&mut cmd, timeout, STDOUT_CAP, cancelled) {
+        CaptureOutcome::Completed(c) => c,
+        CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
+        CaptureOutcome::TimedOut => return Err(SliceError::TimedOut),
+        CaptureOutcome::SpawnFailed(msg) => return Err(SliceError::SpawnFailed(msg)),
+    };
+    if !captured.success {
+        return Err(SliceError::Failed {
+            detail: captured.stderr,
+        });
+    }
+    let mut parts = Vec::new();
+    let entries = fs::read_dir(output_dir)
+        .map_err(|e| SliceError::InvalidOutput(format!("read export dir: {e}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| SliceError::InvalidOutput(e.to_string()))?;
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
+        {
+            parts.push(path);
+        }
+    }
+    parts.sort();
+    if parts.len() < 2 {
+        return Err(SliceError::InvalidOutput(
+            "OrcaSlicer export produced fewer than two STL parts".into(),
+        ));
+    }
+    Ok(parts)
+}
+
 /// Run OrcaSlicer CLI strictly out-of-process with cooperative cancellation.
 pub fn slice_headless(
     binary: &Path,
