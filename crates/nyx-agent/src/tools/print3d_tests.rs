@@ -36,7 +36,7 @@ struct Bed {
 
 impl Bed {
     /// `material` is what `cube.gcode` needs and what CFS slot 1 holds.
-    /// `answers` false makes the printer hang up on a start.
+    /// `answers` false makes the printer hang up on a start or pause.
     fn new(tag: &str, material: &str, answers: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("print3d-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -105,7 +105,7 @@ impl Bed {
                             let set = &ask["params"];
                             sets.lock().unwrap().push(set.clone());
                             let starts = set.get("multiColorPrint").is_some();
-                            if starts && !answers {
+                            if !answers && (starts || set.get("pause").is_some()) {
                                 return;
                             }
                             if starts {
@@ -726,4 +726,82 @@ fn taps_are_made_only_here() {
     makers.sort();
     // The other two are tests: this file, and the core's.
     assert_eq!(makers, ["print3d.rs", "print3d_tests.rs", "tests.rs"]);
+}
+
+/// Each operation is otherwise valid for the reported state. A decline,
+/// cancel, fabricated "yes", or the button for another operation is not an
+/// approval: prove this at the actual dispatch boundary and on the wire.
+#[test]
+fn every_control_needs_its_own_exact_approval() {
+    let bed = Bed::new("control-exact", "PLA", true);
+    for (state, args, button) in [
+        (1, json!({"action": "pause"}), "Pause print"),
+        (5, json!({"action": "resume"}), "Resume print"),
+        (1, json!({"action": "cancel"}), "Stop print"),
+        (
+            0,
+            json!({"action": "temps", "nozzle": 180}),
+            "Set temperature",
+        ),
+        (0, json!({"action": "home"}), "Home it"),
+        (0, json!({"action": "jog", "x": 5}), "Move it"),
+        (0, json!({"action": "gcode", "gcode": "G28"}), "Send G-code"),
+    ] {
+        bed.state
+            .lock()
+            .unwrap()
+            .insert("state".into(), json!(state));
+        for says in [
+            ElicitAnswer::Decline,
+            ElicitAnswer::Cancel,
+            ElicitAnswer::Accept(json!({"answer": "yes"})),
+            ElicitAnswer::Accept(json!({"answer": "Start print"})),
+            ElicitAnswer::Accept(json!({"answer": "Not now"})),
+            ElicitAnswer::Accept(json!({"token": button})),
+        ] {
+            let person = Person::new(Some(says.clone()));
+            let out = bed.call(&person, CONTROL, args.clone());
+            assert!(
+                out.failed && out.text.contains("nothing was sent"),
+                "{args}: {says:?}: {}",
+                out.text
+            );
+            assert_eq!(out.error_kind, None);
+            let cards = person.cards.borrow();
+            assert_eq!(cards.len(), 1, "{args}");
+            assert_eq!(
+                cards[0]
+                    .options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect::<Vec<_>>(),
+                [button, "Not now"]
+            );
+            assert!(bed.told().is_empty(), "{args}: {:?}", bed.told());
+        }
+    }
+}
+
+#[test]
+fn an_unconfirmed_control_is_not_replayed_without_a_new_tap() {
+    let bed = Bed::new("control-no-answer", "PLA", false);
+    bed.state.lock().unwrap().insert("state".into(), json!(1));
+    let approved = Person::presses("Pause print");
+    let out = bed.call(&approved, CONTROL, json!({"action": "pause"}));
+    assert!(out.text.contains("don't send it again"), "{}", out.text);
+    assert_eq!(out.error_kind, None);
+    assert_eq!(approved.asked().len(), 1);
+    assert_eq!(bed.told(), ["pause"]);
+
+    // An automated retry, or a new call with no approval, cannot send the
+    // potentially completed command again.
+    for person in [Person::new(None), Person::new(Some(ElicitAnswer::Decline))] {
+        let again = bed.call(&person, CONTROL, json!({"action": "pause"}));
+        assert!(
+            again.failed && again.text.contains("nothing was sent"),
+            "{}",
+            again.text
+        );
+        assert_eq!(bed.told(), ["pause"]);
+    }
 }

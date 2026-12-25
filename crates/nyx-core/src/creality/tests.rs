@@ -1297,10 +1297,15 @@ fn a_serial_port_opens_and_answers_like_a_printer() {
         .map(|c| *c as u8 as char)
         .collect::<String>();
     let mut out = master.try_clone().unwrap();
+    let reprobes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&reprobes);
     std::thread::spawn(move || {
         for line in BufReader::new(master).lines().map_while(Result::ok) {
             let reply = match line.as_str() {
-                "M115" => V3_SE,
+                "M115" => {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    V3_SE
+                }
                 "M105" => "ok T:20.0 /0.0 B:20.0 /0.0\n",
                 "M27" => "Not SD printing\nok\n",
                 _ => "ok\n",
@@ -1317,6 +1322,237 @@ fn a_serial_port_opens_and_answers_like_a_printer() {
     let snap = snapshot(&target).unwrap();
     assert_eq!(snap.fingerprint.bucket, Bucket::Marlin);
     assert_eq!(snap.telemetry.state, JobState::Idle);
+    let first = reprobes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(first >= 1);
+    assert_eq!(probe(&target).unwrap(), snap.fingerprint);
+    let second = reprobes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(second > first, "reconnect did not re-read Marlin firmware");
     let permit = ActionPermit::new(target, snap, Action::Home(Axes::Xy), tapped()).unwrap();
     assert_eq!(act(permit, PACE, &GO), Ok(Sent { confirmed: true }));
+    assert!(reprobes.load(std::sync::atomic::Ordering::SeqCst) > second);
+}
+
+/// A saved endpoint can change protocols without changing its address. A
+/// newly recognized Halot must outrank OctoPrint; while it is disconnected,
+/// OctoPrint must still be recognized and must not inherit Halot's state.
+#[test]
+fn reconnect_between_resin_and_octoprint_reprobes_status_and_refuses_stale_tap() {
+    let mut fake = Fake::new();
+    let state = std::sync::Arc::clone(&fake.state);
+    *state.lock().unwrap() = Map::from_iter([
+        ("printStatus".into(), json!("PRINT_PROCESSING")),
+        ("filename".into(), json!("cube.cxdlp")),
+        ("curSliceLayer".into(), json!(12)),
+        ("sliceLayerCount".into(), json!(120)),
+        ("printRemainTime".into(), json!(360)),
+    ]);
+    fake.ports.halot = fake.halot();
+    fake.ports.octoprint = fake.http(|line, _| match line {
+        "GET /api/version" => Some((200, json!({"text": "OctoPrint 1.11.0"}))),
+        "GET /api/printer?exclude=sd" => Some((
+            200,
+            json!({
+                "state": {"flags": {"printing": true}},
+                "temperature": {"tool0": {"actual": 210, "target": 210}}
+            }),
+        )),
+        "GET /api/job" => Some((
+            200,
+            json!({
+                "job": {"file": {"name": "cube.gcode"}},
+                "progress": {"completion": 25.0, "printTimeLeft": 720}
+            }),
+        )),
+        _ => Some((200, json!({}))),
+    });
+    let target = fake.target();
+    let before = snapshot(&target).unwrap();
+    assert_eq!(before.fingerprint.bucket, Bucket::Halot);
+    assert_eq!(before.telemetry.file.as_deref(), Some("cube.cxdlp"));
+    assert_eq!(before.telemetry.progress_pct, Some(10.0));
+    assert_eq!(before.telemetry.eta_secs, Some(360));
+    assert!(before.cfs.is_none());
+
+    state.lock().unwrap().clear();
+    let after = snapshot(&target).unwrap();
+    assert_eq!(after.fingerprint.bucket, Bucket::OctoPrint);
+    assert_eq!(after.telemetry.file.as_deref(), Some("cube.gcode"));
+    assert_eq!(after.telemetry.progress_pct, Some(25.0));
+    assert_eq!(after.telemetry.eta_secs, Some(720));
+    let permit = ActionPermit::new(target, before, Action::Pause, tapped()).unwrap();
+    assert!(matches!(
+        act(permit, PACE, &GO),
+        Err(ControlError::Refused(_))
+    ));
+    assert!(fake.heard().is_empty(), "{:?}", fake.heard());
+}
+
+/// Firmware uses numeric strings as well as JSON numbers. An undocumented
+/// box_type label must never take precedence over the actual wire type or
+/// make an unknown box eligible to feed a print.
+#[test]
+fn stock_quirks_preserve_remaining_time_and_fail_closed_on_unknown_box_type() {
+    let mut fake = Fake::new();
+    let mut state = idle();
+    for (key, value) in [
+        ("state", json!("1")),
+        ("printProgress", json!("100")),
+        ("printLeftTime", json!("45")),
+        ("printFileName", json!("/prints/cube.gcode")),
+        ("humbnail", json!("/thumb/cube.png")),
+        ("nozzleMaterailStatus", json!("0")),
+        (
+            "boxsInfo",
+            json!({"materialBoxs": [
+                {"id": "0", "type": "1", "materials": [slot(0, "PLA", "#ff0000", 50, 0)]},
+                {"id": "1", "type": "0", "box_type": 1, "materials": [slot(0, "PLA", "#ff0000", 50, 0)]},
+                {"id": "2", "type": "2", "materials": [slot(0, "PLA", "#ff0000", 50, 0)]},
+                {"id": "3", "box_type": 0, "materials": [slot(0, "PLA", "#ff0000", 50, 0)]},
+                {"id": "4", "type": 7, "materials": [slot(0, "PLA", "#ff0000", 50, 0)]}
+            ]}),
+        ),
+    ] {
+        state.insert(key.into(), value);
+    }
+    *fake.state.lock().unwrap() = state;
+    fake.ports.stock = fake.stock(|_, _| true);
+    let current = snapshot(&fake.target()).unwrap();
+    assert_eq!(current.telemetry.state, JobState::Printing);
+    assert_eq!(current.telemetry.eta_secs, Some(45));
+    assert_eq!(
+        current.telemetry.thumbnail.as_deref(),
+        Some("/thumb/cube.png")
+    );
+    assert_eq!(current.telemetry.nozzle_material_status, Some(0));
+    let cfs = current.cfs.unwrap();
+    assert_eq!(
+        cfs.boxes.iter().map(|b| b.kind).collect::<Vec<_>>(),
+        [
+            BoxKind::SpoolHolder,
+            BoxKind::Cfs,
+            BoxKind::Cfs,
+            BoxKind::Unknown,
+            BoxKind::Unknown
+        ]
+    );
+    assert_eq!(
+        cfs.feed_slots().map(|s| s.at.box_id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(cfs.spool_holder().unwrap().at.box_id, 0);
+
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.insert("printLeftTime".into(), json!("0"));
+        state.insert("humbnail".into(), json!(""));
+        state.remove("nozzleMaterailStatus");
+    }
+    let complete = snapshot(&fake.target()).unwrap();
+    assert_eq!(complete.telemetry.state, JobState::Complete);
+    assert_eq!(complete.telemetry.eta_secs, None);
+    assert_eq!(complete.telemetry.thumbnail, None);
+    assert_eq!(complete.telemetry.nozzle_material_status, None);
+    assert_eq!(fake.count("set "), 0);
+}
+
+#[test]
+fn a_wrong_slot_with_an_unconfirmed_pause_never_retries_or_cancels() {
+    let fake = k2("PLA", |set, state| {
+        if set.get("pause").is_some() {
+            return false; // accepted by the socket, no confirmation
+        }
+        prints(set, state)
+    });
+    let checks = receipt(&fake, ask());
+    let (target, seen) = (checks.printer().0.clone(), checks.printer().1.clone());
+    let plan = checks.slot_plan().unwrap();
+    start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap();
+
+    // Start at layer zero and then change to a wrong material on layer one.
+    fake.state.lock().unwrap().insert("layer".into(), json!(0));
+    let until = Instant::now() + Duration::from_secs(10);
+    let iterations = std::cell::Cell::new(0);
+    let end = watch_slots(&target, &seen, &plan, PACE, &|| {
+        // The next loop begins only after the layer-zero snapshot was read.
+        if iterations.get() == 1 {
+            let mut state = fake.state.lock().unwrap();
+            state.insert("layer".into(), json!(1));
+            state["boxsInfo"]["materialBoxs"][1]["materials"][1]["selected"] = json!(1);
+        }
+        iterations.set(iterations.get() + 1);
+        Instant::now() >= until
+    });
+    assert_eq!(
+        end,
+        SlotWatch::Wrong {
+            at: SlotRef {
+                box_id: 1,
+                slot_id: 1
+            },
+            paused: false,
+        }
+    );
+    assert_eq!(fake.count(r#"set {"pause":1}"#), 1);
+    assert_eq!(fake.count("stop"), 0);
+}
+
+#[test]
+fn a_lost_color_match_is_not_retried_and_never_starts_the_print() {
+    let fake = k2("PLA", |set, _| set.get("colorMatch").is_none());
+    let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
+    assert!(matches!(
+        start(permit, PACE, &GO),
+        Err(ControlError::Refused(_))
+    ));
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn two_materials_are_matched_together_before_one_start() {
+    let mut fake = k2("PLA", prints);
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        "GET /server/files/roots" => Some((
+            200,
+            json!({"result": [
+                {"name": "gcodes", "path": "/mnt/UDISK/printer_data/gcodes"}
+            ]}),
+        )),
+        "GET /server/files/metadata?filename=cube.gcode" => Some((
+            200,
+            json!({
+                "result": {
+                    "size": 1000, "filament_type": "PLA;PETG",
+                    "referenced_tools": [0, 1], "filament_weights": [40.0, 60.0],
+                    "filament_colors": ["#FF0000", "#00FF00"], "first_layer_extr_temp": 220.0
+                }
+            }),
+        )),
+        _ => None,
+    });
+    let checks = receipt(&fake, ask());
+    let slots = checks.slot_plan().unwrap().slots;
+    assert_eq!(
+        slots.iter().map(|s| s.at.slot_id).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(
+        start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO),
+        Ok(Sent { confirmed: true })
+    );
+    let sets: Vec<Value> = fake
+        .heard()
+        .iter()
+        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
+        .collect();
+    assert_eq!(sets.len(), 2);
+    let mapping = sets[0]["colorMatch"]["list"].as_array().unwrap();
+    assert_eq!(mapping.len(), 2);
+    assert_eq!(mapping[0]["id"], "T1A");
+    assert_eq!(mapping[0]["materialId"], 0);
+    assert_eq!(mapping[1]["id"], "T1B");
+    assert_eq!(mapping[1]["materialId"], 1);
+    assert_eq!(sets[1]["multiColorPrint"]["enableSelfTest"], 1);
+    assert!(fake.when("multiColorPrint") >= fake.when("colorMatch") + Duration::from_millis(1450));
 }
