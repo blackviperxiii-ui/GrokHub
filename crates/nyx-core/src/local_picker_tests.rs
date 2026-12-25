@@ -1181,3 +1181,32 @@ fn cascade_coding_row_requires_compatible_engine_and_memory() {
         assert!(!item.preselected);
     }
 }
+
+#[test]
+fn cad_models_check_projector_space_and_never_preselect() {
+    let m = crate::local_setup::model_by_id("qwen3.6-35b-a3b-cad-ud-iq3_s").unwrap();
+    let proj = crate::local_setup::model_by_id(m.projector.unwrap()).unwrap();
+    let p = Profile {
+        llama_build: Some(13_695),
+        free_disk_mb: disk_needed_mb(m) + crate::local_setup::total_download_mb(proj) - 1,
+        ..gpu(&[16_384], 32_768)
+    };
+    let (bucket, reason) = rate(&p, m, None);
+    assert_eq!(bucket, H);
+    assert!(reason.contains("free disk"));
+    let p = Profile {
+        free_disk_mb: p.free_disk_mb + 1,
+        ..p
+    };
+    assert_ne!(rate(&p, m, None).0, H);
+    let older = Profile {
+        llama_build: Some(13_694),
+        ..p.clone()
+    };
+    assert_eq!(rate(&older, m, None).0, H);
+    let picks = score(&p, local_models(), &BenchCache::new());
+    assert!(picks
+        .iter()
+        .filter(|x| crate::local_setup::use_case(x.model.id) == crate::local_setup::UseCase::Cad3d)
+        .all(|x| !x.preselected));
+}

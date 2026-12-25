@@ -785,7 +785,7 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
     assert!(!old_engine.supports(DraftKind::Mtp));
 }
 
-/// Every curated Chat-tab model (12 chat + 1 big): its draft model, or why not.
+/// Every curated Chat-tab model (12 standard + 5 optional): its draft model, or why not.
 const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
     (
         "qwen4-35b-a3b-uncensored-q4_k_m",
@@ -796,6 +796,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
         "nemotron-cascade3",
         Err("no draft model shares its vocabulary"),
+    ),
+    (
+        "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
     ),
     (
         "hermes-4.3-36b-heretic-i1-iq4_xs",
@@ -823,6 +828,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
+        "qwen3.6-35b-a3b-cad-ud-iq3_s",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "nous-hermes4-14b-abliterated-q4_k_m",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
@@ -833,9 +843,19 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
+        "qwen3.5-9b-cad-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "mistral-ministral3-8b-reasoning-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
+    ),
+    (
+        "qwen3-vl-8b-instruct-cad-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
     ),
     (
         "gemma-4-e4b-it-abliterated-q4_k",
@@ -858,7 +878,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 13);
+    assert_eq!(chat.len(), 17);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {
@@ -876,7 +896,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
                     m.id
                 );
             }
-            (m.id, m.vocab.unwrap(), best)
+            (m.id, m.vocab.unwrap_or(""), best)
         })
         .collect();
     assert_eq!(seen, AUDIT);

@@ -39,11 +39,11 @@
 # uncensored rows stay for refusal routing.
 #
 # `use_case` is the job a row is for, shown in Download models:
-# general-chat, coding, reasoning, vision, image-gen, video-gen, or voice.
+# general-chat, coding, reasoning, vision, image-gen, video-gen, voice, or cad-3d.
 # A video row stays kind = "image" so it downloads beside the picture
 # models; the job tag keeps it off the picture picker.
 
-# `kind` says what a row is for: chat (the default), big (offloaded MoE chat models
+# `kind` says what a row is for: chat (the default), big (optional nonstandard chat models
 # outside the 12-row standard cap), drafter, vision-projector, image, image-guard,
 # speech-to-text, text-to-speech, embed, rerank, ocr or guard. Only chat rows
 # count toward the 12 standard models (`local_setup::STANDARD_MODEL_CAP`). A
@@ -80,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 22
+version = 23
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -174,6 +174,42 @@ uncensored = false
 # and the lineup never preselect or download them. Once a row is downloaded it
 # joins the Auto pool like any other installed model; downloading the
 # unrestricted row is the only opt-in it needs.
+
+[[model]]
+# Optional CAD assistant; vision requires its separately pinned projector.
+# Weight size is exact; KV/compute and speeds are conservative planning estimates.
+# The live tuner computes placement from GGUF/device data, not fixed CPU-MoE flags.
+id = "qwen3.6-35b-a3b-cad-ud-q4_k_m"
+name = "Qwen3.6 35B-A3B CAD (UD-Q4_K_M)"
+repo = "unsloth/Qwen3.6-35B-A3B-GGUF"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+sha256 = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+download_mb = 21110
+quant = "UD-Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "cad-3d"
+optional = true
+badges = ["tools", "moe"]
+tier = "T4"
+route = "local:small"
+ctx_default = 8192
+params_b = 35
+active_b = 3
+ctx_max = 262144
+run_mb = 22646 # 21110 MiB weights + estimated 1536 MiB KV/state/compute
+mem_mb = 23633 # CAD image workflow, including projector
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = { gpu = 24145, unified = 24657, cpu = 24657 }
+tok_s = { gpu = 18, unified = 16, cpu = 5 }
+projector = "qwen3.6-35b-a3b-cad-ud-q4_k_m-mmproj"
+added_after = 23
+why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
 
 [[model]]
 id = "hermes-4.3-36b-heretic-i1-iq4_xs"
@@ -396,6 +432,42 @@ tool_reliability = 88
 why = "Official local code model for mid edits offline."
 
 [[model]]
+# Optional CAD assistant; vision requires its separately pinned projector.
+# Weight size is exact; KV/compute and speeds are conservative planning estimates.
+# The live tuner computes placement from GGUF/device data, not fixed CPU-MoE flags.
+id = "qwen3.6-35b-a3b-cad-ud-iq3_s"
+name = "Qwen3.6 35B-A3B CAD (UD-IQ3_S)"
+repo = "unsloth/Qwen3.6-35B-A3B-GGUF"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3.6-35B-A3B-UD-IQ3_S.gguf"
+sha256 = "66a3ca888ce13482b40c333db2432c0ebde3a7b13754fc29f0c6f5e89703ec66"
+download_mb = 13044
+quant = "UD-IQ3_S"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "cad-3d"
+optional = true
+badges = ["tools", "moe"]
+tier = "T3"
+route = "local:small"
+ctx_default = 8192
+params_b = 35
+active_b = 3
+ctx_max = 262144
+run_mb = 14580 # 13044 MiB weights + estimated 1536 MiB KV/state/compute
+mem_mb = 15567 # CAD image workflow, including projector
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = { gpu = 16079, unified = 16591, cpu = 16591 }
+tok_s = { gpu = 30, unified = 20, cpu = 6 }
+projector = "qwen3.6-35b-a3b-cad-ud-iq3_s-mmproj"
+added_after = 23
+why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
+
+[[model]]
 id = "nous-hermes4-14b-abliterated-q4_k_m"
 name = "NousResearch Hermes 4 14B (abliterated)"
 vocab = "qwen3"
@@ -477,6 +549,42 @@ tool_reliability = 82
 why = "Official smaller local reasoner when E2B is not enough."
 
 [[model]]
+# Optional CAD assistant; vision requires its separately pinned projector.
+# Weight size is exact; KV/compute and speeds are conservative planning estimates.
+# The live tuner computes placement from GGUF/device data, not fixed CPU-MoE flags.
+id = "qwen3.5-9b-cad-q4_k_m"
+name = "Qwen3.5 9B CAD (Q4_K_M)"
+repo = "unsloth/Qwen3.5-9B-GGUF"
+revision = "3885219b6810b007914f3a7950a8d1b469d598a5"
+uploader = "unsloth"
+evidence = "none"
+file = "Qwen3.5-9B-Q4_K_M.gguf"
+sha256 = "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+download_mb = 5418
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "cad-3d"
+optional = true
+badges = ["tools"]
+tier = "T2"
+route = "local:small"
+ctx_default = 8192
+params_b = 9
+active_b = 9
+ctx_max = 262144
+run_mb = 6954 # 5418 MiB weights + estimated 1536 MiB KV/state/compute
+mem_mb = 7962 # CAD image workflow, including projector
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = { gpu = 8474, unified = 8986, cpu = 8986 }
+tok_s = { gpu = 25, unified = 16, cpu = 4 }
+projector = "qwen3.5-9b-cad-q4_k_m-mmproj"
+added_after = 23
+why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
+
+[[model]]
 # Official Mistral GGUF of Ministral 3 8B Reasoning 2512, with its vision
 # projector. Publisher stock, not heretic, so refusal routing skips it.
 id = "mistral-ministral3-8b-reasoning-q4_k_m"
@@ -518,6 +626,42 @@ speed_tier = "fast"
 cost_efficiency = 74
 tool_reliability = 80
 why = "Official lightweight local reasoner with vision for 8 GB machines."
+
+[[model]]
+# Optional CAD assistant; vision requires its separately pinned projector.
+# Weight size is exact; KV/compute and speeds are conservative planning estimates.
+# The live tuner computes placement from GGUF/device data, not fixed CPU-MoE flags.
+id = "qwen3-vl-8b-instruct-cad-q4_k_m"
+name = "Qwen3-VL 8B CAD (Q4_K_M)"
+repo = "Qwen/Qwen3-VL-8B-Instruct-GGUF"
+revision = "f982a07559d4a2f6c8744d840bf6fccab30eea96"
+uploader = "Qwen"
+evidence = "none"
+file = "Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+sha256 = "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2"
+download_mb = 4795
+quant = "Q4_K_M"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "big"
+use_case = "cad-3d"
+optional = true
+badges = ["tools"]
+tier = "T2"
+route = "local:small"
+ctx_default = 8192
+params_b = 8
+active_b = 8
+ctx_max = 262144
+run_mb = 6331 # 4795 MiB weights + estimated 1536 MiB KV/state/compute
+mem_mb = 7603 # CAD image workflow, including projector
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = { gpu = 8115, unified = 8627, cpu = 8627 }
+tok_s = { gpu = 24, unified = 15, cpu = 4 }
+projector = "qwen3-vl-8b-instruct-cad-q4_k_m-mmproj"
+added_after = 23
+why = "Optional local CAD and visual reasoning assistant; not a mesh generator. Performance is not yet benchmarked."
 
 [[model]]
 id = "gemma-4-e4b-it-abliterated-q4_k"
@@ -1248,3 +1392,119 @@ bytes = 687
 # exits, so nothing stays in memory beside a game. Its text encoder (Qwen3
 # 4B) and its VAE are parts in the same folder. Not a chat model, so no
 # `abliterated`; every picture ask still passes the hard bans first.
+
+[[model]]
+id = "qwen3.6-35b-a3b-cad-ud-q4_k_m-mmproj"
+name = "Qwen3.6 35B-A3B CAD (UD-Q4_K_M) vision projector"
+repo = "unsloth/Qwen3.6-35B-A3B-GGUF"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+uploader = "unsloth"
+evidence = "none"
+file = "mmproj-qwen3.6-35b-a3b-cad-ud-q4_k_m-F16.gguf"
+remote_file = "mmproj-F16.gguf"
+sha256 = "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f"
+download_mb = 858
+quant = "F16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen3.6-35b-a3b-cad-ud-q4_k_m"
+optional = true
+badges = []
+tier = "T4"
+route = "local:small"
+ctx_default = 8192
+run_mb = 987
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+added_after = 23
+
+[[model]]
+id = "qwen3.6-35b-a3b-cad-ud-iq3_s-mmproj"
+name = "Qwen3.6 35B-A3B CAD (UD-IQ3_S) vision projector"
+repo = "unsloth/Qwen3.6-35B-A3B-GGUF"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+uploader = "unsloth"
+evidence = "none"
+file = "mmproj-qwen3.6-35b-a3b-cad-ud-iq3_s-F16.gguf"
+remote_file = "mmproj-F16.gguf"
+sha256 = "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f"
+download_mb = 858
+quant = "F16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen3.6-35b-a3b-cad-ud-iq3_s"
+optional = true
+badges = []
+tier = "T3"
+route = "local:small"
+ctx_default = 8192
+run_mb = 987
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+added_after = 23
+
+[[model]]
+id = "qwen3.5-9b-cad-q4_k_m-mmproj"
+name = "Qwen3.5 9B CAD (Q4_K_M) vision projector"
+repo = "unsloth/Qwen3.5-9B-GGUF"
+revision = "3885219b6810b007914f3a7950a8d1b469d598a5"
+uploader = "unsloth"
+evidence = "none"
+file = "mmproj-qwen3.5-9b-cad-q4_k_m-F16.gguf"
+remote_file = "mmproj-F16.gguf"
+sha256 = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+download_mb = 876
+quant = "F16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen3.5-9b-cad-q4_k_m"
+optional = true
+badges = []
+tier = "T2"
+route = "local:small"
+ctx_default = 8192
+run_mb = 1008
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+added_after = 23
+
+[[model]]
+id = "qwen3-vl-8b-instruct-cad-q4_k_m-mmproj"
+name = "Qwen3-VL 8B CAD (Q4_K_M) vision projector"
+repo = "Qwen/Qwen3-VL-8B-Instruct-GGUF"
+revision = "f982a07559d4a2f6c8744d840bf6fccab30eea96"
+uploader = "Qwen"
+evidence = "none"
+file = "mmproj-qwen3-vl-8b-instruct-cad-q4_k_m-F16.gguf"
+remote_file = "mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+sha256 = "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"
+download_mb = 1106
+quant = "F16"
+license = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+kind = "vision-projector"
+use_case = "vision"
+pairs_with = "qwen3-vl-8b-instruct-cad-q4_k_m"
+optional = true
+badges = []
+tier = "T2"
+route = "local:small"
+ctx_default = 8192
+run_mb = 1272
+needs_avx2 = true
+min_llama_build = 13695
+min_budget = {}
+tok_s = { gpu = 0, unified = 0, cpu = 0 }
+added_after = 23
