@@ -1,0 +1,1 @@
+- Show active LAN print progress, layers, temperatures and remaining time in Chat; request Pause or Cancel through the existing receipt-bound safety gate. Preview chat 3D model artifacts locally and display the native print pre-flight as a one-tap approval card.

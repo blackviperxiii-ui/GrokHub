@@ -169,3 +169,14 @@ pub(crate) async fn reveal_chat_artifact(
     let dir = state.config_dir.clone();
     off_main(move || artifacts::reveal(&dir, &path)).await?
 }
+
+/// Desktop-only bounded preview of a listed chat model artifact.
+#[tauri::command]
+pub(crate) async fn chat_model_preview(
+    state: State<'_, ShellState>,
+    path: String,
+) -> Result<crate::print_lab::PreviewAsset, String> {
+    capabilities::needs(capabilities::current().print_lab, "3D model preview")?;
+    let dir = state.config_dir.clone();
+    off_main(move || artifacts::model_preview(&dir, &path)).await?
+}

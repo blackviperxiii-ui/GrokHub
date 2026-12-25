@@ -2478,7 +2478,7 @@ export function removeCreation(id: string): Promise<ImaginePage> {
 }
 
 /** One item in Library → Artifacts (src-tauri/src/artifacts.rs). */
-export type ArtifactKind = "image" | "video" | "file" | "link";
+export type ArtifactKind = "image" | "video" | "model3d" | "file" | "link";
 
 export interface ChatArtifact {
   id: string;

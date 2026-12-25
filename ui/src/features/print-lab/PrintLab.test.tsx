@@ -19,7 +19,7 @@ vi.mock("./Viewport", () => ({
 describe("PrintLab", () => {
   beforeEach(() => {
     vi.mocked(api.printLabFleet).mockResolvedValue({
-      printers: [{ name: "K2 Plus", link: "192.168.1.40", k2Plus: true }],
+      printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }],
     });
     vi.mocked(api.printLabTelemetry).mockResolvedValue({
       name: "K2 Plus",
@@ -31,6 +31,8 @@ describe("PrintLab", () => {
       file: null,
       progressPct: 0,
       etaSecs: null,
+      layer: null,
+      layers: null,
       nozzle: { now: 24, target: 0 },
       bed: { now: 23, target: 0 },
       chamber: null,

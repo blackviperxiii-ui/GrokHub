@@ -3,6 +3,7 @@ import { call } from "../../transport";
 export interface FleetCard {
   name: string;
   link: string;
+  lan: boolean;
   k2Plus: boolean;
 }
 
@@ -36,6 +37,8 @@ export interface TelemetryView {
   file: string | null;
   progressPct: number | null;
   etaSecs: number | null;
+  layer: number | null;
+  layers: number | null;
   nozzle: TempView | null;
   bed: TempView | null;
   chamber: TempView | null;
@@ -86,4 +89,8 @@ export function printLabPreview(name?: string): Promise<PreviewAsset> {
 
 export function printLabFilament(): Promise<FilamentLedger> {
   return call<FilamentLedger>("print_lab_filament");
+}
+
+export function chatModelPreview(path: string): Promise<PreviewAsset> {
+  return call<PreviewAsset>("chat_model_preview", { path });
 }

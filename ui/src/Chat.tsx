@@ -115,6 +115,7 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
+import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
@@ -2273,6 +2274,7 @@ function ChatInner({
   }, [voice.session]);
   const sideWide = useMinWidth(SIDE_MIN_WIDTH);
   const leftWide = useMinWidth(DOCK_MIN_WIDTH);
+  const activePrints = useActivePrints(!remote && !embedded && active && leftWide && inShell());
 
   useEffect(() => {
     if (active) getSettings().then(setSettings, () => {});
@@ -5110,7 +5112,13 @@ function ChatInner({
       <div className="page-shell chat-frame chat-first" data-layout-shell="true">
         {leftWide && left}
         {lane}
-        {sideWide && snapshot}
+        {sideWide && (activePrints.length > 0 ? (
+          <RailProvider className="chat-snapshot">
+            <ActivePrintCard prints={activePrints} disabled={busy} onRequest={(action, print) => {
+              if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
+            }} />
+          </RailProvider>
+        ) : snapshot)}
       </div>
     );
   }
@@ -5118,10 +5126,11 @@ function ChatInner({
   const cards = side !== undefined && leftWide;
   const railTodos = !remote && todoSummary.total > 0 && leftWide;
   const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
+  const railPrints = activePrints.length > 0;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards || railTodos || railNeedsYou) && (
+      {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
         <RailProvider className="chat-side">
           {!remote && needsYou.length > 0 && (
             <NeedsYouCard
@@ -5148,6 +5157,9 @@ function ChatInner({
               onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
+          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onRequest={(action, print) => {
+            if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
+          }} />}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
         </RailProvider>

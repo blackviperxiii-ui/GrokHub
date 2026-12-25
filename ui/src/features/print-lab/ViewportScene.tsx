@@ -42,16 +42,16 @@ function BuildVolume() {
   );
 }
 
-function ModelMesh({ object, pose }: { object: THREE.Object3D; pose: ModelPose }) {
+function ModelMesh({ object, pose, centered = false }: { object: THREE.Object3D; pose: ModelPose; centered?: boolean }) {
   const clone = useMemo(() => {
     const next = object.clone(true);
     const box = new THREE.Box3().setFromObject(next);
     const center = new THREE.Vector3();
     box.getCenter(center);
     next.position.sub(center);
-    next.position.z += (box.max.z - box.min.z) / 2;
+    if (!centered) next.position.z += (box.max.z - box.min.z) / 2;
     return next;
-  }, [object]);
+  }, [object, centered]);
   return <primitive object={clone} rotation={[pose.rx, pose.ry, pose.rz]} />;
 }
 
@@ -77,17 +77,18 @@ export function fitBrushVolume(object: THREE.Object3D): number | null {
   }
 }
 
-export function ViewportScene({ object, pose }: { object: THREE.Object3D; pose: ModelPose }) {
+export function ViewportScene({ object, pose, artifact = false }: { object: THREE.Object3D; pose: ModelPose; artifact?: boolean }) {
+  const radius = useMemo(() => Math.max(0.01, new THREE.Box3().setFromObject(object).getBoundingSphere(new THREE.Sphere()).radius), [object]);
+  const distance = artifact ? radius * 3.4 : 420;
   return (
     <Canvas
-      camera={{ position: [420, -420, 280], fov: 40, near: 1, far: 4000 }}
-      style={{ width: "100%", height: 420, background: "#121417" }}
+      camera={{ position: [distance, -distance, distance * 0.67], fov: 40, near: artifact ? radius / 100 : 1, far: artifact ? radius * 100 : 4000 }}
+      style={{ width: "100%", height: artifact ? 240 : 420, background: "#121417" }}
     >
       <ambientLight intensity={0.7} />
       <directionalLight position={[200, -120, 300]} intensity={0.9} />
-      <gridHelper args={[K2_PLUS_VOLUME_MM, 14, "#3a414c", "#2a3038"]} rotation={[Math.PI / 2, 0, 0]} />
-      <BuildVolume />
-      <ModelMesh object={object} pose={pose} />
+      {!artifact && <><gridHelper args={[K2_PLUS_VOLUME_MM, 14, "#3a414c", "#2a3038"]} rotation={[Math.PI / 2, 0, 0]} /><BuildVolume /></>}
+      <ModelMesh object={object} pose={pose} centered={artifact} />
       <Controls />
     </Canvas>
   );
