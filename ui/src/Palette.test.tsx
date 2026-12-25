@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, QuickChip } from "./api";
@@ -669,5 +669,50 @@ describe("Palette", () => {
       expect(screen.getByRole("option", { name: "Settings: About" })).toHaveAttribute("aria-selected", "true");
       expect(scrollTo).not.toHaveBeenCalled();
     });
+  });
+
+  it("activates Close on Enter without picking a row, including when no rows match", async () => {
+    const onPick = vi.fn();
+    const onClose = vi.fn();
+    const { unmount } = render(<Palette caps={PHONE} onPick={onPick} onClose={onClose} />);
+    const closeBtn = screen.getByRole("button", { name: "Close" });
+    closeBtn.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onPick).not.toHaveBeenCalled();
+    unmount();
+
+    onPick.mockClear();
+    onClose.mockClear();
+    render(<Palette caps={PHONE} onPick={onPick} onClose={onClose} />);
+    await userEvent.type(screen.getByRole("combobox"), "zzzz-no-such-page");
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option", { name: "Ask Nyx Agent: zzzz-no-such-page" })).toBeVisible();
+    screen.getByRole("button", { name: "Close" }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("ignores Enter during IME composition (isComposing or keyCode 229)", () => {
+    const onPick = vi.fn();
+    const onClose = vi.fn();
+    render(<Palette caps={PHONE} onPick={onPick} onClose={onClose} />);
+    const input = screen.getByRole("combobox");
+
+    const composing = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(composing, "isComposing", { value: true });
+    act(() => {
+      input.dispatchEvent(composing);
+    });
+    expect(onPick).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    const imeKeyCode = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true });
+    act(() => {
+      input.dispatchEvent(imeKeyCode);
+    });
+    expect(onPick).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
