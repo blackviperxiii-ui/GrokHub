@@ -156,6 +156,13 @@ impl Fake {
                         frame = only(&now, "retGcodeFileInfo2");
                     }
                     drop(now);
+                    // A real printer sends its status in parts.
+                    if let Some(name) = frame.remove("printFileName") {
+                        let rest = only(&frame, "state");
+                        let _ = ws.send(Message::text(Value::Object(frame).to_string()));
+                        frame = rest;
+                        frame.insert("printFileName".into(), name);
+                    }
                     let _ = ws.send(Message::text(Value::Object(frame).to_string()));
                 }
             });

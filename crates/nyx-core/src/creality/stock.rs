@@ -36,6 +36,17 @@ const STATUS_KEYS: [&str; 5] = [
     "bedTemp0",
 ];
 
+/// The rest of what tells one job, and an idle printer, from another. It can
+/// come in later frames than [`STATUS_KEYS`].
+const JOB_KEYS: [&str; 4] = [
+    "printFileName",
+    "printProgress",
+    "targetNozzleTemp",
+    "targetBedTemp0",
+];
+/// How long to wait for [`JOB_KEYS`]. Some firmware leaves one out.
+const JOB_FRAMES: Duration = Duration::from_secs(1);
+
 /// A stream whose reads end at `until`, however slowly bytes come: one
 /// WebSocket read can take many socket reads.
 struct Timed {
@@ -145,14 +156,26 @@ impl Session {
             socket: JsonSocket::open(ip, port)?,
             state: Map::new(),
         };
-        session.get("ReqPrinterPara")?;
-        let seen = session.pump(FIRST_FRAME, |s| {
+        session.refresh()?;
+        Ok(session)
+    }
+
+    /// Ask for the status again and wait for it.
+    pub(super) fn refresh(&mut self) -> Result<(), String> {
+        for key in STATUS_KEYS.iter().chain(&JOB_KEYS).chain(&["state"]) {
+            self.state.remove(*key);
+        }
+        self.get("ReqPrinterPara")?;
+        let seen = self.pump(FIRST_FRAME, |s| {
             STATUS_KEYS.iter().any(|k| s.state.contains_key(*k)) && s.state.contains_key("state")
         })?;
         if !seen {
             return Err("The printer sent no status.".into());
         }
-        Ok(session)
+        self.pump(JOB_FRAMES, |s| {
+            JOB_KEYS.iter().all(|k| s.state.contains_key(*k))
+        })?;
+        Ok(())
     }
 
     fn get(&mut self, key: &str) -> Result<(), String> {

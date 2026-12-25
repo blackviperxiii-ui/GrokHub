@@ -849,11 +849,10 @@ pub fn watch_slots(
                     layer = Some(at_layer);
                 }
                 let wrong = slot_fault(&now, plan).filter(|_| moved && !over());
-                if let Some(at) = wrong {
-                    return SlotWatch::Wrong {
-                        at,
-                        paused: pause_once(target, plan, pace),
-                    };
+                // `None` when the print ended meanwhile: the next look says so.
+                let paused = wrong.and_then(|at| Some((at, pause_once(target, &now, plan, pace)?)));
+                if let Some((at, paused)) = paused {
+                    return SlotWatch::Wrong { at, paused };
                 }
             }
             _ => {
@@ -867,20 +866,31 @@ pub fn watch_slots(
     SlotWatch::Over
 }
 
-fn pause_once(target: &Target, plan: &SlotPlan, pace: Pace) -> bool {
+/// Send one pause, and say whether the printer was seen pausing. `None`, with
+/// nothing sent, when a second look doesn't show the print of `seen` feeding
+/// from a wrong slot: the status and the CFS come one after the other, so one
+/// look can show two prints.
+fn pause_once(target: &Target, seen: &Snapshot, plan: &SlotPlan, pace: Pace) -> Option<bool> {
     let Link::Lan { ip, ports } = &target.link else {
-        return false;
+        return Some(false);
     };
-    stock::Session::open(*ip, ports.stock)
-        .map_err(ControlError::not_sent)
-        .and_then(|mut ws| {
-            let now = ws.telemetry();
-            if now.state != JobState::Printing || now.file.as_deref() != Some(&plan.file) {
-                return Err(ControlError::refused("that print is not running any more"));
-            }
-            act_stock(&mut ws, &Action::Pause, pace)
-        })
-        .is_ok_and(|sent| sent.confirmed)
+    let Ok(mut ws) = stock::Session::open(*ip, ports.stock) else {
+        return Some(false);
+    };
+    let cfs = ws.cfs();
+    if ws.refresh().is_err() {
+        return Some(false);
+    }
+    let now = Snapshot {
+        fingerprint: seen.fingerprint.clone(),
+        telemetry: ws.telemetry(),
+        cfs,
+    };
+    if !seen.telemetry.same_job(&now.telemetry) {
+        return None;
+    }
+    slot_fault(&now, plan)?;
+    Some(act_stock(&mut ws, &Action::Pause, pace).is_ok_and(|sent| sent.confirmed))
 }
 
 /// A file name that means the same in a path, a form and a G-code line.
