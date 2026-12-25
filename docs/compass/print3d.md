@@ -26,7 +26,7 @@
 - Nothing yet.
 
 ## Non-obvious
-- Slicers write filament 17 and up in two ways (`HighForm`). `Painted::read` keeps the one that fits every code and the palette, and `apply` writes the same one back.
+- Slicers write filament 17 and up in two ways (`HighForm`). `Painted::read` takes the Bambu Studio one unless a code can only be read the other way, and `apply` writes the same one back.
 - Two build objects can share one mesh and print it in different filaments, so `default_filament` needs both ids.
 - PrusaSlicer writes the same codes under its own attribute name, which `Painted` doesn't look for.
 

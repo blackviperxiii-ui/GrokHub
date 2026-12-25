@@ -231,6 +231,8 @@ fn each_file_keeps_its_own_form_for_filament_17_and_up() {
         let first = xml.split("paint_color=\"").nth(1).unwrap();
         (slots, first.split('"').next().unwrap().to_string())
     };
+    // None that high in the file yet: the form Bambu Studio can read back.
+    assert_eq!(slots(&["4", "DC"]), (vec![1, 16], "2FC".into()));
     assert_eq!(slots(&["4", "EC", "0FC"]), (vec![1, 17, 18], "2FC".into()));
     assert_eq!(
         slots(&["4", "00EC", "01EC"]),
@@ -336,18 +338,12 @@ fn a_prefixed_file_reads_and_writes_the_same() {
 }
 
 #[test]
-fn the_palette_settles_a_code_both_forms_can_read() {
+fn a_code_both_forms_can_read_is_read_as_bambu_studio_writes_it() {
     let tag = "<triangle v1=\"0\" v2=\"1\" v3=\"2\" paint_color=\"441EC1\"/>";
-    let slots = |colours: usize| {
-        let mut files = entries(&package(tag));
-        let json = serde_json::json!({ "filament_colour": vec!["#FFFFFF"; colours] });
-        files.push((PALETTE_ENTRY.into(), json.to_string()));
-        let painted = Painted::read(&zip_of(&files)).unwrap();
-        let paint = painted.parts[&id("1")][0].paint.clone().unwrap();
-        paint.states().filter_map(State::slot).collect::<Vec<_>>()
-    };
-    assert_eq!(slots(20), [17, 1, 1]);
-    assert_eq!(slots(82), [82, 1]);
+    let painted = Painted::read(&package(tag)).unwrap();
+    let paint = painted.parts[&id("1")][0].paint.clone().unwrap();
+    let slots: Vec<_> = paint.states().filter_map(State::slot).collect();
+    assert_eq!(slots, [17, 1, 1]);
 }
 
 #[test]
