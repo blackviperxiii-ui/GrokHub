@@ -166,6 +166,7 @@ pub mod permissions;
 pub mod personality;
 pub mod playbooks;
 pub mod plugins;
+pub mod print_lab;
 pub mod privacy;
 pub mod proactive;
 pub mod project_hooks;
@@ -6174,6 +6175,11 @@ pub fn run() {
             mods_install::mods_confirm,
             mods_install::mods_cancel,
             mods_install::mods_installed,
+            print_lab::print_lab_fleet,
+            print_lab::print_lab_telemetry,
+            print_lab::print_lab_models,
+            print_lab::print_lab_preview,
+            print_lab::print_lab_filament,
             home_turn_on,
             home_setup,
             home_setup_steps,

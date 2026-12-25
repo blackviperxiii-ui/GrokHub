@@ -1,5 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { preloadView, preloadViews, resetPreloadedViewsForTest, VIEW_LOADERS } from "./viewRegistry";
+import type { Capabilities } from "../../api";
+import { hasPage, preloadView, preloadViews, resetPreloadedViewsForTest, VIEW_LOADERS } from "./viewRegistry";
+
+const DESKTOP: Capabilities = {
+  desktopControl: true,
+  pulse: true,
+  localAi: true,
+  tray: true,
+  webAccess: true,
+  plugins: true,
+  library: true,
+  printLab: true,
+};
+
+describe("print lab gating", () => {
+  it("opens Print Lab on a desktop with printLab and hides it on remote and phone reports", () => {
+    expect(hasPage(DESKTOP, "print-lab")).toBe(true);
+    expect(hasPage({ ...DESKTOP, remote: true }, "print-lab")).toBe(false);
+    expect(hasPage({ ...DESKTOP, printLab: false }, "print-lab")).toBe(false);
+    expect(hasPage({ ...DESKTOP, printLab: undefined }, "print-lab")).toBe(false);
+  });
+});
 
 describe("viewRegistry preloading", () => {
   afterEach(() => {

@@ -135,6 +135,7 @@ const Journal = retryableLazy(VIEW_LOADERS.journal);
 const Library = retryableLazy(VIEW_LOADERS.library);
 const Memory = retryableLazy(VIEW_LOADERS.memory);
 const Mods = retryableLazy(VIEW_LOADERS.mods);
+const PrintLab = retryableLazy(VIEW_LOADERS["print-lab"]);
 const Objectives = retryableLazy(VIEW_LOADERS.objectives);
 const Pulse = retryableLazy(VIEW_LOADERS.pulse);
 const Skills = retryableLazy(VIEW_LOADERS.skills);
@@ -1070,6 +1071,12 @@ export function App() {
         return opened.has("mods") && caps.mods && !caps.remote ? (
           <Page key="mods" shown={shown}>
             <Mods />
+          </Page>
+        ) : null;
+      case "print-lab":
+        return opened.has("print-lab") && caps.printLab && !caps.remote ? (
+          <Page key="print-lab" shown={shown}>
+            <PrintLab />
           </Page>
         ) : null;
       case "settings":

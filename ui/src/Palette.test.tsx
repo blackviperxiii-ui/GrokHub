@@ -291,6 +291,7 @@ describe("paletteRows", () => {
         "memory": "Personal",
         "mods": "Mods",
         "objectives": "Objectives",
+        "print-lab": "Print Lab",
         "pulse": "Pulse",
         "settings": "Settings",
         "skills": "Skills",

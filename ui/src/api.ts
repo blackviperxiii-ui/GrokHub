@@ -120,6 +120,8 @@ export interface Capabilities {
   code?: boolean;
   /** The Mods page: this computer's moddable games (desktops). */
   mods?: boolean;
+  /** The Print Lab page: 3D viewport and printer fleet (desktops). */
+  printLab?: boolean;
   /** No system title bar (Linux, Windows): the top bar drags the window and
    * draws minimize, maximize and close. */
   windowControls?: boolean;

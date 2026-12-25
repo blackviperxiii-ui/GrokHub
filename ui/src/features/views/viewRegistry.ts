@@ -19,6 +19,7 @@ export type View =
   | "settings"
   | "library"
   | "mods"
+  | "print-lab"
   | "workboard"
   | "devices"
   | "fleet"
@@ -54,6 +55,7 @@ const VIEW_SPECS = {
   fleet: { label: "Fleet", inTabOrder: true, visible: (caps) => Boolean(caps.webAccess && !caps.remote) },
   library: { label: "Library", inTabOrder: true, visible: (caps) => Boolean(caps.library) },
   mods: { label: "Mods", inTabOrder: true, visible: (caps) => Boolean(caps.mods && !caps.remote) },
+  "print-lab": { label: "Print Lab", inTabOrder: true, visible: (caps) => Boolean(caps.printLab && !caps.remote) },
   updates: { label: "Updates & Drivers", inTabOrder: false, visible: desktopOnly },
   settings: { label: "Settings", inTabOrder: true, visible: always },
 } as const satisfies Record<View, ViewSpec>;
@@ -118,6 +120,7 @@ export const VIEW_LOADERS = {
   library: () => import("../../Library").then((m) => ({ default: m.Library })),
   memory: () => import("../../Memory").then((m) => ({ default: m.Memory })),
   mods: () => import("../../Mods").then((m) => ({ default: m.Mods })),
+  "print-lab": () => import("../print-lab/PrintLab").then((m) => ({ default: m.PrintLab })),
   objectives: () => import("../../Objectives").then((m) => ({ default: m.Objectives })),
   skills: () => import("../../Skills").then((m) => ({ default: m.Skills })),
   team: () => import("../../Team").then((m) => ({ default: m.Team })),
