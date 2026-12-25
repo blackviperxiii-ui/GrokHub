@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,8 @@ use super::mesh_worker::{
     MeshWorkerClient, WorkerError, WorkerLaunch, ENTRY_NAME,
 };
 use super::slicer::{
-    build_cli_args, slice_headless, validate_builds, SliceError, SliceRequest, ORCA_SLICER,
+    build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError, SliceRequest,
+    ORCA_SLICER,
 };
 use super::threemf::{read_3mf, stl_to_3mf, write_3mf, MeshData};
 
@@ -111,6 +112,16 @@ fn orca_slicer_builds_and_manifest_urls_are_valid() {
     assert!(ORCA_SLICER.asset_for("linux-x86_64").is_some());
     assert!(ORCA_SLICER.asset_for("windows-x86_64").is_some());
     assert!(manifest_for_key("linux-x86_64").is_some());
+}
+
+#[test]
+fn orca_export_stls_args_put_double_dash_before_the_input() {
+    let args = export_stls_args(Path::new("-part.3mf"), Path::new("export-out")).unwrap();
+    let rendered: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(rendered, ["--export-stls", "export-out", "--", "-part.3mf"]);
 }
 
 #[test]

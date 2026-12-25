@@ -1,7 +1,7 @@
 # Mesh worker sidecar
 
 Out-of-process Python geometry worker driven by Rust over line-delimited stdio
-JSON-RPC 2.0 (`inspect`, `repair`, `plane_split`, `check`, `ping`, `shutdown`).
+JSON-RPC 2.0 (`inspect`, `repair`, `plane_split`, `split_to_fit`, `check`, `ping`, `shutdown`).
 
 Dependencies are permissively licensed:
 - `manifold3d` (Apache-2.0) for exact watertight booleans and plane splits

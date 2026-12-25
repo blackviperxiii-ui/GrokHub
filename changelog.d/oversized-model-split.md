@@ -1,0 +1,1 @@
+- Split oversized print models to the K2 Plus 350 mm build volume: designer pre-split, OrcaSlicer multi-object STL export, manifold3d plane cuts with 0.2 mm PLA dowel clearance, EasySlice Print through Blender, then Cleave as a live GUI co-pilot that is never purchased.
