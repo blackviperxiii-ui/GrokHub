@@ -2566,7 +2566,7 @@ mod tests {
         // A fresh discovery, as after an app update or a new default-pack install.
         invalidate_discover_cache();
         let names = names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat);
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 30);
         assert!(!names.contains(&"brainstorm".to_string()));
 
         let gone = tool_run_for_session(
@@ -2595,7 +2595,7 @@ mod tests {
         assert!(!back.failed, "{}", back.text);
         assert_eq!(
             names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(),
-            28
+            31
         );
 
         crate::code_guard::set_chat_only(chat_session, false);
