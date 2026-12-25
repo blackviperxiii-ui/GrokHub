@@ -282,6 +282,8 @@ pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<S
 pub struct Captured {
     /// The command exited with status 0.
     pub success: bool,
+    /// The exit code; `None` when a signal ended the command (Unix).
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -328,6 +330,7 @@ pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<
     tree.disarm();
     Some(Captured {
         success: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -415,6 +418,7 @@ pub fn capture_cancellable(
     tree.disarm();
     CaptureOutcome::Completed(Captured {
         success: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })

@@ -130,7 +130,7 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
         | Step::Proactive {
             name, arguments, ..
         } => {
-            if *name == crate::tools::ptc::NAME {
+            if crate::tools::blender::is_script(name) {
                 return true;
             }
             if name.contains("__") {

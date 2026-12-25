@@ -38,6 +38,10 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         | "scroll" | "type" | "key" => Some("desktop"),
         "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
         | "print3d_upload" | "print3d_start" | "print3d_control" => Some("print3d"),
+        "blender_inspect_scene"
+        | "blender_run_script"
+        | "blender_render_preview"
+        | "blender_install_bridge" => Some("blender"),
         _ => None,
     }
 }
@@ -669,7 +673,7 @@ fn tool_search_schema(index: &str) -> Value {
         "name": TOOL_SEARCH,
         "description": format!(
             "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop, print3d). Returns matching index lines; then call \
+             (cron, image, desktop, print3d, blender). Returns matching index lines; then call \
              {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
              lists rare toolsets ({sets}). Full deferred index:\n{index}"
         ),
@@ -1122,6 +1126,8 @@ mod tests {
     /// (+77 bytes -> plan/ask 11_759; chat/agent and background stay under).
     /// `print3d` adds its tag and the `print3d_printers` index line (+78 bytes
     /// -> plan/ask 11_837; chat/agent and background stay under).
+    /// `blender` adds its tag and the `blender_inspect_scene` index line
+    /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1135,19 +1141,19 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_635,
+                16_686,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_635,
+                16_686,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                11_837,
+                11_930,
             ),
             (
                 "background",

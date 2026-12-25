@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 bl_info = {
     "name": "Nyx Agent Bridge",
     "author": "Nyx Agent",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Nyx Agent",
-    "description": "Shows Nyx Agent bridge status. Does not buy add-ons.",
+    "description": "Lets Nyx Agent on this computer see the open scene. Does not buy add-ons.",
     "category": "System",
 }
 
@@ -13,9 +14,8 @@ from pathlib import Path
 
 import bpy
 
+from . import live
 from .status import STATUS_FILE, blender_version_string, cleave_installed, status_payload
-
-_BRIDGE = "idle"
 
 
 def _addon_ids() -> list[str]:
@@ -29,7 +29,7 @@ def _addon_ids() -> list[str]:
 def write_status() -> Path:
     payload = status_payload(
         blender_version=blender_version_string(tuple(bpy.app.version)),
-        bridge=_BRIDGE,
+        bridge="live" if live.running() else "idle",
         cleave_installed=cleave_installed(_addon_ids()),
     )
     folder = Path(bpy.utils.user_resource("CONFIG"))
@@ -50,7 +50,16 @@ class NYX_PT_agent_bridge(bpy.types.Panel):
         layout = self.layout
         version = blender_version_string(tuple(bpy.app.version))
         layout.label(text=f"Blender {version}")
-        layout.label(text="Bridge live" if _BRIDGE == "live" else "Bridge idle")
+        if live.running():
+            layout.label(text="Bridge live")
+            layout.label(text="Nyx can run scripts here" if live.scripts_allowed()
+                         else "Nyx can look, not change")
+            layout.operator("nyx.toggle_scripts", text="Stop letting it run scripts"
+                            if live.scripts_allowed() else "Let it run scripts")
+            layout.operator("nyx.stop_bridge", text="Stop bridge")
+        else:
+            layout.label(text="Bridge idle")
+            layout.operator("nyx.start_bridge", text="Start bridge")
         if cleave_installed(_addon_ids()):
             layout.label(text="Cleave is installed")
         else:
@@ -69,7 +78,48 @@ class NYX_OT_write_bridge_status(bpy.types.Operator):
         return {"FINISHED"}
 
 
-_CLASSES = (NYX_OT_write_bridge_status, NYX_PT_agent_bridge)
+class NYX_OT_start_bridge(bpy.types.Operator):
+    bl_idname = "nyx.start_bridge"
+    bl_label = "Start the Nyx Agent bridge"
+    bl_description = "Let Nyx Agent on this computer look at the open scene until you stop it or quit"
+
+    def execute(self, context):
+        try:
+            live.start()
+        except OSError as err:
+            self.report({"ERROR"}, f"The bridge didn't start: {err}")
+            return {"CANCELLED"}
+        write_status()
+        return {"FINISHED"}
+
+
+class NYX_OT_stop_bridge(bpy.types.Operator):
+    bl_idname = "nyx.stop_bridge"
+    bl_label = "Stop the Nyx Agent bridge"
+
+    def execute(self, context):
+        live.stop()
+        write_status()
+        return {"FINISHED"}
+
+
+class NYX_OT_toggle_scripts(bpy.types.Operator):
+    bl_idname = "nyx.toggle_scripts"
+    bl_label = "Let Nyx Agent run scripts here"
+    bl_description = "A script can change this scene and your files. This turns off when the bridge stops"
+
+    def execute(self, context):
+        live.allow_scripts(not live.scripts_allowed())
+        return {"FINISHED"}
+
+
+_CLASSES = (
+    NYX_OT_write_bridge_status,
+    NYX_OT_start_bridge,
+    NYX_OT_stop_bridge,
+    NYX_OT_toggle_scripts,
+    NYX_PT_agent_bridge,
+)
 
 
 def register():
@@ -79,5 +129,6 @@ def register():
 
 
 def unregister():
+    live.stop()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

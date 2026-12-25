@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn user_home() -> Option<PathBuf> {
     user_home_in(
@@ -24,6 +24,19 @@ pub fn user_home_in(
         keep(userprofile).or_else(|| keep(home))
     } else {
         keep(home).or_else(|| keep(userprofile))
+    }
+}
+
+/// `path` without the `\\?\` prefix `canonicalize` adds on Windows, for
+/// programs that can't open a path written that way.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(share) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
 }
 

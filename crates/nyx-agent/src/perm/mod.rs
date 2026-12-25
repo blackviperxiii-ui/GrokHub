@@ -9,6 +9,7 @@
 //! Unattended mode still denies everything else. Remembered grants apply only
 //! while someone is there to have approved them.
 
+mod blender;
 mod claude;
 mod matchers;
 mod risk;
@@ -128,6 +129,19 @@ pub(crate) fn govern_in(
     }
     if gate::is_media(name) {
         return govern_media(base, name, policy, always);
+    }
+    if blender::is_governed(name) {
+        let reached = |action| blender::rule_hit(policy, action, name, arguments, workspace);
+        if reached(Action::Deny) {
+            return Decision::Refuse(gate::unattended_deny(name));
+        }
+        // No allow rule lets a script or a render past the gate: a rule can't
+        // say what a script does.
+        return if reached(Action::Ask) {
+            ask(name, always)
+        } else {
+            base
+        };
     }
     let Some(kind) = tool_kind(name) else {
         return base;
@@ -275,6 +289,9 @@ pub(crate) fn explicit_ask(policy: &Policy, name: &str, arguments: &str, workspa
             .rules
             .iter()
             .any(|rule| rule.action == Action::Ask && media_rule_matches(rule, name));
+    }
+    if blender::is_governed(name) {
+        return blender::rule_hit(policy, Action::Ask, name, arguments, workspace);
     }
     let Some(kind) = tool_kind(name) else {
         return false;

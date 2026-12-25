@@ -4,13 +4,11 @@
 //! this module does not speak a printer protocol.
 
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use base64::Engine;
+use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
-use nyx_core::proc_util::{capture_cancellable, command, CaptureOutcome};
-use nyx_core::runtime_download::find_on_path;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -469,25 +467,27 @@ pub(crate) async fn print_lab_split(
         .map_err(|e| e.to_string())?
 }
 
-/// Headless Blender preview shots for Print Lab. Empty until a runner writes images.
+/// The views Blender rendered last, of the model called `name` when given.
 #[tauri::command]
 pub(crate) async fn print_lab_blender_previews(
+    state: State<'_, ShellState>,
     name: Option<String>,
-) -> Result<serde_json::Value, String> {
+) -> Result<Shots, String> {
     require_print_lab()?;
-    let _ = name;
-    Ok(serde_json::json!({
-        "shots": [],
-        "note": "Headless Blender previews appear here after a Workbench or Cycles render. Split and connector previews appear after a split result. Nyx Agent never buys Cleave."
-    }))
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || shots(&dir, name.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
-/// Fleet Detected tools: Blender version, idle bridge, and whether Cleave is already installed.
+/// Which Blender Fleet's Detected tools card shows, and whether its live
+/// bridge is on.
 #[tauri::command]
-pub(crate) async fn blender_status() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(blender_status_payload)
+pub(crate) async fn blender_status(state: State<'_, ShellState>) -> Result<Status, String> {
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || status(&dir))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, String> {
@@ -503,116 +503,6 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
     let mut job = SplitJob::k2_plus(input, output_dir, config_dir.to_path_buf());
     job.build_volume_mm = K2_PLUS_BUILD_MM;
     split_on_host(&job)
-}
-
-fn blender_status_payload() -> Result<serde_json::Value, String> {
-    let Some(blender) = find_on_path("blender") else {
-        return Ok(serde_json::json!({
-            "found": false,
-            "note": "Blender is not installed on this computer."
-        }));
-    };
-    let mut cmd = command(&blender);
-    cmd.arg("--version");
-    let captured = match capture_cancellable(&mut cmd, Duration::from_secs(15), 1 << 16, || false) {
-        CaptureOutcome::Completed(c) if c.success => c,
-        _ => {
-            return Ok(serde_json::json!({
-                "found": false,
-                "note": "Blender is not installed on this computer."
-            }));
-        }
-    };
-    let version = blender_version_from_cli(&captured.stdout).unwrap_or_default();
-    if version.is_empty() {
-        return Ok(serde_json::json!({
-            "found": false,
-            "note": "Blender is not installed on this computer."
-        }));
-    }
-    let (bridge, cleave_installed) = bridge_status_from_disk();
-    Ok(serde_json::json!({
-        "found": true,
-        "addon": "nyx_agent_bridge",
-        "version": version,
-        "bridge": bridge,
-        "cleaveInstalled": cleave_installed
-    }))
-}
-
-fn blender_version_from_cli(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("Blender ") else {
-            continue;
-        };
-        let version = rest.split_whitespace().next().unwrap_or("").trim();
-        if version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            return Some(version.to_string());
-        }
-    }
-    None
-}
-
-fn bridge_status_from_disk() -> (String, bool) {
-    for path in bridge_status_candidates() {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        let bridge = if value.get("bridge").and_then(|v| v.as_str()) == Some("live") {
-            "live"
-        } else {
-            "idle"
-        };
-        let cleave = value
-            .get("cleaveInstalled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        return (bridge.to_string(), cleave);
-    }
-    ("idle".into(), false)
-}
-
-fn bridge_status_candidates() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
-        roots.push(home.join(".config").join("blender"));
-        roots.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("Blender"),
-        );
-        roots.push(
-            home.join("AppData")
-                .join("Roaming")
-                .join("Blender Foundation")
-                .join("Blender"),
-        );
-    }
-    let mut found = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry
-                .path()
-                .join("config")
-                .join("nyx_agent_bridge_status.json");
-            if path.is_file() {
-                found.push(path);
-            }
-            let flat = entry.path().join("nyx_agent_bridge_status.json");
-            if flat.is_file() {
-                found.push(flat);
-            }
-        }
-    }
-    found
 }
 
 #[cfg(test)]
@@ -769,29 +659,6 @@ mod tests {
         assert!(is_k2_plus(Some("K2 Plus"), "shop"));
         assert!(is_k2_plus(None, "K2 Plus"));
         assert!(!is_k2_plus(Some("K1 Max"), "corner"));
-    }
-
-    #[test]
-    fn blender_cli_version_line_is_parsed() {
-        assert_eq!(
-            blender_version_from_cli("Blender 4.2.3\nbuild date: today\n").as_deref(),
-            Some("4.2.3")
-        );
-        assert_eq!(blender_version_from_cli("not blender"), None);
-    }
-
-    #[test]
-    fn blender_status_never_offers_a_purchase() {
-        let payload = blender_status_payload().unwrap();
-        assert!(payload.get("purchased").is_none());
-        let text = payload.to_string();
-        assert!(!text.to_ascii_lowercase().contains("buy"));
-        if payload.get("found") == Some(&serde_json::Value::Bool(false)) {
-            assert_eq!(
-                payload.get("note").and_then(|v| v.as_str()),
-                Some("Blender is not installed on this computer.")
-            );
-        }
     }
 
     #[test]

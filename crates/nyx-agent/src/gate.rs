@@ -51,10 +51,19 @@ const READONLY: &[&str] = &[
     "print3d_printers",
     "print3d_status",
     "print3d_preflight",
+    // Reads a model or the open scene; runs nothing the file holds.
+    "blender_inspect_scene",
     // Checks a panel spec for the chat to draw; only on with generative UI.
     "show_panel",
 ];
-const EDIT: &[&str] = &["write", "search_replace"];
+const EDIT: &[&str] = &[
+    "write",
+    "search_replace",
+    // Python the model wrote: every rule for a script holds it too
+    // (`crate::tools::blender::is_script`).
+    "blender_run_script",
+    "blender_render_preview",
+];
 const SHELL: &[&str] = &["run_terminal_command"];
 const CONTROL: &[&str] = &[
     "kill_command_or_subagent",
@@ -83,6 +92,8 @@ const CONTROL: &[&str] = &[
     "print3d_upload",
     "print3d_start",
     "print3d_control",
+    // Puts the add-on in the person's Blender: only while they are here.
+    "blender_install_bridge",
     "spawn_subagent",
     "send_subagent_message",
     "merge_subagent_work",

@@ -164,7 +164,9 @@ pub fn split_on_host(job: &SplitJob) -> Result<SplitOutcome, String> {
         }
     }
     if filled.blender.is_none() {
-        filled.blender = find_on_path("blender");
+        filled.blender = crate::blender::find(&filled.config_dir)
+            .filter(|found| found.version.support() != crate::blender::Support::TooOld)
+            .map(|found| found.program);
     }
     if filled.mesh_launch.is_none() {
         filled.mesh_launch = default_mesh_launch(&filled.config_dir);

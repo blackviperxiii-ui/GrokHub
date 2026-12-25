@@ -121,7 +121,12 @@ pub enum HardHit {
     Class(HardClass),
 }
 
-pub(super) const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor", "run_tool_script"];
+pub(super) const SHELL_TOOLS: &[&str] = &[
+    "run_terminal_command",
+    "monitor",
+    "run_tool_script",
+    "blender_run_script",
+];
 
 pub(super) fn command_arg(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
@@ -131,12 +136,36 @@ pub(super) fn command_arg(arguments: &str) -> Option<String> {
 }
 
 fn shell_text_arg(name: &str, arguments: &str) -> Option<String> {
-    if name == crate::tools::ptc::NAME {
-        let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-        v.get("script").and_then(|s| s.as_str()).map(str::to_string)
+    if crate::tools::blender::is_script(name) {
+        crate::tools::blender::script_text(arguments)
     } else {
         command_arg(arguments)
     }
+}
+
+/// The words of a Python script that could be a path.
+pub(crate) fn script_words(script: &str) -> impl Iterator<Item = &str> {
+    script.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '>'
+                    | '<'
+                    | '('
+                    | ')'
+                    | '='
+                    | ','
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | ':'
+            )
+    })
 }
 
 fn ptc_script_class(cmd: &str) -> HardClass {
@@ -1419,6 +1448,8 @@ const INSTRUCTION_FILES: &[&str] = &[
     "skill.md",
     // MCP server lists: a new entry is a new program the agent will start.
     ".mcp.json",
+    // Names the program the Blender tools start.
+    "blender.toml",
     "mcp.json",
 ];
 
@@ -1524,30 +1555,8 @@ fn touches_path(name: &str, arguments: &str, matches: fn(&str) -> bool) -> bool 
         let Some(command) = shell_text_arg(name, arguments) else {
             return false;
         };
-        if name == crate::tools::ptc::NAME {
-            return command
-                .split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            ';' | '&'
-                                | '|'
-                                | '>'
-                                | '<'
-                                | '('
-                                | ')'
-                                | '='
-                                | ','
-                                | '['
-                                | ']'
-                                | '{'
-                                | '}'
-                                | '"'
-                                | '\''
-                                | ':'
-                        )
-                })
-                .any(matches);
+        if crate::tools::blender::is_script(name) {
+            return script_words(&command).any(matches);
         }
         let facts = crate::perm::analyze(&command);
         let read_only = facts.segments.as_ref().is_some_and(|segs| {
@@ -1616,7 +1625,7 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
         let hit = command_class(&cmd, &written)
             .or_else(|| system_admin(&cmd))
             .or_else(|| flagged_driver(&cmd));
-        if name == crate::tools::ptc::NAME {
+        if crate::tools::blender::is_script(name) {
             return hit.or_else(|| Some(ptc_script_class(&cmd)));
         }
         return hit;
