@@ -68,6 +68,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 semver = "1"
 
 [dev-dependencies]
+# Keeps the tests out of the app's real data folder.
+nyx-core = { path = "../crates/nyx-core", features = ["test-support"] }
 # Proves the updater's signature check on a throwaway key (shell_update.rs).
 minisign-verify = "0.3"
 # Fixture archives for the Mods install tests (mods_install_tests.rs).

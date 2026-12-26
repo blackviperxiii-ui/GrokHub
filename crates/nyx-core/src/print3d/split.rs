@@ -71,6 +71,18 @@ pub struct SplitOutcome {
     pub purchased: bool,
 }
 
+impl SplitOutcome {
+    /// Why there are no parts, for a person who asked for a split. `None`
+    /// when there are some.
+    pub fn not_split(&self) -> Option<String> {
+        if !self.parts.is_empty() {
+            return None;
+        }
+        let why: Vec<&str> = self.skipped.iter().map(|s| s.reason.as_str()).collect();
+        Some(format!("Nothing was split: {}.", why.join("; ")))
+    }
+}
+
 /// Inputs for [`split_oversized`].
 #[derive(Debug, Clone)]
 pub struct SplitJob {
@@ -184,7 +196,7 @@ fn default_mesh_launch(config_dir: &Path) -> Option<WorkerLaunch> {
     if entry.is_file() {
         return Some(WorkerLaunch::binary(entry));
     }
-    let python = find_on_path("python3").or_else(|| find_on_path("python"))?;
+    let python = super::mesh_worker::dev_python()?;
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     if repo
         .join("sidecars/mesh-worker/mesh_worker/main.py")
@@ -229,7 +241,13 @@ fn skip_reason(route: SplitRoute, job: &SplitJob) -> String {
                     .into()
             }
         }
-        SplitRoute::ManifoldPlane => "mesh worker split did not produce fitting parts".into(),
+        SplitRoute::ManifoldPlane => {
+            if job.mesh_launch.is_none() {
+                super::mesh_worker::MISSING.into()
+            } else {
+                "mesh worker split did not produce fitting parts".into()
+            }
+        }
         SplitRoute::EasySlicePrint => {
             if job.blender.is_none() {
                 "Blender is not installed".into()

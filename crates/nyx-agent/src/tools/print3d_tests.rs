@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ struct Bed {
     session: String,
     state: State,
     sets: Arc<Mutex<Vec<Value>>>,
+    /// Connections made to the printer so far.
+    calls: Arc<AtomicUsize>,
     _config: ConfigGuard,
 }
 
@@ -62,6 +65,7 @@ impl Bed {
             dir,
             state: Arc::new(Mutex::new(state)),
             sets: Arc::default(),
+            calls: Arc::default(),
         };
         Self::fleet(bed.serve(answers)).save(&bed.dir).unwrap();
         bed
@@ -91,8 +95,10 @@ impl Bed {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (state, sets) = (Arc::clone(&self.state), Arc::clone(&self.sets));
+        let calls = Arc::clone(&self.calls);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                calls.fetch_add(1, Ordering::SeqCst);
                 let (state, sets) = (Arc::clone(&state), Arc::clone(&sets));
                 std::thread::spawn(move || {
                     let Ok(mut ws) = tungstenite::accept(stream) else {
@@ -499,14 +505,22 @@ fn a_wrong_spool_pauses_the_print_and_tells_the_chat() {
         run_at(&ctx, None, START, &json!({}), PACE)
     });
     assert!(!started.failed, "{}", started.text);
-    // The watch looks at the print before its first layer.
-    std::thread::sleep(Duration::from_millis(500));
+    // The watch has to see the print before its first layer. One look makes
+    // two connections, so a third says that a look is over. Time can't say it:
+    // each look also tries two closed ports, which Windows takes a second or
+    // more to give up on.
+    let started_at = bed.calls.load(Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(30);
+    while bed.calls.load(Ordering::SeqCst) < started_at + 3 {
+        assert!(Instant::now() < until, "the watch never looked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     {
         let mut state = bed.state.lock().unwrap();
         state.insert("layer".into(), json!(1));
         state["boxsInfo"]["materialBoxs"][0]["materials"][1]["selected"] = json!(1);
     }
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     while !hub.has_notices() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }

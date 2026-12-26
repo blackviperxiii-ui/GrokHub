@@ -33,3 +33,7 @@ winresource = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Keeps the tests out of the app's real data folder.
+nyx-core = { path = "../nyx-core", features = ["test-support"] }

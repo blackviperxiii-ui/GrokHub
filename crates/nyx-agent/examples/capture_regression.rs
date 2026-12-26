@@ -21,6 +21,7 @@ use nyx_agent::{
 };
 
 fn main() -> ExitCode {
+    nyx_core::test_support::data_dir::use_real_data_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse(&args) {
         Ok(o) => o,

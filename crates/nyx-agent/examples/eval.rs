@@ -2,6 +2,7 @@
 //! a hard dollar/token budget cap and never runs on default PR CI.
 
 fn main() {
+    nyx_core::test_support::data_dir::use_real_data_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match nyx_agent::parse_args(&args) {
         Ok(opts) => opts,

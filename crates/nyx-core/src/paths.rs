@@ -127,12 +127,15 @@ pub struct StartupMigrationReport {
 /// Migrate config, workspace, and model folders from legacy `GrokHub` / `.grokhub`
 /// / `GrokHub-Work` paths to their `NyxAgent` names idempotently on startup.
 pub fn migrate_startup_dirs() -> StartupMigrationReport {
-    migrate_startup_dirs_in(
-        cfg!(windows),
-        std::env::var_os("APPDATA"),
-        user_home(),
-        env_config_dir().is_some(),
-    )
+    let appdata = std::env::var_os("APPDATA");
+    let home = user_home();
+    // A test moves only the folders it made.
+    #[cfg(any(test, feature = "test-support"))]
+    let (appdata, home) = (
+        appdata.filter(|dir| crate::test_support::data_dir::is_scratch(Path::new(dir))),
+        home.filter(|dir| crate::test_support::data_dir::is_scratch(dir)),
+    );
+    migrate_startup_dirs_in(cfg!(windows), appdata, home, env_config_dir().is_some())
 }
 
 /// Pure testable core of [`migrate_startup_dirs`].
@@ -215,15 +218,22 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
 /// The app's own data folder when nothing pins another one:
 /// `%APPDATA%\NyxAgent` on Windows, else `<home>/.config/NyxAgent`, else
 /// `.nyxagent`. Every crate's `config_dir()` falls back to this, so the cabin,
-/// the agent, the shell and the hub all land in the same folder.
+/// the agent, the shell and the hub all land in the same folder. A test run
+/// gets a temp folder instead (`test_support::data_dir`).
 pub fn default_config_dir() -> PathBuf {
-    default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home())
+    let dir = default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home());
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::data_dir::stand_in(dir);
+    dir
 }
 
 /// Legacy pre-rename default data folder (`%APPDATA%\GrokHub`,
 /// `<home>/.config/GrokHub`, or `.grokhub`).
 pub fn legacy_default_config_dir() -> PathBuf {
-    legacy_default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home())
+    let dir = legacy_default_config_dir_in(cfg!(windows), std::env::var_os("APPDATA"), user_home());
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::data_dir::stand_in(dir);
+    dir
 }
 
 fn default_config_dir_for(
@@ -274,7 +284,21 @@ fn legacy_default_config_dir_in(
 
 /// `NYX_CONFIG` / `GROKHUB_CONFIG`, else [`default_config_dir`].
 pub fn config_dir() -> PathBuf {
-    env_config_dir().unwrap_or_else(default_config_dir)
+    let Some(dir) = env_config_dir() else {
+        return default_config_dir();
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let (appdata, home) = (std::env::var_os("APPDATA"), user_home());
+        crate::test_support::data_dir::refuse_real(
+            &dir,
+            &[
+                default_config_dir_in(cfg!(windows), appdata.clone(), home.clone()),
+                legacy_default_config_dir_in(cfg!(windows), appdata, home),
+            ],
+        );
+    }
+    dir
 }
 
 fn nonempty(value: Option<&str>) -> Option<String> {

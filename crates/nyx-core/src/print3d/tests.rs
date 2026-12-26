@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::matter_sidecar::{is_sealed, Fetch};
 use crate::model_download::sha256_hex;
@@ -12,7 +10,7 @@ use crate::runtime_download::PlatformAsset;
 
 use super::mesh_worker::{
     download_and_seal, install_dir, manifest_for_key, validate_manifest_urls, Manifest,
-    MeshWorkerClient, WorkerError, WorkerLaunch, ENTRY_NAME,
+    MeshWorkerClient, WorkerLaunch, ENTRY_NAME,
 };
 use super::slicer::{
     build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError, SliceRequest,
@@ -250,6 +248,9 @@ fn mesh_worker_seals_good_hash_and_refuses_bad_hash() {
 #[test]
 fn fake_slicer_runs_and_cancels_cleanly() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     let tmp = Scratch::new("fake-slicer");
     let stl = tmp.0.join("part.stl");
@@ -300,6 +301,9 @@ fn fake_slicer_runs_and_cancels_cleanly() {
 #[test]
 fn fake_mesh_worker_round_trip_and_cancel() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     let tmp = Scratch::new("fake-worker");
     let worker = tmp.0.join("worker");
@@ -340,7 +344,7 @@ fn fake_mesh_worker_round_trip_and_cancel() {
         )
         .unwrap_err();
     stopper.join().unwrap();
-    assert_eq!(err, WorkerError::Cancelled);
+    assert_eq!(err, super::mesh_worker::WorkerError::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 

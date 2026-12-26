@@ -625,7 +625,11 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
     let output_dir = models_dir(config_dir).join("splits").join(stem);
     let mut job = SplitJob::k2_plus(input, output_dir, config_dir.to_path_buf());
     job.build_volume_mm = K2_PLUS_BUILD_MM;
-    split_on_host(&job)
+    let outcome = split_on_host(&job)?;
+    match outcome.not_split() {
+        Some(why) => Err(why),
+        None => Ok(outcome),
+    }
 }
 
 #[cfg(test)]
@@ -784,34 +788,68 @@ mod tests {
         assert!(!is_k2_plus(Some("K1 Max"), "corner"));
     }
 
+    /// A 400 x 40 x 40 mm bar, longer than the K2 Plus.
+    fn bar_stl() -> Vec<u8> {
+        let corner = |i: usize| {
+            [
+                if i & 1 == 0 { 0.0f32 } else { 400.0 },
+                if i & 2 == 0 { 0.0 } else { 40.0 },
+                if i & 4 == 0 { 0.0 } else { 40.0 },
+            ]
+        };
+        let faces = [
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 6, 7],
+            [2, 7, 3],
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+        ];
+        let mut out = vec![0u8; 80];
+        out.extend((faces.len() as u32).to_le_bytes());
+        for face in faces {
+            out.extend([0u8; 12]);
+            for v in face.into_iter().flat_map(corner) {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend([0u8; 2]);
+        }
+        out
+    }
+
+    /// With no split tool on this computer the button says why. With Python
+    /// and the mesh worker's packages, the real worker cuts the bar.
     #[test]
-    fn print_lab_split_fits_an_oversized_bar_with_connectors() {
+    fn print_lab_split_makes_parts_that_fit_or_says_why() {
         let dir = temp_dir("split");
         let models = dir.join(MODELS_DIR);
         std::fs::create_dir_all(&models).unwrap();
-        let bar = models.join("bar.stl");
-        let script = dir.join("make_bar.py");
-        std::fs::write(
-            &script,
-            "import trimesh,sys\ntrimesh.creation.box(extents=[400.0,40.0,40.0]).export(sys.argv[1])\n",
-        )
-        .unwrap();
-        let status = std::process::Command::new("python3")
-            .args([script.to_str().unwrap(), bar.to_str().unwrap()])
-            .status()
-            .unwrap();
-        assert!(status.success(), "python3 must write the oversized fixture");
-        let got = split_named_model(&dir, "bar.stl").unwrap();
-        assert_eq!(got.route, nyx_core::print3d::SplitRoute::ManifoldPlane);
-        assert!(got.parts.len() >= 2, "{}", got.parts.len());
-        assert!(got.connectors >= 1, "connectors={}", got.connectors);
-        assert!(!got.purchased);
-        for part in &got.parts {
-            assert!(part.path.is_file(), "{}", part.path.display());
-            assert!(part.fits);
-            assert!(part.extents_mm[0] <= 350.0);
-            assert!(part.extents_mm[1] <= 350.0);
-            assert!(part.extents_mm[2] <= 350.0);
+        std::fs::write(models.join("bar.stl"), bar_stl()).unwrap();
+        let real = nyx_core::test_support::mesh_worker::python_with_mesh_packages().is_some();
+        match split_named_model(&dir, "bar.stl") {
+            Ok(got) => {
+                assert!(got.parts.len() >= 2, "{}", got.parts.len());
+                assert!(!got.purchased);
+                for part in &got.parts {
+                    assert!(part.path.is_file(), "{}", part.path.display());
+                    assert!(part.fits);
+                    assert!(part.extents_mm.iter().all(|mm| *mm <= 350.0));
+                }
+                if real {
+                    assert_eq!(got.route, nyx_core::print3d::SplitRoute::ManifoldPlane);
+                    assert!(got.connectors >= 1, "connectors={}", got.connectors);
+                }
+            }
+            Err(why) => {
+                assert!(!real, "{why}");
+                assert!(why.starts_with("Nothing was split: "), "{why}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

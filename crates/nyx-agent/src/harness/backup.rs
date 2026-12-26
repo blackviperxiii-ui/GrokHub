@@ -418,7 +418,7 @@ fn is_symlink_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
     }
     #[cfg(windows)]
     {
-        return fs::read_link(path).is_ok();
+        fs::read_link(path).is_ok()
     }
     #[cfg(not(windows))]
     {

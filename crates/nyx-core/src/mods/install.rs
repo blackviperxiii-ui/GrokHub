@@ -435,7 +435,7 @@ fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
     #[cfg(windows)]
     {
-        return std::fs::read_link(path).is_ok();
+        std::fs::read_link(path).is_ok()
     }
     #[cfg(not(windows))]
     {
