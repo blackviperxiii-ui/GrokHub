@@ -1,18 +1,17 @@
-import { useEffect, useState } from "react";
-import { errorText } from "../../errorText";
+import { useCallback, useState, type ReactNode } from "react";
+import { PRODUCT_NAME } from "../../brand";
 import { PageShell } from "../../LayoutPrimitives";
-import { Toggle } from "../../Toggle";
 import { PageHead } from "../../ui";
+import { ErrorCard } from "../page-boundary/ErrorCard";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
 import {
   printLabFilament,
   printLabFleet,
   printLabTelemetry,
-  type FilamentLedger,
   type FleetCard,
-  type TelemetryView,
 } from "./api";
 import { HeadlessPreviews } from "./HeadlessPreviews";
+import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
 
@@ -39,32 +38,57 @@ function tempLine(label: string, temp: { now: number; target: number } | null): 
   return `${label} ${Math.round(temp.now)}/${Math.round(temp.target)} °C`;
 }
 
-function PrinterCard({ card }: { card: FleetCard }) {
-  const [telemetry, setTelemetry] = useState<TelemetryView | null>(null);
-  const [calibration, setCalibration] = useState(card.k2Plus);
+/** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
+function LoadedTab<T>({
+  load,
+  what,
+  children,
+}: {
+  load: () => Promise<T>;
+  what: string;
+  children: (value: T) => ReactNode;
+}) {
+  const { state, reload } = useLoad(load);
+  return (
+    <>
+      <div className="print-lab-tab-actions">
+        <button type="button" onClick={reload} disabled={state.kind === "loading"}>
+          Refresh
+        </button>
+      </div>
+      {state.kind === "loading" && <p role="status">Loading {what}…</p>}
+      {state.kind === "failed" && (
+        <ErrorCard message={`Couldn't load ${what}: ${state.text}`} label={`Error loading ${what}`} onRetry={reload} />
+      )}
+      {state.kind === "ready" && children(state.value)}
+    </>
+  );
+}
 
-  useEffect(() => {
-    let live = true;
-    printLabTelemetry(card.name).then(
-      (view) => {
-        if (!live) return;
-        setTelemetry(view);
-        setCalibration(view.calibrationDefault);
-      },
-      () => {
-        if (live) setTelemetry(null);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [card.name]);
+function PrinterCard({ card }: { card: FleetCard }) {
+  const load = useCallback(() => printLabTelemetry(card.name), [card.name]);
+  const { state, reload } = useLoad(load);
+  const telemetry = state.kind === "ready" ? state.value : null;
+  const silent = telemetry && !telemetry.reachable ? (telemetry.error ?? "This printer didn't answer.") : null;
+  // A USB printer is never read from here, so trying again can't help.
+  const usbNote = card.lan ? null : silent;
+  const problem = state.kind === "failed" ? `Couldn't check this printer: ${state.text}` : card.lan ? silent : null;
 
   return (
     <article className="print-lab-card" aria-label={card.name}>
       <h3>{card.name}</h3>
       <p>{card.link}</p>
-      {telemetry?.reachable ? (
+      {state.kind === "loading" && <p role="status">Checking this printer…</p>}
+      {usbNote && <p>{usbNote}</p>}
+      {problem && (
+        <div role="alert">
+          <p>{problem}</p>
+          <button type="button" className="quiet" onClick={reload} aria-label={`Retry ${card.name}`}>
+            Retry
+          </button>
+        </div>
+      )}
+      {telemetry?.reachable && (
         <>
           <p>{telemetry.model ?? telemetry.bucket ?? "Printer"}</p>
           <p>{telemetry.state ?? "unknown"}</p>
@@ -72,8 +96,6 @@ function PrinterCard({ card }: { card: FleetCard }) {
           <p>{tempLine("Bed", telemetry.bed)}</p>
           {telemetry.progressPct !== null && <p>Progress {Math.round(telemetry.progressPct)}%</p>}
         </>
-      ) : (
-        <p>{telemetry?.error ?? "Waiting for telemetry."}</p>
       )}
       <div className="print-lab-webcam" aria-label={`${card.name} webcam`}>
         Webcam placeholder
@@ -86,77 +108,51 @@ function PrinterCard({ card }: { card: FleetCard }) {
           </li>
         ))}
       </ul>
-      <Toggle
-        checked={calibration}
-        onChange={setCalibration}
-        ariaLabel={`${card.name} calibration`}
-      >
-        Calibration {calibration ? "on" : "off"}
-      </Toggle>
+      {/* The rule each print follows (nyx-core SelfTest). Nothing saves a choice per printer. */}
+      {(telemetry?.calibrationDefault ?? card.k2Plus) && (
+        <p>
+          {PRODUCT_NAME} levels and calibrates before each print it starts, except with TPU or when you ask it to skip that.
+        </p>
+      )}
     </article>
   );
 }
 
 function PrintersTab() {
-  const [printers, setPrinters] = useState<FleetCard[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    printLabFleet().then(
-      (view) => {
-        if (live) setPrinters(view.printers);
-      },
-      (err) => {
-        if (live) setError(errorText(err));
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  if (error) return <p role="alert">{error}</p>;
-  if (printers.length === 0) return <p>No printers saved yet.</p>;
   return (
-    <div className="print-lab-fleet">
-      {printers.map((card) => (
-        <PrinterCard key={card.name} card={card} />
-      ))}
-    </div>
+    <LoadedTab load={printLabFleet} what="your printers">
+      {({ printers }) =>
+        printers.length === 0 ? (
+          <p>No printers saved yet.</p>
+        ) : (
+          <div className="print-lab-fleet">
+            {printers.map((card) => (
+              <PrinterCard key={card.name} card={card} />
+            ))}
+          </div>
+        )
+      }
+    </LoadedTab>
   );
 }
 
 function FilamentTab() {
-  const [ledger, setLedger] = useState<FilamentLedger | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    printLabFilament().then(
-      (view) => {
-        if (live) setLedger(view);
-      },
-      (err) => {
-        if (live) setError(errorText(err));
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  if (error) return <p role="alert">{error}</p>;
-  if (!ledger) return <p>Loading the filament ledger…</p>;
-  if (ledger.spools.length === 0) return <p>No filament recorded yet.</p>;
   return (
-    <ul>
-      {ledger.spools.map((spool) => (
-        <li key={spool.id}>
-          {spool.material} {spool.color} · {Math.round(spool.grams)} g · {spool.printer}
-        </li>
-      ))}
-    </ul>
+    <LoadedTab load={printLabFilament} what="the filament ledger">
+      {({ spools }) =>
+        spools.length === 0 ? (
+          <p>No filament recorded yet.</p>
+        ) : (
+          <ul>
+            {spools.map((spool) => (
+              <li key={spool.id}>
+                {spool.material} {spool.color} · {Math.round(spool.grams)} g · {spool.printer}
+              </li>
+            ))}
+          </ul>
+        )
+      }
+    </LoadedTab>
   );
 }
 

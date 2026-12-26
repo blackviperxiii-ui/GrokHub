@@ -17,6 +17,12 @@
   margin-bottom: 12px;
 }
 
+.print-lab-tab-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+
 .print-lab-fleet {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));

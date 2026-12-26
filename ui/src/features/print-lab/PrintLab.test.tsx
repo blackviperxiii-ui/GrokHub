@@ -94,8 +94,7 @@ describe("PrintLab", () => {
     await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
     expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
     expect(screen.getByLabelText("K2 Plus webcam")).toBeVisible();
-    expect(screen.getByText(/Box 1 slot 1: PLA/)).toBeVisible();
-    expect(screen.getByRole("switch", { name: "K2 Plus calibration" })).toHaveAttribute("aria-checked", "true");
+    expect(await screen.findByText(/Box 1 slot 1: PLA/)).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
     expect(await screen.findByText(/PLA #112233/)).toBeVisible();
@@ -114,5 +113,103 @@ describe("PrintLab", () => {
     await user.click(screen.getByRole("button", { name: "Clear model" }));
     expect(await screen.findByText("Viewport pane (default)")).toBeVisible();
     expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith(undefined);
+  });
+
+  async function openTab(name: string) {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    await user.click(screen.getByRole("tab", { name }));
+    return user;
+  }
+
+  it("says no printers are saved only once the fleet has loaded empty", async () => {
+    let answer: (fleet: api.FleetView) => void = () => {};
+    vi.mocked(api.printLabFleet).mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await openTab("Printers & CFS");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading your printers…");
+    expect(screen.queryByText("No printers saved yet.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+
+    answer({ printers: [] });
+    expect(await screen.findByText("No printers saved yet.")).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("shows why the fleet didn't load and tries again on Retry", async () => {
+    vi.mocked(api.printLabFleet).mockRejectedValueOnce(new Error("fleet.toml is not readable"));
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your printers: fleet.toml is not readable");
+    expect(screen.queryByText("No printers saved yet.")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows why a printer check failed and tries again on Retry", async () => {
+    vi.mocked(api.printLabTelemetry).mockRejectedValueOnce(new Error("socket closed"));
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't check this printer: socket closed");
+    expect(screen.queryByText("Checking this printer…")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry K2 Plus" }));
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers Retry when a printer doesn't answer", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabTelemetry).mockResolvedValueOnce({ ...online, reachable: false, error: "No answer from 192.168.1.40." });
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("No answer from 192.168.1.40.");
+    await user.click(screen.getByRole("button", { name: "Retry K2 Plus" }));
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+  });
+
+  it("explains a USB printer without an error or a Retry that can't help", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [{ name: "K2 Plus", link: "USB", lan: false, k2Plus: true }] });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...online, reachable: false, error: "USB telemetry needs an explicit connection in Chat." });
+    await openTab("Printers & CFS");
+    expect(await screen.findByText("USB telemetry needs an explicit connection in Chat.")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
+  it("reads the printers and their temperatures again on Refresh", async () => {
+    const before = await api.printLabTelemetry("K2 Plus");
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "Garage K1", link: "192.168.1.41", lan: true, k2Plus: false }],
+    });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...before, nozzle: { now: 220, target: 220 } });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("heading", { name: "Garage K1" })).toBeVisible();
+    expect(await screen.findByText("Nozzle 220/220 °C")).toBeVisible();
+  });
+
+  it("states the calibration rule and offers no switch that would forget it", async () => {
+    await openTab("Printers & CFS");
+    expect(await screen.findByText(/levels and calibrates before each print/)).toBeVisible();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  });
+
+  it("claims nothing about calibration for a printer the app has no default for", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...online, calibrationDefault: false });
+    await openTab("Printers & CFS");
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    expect(screen.queryByText(/calibrat/i)).not.toBeInTheDocument();
+  });
+
+  it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {
+    vi.mocked(api.printLabFilament).mockRejectedValueOnce(new Error("ledger is locked"));
+    const user = await openTab("Filament Ledger");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load the filament ledger: ledger is locked");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/PLA #112233/)).toBeVisible();
+
+    vi.mocked(api.printLabFilament).mockResolvedValue({ spools: [] });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("No filament recorded yet.")).toBeVisible();
   });
 });
