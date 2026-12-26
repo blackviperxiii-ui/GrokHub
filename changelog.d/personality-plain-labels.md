@@ -1,0 +1,1 @@
+- Personality: plain wording for tone changes in What Nyx Learned & Growth, and a Run Get to know you button.

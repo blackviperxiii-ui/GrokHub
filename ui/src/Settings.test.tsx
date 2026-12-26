@@ -62,9 +62,9 @@ vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
 const personality = vi.hoisted(() => ({ throws: false }));
 vi.mock("./Personality", () => ({
-  Personality: ({ onOpenSoul, onOpenGrowth }: { onOpenSoul?: () => void; onOpenGrowth?: () => void }) => {
+  Personality: ({ onOpenSoul, onOpenGrowth, getToKnowYou }: { onOpenSoul?: () => void; onOpenGrowth?: () => void; getToKnowYou?: boolean }) => {
     if (personality.throws) throw new Error("personality blew up");
-    return <><p>Personality panel</p>{onOpenSoul && <button type="button" onClick={onOpenSoul}>Open SOUL</button>}{onOpenGrowth && <button type="button" onClick={onOpenGrowth}>Open Growth</button>}</>;
+    return <><p>Personality panel</p>{onOpenSoul && <button type="button" onClick={onOpenSoul}>Open SOUL</button>}{onOpenGrowth && <button type="button" onClick={onOpenGrowth}>Open Growth</button>}{getToKnowYou && <p>Can get to know you</p>}</>;
   },
 }));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
@@ -250,6 +250,26 @@ describe("Settings", () => {
     expect(searchSettings(DESKTOP, "soul").some((entry) => entry.id === "personality-nyx")).toBe(true);
     expect(searchSettings(DESKTOP, "growth").some((entry) => entry.id === "personality-growth")).toBe(true);
     expect(searchSettings(DESKTOP, "dynamic chat").some((entry) => entry.section === "personality")).toBe(false);
+  });
+
+  it("offers Get to know you in Personality, and in search, only where it can open", async () => {
+    const found = (caps: Capabilities) =>
+      searchSettings(caps, "get to know").some((entry) => entry.id === "personality-get-to-know");
+    const web = { ...DESKTOP, autoSetup: false };
+    expect(found(DESKTOP)).toBe(true);
+    expect(found(web)).toBe(false);
+
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Personality");
+    expect(await screen.findByText("Can get to know you")).toBeInTheDocument();
+    unmount();
+
+    render(<Settings caps={web} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Personality");
+    expect(await screen.findByText("Personality panel")).toBeInTheDocument();
+    expect(screen.queryByText("Can get to know you")).toBeNull();
   });
 
   it("a section that throws keeps both menus, and another section still opens", async () => {

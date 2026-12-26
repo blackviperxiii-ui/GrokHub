@@ -626,7 +626,9 @@ export function Settings({
                   onToast={emitToast}
                 />
               )}
-              {section === "personality" && <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} />}
+              {section === "personality" && (
+                <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} getToKnowYou={Boolean(caps.autoSetup)} />
+              )}
               {section === "playbooks" && (
                 <>
                   <Playbooks />
