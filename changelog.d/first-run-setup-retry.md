@@ -1,0 +1,1 @@
+- First-run setup now offers Try again when apps, skills, the local model check or the notes search fails to load, says why a connector sign-in did not work, keeps errors on the step they came from, holds its buttons while it works, and shows the Mac shortcut for the palette on a Mac.
