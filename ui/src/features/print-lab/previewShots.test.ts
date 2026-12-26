@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseHeadlessPreviews, PREVIEW_MISSING_NOTE, previewKindLabel } from "./headlessPreviews";
+import { parseHeadlessPreviews, PREVIEW_MISSING_NOTE, previewKindLabel } from "./previewShots";
 
 const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
