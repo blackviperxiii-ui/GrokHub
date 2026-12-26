@@ -177,6 +177,25 @@
   }
 }
 
+.team-filter,
+.team-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
+.team-filter-chips {
+  gap: var(--space-8);
+}
+
+.team-filter-chips button[aria-pressed="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+  box-shadow: inset 0 0 0 1px var(--red);
+  font-weight: 600;
+}
+
 .team-hint {
   display: flex;
   flex-wrap: wrap;

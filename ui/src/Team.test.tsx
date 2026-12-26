@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Activity } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CLEAR_FILTER, NO_MATCHING_TASKS } from "./features/team/taskLogFilter";
 import type { AgentProfile, AgentTask, AgentTeam, PairedComputer, TeamPage } from "./teamApi";
 
 const api = vi.hoisted(() => ({
@@ -667,6 +668,116 @@ describe("Team poll errors and repeat saves", () => {
       finish(PAGE);
     });
     expect(await screen.findByText("Saved Writer.")).toBeInTheDocument();
+  });
+});
+
+describe("filtering the task log", () => {
+  const entry = (id: string, from: AgentTask["from"], to: string, state: AgentTask["state"]): AgentTask => ({
+    id,
+    from,
+    to,
+    state,
+    asked: id,
+    reply: "",
+    started_ms: 1,
+    ended_ms: 2,
+  });
+  const LOG = [
+    entry("sent", "person", "writer", "TASK_STATE_SUBMITTED"),
+    entry("working", "person", "writer", "TASK_STATE_WORKING"),
+    entry("needs-answer", "person", "writer", "TASK_STATE_INPUT_REQUIRED"),
+    entry("needs-sign-in", "person", "writer", "TASK_STATE_AUTH_REQUIRED"),
+    entry("answered", "person", "writer", "TASK_STATE_COMPLETED"),
+    entry("stopped", "person", "writer", "TASK_STATE_CANCELED"),
+    entry("failed", "person", "writer", "TASK_STATE_FAILED"),
+    entry("refused", { agent: "planner" }, "writer", "TASK_STATE_REJECTED"),
+    entry("peer", { peer: "laptop-1" }, "writer", "TASK_STATE_COMPLETED"),
+  ];
+  const asked = () =>
+    within(screen.getByRole("list", { name: "Task log" }))
+      .getAllByRole("listitem")
+      .map((li) => li.querySelector(".card-title")?.textContent);
+  const chip = (label: string) =>
+    within(screen.getByRole("group", { name: "Filter by status" })).getByRole("button", { name: label });
+  const open = async (log: AgentTask[]) => {
+    api.getAgentTasks.mockResolvedValue(log);
+    render(<Team />);
+    await screen.findByRole("group", { name: "Filter by status" });
+  };
+  const agentSelect = () => screen.getByRole("combobox", { name: "Filter by agent" });
+
+  it("narrows to running or failed entries, and All brings everything back", async () => {
+    await open(LOG);
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: CLEAR_FILTER })).toBeNull();
+    expect(screen.getByText("9 entries")).toBeInTheDocument();
+
+    await userEvent.click(chip("Running"));
+    expect(asked()).toEqual(["sent", "working", "needs-answer", "needs-sign-in"]);
+    expect(chip("Running")).toHaveAttribute("aria-pressed", "true");
+    expect(chip("All")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("4 of 9 entries")).toBeInTheDocument();
+
+    await userEvent.click(chip("Failed"));
+    expect(asked()).toEqual(["failed", "refused"]);
+
+    await userEvent.click(chip("All"));
+    expect(asked()).toHaveLength(9);
+  });
+
+  it("filters by an agent on either side of a message, with status, until cleared", async () => {
+    await open(LOG);
+    expect(within(agentSelect()).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All agents",
+      "Writer",
+      "Planner",
+    ]);
+
+    await userEvent.selectOptions(agentSelect(), "Planner");
+    expect(asked()).toEqual(["refused"]);
+    await userEvent.click(chip("Running"));
+    expect(screen.getByText(NO_MATCHING_TASKS)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Task log" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: CLEAR_FILTER }));
+    expect(asked()).toHaveLength(9);
+    expect(agentSelect()).toHaveValue("");
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(NO_MATCHING_TASKS)).toBeNull();
+  });
+
+  it("offers no agent list when only one agent is in the log", async () => {
+    await open([entry("answered", "person", "writer", "TASK_STATE_COMPLETED")]);
+    expect(screen.queryByRole("combobox", { name: "Filter by agent" })).toBeNull();
+    await userEvent.click(chip("Failed"));
+    expect(screen.getByText(NO_MATCHING_TASKS)).toBeInTheDocument();
+    expect(screen.getByText("0 of 1 entry")).toBeInTheDocument();
+  });
+
+  it("tells agents with the same name apart, and names a removed one by its id", async () => {
+    api.getTeam.mockResolvedValue({ ...PAGE, agents: [agent(), agent({ id: "writer-2" })], teams: [] });
+    await open([
+      entry("a", "person", "writer", "TASK_STATE_COMPLETED"),
+      entry("b", "person", "writer-2", "TASK_STATE_COMPLETED"),
+      entry("c", "person", "old-helper", "TASK_STATE_COMPLETED"),
+    ]);
+    expect(within(agentSelect()).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All agents",
+      "Writer (writer)",
+      "Writer (writer-2)",
+      "old-helper",
+    ]);
+  });
+
+  it("starts unfiltered after the log is cleared", async () => {
+    api.clearAgentTasks.mockResolvedValue();
+    await open(LOG);
+    await userEvent.click(chip("Failed"));
+    await userEvent.click(screen.getByRole("button", { name: "Clear log" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(await screen.findByText(TASKS_EMPTY)).toBeInTheDocument();
+    expect(screen.getByText("0 entries")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Filter by status" })).toBeNull();
   });
 });
 

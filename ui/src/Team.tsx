@@ -20,6 +20,7 @@ import {
 import { ago } from "./Devices";
 import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
+import { NO_MATCHING_TASKS, TASK_OUTCOMES, TaskLogFilter, useTaskFilter, type TaskOutcome } from "./features/team/taskLogFilter";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 import "./features/team/Team.css";
@@ -94,13 +95,15 @@ function computerLabel(c: PairedComputer, all: PairedComputer[], now: number): s
   return `${c.name} · ${seen}${twin ? ` · ${idTail(c.id)}` : ""}`;
 }
 
-/** The start of a direct message: Nyx hands what follows to the agent. It
- * carries the id only when the name could also mean another agent: its name in
- * any case, or its id (a renamed agent keeps the old one). */
-function chatPrompt(a: AgentProfile, all: AgentProfile[]): string {
+/** The agent's name, with its id only when the name could also mean another
+ * agent: its name in any case, or its id (a renamed agent keeps the old one).
+ * A removed agent is left with its id. */
+function distinctName(id: string, all: AgentProfile[]): string {
+  const a = all.find((o) => o.id === id);
+  if (!a) return id;
   const name = a.name.toLowerCase();
-  const twin = all.some((o) => o.id !== a.id && (o.name.toLowerCase() === name || o.id === name));
-  return `Ask my agent ${a.name}${twin ? ` (${a.id})` : ""}: `;
+  const twin = all.some((o) => o.id !== id && (o.name.toLowerCase() === name || o.id === name));
+  return twin ? `${a.name} (${id})` : a.name;
 }
 
 /** A file id from a name: lowercase letters, digits and dashes, at most 40
@@ -221,22 +224,12 @@ function useDiscardGuard<T>() {
   };
 }
 
-function taskPillClass(state: AgentTaskState): string {
-  switch (state) {
-    case "TASK_STATE_COMPLETED":
-      return " team-pill--ok";
-    case "TASK_STATE_FAILED":
-    case "TASK_STATE_REJECTED":
-      return " team-pill--error";
-    case "TASK_STATE_WORKING":
-    case "TASK_STATE_SUBMITTED":
-    case "TASK_STATE_INPUT_REQUIRED":
-    case "TASK_STATE_AUTH_REQUIRED":
-      return " team-pill--warn";
-    default:
-      return "";
-  }
-}
+const PILL_CLASSES: Record<TaskOutcome, string> = {
+  running: " team-pill--warn",
+  answered: " team-pill--ok",
+  failed: " team-pill--error",
+  stopped: "",
+};
 
 function SkeletonCard({ text }: { text: string }) {
   return (
@@ -269,6 +262,7 @@ export function Team({
   const agent = agentGuard.draft;
   const team = teamGuard.draft;
   const [confirm, setConfirm] = useState<Confirm>(null);
+  const filter = useTaskFilter(tasks ?? []);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail, clear } = useNote();
   const tasksSeq = useRef(0);
@@ -381,6 +375,7 @@ export function Team({
       tasksSeq.current += 1;
       setTasks([]);
       setConfirm(null);
+      filter.clear();
       ok("Cleared the task log.");
     } catch (err) {
       fail(err);
@@ -510,7 +505,7 @@ export function Team({
                       ) : (
                         <div className="card-buttons">
                           {onChat && (
-                            <button type="button" className="quiet" onClick={() => onChat(chatPrompt(a, page.agents))}>
+                            <button type="button" className="quiet" onClick={() => onChat(`Ask my agent ${distinctName(a.id, page.agents)}: `)}>
                               Chat
                             </button>
                           )}
@@ -653,6 +648,7 @@ export function Team({
           <h2>Task log</h2>
           {tasks !== null && (
             <span className="team-section-meta">
+              {filter.active && `${filter.matches.length} of `}
               {tasks.length} {tasks.length === 1 ? "entry" : "entries"}
             </span>
           )}
@@ -681,41 +677,46 @@ export function Team({
                 </button>
               </div>
             )}
-            <ul className="rows" aria-label="Task log">
-              {tasks.map((t) => {
-                const who =
-                  t.from === "person"
-                    ? "You"
-                    : "agent" in t.from
-                      ? name(t.from.agent)
-                      : "A paired computer";
-                const endedText = new Date(t.ended_ms).toLocaleString(undefined, {
-                  month: "short",
-                  day: "numeric",
-                  hour: "numeric",
-                  minute: "2-digit",
-                });
-                const taskMeta = [`${who} asked ${name(t.to)}`, endedText].filter(Boolean).join(" · ");
-                return (
-                  <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
-                    <div className="team-card-head">
-                      <div className="card-title">{t.asked}</div>
-                      <span className={`team-pill${taskPillClass(t.state)}`}>
-                        <span className="team-dot" aria-hidden="true" />
-                        {STATE_LABELS[t.state]}
-                      </span>
-                    </div>
-                    <div className="card-status">{taskMeta}</div>
-                    {t.reply && (
-                      <details>
-                        <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
-                        <p className="team-reply">{t.reply}</p>
-                      </details>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <TaskLogFilter filter={filter} agentLabel={(id) => distinctName(id, page?.agents ?? [])} />
+            {filter.matches.length === 0 ? (
+              <p className="empty">{NO_MATCHING_TASKS}</p>
+            ) : (
+              <ul className="rows" aria-label="Task log">
+                {filter.matches.map((t) => {
+                  const who =
+                    t.from === "person"
+                      ? "You"
+                      : "agent" in t.from
+                        ? name(t.from.agent)
+                        : "A paired computer";
+                  const endedText = new Date(t.ended_ms).toLocaleString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  });
+                  const taskMeta = [`${who} asked ${name(t.to)}`, endedText].filter(Boolean).join(" · ");
+                  return (
+                    <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
+                      <div className="team-card-head">
+                        <div className="card-title">{t.asked}</div>
+                        <span className={`team-pill${PILL_CLASSES[TASK_OUTCOMES[t.state]] ?? ""}`}>
+                          <span className="team-dot" aria-hidden="true" />
+                          {STATE_LABELS[t.state]}
+                        </span>
+                      </div>
+                      <div className="card-status">{taskMeta}</div>
+                      {t.reply && (
+                        <details>
+                          <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
+                          <p className="team-reply">{t.reply}</p>
+                        </details>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </>
         )}
       </section>
