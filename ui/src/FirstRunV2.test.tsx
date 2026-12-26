@@ -1,6 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CatalogRow, ConnectorRow, ConnectorsChanged } from "./api";
+import type { FirstRunV2Step } from "./firstRunV2Api";
 import type { Drafts, OnboardAct, OnboardReply } from "./onboardApi";
 
 const mock = vi.hoisted(() => ({
@@ -45,17 +47,76 @@ const DONE: OnboardReply = {
   note: null,
 };
 
+const LOCAL_AI = {
+  status: { tier: "", model: "", state: "Not set up", reason: "", tokS: "", memory: "" },
+  picker: { models: [], onThisPc: [], selected: "" },
+  engine: { state: "missing", version: "", sizeLabel: "", hint: "", button: "", progress: null, error: null },
+};
+
+const LINEAR: CatalogRow = {
+  id: "linear",
+  name: "Linear",
+  publisher: "Linear",
+  category: "work",
+  description: "Issues",
+  auth: "oauth",
+  keyHint: "",
+  target: "",
+  installed: false,
+  source: "",
+  permissions: "",
+  tools: [],
+};
+
+function linearRow(over: Partial<ConnectorRow> = {}): ConnectorsChanged {
+  return {
+    status: "Added Linear. Sign in to finish",
+    rows: [
+      {
+        name: "linear",
+        status: "not checked",
+        tools: 0,
+        error: "",
+        detail: "",
+        account: "",
+        needsSignIn: true,
+        tokenSignIn: false,
+        browserSignIn: true,
+        keyHint: null,
+        canDisconnect: true,
+        enabled: true,
+        toolRows: [],
+        ...over,
+      },
+    ],
+  };
+}
+
+/** A promise the test settles by hand, for what shows while a call is still running. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 beforeEach(() => {
   localStorage.clear();
   reopenFirstRunV2();
   mock.onboard.mockReset().mockResolvedValue(DONE);
   mock.connectorCatalog.mockReset().mockResolvedValue({ rows: [], note: null });
   mock.getSkills.mockReset().mockResolvedValue({ rows: [] });
-  mock.getLocalAi.mockReset().mockResolvedValue({
-    status: { tier: "", model: "", state: "Not set up", reason: "", tokS: "", memory: "" },
-    picker: { models: [], onThisPc: [], selected: "" },
-    engine: { state: "missing", version: "", sizeLabel: "", hint: "", button: "", progress: null, error: null },
-  } as never);
+  mock.getLocalAi.mockReset().mockResolvedValue(LOCAL_AI);
+  mock.addCatalogConnector.mockReset().mockResolvedValue(linearRow());
+  mock.signInConnector.mockReset().mockResolvedValue(linearRow({ status: "connected" }));
+  mock.setSkillOn.mockReset().mockResolvedValue({ rows: [] });
 });
 
 describe("FirstRunV2", () => {
@@ -138,8 +199,170 @@ describe("FirstRunV2", () => {
     expect(line).not.toHaveClass("warn");
     expect(line).toHaveAttribute("role", "status");
   });
+
+  it("Connect apps offers Try again when the catalog fails, then lists the apps", async () => {
+    mock.connectorCatalog.mockRejectedValueOnce(new Error("The catalog did not answer."));
+    mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The catalog did not answer.");
+    expect(screen.queryByText("Loading catalog…")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Linear")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Connect apps" })).toHaveFocus();
+  });
+
+  it("Pick skills offers Try again when the skills fail to load", async () => {
+    mock.getSkills.mockRejectedValueOnce(new Error("Could not read skills."));
+    mock.getSkills.mockResolvedValue({
+      rows: [{ name: "tdd", description: "Test first", trigger: "", on: false }],
+    });
+    saveAt("skills");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read skills.");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("tdd")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Local model stops saying it is checking when the check fails, and Try again reads it", async () => {
+    mock.getLocalAi.mockRejectedValueOnce(new Error("Could not read this PC."));
+    saveAt("local");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read this PC.");
+    expect(screen.queryByText("Checking this PC…")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/This PC can run a local model/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Import notes does not claim nothing was found when the look failed", async () => {
+    saveAt("import");
+    mock.onboard.mockResolvedValueOnce(DONE);
+    mock.onboard.mockRejectedValueOnce(new Error("Could not look for notes."));
+    mock.onboard.mockResolvedValue({ ...DONE, importSources: [{ id: "cursor", label: "Cursor" }] });
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not look for notes.");
+    expect(screen.queryByText(/No importable workspace found/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Add notes" })).toBeInTheDocument();
+  });
+
+  it("an error stays on the step it came from", async () => {
+    mock.connectorCatalog.mockRejectedValueOnce(new Error("The catalog did not answer."));
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await screen.findByRole("alert");
+    await userEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByRole("dialog", { name: "Pick skills" })).toBeInTheDocument();
+    expect(screen.queryByText("The catalog did not answer.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("a load that fails after the user moved on shows nothing on the next step", async () => {
+    const slow = deferred<never>();
+    mock.connectorCatalog.mockReturnValueOnce(slow.promise);
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Next" }));
+    await screen.findByRole("dialog", { name: "Pick skills" });
+    await act(async () => slow.reject(new Error("The catalog did not answer.")));
+    expect(screen.queryByText("The catalog did not answer.")).toBeNull();
+  });
+
+  it("a status line does not follow the user to the next step", async () => {
+    const drafts: Drafts = { user: "", soul: "", memory: "", rows: [] };
+    mock.onboard.mockResolvedValue({
+      ...DONE,
+      importSources: [{ id: "cursor", label: "Cursor" }],
+      drafts,
+      saved: { files: ["USER.md"], skipped: [], rows: 0, amr: false },
+    });
+    saveAt("import");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add notes" }));
+    await screen.findByText("Saved notes from Cursor.");
+    await userEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByRole("dialog", { name: "Quick tour" })).toBeInTheDocument();
+    expect(screen.queryByText("Saved notes from Cursor.")).toBeNull();
+  });
+
+  it.each([
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "Press ⌘K for the palette"],
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Press Ctrl+K for the palette"],
+  ])("the tour names the palette shortcut for %s", async (agent, copy) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(agent);
+    saveAt("tour");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByRole("dialog", { name: "Quick tour" })).toHaveTextContent(copy);
+  });
+
+  it("says why a sign-in did not work, whether the call fails or its row does", async () => {
+    mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    mock.signInConnector.mockRejectedValueOnce(new Error("The sign-in timed out."));
+    const first = render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The sign-in timed out.");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    first.unmount();
+
+    mock.signInConnector.mockResolvedValueOnce(
+      linearRow({ status: "error", error: "Linear turned the sign-in down." }),
+    );
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Linear turned the sign-in down.");
+  });
+
+  it("turns the footer off while a sign-in waits, and says what it waits for", async () => {
+    const signIn = deferred<ConnectorsChanged>();
+    mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    mock.signInConnector.mockReturnValueOnce(signIn.promise);
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Finish signing in to Linear in your browser",
+    );
+    expect(screen.getByRole("button", { name: "Skip setup" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+    await act(async () => signIn.resolve(linearRow({ status: "connected" })));
+    expect(screen.getByRole("button", { name: "Skip setup" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("turns Back off while a skill is being saved", async () => {
+    const save = deferred<{ rows: [] }>();
+    mock.getSkills.mockResolvedValue({
+      rows: [{ name: "tdd", description: "Test first", trigger: "", on: false }],
+    });
+    mock.setSkillOn.mockReturnValueOnce(save.promise);
+    saveAt("skills");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Off" }));
+    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
+    await act(async () => save.resolve({ rows: [] }));
+    expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "On" })).toBeInTheDocument();
+  });
+
+  it("Esc still leaves while a sign-in waits, and its late failure stays out of a reopened window", async () => {
+    const signIn = deferred<ConnectorsChanged>();
+    mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    mock.signInConnector.mockReturnValueOnce(signIn.promise);
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add" }));
+    await screen.findByRole("status");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => {
+      window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { firstRunV2: true } }));
+    });
+    expect(await screen.findByRole("button", { name: "Next" })).toBeEnabled();
+    await act(async () => signIn.reject(new Error("The sign-in timed out.")));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });
 
-function saveAt(step: "task" | "import" | "tour") {
+function saveAt(step: FirstRunV2Step) {
   localStorage.setItem("shell.firstRunV2", JSON.stringify({ stage: "pending", step }));
 }

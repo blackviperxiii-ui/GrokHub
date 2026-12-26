@@ -17,6 +17,7 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
+import { keyLabel } from "./features/rail/keyLabel";
 import {
   finishFirstRunV2,
   FIRST_RUN_V2_EVENT,
@@ -45,6 +46,9 @@ const TRACK_STEPS = FIRST_RUN_V2_ORDER.filter((id) => id !== "done").map((id) =>
 /** Suggested skills to offer: cabin skills that help a first day. */
 const SKILL_HINTS = ["how", "viper-mode", "tdd", "verify-this", "land-it", "qa-walkthrough"];
 
+/** The one line under a step. "load" means the step's list never arrived, so it offers Try again. */
+type Notice = { kind: "load" | "error" | "status"; text: string };
+
 export function FirstRunV2({
   after,
   auto = true,
@@ -59,8 +63,8 @@ export function FirstRunV2({
 }) {
   const [progress, setProgress] = useState<FirstRunV2Progress>(() => loadFirstRunV2());
   const [onboardPending, setOnboardPending] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [apps, setApps] = useState<CatalogRow[] | null>(null);
   const [pickedApps, setPickedApps] = useState<Set<string>>(() => new Set());
   const [skills, setSkills] = useState<SkillRow[] | null>(null);
@@ -69,11 +73,16 @@ export function FirstRunV2({
   const [sources, setSources] = useState<ImportSource[]>([]);
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  /** Goes up with each action and each step change, so a late answer can tell it is stale. */
+  const turn = useRef(0);
 
   const shown =
     after && !onboardPending && progress.stage === "pending" && progress.step !== "done";
 
   const takeProgress = useCallback((next: FirstRunV2Progress) => {
+    turn.current += 1;
+    setBusy(false);
+    setNotice(null);
     setProgress(next);
     saveFirstRunV2(next);
   }, []);
@@ -140,19 +149,25 @@ export function FirstRunV2({
   // Load step data when that step is current.
   useEffect(() => {
     if (!shown) return;
+    let alive = true;
+    const failed = (err: unknown) => {
+      if (alive) setNotice({ kind: "load", text: errorText(err) });
+    };
     const step = progress.step;
     if (step === "apps" && apps === null) {
       connectorCatalog(false).then(
         (view) => {
+          if (!alive) return;
           const wanted = new Set(SUGGESTED_APPS.map((a) => a.id));
           setApps(view.rows.filter((r) => wanted.has(r.id)).slice(0, 8));
         },
-        (err) => setError(errorText(err)),
+        failed,
       );
     }
     if (step === "skills" && skills === null) {
       getSkills().then(
         (page) => {
+          if (!alive) return;
           const ranked = [...page.rows].sort((a, b) => {
             const ai = SKILL_HINTS.indexOf(a.name);
             const bi = SKILL_HINTS.indexOf(b.name);
@@ -161,19 +176,26 @@ export function FirstRunV2({
           setSkills(ranked.slice(0, 8));
           setPickedSkills(new Set(ranked.filter((s) => s.on).map((s) => s.name).slice(0, 8)));
         },
-        (err) => setError(errorText(err)),
+        failed,
       );
     }
     if (step === "local" && local === null) {
-      getLocalAi().then(setLocal, (err) => setError(errorText(err)));
+      getLocalAi().then((view) => {
+        if (alive) setLocal(view);
+      }, failed);
     }
     if (step === "import" && sources.length === 0) {
       onboard({ act: "view" }).then(
-        (reply) => setSources(reply?.importSources ?? []),
-        () => {},
+        (reply) => {
+          if (alive) setSources(reply?.importSources ?? []);
+        },
+        failed,
       );
     }
-  }, [shown, progress.step, apps, skills, local, sources.length]);
+    return () => {
+      alive = false;
+    };
+  }, [shown, progress.step, apps, skills, local, sources.length, attempt]);
 
   if (!shown) return null;
 
@@ -184,6 +206,13 @@ export function FirstRunV2({
   };
   const finish = () => {
     takeProgress(finishFirstRunV2(false));
+  };
+  const loadFailed = notice?.kind === "load";
+  const retryLoad = () => {
+    setNotice(null);
+    setAttempt((n) => n + 1);
+    // The button leaves with the notice; keep the keyboard inside the window.
+    box.current?.focus();
   };
   const back = prevStep(step);
   const forward = nextStep(step);
@@ -196,7 +225,7 @@ export function FirstRunV2({
       body = (
         <>
           <p>Pick up to 8. Each uses the MCPs &amp; Connectors flow. Skip any you do not need.</p>
-          {apps === null && !error && <p className="note">Loading catalog…</p>}
+          {apps === null && !loadFailed && <p className="note">Loading catalog…</p>}
           <ul className="first-run-list" aria-label="Suggested apps">
             {(apps ?? []).map((row) => {
               const why = SUGGESTED_APPS.find((a) => a.id === row.id)?.why ?? row.description;
@@ -228,7 +257,7 @@ export function FirstRunV2({
       body = (
         <>
           <p>Turn on skills you want chat to use. You can change them later on the Skills page.</p>
-          {skills === null && !error && <p className="note">Loading skills…</p>}
+          {skills === null && !loadFailed && <p className="note">Loading skills…</p>}
           <ul className="first-run-list" aria-label="Skills">
             {(skills ?? []).map((row) => {
               const on = pickedSkills.has(row.name);
@@ -256,7 +285,7 @@ export function FirstRunV2({
       break;
     case "local":
       title = "Local model";
-      body = <LocalOffer view={local} />;
+      body = loadFailed ? null : <LocalOffer view={local} />;
       break;
     case "import":
       title = "Import notes";
@@ -267,7 +296,9 @@ export function FirstRunV2({
             computer. Add notes saves the merged drafts into USER.md, SOUL.md and MEMORY.md.
           </p>
           {sources.length === 0 ? (
-            <p className="note">No importable workspace found on this computer.</p>
+            !loadFailed && (
+              <p className="note">No importable workspace found on this computer.</p>
+            )
           ) : (
             <ul className="first-run-list" aria-label="Import sources">
               {sources.map((s) => (
@@ -318,8 +349,8 @@ export function FirstRunV2({
       body = (
         <>
           <p>
-            The left rail opens Home, Chat, Pulse and more. Press Ctrl+K for the palette. Connectors
-            and Skills sit under Make.
+            The left rail opens Home, Chat, Pulse and more. Press {keyLabel("Ctrl+K")} for the
+            palette. Connectors and Skills sit under Make.
           </p>
           <p className="note">Next, pick a first task — or skip and explore on your own.</p>
         </>
@@ -329,6 +360,25 @@ export function FirstRunV2({
       title = "You're ready";
       body = <p>Open Chat whenever you like. Re-run setup from Settings → Personal.</p>;
       break;
+  }
+
+  /** Run one action with the buttons off, then show what it returns. Leaving the
+   * step retires it: `live` turns false and its answer is dropped. */
+  async function runAction(work: (live: () => boolean) => Promise<Notice | null>) {
+    turn.current += 1;
+    const mine = turn.current;
+    const live = () => turn.current === mine;
+    setBusy(true);
+    setNotice(null);
+    let result: Notice | null;
+    try {
+      result = await work(live);
+    } catch (err) {
+      result = { kind: "error", text: errorText(err) };
+    }
+    if (!live()) return;
+    setBusy(false);
+    setNotice(result);
   }
 
   async function toggleApp(row: CatalogRow) {
@@ -341,12 +391,10 @@ export function FirstRunV2({
       return;
     }
     if (pickedApps.size >= 8) {
-      setError("You can connect up to 8 suggested apps here.");
+      setNotice({ kind: "error", text: "You can connect up to 8 suggested apps here." });
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
+    await runAction(async (live) => {
       const changed = await addCatalogConnector(row.id);
       setPickedApps((set) => new Set(set).add(row.id));
       setApps((list) =>
@@ -354,21 +402,21 @@ export function FirstRunV2({
           r.id === row.id ? { ...r, installed: changed.rows.some((c) => c.name === row.id) } : r,
         ) ?? list,
       );
-      if (row.auth === "oauth" || row.auth === "google") {
-        const name = changed.rows.find((c) => c.name === row.id)?.name ?? row.id;
-        await signInConnector(name).catch(() => {});
-      }
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
+      if ((row.auth !== "oauth" && row.auth !== "google") || !live()) return null;
+      // The sign-in waits for the browser for up to five minutes: say so, and name the way out.
+      setNotice({
+        kind: "status",
+        text: `Finish signing in to ${row.name} in your browser, or press Esc to skip setup.`,
+      });
+      const signed = await signInConnector(row.id);
+      const mine = signed.rows.find((c) => c.name === row.id);
+      if (mine?.status !== "error") return null;
+      return { kind: "error", text: errorText(mine.error || signed.status) };
+    });
   }
 
   async function toggleSkill(row: SkillRow, on: boolean) {
-    setBusy(true);
-    setError(null);
-    try {
+    await runAction(async () => {
       await setSkillOn(row.name, on);
       setPickedSkills((set) => {
         const next = new Set(set);
@@ -376,18 +424,12 @@ export function FirstRunV2({
         else next.delete(row.name);
         return next;
       });
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
+      return null;
+    });
   }
 
   async function importSource(source: ImportSource) {
-    setBusy(true);
-    setError(null);
-    setStatus(null);
-    try {
+    await runAction(async () => {
       const draft = await onboard({
         act: "draft",
         answers: {
@@ -404,32 +446,26 @@ export function FirstRunV2({
           remember: "",
         },
       });
-      if (!draft?.drafts) {
-        setError("Could not draft notes for import.");
-        return;
-      }
+      if (!draft?.drafts) return { kind: "error", text: "Could not draft notes for import." };
       const next = await onboard({
         act: "openclaw",
         drafts: draft.drafts,
         source: source.id,
       });
       if (!next?.drafts) {
-        setError(next?.note ?? "Could not import notes.");
-        return;
+        return { kind: "error", text: next?.note ?? "Could not import notes." };
       }
       const saved = await onboard({ act: "save", drafts: next.drafts });
       if (!saved?.saved) {
-        setError(saved?.note ?? next.note ?? "Could not save imported notes.");
-        return;
+        return {
+          kind: "error",
+          text: saved?.note ?? next.note ?? "Could not save imported notes.",
+        };
       }
-      if (next.note) setError(next.note);
-      else if (saved.note) setError(saved.note);
-      else setStatus(`Saved notes from ${source.label}.`);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
+      const note = next.note || saved.note;
+      if (note) return { kind: "error", text: note };
+      return { kind: "status", text: `Saved notes from ${source.label}.` };
+    });
   }
 
   return (
@@ -448,28 +484,38 @@ export function FirstRunV2({
         <h2 id="first-run-v2-title">{title}</h2>
         <StepTracker steps={TRACK_STEPS} current={step} label="First-run steps" />
         {body}
-        {error && <p className="note warn">{error}</p>}
-        {status && !error && (
-          <p className="note" role="status">
-            {status}
+        {notice && (
+          <p
+            className={notice.kind === "status" ? "note" : "note warn"}
+            role={notice.kind === "status" ? "status" : "alert"}
+          >
+            {notice.text}
+            {loadFailed && (
+              <>
+                {" "}
+                <button type="button" className="quiet" onClick={retryLoad}>
+                  Try again
+                </button>
+              </>
+            )}
           </p>
         )}
         <div className="first-run-foot">
-          <button type="button" className="chip first-run-skip" onClick={skipAll}>
+          <button type="button" className="chip first-run-skip" disabled={busy} onClick={skipAll}>
             Skip setup
           </button>
           {back && (
-            <button type="button" className="chip" onClick={() => go(back)}>
+            <button type="button" className="chip" disabled={busy} onClick={() => go(back)}>
               Back
             </button>
           )}
           {step !== "task" && step !== "done" && (
-            <button type="button" className="cta" onClick={() => go(forward)}>
+            <button type="button" className="cta" disabled={busy} onClick={() => go(forward)}>
               Next
             </button>
           )}
           {step === "task" && (
-            <button type="button" className="chip" onClick={finish}>
+            <button type="button" className="chip" disabled={busy} onClick={finish}>
               Skip task
             </button>
           )}
