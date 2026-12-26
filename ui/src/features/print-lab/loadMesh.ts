@@ -27,7 +27,7 @@ const UNIT_MM: Record<string, number | undefined> = {
 
 /** The first element of a 3MF model file, with its attributes. It steps over
  * comments, so a model element quoted in one doesn't count. */
-const ROOT_MODEL = /^\s*(?:<\?(?:(?!\?>)[\s\S])*\?>\s*|<!--(?:(?!-->)[\s\S])*-->\s*)*<(?:\w+:)?model(\s[^>]*)>/;
+const ROOT_MODEL = /^\s*(?:<\?(?:(?!\?>)[\s\S])*\?>\s*|<!DOCTYPE[^>]*>\s*|<!--(?:(?!-->)[\s\S])*-->\s*)*<(?:\w+:)?model(\s[^>]*)>/;
 
 /** Millimeters in the unit of a 3MF. The Three.js loader leaves its unit out. */
 function threeMfUnitMm(bytes: ArrayBuffer): number {

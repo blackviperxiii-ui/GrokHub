@@ -173,7 +173,8 @@ pub fn size_of(name: &str, bytes: &[u8]) -> Option<[f32; 3]> {
         "obj" => parse_obj(std::str::from_utf8(bytes).ok()?)?.size(),
         "3mf" => {
             let bounds = measure_3mf(bytes, THREEMF_MAX).ok()??;
-            Some(bounds.extents.map(|mm| mm as f32))
+            let size = bounds.extents.map(|mm| mm as f32);
+            size.iter().all(|mm| mm.is_finite()).then_some(size)
         }
         _ => None,
     }
@@ -714,7 +715,9 @@ mod tests {
     #[test]
     fn a_model_whose_size_cannot_be_read_says_so() {
         let missing = r#"<item objectid="1"/><item objectid="9"/>"#;
+        let huge = r#"<item objectid="1" transform="1e300 0 0 0 1 0 0 0 1 0 0 0"/>"#;
         for (name, bytes) in [
+            ("part.3mf", part_3mf("", huge)),
             (
                 "part.3mf",
                 part_3mf(r#" unit="parsec""#, r#"<item objectid="1"/>"#),

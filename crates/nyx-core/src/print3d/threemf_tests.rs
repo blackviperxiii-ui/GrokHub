@@ -158,6 +158,8 @@ fn a_file_that_unpacks_past_the_cap_is_not_measured() {
     assert!(bytes.len() < 100_000, "compressed {}", bytes.len());
     assert!(measure_3mf(&bytes, 1 << 20).is_err_and(|e| e.contains("too large")));
     assert_eq!(measure_3mf(&bytes, 1 << 21), Ok(None));
+    let crowded = package("", "", &r#"<item objectid="1"/>"#.repeat(1_000_001));
+    assert!(read_3mf_bytes(&crowded).is_err_and(|e| e.contains("too many parts")));
 }
 
 #[test]
