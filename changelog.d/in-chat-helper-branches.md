@@ -1,0 +1,1 @@
+- Chat: helper branches stay in view with live last step, per-branch and total timers, and a kept one-line result.
