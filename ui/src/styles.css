@@ -11258,13 +11258,19 @@ fieldset.channel label {
   min-width: 12rem;
 }
 
-/* Running helpers above the composer: one quiet row each, Steer and Stop. */
+/* Helpers above the composer: live last step, timers, kept results. */
 .helper-strip ul {
   list-style: none;
   margin: 0 0 8px;
   padding: 0;
   display: grid;
   gap: 4px;
+}
+
+.helper-strip-total {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: var(--font-caption);
 }
 
 .helper-strip-row {
@@ -11286,9 +11292,40 @@ fieldset.channel label {
 
 .helper-strip-model,
 .helper-strip-progress,
-.helper-strip-note {
+.helper-strip-note,
+.helper-strip-timer,
+.helper-strip-end,
+.helper-strip-result {
   color: var(--muted);
   font-size: var(--font-caption);
+}
+
+.helper-strip-check {
+  color: var(--fg);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-result {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 8rem;
+}
+
+.helper-strip-chevron {
+  padding: 0 4px;
+}
+
+.helper-strip-detail {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-detail ol {
+  margin: 0 0 4px;
+  padding-left: 1.2rem;
 }
 
 .helper-strip-steer {
