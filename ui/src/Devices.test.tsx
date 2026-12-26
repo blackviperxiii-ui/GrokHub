@@ -282,6 +282,8 @@ describe("Devices", () => {
     expect(within(saved).getByRole("checkbox", { name: "Camera" })).toBeChecked();
     expect(within(saved).getByRole("button", { name: "Save" })).toBeDisabled();
     await userEvent.click(within(saved).getByRole("button", { name: "Remove" }));
+    expect(api.removeCompanion).not.toHaveBeenCalled();
+    await userEvent.click(within(saved).getByRole("button", { name: "Confirm" }));
     expect(api.removeCompanion).toHaveBeenCalledWith("pixel");
     expect(screen.queryByRole("listitem", { name: "Pixel" })).not.toBeInTheDocument();
   });
@@ -322,6 +324,8 @@ describe("Devices", () => {
     expect(within(card).getByRole("button", { name: "Pair" })).toBeInTheDocument();
 
     await userEvent.click(within(card).getByRole("button", { name: "Leave" }));
+    expect(api.leaveHub).not.toHaveBeenCalled();
+    await userEvent.click(within(card).getByRole("button", { name: "Confirm" }));
     expect(api.leaveHub).toHaveBeenCalledTimes(1);
     expect(await within(card).findByText(JOIN_OFF)).toBeInTheDocument();
   });
@@ -364,13 +368,15 @@ describe("Devices", () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 
-  it("signs out every browser with one click", async () => {
+  it("signs out every browser after Confirm", async () => {
     api.getDevices.mockResolvedValue(ON);
     api.forgetAllDevices.mockResolvedValue(SIGNED_OUT_VIEW);
     render(<Devices onOpenWebAccess={() => {}} />);
     await screen.findByRole("list", { name: "Paired browsers" });
 
     await userEvent.click(screen.getByRole("button", { name: "Sign out all browsers" }));
+    expect(api.forgetAllDevices).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(api.forgetAllDevices).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("status")).toHaveTextContent(SIGNED_OUT);
     expect(screen.queryByRole("list", { name: "Paired browsers" })).toBeNull();
@@ -455,6 +461,7 @@ describe("Devices", () => {
       "https://192.168.1.98:18766",
     );
     expect(within(card).getByLabelText("Other computer's code")).toHaveValue("");
+    expect(within(card).getByLabelText("Other computer's code")).toHaveFocus();
     expect(within(card).queryByText(NEARBY_EMPTY)).toBeNull();
   });
 
@@ -529,6 +536,8 @@ describe("Devices", () => {
       peers: [{ id: "pc-b", name: "Computer", lastSeen: NOW - 5 * MINUTE }],
     });
     await userEvent.click(within(rows[0]).getByRole("button", { name: "Unpair" }));
+    expect(api.unpairSharePeer).not.toHaveBeenCalled();
+    await userEvent.click(within(rows[0]).getByRole("button", { name: "Confirm" }));
     expect(api.unpairSharePeer).toHaveBeenCalledWith("pc-a");
     expect(
       within(await screen.findByRole("list", { name: "Paired computers" })).getAllByRole("listitem"),
@@ -676,10 +685,15 @@ describe("Devices", () => {
     expect(signOut).toBeEnabled();
 
     await userEvent.click(signOut);
-    expect(signOut).toHaveTextContent("Signing out…");
+    expect(api.forgetAllDevices).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("button", { name: "Confirm" });
+    await userEvent.click(confirm);
+    expect(screen.getByRole("button", { name: "Signing out…" })).toBeDisabled();
     expect(within(share).getByRole("button", { name: "New code" })).toBeEnabled();
     await act(async () => finishSignOut(SIGNED_OUT_VIEW));
-    expect(signOut).toHaveTextContent("Sign out all browsers");
+    expect(screen.getByRole("button", { name: "Sign out all browsers" })).toHaveTextContent(
+      "Sign out all browsers",
+    );
   });
 
   it("ages a paired computer's Last used on each share poll while Web access is off", async () => {
@@ -1097,5 +1111,92 @@ describe("Devices", () => {
     api.nearbyShares.mockResolvedValue(null as unknown as { name: string; address: string }[]);
     render(<Devices onOpenWebAccess={() => {}} />);
     expect(await screen.findByText(NEARBY_EMPTY)).toBeVisible();
+  });
+
+  it("cancels Sign out all, Unpair, Leave and Remove without running them", async () => {
+    api.getDevices.mockResolvedValue(ON);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      peers: [{ id: "pc-a", name: "Laptop", lastSeen: 0 }],
+    });
+    api.getHubJoin.mockResolvedValue(JOINED);
+    api.getCompanions.mockResolvedValue({ ...COMPANIONS_ON, code: "", companions: [PIXEL_YES] });
+    render(<Devices onOpenWebAccess={() => {}} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Sign out all browsers" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.forgetAllDevices).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Sign out all browsers" })).toBeInTheDocument();
+
+    const peer = within(await screen.findByRole("list", { name: "Paired computers" })).getByRole(
+      "listitem",
+    );
+    await userEvent.click(within(peer).getByRole("button", { name: "Unpair" }));
+    await userEvent.click(within(peer).getByRole("button", { name: "Cancel" }));
+    expect(api.unpairSharePeer).not.toHaveBeenCalled();
+    expect(within(peer).getByRole("button", { name: "Unpair" })).toBeInTheDocument();
+
+    const join = screen.getByLabelText("Join");
+    await userEvent.click(await within(join).findByRole("button", { name: "Leave" }));
+    await userEvent.click(within(join).getByRole("button", { name: "Cancel" }));
+    expect(api.leaveHub).not.toHaveBeenCalled();
+    expect(within(join).getByRole("button", { name: "Leave" })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByText("More"));
+    const companion = await screen.findByRole("listitem", { name: "Pixel" });
+    await userEvent.click(within(companion).getByRole("button", { name: "Remove" }));
+    await userEvent.click(within(companion).getByRole("button", { name: "Cancel" }));
+    expect(api.removeCompanion).not.toHaveBeenCalled();
+    expect(within(companion).getByRole("button", { name: "Remove" })).toBeInTheDocument();
+  });
+
+  it("refreshes JoinCard as soon as FleetLinksCard revokes a link", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getHubJoin.mockResolvedValue(JOINED);
+    api.getFleetLinks.mockResolvedValue([
+      {
+        hubId: "d-desk",
+        hubName: "Desk",
+        address: "192.168.1.20:18766",
+        transport: "LAN",
+        status: "connected",
+        lastSeenAt: NOW,
+        lastError: null,
+        lastSyncAt: NOW,
+        lastSyncError: null,
+        syncState: "synced",
+        quarantinedSkills: [],
+      },
+    ]);
+    api.unpairFleetPeer.mockImplementation(async () => {
+      api.getHubJoin.mockResolvedValue(NOT_JOINED);
+      api.getFleetLinks.mockResolvedValue([]);
+      return [];
+    });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const join = await screen.findByLabelText("Join");
+    expect(await within(join).findByText(/^Paired with Desk/)).toBeInTheDocument();
+    const reads = api.getHubJoin.mock.calls.length;
+    await userEvent.click(await screen.findByRole("button", { name: "Revoke" }));
+    expect(api.unpairFleetPeer).toHaveBeenCalledWith("d-desk");
+    await waitFor(() => expect(api.getHubJoin.mock.calls.length).toBeGreaterThan(reads));
+    expect(await within(join).findByText(JOIN_OFF)).toBeInTheDocument();
+  });
+
+  it("copies each other network and the Cloudflare Tunnel URL", async () => {
+    api.getDevices.mockResolvedValue(OFF);
+    api.getShare.mockResolvedValue({
+      ...SHARE_ON_VIEW,
+      otherNetworks: [{ label: "Tailscale", address: "https://100.104.28.72:18766" }],
+      tunnelUrl: "https://share.example.com",
+    });
+    const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(<Devices onOpenWebAccess={() => {}} />);
+    const card = await screen.findByLabelText("Share");
+    await userEvent.click(await within(card).findByRole("button", { name: "Copy Tailscale" }));
+    expect(writeText).toHaveBeenLastCalledWith("https://100.104.28.72:18766");
+    await userEvent.click(within(card).getByRole("button", { name: "Copy Cloudflare Tunnel" }));
+    expect(writeText).toHaveBeenLastCalledWith("https://share.example.com");
   });
 });

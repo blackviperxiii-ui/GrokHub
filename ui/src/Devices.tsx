@@ -70,6 +70,54 @@ export const LOAD_FAILED = "Couldn't load";
 export const TRY_AGAIN = "Try again";
 export const COPY_FAILED = "Couldn't copy.";
 
+function TunnelRow({
+  url,
+  busy,
+  onCopied,
+  onFail,
+}: {
+  url: string;
+  busy: boolean;
+  onCopied: (message: string) => void;
+  onFail: (err: unknown) => void;
+}) {
+  return (
+    <li className="device-copy-row">
+      <span>Cloudflare Tunnel: {url}</span>
+      <button
+        type="button"
+        className="quiet"
+        aria-label="Copy Cloudflare Tunnel"
+        disabled={busy}
+        onClick={() => void copyWithNote(url, "Copied Cloudflare Tunnel.", onCopied, onFail)}
+      >
+        {COPY_SHARE}
+      </button>
+    </li>
+  );
+}
+
+function ConfirmCancel({
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  busy?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <>
+      <button type="button" className="danger" disabled={busy} onClick={onConfirm}>
+        Confirm
+      </button>
+      <button type="button" className="quiet" disabled={busy} onClick={onCancel}>
+        Cancel
+      </button>
+    </>
+  );
+}
+
 async function copyWithNote(
   text: string,
   copiedLabel: string,
@@ -108,10 +156,12 @@ export function JoinCard({
   const [cfAccessSecret, setCfAccessSecret] = useState("");
   const [nearby, setNearby] = useState<NearbyShare[]>([]);
   const [busy, setBusy] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const { note, fail, clear } = useNote();
   const genRef = useRef(0);
   const mountedRef = useRef(false);
+  const codeRef = useRef<HTMLInputElement>(null);
 
   const read = useCallback(() => {
     const gen = genRef.current;
@@ -249,7 +299,10 @@ export function JoinCard({
                     type="button"
                     className="quiet nearby-share"
                     disabled={busy}
-                    onClick={() => setAddress(share.address)}
+                    onClick={() => {
+                      setAddress(share.address);
+                      codeRef.current?.focus();
+                    }}
                   >
                     <span className="nearby-share-head">
                       {share.name}
@@ -271,6 +324,7 @@ export function JoinCard({
               onChange={(e) => setAddress(e.target.value)}
             />
             <input
+              ref={codeRef}
               aria-label="Other computer's code"
               placeholder="Code"
               autoComplete="off"
@@ -312,9 +366,20 @@ export function JoinCard({
                 >
                   Sync now
                 </button>
-                <button type="button" className="quiet" disabled={busy} onClick={() => void step(leaveHub)}>
-                  Leave
-                </button>
+                {confirmLeave ? (
+                  <ConfirmCancel
+                    busy={busy}
+                    onConfirm={() => {
+                      setConfirmLeave(false);
+                      void step(leaveHub);
+                    }}
+                    onCancel={() => setConfirmLeave(false)}
+                  />
+                ) : (
+                  <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmLeave(true)}>
+                    Leave
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -398,6 +463,7 @@ export function CompanionRow({
   const saved = companion.approved ? companion.allowed : [];
   const savedKey = saved.join(",");
   const [picked, setPicked] = useState<string[]>(saved);
+  const [confirmRemove, setConfirmRemove] = useState(false);
   // A save, or a change made elsewhere, resets the boxes to what is allowed now.
   const [shown, setShown] = useState(savedKey);
   if (shown !== savedKey) {
@@ -446,9 +512,20 @@ export function CompanionRow({
             Allow
           </button>
         )}
-        <button type="button" className="danger" disabled={busy} onClick={onRemove}>
-          Remove
-        </button>
+        {confirmRemove ? (
+          <ConfirmCancel
+            busy={busy}
+            onConfirm={() => {
+              setConfirmRemove(false);
+              onRemove();
+            }}
+            onCancel={() => setConfirmRemove(false)}
+          />
+        ) : (
+          <button type="button" className="danger" disabled={busy} onClick={() => setConfirmRemove(true)}>
+            Remove
+          </button>
+        )}
       </div>
     </li>
   );
@@ -644,6 +721,8 @@ export function Devices({
   const [retrying, setRetrying] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [browserAction, setBrowserAction] = useState<"signOut" | "forget" | null>(null);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [confirmPeer, setConfirmPeer] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const devicesGenRef = useRef(0);
   const shareGenRef = useRef(0);
@@ -873,13 +952,29 @@ export function Devices({
                   <div className="card-detail-line">{OTHER_NETWORKS}</div>
                   <ul>
                     {share.otherNetworks.map((net) => (
-                      <li key={net.address}>
-                        {net.label}: {net.address}
+                      <li key={net.address} className="device-copy-row">
+                        <span>
+                          {net.label}: {net.address}
+                        </span>
+                        <button
+                          type="button"
+                          className="quiet"
+                          aria-label={`Copy ${net.label}`}
+                          disabled={shareBusy}
+                          onClick={() => void copyWithNote(net.address, `Copied ${net.label}.`, ok, fail)}
+                        >
+                          {COPY_SHARE}
+                        </button>
                       </li>
                     ))}
-                    {share.tunnelUrl && (
-                      <li key={share.tunnelUrl}>Cloudflare Tunnel: {share.tunnelUrl}</li>
-                    )}
+                    {share.tunnelUrl ? (
+                      <TunnelRow
+                        url={share.tunnelUrl}
+                        busy={shareBusy}
+                        onCopied={ok}
+                        onFail={fail}
+                      />
+                    ) : null}
                   </ul>
                 </div>
               )}
@@ -936,14 +1031,25 @@ export function Devices({
                   {peer.lastSeen > 0 ? `Last used ${ago(peer.lastSeen, now)}` : "Paired, not used yet"}
                 </div>
                 <div className="card-buttons">
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={shareBusy}
-                    onClick={() => void shareStep(() => unpairSharePeer(peer.id))}
-                  >
-                    Unpair
-                  </button>
+                  {confirmPeer === peer.id ? (
+                    <ConfirmCancel
+                      busy={shareBusy}
+                      onConfirm={() => {
+                        setConfirmPeer(null);
+                        void shareStep(() => unpairSharePeer(peer.id));
+                      }}
+                      onCancel={() => setConfirmPeer(null)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={shareBusy}
+                      onClick={() => setConfirmPeer(peer.id)}
+                    >
+                      Unpair
+                    </button>
+                  )}
                 </div>
               </li>
             ))}
@@ -974,7 +1080,11 @@ export function Devices({
           }}
         />
         <JoinCard scanKey={scanKey} shown={shown} onChanged={() => setLinksKey((k) => k + 1)} />
-        <FleetLinksCard refreshKey={scanKey + linksKey} shown={shown} />
+        <FleetLinksCard
+          refreshKey={scanKey + linksKey}
+          shown={shown}
+          onUnpaired={() => setScanKey((k) => k + 1)}
+        />
       </section>
       <div className="devices-overview">
         <div className="card device" aria-label="This computer">
@@ -1048,14 +1158,25 @@ export function Devices({
           </ul>
         )}
         <div className="card-buttons">
-          <button
-            type="button"
-            className="danger"
-            disabled={browserAction !== null || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
-            onClick={() => void signOutAll()}
-          >
-            {browserAction === "signOut" ? "Signing out…" : "Sign out all browsers"}
-          </button>
+          {confirmSignOut ? (
+            <ConfirmCancel
+              busy={browserAction !== null}
+              onConfirm={() => {
+                setConfirmSignOut(false);
+                void signOutAll();
+              }}
+              onCancel={() => setConfirmSignOut(false)}
+            />
+          ) : (
+            <button
+              type="button"
+              className="danger"
+              disabled={browserAction !== null || (!devices?.on && (devices?.remembered?.length ?? 0) === 0)}
+              onClick={() => setConfirmSignOut(true)}
+            >
+              {browserAction === "signOut" ? "Signing out…" : "Sign out all browsers"}
+            </button>
+          )}
         </div>
       </section>
       <details className="devices-more" aria-label="More">
