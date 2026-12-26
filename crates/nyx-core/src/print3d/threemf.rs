@@ -15,6 +15,9 @@ use crate::creality::JobFacts;
 
 use super::layout::Layout;
 
+/// Inflated size of the model parts read from a file someone asked to open.
+const INFLATED_MAX: u64 = 1 << 30;
+
 /// Axis-aligned bounding box in millimeters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoundsMm {
@@ -47,7 +50,7 @@ pub struct ThreeMfInfo {
 }
 
 /// Millimetres in one 3MF `unit`. `None` for a unit the format does not have.
-pub(crate) fn unit_to_mm(unit: &str) -> Option<f64> {
+fn unit_to_mm(unit: &str) -> Option<f64> {
     Some(match unit {
         "micron" => 0.001,
         "millimeter" => 1.0,
@@ -65,24 +68,35 @@ pub fn read_3mf(path: &Path) -> Result<ThreeMfInfo, String> {
     read_3mf_bytes(&bytes)
 }
 
-/// Read and summarize a `.3mf` archive from memory.
-pub fn read_3mf_bytes(bytes: &[u8]) -> Result<ThreeMfInfo, String> {
-    let layout = Layout::read(bytes)?;
-    let unit = layout.unit().to_string();
-    let to_mm = unit_to_mm(&unit).ok_or_else(|| format!("unknown 3mf unit {unit}"))?;
-    let (vertex_count, triangle_count) = layout.mesh_counts();
-    let bounds_mm = layout.bounds().map(|(min, max)| {
+/// The box around everything on the bed in a `.3mf`, each part where the file
+/// puts it. `inflated_max` caps how much of the archive it unpacks, in bytes.
+/// `None` when there is nothing to measure or a part is missing.
+pub fn measure_3mf(bytes: &[u8], inflated_max: u64) -> Result<Option<BoundsMm>, String> {
+    bounds_mm(&Layout::read(bytes, inflated_max)?)
+}
+
+fn bounds_mm(layout: &Layout) -> Result<Option<BoundsMm>, String> {
+    let unit = layout.unit();
+    let to_mm = unit_to_mm(unit).ok_or_else(|| format!("unknown 3mf unit {unit}"))?;
+    Ok(layout.bounds().map(|(min, max)| {
         let [min, max] = [min, max].map(|p| p.map(|v| v * to_mm));
         BoundsMm {
             min,
             max,
             extents: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
         }
-    });
+    }))
+}
+
+/// Read and summarize a `.3mf` archive from memory.
+pub fn read_3mf_bytes(bytes: &[u8]) -> Result<ThreeMfInfo, String> {
+    let layout = Layout::read(bytes, INFLATED_MAX)?;
+    let bounds_mm = bounds_mm(&layout)?;
+    let (vertex_count, triangle_count) = layout.mesh_counts();
     let (gcode_entries, job_facts) = inspect_gcode_entries(bytes);
 
     Ok(ThreeMfInfo {
-        unit,
+        unit: layout.unit().to_string(),
         object_count: layout.object_count(),
         build_item_count: layout.item_count(),
         vertex_count,

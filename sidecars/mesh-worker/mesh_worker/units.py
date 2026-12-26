@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 UNIT_MM = {
     "micron": 0.001,
@@ -16,14 +16,23 @@ UNIT_MM = {
 }
 
 
+def _main_model(package: zipfile.ZipFile, names: dict[str, str]) -> str:
+    """The model trimesh loads: the one the package points at, or the usual one."""
+    if "_rels/.rels" in names:
+        with package.open(names["_rels/.rels"]) as rels:
+            for _, link in ElementTree.iterparse(rels):
+                if link.get("Type", "").endswith("/3dmodel"):
+                    return link.get("Target", "").strip("/").lower()
+    return "3d/3dmodel.model"
+
+
 def threemf_unit_mm(path: Path) -> float:
     """Millimetres in one unit of the 3MF at `path`. A file that states none is in millimetres."""
     with zipfile.ZipFile(path) as package:
-        mains = [n for n in package.namelist() if re.fullmatch(r"3D/[^/]*\.model", n)]
-        xml = package.read(mains[0]).decode("utf-8", "replace") if mains else ""
-    tag = re.search(r"<(?:\w+:)?model\s[^>]*>", xml)
-    unit = re.search(r"\sunit\s*=\s*[\"']([^\"']*)[\"']", tag[0]) if tag else None
-    name = unit[1] if unit else "millimeter"
+        names = {name.lower(): name for name in package.namelist()}
+        with package.open(names[_main_model(package, names)]) as model:
+            _, root = next(ElementTree.iterparse(model, events=("start",)))
+    name = root.get("unit", "millimeter")
     if name not in UNIT_MM:
         raise ValueError(f"unknown 3mf unit: {name}")
     return UNIT_MM[name]
