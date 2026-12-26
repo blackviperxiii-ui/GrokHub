@@ -6,8 +6,12 @@ export interface BoundsMm {
   z: number;
 }
 
+/** Turning a model by 90° leaves rounding error in its size, so a model that is
+ * exactly as big as the volume needs this much slack. */
+const ROUNDING_MM = 0.001;
+
 export function fitsBuildVolume(size: BoundsMm, volume = K2_PLUS_VOLUME_MM): boolean {
-  return size.x <= volume && size.y <= volume && size.z <= volume;
+  return Math.max(size.x, size.y, size.z) <= volume + ROUNDING_MM;
 }
 
 export function formatSize(size: BoundsMm): string {

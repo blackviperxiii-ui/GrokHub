@@ -6,7 +6,7 @@ import {
   parseHeadlessPreviews,
   previewKindLabel,
   type HeadlessPreviewState,
-} from "./headlessPreviews";
+} from "./previewShots";
 
 export function HeadlessPreviews({ model }: { model?: string }) {
   const [state, setState] = useState<HeadlessPreviewState | null>(null);

@@ -14,6 +14,22 @@ describe("3D artifact loader", () => {
     expect(meshSizeMm(model)).toEqual({x:2,y:3,z:0});
     disposeMesh(model);
   });
+  it("refuses a model with nothing to draw or with broken coordinates, and frees it", async () => {
+    const free = vi.spyOn(THREE.BufferGeometry.prototype, "dispose");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The loader reads a binary header first, so even an empty text STL needs 84 bytes.
+      await expect(loadMesh("stl", bytes(`solid empty${" ".repeat(80)}\nendsolid empty\n`))).rejects.toThrow("The model has no renderable geometry.");
+      expect(free).toHaveBeenCalledTimes(1);
+      // A binary STL with one triangle whose first corner is not a number.
+      const broken = new DataView(new ArrayBuffer(84 + 50));
+      broken.setUint32(80, 1, true);
+      broken.setFloat32(84 + 12, NaN, true);
+      broken.setFloat32(84 + 24, 5, true);
+      await expect(loadMesh("stl", broken.buffer)).rejects.toThrow("The model has no renderable geometry.");
+      expect(free).toHaveBeenCalledTimes(2);
+    } finally { free.mockRestore(); log.mockRestore(); }
+  });
   it("preserves all objects in a multi-part OBJ preview", async () => {
     const model = await loadMesh("obj", bytes("o first\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no second\nv 10 0 0\nv 11 0 0\nv 10 1 0\nf 4 5 6\n"), true);
     let meshes = 0;
