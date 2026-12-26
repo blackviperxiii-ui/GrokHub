@@ -172,6 +172,8 @@ import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
+import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
+import { publishRunEvent } from "./features/run-phase/runBus";
 import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
 import {
@@ -2067,6 +2069,11 @@ function ChatInner({
   const touched = useRef(false);
 
   const [busy, setBusy] = useState(false);
+  /** Bumps when this chat sends, so a helper turn's phase pill starts clean. */
+  const [runSeq, setRunSeq] = useState(0);
+  useEffect(() => {
+    setRunSeq(0);
+  }, [conversationId]);
   const project = useChatProject(conversationId, busy, !remote && !embedded);
   const bound = project.project;
   const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;
@@ -3043,7 +3050,9 @@ function ChatInner({
       });
     };
 
-    void onChatEvent(({ conversationId: id, event, helper }) => {
+    void onChatEvent((envelope) => {
+      publishRunEvent(envelope);
+      const { conversationId: id, event, helper } = envelope;
       if (dropped) return;
       const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
@@ -3688,6 +3697,7 @@ function ChatInner({
     replyDone.current = onScreen ? false : replyDone.current;
     pageSend.current.add(from);
     noteRunning(from, true);
+    if (from === openNow.current) setRunSeq((n) => n + 1);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
     let stop = "";
@@ -5042,6 +5052,7 @@ function ChatInner({
           restarting={shellUpdate.restarting}
         />
       )}
+      {!remote && <RunPhaseBar conversationId={conversationId} runSeq={runSeq} />}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (
         <div className="reply-banner" role="region" aria-label="Replying to message">

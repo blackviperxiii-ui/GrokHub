@@ -321,6 +321,13 @@ export type ChatEvent =
       helper?: string;
       attempt: number;
       state: "retrying" | "recovered" | "cleared";
+    }
+  /** Session token totals for the turn. Zero means the engine reported none. Never saved as reply text. */
+  | {
+      kind: "usage";
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
