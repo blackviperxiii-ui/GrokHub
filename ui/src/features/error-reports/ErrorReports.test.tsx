@@ -10,9 +10,11 @@ const api = vi.hoisted(() => ({
     json: string;
     markdown: string;
     path: string | null;
+    token?: string | null;
     status: string;
   }>>(),
   clearErrorReports: vi.fn<() => Promise<ErrorReportsPage>>(),
+  revealSaved: vi.fn<(token: string) => Promise<void>>(),
 }));
 
 vi.mock("../../api", () => api);
@@ -63,9 +65,11 @@ describe("ErrorReports", () => {
       json: "{}",
       markdown: "# Error reports",
       path: "/home/user/Documents/Loadout/Diagnostics/error-reports.zip",
+      token: "saved-1",
       status: "Saved",
     });
     api.clearErrorReports.mockResolvedValue(page({ reports: [] }));
+    api.revealSaved.mockResolvedValue(undefined);
     Object.assign(navigator, {
       clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
@@ -325,5 +329,48 @@ describe("ErrorReports", () => {
     expect(copied).not.toContain("fp-two");
     expect(copied).not.toContain("other error");
     expect(await screen.findByRole("status")).toHaveTextContent("Report Markdown copied");
+  });
+
+  it("shows Show in folder after exporting a zip, calls revealSaved with its token, and surfaces errors", async () => {
+    render(<ErrorReports />);
+    await screen.findByText(ERROR_REPORTS_NOTE);
+    expect(screen.queryByRole("button", { name: "Show in folder" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Export zip" }));
+    const revealBtn = await screen.findByRole("button", { name: "Show in folder" });
+    await userEvent.click(revealBtn);
+    expect(api.revealSaved).toHaveBeenCalledWith("saved-1");
+
+    api.revealSaved.mockRejectedValueOnce(new Error("File manager unavailable"));
+    await userEvent.click(revealBtn);
+    expect(await screen.findByRole("status")).toHaveTextContent("File manager unavailable");
+
+    // Clearing reports clears the stale Show in folder button.
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear reports" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show in folder" })).toBeNull());
+  });
+
+  it("offers Open Diagnostics on Needs a dev detail cards and hides it on Healed reports", async () => {
+    const onOpenDiagnostics = vi.fn();
+    const healed = report({ id: "er-1", outcome: "healed", message: "healed pane" });
+    const needsDev = report({
+      id: "er-2",
+      outcome: "needsDev",
+      message: "needs a dev crash",
+      fingerprint: "feedface",
+    });
+    api.getErrorReports.mockResolvedValue(page({ reports: [healed, needsDev] }));
+    api.getErrorReport.mockImplementation(async (id) => (id === "er-2" ? needsDev : healed));
+
+    render(<ErrorReports onOpenDiagnostics={onOpenDiagnostics} />);
+    await userEvent.click(await screen.findByRole("button", { name: /healed pane/ }));
+    const healedDetail = within(await screen.findByLabelText("Error report detail"));
+    expect(healedDetail.queryByRole("button", { name: "Open Diagnostics" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: /needs a dev crash/ }));
+    const devDetail = within(await screen.findByLabelText("Error report detail"));
+    await userEvent.click(devDetail.getByRole("button", { name: "Open Diagnostics" }));
+    expect(onOpenDiagnostics).toHaveBeenCalledTimes(1);
   });
 });

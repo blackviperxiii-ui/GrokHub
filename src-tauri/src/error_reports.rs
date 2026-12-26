@@ -100,6 +100,7 @@ pub struct Export {
     pub json: String,
     pub markdown: String,
     pub path: Option<String>,
+    pub token: Option<String>,
     pub status: String,
 }
 
@@ -161,6 +162,7 @@ pub fn export(config_dir: &Path, save: bool) -> Result<Export, String> {
                 json,
                 markdown,
                 path: None,
+                token: None,
                 status: "Copied export ready.".into(),
             });
         }
@@ -178,9 +180,18 @@ pub fn export(config_dir: &Path, save: bool) -> Result<Export, String> {
             json,
             markdown,
             path: Some(zip_path.display().to_string()),
+            token: None,
             status: format!("Saved to {}", zip_path.display()),
         })
     })
+}
+
+/// Register a saved export zip path with the window's reveal store so
+/// `reveal_saved` can open its containing folder by token only.
+pub fn attach_reveal_token(exported: &mut Export, saves: &crate::export::Saves) {
+    if let Some(path) = exported.path.as_ref() {
+        exported.token = Some(saves.keep(PathBuf::from(path)));
+    }
 }
 
 pub fn clear(config_dir: &Path) -> Result<Page, String> {
@@ -329,6 +340,32 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&rules).unwrap(), rules_body);
             assert_eq!(std::fs::read_to_string(&app).unwrap(), app_body);
         }
+    }
+
+    #[test]
+    fn export_save_attaches_reveal_token_and_non_save_has_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-err-reveal-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = report(&dir, "tauri", "command failed", "at src/lib.rs").unwrap();
+        let saves = crate::export::Saves::default();
+
+        let mut unsaved = export(&dir, false).unwrap();
+        attach_reveal_token(&mut unsaved, &saves);
+        assert_eq!(unsaved.path, None);
+        assert_eq!(unsaved.token, None);
+
+        let mut saved = export(&dir, true).unwrap();
+        attach_reveal_token(&mut saved, &saves);
+        let path = saved.path.as_deref().expect("saved export path");
+        let token = saved.token.as_deref().expect("saved export reveal token");
+        assert!(!token.is_empty());
+        assert_eq!(saves.path(token).unwrap(), PathBuf::from(path));
+        assert!(PathBuf::from(path).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
