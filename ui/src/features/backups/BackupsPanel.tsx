@@ -8,10 +8,45 @@ function pointer(e: MouseEvent) {
   return e.detail > 0;
 }
 
+export function formatBackupTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "Time not recorded";
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+}
+
+export function formatBackupBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  const text = value >= 10 ? Math.round(value).toString() : value.toFixed(1);
+  return `${text} ${units[idx]}`;
+}
+
+export function formatBackupCount(count: number): string {
+  return count === 1 ? "1 item" : `${count} items`;
+}
+
 /** Settings -> Behavior panel showing recent automatic backups with one-click Undo. */
 export function BackupsPanel() {
   const [rows, setRows] = useState<ActionBackupRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -23,9 +58,12 @@ export function BackupsPanel() {
         if (!alive) return;
         setError(null);
         setRows(Array.isArray(list) ? list : []);
+        setLoading(false);
       },
       (err) => {
-        if (alive) setError(errorText(err));
+        if (!alive) return;
+        setError(errorText(err));
+        setLoading(false);
       },
     );
     return () => {
@@ -33,8 +71,15 @@ export function BackupsPanel() {
     };
   }, [attempt]);
 
+  function refresh() {
+    if (loading || busyId !== null) return;
+    setError(null);
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  }
+
   async function undo(e: MouseEvent, actionId: string) {
-    if (!pointer(e) || busyId !== null) return;
+    if (!pointer(e) || loading || busyId !== null) return;
     setBusyId(actionId);
     try {
       const answer = await undoActionBackup(actionId);
@@ -49,7 +94,18 @@ export function BackupsPanel() {
 
   return (
     <section className="backups-section" aria-label="Action backups">
-      <h2>Action backups</h2>
+      <div className="backups-head">
+        <h2>Action backups</h2>
+        <button
+          type="button"
+          className="quiet"
+          disabled={loading || busyId !== null}
+          aria-busy={loading}
+          onClick={refresh}
+        >
+          Refresh
+        </button>
+      </div>
       {error ? (
         <ErrorCard
           message={error}
@@ -57,6 +113,7 @@ export function BackupsPanel() {
           onRetry={() => {
             setError(null);
             setRows(null);
+            setLoading(true);
             setAttempt((n) => n + 1);
           }}
         />
@@ -72,17 +129,23 @@ export function BackupsPanel() {
         <ul className="backups-rows" aria-label="Recent action backups">
           {rows.map((r) => (
             <li key={r.actionId} className="backups-row" aria-label={r.summary}>
-              <p className="card-status">
-                {r.summary} ({r.strategyLabel})
-              </p>
+              <div className="backups-row-main">
+                <p className="card-status">
+                  {r.summary} ({r.strategyLabel})
+                </p>
+                <p className="note backups-meta">
+                  {formatBackupTime(r.createdMs)} · {formatBackupBytes(r.totalBytes)} ·{" "}
+                  {formatBackupCount(r.targetCount)}
+                </p>
+              </div>
               <div className="card-buttons">
                 {r.restoredMs !== null ? (
-                  <span className="note">Restored</span>
+                  <span className="note">Restored {formatBackupTime(r.restoredMs)}</span>
                 ) : (
                   <button
                     type="button"
                     className="quiet"
-                    disabled={busyId !== null}
+                    disabled={loading || busyId !== null}
                     onClick={(e) => void undo(e, r.actionId)}
                   >
                     {busyId === r.actionId ? "Restoring…" : "Undo"}
