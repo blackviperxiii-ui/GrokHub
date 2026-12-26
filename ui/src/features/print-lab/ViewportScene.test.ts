@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { checkFit, fitBrushVolume, placeModel } from "./ViewportScene";
 
 const UPRIGHT = { rx: 0, ry: 0, rz: 0 };
@@ -29,15 +29,28 @@ describe("placeModel", () => {
 
 describe("build-volume fit", () => {
   it("finds an off-origin model inside the volume", () => {
-    expect(fitBrushVolume(offOrigin(20, 20, 20), UPRIGHT)).toBeCloseTo(8000, 0);
+    expect(fitBrushVolume(offOrigin(20, 20, 20), UPRIGHT)).toBeCloseTo(20, 3);
     expect(checkFit(offOrigin(20, 20, 20), UPRIGHT).verdict).toBe("fits");
   });
 
   it("works for a model without texture coordinates, which is every STL", () => {
     const mesh = box(400, 20, 20);
     mesh.geometry.deleteAttribute("uv");
-    expect(fitBrushVolume(mesh, UPRIGHT)).toBeCloseTo(350 * 20 * 20, 0);
+    expect(fitBrushVolume(mesh, UPRIGHT)).toBeCloseTo(350, 3);
     expect(checkFit(mesh, UPRIGHT).verdict).toBe("too-big");
+  });
+
+  it("frees what it made for the check and leaves the model alone", () => {
+    const mesh = box(400, 20, 20);
+    const free = vi.spyOn(THREE.BufferGeometry.prototype, "dispose");
+    try {
+      fitBrushVolume(mesh, UPRIGHT);
+      // The copy of the model, the build volume, and the part they share.
+      expect(new Set(free.mock.contexts).size).toBe(3);
+      expect(free.mock.contexts).not.toContain(mesh.geometry);
+    } finally {
+      free.mockRestore();
+    }
   });
 
   it("keeps a model exactly as big as the volume fitting after a turn", () => {

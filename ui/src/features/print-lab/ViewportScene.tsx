@@ -59,15 +59,25 @@ function ModelMesh({ object, pose, centered = false }: { object: THREE.Object3D;
   return <primitive key={placed.uuid} object={placed} />;
 }
 
-/** Size of the part of the placed model that is inside the build volume, or
- * null when it can't be worked out. */
+/** Cutting a denser mesh than this on every turn would freeze the page. */
+const MAX_CUT_TRIANGLES = 100_000;
+
+/** Longest side, in mm, of the part of the placed model that is inside the
+ * build volume: 0 when no part is, null when it can't be worked out. */
 export function fitBrushVolume(object: THREE.Object3D, pose: ModelPose): number | null {
-  const [mesh] = placeModel(object, pose).children;
-  if (!(mesh instanceof THREE.Mesh)) return null;
-  const model = new Brush(mesh.geometry.clone().applyMatrix4(mesh.matrixWorld));
-  const volume = new Brush(new THREE.BoxGeometry(K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM));
-  let hit: Brush | null = null;
+  const made: THREE.BufferGeometry[] = [];
+  const brush = (geometry: THREE.BufferGeometry) => {
+    made.push(geometry);
+    return new Brush(geometry);
+  };
   try {
+    const [mesh] = placeModel(object, pose).children;
+    if (!(mesh instanceof THREE.Mesh)) return null;
+    const source: THREE.BufferGeometry = mesh.geometry;
+    if ((source.index ?? source.attributes.position).count / 3 > MAX_CUT_TRIANGLES) return null;
+    const model = brush(source.clone());
+    model.geometry.applyMatrix4(mesh.matrixWorld);
+    const volume = brush(new THREE.BoxGeometry(K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM, K2_PLUS_VOLUME_MM));
     volume.position.set(0, 0, K2_PLUS_VOLUME_MM / 2);
     model.updateMatrixWorld();
     volume.updateMatrixWorld();
@@ -75,15 +85,14 @@ export function fitBrushVolume(object: THREE.Object3D, pose: ModelPose): number 
     evaluator.useGroups = false;
     // By default it also wants uv, and throws for a model without it, such as any STL.
     evaluator.attributes = ["position"];
-    hit = evaluator.evaluate(model, volume, INTERSECTION);
-    const size = meshSizeMm(hit);
-    return size.x * size.y * size.z;
+    const hit = evaluator.evaluate(model, volume, INTERSECTION);
+    made.push(hit.geometry);
+    const { x, y, z } = meshSizeMm(hit);
+    return Math.max(x, y, z);
   } catch {
     return null;
   } finally {
-    model.geometry.dispose();
-    volume.geometry.dispose();
-    hit?.geometry.dispose();
+    for (const geometry of made) geometry.dispose();
   }
 }
 
@@ -94,8 +103,7 @@ export function checkFit(object: THREE.Object3D, pose: ModelPose): { size: Bound
   const size = meshSizeMm(placeModel(object, pose));
   // A placed model that is small enough is inside the volume, so only a bigger one needs the overlap.
   if (fitsBuildVolume(size)) return { size, verdict: "fits" };
-  const overlap = fitBrushVolume(object, pose);
-  return { size, verdict: overlap !== null && overlap <= 0 ? "outside" : "too-big" };
+  return { size, verdict: fitBrushVolume(object, pose) === 0 ? "outside" : "too-big" };
 }
 
 export function ViewportScene({ object, pose, artifact = false }: { object: THREE.Object3D; pose: ModelPose; artifact?: boolean }) {

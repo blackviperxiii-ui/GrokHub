@@ -18,7 +18,8 @@ describe("3D artifact loader", () => {
     const free = vi.spyOn(THREE.BufferGeometry.prototype, "dispose");
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await expect(loadMesh("stl", bytes("solid empty\nendsolid empty\n"))).rejects.toThrow("The model has no renderable geometry.");
+      // The loader reads a binary header first, so even an empty text STL needs 84 bytes.
+      await expect(loadMesh("stl", bytes(`solid empty${" ".repeat(80)}\nendsolid empty\n`))).rejects.toThrow("The model has no renderable geometry.");
       expect(free).toHaveBeenCalledTimes(1);
       // A binary STL with one triangle whose first corner is not a number.
       const broken = new DataView(new ArrayBuffer(84 + 50));
