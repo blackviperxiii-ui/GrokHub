@@ -1,0 +1,1 @@
+- 3D models: the card for a new 3MF in Downloads now shows the same size as Print Lab and Split for K2 Plus, with every part where it was saved. A size it can't read shows as "dimensions unknown".

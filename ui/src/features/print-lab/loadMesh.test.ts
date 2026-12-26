@@ -8,6 +8,7 @@ function bytes(text: string): ArrayBuffer {
 }
 
 const encode = (value: string) => new TextEncoder().encode(value);
+const RELS = encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>');
 /** A triangle 2 mm wide and 3 mm deep, as object 1. */
 const TRIANGLE = '<object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>';
 
@@ -17,7 +18,7 @@ function modelXml(objects: string, items: string, unit = 'unit="millimeter"'): U
 
 function threeMf(objects: string, items: string, more: Record<string, Uint8Array> = {}, unit?: string): ArrayBuffer {
   return zipSync({
-    "_rels/.rels": encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
+    "_rels/.rels": RELS,
     "3D/model.model": modelXml(objects, items, unit),
     ...more,
   }).buffer as ArrayBuffer;
@@ -94,6 +95,14 @@ describe("3D artifact loader", () => {
       expect(y / mm).toBeCloseTo(3, 6);
     }
     await expect(size('unit="parsec"')).rejects.toThrow("unknown unit: parsec");
+    const inch = '<model unit="inch">';
+    const quoted = encode(`<?xml version="1.0"?>\n<!-- ${inch} --><!DOCTYPE model><!-- ${inch} -->${new TextDecoder().decode(modelXml(TRIANGLE, items)).slice(21)}`);
+    const stray = modelXml("", "", 'unit="inch"');
+    for (const more of [{ "3D/model.model": quoted }, { "3D/a.model": stray, "3D/model.model": modelXml(TRIANGLE, items) }]) {
+      const model = await loadMesh("3mf", zipSync({ ...more, "_rels/.rels": RELS }).buffer as ArrayBuffer);
+      expect(meshSizeMm(model).x).toBe(12);
+      disposeMesh(model);
+    }
   });
   it("checks 3MF archive expansion before the loader allocates or inflates", () => {
     const zip = zipSync({ "3D/model.model": new Uint8Array([1, 2, 3]) });

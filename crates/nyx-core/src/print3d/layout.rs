@@ -9,10 +9,10 @@ use quick_xml::events::{BytesStart, Event};
 
 use super::painted::{attr, broken, id, is_model, open, read_named};
 
-/// Inflated size of every model part read from one package.
-const INFLATED_MAX: u64 = 1 << 30;
 /// Objects can nest and repeat, so a small file can describe endless geometry.
 const MAX_NESTING: usize = 32;
+/// Objects and places in one package. Each takes far more memory than its text.
+const MAX_PIECES: usize = 1_000_000;
 const MAX_PLACED_POINTS: usize = 100_000_000;
 
 type Point = [f64; 3];
@@ -82,16 +82,18 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn read(package: &[u8]) -> Result<Self, String> {
+    /// `budget` caps the inflated size of the parts it reads, in bytes.
+    pub(super) fn read(package: &[u8], mut budget: u64) -> Result<Self, String> {
         let mut archive = open(package)?;
-        let mut budget = INFLATED_MAX;
         let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
             Some(rels) => main_model(&rels)?,
             None => None,
         };
         let main = main.as_deref().unwrap_or("3D/3dmodel.model");
         let xml = read_named(&mut archive, main, &mut budget)?;
-        let main = model_file(main, &xml.ok_or_else(|| broken("it has no model"))?)?;
+        let mut pieces = 0;
+        let xml = xml.ok_or_else(|| broken("it has no model"))?;
+        let main = model_file(main, &xml, &mut pieces)?;
         // Only the files the model names count. A stray one can't get in the way.
         let mut files = BTreeMap::new();
         let mut wanted = main.part_files();
@@ -100,7 +102,7 @@ impl Layout {
                 continue;
             }
             if let Some(xml) = read_named(&mut archive, &name, &mut budget)? {
-                let file = model_file(&name, &xml)?;
+                let file = model_file(&name, &xml, &mut pieces)?;
                 wanted.extend(file.part_files());
                 files.insert(name, file);
             }
@@ -201,7 +203,7 @@ fn main_model(rels: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn model_file(name: &str, xml: &str) -> Result<ModelFile, String> {
+fn model_file(name: &str, xml: &str, pieces: &mut usize) -> Result<ModelFile, String> {
     let fail = |what: &str| broken(format!("{name}: {what}"));
     let mut file = ModelFile::default();
     let mut open_object: Option<(String, Object)> = None;
@@ -213,6 +215,14 @@ fn model_file(name: &str, xml: &str) -> Result<ModelFile, String> {
             Event::Start(_) => depth += 1,
             Event::End(_) => depth -= 1,
             _ => {}
+        }
+        if let Event::Start(tag) | Event::Empty(tag) = &event {
+            if matches!(tag.local_name().as_ref(), "object" | "component" | "item") {
+                *pieces += 1;
+                if *pieces > MAX_PIECES {
+                    return Err(broken("it has too many parts"));
+                }
+            }
         }
         match event {
             Event::Start(tag) if tag.local_name().as_ref() == "metadata" && depth == 2 => {
