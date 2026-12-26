@@ -1,0 +1,1 @@
+- Devices asks Confirm or Cancel before Sign out all, Unpair, Leave, and Remove, refreshes Join after a revoked fleet link, copies other-network and tunnel URLs, and focuses Code after a nearby share.
