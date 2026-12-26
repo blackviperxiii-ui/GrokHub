@@ -94,16 +94,27 @@ function CardSkeleton() {
   );
 }
 
+function OpenDevicesButton({ onOpenDevices }: { onOpenDevices?: () => void }) {
+  if (!onOpenDevices) return null;
+  return (
+    <button type="button" className="quiet" onClick={onOpenDevices}>
+      Open Devices
+    </button>
+  );
+}
+
 function Machines({
   machines,
   failed,
   onRetry,
   now,
+  onOpenDevices,
 }: {
   machines: FleetMachine[] | null;
   failed: boolean;
   onRetry: () => void;
   now: number;
+  onOpenDevices?: () => void;
 }) {
   if (machines === null) {
     if (failed) {
@@ -131,6 +142,7 @@ function Machines({
         <p className="empty">
           No machines reported yet. On another computer, open Devices → Join another computer, or refresh in a moment.
         </p>
+        <OpenDevicesButton onOpenDevices={onOpenDevices} />
       </div>
     );
   }
@@ -157,6 +169,7 @@ function Machines({
       {machines.length === 1 && (
         <div className="fleet-empty">
           <p className="empty">{NO_OTHERS}</p>
+          <OpenDevicesButton onOpenDevices={onOpenDevices} />
         </div>
       )}
     </>
@@ -442,7 +455,13 @@ function ManualCard({ row, now, onSave }: { row: FleetRow; now: number; onSave: 
 }
 
 /** The Fleet page: the computers that joined this one, then each coding plan's usage. */
-export function Fleet({ shown = true }: { shown?: boolean }) {
+export function Fleet({
+  shown = true,
+  onOpenDevices,
+}: {
+  shown?: boolean;
+  onOpenDevices?: () => void;
+}) {
   const [machines, setMachines] = useState<FleetMachine[] | null>(null);
   const [usage, setUsage] = useState<FleetUsage | null>(null);
   const [rows, setRows] = useState<FleetRow[] | null>(null);
@@ -451,6 +470,8 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [toolTick, setToolTick] = useState(0);
+  const [tracked, setTracked] = useState<Partial<Record<FleetRow["id"], boolean>>>({});
+  const [trackOpen, setTrackOpen] = useState(false);
   const { note, fail, clear } = useNote();
   const machinesSeq = useRef(0);
   const usageSeq = useRef(0);
@@ -548,8 +569,10 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
   }
 
   const onlineCount = machines?.filter((m) => m.online).length ?? 0;
-  const detected = detectCodingPlans({ usage, rows });
+  const detected = detectCodingPlans({ usage, rows, installed: tracked });
   const showPlansError = usageFailed && usage === null;
+  const hiddenManual = (rows ?? []).filter((row) => (row.id === "cursor" ? !detected.cursor : !detected.antigravity));
+  const showPlans = detected.any || showPlansError || hiddenManual.length > 0;
 
   return (
     <PageShell className="devices fleet" aria-label="Fleet">
@@ -569,10 +592,16 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
             </span>
           )}
         </div>
-        <Machines machines={machines} failed={machinesFailed} onRetry={() => void refresh()} now={now} />
+        <Machines
+          machines={machines}
+          failed={machinesFailed}
+          onRetry={() => void refresh()}
+          now={now}
+          onOpenDevices={onOpenDevices}
+        />
       </section>
       <DetectedBlenderCard refreshKey={toolTick} />
-      {(detected.any || showPlansError) && (
+      {showPlans && (
         <section className="fleet-section" aria-labelledby="fleet-plans-head">
           <div className="fleet-section-head">
             <h2 id="fleet-plans-head">Coding plans</h2>
@@ -582,6 +611,29 @@ export function Fleet({ shown = true }: { shown?: boolean }) {
               </span>
             )}
           </div>
+          {hiddenManual.length > 0 && (
+            <div className="card-buttons">
+              {trackOpen ? (
+                hiddenManual.map((row) => (
+                  <button
+                    key={row.id}
+                    type="button"
+                    className="quiet"
+                    onClick={() => {
+                      setTracked((prev) => ({ ...prev, [row.id]: true }));
+                      setTrackOpen(false);
+                    }}
+                  >
+                    {ROW_NAMES[row.id]}
+                  </button>
+                ))
+              ) : (
+                <button type="button" className="quiet" onClick={() => setTrackOpen(true)}>
+                  Track another plan
+                </button>
+              )}
+            </div>
+          )}
           {showPlansError && (
             <div className="fleet-empty">
               <p className="empty">Couldn’t load coding plan usage.</p>
