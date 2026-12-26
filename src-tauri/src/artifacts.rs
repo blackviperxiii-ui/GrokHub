@@ -316,6 +316,15 @@ pub fn reveal_with(
     tauri_plugin_opener::reveal_item_in_dir(&file).map_err(|e| format!("Couldn't show it: {e}"))
 }
 
+/// Copy a chat 3D artifact into Print Lab. Paths outside session folders are refused.
+pub(crate) fn import_print_lab_model(
+    config_dir: &Path,
+    path: &str,
+) -> Result<crate::print_lab::ModelFile, String> {
+    let (file, _) = resolve_file(config_dir, path)?;
+    crate::print_lab::import_model(config_dir, &file)
+}
+
 /// Canonical file under `sessions/<id>/{media,attach}/`, plus the chat id.
 fn resolve_file(config_dir: &Path, path: &str) -> Result<(PathBuf, Option<String>), String> {
     let file = std::fs::canonicalize(path).map_err(|_| GONE.to_string())?;

@@ -1,4 +1,5 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { errorText } from "../../errorText";
 import { PRODUCT_NAME } from "../../brand";
 import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
@@ -7,10 +8,12 @@ import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
 import {
   printLabFilament,
   printLabFleet,
+  printLabImportArtifact,
   printLabTelemetry,
   type FleetCard,
 } from "./api";
 import { HeadlessPreviews } from "./HeadlessPreviews";
+import { safePrintThumbnail } from "./thumbnail";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
@@ -36,6 +39,17 @@ function SlicerTab() {
 function tempLine(label: string, temp: { now: number; target: number } | null): string {
   if (!temp) return `${label} —`;
   return `${label} ${Math.round(temp.now)}/${Math.round(temp.target)} °C`;
+}
+
+function etaLine(secs: number | null): string {
+  if (secs === null || !Number.isFinite(secs) || secs < 0) return "ETA unknown";
+  const min = Math.ceil(secs / 60);
+  return min >= 60 ? `ETA ${Math.floor(min / 60)}h ${min % 60}m` : `ETA ${min}m`;
+}
+
+function layerLine(layer: number | null, layers: number | null): string | null {
+  if (layer == null) return null;
+  return layers != null ? `Layer ${layer}/${layers}` : `Layer ${layer}`;
 }
 
 /** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
@@ -73,6 +87,7 @@ function PrinterCard({ card }: { card: FleetCard }) {
   // A USB printer is never read from here, so trying again can't help.
   const usbNote = card.lan ? null : silent;
   const problem = state.kind === "failed" ? `Couldn't check this printer: ${state.text}` : card.lan ? silent : null;
+  const thumb = safePrintThumbnail(telemetry?.thumbnail);
 
   return (
     <article className="print-lab-card" aria-label={card.name}>
@@ -92,14 +107,18 @@ function PrinterCard({ card }: { card: FleetCard }) {
         <>
           <p>{telemetry.model ?? telemetry.bucket ?? "Printer"}</p>
           <p>{telemetry.state ?? "unknown"}</p>
+          {telemetry.file && <p>{telemetry.file}</p>}
+          {layerLine(telemetry.layer, telemetry.layers) && (
+            <p>{layerLine(telemetry.layer, telemetry.layers)}</p>
+          )}
+          {telemetry.etaSecs !== null && <p>{etaLine(telemetry.etaSecs)}</p>}
           <p>{tempLine("Nozzle", telemetry.nozzle)}</p>
           <p>{tempLine("Bed", telemetry.bed)}</p>
+          {telemetry.chamber && <p>{tempLine("Chamber", telemetry.chamber)}</p>}
           {telemetry.progressPct !== null && <p>Progress {Math.round(telemetry.progressPct)}%</p>}
         </>
       )}
-      <div className="print-lab-webcam" aria-label={`${card.name} webcam`}>
-        Webcam placeholder
-      </div>
+      {thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />}
       <ul className="print-lab-slots">
         {(telemetry?.slots ?? []).map((slot) => (
           <li key={`${slot.boxId}-${slot.slotId}`}>
@@ -156,16 +175,45 @@ function FilamentTab() {
   );
 }
 
-export function PrintLab() {
-  const [tab, setTab] = useState<PrintLabTab>("viewport");
+export function PrintLab({
+  startTab,
+  importPath,
+}: {
+  startTab?: PrintLabTab;
+  importPath?: string;
+} = {}) {
+  const [tab, setTab] = useState<PrintLabTab>(startTab ?? "viewport");
   const [pickedModel, setPickedModel] = useState<string>("");
   const [previewReload, setPreviewReload] = useState(0);
+  const [modelsKey, setModelsKey] = useState(0);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!importPath) return;
+    let live = true;
+    printLabImportArtifact(importPath).then(
+      (file) => {
+        if (!live) return;
+        setPickedModel(file.name);
+        setModelsKey((n) => n + 1);
+        setTab("viewport");
+        setImportError(null);
+      },
+      (err) => {
+        if (live) setImportError(errorText(err));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [importPath]);
   const { onKeyDown: onTabListKeyDown } = useRovingTabs({
     onMove: (index) => setTab(PRINT_LAB_TABS[index] ?? tab),
   });
   return (
     <PageShell className="print-lab" aria-label="Print Lab">
       <PageHead title="Print Lab">View a model, check the fleet, and keep filament straight.</PageHead>
+      {importError && <p role="alert">{importError}</p>}
       <div
         role="tablist"
         aria-label="Print Lab tabs"
@@ -194,6 +242,7 @@ export function PrintLab() {
               picked={pickedModel}
               onPickedChange={setPickedModel}
               onSplitDone={() => setPreviewReload((n) => n + 1)}
+              modelsKey={modelsKey}
             />
             <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
           </>

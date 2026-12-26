@@ -1092,6 +1092,21 @@ describe("Library", () => {
     } finally { delete win.__TAURI_INTERNALS__; }
   });
 
+  it("opens a 3D artifact in Print Lab from the gallery", async () => {
+    const path = "/home/user/.config/NyxAgent/sessions/model-chat/attach/part.stl";
+    const onOpenPrintLab = vi.fn();
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([{ id:"model-chat:attach:part.stl", kind:"model3d", name:"part.stl", path, chatId:"model-chat", chatTitle:"Design chat", created:1700000000000 }]);
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library onOpenPrintLab={onOpenPrintLab} />);
+      await userEvent.click(screen.getByRole("button", {name:"Artifacts"}));
+      await userEvent.click(await screen.findByRole("button", { name: "Open in Print Lab" }));
+      expect(onOpenPrintLab).toHaveBeenCalledExactlyOnceWith(path);
+    } finally { delete win.__TAURI_INTERNALS__; }
+  });
+
   it("saves image and video artifacts to Library and hides the button on file and link rows", async () => {
     const imgPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/cabin.png";
     const vidPath = "/home/user/.config/NyxAgent/sessions/shell-1/media/waves.mp4";

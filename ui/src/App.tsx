@@ -216,6 +216,18 @@ export function App() {
   const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), view);
   // The palette (Ctrl+K, Command).
   const [palette, setPalette] = useState<false | "all">(false);
+  const [printLabJump, setPrintLabJump] = useState<{
+    tab: "viewport" | "printers";
+    modelPath?: string;
+    n: number;
+  }>({ tab: "viewport", n: 0 });
+  const openPrintLab = useCallback(
+    (tab: "viewport" | "printers", modelPath?: string) => {
+      setPrintLabJump((now) => ({ tab, modelPath, n: now.n + 1 }));
+      if (hasPage(caps, "print-lab")) setView("print-lab");
+    },
+    [caps, setView],
+  );
   const [railPrefs, setRailPrefs] = useState<RailPrefs>(() => loadRailPrefs());
   const setRail = useCallback((next: RailPrefs) => {
     setRailPrefs(next);
@@ -868,6 +880,9 @@ export function App() {
                 onOpenSettings={() => setView("settings")}
                 onSignIn={() => run({ kind: "settings", section: "account" })}
                 onOpenView={openView}
+                onOpenPrintLab={
+                  caps.printLab && !caps.remote ? () => openPrintLab("printers") : undefined
+                }
                 onOpenSection={(section) =>
                   // `/plugins` lands on the Marketplace, where plugins moved from Labs.
                   section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
@@ -1074,7 +1089,14 @@ export function App() {
       case "library":
         return opened.has("library") && caps.library ? (
           <Page key="library" shown={shown}>
-            <Library onOpenChat={openSaved} />
+            <Library
+              onOpenChat={openSaved}
+              onOpenPrintLab={
+                caps.printLab && !caps.remote
+                  ? (path) => openPrintLab("viewport", path)
+                  : undefined
+              }
+            />
           </Page>
         ) : null;
       case "mods":
@@ -1086,7 +1108,11 @@ export function App() {
       case "print-lab":
         return opened.has("print-lab") && caps.printLab && !caps.remote ? (
           <Page key="print-lab" shown={shown}>
-            <PrintLab />
+            <PrintLab
+              key={printLabJump.n}
+              startTab={printLabJump.tab}
+              importPath={printLabJump.modelPath}
+            />
           </Page>
         ) : null;
       case "settings":
