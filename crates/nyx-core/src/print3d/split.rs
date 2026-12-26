@@ -513,7 +513,7 @@ fn is_multi_object_3mf(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
         && read_3mf(path)
-            .map(|info| info.object_count >= 2)
+            .map(|info| info.object_count.max(info.build_item_count) >= 2)
             .unwrap_or(false)
 }
 
@@ -529,7 +529,10 @@ fn extents_of(path: &Path) -> Result<[f64; 3], String> {
             let info = read_3mf(path)?;
             info.bounds_mm
                 .map(|b| b.extents)
-                .ok_or_else(|| format!("{} has no bounds", path.display()))
+                .ok_or_else(|| format!(
+                    "{} has nothing to measure: a part it names is missing, or nothing is on the bed.",
+                    path.display()
+                ))
         }
         _ => Err(format!("cannot measure {}", path.display())),
     }
