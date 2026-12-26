@@ -15,7 +15,8 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 vi.mock("./nyx", () => ({ useNyxTiles: () => ({}) }));
 
-import { ADULTS_ONLY, ADULTS_ONLY_HINT, AGE_CHECK, AGE_CHANGES, AGE_NO, AGE_YES, HEAT_HINT, PERSONALITY_NOTE, Personality } from "./Personality";
+import { ADULTS_ONLY, ADULTS_ONLY_HINT, AGE_CHECK, AGE_CHANGES, AGE_NO, AGE_YES, HEAT_HINT, PERSONALITY_NOTE, Personality, RUN_GET_TO_KNOW } from "./Personality";
+import { OPEN_EVENT } from "./onboardApi";
 
 const NYX: Preset = {
   id: "nyx", name: "Nyx", description: "Warm, brief and honest.", sample: "", toneRules: "",
@@ -53,10 +54,25 @@ describe("Personality", () => {
     const onOpenSoul = vi.fn();
     const onOpenGrowth = vi.fn();
     render(<Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} />);
-    await userEvent.click(screen.getByRole("button", { name: "How Nyx responds (SOUL.md)" }));
+    await userEvent.click(screen.getByRole("button", { name: "How Nyx responds" }));
     await userEvent.click(screen.getByRole("button", { name: "What Nyx Learned & Growth" }));
     expect(onOpenSoul).toHaveBeenCalledOnce();
     expect(onOpenGrowth).toHaveBeenCalledOnce();
+  });
+
+  it("runs Get to know you again with a plain open event", async () => {
+    const opened = vi.fn<(event: Event) => void>();
+    window.addEventListener(OPEN_EVENT, opened);
+    render(<Personality getToKnowYou />);
+    await userEvent.click(screen.getByRole("button", { name: RUN_GET_TO_KNOW }));
+    window.removeEventListener(OPEN_EVENT, opened);
+    expect(opened).toHaveBeenCalledOnce();
+    expect((opened.mock.calls[0][0] as CustomEvent).detail).toBeUndefined();
+  });
+
+  it("offers no Get to know you button where it can't open", () => {
+    render(<Personality />);
+    expect(screen.queryByRole("button", { name: RUN_GET_TO_KNOW })).toBeNull();
   });
 
   it("keeps Adults-only off until the explicit age answer succeeds", async () => {

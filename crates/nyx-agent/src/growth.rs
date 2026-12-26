@@ -144,7 +144,7 @@ pub fn list(config: &Path, now: u64) -> Vec<Entry> {
         rows.push(Entry {
             id: format!("soul:{}", c.seq),
             kind: Kind::Soul,
-            title: "How Nyx responds (SOUL.md)".into(),
+            title: "How Nyx responds".into(),
             why,
             at_ms: c.at,
             actions: if open == Some(c.seq) {
@@ -231,7 +231,7 @@ pub fn act(config: &Path, id: &str, action: Action, ask: UndoAsk) -> Result<(), 
             let row = ledger
                 .open_self_change(SOUL_LEDGER_ID)
                 .filter(|c| c.seq == seq)
-                .ok_or("A newer SOUL.md change took its place.")?;
+                .ok_or("A newer tone & style update took its place.")?;
             let before = if row.before_hash.is_empty() {
                 None
             } else {
@@ -243,12 +243,12 @@ pub fn act(config: &Path, id: &str, action: Action, ask: UndoAsk) -> Result<(), 
                     != Some(row.after_hash.as_str())
                 {
                     return Err(
-                        "SOUL.md was edited after this change; open Personal to review it.".into(),
+                        "How Nyx responds was edited after this change; open Personal to review it.".into(),
                     );
                 }
                 Ok(before)
             })?
-            .ok_or("A newer SOUL.md change took its place.")?;
+            .ok_or("A newer tone & style update took its place.")?;
             Ok(())
         }
         _ => Err("This action does not apply to that Growth item.".into()),
@@ -332,9 +332,13 @@ mod tests {
             .into_iter()
             .find(|r| r.kind == Kind::Soul)
             .unwrap();
+        assert_eq!(row.title, "How Nyx responds");
         assert_eq!(row.diff, ["- Before", "+ After"]);
         target.put(Some(b"User edit\n")).unwrap();
-        assert!(act(config, &row.id, Action::Undo, UndoAsk::from_click()).is_err());
+        assert_eq!(
+            act(config, &row.id, Action::Undo, UndoAsk::from_click()).unwrap_err(),
+            "How Nyx responds was edited after this change; open Personal to review it."
+        );
         assert_eq!(target.read().unwrap().unwrap(), b"User edit\n");
         target.put(Some(b"After\n")).unwrap();
         act(config, &row.id, Action::Undo, UndoAsk::from_click()).unwrap();
