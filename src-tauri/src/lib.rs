@@ -6076,6 +6076,7 @@ pub fn run() {
             commands::privacy::open_files_folder,
             commands::privacy::change_files_folder,
             storage::get_storage,
+            storage::storage_change,
             storage::storage_reset,
             storage::storage_bring_over,
             storage::storage_open,

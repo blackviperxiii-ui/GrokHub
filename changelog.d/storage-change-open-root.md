@@ -1,0 +1,1 @@
+- Settings → Storage: add `storage_change` command plus `Open` and `Change folder…` buttons beside `Your files:`.

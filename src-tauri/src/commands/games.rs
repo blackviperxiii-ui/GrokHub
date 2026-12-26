@@ -652,13 +652,21 @@ pub(crate) async fn library_steam_settings() -> Result<(), String> {
 /// The Mods rail. Starts a discovery sweep and For you's due fetches in the
 /// background when they are due and Offline only is off.
 #[tauri::command]
-pub(crate) async fn mods_games(state: State<'_, ShellState>) -> Result<mods::GamesView, String> {
+pub(crate) async fn mods_games(
+    state: State<'_, ShellState>,
+    refresh: Option<bool>,
+) -> Result<mods::GamesView, String> {
     capabilities::needs(capabilities::current().mods, "Mods")?;
     let dir = state.config_dir.clone();
     let adult_ok = current(&state).adults_on();
+    let force = refresh.unwrap_or(false);
     off_main(move || {
         let now_ms = nyx_core::now_ms();
-        let rail = mods::rail_now(now_ms);
+        let rail = if force {
+            mods::rail_refresh(now_ms)
+        } else {
+            mods::rail_now(now_ms)
+        };
         let offline = nyx_core::offline::enabled();
         if !offline {
             let client = mods::client(&dir);

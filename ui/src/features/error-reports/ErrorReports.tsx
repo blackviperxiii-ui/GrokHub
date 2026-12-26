@@ -4,6 +4,7 @@ import {
   exportErrorReports,
   getErrorReport,
   getErrorReports,
+  revealSaved,
   type ErrorReport,
   type ErrorReportsPage,
 } from "../../api";
@@ -12,6 +13,53 @@ import { copyText } from "../clipboard/copyText";
 
 export const ERROR_REPORTS_NOTE =
   "Local only. Reports never include chat, prompts, or file contents. Paths, usernames, tokens and emails are redacted. Nothing is sent off this computer.";
+
+export type OutcomeFilter = "all" | "needsDev" | "healed";
+
+const OUTCOME_FILTERS: { id: OutcomeFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "needsDev", label: "Needs a dev" },
+  { id: "healed", label: "Healed" },
+];
+
+function matchesFilter(outcome: ErrorReport["outcome"], filter: OutcomeFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "needsDev":
+      return outcome === "needsDev";
+    case "healed":
+      return outcome === "healed";
+    default: {
+      const _exhaustive: never = filter;
+      return _exhaustive;
+    }
+  }
+}
+
+export function formatReportMarkdown(r: ErrorReport): string {
+  const lines = [
+    `## ${categoryLabel(r.category)} · ${r.fingerprint}`,
+    "",
+    `- **When (ms):** ${r.occurredAtMs}`,
+    `- **Count:** ${r.count}`,
+    `- **App:** ${r.appVersion} (${r.commit})`,
+    `- **OS:** ${r.os} / ${r.arch} · ${r.hardware}`,
+    `- **Outcome:** ${outcomeLabel(r.outcome)}`,
+    `- **Error:** ${r.message}`,
+  ];
+  if (r.stack) {
+    lines.push("", "```", r.stack, "```");
+  }
+  if (r.healAttempts.length > 0) {
+    lines.push("", "### Heal attempts", "");
+    for (const a of r.healAttempts) {
+      lines.push(`- ${a.action} · ${outcomeLabel(a.outcome)} — ${a.detail}`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
 
 function outcomeLabel(outcome: ErrorReport["outcome"]): string {
   switch (outcome) {
@@ -73,13 +121,21 @@ function whenLocal(ms: number): string {
 }
 
 /** Settings → Error reports: list, detail, copy, export. Fluid Order 0.064 layout. */
-export function ErrorReports() {
+export function ErrorReports({
+  onOpenDiagnostics,
+}: {
+  onOpenDiagnostics?: () => void;
+} = {}) {
   const [page, setPage] = useState<ErrorReportsPage | null>(null);
   const [selected, setSelected] = useState<ErrorReport | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<OutcomeFilter>("all");
+  const [savedToken, setSavedToken] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const loadSeqRef = useRef(0);
   const openSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const { note, ok, fail, clear } = useNote();
@@ -93,9 +149,10 @@ export function ErrorReports() {
 
   useEffect(() => {
     let live = true;
+    const seq = ++loadSeqRef.current;
     getErrorReports().then(
       (got) => {
-        if (!live) return;
+        if (!live || loadSeqRef.current !== seq) return;
         setPage(
           got && Array.isArray(got.reports)
             ? got
@@ -103,13 +160,50 @@ export function ErrorReports() {
         );
       },
       (err) => {
-        if (live) fail(err);
+        if (live && loadSeqRef.current === seq) fail(err);
       },
     );
     return () => {
       live = false;
     };
   }, [attempt, fail]);
+
+  async function refresh() {
+    if (refreshing || busy) return;
+    const seq = ++loadSeqRef.current;
+    setRefreshing(true);
+    try {
+      const got = await getErrorReports();
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      const next: ErrorReportsPage =
+        got && Array.isArray(got.reports)
+          ? got
+          : { reports: [], note: typeof got?.note === "string" ? got.note : "" };
+      setPage(next);
+      if (selectedId && !next.reports.some((r) => r.id === selectedId)) {
+        openSeqRef.current += 1;
+        setSelectedId(null);
+        setSelected(null);
+      }
+      clear();
+    } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      fail(err);
+    } finally {
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setRefreshing(false);
+      }
+    }
+  }
+
+  function pickFilter(next: OutcomeFilter) {
+    setFilter(next);
+    if (selected && !matchesFilter(selected.outcome, next)) {
+      openSeqRef.current += 1;
+      setSelectedId(null);
+      setSelected(null);
+    }
+  }
 
   async function open(id: string) {
     const seq = ++openSeqRef.current;
@@ -138,16 +232,28 @@ export function ErrorReports() {
     try {
       const ex = await exportErrorReports(save);
       if (save) {
+        setSavedToken(ex.token || null);
         ok(ex.status);
-      } else if (await copyText(ex.markdown)) {
-        ok("Markdown copied");
       } else {
-        fail("Can't copy here");
+        setSavedToken(null);
+        if (await copyText(ex.markdown)) {
+          ok("Markdown copied");
+        } else {
+          fail("Can't copy here");
+        }
       }
     } catch (err) {
       fail(err);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function revealFolder(token: string) {
+    try {
+      await revealSaved(token);
+    } catch (err) {
+      fail(err);
     }
   }
 
@@ -158,6 +264,7 @@ export function ErrorReports() {
       openSeqRef.current += 1;
       setSelectedId(null);
       setSelected(null);
+      setSavedToken(null);
       setConfirmClear(false);
       ok("Cleared local reports");
     } catch (err) {
@@ -204,20 +311,37 @@ export function ErrorReports() {
   }
 
   const empty = page.reports.length === 0;
+  const visibleReports = page.reports.filter((row) => matchesFilter(row.outcome, filter));
 
   return (
     <div className="error-reports" aria-label="Error reports">
       <p className="note">{page.note || ERROR_REPORTS_NOTE}</p>
       <div className="card-buttons">
-        <button type="button" disabled={busy || empty} onClick={() => void exportZip(false)}>
+        <button
+          type="button"
+          className="quiet"
+          disabled={busy || refreshing}
+          onClick={() => void refresh()}
+        >
+          {refreshing ? "Refreshing…" : "Refresh"}
+        </button>
+        <button
+          type="button"
+          disabled={busy || refreshing || empty}
+          onClick={() => void exportZip(false)}
+        >
           Copy Markdown
         </button>
-        <button type="button" disabled={busy || empty} onClick={() => void exportZip(true)}>
+        <button
+          type="button"
+          disabled={busy || refreshing || empty}
+          onClick={() => void exportZip(true)}
+        >
           Export zip
         </button>
         <button
           type="button"
-          disabled={busy || empty || confirmClear}
+          disabled={busy || refreshing || empty || confirmClear}
           onClick={() => setConfirmClear(true)}
         >
           Clear
@@ -234,11 +358,36 @@ export function ErrorReports() {
         />
       )}
       <StatusLine note={note} className="note" />
+      {savedToken && (
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void revealFolder(savedToken)}
+          >
+            Show in folder
+          </button>
+        </div>
+      )}
+      <div className="switch" role="group" aria-label="Filter by outcome">
+        {OUTCOME_FILTERS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            aria-pressed={filter === opt.id}
+            onClick={() => pickFilter(opt.id)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
       {empty ? (
         <p className="note">No error reports yet.</p>
+      ) : visibleReports.length === 0 ? (
+        <p className="note">No reports match this filter.</p>
       ) : (
         <ul className="rows" aria-label="Error report list">
-          {page.reports.map((row) => (
+          {visibleReports.map((row) => (
             <li key={row.id}>
               <button
                 type="button"
@@ -292,6 +441,22 @@ export function ErrorReports() {
             </>
           )}
           <div className="card-buttons">
+            {selected.outcome === "needsDev" && onOpenDiagnostics && (
+              <button type="button" onClick={onOpenDiagnostics}>
+                Open Diagnostics
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                void copy(
+                  formatReportMarkdown(selected),
+                  "Report Markdown copied",
+                )
+              }
+            >
+              Copy Markdown
+            </button>
             <button
               type="button"
               onClick={() =>
