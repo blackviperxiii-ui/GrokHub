@@ -114,6 +114,14 @@ export function printLabSplit(name: string): Promise<SplitOutcome> {
   return call<SplitOutcome>("print_lab_split", { name });
 }
 
+export function printLabImport(): Promise<ModelFile | null> {
+  return call<ModelFile | null>("print_lab_import");
+}
+
+export function printLabOpenFolder(): Promise<void> {
+  return call<void>("print_lab_open_folder");
+}
+
 export function chatModelPreview(path: string): Promise<PreviewAsset> {
   return call<PreviewAsset>("chat_model_preview", { path });
 }

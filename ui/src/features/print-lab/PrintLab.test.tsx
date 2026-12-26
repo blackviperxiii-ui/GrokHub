@@ -12,6 +12,8 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
+  printLabImport: vi.fn(),
+  printLabOpenFolder: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
   printLabFilament: vi.fn(),
 }));
@@ -86,6 +88,9 @@ describe("PrintLab", () => {
     );
     vi.mocked(loadMesh).mockImplementation(async () => boxMesh(20, 20, 20));
     vi.mocked(api.printLabSplit).mockReset();
+    vi.mocked(api.printLabImport).mockReset();
+    vi.mocked(api.printLabOpenFolder).mockReset();
+    vi.mocked(api.printLabOpenFolder).mockResolvedValue(undefined);
     vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
     vi.mocked(api.printLabFilament).mockResolvedValue({
       spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
@@ -178,6 +183,55 @@ describe("PrintLab", () => {
     expect(screen.getByRole("button", { name: "Splitting…" })).toBeDisabled();
     finish(SPLIT_OK);
     expect(await screen.findByRole("status")).toHaveTextContent("Split into 2 parts");
+  });
+
+  it("shows an empty-state helper when only the sample cube is available", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([]);
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(
+      screen.getByText("No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Import model…" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Open folder" })).toBeEnabled();
+  });
+
+  it("imports a model, refreshes the list, and selects it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels)
+      .mockResolvedValueOnce([{ name: "bracket.stl", format: "stl" }])
+      .mockResolvedValueOnce([
+        { name: "bracket.stl", format: "stl" },
+        { name: "imported.stl", format: "stl" },
+      ]);
+    vi.mocked(api.printLabImport).mockResolvedValue({ name: "imported.stl", format: "stl" });
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByText(/No saved models yet/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Import model…" }));
+    expect(api.printLabImport).toHaveBeenCalledOnce();
+    expect(await screen.findByLabelText("Model file")).toHaveValue("imported.stl");
+    expect(screen.getByRole("option", { name: "imported.stl" })).toBeVisible();
+  });
+
+  it("alerts in plain language when import rejects a bad file", async () => {
+    const user = userEvent.setup();
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.mocked(api.printLabImport).mockRejectedValue(new Error("Print Lab opens STL, 3MF, OBJ and GLB files."));
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Import model…" }));
+    expect(alert).toHaveBeenCalledExactlyOnceWith("Print Lab opens STL, 3MF, OBJ and GLB files.");
+    alert.mockRestore();
+  });
+
+  it("opens the Print Lab models folder", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Open folder" }));
+    expect(api.printLabOpenFolder).toHaveBeenCalledOnce();
   });
 
   it("shows a plain error when the split fails", async () => {

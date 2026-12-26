@@ -1,0 +1,1 @@
+- Print Lab: Import model copies an STL, 3MF, OBJ, or GLB into the models folder, Open folder reveals that folder, and an empty Viewport explains how to add a file.
