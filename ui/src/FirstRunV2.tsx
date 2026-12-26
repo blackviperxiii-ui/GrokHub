@@ -70,7 +70,7 @@ export function FirstRunV2({
   const [skills, setSkills] = useState<SkillRow[] | null>(null);
   const [pickedSkills, setPickedSkills] = useState<Set<string>>(() => new Set());
   const [local, setLocal] = useState<LocalAiView | null>(null);
-  const [sources, setSources] = useState<ImportSource[]>([]);
+  const [sources, setSources] = useState<ImportSource[] | null>(null);
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   /** Goes up with each action and each step change, so a late answer can tell it is stale. */
@@ -113,6 +113,8 @@ export function FirstRunV2({
       if (detail?.firstRunV2) {
         setOnboardPending(false);
         takeProgress(reopenFirstRunV2());
+        // Already on this step with a failed load: the notice is gone, so load again.
+        setAttempt((n) => n + 1);
       }
     };
     const onProgress = (e: Event) => {
@@ -184,7 +186,7 @@ export function FirstRunV2({
         if (alive) setLocal(view);
       }, failed);
     }
-    if (step === "import" && sources.length === 0) {
+    if (step === "import" && sources === null) {
       onboard({ act: "view" }).then(
         (reply) => {
           if (alive) setSources(reply?.importSources ?? []);
@@ -195,7 +197,7 @@ export function FirstRunV2({
     return () => {
       alive = false;
     };
-  }, [shown, progress.step, apps, skills, local, sources.length, attempt]);
+  }, [shown, progress.step, apps, skills, local, sources, attempt]);
 
   if (!shown) return null;
 
@@ -295,11 +297,11 @@ export function FirstRunV2({
             Pull notes from OpenClaw, Hermes, Claude Code, Cursor or Codex when they are on this
             computer. Add notes saves the merged drafts into USER.md, SOUL.md and MEMORY.md.
           </p>
-          {sources.length === 0 ? (
-            !loadFailed && (
-              <p className="note">No importable workspace found on this computer.</p>
-            )
-          ) : (
+          {sources === null && !loadFailed && <p className="note">Looking for notes…</p>}
+          {sources?.length === 0 && (
+            <p className="note">No importable workspace found on this computer.</p>
+          )}
+          {sources && sources.length > 0 && (
             <ul className="first-run-list" aria-label="Import sources">
               {sources.map((s) => (
                 <li key={s.id}>
@@ -396,22 +398,27 @@ export function FirstRunV2({
     }
     await runAction(async (live) => {
       const changed = await addCatalogConnector(row.id);
+      if (row.auth === "oauth" || row.auth === "google") {
+        if (!live()) return null;
+        // The sign-in waits for the browser for up to five minutes: say so, and name the way out.
+        setNotice({
+          kind: "status",
+          text: `Finish signing in to ${row.name} in your browser, or press Esc to skip setup.`,
+        });
+        const signed = await signInConnector(row.id);
+        const mine = signed.rows.find((c) => c.name === row.id);
+        if (mine?.status === "error") {
+          return { kind: "error", text: errorText(mine.error || signed.status) };
+        }
+      }
+      // Only now: a failed sign-in keeps its Add button, and adding twice is safe.
       setPickedApps((set) => new Set(set).add(row.id));
       setApps((list) =>
         list?.map((r) =>
           r.id === row.id ? { ...r, installed: changed.rows.some((c) => c.name === row.id) } : r,
         ) ?? list,
       );
-      if ((row.auth !== "oauth" && row.auth !== "google") || !live()) return null;
-      // The sign-in waits for the browser for up to five minutes: say so, and name the way out.
-      setNotice({
-        kind: "status",
-        text: `Finish signing in to ${row.name} in your browser, or press Esc to skip setup.`,
-      });
-      const signed = await signInConnector(row.id);
-      const mine = signed.rows.find((c) => c.name === row.id);
-      if (mine?.status !== "error") return null;
-      return { kind: "error", text: errorText(mine.error || signed.status) };
+      return null;
     });
   }
 

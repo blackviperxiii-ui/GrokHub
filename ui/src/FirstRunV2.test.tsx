@@ -239,7 +239,7 @@ describe("FirstRunV2", () => {
 
   it("Import notes does not claim nothing was found when the look failed", async () => {
     saveAt("import");
-    mock.onboard.mockResolvedValueOnce(DONE);
+    mock.onboard.mockResolvedValueOnce(null);
     mock.onboard.mockRejectedValueOnce(new Error("Could not look for notes."));
     mock.onboard.mockResolvedValue({ ...DONE, importSources: [{ id: "cursor", label: "Cursor" }] });
     render(<FirstRunV2 after onAsk={() => {}} />);
@@ -296,21 +296,34 @@ describe("FirstRunV2", () => {
     expect(await screen.findByRole("dialog", { name: "Quick tour" })).toHaveTextContent(copy);
   });
 
-  it("says why a sign-in did not work, whether the call fails or its row does", async () => {
+  it("reopening on a step whose load failed loads it again", async () => {
+    mock.connectorCatalog.mockRejectedValueOnce(new Error("The catalog did not answer."));
+    mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    await screen.findByRole("alert");
+    act(() => {
+      window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { firstRunV2: true } }));
+    });
+    expect(await screen.findByText("Linear")).toBeInTheDocument();
+  });
+
+  it("says why a sign-in did not work, and lets the user add the app again", async () => {
     mock.connectorCatalog.mockResolvedValue({ rows: [LINEAR], note: null });
     mock.signInConnector.mockRejectedValueOnce(new Error("The sign-in timed out."));
-    const first = render(<FirstRunV2 after onAsk={() => {}} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Add" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("The sign-in timed out.");
-    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-    first.unmount();
-
     mock.signInConnector.mockResolvedValueOnce(
       linearRow({ status: "error", error: "Linear turned the sign-in down." }),
     );
     render(<FirstRunV2 after onAsk={() => {}} />);
     await userEvent.click(await screen.findByRole("button", { name: "Add" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Linear turned the sign-in down.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The sign-in timed out.");
+    expect(screen.queryByRole("button", { name: "Connected" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Linear turned the sign-in down.")).toHaveAttribute("role", "alert");
+
+    await userEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("button", { name: "Connected" })).toBeDisabled();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("turns the footer off while a sign-in waits, and says what it waits for", async () => {
