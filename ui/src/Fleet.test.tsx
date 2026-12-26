@@ -168,7 +168,8 @@ describe("Fleet page", () => {
     api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
     const first = render(<Fleet />);
     expect(await screen.findByText(NO_OTHERS)).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Coding plans" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Track another plan" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Coding plans" })).toBeInTheDocument();
     expect(screen.queryByText(NO_CLAUDE)).not.toBeInTheDocument();
     expect(screen.queryByText(NO_GROK)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Claude")).not.toBeInTheDocument();
@@ -455,5 +456,60 @@ describe("Fleet page", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Share with another computer/)).not.toBeInTheDocument();
+  });
+
+  it("opens Devices from the empty and single-computer Fleet states", async () => {
+    const onOpenDevices = vi.fn();
+    api.fleetMachines.mockResolvedValue([]);
+    const empty = render(<Fleet onOpenDevices={onOpenDevices} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Open Devices" }));
+    expect(onOpenDevices).toHaveBeenCalledTimes(1);
+    empty.unmount();
+
+    api.fleetMachines.mockResolvedValue([DESK]);
+    render(<Fleet onOpenDevices={onOpenDevices} />);
+    expect(await screen.findByText(NO_OTHERS)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open Devices" }));
+    expect(onOpenDevices).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides Open Devices when Fleet has other computers or no Devices callback", async () => {
+    render(<Fleet onOpenDevices={vi.fn()} />);
+    expect(await screen.findByRole("list", { name: "Machines" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Devices" })).toBeNull();
+  });
+
+  it("reveals a hidden Cursor plan from Track another plan and fills it in", async () => {
+    api.fleetMachines.mockResolvedValue([DESK]);
+    api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    const saved: FleetRow = {
+      id: "cursor",
+      windowPct: 20,
+      windowResetsAtMs: null,
+      periodPct: null,
+      periodResetsAtMs: null,
+      updatedAt: NOW,
+    };
+    api.setFleetRow.mockResolvedValue([saved, EMPTY_ROWS[1]]);
+    render(<Fleet />);
+    expect(await screen.findByRole("button", { name: "Track another plan" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Cursor")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Track another plan" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cursor" }));
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    await userEvent.type(within(cursor).getByLabelText("Short window % used"), "20");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
+    expect(api.setFleetRow).toHaveBeenCalledWith({
+      id: "cursor",
+      windowPct: 20,
+      windowResetsAtMs: null,
+      periodPct: null,
+      periodResetsAtMs: null,
+      updatedAt: 0,
+    });
+    expect(await within(cursor).findByText("Short window: 20% used")).toBeInTheDocument();
   });
 });

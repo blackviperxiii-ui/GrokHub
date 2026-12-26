@@ -1120,7 +1120,10 @@ export function App() {
       case "fleet":
         return opened.has("fleet") && caps.webAccess && !caps.remote ? (
           <Page key="fleet" shown={shown}>
-            <Fleet shown={shown} />
+            <Fleet
+              shown={shown}
+              onOpenDevices={hasPage(caps, "devices") ? () => setView("devices") : undefined}
+            />
           </Page>
         ) : null;
       case "agents":
