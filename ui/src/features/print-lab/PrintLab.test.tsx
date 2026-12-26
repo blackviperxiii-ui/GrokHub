@@ -164,12 +164,26 @@ describe("PrintLab", () => {
     expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
   });
 
+  it("explains a USB printer without an error or a Retry that can't help", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [{ name: "K2 Plus", link: "USB", lan: false, k2Plus: true }] });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...online, reachable: false, error: "USB telemetry needs an explicit connection in Chat." });
+    await openTab("Printers & CFS");
+    expect(await screen.findByText("USB telemetry needs an explicit connection in Chat.")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
   it("reads the printers and their temperatures again on Refresh", async () => {
     const before = await api.printLabTelemetry("K2 Plus");
     const user = await openTab("Printers & CFS");
     expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "Garage K1", link: "192.168.1.41", lan: true, k2Plus: false }],
+    });
     vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...before, nozzle: { now: 220, target: 220 } });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("heading", { name: "Garage K1" })).toBeVisible();
     expect(await screen.findByText("Nozzle 220/220 °C")).toBeVisible();
   });
 

@@ -69,18 +69,17 @@ function PrinterCard({ card }: { card: FleetCard }) {
   const load = useCallback(() => printLabTelemetry(card.name), [card.name]);
   const { state, reload } = useLoad(load);
   const telemetry = state.kind === "ready" ? state.value : null;
-  const problem =
-    state.kind === "failed"
-      ? `Couldn't check this printer: ${state.text}`
-      : telemetry && !telemetry.reachable
-        ? (telemetry.error ?? "This printer didn't answer.")
-        : null;
+  const silent = telemetry && !telemetry.reachable ? (telemetry.error ?? "This printer didn't answer.") : null;
+  // A USB printer is never read from here, so trying again can't help.
+  const usbNote = card.lan ? null : silent;
+  const problem = state.kind === "failed" ? `Couldn't check this printer: ${state.text}` : card.lan ? silent : null;
 
   return (
     <article className="print-lab-card" aria-label={card.name}>
       <h3>{card.name}</h3>
       <p>{card.link}</p>
       {state.kind === "loading" && <p role="status">Checking this printer…</p>}
+      {usbNote && <p>{usbNote}</p>}
       {problem && (
         <div role="alert">
           <p>{problem}</p>
