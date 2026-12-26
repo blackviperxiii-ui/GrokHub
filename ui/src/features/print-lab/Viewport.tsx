@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../errorText";
-import { printLabModels, printLabPreview, printLabSplit, type ModelFile, type SplitOutcome } from "./api";
+import {
+  printLabImport,
+  printLabModels,
+  printLabOpenFolder,
+  printLabPreview,
+  printLabSplit,
+  type ModelFile,
+  type SplitOutcome,
+} from "./api";
 import { asModelFormat, decodeBase64 } from "./decode";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { formatSize, K2_PLUS_VOLUME_MM } from "./volume";
@@ -61,16 +69,40 @@ export function Viewport({
   const [listError, setListError] = useState<string | null>(null);
   const [load, setLoad] = useState<Load>(LOADING);
   const [split, setSplit] = useState<SplitState>({ kind: "idle" });
+  const [importing, setImporting] = useState(false);
+  const [listed, setListed] = useState(false);
   const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
+
+  function refreshModels() {
+    return printLabModels().then(
+      (files) => {
+        setModels(files);
+        setListed(true);
+        setListError(null);
+        return files;
+      },
+      (err) => {
+        setListed(true);
+        setListError(errorText(err));
+        return [] as ModelFile[];
+      },
+    );
+  }
 
   useEffect(() => {
     let live = true;
     printLabModels().then(
       (files) => {
-        if (live) setModels(files);
+        if (live) {
+          setModels(files);
+          setListed(true);
+        }
       },
       (err) => {
-        if (live) setListError(errorText(err));
+        if (live) {
+          setListed(true);
+          setListError(errorText(err));
+        }
       },
     );
     return () => {
@@ -128,6 +160,34 @@ export function Viewport({
     }
   }
 
+  function pickModel(next: string) {
+    if (controlledPicked === undefined) setLocalPicked(next);
+    onPickedChange?.(next);
+  }
+
+  async function importModel() {
+    if (importing) return;
+    setImporting(true);
+    try {
+      const imported = await printLabImport();
+      if (!imported) return;
+      await refreshModels();
+      pickModel(imported.name);
+    } catch (err) {
+      window.alert(errorText(err));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function openFolder() {
+    try {
+      await printLabOpenFolder();
+    } catch (err) {
+      window.alert(errorText(err));
+    }
+  }
+
   return (
     <div className="print-lab-viewport">
       <div className="print-lab-toolbar">
@@ -135,11 +195,7 @@ export function Viewport({
           Model
           <select
             value={picked}
-            onChange={(event) => {
-              const next = event.target.value;
-              if (controlledPicked === undefined) setLocalPicked(next);
-              onPickedChange?.(next);
-            }}
+            onChange={(event) => pickModel(event.target.value)}
             aria-label="Model file"
           >
             <option value="">Sample cube</option>
@@ -162,7 +218,16 @@ export function Viewport({
         <button type="button" onClick={() => setPose({ rx: 0, ry: 0, rz: 0 })}>
           Reset orientation
         </button>
+        <button type="button" onClick={() => void importModel()} disabled={importing}>
+          {importing ? "Importing…" : "Import model…"}
+        </button>
+        <button type="button" onClick={() => void openFolder()}>
+          Open folder
+        </button>
       </div>
+      {listed && models.length === 0 && (
+        <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
+      )}
       {listError && <p role="alert">{listError}</p>}
       {current.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
       {current.kind === "failed" && <p role="alert">{current.text}</p>}

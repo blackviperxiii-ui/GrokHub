@@ -10,7 +10,7 @@ use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::{capabilities, ShellState};
 
@@ -390,6 +390,66 @@ pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAss
     })
 }
 
+/// Copy a regular STL/3MF/OBJ/GLB under 32 MiB into the Print Lab folder.
+pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
+    let Some(format) = format_of(src) else {
+        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+    };
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "That model file has no name.".to_string())?;
+    if Path::new(name)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err("That model path isn't allowed.".into());
+    }
+    let bytes = read_import_bytes(src)?;
+    let dir = models_folder(config_dir)?;
+    let dest = dir.join(name);
+    std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save the model: {e}"))?;
+    Ok(ModelFile {
+        name: name.to_string(),
+        format: format.to_string(),
+    })
+}
+
+fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() {
+        return Err("That model is not a regular file.".into());
+    }
+    if meta.len() > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
+    if !file
+        .metadata()
+        .map_err(|_| "Couldn't read the model.")?
+        .is_file()
+    {
+        return Err("That model is not a regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Couldn't read the model.")?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    Ok(bytes)
+}
+
+pub fn models_folder(config_dir: &Path) -> Result<PathBuf, String> {
+    let dir = models_dir(config_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("The Print Lab models folder can't be opened: {e}"))?;
+    Ok(dir)
+}
+
 pub fn filament_ledger(config_dir: &Path) -> Result<FilamentLedger, String> {
     match std::fs::read_to_string(config_dir.join(LEDGER_FILE)) {
         Ok(text) => serde_json::from_str(&text)
@@ -478,6 +538,54 @@ pub(crate) async fn print_lab_blender_previews(
     tauri::async_runtime::spawn_blocking(move || shots(&dir, name.as_deref()))
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Native picker, then copy into `print-lab/`. `None` when the picker closed.
+#[tauri::command]
+pub(crate) async fn print_lab_import(app: AppHandle) -> Result<Option<ModelFile>, String> {
+    require_print_lab()?;
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let dir = app.state::<ShellState>().config_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(path) = app
+                .dialog()
+                .file()
+                .set_title("Import a Print Lab model")
+                .add_filter(
+                    "Models",
+                    &["stl", "3mf", "obj", "glb", "STL", "3MF", "OBJ", "GLB"],
+                )
+                .blocking_pick_file()
+                .and_then(|p| p.into_path().ok())
+            else {
+                return Ok(None);
+            };
+            import_model(&dir, &path).map(Some)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(crate::attach::NO_PICKER.into())
+    }
+}
+
+/// Reveal `<config_dir>/print-lab/` in the OS file manager.
+#[tauri::command]
+pub(crate) async fn print_lab_open_folder(state: State<'_, ShellState>) -> Result<(), String> {
+    require_print_lab()?;
+    capabilities::needs(cfg!(desktop), "Opening the Print Lab folder")?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = models_folder(&dir)?;
+        crate::privacy::open_folder(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Which Blender Fleet's Detected tools card shows, and whether its live
@@ -691,5 +799,58 @@ mod tests {
             assert!(part.extents_mm[2] <= 350.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_copies_a_model_and_rejects_bad_ext_or_size() {
+        let dir = temp_dir("import");
+        let src_dir = temp_dir("import-src");
+        let good = src_dir.join("part.stl");
+        std::fs::write(&good, cube_stl()).unwrap();
+        let imported = import_model(&dir, &good).unwrap();
+        assert_eq!(
+            imported,
+            ModelFile {
+                name: "part.stl".into(),
+                format: "stl".into()
+            }
+        );
+        assert_eq!(
+            std::fs::read(dir.join(MODELS_DIR).join("part.stl")).unwrap(),
+            cube_stl()
+        );
+        assert_eq!(
+            list_models(&dir).unwrap(),
+            vec![ModelFile {
+                name: "part.stl".into(),
+                format: "stl".into()
+            }]
+        );
+
+        let bad = src_dir.join("notes.txt");
+        std::fs::write(&bad, b"not a model").unwrap();
+        assert_eq!(
+            import_model(&dir, &bad).unwrap_err(),
+            "Print Lab opens STL, 3MF, OBJ and GLB files."
+        );
+
+        let huge = src_dir.join("huge.stl");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(PREVIEW_MAX_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            import_model(&dir, &huge).unwrap_err(),
+            "That model is over 32 MiB."
+        );
+        assert!(!dir.join(MODELS_DIR).join("huge.stl").exists());
+        assert!(!dir.join(MODELS_DIR).join("notes.txt").exists());
+
+        let folder = models_folder(&dir).unwrap();
+        assert_eq!(folder, dir.join(MODELS_DIR));
+        assert!(folder.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 }
