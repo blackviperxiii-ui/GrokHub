@@ -8,7 +8,7 @@ import {
   type HeadlessPreviewState,
 } from "./previewShots";
 
-export function HeadlessPreviews({ model }: { model?: string }) {
+export function HeadlessPreviews({ model, reloadKey = 0 }: { model?: string; reloadKey?: number }) {
   const [state, setState] = useState<HeadlessPreviewState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
@@ -37,7 +37,7 @@ export function HeadlessPreviews({ model }: { model?: string }) {
     return () => {
       live = false;
     };
-  }, [model, reloadTick]);
+  }, [model, reloadTick, reloadKey]);
 
   return (
     <section className="print-lab-previews" aria-label="Headless previews">

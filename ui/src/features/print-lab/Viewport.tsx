@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../errorText";
-import { printLabModels, printLabPreview, type ModelFile } from "./api";
+import { printLabModels, printLabPreview, printLabSplit, type ModelFile, type SplitOutcome } from "./api";
 import { asModelFormat, decodeBase64 } from "./decode";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { formatSize, K2_PLUS_VOLUME_MM } from "./volume";
@@ -22,12 +22,37 @@ type Load =
 
 const LOADING: Load = { kind: "loading" };
 
+type SplitState =
+  | { kind: "idle" }
+  | { kind: "busy"; model: string }
+  | { kind: "failed"; model: string; text: string }
+  | { kind: "done"; model: string; text: string };
+
+function splitFolder(name: string): string {
+  const stem = name.replace(/\.[^.]+$/, "") || "model";
+  return `print-lab/splits/${stem}`;
+}
+
+function splitSummary(name: string, outcome: SplitOutcome): string {
+  const count = outcome.parts.length;
+  const parts = count === 1 ? "1 part" : `${count} parts`;
+  const pins =
+    outcome.connectors === 0
+      ? ""
+      : outcome.connectors === 1
+        ? " and 1 connector"
+        : ` and ${outcome.connectors} connectors`;
+  return `Split into ${parts}${pins}. Saved in ${splitFolder(name)}.`;
+}
+
 export function Viewport({
   picked: controlledPicked,
   onPickedChange,
+  onSplitDone,
 }: {
   picked?: string;
   onPickedChange?: (model: string) => void;
+  onSplitDone?: () => void;
 } = {}) {
   const [models, setModels] = useState<ModelFile[]>([]);
   const [localPicked, setLocalPicked] = useState<string>("");
@@ -35,6 +60,8 @@ export function Viewport({
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
   const [listError, setListError] = useState<string | null>(null);
   const [load, setLoad] = useState<Load>(LOADING);
+  const [split, setSplit] = useState<SplitState>({ kind: "idle" });
+  const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
 
   useEffect(() => {
     let live = true;
@@ -86,6 +113,21 @@ export function Viewport({
 
   const turn = (axis: keyof ModelPose) => setPose((now) => ({ ...now, [axis]: now[axis] + STEP }));
 
+  const showSplit = Boolean(picked) && fit !== null && fit.verdict !== "fits";
+
+  async function splitForK2Plus() {
+    if (!picked || splitHere.kind === "busy") return;
+    const model = picked;
+    setSplit({ kind: "busy", model });
+    try {
+      const outcome = await printLabSplit(model);
+      setSplit({ kind: "done", model, text: splitSummary(model, outcome) });
+      onSplitDone?.();
+    } catch (err) {
+      setSplit({ kind: "failed", model, text: errorText(err) });
+    }
+  }
+
   return (
     <div className="print-lab-viewport">
       <div className="print-lab-toolbar">
@@ -129,6 +171,15 @@ export function Viewport({
           Bounding box {formatSize(fit.size)}. {FIT_NOTES[fit.verdict]}
         </p>
       )}
+      {showSplit && (
+        <p>
+          <button type="button" onClick={() => void splitForK2Plus()} disabled={splitHere.kind === "busy"}>
+            {splitHere.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
+          </button>
+        </p>
+      )}
+      {splitHere.kind === "failed" && <p role="alert">{splitHere.text}</p>}
+      {splitHere.kind === "done" && <p role="status">{splitHere.text}</p>}
       {current.kind === "ready" && (
         <PreviewBoundary key={current.model} hint="The size and fit check still work.">
           <current.scene.ViewportScene object={current.object} pose={pose} />

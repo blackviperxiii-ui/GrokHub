@@ -95,6 +95,25 @@ export function printLabFilament(): Promise<FilamentLedger> {
   return call<FilamentLedger>("print_lab_filament");
 }
 
+export interface SplitPart {
+  path: string;
+  extents_mm: [number, number, number];
+  fits: boolean;
+}
+
+export interface SplitOutcome {
+  route: string;
+  skipped: { route: string; reason: string }[];
+  parts: SplitPart[];
+  connectors: number;
+  copilot: string | null;
+  purchased: boolean;
+}
+
+export function printLabSplit(name: string): Promise<SplitOutcome> {
+  return call<SplitOutcome>("print_lab_split", { name });
+}
+
 export function chatModelPreview(path: string): Promise<PreviewAsset> {
   return call<PreviewAsset>("chat_model_preview", { path });
 }
