@@ -39,6 +39,11 @@ fn solid(id: usize, size: [f64; 3]) -> String {
 
 /// A 3MF package. `attrs` goes on the `model` element.
 fn package(attrs: &str, objects: &str, items: &str) -> Vec<u8> {
+    package_with(attrs, objects, items, &[])
+}
+
+/// A 3MF package with more files in it.
+fn package_with(attrs: &str, objects: &str, items: &str, more: &[(&str, &str)]) -> Vec<u8> {
     let model = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><model {attrs} xmlns="{CORE}"><resources>{objects}</resources><build>{items}</build></model>"#
     );
@@ -48,8 +53,11 @@ fn package(attrs: &str, objects: &str, items: &str) -> Vec<u8> {
         ("[Content_Types].xml", TYPES),
         ("_rels/.rels", RELS),
         ("3D/3dmodel.model", &model),
-    ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default())
+    ]
+    .iter()
+    .chain(more)
+    {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(body.as_bytes()).unwrap();
     }
@@ -121,6 +129,26 @@ fn a_part_that_is_missing_or_never_ends_gives_no_size() {
     assert!(bounds(&part, r#"<item objectid="1"/><item objectid="9"/>"#).is_none());
     let endless = r#"<object id="1" type="model"><components><component objectid="1"/></components></object>"#;
     assert!(bounds(endless, r#"<item objectid="1"/>"#).is_none());
+}
+
+#[test]
+fn notes_names_and_stray_files_do_not_stop_a_file_from_being_measured() {
+    let part = solid(1, [20.0, 10.0, 5.0]);
+    let note = "<metadata name=\"Description\"><![CDATA[Nuts & bolts]]></metadata>";
+    let named = r#"<object id="2"><components><component objectid="1" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" p:path="/3D/Objects/Nuts &amp; bolts.model"/></components></object>"#;
+    let file = format!(r#"<model xmlns="{CORE}">{note}<resources>{part}</resources></model>"#);
+    let long = format!("{}.png", "a".repeat(300));
+    let bytes = package_with(
+        "",
+        named,
+        r#"<item objectid="2"/>"#,
+        &[
+            ("3D/Objects/Nuts & bolts.model", &file),
+            ("Metadata/old.model", "<model><resources>"),
+            (&long, ""),
+        ],
+    );
+    assert_eq!(extents(&bytes), [20.0, 10.0, 5.0]);
 }
 
 #[test]

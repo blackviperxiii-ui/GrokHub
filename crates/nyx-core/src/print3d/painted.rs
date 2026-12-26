@@ -245,13 +245,13 @@ pub(super) fn is_model(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".model")
 }
 
-pub(super) fn entry_name(archive: &mut Archive<'_>, index: usize) -> Result<Arc<str>, String> {
+fn entry_name(archive: &mut Archive<'_>, index: usize) -> Result<Arc<str>, String> {
     let file = archive.by_index_raw(index).map_err(broken)?;
     let name = file.name().map_err(broken)?;
     short(&name).map(Arc::from)
 }
 
-fn read_named(
+pub(super) fn read_named(
     archive: &mut Archive<'_>,
     name: &str,
     budget: &mut u64,
@@ -262,11 +262,7 @@ fn read_named(
     }
 }
 
-pub(super) fn read_entry(
-    archive: &mut Archive<'_>,
-    index: usize,
-    budget: &mut u64,
-) -> Result<String, String> {
+fn read_entry(archive: &mut Archive<'_>, index: usize, budget: &mut u64) -> Result<String, String> {
     let file = archive.by_index(index).map_err(broken)?;
     let name = file.name().map_err(broken)?.into_owned();
     let mut bytes = Vec::new();

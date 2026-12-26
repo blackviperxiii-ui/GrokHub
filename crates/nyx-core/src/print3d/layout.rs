@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
 
-use super::painted::{attr, broken, entry_name, id, is_model, open, read_entry};
+use super::painted::{attr, broken, id, is_model, open, read_named};
 
 /// Inflated size of every model part read from one package.
 const INFLATED_MAX: u64 = 1 << 30;
@@ -63,6 +64,17 @@ struct ModelFile {
     items: Vec<Placed>,
 }
 
+impl ModelFile {
+    /// The part files this one names.
+    fn part_files(&self) -> Vec<String> {
+        let parts = self.objects.values().flat_map(|object| &object.parts);
+        parts
+            .chain(&self.items)
+            .filter_map(|part| part.file.clone())
+            .collect()
+    }
+}
+
 pub(super) struct Layout {
     main: ModelFile,
     /// The other model files, by name without the leading slash.
@@ -73,21 +85,26 @@ impl Layout {
     pub(super) fn read(package: &[u8]) -> Result<Self, String> {
         let mut archive = open(package)?;
         let mut budget = INFLATED_MAX;
-        let mut main = None;
+        let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
+            Some(rels) => main_model(&rels)?,
+            None => None,
+        };
+        let main = main.as_deref().unwrap_or("3D/3dmodel.model");
+        let xml = read_named(&mut archive, main, &mut budget)?;
+        let main = model_file(main, &xml.ok_or_else(|| broken("it has no model"))?)?;
+        // Only the files the model names count. A stray one can't get in the way.
         let mut files = BTreeMap::new();
-        for index in 0..archive.len() {
-            let name = entry_name(&mut archive, index)?;
-            if name.as_ref() == "_rels/.rels" {
-                main = main_model(&read_entry(&mut archive, index, &mut budget)?)?;
-            } else if is_model(&name) {
-                let xml = read_entry(&mut archive, index, &mut budget)?;
-                files.insert(name.to_string(), model_file(&name, &xml)?);
+        let mut wanted = main.part_files();
+        while let Some(name) = wanted.pop() {
+            if files.contains_key(&name) {
+                continue;
+            }
+            if let Some(xml) = read_named(&mut archive, &name, &mut budget)? {
+                let file = model_file(&name, &xml)?;
+                wanted.extend(file.part_files());
+                files.insert(name, file);
             }
         }
-        let main = main.as_deref().unwrap_or("3D/3dmodel.model");
-        let main = files
-            .remove(main)
-            .ok_or_else(|| broken("it has no model"))?;
         Ok(Self { main, files })
     }
 
@@ -175,7 +192,7 @@ fn main_model(rels: &str) -> Result<Option<String>, String> {
                 if tag.local_name().as_ref() == "Relationship" =>
             {
                 if let Some(target) = attr(&tag, "Target")?.filter(|target| is_model(target)) {
-                    return Ok(Some(target.trim_start_matches('/').to_string()));
+                    return part_name(&target).map(Some);
                 }
             }
             Event::Eof => return Ok(None),
@@ -205,8 +222,9 @@ fn model_file(name: &str, xml: &str) -> Result<ModelFile, String> {
                 // That read took the end tag too.
                 depth -= 1;
                 if let Some(key) = attr(&tag, "name")? {
-                    let text = quick_xml::escape::unescape(&text).map_err(broken)?;
-                    file.metadata.insert(key.into_owned(), text.into_owned());
+                    // A note says nothing about size, so an odd one stays as written.
+                    let text = unescape(&text).map_or_else(|_| text.to_string(), Into::into);
+                    file.metadata.insert(key.into_owned(), text);
                 }
             }
             Event::Start(tag) if tag.local_name().as_ref() == "object" => {
@@ -250,6 +268,12 @@ fn model_file(name: &str, xml: &str) -> Result<ModelFile, String> {
     }
 }
 
+/// A file's name in the package, from an attribute that points at it.
+fn part_name(target: &str) -> Result<String, String> {
+    let name = unescape(target).map_err(broken)?;
+    Ok(name.trim_start_matches('/').to_string())
+}
+
 fn placed(tag: &BytesStart<'_>) -> Result<Placed, String> {
     let object = attr(tag, "objectid")?.ok_or_else(|| broken("a part names no object"))?;
     let at = match attr(tag, "transform")? {
@@ -266,7 +290,7 @@ fn placed(tag: &BytesStart<'_>) -> Result<Placed, String> {
     for attribute in tag.attributes() {
         let attribute = attribute.map_err(broken)?;
         if attribute.key.local_name().as_ref() == "path" {
-            file = Some(attribute.value.trim_start_matches('/').to_string());
+            file = Some(part_name(&attribute.value)?);
         }
     }
     Ok(Placed {

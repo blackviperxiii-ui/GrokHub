@@ -529,7 +529,10 @@ fn extents_of(path: &Path) -> Result<[f64; 3], String> {
             let info = read_3mf(path)?;
             info.bounds_mm
                 .map(|b| b.extents)
-                .ok_or_else(|| format!("{} has no bounds", path.display()))
+                .ok_or_else(|| format!(
+                    "{} has nothing to measure: a part it names is missing, or nothing is on the bed.",
+                    path.display()
+                ))
         }
         _ => Err(format!("cannot measure {}", path.display())),
     }
