@@ -26,7 +26,7 @@ describe("run phase", () => {
     expect(phaseLabel(planned, [])).toBeNull();
     const done = noteChatEvent(planned, { kind: "done", stop: "end_turn" }, 2_000);
     expect(phaseLabel(done, [])).toBeNull();
-    expect(runFooter(done, [], 2_000)).toBeNull();
+    expect(runFooter(done, [])).toBeNull();
   });
 
   it("moves Planning, N working, Writing, then Done", () => {
@@ -73,7 +73,7 @@ describe("run phase", () => {
     note = noteHelpers(note, helpers);
     note = noteChatEvent(note, { kind: "usage", inputTokens: 40, outputTokens: 10, totalTokens: 150 }, 30);
     note = noteChatEvent(note, { kind: "done", stop: "end_turn" }, 5_000);
-    expect(runFooter(note, helpers, 5_000)).toEqual({ time: "5s", sources: 2, tokens: 50 });
+    expect(runFooter(note, helpers)).toEqual({ time: "5s", sources: 2, tokens: 50 });
   });
 
   it("adds helper tokens when usage never folded them in, and hides unknown usage", () => {
@@ -82,7 +82,7 @@ describe("run phase", () => {
     note = noteChatEvent(note, { kind: "done", stop: "end_turn" }, 1_000);
     expect(runTokens(note, helpers)).toBe(40);
     expect(runTokens(note, [helper("a", false, "done", 0)])).toBeNull();
-    expect(runFooter(note, helpers, 1_000)?.sources).toBeNull();
+    expect(runFooter(note, helpers)?.sources).toBeNull();
   });
 
   it("keeps an earlier helper off this turn", () => {

@@ -16,31 +16,30 @@ function helpersOf(tasks: QueueTask[]): QueueTask[] {
   return tasks.filter((task) => task.model !== undefined);
 }
 
+interface RunPhaseProps {
+  conversationId: string;
+  /** Goes up each time the chat on screen sends. */
+  runSeq: number;
+}
+
 /**
  * Phase pill and footer for a turn that uses helpers. A plain turn shows
- * neither. Reads the queue when this chat's tasks change.
+ * neither. Reads the queue when this chat's tasks change. Another chat starts
+ * clean.
  */
-export function RunPhaseBar({
-  conversationId,
-  runSeq,
-}: {
-  conversationId: string;
-  runSeq: number;
-}) {
+export function RunPhaseBar(props: RunPhaseProps) {
+  return <ChatRunPhase key={props.conversationId} {...props} />;
+}
+
+function ChatRunPhase({ conversationId, runSeq }: RunPhaseProps) {
   const [note, setNote] = useState<RunNote>(emptyRun);
   const [helpers, setHelpers] = useState<QueueTask[]>([]);
   const helpersRef = useRef(helpers);
-  const seqRef = useRef(0);
-  helpersRef.current = helpers;
+  // Sends from before this chat opened start nothing here.
+  const seqRef = useRef(runSeq);
 
   useEffect(() => {
-    setNote(emptyRun());
-    setHelpers([]);
-    seqRef.current = 0;
-  }, [conversationId]);
-
-  useEffect(() => {
-    if (runSeq === 0 || runSeq === seqRef.current) return;
+    if (runSeq === seqRef.current) return;
     seqRef.current = runSeq;
     const known = helpersRef.current.map((task) => task.id);
     setNote((prev) => startRun(prev, known, Date.now()));
@@ -55,6 +54,7 @@ export function RunPhaseBar({
         (queue: { tasks?: QueueTask[] } | null) => {
           if (dropped) return;
           const next = helpersOf(queue?.tasks ?? []);
+          helpersRef.current = next;
           setHelpers(next);
           setNote((prev) => noteHelpers(prev, next));
         },
@@ -84,7 +84,7 @@ export function RunPhaseBar({
   }, [conversationId]);
 
   const label = phaseLabel(note, helpers);
-  const footer = runFooter(note, helpers, Date.now());
+  const footer = runFooter(note, helpers);
   if (!label && !footer) return null;
   return (
     <div className="run-phase">

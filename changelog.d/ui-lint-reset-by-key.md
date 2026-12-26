@@ -1,0 +1,1 @@
+- Chat's helper strip and phase pill, and Print Lab's viewer and previews, start fresh for each chat, model and file instead of clearing themselves after the first draw. The UI lint is clean again.

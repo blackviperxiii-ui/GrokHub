@@ -2069,11 +2069,8 @@ function ChatInner({
   const touched = useRef(false);
 
   const [busy, setBusy] = useState(false);
-  /** Bumps when this chat sends, so a helper turn's phase pill starts clean. */
+  /** Bumps when the chat on screen sends, so a helper turn's phase pill starts clean. */
   const [runSeq, setRunSeq] = useState(0);
-  useEffect(() => {
-    setRunSeq(0);
-  }, [conversationId]);
   const project = useChatProject(conversationId, busy, !remote && !embedded);
   const bound = project.project;
   const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;

@@ -84,4 +84,24 @@ describe("RunPhaseBar", () => {
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByText(/tokens/)).toBeNull();
   });
+
+  it("starts clean in another chat, and follows the first turn sent there", async () => {
+    api.getQueue.mockResolvedValue({ todos: [], tasks: [] });
+    const view = render(<RunPhaseBar conversationId="chat-1" runSeq={0} />);
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledWith("chat-1"));
+    view.rerender(<RunPhaseBar conversationId="chat-1" runSeq={1} />);
+    api.getQueue.mockResolvedValue({ todos: [], tasks: [helper("a", true, 10)] });
+    act(() => api.tasks?.("chat-1"));
+    expect(await screen.findByRole("status")).toHaveTextContent("1 working");
+
+    view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={1} />);
+    await waitFor(() => expect(api.getQueue).toHaveBeenCalledWith("chat-2"));
+    await act(async () => {});
+    expect(screen.queryByRole("status")).toBeNull();
+
+    view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={2} />);
+    api.getQueue.mockResolvedValue({ todos: [], tasks: [helper("a", true, 10), helper("b", true, 10)] });
+    act(() => api.tasks?.("chat-2"));
+    expect(await screen.findByRole("status")).toHaveTextContent("1 working");
+  });
 });

@@ -49,20 +49,25 @@ function branchSeconds(task: QueueTask, readAt: number, now: number): number {
   return base + Math.max(0, Math.floor((now - readAt) / 1000));
 }
 
+/** The queue's helpers and when they were read, which the live timers count from. */
+function readHelpers(queue: Queue | null): { helpers: QueueTask[]; at: number } {
+  return { helpers: chatHelpers(queue?.tasks ?? []), at: Date.now() };
+}
+
 /**
  * The chat's helpers, above the composer: live last step, a timer on each
  * branch and a total, Steer and Stop while one runs. A finished helper stays
  * as a check with a one-line result; stopped and failed keep that end state.
  * The chevron expands steps and the full result. Reads the queue when this
  * chat's tasks change, so it adds no polling. Desktop only: a browser can't
- * steer.
+ * steer. Another chat starts clean.
  */
 export function HelperStrip({ conversationId }: { conversationId: string }) {
-  const [read, setRead] = useState<{ chat: string; helpers: QueueTask[]; at: number }>({
-    chat: "",
-    helpers: [],
-    at: 0,
-  });
+  return <ChatHelperStrip key={conversationId} conversationId={conversationId} />;
+}
+
+function ChatHelperStrip({ conversationId }: { conversationId: string }) {
+  const [{ helpers, at: readAt }, setRead] = useState<{ helpers: QueueTask[]; at: number }>({ helpers: [], at: 0 });
   const [open, setOpen] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, TaskDetail>>({});
@@ -70,18 +75,6 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
   const [note, setNote] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const asked = useRef(0);
-  const chatRef = useRef(conversationId);
-  const helpers = read.chat === conversationId ? read.helpers : [];
-  const readAt = read.chat === conversationId ? read.at : 0;
-
-  useEffect(() => {
-    chatRef.current = conversationId;
-    setOpen(null);
-    setExpanded(null);
-    setDetails({});
-    setText("");
-    setNote(null);
-  }, [conversationId]);
 
   useEffect(() => {
     let dropped = false;
@@ -91,14 +84,7 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
       const mine = ++asked.current;
       getQueue(conversationId).then(
         (queue: Queue | null) => {
-          if (!dropped && mine === asked.current) {
-            setRead({
-              chat: conversationId,
-              helpers: chatHelpers(queue?.tasks ?? []),
-              at: Date.now(),
-            });
-            setNow(Date.now());
-          }
+          if (!dropped && mine === asked.current) setRead(readHelpers(queue));
         },
         () => {},
       );
@@ -132,12 +118,11 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
 
   useEffect(() => {
     let dropped = false;
-    const chat = conversationId;
     for (const task of helpers) {
       if (task.live) continue;
-      getTaskDetail(chat, task.id).then(
+      getTaskDetail(conversationId, task.id).then(
         (detail) => {
-          if (dropped || chatRef.current !== chat) return;
+          if (dropped) return;
           setDetails((nowDetails) =>
             nowDetails[task.id] ? nowDetails : { ...nowDetails, [task.id]: detail },
           );
@@ -150,11 +135,6 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
     };
   }, [conversationId, helpers]);
 
-  function show(queue: Queue, chat = conversationId) {
-    setRead({ chat, helpers: chatHelpers(queue.tasks), at: Date.now() });
-    setNow(Date.now());
-  }
-
   if (helpers.length === 0) return null;
 
   const times = helpers.map((task) => branchSeconds(task, readAt, now));
@@ -164,30 +144,21 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
     event.preventDefault();
     const words = text.trim();
     if (!words) return;
-    const chat = conversationId;
-    steerTask(chat, id, words).then(
+    steerTask(conversationId, id, words).then(
       (queue) => {
-        if (chatRef.current !== chat) return;
         setText("");
         setOpen(null);
         setNote(null);
-        show(queue, chat);
+        setRead(readHelpers(queue));
       },
-      (err) => {
-        if (chatRef.current === chat) setNote(errorText(err));
-      },
+      (err) => setNote(errorText(err)),
     );
   }
 
   function halt(id: string) {
-    const chat = conversationId;
-    stopTask(chat, id).then(
-      (queue) => {
-        if (chatRef.current === chat) show(queue, chat);
-      },
-      (err) => {
-        if (chatRef.current === chat) setNote(errorText(err));
-      },
+    stopTask(conversationId, id).then(
+      (queue) => setRead(readHelpers(queue)),
+      (err) => setNote(errorText(err)),
     );
   }
 
@@ -195,16 +166,9 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
     const next = expanded === id ? null : id;
     setExpanded(next);
     if (!next || details[id]) return;
-    const chat = conversationId;
-    getTaskDetail(chat, id).then(
-      (detail) => {
-        if (chatRef.current === chat) {
-          setDetails((nowDetails) => ({ ...nowDetails, [id]: detail }));
-        }
-      },
-      (err) => {
-        if (chatRef.current === chat) setNote(errorText(err));
-      },
+    getTaskDetail(conversationId, id).then(
+      (detail) => setDetails((nowDetails) => ({ ...nowDetails, [id]: detail })),
+      (err) => setNote(errorText(err)),
     );
   }
 
