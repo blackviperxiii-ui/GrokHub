@@ -1,37 +1,47 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import * as THREE from "three";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
+import { loadMesh } from "./loadMesh";
 
 vi.mock("./api", () => ({
   printLabFleet: vi.fn(),
   printLabTelemetry: vi.fn(),
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),
+  printLabSplit: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
   printLabFilament: vi.fn(),
 }));
 
-vi.mock("./Viewport", () => ({
-  Viewport: ({
-    picked,
-    onPickedChange,
-  }: {
-    picked?: string;
-    onPickedChange?: (model: string) => void;
-  }) => (
-    <div>
-      <p>Viewport pane {picked ? `(${picked})` : "(default)"}</p>
-      <button type="button" onClick={() => onPickedChange?.("bracket.stl")}>
-        Select bracket.stl
-      </button>
-      <button type="button" onClick={() => onPickedChange?.("")}>
-        Clear model
-      </button>
-    </div>
-  ),
+vi.mock("./loadMesh", async (original) => ({
+  ...(await original<typeof import("./loadMesh")>()),
+  loadMesh: vi.fn(),
 }));
+
+vi.mock("@react-three/fiber", () => ({
+  Canvas: () => <div data-testid="scene" />,
+  useFrame: vi.fn(),
+  useThree: vi.fn(),
+}));
+
+function boxMesh(x: number, y: number, z: number) {
+  return new THREE.Mesh(new THREE.BoxGeometry(x, y, z), new THREE.MeshStandardMaterial());
+}
+
+const SPLIT_OK: api.SplitOutcome = {
+  route: "manifold_plane",
+  skipped: [],
+  parts: [
+    { path: "print-lab/splits/bar/bar_1.stl", extents_mm: [200, 40, 40], fits: true },
+    { path: "print-lab/splits/bar/bar_2.stl", extents_mm: [200, 40, 40], fits: true },
+  ],
+  connectors: 2,
+  copilot: null,
+  purchased: false,
+};
 
 describe("PrintLab", () => {
   beforeEach(() => {
@@ -70,7 +80,12 @@ describe("PrintLab", () => {
       k2Plus: true,
       calibrationDefault: true,
     });
-    vi.mocked(api.printLabModels).mockResolvedValue([]);
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bracket.stl", format: "stl" }]);
+    vi.mocked(api.printLabPreview).mockImplementation((name) =>
+      Promise.resolve({ name: name ?? "sample", format: "stl", bytesBase64: "" }),
+    );
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(20, 20, 20));
+    vi.mocked(api.printLabSplit).mockReset();
     vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
     vi.mocked(api.printLabFilament).mockResolvedValue({
       spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
@@ -84,7 +99,7 @@ describe("PrintLab", () => {
     expect(screen.getByRole("tab", { name: "Slicer" })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Printers & CFS" })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Filament Ledger" })).toBeVisible();
-    expect(screen.getByText(/Viewport pane/)).toBeVisible();
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
@@ -106,13 +121,75 @@ describe("PrintLab", () => {
     expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
     expect(api.printLabBlenderPreviews).toHaveBeenCalledWith(undefined);
 
-    await user.click(screen.getByRole("button", { name: "Select bracket.stl" }));
-    expect(await screen.findByText("Viewport pane (bracket.stl)")).toBeVisible();
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith("bracket.stl");
 
-    await user.click(screen.getByRole("button", { name: "Clear model" }));
-    expect(await screen.findByText("Viewport pane (default)")).toBeVisible();
+    await user.selectOptions(screen.getByLabelText("Model file"), "");
     expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("hides Split for K2 Plus on the sample cube and on a model that fits", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Model file"), "bracket.stl");
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+  });
+
+  it("splits an oversized saved model, reports the parts, and refreshes headless previews", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockResolvedValue(SPLIT_OK);
+    render(<PrintLab />);
+    expect(await screen.findByText(/Too big for the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Model file"), "bar.stl");
+    const split = await screen.findByRole("button", { name: "Split for K2 Plus" });
+    expect(split).toBeEnabled();
+    const previewCalls = vi.mocked(api.printLabBlenderPreviews).mock.calls.length;
+
+    await user.click(split);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Split into 2 parts and 2 connectors. Saved in print-lab/splits/bar.",
+    );
+    expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bar.stl");
+    expect(vi.mocked(api.printLabBlenderPreviews).mock.calls.length).toBeGreaterThan(previewCalls);
+  });
+
+  it("disables Split for K2 Plus while a split is running", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    let finish: (outcome: api.SplitOutcome) => void = () => {};
+    vi.mocked(api.printLabSplit).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(screen.getByRole("button", { name: "Splitting…" })).toBeDisabled();
+    finish(SPLIT_OK);
+    expect(await screen.findByRole("status")).toHaveTextContent("Split into 2 parts");
+  });
+
+  it("shows a plain error when the split fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockRejectedValue(new Error("That model isn't in the Print Lab folder."));
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("That model isn't in the Print Lab folder.");
+    expect(screen.getByRole("button", { name: "Split for K2 Plus" })).toBeEnabled();
   });
 
   async function openTab(name: string) {

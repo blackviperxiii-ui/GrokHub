@@ -8,7 +8,7 @@ import { Viewport } from "./Viewport";
 
 const canvas = vi.hoisted(() => ({ hasWebGl: true }));
 
-vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
+vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabSplit: vi.fn() }));
 vi.mock("./loadMesh", async (original) => ({
   ...(await original<typeof import("./loadMesh")>()),
   loadMesh: vi.fn(),
