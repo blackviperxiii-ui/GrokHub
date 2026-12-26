@@ -353,6 +353,13 @@ pub enum UiEvent {
         attempt: u32,
         state: String,
     },
+    /// Session token totals. The chat footer shows them on a helper run.
+    /// Not saved as reply text.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        total_tokens: u64,
+    },
 }
 
 /// One finding on a findings card.
@@ -621,6 +628,11 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             helper,
             attempt,
             state,
+        },
+        AcpEvent::Usage(usage) => UiEvent::Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
         },
         AcpEvent::Elicit(ask) => UiEvent::Elicit {
             id: ask.tool_call_id,
@@ -3194,6 +3206,19 @@ mod tests {
             })
             .expect("json"),
             serde_json::json!({"kind": "unsteered", "texts": ["then deploy"]})
+        );
+        assert_eq!(
+            ui_event(AcpEvent::Usage(nyx_core::wire::GrokUsage {
+                input_tokens: 4,
+                output_tokens: 6,
+                total_tokens: 10,
+                ..nyx_core::wire::GrokUsage::default()
+            })),
+            Some(UiEvent::Usage {
+                input_tokens: 4,
+                output_tokens: 6,
+                total_tokens: 10,
+            })
         );
         assert_eq!(
             serde_json::to_value(UiEvent::Awake).expect("json"),
