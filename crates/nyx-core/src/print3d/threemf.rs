@@ -44,6 +44,19 @@ pub struct ThreeMfInfo {
     pub job_facts: Option<JobFacts>,
 }
 
+/// Millimetres in one 3MF `unit`. `None` for a unit the format does not have.
+pub(crate) fn unit_to_mm(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "micron" => 0.001,
+        "millimeter" => 1.0,
+        "centimeter" => 10.0,
+        "inch" => 25.4,
+        "foot" => 304.8,
+        "meter" => 1000.0,
+        _ => return None,
+    })
+}
+
 /// Read and summarize a `.3mf` file from disk.
 pub fn read_3mf(path: &Path) -> Result<ThreeMfInfo, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -80,6 +93,9 @@ pub fn read_3mf_bytes(bytes: &[u8]) -> Result<ThreeMfInfo, String> {
         );
     }
 
+    let to_mm =
+        unit_to_mm(&model.unit).ok_or_else(|| format!("unknown 3mf unit {}", model.unit))?;
+    let [min_pt, max_pt] = [min_pt, max_pt].map(|p| p.map(|v| v * to_mm));
     let bounds_mm = (vertex_count > 0 && min_pt[0].is_finite()).then(|| BoundsMm {
         min: min_pt,
         max: max_pt,

@@ -10,6 +10,7 @@ import manifold3d as m3d
 import numpy as np
 import trimesh
 
+from .units import threemf_unit_mm
 
 def _load_mesh(path: str | Path) -> trimesh.Trimesh:
     p = Path(path)
@@ -23,6 +24,8 @@ def _load_mesh(path: str | Path) -> trimesh.Trimesh:
         loaded = trimesh.util.concatenate(geoms)
     if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
         raise ValueError(f"empty or unsupported mesh in {p}")
+    if p.suffix.lower() == ".3mf":
+        loaded.apply_scale(threemf_unit_mm(p))
     return loaded
 
 

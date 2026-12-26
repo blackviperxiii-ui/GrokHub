@@ -11,14 +11,14 @@ const encode = (value: string) => new TextEncoder().encode(value);
 /** A triangle 2 mm wide and 3 mm deep, as object 1. */
 const TRIANGLE = '<object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>';
 
-function modelXml(objects: string, items: string): Uint8Array {
-  return encode(`<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources>${objects}</resources><build>${items}</build></model>`);
+function modelXml(objects: string, items: string, unit = 'unit="millimeter"'): Uint8Array {
+  return encode(`<?xml version="1.0"?><model ${unit} xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources>${objects}</resources><build>${items}</build></model>`);
 }
 
-function threeMf(objects: string, items: string, more: Record<string, Uint8Array> = {}): ArrayBuffer {
+function threeMf(objects: string, items: string, more: Record<string, Uint8Array> = {}, unit?: string): ArrayBuffer {
   return zipSync({
     "_rels/.rels": encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
-    "3D/model.model": modelXml(objects, items),
+    "3D/model.model": modelXml(objects, items, unit),
     ...more,
   }).buffer as ArrayBuffer;
 }
@@ -78,6 +78,22 @@ describe("3D artifact loader", () => {
     expect(max.toArray()).toEqual([447, 131, 4]);
     expect(model).toBeInstanceOf(BedLayout);
     disposeMesh(model);
+  });
+  it("measures a 3MF in the unit it states, places on the bed included", async () => {
+    const items = '<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>';
+    const size = async (unit: string) => {
+      const model = await loadMesh("3mf", threeMf(TRIANGLE, items, {}, unit));
+      const { x, y } = meshSizeMm(model);
+      disposeMesh(model);
+      return [x, y];
+    };
+    expect(await size("")).toEqual([12, 3]);
+    for (const [unit, mm] of [["micron", 0.001], ["millimeter", 1], ["centimeter", 10], ["inch", 25.4], ["foot", 304.8], ["meter", 1000]] as const) {
+      const [x, y] = await size(`unit="${unit}"`);
+      expect(x / mm).toBeCloseTo(12, 6);
+      expect(y / mm).toBeCloseTo(3, 6);
+    }
+    await expect(size('unit="parsec"')).rejects.toThrow("unknown unit: parsec");
   });
   it("checks 3MF archive expansion before the loader allocates or inflates", () => {
     const zip = zipSync({ "3D/model.model": new Uint8Array([1, 2, 3]) });

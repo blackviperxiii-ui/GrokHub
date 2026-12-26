@@ -15,10 +15,32 @@ function meshFromGeometry(geometry: THREE.BufferGeometry): THREE.Mesh {
  * front left corner. Each child is one build item. */
 export class BedLayout extends THREE.Group {}
 
-function threeMfModel(root: THREE.Group): THREE.Group {
+/** Millimeters in each unit a 3MF can state. */
+const UNIT_MM: Record<string, number | undefined> = {
+  micron: 0.001,
+  millimeter: 1,
+  centimeter: 10,
+  inch: 25.4,
+  foot: 304.8,
+  meter: 1000,
+};
+
+/** Millimeters in the unit of a 3MF. The Three.js loader leaves its unit out. */
+function threeMfUnitMm(bytes: ArrayBuffer): number {
+  const [main] = Object.values(unzipSync(new Uint8Array(bytes), { filter: ({ name }) => /^3D\/[^/]*\.model$/.test(name) }));
+  const tag = /<(?:\w+:)?model\s[^>]*>/.exec(new TextDecoder().decode(main))?.[0] ?? "";
+  const unit = /\sunit\s*=\s*["']([^"']*)["']/.exec(tag)?.[1] ?? "millimeter";
+  const mm = UNIT_MM[unit];
+  if (mm === undefined) throw new Error(`This 3MF file has an unknown unit: ${unit}.`);
+  return mm;
+}
+
+function threeMfModel(root: THREE.Group, unitMm: number): THREE.Group {
   // A CAD export leaves its items at the origin. That is no choice of bed position.
-  if (root.children.every((item) => item.position.x === 0 && item.position.y === 0)) return root;
-  return new BedLayout().add(...root.children);
+  const loose = root.children.every((item) => item.position.x === 0 && item.position.y === 0);
+  const model = loose ? root : new BedLayout().add(...root.children);
+  model.scale.setScalar(unitMm);
+  return model;
 }
 
 /** Inspect the directory without inflating any entry. The preview loader
@@ -75,7 +97,8 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
     }
     case "3mf": {
       check3mfArchive(bytes);
-      return threeMfModel(new ThreeMFLoader(manager).parse(bytes));
+      const unitMm = threeMfUnitMm(bytes);
+      return threeMfModel(new ThreeMFLoader(manager).parse(bytes), unitMm);
     }
     case "glb": {
       const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");
