@@ -688,6 +688,19 @@ describe("starting a chat from an agent card", () => {
     expect(onChat).toHaveBeenCalledExactlyOnceWith("Ask my agent Writer (writer-2): ");
   });
 
+  it("names the id when the name could also mean another agent", async () => {
+    api.getTeam.mockResolvedValue({
+      ...PAGE,
+      agents: [agent({ id: "planner", name: "Research" }), agent({ id: "planner-2", name: "Planner" })],
+      teams: [],
+    });
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Chat" }));
+    await userEvent.click((await card("Research")).getByRole("button", { name: "Chat" }));
+    expect(onChat.mock.calls).toEqual([["Ask my agent Planner (planner-2): "], ["Ask my agent Research: "]]);
+  });
+
   it("offers no Chat button where there is no chat to open", async () => {
     render(<Team />);
     expect((await card("Writer")).queryByRole("button", { name: "Chat" })).toBeNull();
@@ -732,11 +745,13 @@ describe("the no-paired-computers hint", () => {
     expect(await form.findByText(NO_COMPUTERS)).toBeInTheDocument();
 
     api.pairedComputers.mockResolvedValue([LAPTOP]);
+    screen.getByLabelText("Name").blur();
     rerender(view(false));
     rerender(view(true));
 
     expect(await screen.findByLabelText(LAPTOP_ROW)).toBeInTheDocument();
     expect(screen.getByLabelText("Name")).toHaveValue("Researcher");
+    expect(screen.getByLabelText("Name")).not.toHaveFocus();
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
   });

@@ -487,6 +487,19 @@ describe("Chat", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
+  it("a second focus prefill moves the cursor back to the end", async () => {
+    const opening = "Ask my agent Writer: ";
+    const { rerender } = render(<Chat onOpenSettings={() => {}} prefill={{ text: opening, n: 1, focus: true }} />);
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    await userEvent.type(box, "the launch post");
+    box.setSelectionRange(0, 0);
+    box.blur();
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: opening, n: 2, focus: true }} />);
+    expect(box).toHaveValue("Ask my agent Writer: the launch post");
+    expect(box).toHaveFocus();
+    expect(box.selectionStart).toBe(box.value.length);
+  });
+
   it("omits the duplicate Hangout TALK/TYPE header while keeping voice controls and the draft", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
@@ -3742,6 +3755,24 @@ describe("Chat steering", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
     expect(api.noteTaskHandoff).toHaveBeenCalledWith(id, "then deploy");
+    await act(async () => ends[1]("end_turn"));
+  });
+
+  it("Queue holds a message started by a focus prefill, as it does a typed one", async () => {
+    const ends = turns();
+    api.loadBusyMode.mockResolvedValue("steer");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "initial task{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+    await userEvent.click(screen.getByRole("button", { name: "Queue" }));
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Ask my agent Writer: ", n: 1, focus: true }} />);
+    await userEvent.keyboard("draft the post{Enter}");
+    expect(screen.getByRole("list", { name: "Queued tasks" })).toHaveTextContent("Ask my agent Writer: draft the post");
+    expect(api.steerChat).not.toHaveBeenCalled();
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe("Ask my agent Writer: draft the post");
     await act(async () => ends[1]("end_turn"));
   });
 

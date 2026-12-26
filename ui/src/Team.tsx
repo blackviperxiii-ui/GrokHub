@@ -95,9 +95,11 @@ function computerLabel(c: PairedComputer, all: PairedComputer[], now: number): s
 }
 
 /** The start of a direct message: Nyx hands what follows to the agent. It
- * carries the id only when another agent has the same name. */
+ * carries the id only when the name could also mean another agent: its name in
+ * any case, or its id (a renamed agent keeps the old one). */
 function chatPrompt(a: AgentProfile, all: AgentProfile[]): string {
-  const twin = all.some((o) => o.id !== a.id && o.name === a.name);
+  const name = a.name.toLowerCase();
+  const twin = all.some((o) => o.id !== a.id && (o.name.toLowerCase() === name || o.id === name));
   return `Ask my agent ${a.name}${twin ? ` (${a.id})` : ""}: `;
 }
 
@@ -767,7 +769,14 @@ function AgentForm({
 
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
-  useEffect(() => nameRef.current?.focus(), []);
+  const focused = useRef(false);
+  // Once: the effect runs again each time the page is shown, and would scroll a
+  // form the person left part way down (a trip to Devices) back to the top.
+  useEffect(() => {
+    if (focused.current) return;
+    focused.current = true;
+    nameRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     let live = true;
