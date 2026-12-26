@@ -24,7 +24,7 @@ export function ModelArtifactPreview({ path }: { path: string }) {
         if (!live) return;
         const format = asModelFormat(asset.format);
         if (!format) throw new Error("Unsupported 3D model format.");
-        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64), true);
+        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
         dispose = () => loader.disposeMesh(object);
         if (!live) { dispose(); return; }
         setPreview({ path, scene: scene.ViewportScene, object });

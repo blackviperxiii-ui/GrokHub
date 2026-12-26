@@ -19,6 +19,7 @@ const STEP = Math.PI / 2;
 
 const FIT_NOTES: Record<FitVerdict, string> = {
   fits: `Fits the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
+  "off-bed": "As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.",
   "too-big": `Too big for the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
   outside: `Does not overlap the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
 };
@@ -147,7 +148,7 @@ export function Viewport({
 
   const turn = (axis: keyof ModelPose) => setPose((now) => ({ ...now, [axis]: now[axis] + STEP }));
 
-  const showSplit = Boolean(picked) && fit !== null && fit.verdict !== "fits";
+  const showSplit = Boolean(picked) && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   async function splitForK2Plus() {
     if (!picked || splitHere.kind === "busy") return;
