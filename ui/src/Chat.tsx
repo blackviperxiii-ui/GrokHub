@@ -2875,8 +2875,6 @@ function ChatInner({
     }
   }
 
-  // Only a new prefill acts; switching conversations must not re-run it, so the
-  // conversation it reads is the latest, not a dependency.
   /** `focus` prefills: unlike other window text, the message is the person's. */
   const openings = useRef(new Set<string>());
   const [caretToEnd, setCaretToEnd] = useState(0);
@@ -2889,6 +2887,8 @@ function ChatInner({
     box.setSelectionRange(box.value.length, box.value.length);
     box.scrollTop = box.scrollHeight;
   }, [caretToEnd]);
+  // Only a new prefill acts; switching conversations must not re-run it, so the
+  // conversation it reads is the latest, not a dependency.
   const applyPrefill = useEffectEvent((next: Prefill) => {
     const to = next.conversationId;
     const switched = !!to && to !== conversationId;
