@@ -12,6 +12,9 @@ describe("parseHeadlessPreviews", () => {
       kind: "missing",
       note: PREVIEW_MISSING_NOTE,
     });
+    expect(PREVIEW_MISSING_NOTE).toContain("Nyx Agent");
+    expect(PREVIEW_MISSING_NOTE).toContain("never buys paid add-ons");
+    expect(PREVIEW_MISSING_NOTE).not.toContain("Cleave");
   });
 
   it("keeps Workbench, Cycles, split, and connector shots", () => {

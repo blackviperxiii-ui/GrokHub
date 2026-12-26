@@ -127,9 +127,9 @@ export function blenderStatusLine(status: DetectedBlender): string {
 
 export function cleaveStatusLine(status: DetectedBlender): string {
   if (status.kind === "found" && status.cleaveInstalled) {
-    return `Cleave is installed. ${PRODUCT_NAME} never buys add-ons.`;
+    return `Optional 3D splitting add-on is installed. ${PRODUCT_NAME} never buys add-ons.`;
   }
-  return `Cleave is not installed. ${PRODUCT_NAME} never buys add-ons.`;
+  return `Optional 3D splitting add-on is not installed. ${PRODUCT_NAME} never buys add-ons.`;
 }
 
 export const SHOW_DEVELOPER_SETTINGS_KEY = "nyx-show-developer-settings";

@@ -7,9 +7,16 @@ import type { ModelPose } from "./ViewportScene";
 
 const STEP = Math.PI / 2;
 
-export function Viewport() {
+export function Viewport({
+  picked: controlledPicked,
+  onPickedChange,
+}: {
+  picked?: string;
+  onPickedChange?: (model: string) => void;
+} = {}) {
   const [models, setModels] = useState<ModelFile[]>([]);
-  const [picked, setPicked] = useState<string>("");
+  const [localPicked, setLocalPicked] = useState<string>("");
+  const picked = controlledPicked ?? localPicked;
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
   const [size, setSize] = useState<BoundsMm | null>(null);
   const [fitNote, setFitNote] = useState<string>("");
@@ -74,7 +81,9 @@ export function Viewport() {
           <select
             value={picked}
             onChange={(event) => {
-              setPicked(event.target.value);
+              const next = event.target.value;
+              if (controlledPicked === undefined) setLocalPicked(next);
+              onPickedChange?.(next);
               setError(null);
             }}
             aria-label="Model file"

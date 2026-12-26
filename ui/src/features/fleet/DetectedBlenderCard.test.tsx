@@ -19,7 +19,10 @@ describe("DetectedBlenderCard", () => {
     tools.fetchBlenderStatus.mockResolvedValue({ kind: "missing", note: BLENDER_MISSING_NOTE });
     render(<DetectedBlenderCard />);
     expect(await screen.findByLabelText("Blender")).toHaveTextContent(BLENDER_MISSING_NOTE);
-    expect(screen.getByLabelText("Blender")).toHaveTextContent("never buys add-ons.");
+    expect(screen.getByLabelText("Blender")).toHaveTextContent(
+      "Optional 3D splitting add-on is not installed. Nyx Agent never buys add-ons.",
+    );
+    expect(screen.getByLabelText("Blender")).not.toHaveTextContent("Cleave");
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
   });
 
@@ -33,5 +36,8 @@ describe("DetectedBlenderCard", () => {
     });
     render(<DetectedBlenderCard />);
     expect(await screen.findByLabelText("Blender")).toHaveTextContent("Blender 4.2.3. Bridge live.");
+    expect(screen.getByLabelText("Blender")).toHaveTextContent(
+      "Optional 3D splitting add-on is not installed. Nyx Agent never buys add-ons.",
+    );
   });
 });

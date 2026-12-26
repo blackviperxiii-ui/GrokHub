@@ -109,11 +109,17 @@ describe("parseBlenderStatus", () => {
       cleaveInstalled: false,
     });
     expect(blenderStatusLine(live)).toBe("Blender 4.2.3. Bridge live.");
-    expect(cleaveStatusLine(live)).toBe("Cleave is not installed. Nyx Agent never buys add-ons.");
+    expect(cleaveStatusLine(live)).toBe(
+      "Optional 3D splitting add-on is not installed. Nyx Agent never buys add-ons.",
+    );
+    expect(cleaveStatusLine(live)).not.toContain("Cleave");
 
     const idle = parseBlenderStatus({ version: "5.1.0", bridge: "idle", cleaveInstalled: true });
     expect(blenderStatusLine(idle)).toBe("Blender 5.1.0. Bridge idle.");
-    expect(cleaveStatusLine(idle)).toBe("Cleave is installed. Nyx Agent never buys add-ons.");
+    expect(cleaveStatusLine(idle)).toBe(
+      "Optional 3D splitting add-on is installed. Nyx Agent never buys add-ons.",
+    );
+    expect(cleaveStatusLine(idle)).not.toContain("Cleave");
 
     const old = parseBlenderStatus({ version: "3.6.0" });
     expect(blenderStatusLine(old)).toBe("Blender 3.6.0 is outside 4.2–5.2. Bridge idle.");

@@ -162,6 +162,7 @@ function FilamentTab() {
 
 export function PrintLab() {
   const [tab, setTab] = useState<PrintLabTab>("viewport");
+  const [pickedModel, setPickedModel] = useState<string>("");
   const { onKeyDown: onTabListKeyDown } = useRovingTabs({
     onMove: (index) => setTab(PRINT_LAB_TABS[index] ?? tab),
   });
@@ -192,8 +193,8 @@ export function PrintLab() {
       <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
         {tab === "viewport" && (
           <>
-            <Viewport />
-            <HeadlessPreviews />
+            <Viewport picked={pickedModel} onPickedChange={setPickedModel} />
+            <HeadlessPreviews model={pickedModel || undefined} />
           </>
         )}
         {tab === "slicer" && <SlicerTab />}

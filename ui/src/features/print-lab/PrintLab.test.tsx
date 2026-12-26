@@ -14,11 +14,28 @@ vi.mock("./api", () => ({
 }));
 
 vi.mock("./Viewport", () => ({
-  Viewport: () => <p>Viewport pane</p>,
+  Viewport: ({
+    picked,
+    onPickedChange,
+  }: {
+    picked?: string;
+    onPickedChange?: (model: string) => void;
+  }) => (
+    <div>
+      <p>Viewport pane {picked ? `(${picked})` : "(default)"}</p>
+      <button type="button" onClick={() => onPickedChange?.("bracket.stl")}>
+        Select bracket.stl
+      </button>
+      <button type="button" onClick={() => onPickedChange?.("")}>
+        Clear model
+      </button>
+    </div>
+  ),
 }));
 
 describe("PrintLab", () => {
   beforeEach(() => {
+    vi.mocked(api.printLabBlenderPreviews).mockReset();
     vi.mocked(api.printLabFleet).mockResolvedValue({
       printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }],
     });
@@ -54,7 +71,7 @@ describe("PrintLab", () => {
       calibrationDefault: true,
     });
     vi.mocked(api.printLabModels).mockResolvedValue([]);
-    vi.mocked(api.printLabBlenderPreviews).mockRejectedValue("command print_lab_blender_previews not found");
+    vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
     vi.mocked(api.printLabFilament).mockResolvedValue({
       spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
     });
@@ -67,7 +84,7 @@ describe("PrintLab", () => {
     expect(screen.getByRole("tab", { name: "Slicer" })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Printers & CFS" })).toBeVisible();
     expect(screen.getByRole("tab", { name: "Filament Ledger" })).toBeVisible();
-    expect(screen.getByText("Viewport pane")).toBeVisible();
+    expect(screen.getByText(/Viewport pane/)).toBeVisible();
     expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
@@ -82,5 +99,20 @@ describe("PrintLab", () => {
 
     await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
     expect(await screen.findByText(/PLA #112233/)).toBeVisible();
+  });
+
+  it("passes the selected Viewport model to HeadlessPreviews", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
+    expect(api.printLabBlenderPreviews).toHaveBeenCalledWith(undefined);
+
+    await user.click(screen.getByRole("button", { name: "Select bracket.stl" }));
+    expect(await screen.findByText("Viewport pane (bracket.stl)")).toBeVisible();
+    expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith("bracket.stl");
+
+    await user.click(screen.getByRole("button", { name: "Clear model" }));
+    expect(await screen.findByText("Viewport pane (default)")).toBeVisible();
+    expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith(undefined);
   });
 });
