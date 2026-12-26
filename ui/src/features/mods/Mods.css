@@ -44,3 +44,20 @@
   overflow-wrap: anywhere;
   user-select: all;
 }
+
+.mods-rail-head {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.mods-rail .mods-rail-head button {
+  width: auto;
+}
+
+.mods-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}

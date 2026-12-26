@@ -29,6 +29,7 @@ import {
   type ModDrawer,
   type ModFileRow,
   type ModInstalled,
+  type ModOurs,
   type ModRequested,
   type ModSheet,
 } from "./modsInstallApi";
@@ -551,6 +552,8 @@ export function ModDrawerPanel({
     };
   }, [game.id, source, mod.id, mod.summary, key]);
   const drawer = got?.key === key ? got.drawer : null;
+  const author = mod.author.trim() ? mod.author : (drawer?.author ?? "");
+  const pageUrl = mod.pageUrl || drawer?.pageUrl || "";
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   useEffect(() => {
     headingRef.current?.focus();
@@ -565,9 +568,9 @@ export function ModDrawerPanel({
           Close
         </button>
       </div>
-      <p className="card-status">{byline(mod.author, sourceLabel)}</p>
-      {mod.pageUrl && (
-        <OpenUrlButton url={mod.pageUrl} className="quiet">
+      <p className="card-status">{byline(author, sourceLabel)}</p>
+      {pageUrl && (
+        <OpenUrlButton url={pageUrl} className="quiet">
           Open on {sourceLabel}
         </OpenUrlButton>
       )}
@@ -640,27 +643,34 @@ export function ModDrawerPanel({
   );
 }
 
-/** The Installed tab: what the app put in, with Uninstall, then what else
- * the game has (Workshop items, addons), read only. */
+/** The Installed tab: what the app put in, with View and Uninstall, then what
+ * else the game has (Workshop items, addons), read only. */
 export function InstalledTab({
   game,
   install,
+  offline = false,
 }: {
   game: ModGame;
   install: Install;
+  offline?: boolean;
 }) {
   // A failed read belongs to the game and moment it was for, so another
-  // game, a finished install or Retry reads again.
+  // game, a finished install or Retry reads again. A loaded view stays put
+  // during in-place reloads for the same game so the list and drawer don't flash.
   const [got, setGot] = useState<
-    { key: string; view: ModInstalled } | { key: string; note: string } | null
+    | { key: string; gameId: string; view: ModInstalled }
+    | { key: string; gameId: string; note: string }
+    | null
   >(null);
   const [ask, setAsk] = useState(0);
+  const [opened, setOpened] = useState<{ gameId: string; item: ModOurs } | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const key = `${game.id}|${install.generation}|${ask}`;
   useEffect(() => {
     let live = true;
     modsInstalled(game.id).then(
-      (view) => live && setGot({ key, view }),
-      (err) => live && setGot({ key, note: errorText(err) }),
+      (view) => live && setGot({ key, gameId: game.id, view }),
+      (err) => live && setGot({ key, gameId: game.id, note: errorText(err) }),
     );
     return () => {
       live = false;
@@ -680,8 +690,32 @@ export function InstalledTab({
         </button>
       </p>
     );
-  const view = now?.view ?? null;
+  const view =
+    got && got.gameId === game.id && "view" in got ? got.view : null;
   if (!view) return <p className="empty">Looking…</p>;
+  const active =
+    opened &&
+    opened.gameId === game.id &&
+    opened.item.source &&
+    opened.item.modId &&
+    view.ours.some((m) => m.key === opened.item.key)
+      ? opened.item
+      : null;
+
+  function openMod(m: ModOurs, opener: HTMLElement) {
+    openerRef.current = opener;
+    setOpened({ gameId: game.id, item: m });
+  }
+
+  function closeMod() {
+    setOpened(null);
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (opener?.isConnected) {
+      queueMicrotask(() => opener.focus({ preventScroll: true }));
+    }
+  }
+
   const count = view.ours.length + view.others.length;
   return (
     <section aria-label="Installed">
@@ -697,52 +731,101 @@ export function InstalledTab({
         </button>
       </div>
       {count === 0 && <p className="empty">{NO_INSTALLED}</p>}
-      <ul className="mods-list" aria-label="Installed mods">
-        {view.ours.map((m) => (
-          <li key={m.key} className="card mods-head">
-            <div className="mods-row-body">
-              <h3>{m.name}</h3>
-              <p className="card-status">
-                {m.version}, installed by {PRODUCT_NAME}
-              </p>
-              {m.offlineOnly && <p className="note">{m.offlineOnly}</p>}
-            </div>
-            <div className="mods-row-actions">
-              {!install.busy && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    install.plan(
-                      `Checking ${m.name}…`,
-                      modsPlanUninstall(game.id, m.key),
-                    )
-                  }
+      <div
+        className={active ? "mods-browse has-drawer" : "mods-browse"}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && active) closeMod();
+        }}
+      >
+        <div>
+          <ul className="mods-list" aria-label="Installed mods">
+            {view.ours.map((m) => {
+              const canView = Boolean(m.source && m.modId);
+              const isOpen = active?.key === m.key;
+              return (
+                <li
+                  key={m.key}
+                  className="card mods-head"
+                  aria-current={isOpen || undefined}
                 >
-                  Uninstall
-                </button>
-              )}
-            </div>
-          </li>
-        ))}
-        {view.others.map((r, i) => (
-          <li
-            key={`${r.name}\0${r.detail}\0${r.link ?? ""}\0${i}`}
-            className="card mods-head"
-          >
-            <div className="mods-row-body">
-              <h3>{r.name}</h3>
-              <p className="card-status">{r.detail}</p>
-            </div>
-            {r.link && (
-              <div className="mods-row-actions">
-                <OpenUrlButton url={r.link} className="quiet">
-                  Open
-                </OpenUrlButton>
-              </div>
-            )}
-          </li>
-        ))}
-      </ul>
+                  <div className="mods-row-body">
+                    <h3>{m.name}</h3>
+                    <p className="card-status">
+                      {m.version}, installed by {PRODUCT_NAME}
+                    </p>
+                    {m.offlineOnly && <p className="note">{m.offlineOnly}</p>}
+                  </div>
+                  <div className="mods-row-actions">
+                    {canView && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        aria-expanded={isOpen}
+                        onClick={(e) => openMod(m, e.currentTarget)}
+                      >
+                        View
+                      </button>
+                    )}
+                    {!install.busy && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          install.plan(
+                            `Checking ${m.name}…`,
+                            modsPlanUninstall(game.id, m.key),
+                          )
+                        }
+                      >
+                        Uninstall
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+            {view.others.map((r, i) => (
+              <li
+                key={`${r.name}\0${r.detail}\0${r.link ?? ""}\0${i}`}
+                className="card mods-head"
+              >
+                <div className="mods-row-body">
+                  <h3>{r.name}</h3>
+                  <p className="card-status">{r.detail}</p>
+                </div>
+                {r.link && (
+                  <div className="mods-row-actions">
+                    <OpenUrlButton url={r.link} className="quiet">
+                      Open
+                    </OpenUrlButton>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+        {active && active.source && active.modId && (
+          <ModDrawerPanel
+            game={game}
+            source={active.source}
+            sourceLabel={active.sourceLabel ?? active.source}
+            mod={{
+              id: active.modId,
+              name: active.name,
+              author: "",
+              summary: "",
+              downloads: 0,
+              likes: 0,
+              updated: 0,
+              pageUrl: "",
+              iconUrl: null,
+              categories: [],
+            }}
+            offline={offline}
+            install={install}
+            onClose={closeMod}
+          />
+        )}
+      </div>
     </section>
   );
 }

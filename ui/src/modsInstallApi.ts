@@ -34,6 +34,10 @@ export interface ModDrawer {
   blocked: string | null;
   needs: string[];
   about: string;
+  /** Author from source detail when opened without a browse row. */
+  author?: string | null;
+  /** Web page URL from source detail when opened without a browse row. */
+  pageUrl?: string | null;
   note: string | null;
 }
 
@@ -53,6 +57,9 @@ export interface ModSheet {
 
 export interface ModOurs {
   key: string;
+  source: string | null;
+  sourceLabel: string | null;
+  modId: string | null;
   name: string;
   version: string;
   offlineOnly: string | null;

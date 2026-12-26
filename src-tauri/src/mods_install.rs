@@ -228,6 +228,15 @@ pub fn mod_key(source: Source, id: &str) -> String {
     format!("{}:{id}", source.id())
 }
 
+/// Split a recorded `source:id` key back into its source and mod id.
+pub fn split_mod_key(key: &str) -> Option<(Source, &str)> {
+    let (src, id) = key.split_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((Source::from_id(src)?, id))
+}
+
 fn staging_for(config: &Path, key: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let slug: String = key
@@ -549,6 +558,10 @@ pub struct DrawerView {
     /// Ids of the mods the main file needs.
     pub needs: Vec<String>,
     pub about: String,
+    /// Author from the source detail when the caller didn't already have it.
+    pub author: Option<String>,
+    /// Web page URL from the source detail when the caller didn't already have it.
+    pub page_url: Option<String>,
     /// The source failed, or Offline only is on.
     pub note: Option<String>,
 }
@@ -852,6 +865,9 @@ pub fn find_download(downloads: &Path, p: &Pickup) -> Option<PathBuf> {
 #[serde(rename_all = "camelCase")]
 pub struct OursRow {
     pub key: String,
+    pub source: Option<&'static str>,
+    pub source_label: Option<&'static str>,
+    pub mod_id: Option<String>,
     pub name: String,
     pub version: String,
     pub offline_only: Option<String>,
@@ -889,11 +905,17 @@ pub fn installed_view(ours: Vec<Manifest>, others: Vec<OtherRow>) -> InstalledVi
     InstalledView {
         ours: ours
             .into_iter()
-            .map(|m| OursRow {
-                key: m.mod_key,
-                name: m.name,
-                version: m.version,
-                offline_only: m.offline_only,
+            .map(|m| {
+                let parsed = split_mod_key(&m.mod_key);
+                OursRow {
+                    source: parsed.map(|(s, _)| s.id()),
+                    source_label: parsed.map(|(s, _)| s.label()),
+                    mod_id: parsed.map(|(_, id)| id.to_string()),
+                    key: m.mod_key,
+                    name: m.name,
+                    version: m.version,
+                    offline_only: m.offline_only,
+                }
             })
             .collect(),
         others,
@@ -1040,6 +1062,8 @@ pub(crate) async fn mods_files(
                 blocked: None,
                 needs: Vec::new(),
                 about: summary,
+                author: None,
+                page_url: None,
                 note: Some("Offline only is on.".into()),
             });
         }
@@ -1052,9 +1076,17 @@ pub(crate) async fn mods_files(
             _ => None,
         };
         let files = files.map(|g| g.value).unwrap_or_default();
-        let about = detail
-            .ok()
-            .map(|d| d.value.description)
+        let detail_val = detail.ok().map(|d| d.value);
+        let author = detail_val
+            .as_ref()
+            .map(|d| d.summary.author.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let page_url = detail_val
+            .as_ref()
+            .map(|d| mods::web_page(d.summary.page_url.trim()))
+            .filter(|t| !t.is_empty());
+        let about = detail_val
+            .map(|d| d.description)
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(summary);
         let blocked = target(&g).err();
@@ -1073,6 +1105,8 @@ pub(crate) async fn mods_files(
             blocked,
             needs,
             about,
+            author,
+            page_url,
             note,
         })
     })
