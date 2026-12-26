@@ -46,6 +46,17 @@
   margin-top: 16px;
 }
 
+.print-lab-previews-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.print-lab-previews-head h3 {
+  margin: 0;
+}
+
 .print-lab-preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));

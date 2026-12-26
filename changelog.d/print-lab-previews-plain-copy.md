@@ -1,0 +1,1 @@
+- Pass the selected `Viewport` model into `HeadlessPreviews`, reset stale shots when the model changes, show an `ErrorCard` with `Retry` (plus `Refresh`) on preview fetch failures, and replace opaque "Cleave" jargon in Print Lab and Blender status copy with plain language.

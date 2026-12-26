@@ -1,7 +1,7 @@
 import { PRODUCT_NAME } from "../../brand";
 
 export const PREVIEW_MISSING_NOTE =
-  `Headless Blender previews appear here after a Workbench or Cycles render. Split and connector previews appear after a split result. ${PRODUCT_NAME} never buys Cleave.`;
+  `Headless Blender previews appear here after a Workbench or Cycles render. Split and connector previews appear after a split result. ${PRODUCT_NAME} never buys paid add-ons.`;
 
 export type PreviewShotKind = "workbench" | "cycles" | "split" | "connector";
 
