@@ -94,6 +94,11 @@ describe("3D artifact loader", () => {
       expect(y / mm).toBeCloseTo(3, 6);
     }
     await expect(size('unit="parsec"')).rejects.toThrow("unknown unit: parsec");
+    const inch = '<model unit="inch">';
+    const quoted = encode(`<?xml version="1.0"?>\n<!-- ${inch} --><!-- ${inch} -->${new TextDecoder().decode(modelXml(TRIANGLE, items)).slice(21)}`);
+    const model = await loadMesh("3mf", threeMf("", "", { "3D/model.model": quoted }));
+    expect(meshSizeMm(model).x).toBe(12);
+    disposeMesh(model);
   });
   it("checks 3MF archive expansion before the loader allocates or inflates", () => {
     const zip = zipSync({ "3D/model.model": new Uint8Array([1, 2, 3]) });

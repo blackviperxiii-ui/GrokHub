@@ -25,11 +25,16 @@ const UNIT_MM: Record<string, number | undefined> = {
   meter: 1000,
 };
 
+/** The first element of a 3MF model file, with its attributes. It steps over
+ * comments, so a model element quoted in one doesn't count. */
+const ROOT_MODEL = /^\s*(?:<\?(?:(?!\?>)[\s\S])*\?>\s*|<!--(?:(?!-->)[\s\S])*-->\s*)*<(?:\w+:)?model(\s[^>]*)>/;
+
 /** Millimeters in the unit of a 3MF. The Three.js loader leaves its unit out. */
 function threeMfUnitMm(bytes: ArrayBuffer): number {
-  const [main] = Object.values(unzipSync(new Uint8Array(bytes), { filter: ({ name }) => /^3D\/[^/]*\.model$/.test(name) }));
-  const tag = /<(?:\w+:)?model\s[^>]*>/.exec(new TextDecoder().decode(main))?.[0] ?? "";
-  const unit = /\sunit\s*=\s*["']([^"']*)["']/.exec(tag)?.[1] ?? "millimeter";
+  // The loader builds the last of these, so that one's unit counts.
+  const main = Object.values(unzipSync(new Uint8Array(bytes), { filter: ({ name }) => /^3D\/[^/]*\.model$/.test(name) })).at(-1);
+  const attributes = ROOT_MODEL.exec(new TextDecoder().decode(main))?.[1] ?? "";
+  const unit = /\sunit\s*=\s*["']([^"']*)["']/.exec(attributes)?.[1] ?? "millimeter";
   const mm = UNIT_MM[unit];
   if (mm === undefined) throw new Error(`This 3MF file has an unknown unit: ${unit}.`);
   return mm;

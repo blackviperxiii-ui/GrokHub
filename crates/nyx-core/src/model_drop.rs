@@ -1,25 +1,22 @@
 //! A new 3D model in Downloads → offer the next step. Opt-in. The cabin lists
 //! Downloads and keeps only names with a model extension; nothing else is
-//! opened or read. For a new model it renders a small preview here (STL, OBJ,
-//! or a 3MF's own thumbnail or mesh), finds the installed slicers, and offers
-//! one-taps. Starting a print goes through the agent, on its rails.
+//! opened or read. For a new model it measures the size (STL, OBJ or 3MF),
+//! finds the installed slicers, and offers one-taps. Starting a print goes through the agent, on its rails.
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::chips::{ChipKind, QuickChip};
-use crate::print3d::threemf::unit_to_mm;
+use crate::print3d::threemf::measure_3mf;
 
 pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "step", "stp"];
 /// Larger models get no preview; the card still offers the one-taps.
 pub const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Triangles drawn for a preview; bigger meshes are sampled.
 const PREVIEW_TRIS: usize = 200_000;
-/// Inflated size caps for the 3MF entries read for a preview, so a small
-/// archive can't expand without bound.
-const THREEMF_THUMB_MAX: u64 = 16 * 1024 * 1024;
-const THREEMF_MODEL_MAX: u64 = 256 * 1024 * 1024;
+/// Most of a 3MF that is unpacked to measure it, so a small archive can't expand
+/// without bound.
+const THREEMF_MAX: u64 = 256 * 1024 * 1024;
 
 /// Whether a file name has a model extension. The only test a file gets
 /// before the cabin looks at it any further.
@@ -81,8 +78,8 @@ pub fn scan_new(dir: &Path, seen: &mut BTreeSet<String>, first: bool) -> Vec<Mod
 
 type Tri = [[f32; 3]; 3];
 
-/// A model's triangles: millimetres for STL and 3MF, and the file's own numbers
-/// for OBJ, which states no unit.
+/// A model's triangles: millimetres for STL, and the file's own numbers for OBJ,
+/// which states no unit.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     pub tris: Vec<Tri>,
@@ -167,79 +164,18 @@ pub fn parse_obj(text: &str) -> Option<Mesh> {
     (!tris.is_empty()).then_some(Mesh { tris })
 }
 
-/// A 3MF's own thumbnail (PNG bytes) when it has one, and its mesh.
-pub fn parse_3mf(bytes: &[u8]) -> (Option<Vec<u8>>, Option<Mesh>) {
-    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
-        return (None, None);
-    };
-    let mut read = |name: &str, max: u64| -> Option<Vec<u8>> {
-        let file = zip.by_name(name).ok()?;
-        if file.size() > max {
-            return None;
-        }
-        let mut out = Vec::new();
-        file.take(max + 1).read_to_end(&mut out).ok()?;
-        (out.len() as u64 <= max).then_some(out)
-    };
-    let thumb = read("Metadata/thumbnail.png", THREEMF_THUMB_MAX);
-    let mesh = read("3D/3dmodel.model", THREEMF_MODEL_MAX)
-        .and_then(|xml| String::from_utf8(xml).ok())
-        .and_then(|xml| parse_3mf_model(&xml));
-    (thumb, mesh)
-}
-
-fn attr_text<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=\"");
-    let (at, _) = tag
-        .match_indices(&key)
-        .find(|(at, _)| tag[..*at].ends_with(|c: char| c.is_ascii_whitespace()))?;
-    tag[at + key.len()..].split('"').next()
-}
-
-fn attr(tag: &str, name: &str) -> Option<f32> {
-    attr_text(tag, name)?.parse().ok()
-}
-
-/// Vertices and triangles from a 3MF model part (first object's mesh and on).
-fn parse_3mf_model(xml: &str) -> Option<Mesh> {
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut tris = Vec::new();
-    let mut to_mm = 1.0;
-    for tag in xml.split('<').skip(1) {
-        if tag.starts_with("model") {
-            if let Some(unit) = attr_text(tag, "unit") {
-                to_mm = unit_to_mm(unit)? as f32;
-            }
-        } else if tag.starts_with("vertex ") {
-            verts.push([attr(tag, "x")?, attr(tag, "y")?, attr(tag, "z")?].map(|v| v * to_mm));
-        } else if tag.starts_with("triangle ") {
-            let v = |n: &str| {
-                attr(tag, n)
-                    .map(|f| f as usize)
-                    .filter(|i| *i < verts.len())
-            };
-            if let (Some(a), Some(b), Some(c)) = (v("v1"), v("v2"), v("v3")) {
-                tris.push([verts[a], verts[b], verts[c]]);
-            }
-        } else if tag.starts_with("/mesh") {
-            verts.clear();
-        }
-    }
-    (!tris.is_empty()).then_some(Mesh { tris })
-}
-
-/// The mesh for a model file's bytes, by extension. STEP has none here.
-pub fn mesh_for(name: &str, bytes: &[u8]) -> (Option<Vec<u8>>, Option<Mesh>) {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+/// The size of a model file from its bytes: millimetres for STL and 3MF, and the
+/// file's own numbers for OBJ. `None` when it can't be read. STEP can't be here.
+pub fn size_of(name: &str, bytes: &[u8]) -> Option<[f32; 3]> {
+    let ext = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "stl" => (None, parse_stl(bytes)),
-        "obj" => (None, std::str::from_utf8(bytes).ok().and_then(parse_obj)),
-        "3mf" => parse_3mf(bytes),
-        _ => (None, None),
+        "stl" => parse_stl(bytes)?.size(),
+        "obj" => parse_obj(std::str::from_utf8(bytes).ok()?)?.size(),
+        "3mf" => {
+            let bounds = measure_3mf(bytes, THREEMF_MAX).ok()??;
+            Some(bounds.extents.map(|mm| mm as f32))
+        }
+        _ => None,
     }
 }
 
@@ -537,7 +473,7 @@ impl ModelOffer {
                 human_size(self.file.bytes),
                 dims_line(d, self.dims_in_mm())
             ),
-            None => human_size(self.file.bytes),
+            None => format!("{}, dimensions unknown", human_size(self.file.bytes)),
         }
     }
 
@@ -697,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn stl_obj_and_3mf_parse_to_a_mesh_and_a_preview() {
+    fn stl_and_obj_parse_to_a_mesh_and_a_preview() {
         let stl = parse_stl(&cube_stl_binary()).unwrap();
         assert_eq!(stl.tris.len(), 2);
         assert_eq!(stl.size(), Some([20.0, 10.0, 5.0]));
@@ -708,24 +644,6 @@ mod tests {
         );
         let obj = parse_obj("v 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 1\nf 1/1 2/2 3/3 4/4\n").unwrap();
         assert_eq!(obj.tris.len(), 2, "quad fans into two");
-        let mut zip_bytes = Vec::new();
-        {
-            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
-            let opts = zip::write::SimpleFileOptions::default();
-            z.start_file("3D/3dmodel.model", opts).unwrap();
-            std::io::Write::write_all(
-                &mut z,
-                br#"<model><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="30" y="0" z="0"/><vertex x="0" y="12" z="7"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#,
-            )
-            .unwrap();
-            z.start_file("Metadata/thumbnail.png", opts).unwrap();
-            std::io::Write::write_all(&mut z, b"\x89PNG fake").unwrap();
-            z.finish().unwrap();
-        }
-        let (thumb, mesh) = mesh_for("part.3MF", &zip_bytes);
-        assert_eq!(thumb.as_deref(), Some(&b"\x89PNG fake"[..]));
-        assert_eq!(mesh.unwrap().size(), Some([30.0, 12.0, 7.0]));
-        assert_eq!(mesh_for("bracket.step", b"ISO-10303-21;"), (None, None));
         let rgba = render(&stl, 64).unwrap();
         assert_eq!(rgba.len(), 64 * 64 * 4);
         let drawn = rgba
@@ -776,20 +694,55 @@ mod tests {
     }
 
     #[test]
+    fn a_3mf_shows_the_size_of_every_part_where_it_was_saved() {
+        let project = include_bytes!("../data/test_painted_3mf/bambu-studio.3mf");
+        let size = size_of("two plates.3MF", project).unwrap();
+        assert_eq!(dims_line(size, true), "316 × 32 × 6 mm");
+        let split = crate::print3d::threemf::read_3mf_bytes(project).unwrap();
+        assert_eq!(size, split.bounds_mm.unwrap().extents.map(|mm| mm as f32));
+    }
+
+    #[test]
     fn a_3mf_is_measured_in_the_unit_it_states() {
-        let size = |unit: &str| {
-            let xml = format!(
-                r#"<?xml version="1.0"?><model{unit}><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="4" z="10"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#
-            );
-            mesh_for("part.3mf", &zip_with("3D/3dmodel.model", xml.as_bytes()))
-                .1
-                .and_then(|mesh| mesh.size())
-        };
+        let size = |unit: &str| size_of("part.3mf", &part_3mf(unit, r#"<item objectid="1"/>"#));
         assert_eq!(size(""), Some([2.0, 4.0, 10.0]));
         assert_eq!(size(r#" unit="millimeter""#), Some([2.0, 4.0, 10.0]));
         assert_eq!(size(r#" unit="inch""#), Some([50.8, 101.6, 254.0]));
         assert_eq!(size("\nunit=\"inch\""), Some([50.8, 101.6, 254.0]));
-        assert_eq!(size(r#" unit="parsec""#), None);
+    }
+
+    #[test]
+    fn a_model_whose_size_cannot_be_read_says_so() {
+        let missing = r#"<item objectid="1"/><item objectid="9"/>"#;
+        for (name, bytes) in [
+            (
+                "part.3mf",
+                part_3mf(r#" unit="parsec""#, r#"<item objectid="1"/>"#),
+            ),
+            ("part.3mf", part_3mf("", missing)),
+            ("part.3mf", b"not a zip".to_vec()),
+            ("bracket.step", b"ISO-10303-21;".to_vec()),
+        ] {
+            assert_eq!(size_of(name, &bytes), None);
+        }
+        let offer = ModelOffer {
+            file: ModelFile {
+                path: PathBuf::from("/home/user/Downloads/part.3mf"),
+                name: "part.3mf".into(),
+                bytes: 2048,
+            },
+            dims: None,
+            thumb: None,
+        };
+        assert_eq!(offer.detail(), "2 KB, dimensions unknown");
+    }
+
+    /// A 3MF with one 2 x 4 x 10 part, and `items` on the bed.
+    fn part_3mf(unit: &str, items: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<?xml version="1.0"?><model{unit}><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="4" z="10"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build>{items}</build></model>"#
+        );
+        zip_with("3D/3dmodel.model", xml.as_bytes())
     }
 
     fn zip_with(name: &str, body: &[u8]) -> Vec<u8> {
@@ -800,18 +753,6 @@ mod tests {
         std::io::Write::write_all(&mut z, body).unwrap();
         z.finish().unwrap();
         bytes
-    }
-
-    #[test]
-    fn a_3mf_entry_that_inflates_past_the_cap_is_not_read() {
-        let bomb = zip_with(
-            "Metadata/thumbnail.png",
-            &vec![0u8; THREEMF_THUMB_MAX as usize + 1],
-        );
-        assert!(bomb.len() < 1024 * 1024, "compressed {}", bomb.len());
-        assert_eq!(parse_3mf(&bomb).0.map(|t| t.len()), None);
-        let fits = zip_with("Metadata/thumbnail.png", b"\x89PNG fake");
-        assert_eq!(parse_3mf(&fits).0.as_deref(), Some(&b"\x89PNG fake"[..]));
     }
 
     #[test]

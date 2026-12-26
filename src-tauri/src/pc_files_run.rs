@@ -204,8 +204,7 @@ fn offer(file: md::ModelFile) -> md::ModelOffer {
     };
     if offer.file.bytes <= md::PREVIEW_MAX_BYTES {
         if let Ok(bytes) = std::fs::read(&offer.file.path) {
-            let (_, mesh) = md::mesh_for(&offer.file.name, &bytes);
-            offer.dims = mesh.as_ref().and_then(md::Mesh::size);
+            offer.dims = md::size_of(&offer.file.name, &bytes);
         }
     }
     offer

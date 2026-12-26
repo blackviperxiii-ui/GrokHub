@@ -1,7 +1,7 @@
 use std::io::{Cursor, Write};
 
 use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
-use super::threemf::read_3mf_bytes;
+use super::threemf::{measure_3mf, read_3mf_bytes};
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
@@ -149,6 +149,15 @@ fn notes_names_and_stray_files_do_not_stop_a_file_from_being_measured() {
         ],
     );
     assert_eq!(extents(&bytes), [20.0, 10.0, 5.0]);
+}
+
+#[test]
+fn a_file_that_unpacks_past_the_cap_is_not_measured() {
+    let spaces = " ".repeat(1 << 20);
+    let bytes = package("", &spaces, "");
+    assert!(bytes.len() < 100_000, "compressed {}", bytes.len());
+    assert!(measure_3mf(&bytes, 1 << 20).is_err_and(|e| e.contains("too large")));
+    assert_eq!(measure_3mf(&bytes, 1 << 21), Ok(None));
 }
 
 #[test]

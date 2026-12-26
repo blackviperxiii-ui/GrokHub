@@ -9,8 +9,6 @@ use quick_xml::events::{BytesStart, Event};
 
 use super::painted::{attr, broken, id, is_model, open, read_named};
 
-/// Inflated size of every model part read from one package.
-const INFLATED_MAX: u64 = 1 << 30;
 /// Objects can nest and repeat, so a small file can describe endless geometry.
 const MAX_NESTING: usize = 32;
 const MAX_PLACED_POINTS: usize = 100_000_000;
@@ -82,9 +80,9 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn read(package: &[u8]) -> Result<Self, String> {
+    /// `budget` caps the inflated size of the parts it reads, in bytes.
+    pub(super) fn read(package: &[u8], mut budget: u64) -> Result<Self, String> {
         let mut archive = open(package)?;
-        let mut budget = INFLATED_MAX;
         let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
             Some(rels) => main_model(&rels)?,
             None => None,
