@@ -1,11 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../errorText";
 import { printLabModels, printLabPreview, type ModelFile } from "./api";
 import { asModelFormat, decodeBase64 } from "./decode";
-import { fitsBuildVolume, formatSize, K2_PLUS_VOLUME_MM, type BoundsMm } from "./volume";
-import type { ModelPose } from "./ViewportScene";
+import { PreviewBoundary } from "./PreviewBoundary";
+import { formatSize, K2_PLUS_VOLUME_MM } from "./volume";
+import type { Object3D } from "three";
+import type { FitVerdict, ModelPose } from "./ViewportScene";
 
 const STEP = Math.PI / 2;
+
+const FIT_NOTES: Record<FitVerdict, string> = {
+  fits: `Fits the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
+  "too-big": `Too big for the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
+  outside: `Does not overlap the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
+};
+
+type Load =
+  | { kind: "loading" }
+  | { kind: "ready"; model: string; object: Object3D; scene: typeof import("./ViewportScene") }
+  | { kind: "failed"; model: string; text: string };
+
+const LOADING: Load = { kind: "loading" };
 
 export function Viewport({
   picked: controlledPicked,
@@ -18,11 +33,8 @@ export function Viewport({
   const [localPicked, setLocalPicked] = useState<string>("");
   const picked = controlledPicked ?? localPicked;
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
-  const [size, setSize] = useState<BoundsMm | null>(null);
-  const [fitNote, setFitNote] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
-  const [Scene, setScene] = useState<typeof import("./ViewportScene").ViewportScene | null>(null);
-  const [object, setObject] = useState<import("three").Object3D | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [load, setLoad] = useState<Load>(LOADING);
 
   useEffect(() => {
     let live = true;
@@ -31,7 +43,7 @@ export function Viewport({
         if (live) setModels(files);
       },
       (err) => {
-        if (live) setError(errorText(err));
+        if (live) setListError(errorText(err));
       },
     );
     return () => {
@@ -41,35 +53,36 @@ export function Viewport({
 
   useEffect(() => {
     let live = true;
-    Promise.all([import("./ViewportScene"), import("./loadMesh"), printLabPreview(picked || undefined)]).then(
-      async ([scene, loader, asset]) => {
+    let dispose: (() => void) | undefined;
+    setLoad(LOADING);
+    Promise.all([import("./ViewportScene"), import("./loadMesh"), printLabPreview(picked || undefined)])
+      .then(async ([scene, loader, asset]) => {
+        if (!live) return;
         const format = asModelFormat(asset.format);
         if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
-        const mesh = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
-        if (!live) return;
-        const next = loader.meshSizeMm(mesh);
-        setObject(mesh);
-        setScene(() => scene.ViewportScene);
-        setSize(next);
-        const fits = fitsBuildVolume(next);
-        const overlap = scene.fitBrushVolume(mesh);
-        setFitNote(
-          fits
-            ? `Fits the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`
-            : `Too big for the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
-        );
-        if (overlap !== null && overlap <= 0) {
-          setFitNote(`Does not overlap the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`);
+        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
+        dispose = () => loader.disposeMesh(object);
+        if (!live) {
+          dispose();
+          return;
         }
-      },
-      (err) => {
-        if (live) setError(errorText(err));
-      },
-    );
+        setLoad({ kind: "ready", model: picked, object, scene });
+      })
+      .catch((err) => {
+        if (live) setLoad({ kind: "failed", model: picked, text: errorText(err) });
+      });
     return () => {
       live = false;
+      dispose?.();
     };
   }, [picked]);
+
+  // The render right after a new pick still holds the old model.
+  const current = load.kind !== "loading" && load.model === picked ? load : LOADING;
+  const fit = useMemo(
+    () => (current.kind === "ready" ? current.scene.checkFit(current.object, pose) : null),
+    [current, pose],
+  );
 
   const turn = (axis: keyof ModelPose) => setPose((now) => ({ ...now, [axis]: now[axis] + STEP }));
 
@@ -84,7 +97,6 @@ export function Viewport({
               const next = event.target.value;
               if (controlledPicked === undefined) setLocalPicked(next);
               onPickedChange?.(next);
-              setError(null);
             }}
             aria-label="Model file"
           >
@@ -109,13 +121,19 @@ export function Viewport({
           Reset orientation
         </button>
       </div>
-      {error && <p role="alert">{error}</p>}
-      {size && (
+      {listError && <p role="alert">{listError}</p>}
+      {current.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
+      {current.kind === "failed" && <p role="alert">{current.text}</p>}
+      {fit && (
         <p>
-          Bounding box {formatSize(size)}. {fitNote}
+          Bounding box {formatSize(fit.size)}. {FIT_NOTES[fit.verdict]}
         </p>
       )}
-      {Scene && object ? <Scene object={object} pose={pose} /> : <p>Loading the 3D viewport…</p>}
+      {current.kind === "ready" && (
+        <PreviewBoundary key={current.model} hint="The size and fit check still work.">
+          <current.scene.ViewportScene object={current.object} pose={pose} />
+        </PreviewBoundary>
+      )}
     </div>
   );
 }

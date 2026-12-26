@@ -42,7 +42,19 @@ export function check3mfArchive(bytes: ArrayBuffer) {
   });
 }
 
+/** Parse a model into an object with a real, finite size. The caller owns it
+ * and hands it to `disposeMesh`. */
 export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = false): Promise<THREE.Object3D> {
+  const object = await parseMesh(format, bytes, whole);
+  const { x, y, z } = meshSizeMm(object);
+  if (![x, y, z].every(Number.isFinite) || Math.max(x, y, z) <= 0) {
+    disposeMesh(object);
+    throw new Error("The model has no renderable geometry.");
+  }
+  return object;
+}
+
+async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, whole: boolean): Promise<THREE.Object3D> {
   // A chat model is untrusted data. GLB may refer to external buffers or textures.
   // Only self-contained model bytes, embedded data and loader-owned blobs are allowed.
   const manager = new THREE.LoadingManager();

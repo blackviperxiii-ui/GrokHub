@@ -1,0 +1,1 @@
+- Print Lab: the 3D viewer frees each model's memory when you pick another one, clears the old size and fit while the next model loads, and says so when the device can't draw 3D. The build-volume check now follows the model as it is turned and no longer warns about parts drawn away from the origin.
