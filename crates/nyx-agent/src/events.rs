@@ -1236,6 +1236,15 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
             reject_option: Some("denied".into()),
             hard,
         }),
+        LoopEvent::Retry {
+            helper,
+            attempt,
+            state,
+        } => AcpEvent::Retry {
+            helper,
+            attempt,
+            state: state.as_str().to_string(),
+        },
         LoopEvent::Elicit(view) => AcpEvent::Elicit(ElicitAsk {
             rpc_id: serde_json::Value::String(view.id.clone()),
             session_id: session.to_string(),

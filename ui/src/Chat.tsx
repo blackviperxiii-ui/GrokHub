@@ -279,6 +279,8 @@ export type Item =
   | Extract<ChatEvent, { kind: "recap" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
+  /** A rate-limit line on this turn. Never saved as reply text. */
+  | { kind: "retry"; state: "retrying" | "recovered"; text: string }
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
   | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
   | ElicitItem;
@@ -309,6 +311,10 @@ function keepResend(items: Item[], resend: AskResend): Item[] {
   return items;
 }
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
+/** Shown on the turn while a rate-limit wait is still going. */
+export const RATE_RETRYING = "Rate limited, retrying";
+/** Shown on the turn once a rate-limit wait recovered. */
+export const RATE_RETRIED = "Retried after rate limit";
 /** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
 export const JUMP_TO_LATEST_LABEL = "Jump to latest";
 
@@ -678,6 +684,28 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items, { ...event }];
     case "reasoningWhereConfirm":
       return [...items, { ...event, remember: false }];
+    // One retry line per turn. A helper's retry belongs on its own row.
+    // Several waits update that line; give-up and stop clear a line still retrying.
+    case "retry": {
+      if (event.helper) return items;
+      if (event.state === "cleared") {
+        return items.filter((item) => item.kind !== "retry" || item.state !== "retrying");
+      }
+      const line: Item = {
+        kind: "retry",
+        state: event.state,
+        text: event.state === "recovered" ? RATE_RETRIED : RATE_RETRYING,
+      };
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        if (items[i].kind === "retry") {
+          at = i;
+          break;
+        }
+      }
+      if (at >= 0) return items.map((item, i) => (i === at ? line : item));
+      return withNotice(items, line);
+    }
     // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
@@ -703,11 +731,13 @@ function withNotice(items: Item[], notice: Item): Item[] {
 /** The turn ended: stop streaming, and retire cards nobody answered. A
  * helper's question still waits, unless Halt stopped everything. */
 function settle(items: Item[], how: Ended = "ended"): Item[] {
-  return items.map((item) => {
-    if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
-    if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
-    return item;
-  });
+  return items
+    .filter((item) => item.kind !== "retry" || item.state !== "retrying")
+    .map((item) => {
+      if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
+      if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
+      return item;
+    });
 }
 
 /** A helper's question, added once: it can come after the reply ended, and
@@ -1604,6 +1634,12 @@ function LogItem({
           {HALTED_LINE}
         </p>
       );
+    case "retry":
+      return (
+        <p className={item.state === "retrying" ? "retry-line" : "retry-line recovered"} role="status">
+          {item.text}
+        </p>
+      );
     case "tools":
       // Live groups render via ToolsUsedCard in the log map; a saved summary
       // line still lands here when mapped one-to-one.
@@ -1762,7 +1798,7 @@ function estimateVirtualRowHeight(
     const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
     return Math.min(480, Math.max(54, approxLines * 22 + 34));
   }
-  if (item.kind === "halted" || item.kind === "modelLine" || item.kind === "slash") return 48;
+  if (item.kind === "halted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;
   return 112;
 }
 
@@ -3058,6 +3094,7 @@ function ChatInner({
       if (!runningChats.current.has(id)) return;
       if (event.kind === "error") {
         flushPendingText();
+        applyToChat(id, (now) => now.filter((item) => item.kind !== "retry" || item.state !== "retrying"));
         if (onScreen) setError(event.message);
         else {
           const run = parkedRuns.current.get(id) ?? emptyParked<Item>();

@@ -8,6 +8,7 @@ use crate::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 fn msg(role: &str, text: &str) -> InputItem {
     InputItem::Message {
@@ -827,6 +828,239 @@ fn a_model_that_stays_busy_stops_after_two_resumes_with_the_plain_error() {
     );
     assert_eq!(client.seen.lock().unwrap().len(), 1 + MAX_RESUMES as usize);
     assert_eq!(thoughts(&events).len(), MAX_RESUMES as usize);
+}
+
+fn rate_limited() -> ClientError {
+    ClientError::RateLimited {
+        retry_after_secs: Some(1),
+        message: "slow down".into(),
+    }
+}
+
+/// Shows a 429 wait, fails the first `fails` calls, then answers "All done."
+struct RateThen {
+    fails: usize,
+    calls: AtomicUsize,
+}
+
+impl ModelClient for RateThen {
+    fn stream(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if n <= self.fails {
+            sink(StreamEvent::RateWait(Duration::from_secs(1)));
+            return Err(rate_limited());
+        }
+        sink(StreamEvent::TextDelta("All done.".into()));
+        Ok(crate::TurnOutput {
+            text: "All done.".into(),
+            ..Default::default()
+        })
+    }
+}
+
+fn retries(events: &[LoopEvent]) -> Vec<(Option<String>, u32, RetryPhase)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LoopEvent::Retry {
+                helper,
+                attempt,
+                state,
+            } => Some((helper.clone(), *attempt, *state)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_helper(
+    client: &dyn ModelClient,
+    dir: &std::path::Path,
+    agent_id: &str,
+) -> (LoopOut, Vec<LoopEvent>) {
+    let input = LoopIn {
+        client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: "conv-helper",
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &CancelToken::new(),
+        steer: &SteerQueue::new(),
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 1,
+        agent_id: Some(agent_id),
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    crate::perm::clear_conversation("conv-helper");
+    let out = run_loop(&input, &mut history, "look", None, &mut |ev| {
+        events.push(ev)
+    });
+    (out, events)
+}
+
+#[test]
+fn a_rate_limited_lead_emits_retry_then_recovered() {
+    let dir = workspace("rate-lead");
+    let client = RateThen {
+        fails: 1,
+        calls: AtomicUsize::new(0),
+    };
+    let (out, _history, events) = run_with(
+        &client,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    let seen = retries(&events);
+    assert!(
+        seen.iter()
+            .any(|(helper, _, state)| helper.is_none() && *state == RetryPhase::Retrying),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.last().map(|(_, _, state)| *state),
+        Some(RetryPhase::Recovered)
+    );
+    assert!(thoughts(&events)
+        .iter()
+        .any(|text| text.contains("trying again in 1 s")));
+}
+
+#[test]
+fn a_rate_limited_helper_emits_retry_then_recovered_on_its_id() {
+    let dir = workspace("rate-helper");
+    let client = RateThen {
+        fails: 1,
+        calls: AtomicUsize::new(0),
+    };
+    let (out, events) = run_helper(&client, &dir, "s1");
+    assert!(matches!(out.stop, StopReason::EndTurn), "{:?}", out.stop);
+    let seen = retries(&events);
+    assert!(
+        seen.iter().any(|(helper, _, state)| {
+            helper.as_deref() == Some("s1") && *state == RetryPhase::Retrying
+        }),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(helper, _, state)| {
+            helper.as_deref() == Some("s1") && *state == RetryPhase::Recovered
+        }),
+        "{seen:?}"
+    );
+    assert!(seen
+        .iter()
+        .all(|(helper, _, _)| helper.as_deref() == Some("s1")));
+}
+
+#[test]
+fn a_rate_limit_that_gives_up_clears_the_retry_and_does_not_recover() {
+    let dir = workspace("rate-give-up");
+    let client = RateThen {
+        fails: 10,
+        calls: AtomicUsize::new(0),
+    };
+    let (out, _history, events) = run_with(
+        &client,
+        &dir,
+        8,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(
+        matches!(&out.stop, StopReason::Error(error) if error == BUSY_GAVE_UP),
+        "{:?}",
+        out.stop
+    );
+    let seen = retries(&events);
+    assert!(
+        seen.iter()
+            .any(|(_, _, state)| *state == RetryPhase::Retrying),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, _, state)| *state == RetryPhase::Recovered),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.last().map(|(_, _, state)| *state),
+        Some(RetryPhase::Cleared)
+    );
+}
+
+#[test]
+fn stop_during_a_rate_limit_wait_clears_the_retry() {
+    struct WaitThenCancel;
+    impl ModelClient for WaitThenCancel {
+        fn stream(
+            &self,
+            _req: &ResponsesRequest,
+            cancel: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<crate::TurnOutput, ClientError> {
+            sink(StreamEvent::RateWait(Duration::from_secs(1)));
+            let start = std::time::Instant::now();
+            while !cancel.is_cancelled() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(ClientError::Protocol("cancel never arrived".into()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(ClientError::Cancelled)
+        }
+    }
+    let dir = workspace("rate-stop");
+    let cancel = CancelToken::new();
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        flag.cancel();
+    });
+    let (out, _history, events) = run_with(
+        &WaitThenCancel,
+        &dir,
+        4,
+        &cancel,
+        &SteerQueue::new(),
+        &NeverHalt,
+    );
+    assert!(matches!(out.stop, StopReason::Cancelled), "{:?}", out.stop);
+    let seen = retries(&events);
+    assert!(
+        seen.iter()
+            .any(|(_, _, state)| *state == RetryPhase::Retrying),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.last().map(|(_, _, state)| *state),
+        Some(RetryPhase::Cleared)
+    );
+    assert!(!seen
+        .iter()
+        .any(|(_, _, state)| *state == RetryPhase::Recovered));
 }
 
 #[test]

@@ -107,6 +107,7 @@ export function chatActivity(
     case "goal":
     case "panel":
     case "mcpApp":
+    case "retry":
       return prev;
   }
 }
