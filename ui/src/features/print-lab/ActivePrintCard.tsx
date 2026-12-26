@@ -5,14 +5,49 @@ import "./ActivePrintCard.css";
 
 const POLL_MS = 15_000;
 
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
+}
+
 /** Poll only saved LAN endpoints. Never open a USB port from a background card. */
 export function useActivePrints(enabled: boolean): TelemetryView[] {
   const [prints, setPrints] = useState<TelemetryView[]>([]);
   useEffect(() => {
     if (!enabled) return;
     let live = true;
+    let inFlight = false;
+    let pausedByHide = false;
+    let pendingResume = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function clearTimer() {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function schedule() {
+      clearTimer();
+      if (!live) return;
+      if (isDocumentHidden()) {
+        pausedByHide = true;
+        return;
+      }
+      timer = setTimeout(() => void poll(), POLL_MS);
+    }
+
     async function poll() {
+      if (!live) return;
+      if (isDocumentHidden()) {
+        pausedByHide = true;
+        clearTimer();
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+      pendingResume = false;
+      clearTimer();
       try {
         const fleet = await printLabFleet();
         if (!live) return;
@@ -30,13 +65,55 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
         // An offline printer must not keep stale controls visible.
         if (live) setPrints([]);
       } finally {
-        if (live) timer = setTimeout(() => void poll(), POLL_MS);
+        inFlight = false;
+        if (live) {
+          if (isDocumentHidden()) {
+            pausedByHide = true;
+            clearTimer();
+          } else if (pendingResume) {
+            pendingResume = false;
+            void poll();
+          } else {
+            schedule();
+          }
+        }
       }
     }
-    void poll();
+
+    function onVisibility() {
+      if (!live) return;
+      if (isDocumentHidden()) {
+        pausedByHide = true;
+        clearTimer();
+        return;
+      }
+      if (pausedByHide) {
+        pausedByHide = false;
+        if (inFlight) {
+          pendingResume = true;
+        } else {
+          void poll();
+        }
+      } else if (timer === undefined && !inFlight) {
+        void poll();
+      }
+    }
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    if (isDocumentHidden()) {
+      pausedByHide = true;
+    } else {
+      void poll();
+    }
+
     return () => {
       live = false;
-      clearTimeout(timer);
+      clearTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
       setPrints([]);
     };
   }, [enabled]);

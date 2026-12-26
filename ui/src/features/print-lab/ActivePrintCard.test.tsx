@@ -1,6 +1,6 @@
-import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RailProvider } from "../rail/RailContext";
 import { layoutRail } from "../rail/railLayout";
 import { ActivePrintCard, printActionRequest, useActivePrints } from "./ActivePrintCard";
@@ -14,8 +14,28 @@ const job: TelemetryView = {
   nozzle: { now: 210, target: 215 }, bed: { now: 59, target: 60 }, chamber: null,
   thumbnail: null, slots: [], k2Plus: true, calibrationDefault: true,
 };
+
+function setHidden(hidden: boolean) {
+  Object.defineProperty(document, "hidden", {
+    configurable: true,
+    get: () => hidden,
+  });
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => (hidden ? "hidden" : "visible"),
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
 describe("Active Print rail", () => {
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+    setHidden(false);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    setHidden(false);
+  });
   it("renders only active reachable jobs and preserves the request boundary", async () => {
     const user = userEvent.setup();
     const onRequest = vi.fn();
@@ -56,5 +76,66 @@ describe("Active Print rail", () => {
     expect(api.printLabTelemetry).toHaveBeenCalledExactlyOnceWith("K2 Plus");
     hook.rerender({enabled:false});
     expect(hook.result.current).toEqual([]);
+  });
+  it("pauses 15s polling while document.hidden is true and resumes with a fresh poll when visible", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "K2 Plus", link: "127.0.0.1", lan: true, k2Plus: true }],
+    });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(job);
+
+    const hook = renderHook(() => useActivePrints(true));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(1);
+    expect(hook.result.current).toEqual([job]);
+
+    act(() => {
+      setHidden(true);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_000);
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      setHidden(false);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(3);
+
+    hook.unmount();
+  });
+  it("does not poll when mounted while hidden until the window becomes visible", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "K2 Plus", link: "127.0.0.1", lan: true, k2Plus: true }],
+    });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(job);
+
+    setHidden(true);
+    const hook = renderHook(() => useActivePrints(true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      setHidden(false);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.printLabFleet).toHaveBeenCalledTimes(1);
+    expect(hook.result.current).toEqual([job]);
+
+    hook.unmount();
   });
 });
