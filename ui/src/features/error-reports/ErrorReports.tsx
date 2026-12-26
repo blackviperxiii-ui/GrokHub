@@ -4,6 +4,7 @@ import {
   exportErrorReports,
   getErrorReport,
   getErrorReports,
+  revealSaved,
   type ErrorReport,
   type ErrorReportsPage,
 } from "../../api";
@@ -120,11 +121,16 @@ function whenLocal(ms: number): string {
 }
 
 /** Settings → Error reports: list, detail, copy, export. Fluid Order 0.064 layout. */
-export function ErrorReports() {
+export function ErrorReports({
+  onOpenDiagnostics,
+}: {
+  onOpenDiagnostics?: () => void;
+} = {}) {
   const [page, setPage] = useState<ErrorReportsPage | null>(null);
   const [selected, setSelected] = useState<ErrorReport | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filter, setFilter] = useState<OutcomeFilter>("all");
+  const [savedToken, setSavedToken] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -226,16 +232,28 @@ export function ErrorReports() {
     try {
       const ex = await exportErrorReports(save);
       if (save) {
+        setSavedToken(ex.token || null);
         ok(ex.status);
-      } else if (await copyText(ex.markdown)) {
-        ok("Markdown copied");
       } else {
-        fail("Can't copy here");
+        setSavedToken(null);
+        if (await copyText(ex.markdown)) {
+          ok("Markdown copied");
+        } else {
+          fail("Can't copy here");
+        }
       }
     } catch (err) {
       fail(err);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function revealFolder(token: string) {
+    try {
+      await revealSaved(token);
+    } catch (err) {
+      fail(err);
     }
   }
 
@@ -246,6 +264,7 @@ export function ErrorReports() {
       openSeqRef.current += 1;
       setSelectedId(null);
       setSelected(null);
+      setSavedToken(null);
       setConfirmClear(false);
       ok("Cleared local reports");
     } catch (err) {
@@ -339,6 +358,17 @@ export function ErrorReports() {
         />
       )}
       <StatusLine note={note} className="note" />
+      {savedToken && (
+        <div className="card-buttons">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void revealFolder(savedToken)}
+          >
+            Show in folder
+          </button>
+        </div>
+      )}
       <div className="switch" role="group" aria-label="Filter by outcome">
         {OUTCOME_FILTERS.map((opt) => (
           <button
@@ -411,6 +441,11 @@ export function ErrorReports() {
             </>
           )}
           <div className="card-buttons">
+            {selected.outcome === "needsDev" && onOpenDiagnostics && (
+              <button type="button" onClick={onOpenDiagnostics}>
+                Open Diagnostics
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>

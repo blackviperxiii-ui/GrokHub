@@ -136,7 +136,18 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
 }));
-vi.mock("./features/error-reports/ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
+vi.mock("./features/error-reports/ErrorReports", () => ({
+  ErrorReports: ({ onOpenDiagnostics }: { onOpenDiagnostics?: () => void }) => (
+    <div>
+      <p>Error reports panel</p>
+      {onOpenDiagnostics && (
+        <button type="button" onClick={onOpenDiagnostics}>
+          Open Diagnostics
+        </button>
+      )}
+    </div>
+  ),
+}));
 vi.mock("./Background", () => ({ Background: () => <p>Background panel</p> }));
 // Auto setup has its own tests (AutoSetup.test.tsx); here it stands for a page
 // that saves settings on its own.
@@ -1115,5 +1126,16 @@ describe("Settings", () => {
     expect(settingsCss).toMatch(/\.local-ai \.local-library\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
     expect(settingsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
     expect(settingsCss).toMatch(/:root\[data-reduce-motion="true"\]/);
+  });
+
+  it("jumps from Error reports Open Diagnostics shortcut to Labs when plugins capability is enabled", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Error reports");
+    expect(screen.getByText("Error reports panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open Diagnostics" }));
+    expect(screen.getByText("Labs panel")).toBeInTheDocument();
+    expect(screen.queryByText("Error reports panel")).toBeNull();
   });
 });

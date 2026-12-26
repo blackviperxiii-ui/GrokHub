@@ -4386,6 +4386,7 @@ export interface ErrorReportsExport {
   json: string;
   markdown: string;
   path: string | null;
+  token?: string | null;
   status: string;
 }
 
