@@ -9,6 +9,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::chips::{ChipKind, QuickChip};
+use crate::print3d::threemf::unit_to_mm;
 
 pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "step", "stp"];
 /// Larger models get no preview; the card still offers the one-taps.
@@ -80,8 +81,8 @@ pub fn scan_new(dir: &Path, seen: &mut BTreeSet<String>, first: bool) -> Vec<Mod
 
 type Tri = [[f32; 3]; 3];
 
-/// A model's triangles, in its own units (millimetres for STL and 3MF; OBJ
-/// states none).
+/// A model's triangles: millimetres for STL and 3MF, and the file's own numbers
+/// for OBJ, which states no unit.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     pub tris: Vec<Tri>,
@@ -187,19 +188,30 @@ pub fn parse_3mf(bytes: &[u8]) -> (Option<Vec<u8>>, Option<Mesh>) {
     (thumb, mesh)
 }
 
+fn attr_text<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("{name}=\"");
+    let (at, _) = tag
+        .match_indices(&key)
+        .find(|(at, _)| tag[..*at].ends_with(|c: char| c.is_ascii_whitespace()))?;
+    tag[at + key.len()..].split('"').next()
+}
+
 fn attr(tag: &str, name: &str) -> Option<f32> {
-    let key = format!(" {name}=\"");
-    let at = tag.find(&key)? + key.len();
-    tag[at..].split('"').next()?.parse().ok()
+    attr_text(tag, name)?.parse().ok()
 }
 
 /// Vertices and triangles from a 3MF model part (first object's mesh and on).
 fn parse_3mf_model(xml: &str) -> Option<Mesh> {
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let mut tris = Vec::new();
+    let mut to_mm = 1.0;
     for tag in xml.split('<').skip(1) {
-        if tag.starts_with("vertex ") {
-            verts.push([attr(tag, "x")?, attr(tag, "y")?, attr(tag, "z")?]);
+        if tag.starts_with("model") {
+            if let Some(unit) = attr_text(tag, "unit") {
+                to_mm = unit_to_mm(unit)? as f32;
+            }
+        } else if tag.starts_with("vertex ") {
+            verts.push([attr(tag, "x")?, attr(tag, "y")?, attr(tag, "z")?].map(|v| v * to_mm));
         } else if tag.starts_with("triangle ") {
             let v = |n: &str| {
                 attr(tag, n)
@@ -761,6 +773,23 @@ mod tests {
         );
         assert_eq!(win[0].program, creality.join("CrealityPrint.exe"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_3mf_is_measured_in_the_unit_it_states() {
+        let size = |unit: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?><model{unit}><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="4" z="10"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#
+            );
+            mesh_for("part.3mf", &zip_with("3D/3dmodel.model", xml.as_bytes()))
+                .1
+                .and_then(|mesh| mesh.size())
+        };
+        assert_eq!(size(""), Some([2.0, 4.0, 10.0]));
+        assert_eq!(size(r#" unit="millimeter""#), Some([2.0, 4.0, 10.0]));
+        assert_eq!(size(r#" unit="inch""#), Some([50.8, 101.6, 254.0]));
+        assert_eq!(size("\nunit=\"inch\""), Some([50.8, 101.6, 254.0]));
+        assert_eq!(size(r#" unit="parsec""#), None);
     }
 
     fn zip_with(name: &str, body: &[u8]) -> Vec<u8> {

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import trimesh
@@ -50,6 +52,23 @@ class SplitToFitTests(unittest.TestCase):
             self.assertEqual(len(result["parts"]), 1)
             self.assertEqual(result["connectors"], 0)
             self.assertEqual(result["cuts"], 0)
+
+    def test_a_3mf_in_inches_is_measured_in_millimetres(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "inches.3mf"
+            trimesh.creation.box(extents=[20.0, 2.0, 1.0]).export(str(src))
+            with zipfile.ZipFile(src) as package:
+                entries = {name: package.read(name) for name in package.namelist()}
+            with zipfile.ZipFile(src, "w") as package:
+                for name, body in entries.items():
+                    if name == "3D/3dmodel.model":
+                        body, changed = re.subn(rb'unit="\w+"', b'unit="inch"', body, count=1)
+                        self.assertEqual(changed, 1)
+                    package.writestr(name, body)
+
+            result = split_to_fit(src, Path(tmp) / "parts", build_volume_mm=(350.0, 350.0, 350.0))
+            # 20 inches is 508 mm, so it needs a cut.
+            self.assertFalse(result["already_fits"])
 
 
 if __name__ == "__main__":
