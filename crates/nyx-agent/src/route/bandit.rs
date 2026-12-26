@@ -191,7 +191,7 @@ impl Stats {
     }
 
     pub fn mean(&self) -> Option<f64> {
-        (self.n > 0.0).then(|| self.sum / self.n)
+        (self.n > 0.0).then_some(self.sum / self.n)
     }
 }
 
