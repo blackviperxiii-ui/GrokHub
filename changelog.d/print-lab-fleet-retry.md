@@ -1,0 +1,1 @@
+- Print Lab: Printers & CFS and Filament Ledger show when they are loading, say what went wrong with a Retry button, and have a Refresh button. The calibration switch, which never saved anything, is now a plain line saying when calibration runs.
