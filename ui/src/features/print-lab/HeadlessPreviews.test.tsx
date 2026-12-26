@@ -114,4 +114,15 @@ describe("HeadlessPreviews", () => {
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(api.printLabBlenderPreviews).toHaveBeenCalledTimes(2));
   });
+
+  it("loads the previews again when reloadKey changes", async () => {
+    api.printLabBlenderPreviews.mockResolvedValue({
+      shots: [{ kind: "workbench", name: "front", mime: "image/png", bytesBase64: PNG }],
+    });
+    const view = render(<HeadlessPreviews model="bar.stl" reloadKey={0} />);
+    expect(await screen.findByAltText("Workbench preview front")).toBeVisible();
+    view.rerender(<HeadlessPreviews model="bar.stl" reloadKey={1} />);
+    await waitFor(() => expect(api.printLabBlenderPreviews).toHaveBeenCalledTimes(2));
+    expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith("bar.stl");
+  });
 });
