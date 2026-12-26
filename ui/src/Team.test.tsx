@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentProfile, AgentTask, AgentTeam, PairedComputer, TeamPage } from "./teamApi";
 
@@ -25,6 +26,7 @@ import {
   KEPT_FOLDER,
   LEADS_TEAM,
   NO_COMPUTERS,
+  OPEN_DEVICES,
   SHARE_LEGEND,
   SHARE_PAUSED,
   Team,
@@ -665,6 +667,78 @@ describe("Team poll errors and repeat saves", () => {
       finish(PAGE);
     });
     expect(await screen.findByText("Saved Writer.")).toBeInTheDocument();
+  });
+});
+
+describe("starting a chat from an agent card", () => {
+  it("hands Chat the start of a message to that agent", async () => {
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Chat" }));
+    expect(onChat).toHaveBeenCalledExactlyOnceWith("Ask my agent Planner: ");
+    expect((await card("Desk")).queryByRole("button", { name: "Chat" })).toBeNull();
+  });
+
+  it("names the id when two agents share a name", async () => {
+    api.getTeam.mockResolvedValue({ ...PAGE, agents: [agent(), agent({ id: "writer-2" })], teams: [] });
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    const rows = await screen.findAllByRole("listitem", { name: "Writer" });
+    await userEvent.click(within(rows[1]).getByRole("button", { name: "Chat" }));
+    expect(onChat).toHaveBeenCalledExactlyOnceWith("Ask my agent Writer (writer-2): ");
+  });
+
+  it("offers no Chat button where there is no chat to open", async () => {
+    render(<Team />);
+    expect((await card("Writer")).queryByRole("button", { name: "Chat" })).toBeNull();
+  });
+});
+
+describe("the no-paired-computers hint", () => {
+  it("opens Devices from the hint without saving or closing the form", async () => {
+    const onOpenDevices = vi.fn();
+    render(<Team onOpenDevices={onOpenDevices} />);
+    const form = await editWriter();
+    await userEvent.click(await form.findByRole("button", { name: OPEN_DEVICES }));
+    expect(onOpenDevices).toHaveBeenCalledOnce();
+    expect(api.saveAgent).not.toHaveBeenCalled();
+    expect(screen.getByRole("form", { name: "Edit Writer" })).toBeInTheDocument();
+  });
+
+  it("has no button where there is no Devices page, or once a computer is paired", async () => {
+    const { unmount } = render(<Team />);
+    let form = await editWriter();
+    expect(await form.findByText(NO_COMPUTERS)).toBeInTheDocument();
+    expect(form.queryByRole("button", { name: OPEN_DEVICES })).toBeNull();
+    unmount();
+
+    api.pairedComputers.mockResolvedValue([LAPTOP]);
+    render(<Team onOpenDevices={vi.fn()} />);
+    form = await editWriter();
+    expect(await form.findByLabelText(LAPTOP_ROW)).toBeInTheDocument();
+    expect(form.queryByRole("button", { name: OPEN_DEVICES })).toBeNull();
+  });
+
+  it("keeps the typed form and reads the computers again after a trip to Devices", async () => {
+    const view = (shown: boolean) => (
+      <Activity mode={shown ? "visible" : "hidden"}>
+        <Team shown={shown} onOpenDevices={vi.fn()} />
+      </Activity>
+    );
+    const { rerender } = render(view(true));
+    await userEvent.click(await screen.findByRole("button", { name: "New role" }));
+    const form = within(screen.getByRole("form", { name: "New role" }));
+    await userEvent.type(form.getByLabelText("Name"), "Researcher");
+    expect(await form.findByText(NO_COMPUTERS)).toBeInTheDocument();
+
+    api.pairedComputers.mockResolvedValue([LAPTOP]);
+    rerender(view(false));
+    rerender(view(true));
+
+    expect(await screen.findByLabelText(LAPTOP_ROW)).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveValue("Researcher");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
   });
 });
 

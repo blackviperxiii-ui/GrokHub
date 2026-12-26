@@ -361,6 +361,8 @@ export interface Prefill {
   /** Shorter line shown in chat when `send` is true and `text` carries extra
    * instructions for the model. */
   shown?: string;
+  /** Put the cursor in the box, for text the person goes on typing. */
+  focus?: boolean;
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -2925,6 +2927,7 @@ function ChatInner({
     // prompt) isn't the person's: it replaces another such text, but goes
     // under what the person typed, never over it.
     if (!next.text) return;
+    if (next.focus) composerRef.current?.focus();
     const typed = typedPart(draftNow.current, boxUntyped.current) !== "";
     // The same prompt again (a second click) is already in the box.
     if (typed && boxUntyped.current.includes(next.text) && draftNow.current.includes(next.text)) return;

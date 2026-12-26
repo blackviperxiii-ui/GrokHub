@@ -476,6 +476,17 @@ describe("Chat", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
+  it("a focus prefill puts the cursor after its text, ready to type on", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    expect(box).not.toHaveFocus();
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Ask my agent Writer: ", n: 1, focus: true }} />);
+    expect(box).toHaveFocus();
+    await userEvent.keyboard("draft the launch post");
+    expect(box).toHaveValue("Ask my agent Writer: draft the launch post");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
   it("omits the duplicate Hangout TALK/TYPE header while keeping voice controls and the draft", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });

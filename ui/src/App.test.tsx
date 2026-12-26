@@ -90,6 +90,12 @@ vi.mock("./api", async () => {
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return { ...chatTabApiStubs(), ...api };
 });
+const teamApi = vi.hoisted(() => ({
+  getTeam: vi.fn(() => Promise.reject<unknown>(new Error("not mocked"))),
+  getAgentTasks: vi.fn(() => Promise.resolve([])),
+  pairedComputers: vi.fn(() => Promise.resolve([])),
+}));
+vi.mock("./teamApi", () => teamApi);
 const reloadUiMock = vi.hoisted(() => ({ reloadUi: vi.fn() }));
 vi.mock("./features/page-boundary/reloadUi", () => reloadUiMock);
 const paneThrows = vi.hoisted(() => ({ chat: false, automations: false }));
@@ -823,6 +829,27 @@ describe("App", () => {
     await userEvent.keyboard("tidy the board");
     await userEvent.click(screen.getByRole("option", { name: "Ask Nyx Agent: tidy the board" }));
     expect(screen.getByText("Chat page: tidy the board in this chat")).toBeVisible();
+    expect(view("Chat")).toHaveAttribute("aria-current", "page");
+  });
+
+  it("an agent card starts a message in Chat and reaches Devices from its form", async () => {
+    api.getCapabilities.mockResolvedValue(DESKTOP);
+    teamApi.getTeam.mockResolvedValueOnce({
+      agents: [{ id: "writer", name: "Writer", kind: "role", access: "auto", about: "", desktop: false, share: false }],
+      teams: [],
+      problem: null,
+      tiers: [],
+    });
+    render(<App />);
+    await openPage("Agents");
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open Devices" }));
+    expect(await screen.findByRole("button", { name: "Devices page" })).toBeVisible();
+    await openPage("Agents");
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    const writer = await screen.findByRole("listitem", { name: "Writer" });
+    await userEvent.click(within(writer).getByRole("button", { name: "Chat" }));
+    expect(screen.getByText("Chat page: Ask my agent Writer: in this chat")).toBeVisible();
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
   });
 

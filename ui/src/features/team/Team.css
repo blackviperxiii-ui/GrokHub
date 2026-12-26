@@ -177,6 +177,13 @@
   }
 }
 
+.team-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
 .team-form .team-check {
   display: inline-flex;
   align-items: center;
