@@ -782,6 +782,12 @@ export function App() {
     setView("chat");
   }
 
+  /** A Team card's Chat: the start of a message in the box, ready to type on. */
+  function messageAgent(text: string) {
+    setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, focus: true }));
+    setView("chat");
+  }
+
   // The palette's commands this shell can run; the others have no row yet.
   const runners: CommandRunners = {
     "new-chat": newChat,
@@ -1005,7 +1011,11 @@ export function App() {
       case "team":
         return opened.has("team") && !caps.remote ? (
           <Page key="team" shown={shown}>
-            <Team shown={shown} />
+            <Team
+              shown={shown}
+              onChat={messageAgent}
+              onOpenDevices={hasPage(caps, "devices") ? () => setView("devices") : undefined}
+            />
           </Page>
         ) : null;
       case "history":

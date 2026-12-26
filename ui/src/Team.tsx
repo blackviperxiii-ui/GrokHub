@@ -63,6 +63,7 @@ export const KEPT_FOLDER =
   "Its chats and memory stay in its folder and come back if you make an agent with the same name.";
 export const SHARE_LEGEND = "Paired computers that can message it";
 export const NO_COMPUTERS = "No computer is paired yet. Pair one in Devices, under Share.";
+export const OPEN_DEVICES = "Open Devices";
 export const GONE_COMPUTER = "A computer that's no longer paired";
 export const SHARE_PAUSED = "Sharing is paused, so no computer can message it until you tick one.";
 export const DISCARD_QUESTION = "Discard unsaved changes?";
@@ -91,6 +92,15 @@ function computerLabel(c: PairedComputer, all: PairedComputer[], now: number): s
   const seen = c.lastSeen > 0 ? `Last used ${ago(c.lastSeen, now)}` : "Paired, not used yet";
   const twin = all.some((o) => o.id !== c.id && o.name === c.name);
   return `${c.name} · ${seen}${twin ? ` · ${idTail(c.id)}` : ""}`;
+}
+
+/** The start of a direct message: Nyx hands what follows to the agent. It
+ * carries the id only when the name could also mean another agent: its name in
+ * any case, or its id (a renamed agent keeps the old one). */
+function chatPrompt(a: AgentProfile, all: AgentProfile[]): string {
+  const name = a.name.toLowerCase();
+  const twin = all.some((o) => o.id !== a.id && (o.name.toLowerCase() === name || o.id === name));
+  return `Ask my agent ${a.name}${twin ? ` (${a.id})` : ""}: `;
 }
 
 /** A file id from a name: lowercase letters, digits and dashes, at most 40
@@ -241,8 +251,17 @@ function SkeletonCard({ text }: { text: string }) {
 }
 
 /** The person's agents and teams, and the log of what each was asked.
- * `shown` keeps the log fresh only while the page is on screen. */
-export function Team({ shown = true }: { shown?: boolean }) {
+ * `shown` keeps the log fresh only while the page is on screen. `onChat`
+ * fills Chat's box; `onOpenDevices` is left out where there is no Devices page. */
+export function Team({
+  shown = true,
+  onChat,
+  onOpenDevices,
+}: {
+  shown?: boolean;
+  onChat?: (text: string) => void;
+  onOpenDevices?: () => void;
+}) {
   const [page, setPage] = useState<TeamPage | null>(null);
   const [tasks, setTasks] = useState<AgentTask[] | null>(null);
   const agentGuard = useDiscardGuard<AgentDraft>();
@@ -429,6 +448,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 onCancel={agentGuard.requestCancel}
                 onConfirmDiscard={agentGuard.confirmDiscard}
                 onKeepEditing={agentGuard.keepEditing}
+                onOpenDevices={onOpenDevices}
               />
             )}
             {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
@@ -448,6 +468,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                           onCancel={agentGuard.requestCancel}
                           onConfirmDiscard={agentGuard.confirmDiscard}
                           onKeepEditing={agentGuard.keepEditing}
+                          onOpenDevices={onOpenDevices}
                         />
                       </li>
                     );
@@ -488,6 +509,11 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         />
                       ) : (
                         <div className="card-buttons">
+                          {onChat && (
+                            <button type="button" className="quiet" onClick={() => onChat(chatPrompt(a, page.agents))}>
+                              Chat
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="quiet"
@@ -707,6 +733,7 @@ function AgentForm({
   onCancel,
   onConfirmDiscard,
   onKeepEditing,
+  onOpenDevices,
 }: {
   draft: AgentDraft;
   page: TeamPage;
@@ -717,6 +744,7 @@ function AgentForm({
   onCancel: () => void;
   onConfirmDiscard: () => void;
   onKeepEditing: () => void;
+  onOpenDevices?: () => void;
 }) {
   const [p, setP] = useState(draft.profile);
   // Null until read, and where there's no hub to share from (a phone).
@@ -741,7 +769,14 @@ function AgentForm({
 
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
-  useEffect(() => nameRef.current?.focus(), []);
+  const focused = useRef(false);
+  // Once: the effect runs again each time the page is shown, and would scroll a
+  // form the person left part way down (a trip to Devices) back to the top.
+  useEffect(() => {
+    if (focused.current) return;
+    focused.current = true;
+    nameRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -854,7 +889,16 @@ function AgentForm({
       {computers && (
         <fieldset>
           <legend>{SHARE_LEGEND}</legend>
-          {computers.length === 0 && gone.length === 0 && <p className="empty">{NO_COMPUTERS}</p>}
+          {computers.length === 0 && gone.length === 0 && (
+            <div className="team-hint">
+              <p className="empty">{NO_COMPUTERS}</p>
+              {onOpenDevices && (
+                <button type="button" className="quiet" onClick={onOpenDevices}>
+                  {OPEN_DEVICES}
+                </button>
+              )}
+            </div>
+          )}
           {paused(p) && <p className="team-about">{SHARE_PAUSED}</p>}
           {computers.map((c) => (
             <label key={c.id} className="team-check">

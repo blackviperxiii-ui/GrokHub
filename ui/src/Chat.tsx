@@ -361,6 +361,9 @@ export interface Prefill {
   /** Shorter line shown in chat when `send` is true and `text` carries extra
    * instructions for the model. */
   shown?: string;
+  /** The start of a message the person finishes: the cursor goes after it,
+   * and sending it counts as typed (Queue mode holds it like any other). */
+  focus?: boolean;
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -2872,6 +2875,18 @@ function ChatInner({
     }
   }
 
+  /** `focus` prefills: unlike other window text, the message is the person's. */
+  const openings = useRef(new Set<string>());
+  const [caretToEnd, setCaretToEnd] = useState(0);
+  // After the commit that put the text in the box. A box holding an older
+  // draft scrolls too, or the new line sits out of sight under it.
+  useLayoutEffect(() => {
+    const box = composerRef.current;
+    if (!caretToEnd || !box) return;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+    box.scrollTop = box.scrollHeight;
+  }, [caretToEnd]);
   // Only a new prefill acts; switching conversations must not re-run it, so the
   // conversation it reads is the latest, not a dependency.
   const applyPrefill = useEffectEvent((next: Prefill) => {
@@ -2925,6 +2940,10 @@ function ChatInner({
     // prompt) isn't the person's: it replaces another such text, but goes
     // under what the person typed, never over it.
     if (!next.text) return;
+    if (next.focus) {
+      openings.current.add(next.text);
+      setCaretToEnd(next.n);
+    }
     const typed = typedPart(draftNow.current, boxUntyped.current) !== "";
     // The same prompt again (a second click) is already in the box.
     if (typed && boxUntyped.current.includes(next.text) && draftNow.current.includes(next.text)) return;
@@ -4294,7 +4313,7 @@ function ChatInner({
         setError(remote ? SLASH_WAITS_REMOTE : SLASH_WAITS);
         return;
       }
-      const generated = boxUntyped.current.length > 0;
+      const generated = boxUntyped.current.some((piece) => !openings.current.has(piece));
       const side = /^\/(btw|side)\s+\S/i.test(text);
       setDraft("");
       boxUntyped.current = [];
