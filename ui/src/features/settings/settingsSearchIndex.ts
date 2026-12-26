@@ -303,7 +303,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     id: "personality-get-to-know",
     section: "personality",
     label: "Run Get to know you",
-    help: "Answer a few questions again so Nyx knows how you like to work.",
+    help: "Answer a few questions so Nyx knows how you like to work.",
     keywords: ["get to know you", "onboarding", "questions", "about me"],
     targetText: "Run Get to know you",
     requires: (c) => Boolean(c.autoSetup),
