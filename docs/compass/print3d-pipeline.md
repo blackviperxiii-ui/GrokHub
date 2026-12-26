@@ -13,6 +13,7 @@
 - `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `export_stls`.
 - `crates/nyx-core/src/print3d/split.rs`: `FALLBACK_ORDER`, `split_oversized`, `split_on_host`.
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`.
+- `crates/nyx-core/src/print3d/layout.rs`: `Layout`, the parts of a 3MF and where each sits. `read_3mf` sizes files with it.
 - `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `sidecars/mesh-worker/mesh_worker/split_fit.py`. The mesh worker is not downloadable yet: `mesh_worker_sidecar.json` holds placeholder hashes, no release has the archives and nothing calls `download_and_seal`. An installed app says `mesh_worker::MISSING`; Python (`dev_python`) runs the worker only from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.
 
 ## Change recipe
@@ -28,6 +29,7 @@
 - [creality](creality.md) consumes `JobFacts` from sliced `.3mf` plate gcode entries.
 
 ## Non-obvious
+- `lib3mf` only writes 3MF here. It refuses files with a slicer's own attributes, such as `paint_color`, so `layout.rs` reads them.
 - Linux AppImages install as `{config}/bin/orcaslicer/orca-slicer` and set `APPIMAGE_EXTRACT_AND_RUN=1` without `/dev/fuse`.
 - Fallback after a too-large model: designer pre-split, Orca export, manifold plane split, EasySlice, then Cleave GUI co-pilot.
 

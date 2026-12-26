@@ -11,12 +11,36 @@ function meshFromGeometry(geometry: THREE.BufferGeometry): THREE.Mesh {
   return new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xc8ccd0, metalness: 0.1, roughness: 0.6 }));
 }
 
-function firstMesh(root: THREE.Object3D): THREE.Object3D {
-  let found: THREE.Mesh | null = null;
-  root.traverse((child) => {
-    if (!found && child instanceof THREE.Mesh) found = child;
-  });
-  return found ?? root;
+/** A 3MF whose build items have a place on the bed, measured in mm from its
+ * front left corner. Each child is one build item. */
+export class BedLayout extends THREE.Group {}
+
+/** Millimeters in each unit a 3MF can state. */
+const UNIT_MM: Record<string, number | undefined> = {
+  micron: 0.001,
+  millimeter: 1,
+  centimeter: 10,
+  inch: 25.4,
+  foot: 304.8,
+  meter: 1000,
+};
+
+/** Millimeters in the unit of a 3MF. The Three.js loader leaves its unit out. */
+function threeMfUnitMm(bytes: ArrayBuffer): number {
+  const [main] = Object.values(unzipSync(new Uint8Array(bytes), { filter: ({ name }) => /^3D\/[^/]*\.model$/.test(name) }));
+  const tag = /<(?:\w+:)?model\s[^>]*>/.exec(new TextDecoder().decode(main))?.[0] ?? "";
+  const unit = /\sunit\s*=\s*["']([^"']*)["']/.exec(tag)?.[1] ?? "millimeter";
+  const mm = UNIT_MM[unit];
+  if (mm === undefined) throw new Error(`This 3MF file has an unknown unit: ${unit}.`);
+  return mm;
+}
+
+function threeMfModel(root: THREE.Group, unitMm: number): THREE.Group {
+  // A CAD export leaves its items at the origin. That is no choice of bed position.
+  const loose = root.children.every((item) => item.position.x === 0 && item.position.y === 0);
+  const model = loose ? root : new BedLayout().add(...root.children);
+  model.scale.setScalar(unitMm);
+  return model;
 }
 
 /** Inspect the directory without inflating any entry. The preview loader
@@ -42,10 +66,10 @@ export function check3mfArchive(bytes: ArrayBuffer) {
   });
 }
 
-/** Parse a model into an object with a real, finite size. The caller owns it
- * and hands it to `disposeMesh`. */
-export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = false): Promise<THREE.Object3D> {
-  const object = await parseMesh(format, bytes, whole);
+/** Parse every part of a model into an object with a real, finite size. The
+ * caller owns it and hands it to `disposeMesh`. */
+export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE.Object3D> {
+  const object = await parseMesh(format, bytes);
   const { x, y, z } = meshSizeMm(object);
   if (![x, y, z].every(Number.isFinite) || Math.max(x, y, z) <= 0) {
     disposeMesh(object);
@@ -54,7 +78,7 @@ export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, whole = 
   return object;
 }
 
-async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, whole: boolean): Promise<THREE.Object3D> {
+async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE.Object3D> {
   // A chat model is untrusted data. GLB may refer to external buffers or textures.
   // Only self-contained model bytes, embedded data and loader-owned blobs are allowed.
   const manager = new THREE.LoadingManager();
@@ -62,7 +86,6 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, whole: boolean
     if (/^(blob:|data:)/i.test(url)) return url;
     throw new Error("External model resources are not allowed in previews.");
   });
-  const pick = (root: THREE.Object3D) => whole ? root : firstMesh(root);
   switch (format) {
     case "stl": {
       const geometry = new STLLoader().parse(bytes);
@@ -70,15 +93,16 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, whole: boolean
     }
     case "obj": {
       const text = new TextDecoder().decode(bytes);
-      return pick(new OBJLoader(manager).parse(text));
+      return new OBJLoader(manager).parse(text);
     }
     case "3mf": {
       check3mfArchive(bytes);
-      return pick(new ThreeMFLoader(manager).parse(bytes));
+      const unitMm = threeMfUnitMm(bytes);
+      return threeMfModel(new ThreeMFLoader(manager).parse(bytes), unitMm);
     }
     case "glb": {
       const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");
-      return pick(gltf.scene);
+      return gltf.scene;
     }
     default: {
       const _exhaustive: never = format;
@@ -87,8 +111,14 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, whole: boolean
   }
 }
 
+/** Bounds from the points themselves. By default Three.js turns each part's own
+ * box, which makes a part saved at an angle look bigger than it is. */
+export function boundsMm(object: THREE.Object3D): THREE.Box3 {
+  return new THREE.Box3().setFromObject(object, true);
+}
+
 export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: number } {
-  const box = new THREE.Box3().setFromObject(object);
+  const box = boundsMm(object);
   const size = new THREE.Vector3();
   box.getSize(size);
   return { x: size.x, y: size.y, z: size.z };
@@ -97,7 +127,7 @@ export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: n
 /** Preview instances own their parsed resources. Drop them when a model closes. */
 export function disposeMesh(root: THREE.Object3D) {
   root.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) return;
+    if (!(child instanceof THREE.Mesh || child instanceof THREE.Line || child instanceof THREE.Points)) return;
     child.geometry.dispose();
     for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
       for (const value of Object.values(material)) if (value instanceof THREE.Texture) value.dispose();

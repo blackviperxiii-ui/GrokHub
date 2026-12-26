@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
-import { loadMesh } from "./loadMesh";
+import { BedLayout, loadMesh } from "./loadMesh";
 import { Viewport } from "./Viewport";
 
 const canvas = vi.hoisted(() => ({ hasWebGl: true }));
@@ -122,5 +122,21 @@ describe("Viewport", () => {
     expect(screen.getByText(/Bounding box 10 × 400 × 20 mm/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Reset orientation" }));
     expect(screen.getByText(/Bounding box 10 × 20 × 400 mm/)).toBeVisible();
+  });
+
+  it("says when saved parts are off the bed and offers no split for it", async () => {
+    const parts = new BedLayout();
+    for (const x of [125, 435]) {
+      const { mesh } = boxModel(20, 20, 20);
+      mesh.position.set(x, 100, 0);
+      parts.add(mesh);
+    }
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockResolvedValueOnce(boxModel(20, 20, 20).mesh).mockResolvedValueOnce(parts);
+    render(<Viewport />);
+    expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    expect(await screen.findByText("Bounding box 330 × 20 × 20 mm. As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
 });

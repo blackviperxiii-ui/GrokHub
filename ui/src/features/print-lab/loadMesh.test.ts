@@ -1,15 +1,31 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import { zipSync } from "three/examples/jsm/libs/fflate.module.js";
-import { check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
+import { BedLayout, check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
 
 function bytes(text: string): ArrayBuffer {
   return new TextEncoder().encode(text).buffer as ArrayBuffer;
 }
 
+const encode = (value: string) => new TextEncoder().encode(value);
+/** A triangle 2 mm wide and 3 mm deep, as object 1. */
+const TRIANGLE = '<object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>';
+
+function modelXml(objects: string, items: string, unit = 'unit="millimeter"'): Uint8Array {
+  return encode(`<?xml version="1.0"?><model ${unit} xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources>${objects}</resources><build>${items}</build></model>`);
+}
+
+function threeMf(objects: string, items: string, more: Record<string, Uint8Array> = {}, unit?: string): ArrayBuffer {
+  return zipSync({
+    "_rels/.rels": encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
+    "3D/model.model": modelXml(objects, items, unit),
+    ...more,
+  }).buffer as ArrayBuffer;
+}
+
 describe("3D artifact loader", () => {
   it("renders an actual ASCII STL and measures its finite bounds", async () => {
-    const model = await loadMesh("stl", bytes("solid triangle\nfacet normal 0 0 1\n outer loop\n vertex 0 0 0\n vertex 2 0 0\n vertex 0 3 0\n endloop\nendfacet\nendsolid triangle\n"), true);
+    const model = await loadMesh("stl", bytes("solid triangle\nfacet normal 0 0 1\n outer loop\n vertex 0 0 0\n vertex 2 0 0\n vertex 0 3 0\n endloop\nendfacet\nendsolid triangle\n"));
     expect(model).toBeInstanceOf(THREE.Mesh);
     expect(meshSizeMm(model)).toEqual({x:2,y:3,z:0});
     disposeMesh(model);
@@ -31,7 +47,7 @@ describe("3D artifact loader", () => {
     } finally { free.mockRestore(); log.mockRestore(); }
   });
   it("preserves all objects in a multi-part OBJ preview", async () => {
-    const model = await loadMesh("obj", bytes("o first\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no second\nv 10 0 0\nv 11 0 0\nv 10 1 0\nf 4 5 6\n"), true);
+    const model = await loadMesh("obj", bytes("o first\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no second\nv 10 0 0\nv 11 0 0\nv 10 1 0\nf 4 5 6\n"));
     let meshes = 0;
     model.traverse((child) => { if (child instanceof THREE.Mesh) meshes++; });
     expect(meshes).toBe(2);
@@ -39,14 +55,45 @@ describe("3D artifact loader", () => {
     disposeMesh(model);
   });
   it("loads an actual self-contained 3MF triangle", async () => {
-    const encode = (value: string) => new TextEncoder().encode(value);
-    const zip = zipSync({
-      "_rels/.rels": encode('<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/model.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
-      "3D/model.model": encode('<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>'),
-    });
-    const model = await loadMesh("3mf", zip.buffer as ArrayBuffer, true);
+    const model = await loadMesh("3mf", threeMf(TRIANGLE, '<item objectid="1"/>'));
     expect(meshSizeMm(model)).toEqual({x:2,y:3,z:0});
+    expect(model).not.toBeInstanceOf(BedLayout);
     disposeMesh(model);
+  });
+  it("keeps every part of a 3MF at its saved place, as a slicer project stores it", async () => {
+    // One mesh in a part file, used twice by an object that is on the bed twice.
+    const model = await loadMesh("3mf", threeMf(
+      `<object id="5" type="model"><components>
+        <component p:path="/3D/Objects/part.model" objectid="1"/>
+        <component p:path="/3D/Objects/part.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 4"/>
+      </components></object>`,
+      '<item objectid="5" transform="1 0 0 0 1 0 0 0 1 125 109 0"/><item objectid="5" transform="1 0 0 0 1 0 0 0 1 435 128 0"/>',
+      { "3D/Objects/part.model": modelXml(TRIANGLE, "") },
+    ));
+    let meshes = 0;
+    model.traverse((child) => { if (child instanceof THREE.Mesh) meshes++; });
+    expect(meshes).toBe(4);
+    const { min, max } = new THREE.Box3().setFromObject(model, true);
+    expect(min.toArray()).toEqual([125, 109, 0]);
+    expect(max.toArray()).toEqual([447, 131, 4]);
+    expect(model).toBeInstanceOf(BedLayout);
+    disposeMesh(model);
+  });
+  it("measures a 3MF in the unit it states, places on the bed included", async () => {
+    const items = '<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>';
+    const size = async (unit: string) => {
+      const model = await loadMesh("3mf", threeMf(TRIANGLE, items, {}, unit));
+      const { x, y } = meshSizeMm(model);
+      disposeMesh(model);
+      return [x, y];
+    };
+    expect(await size("")).toEqual([12, 3]);
+    for (const [unit, mm] of [["micron", 0.001], ["millimeter", 1], ["centimeter", 10], ["inch", 25.4], ["foot", 304.8], ["meter", 1000]] as const) {
+      const [x, y] = await size(`unit="${unit}"`);
+      expect(x / mm).toBeCloseTo(12, 6);
+      expect(y / mm).toBeCloseTo(3, 6);
+    }
+    await expect(size('unit="parsec"')).rejects.toThrow("unknown unit: parsec");
   });
   it("checks 3MF archive expansion before the loader allocates or inflates", () => {
     const zip = zipSync({ "3D/model.model": new Uint8Array([1, 2, 3]) });
@@ -71,7 +118,7 @@ describe("3D artifact loader", () => {
         accessors:[{bufferView:0,componentType:5126,count:3,type:"VEC3",min:[0,0,0],max:[1,1,1]}],
         meshes:[{primitives:[{attributes:{POSITION:0}}]}],nodes:[{mesh:0}],scenes:[{nodes:[0]}],scene:0,
       });
-      await expect(loadMesh("glb", bytes(model), true)).rejects.toThrow(/External model resources/);
+      await expect(loadMesh("glb", bytes(model))).rejects.toThrow(/External model resources/);
       expect(fetchMock).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });

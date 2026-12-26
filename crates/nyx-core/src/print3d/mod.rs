@@ -14,6 +14,7 @@
 
 pub mod cad;
 pub mod gen3d;
+mod layout;
 pub mod mesh_worker;
 pub mod paint;
 pub mod painted;
@@ -28,6 +29,8 @@ mod cad_tests;
 mod split_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod threemf_tests;
 
 pub use cad::{
     build_openscad_args, compile_openscad, download_openscad, export_repaired_3mf, find_openscad,

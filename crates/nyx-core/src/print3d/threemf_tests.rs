@@ -1,0 +1,183 @@
+use std::io::{Cursor, Write};
+
+use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
+use super::threemf::read_3mf_bytes;
+
+const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
+const TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#;
+
+/// A box from the origin to `size`, as a 3MF object.
+fn solid(id: usize, size: [f64; 3]) -> String {
+    let corners: String = (0..8)
+        .map(|i| {
+            let [x, y, z] = [0, 1, 2].map(|axis| if i >> axis & 1 == 1 { size[axis] } else { 0.0 });
+            format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#)
+        })
+        .collect();
+    let faces: String = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ]
+    .iter()
+    .map(|[a, b, c]| format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#))
+    .collect();
+    format!(
+        r#"<object id="{id}" type="model"><mesh><vertices>{corners}</vertices><triangles>{faces}</triangles></mesh></object>"#
+    )
+}
+
+/// A 3MF package. `attrs` goes on the `model` element.
+fn package(attrs: &str, objects: &str, items: &str) -> Vec<u8> {
+    package_with(attrs, objects, items, &[])
+}
+
+/// A 3MF package with more files in it.
+fn package_with(attrs: &str, objects: &str, items: &str, more: &[(&str, &str)]) -> Vec<u8> {
+    let model = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model {attrs} xmlns="{CORE}"><resources>{objects}</resources><build>{items}</build></model>"#
+    );
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(Cursor::new(&mut bytes));
+    for (name, body) in [
+        ("[Content_Types].xml", TYPES),
+        ("_rels/.rels", RELS),
+        ("3D/3dmodel.model", &model),
+    ]
+    .iter()
+    .chain(more)
+    {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    bytes
+}
+
+fn extents(package: &[u8]) -> [f64; 3] {
+    let info = read_3mf_bytes(package).unwrap();
+    info.bounds_mm
+        .unwrap()
+        .extents
+        .map(|v| (v * 1000.0).round() / 1000.0)
+}
+
+#[test]
+fn the_same_model_has_one_size_in_every_unit() {
+    let sized =
+        |attrs: &str, size| extents(&package(attrs, &solid(1, size), r#"<item objectid="1"/>"#));
+    let in_mm = [609.6, 304.8, 152.4];
+    assert_eq!(sized("", in_mm), in_mm);
+    assert_eq!(sized(r#"unit="millimeter""#, in_mm), in_mm);
+    assert_eq!(sized(r#"unit="inch""#, [24.0, 12.0, 6.0]), in_mm);
+    assert_eq!(sized(r#"unit="foot""#, [2.0, 1.0, 0.5]), in_mm);
+    assert_eq!(sized(r#"unit="centimeter""#, [60.96, 30.48, 15.24]), in_mm);
+    assert_eq!(sized(r#"unit="meter""#, [0.6096, 0.3048, 0.1524]), in_mm);
+    assert_eq!(
+        sized(r#"unit="micron""#, [609600.0, 304800.0, 152400.0]),
+        in_mm
+    );
+}
+
+/// Two parts painted and saved in Bambu Studio, on plates next to each other.
+const TWO_PLATES: &[u8] = include_bytes!("../../data/test_painted_3mf/bambu-studio.3mf");
+
+#[test]
+fn a_slicer_project_is_measured_with_every_part_where_it_was_saved() {
+    let bounds = read_3mf_bytes(TWO_PLATES).unwrap().bounds_mm.unwrap();
+    let rounded = |p: [f64; 3]| p.map(|v| (v * 100.0).round() / 100.0);
+    assert_eq!(rounded(bounds.min), [139.18, 110.27, 0.0]);
+    assert_eq!(rounded(bounds.max), [455.37, 142.46, 6.36]);
+    assert_eq!(rounded(bounds.extents), [316.19, 32.18, 6.36]);
+}
+
+#[test]
+fn parts_are_turned_and_moved_in_the_order_the_file_nests_them() {
+    // A 10 x 20 x 30 box, moved 100 along x inside its object, then the object
+    // turned a quarter around z, which takes +x to +y, and moved 5 along x.
+    let objects = format!(
+        r#"{}<object id="2" type="model"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 100 0 0"/></components></object>"#,
+        solid(1, [10.0, 20.0, 30.0])
+    );
+    let items = r#"<item objectid="2" transform="0 1 0 -1 0 0 0 0 1 5 0 0"/>"#;
+    let info = read_3mf_bytes(&package("", &objects, items)).unwrap();
+    let bounds = info.bounds_mm.unwrap();
+    assert_eq!(bounds.min, [-15.0, 100.0, 0.0]);
+    assert_eq!(bounds.max, [5.0, 110.0, 30.0]);
+}
+
+#[test]
+fn a_part_that_is_missing_or_never_ends_gives_no_size() {
+    let bounds = |objects: &str, items: &str| {
+        read_3mf_bytes(&package("", objects, items))
+            .ok()
+            .and_then(|info| info.bounds_mm)
+    };
+    let part = solid(1, [10.0, 10.0, 10.0]);
+    assert!(bounds(&part, r#"<item objectid="1"/>"#).is_some());
+    assert!(bounds(&part, r#"<item objectid="1"/><item objectid="9"/>"#).is_none());
+    let endless = r#"<object id="1" type="model"><components><component objectid="1"/></components></object>"#;
+    assert!(bounds(endless, r#"<item objectid="1"/>"#).is_none());
+}
+
+#[test]
+fn notes_names_and_stray_files_do_not_stop_a_file_from_being_measured() {
+    let part = solid(1, [20.0, 10.0, 5.0]);
+    let note = "<metadata name=\"Description\"><![CDATA[Nuts & bolts]]></metadata>";
+    let named = r#"<object id="2"><components><component objectid="1" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" p:path="/3D/Objects/Nuts &amp; bolts.model"/></components></object>"#;
+    let file = format!(r#"<model xmlns="{CORE}">{note}<resources>{part}</resources></model>"#);
+    let long = format!("{}.png", "a".repeat(300));
+    let bytes = package_with(
+        "",
+        named,
+        r#"<item objectid="2"/>"#,
+        &[
+            ("3D/Objects/Nuts & bolts.model", &file),
+            ("Metadata/old.model", "<model><resources>"),
+            (&long, ""),
+        ],
+    );
+    assert_eq!(extents(&bytes), [20.0, 10.0, 5.0]);
+}
+
+#[test]
+fn the_split_check_counts_the_space_between_saved_parts() {
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-threemf-split-{}-{}",
+        std::process::id(),
+        crate::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let route = |name: &str, bytes: &[u8]| {
+        let input = dir.join(name);
+        std::fs::write(&input, bytes).unwrap();
+        let job = SplitJob::k2_plus(input, dir.join("out"), dir.join("config"));
+        split_oversized(&job, &mut HostDrivers).unwrap().route
+    };
+    let part = solid(1, [20.0, 20.0, 20.0]);
+    let apart = |x: u32| {
+        format!(r#"<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 {x} 0 0"/>"#)
+    };
+    // No tool is set, so a file that needs a split ends at the last route.
+    assert_eq!(
+        route("close.3mf", &package("", &part, &apart(330))),
+        SplitRoute::AlreadyFits
+    );
+    assert_eq!(
+        route("far.3mf", &package("", &part, &apart(331))),
+        SplitRoute::CleaveCopilot
+    );
+    assert_eq!(route("plates.3mf", TWO_PLATES), SplitRoute::AlreadyFits);
+    let _ = std::fs::remove_dir_all(&dir);
+}

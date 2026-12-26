@@ -8,36 +8,42 @@ import {
   type HeadlessPreviewState,
 } from "./previewShots";
 
+/** An answer and the request it is for. */
+type Loaded = { request: string; state: HeadlessPreviewState | { kind: "failed"; text: string } };
+
 export function HeadlessPreviews({ model, reloadKey = 0 }: { model?: string; reloadKey?: number }) {
-  const [state, setState] = useState<HeadlessPreviewState | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
   const refresh = () => setReloadTick((tick) => tick + 1);
 
+  const request = `${reloadKey}/${reloadTick}/${model ?? ""}`;
+  // An answer to an earlier request is not shown.
+  const state = loaded?.request === request ? loaded.state : null;
+
   useEffect(() => {
     let live = true;
-    setState(null);
-    setError(null);
     printLabBlenderPreviews(model).then(
       (raw) => {
-        if (live) setState(parseHeadlessPreviews(raw));
+        if (live) setLoaded({ request, state: parseHeadlessPreviews(raw) });
       },
       (err) => {
         if (live) {
           const detail = errorText(err);
-          setError(
-            detail
-              ? `Couldn't load headless previews: ${detail}`
-              : "Couldn't load headless previews.",
-          );
+          setLoaded({
+            request,
+            state: {
+              kind: "failed",
+              text: detail ? `Couldn't load headless previews: ${detail}` : "Couldn't load headless previews.",
+            },
+          });
         }
       },
     );
     return () => {
       live = false;
     };
-  }, [model, reloadTick, reloadKey]);
+  }, [model, request]);
 
   return (
     <section className="print-lab-previews" aria-label="Headless previews">
@@ -46,20 +52,20 @@ export function HeadlessPreviews({ model, reloadKey = 0 }: { model?: string; rel
         <button
           type="button"
           onClick={refresh}
-          disabled={state === null && error === null}
+          disabled={state === null}
         >
           Refresh
         </button>
       </div>
-      {error !== null ? (
+      {state === null ? (
+        <p>Loading headless previews…</p>
+      ) : state.kind === "failed" ? (
         <ErrorCard
-          message={error}
+          message={state.text}
           label="Headless previews error"
           onRetry={refresh}
           retryLabel="Retry"
         />
-      ) : state === null ? (
-        <p>Loading headless previews…</p>
       ) : state.kind === "missing" ? (
         <p>{state.note}</p>
       ) : (

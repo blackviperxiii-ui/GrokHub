@@ -1,4 +1,5 @@
-//! Native 3MF and STL I/O backed by `lib3mf` (MIT, pure Rust, no unsafe).
+//! Native 3MF and STL I/O. `lib3mf` (MIT, pure Rust, no unsafe) writes 3MF, and
+//! [`super::layout`] reads it.
 //!
 //! `paint_color` decoding/encoding lives in its own module outside this file.
 
@@ -7,12 +8,12 @@ use std::fs;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 
-use lib3mf::{
-    BuildItem, Mesh, MetadataEntry, Model, Object, ParserConfig, SpecConformance, Triangle, Vertex,
-};
+use lib3mf::{BuildItem, Mesh, MetadataEntry, Model, Object, Triangle, Vertex};
 use serde::{Deserialize, Serialize};
 
 use crate::creality::JobFacts;
+
+use super::layout::Layout;
 
 /// Axis-aligned bounding box in millimeters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,10 +39,24 @@ pub struct ThreeMfInfo {
     pub build_item_count: usize,
     pub vertex_count: usize,
     pub triangle_count: usize,
+    /// Everything on the bed, each part where the file puts it.
     pub bounds_mm: Option<BoundsMm>,
     pub metadata: BTreeMap<String, String>,
     pub gcode_entries: Vec<String>,
     pub job_facts: Option<JobFacts>,
+}
+
+/// Millimetres in one 3MF `unit`. `None` for a unit the format does not have.
+pub(crate) fn unit_to_mm(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "micron" => 0.001,
+        "millimeter" => 1.0,
+        "centimeter" => 10.0,
+        "inch" => 25.4,
+        "foot" => 304.8,
+        "meter" => 1000.0,
+        _ => return None,
+    })
 }
 
 /// Read and summarize a `.3mf` file from disk.
@@ -52,117 +67,31 @@ pub fn read_3mf(path: &Path) -> Result<ThreeMfInfo, String> {
 
 /// Read and summarize a `.3mf` archive from memory.
 pub fn read_3mf_bytes(bytes: &[u8]) -> Result<ThreeMfInfo, String> {
-    let config =
-        ParserConfig::with_all_extensions().with_spec_conformance(SpecConformance::Lenient);
-    let model = lib3mf::parser::parse_3mf_with_config(Cursor::new(bytes), config.clone())
-        .map_err(|e| format!("parse 3mf: {e}"))?;
-
-    let mut vertex_count = 0usize;
-    let mut triangle_count = 0usize;
-    let mut min_pt = [f64::INFINITY; 3];
-    let mut max_pt = [f64::NEG_INFINITY; 3];
-
-    accumulate_meshes(
-        &model,
-        &mut vertex_count,
-        &mut triangle_count,
-        &mut min_pt,
-        &mut max_pt,
-    );
-    if vertex_count == 0 {
-        accumulate_sub_models(
-            bytes,
-            &config,
-            &mut vertex_count,
-            &mut triangle_count,
-            &mut min_pt,
-            &mut max_pt,
-        );
-    }
-
-    let bounds_mm = (vertex_count > 0 && min_pt[0].is_finite()).then(|| BoundsMm {
-        min: min_pt,
-        max: max_pt,
-        extents: [
-            max_pt[0] - min_pt[0],
-            max_pt[1] - min_pt[1],
-            max_pt[2] - min_pt[2],
-        ],
+    let layout = Layout::read(bytes)?;
+    let unit = layout.unit().to_string();
+    let to_mm = unit_to_mm(&unit).ok_or_else(|| format!("unknown 3mf unit {unit}"))?;
+    let (vertex_count, triangle_count) = layout.mesh_counts();
+    let bounds_mm = layout.bounds().map(|(min, max)| {
+        let [min, max] = [min, max].map(|p| p.map(|v| v * to_mm));
+        BoundsMm {
+            min,
+            max,
+            extents: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+        }
     });
-
-    let mut metadata = BTreeMap::new();
-    for entry in &model.metadata {
-        metadata.insert(entry.name.clone(), entry.value.clone());
-    }
-
     let (gcode_entries, job_facts) = inspect_gcode_entries(bytes);
 
     Ok(ThreeMfInfo {
-        unit: model.unit,
-        object_count: model.resources.objects.len(),
-        build_item_count: model.build.items.len(),
+        unit,
+        object_count: layout.object_count(),
+        build_item_count: layout.item_count(),
         vertex_count,
         triangle_count,
         bounds_mm,
-        metadata,
+        metadata: layout.metadata().clone(),
         gcode_entries,
         job_facts,
     })
-}
-
-fn accumulate_meshes(
-    model: &Model,
-    vertex_count: &mut usize,
-    triangle_count: &mut usize,
-    min_pt: &mut [f64; 3],
-    max_pt: &mut [f64; 3],
-) {
-    for obj in &model.resources.objects {
-        if let Some(mesh) = &obj.mesh {
-            *vertex_count += mesh.vertices.len();
-            *triangle_count += mesh.triangles.len();
-            for v in &mesh.vertices {
-                min_pt[0] = min_pt[0].min(v.x);
-                min_pt[1] = min_pt[1].min(v.y);
-                min_pt[2] = min_pt[2].min(v.z);
-                max_pt[0] = max_pt[0].max(v.x);
-                max_pt[1] = max_pt[1].max(v.y);
-                max_pt[2] = max_pt[2].max(v.z);
-            }
-        }
-    }
-}
-
-fn accumulate_sub_models(
-    bytes: &[u8],
-    config: &ParserConfig,
-    vertex_count: &mut usize,
-    triangle_count: &mut usize,
-    min_pt: &mut [f64; 3],
-    max_pt: &mut [f64; 3],
-) {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        return;
-    };
-    for i in 0..archive.len() {
-        let Ok(mut file) = archive.by_index(i) else {
-            continue;
-        };
-        let Ok(name) = file.name() else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if !(lower.starts_with("3d/objects/") && lower.ends_with(".model")) {
-            continue;
-        }
-        let mut xml = String::new();
-        if file.read_to_string(&mut xml).is_err() {
-            continue;
-        }
-        if let Ok(sub) = lib3mf::parser::parse_model_xml_with_config(&xml, config.clone()) {
-            accumulate_meshes(&sub, vertex_count, triangle_count, min_pt, max_pt);
-        }
-    }
 }
 
 fn inspect_gcode_entries(bytes: &[u8]) -> (Vec<String>, Option<JobFacts>) {
