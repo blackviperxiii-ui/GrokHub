@@ -25,7 +25,7 @@ const INFLATED_MAX: u64 = 256 * 1024 * 1024;
 /// long one would multiply.
 const NAME_MAX: usize = 255;
 
-type Archive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
+pub(super) type Archive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
 
 /// One mesh in the package: the model file it is in, and its object id there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -221,11 +221,11 @@ impl Painted {
     }
 }
 
-fn broken(e: impl std::fmt::Display) -> String {
+pub(super) fn broken(e: impl std::fmt::Display) -> String {
     format!("The 3MF can't be read: {e}")
 }
 
-fn open(package: &[u8]) -> Result<Archive<'_>, String> {
+pub(super) fn open(package: &[u8]) -> Result<Archive<'_>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(package)).map_err(broken)?;
     // Entries that share bytes would grow each time they are copied out.
     if archive.has_overlapping_files().map_err(broken)? {
@@ -241,11 +241,11 @@ fn short(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-fn is_model(name: &str) -> bool {
+pub(super) fn is_model(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".model")
 }
 
-fn entry_name(archive: &mut Archive<'_>, index: usize) -> Result<Arc<str>, String> {
+pub(super) fn entry_name(archive: &mut Archive<'_>, index: usize) -> Result<Arc<str>, String> {
     let file = archive.by_index_raw(index).map_err(broken)?;
     let name = file.name().map_err(broken)?;
     short(&name).map(Arc::from)
@@ -262,7 +262,11 @@ fn read_named(
     }
 }
 
-fn read_entry(archive: &mut Archive<'_>, index: usize, budget: &mut u64) -> Result<String, String> {
+pub(super) fn read_entry(
+    archive: &mut Archive<'_>,
+    index: usize,
+    budget: &mut u64,
+) -> Result<String, String> {
     let file = archive.by_index(index).map_err(broken)?;
     let name = file.name().map_err(broken)?.into_owned();
     let mut bytes = Vec::new();
@@ -286,7 +290,10 @@ fn palette(json: &str) -> Result<Vec<String>, String> {
         .map_err(|e| broken(format!("{PALETTE_ENTRY}: {e}")))
 }
 
-fn attr<'t>(tag: &'t BytesStart<'_>, name: &str) -> Result<Option<Cow<'t, str>>, String> {
+pub(super) fn attr<'t>(
+    tag: &'t BytesStart<'_>,
+    name: &str,
+) -> Result<Option<Cow<'t, str>>, String> {
     for attribute in tag.attributes() {
         let attribute = attribute.map_err(broken)?;
         if attribute.key.as_ref() == name {
@@ -296,7 +303,7 @@ fn attr<'t>(tag: &'t BytesStart<'_>, name: &str) -> Result<Option<Cow<'t, str>>,
     Ok(None)
 }
 
-fn id(tag: &BytesStart<'_>) -> Result<Option<String>, String> {
+pub(super) fn id(tag: &BytesStart<'_>) -> Result<Option<String>, String> {
     let id = attr(tag, "id")?;
     id.map(|id| short(&id).map(str::to_string)).transpose()
 }

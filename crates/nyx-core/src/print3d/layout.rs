@@ -1,0 +1,277 @@
+//! What is in a 3MF and where each part sits. It reads the shapes and their
+//! places and skips the rest, so a file with a slicer's own attributes, such as
+//! paint, still gets a size.
+
+use std::collections::BTreeMap;
+
+use quick_xml::events::{BytesStart, Event};
+
+use super::painted::{attr, broken, entry_name, id, is_model, open, read_entry};
+
+/// Inflated size of every model part read from one package.
+const INFLATED_MAX: u64 = 1 << 30;
+/// Objects can nest and repeat, so a small file can describe endless geometry.
+const MAX_NESTING: usize = 32;
+const MAX_PLACED_POINTS: usize = 100_000_000;
+
+type Point = [f64; 3];
+
+/// A 3MF transform: a point as a row vector times a 4x3 matrix, stored row by row.
+type Transform = [f64; 12];
+
+const IN_PLACE: Transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+
+fn apply(t: &Transform, [x, y, z]: Point) -> Point {
+    [0, 1, 2].map(|i| x * t[i] + y * t[3 + i] + z * t[6 + i] + t[9 + i])
+}
+
+/// The transform that does `inner`, then `outer`.
+fn chain(inner: &Transform, outer: &Transform) -> Transform {
+    let mut both = [0.0; 12];
+    for (row, out) in both.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let from = [0, 1, 2].map(|i| inner[row * 3 + i]);
+        *out = apply(outer, from);
+        if row < 3 {
+            // The first three rows are directions, which don't move.
+            *out = [0, 1, 2].map(|i| out[i] - outer[9 + i]);
+        }
+    }
+    both
+}
+
+/// An object put somewhere: a build item, or a component of another object.
+struct Placed {
+    /// The part file it is in. `None` is the file that names it.
+    file: Option<String>,
+    object: String,
+    at: Transform,
+}
+
+#[derive(Default)]
+struct Object {
+    vertices: Vec<Point>,
+    triangles: usize,
+    parts: Vec<Placed>,
+}
+
+/// One `.model` file of the package.
+#[derive(Default)]
+struct ModelFile {
+    unit: Option<String>,
+    metadata: BTreeMap<String, String>,
+    objects: BTreeMap<String, Object>,
+    items: Vec<Placed>,
+}
+
+pub(super) struct Layout {
+    main: ModelFile,
+    /// The other model files, by name without the leading slash.
+    files: BTreeMap<String, ModelFile>,
+}
+
+impl Layout {
+    pub(super) fn read(package: &[u8]) -> Result<Self, String> {
+        let mut archive = open(package)?;
+        let mut budget = INFLATED_MAX;
+        let mut main = None;
+        let mut files = BTreeMap::new();
+        for index in 0..archive.len() {
+            let name = entry_name(&mut archive, index)?;
+            if name.as_ref() == "_rels/.rels" {
+                main = main_model(&read_entry(&mut archive, index, &mut budget)?)?;
+            } else if is_model(&name) {
+                let xml = read_entry(&mut archive, index, &mut budget)?;
+                files.insert(name.to_string(), model_file(&name, &xml)?);
+            }
+        }
+        let main = main.as_deref().unwrap_or("3D/3dmodel.model");
+        let main = files
+            .remove(main)
+            .ok_or_else(|| broken("it has no model"))?;
+        Ok(Self { main, files })
+    }
+
+    /// The unit the file states. A file that states none is in millimetres.
+    pub(super) fn unit(&self) -> &str {
+        self.main.unit.as_deref().unwrap_or("millimeter")
+    }
+
+    pub(super) fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.main.metadata
+    }
+
+    pub(super) fn object_count(&self) -> usize {
+        self.main.objects.len()
+    }
+
+    pub(super) fn item_count(&self) -> usize {
+        self.main.items.len()
+    }
+
+    /// Vertices and triangles of every mesh in the package, each counted once.
+    pub(super) fn mesh_counts(&self) -> (usize, usize) {
+        std::iter::once(&self.main)
+            .chain(self.files.values())
+            .flat_map(|file| file.objects.values())
+            .fold((0, 0), |(vertices, triangles), object| {
+                (
+                    vertices + object.vertices.len(),
+                    triangles + object.triangles,
+                )
+            })
+    }
+
+    /// The corners of the box around everything on the bed, each part where the
+    /// file puts it, in the file's unit. `None` when nothing is on the bed, or
+    /// when a part can't be found or never ends, since the rest would measure
+    /// too small.
+    pub(super) fn bounds(&self) -> Option<(Point, Point)> {
+        let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut points = 0;
+        for item in &self.main.items {
+            self.add(&self.main, item, &IN_PLACE, 0, &mut points, &mut bounds)?;
+        }
+        bounds.0[0].is_finite().then_some(bounds)
+    }
+
+    fn add(
+        &self,
+        from: &ModelFile,
+        placed: &Placed,
+        outer: &Transform,
+        nesting: usize,
+        points: &mut usize,
+        bounds: &mut (Point, Point),
+    ) -> Option<()> {
+        let file = match &placed.file {
+            Some(name) => self.files.get(name)?,
+            None => from,
+        };
+        let object = file.objects.get(&placed.object)?;
+        *points += 1 + object.vertices.len();
+        if nesting > MAX_NESTING || *points > MAX_PLACED_POINTS {
+            return None;
+        }
+        let at = chain(&placed.at, outer);
+        for vertex in &object.vertices {
+            for (i, value) in apply(&at, *vertex).into_iter().enumerate() {
+                bounds.0[i] = bounds.0[i].min(value);
+                bounds.1[i] = bounds.1[i].max(value);
+            }
+        }
+        for part in &object.parts {
+            self.add(file, part, &at, nesting + 1, points, bounds)?;
+        }
+        Some(())
+    }
+}
+
+/// The main model's name, from the package's relationships.
+fn main_model(rels: &str) -> Result<Option<String>, String> {
+    let mut reader = quick_xml::Reader::from_str(rels);
+    loop {
+        match reader.read_event().map_err(broken)? {
+            Event::Start(tag) | Event::Empty(tag)
+                if tag.local_name().as_ref() == "Relationship" =>
+            {
+                if let Some(target) = attr(&tag, "Target")?.filter(|target| is_model(target)) {
+                    return Ok(Some(target.trim_start_matches('/').to_string()));
+                }
+            }
+            Event::Eof => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+fn model_file(name: &str, xml: &str) -> Result<ModelFile, String> {
+    let fail = |what: &str| broken(format!("{name}: {what}"));
+    let mut file = ModelFile::default();
+    let mut open_object: Option<(String, Object)> = None;
+    let mut depth = 0;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        let event = reader.read_event().map_err(|e| fail(&e.to_string()))?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        match event {
+            Event::Start(tag) if tag.local_name().as_ref() == "metadata" && depth == 2 => {
+                let text = reader
+                    .read_text(tag.name())
+                    .map_err(|e| fail(&e.to_string()))?;
+                // That read took the end tag too.
+                depth -= 1;
+                if let Some(key) = attr(&tag, "name")? {
+                    let text = quick_xml::escape::unescape(&text).map_err(broken)?;
+                    file.metadata.insert(key.into_owned(), text.into_owned());
+                }
+            }
+            Event::Start(tag) if tag.local_name().as_ref() == "object" => {
+                let id = id(&tag)?.ok_or_else(|| fail("an object has no id"))?;
+                open_object = Some((id, Object::default()));
+            }
+            Event::End(tag) if tag.local_name().as_ref() == "object" => {
+                file.objects.extend(open_object.take());
+            }
+            Event::Start(tag) | Event::Empty(tag) => match tag.local_name().as_ref() {
+                "model" => file.unit = attr(&tag, "unit")?.map(|unit| unit.into_owned()),
+                "vertex" => {
+                    if let Some((_, object)) = &mut open_object {
+                        let number = |axis: &str| {
+                            attr(&tag, axis)?
+                                .and_then(|v| v.trim().parse().ok())
+                                .filter(|v: &f64| v.is_finite())
+                                .ok_or_else(|| fail("a point is not a number"))
+                        };
+                        let point = [number("x")?, number("y")?, number("z")?];
+                        object.vertices.push(point);
+                    }
+                }
+                "triangle" => {
+                    if let Some((_, object)) = &mut open_object {
+                        object.triangles += 1;
+                    }
+                }
+                "component" => {
+                    if let Some((_, object)) = &mut open_object {
+                        object.parts.push(placed(&tag)?);
+                    }
+                }
+                "item" => file.items.push(placed(&tag)?),
+                _ => {}
+            },
+            Event::Eof if depth > 0 => return Err(fail("it is cut short")),
+            Event::Eof => return Ok(file),
+            _ => {}
+        }
+    }
+}
+
+fn placed(tag: &BytesStart<'_>) -> Result<Placed, String> {
+    let object = attr(tag, "objectid")?.ok_or_else(|| broken("a part names no object"))?;
+    let at = match attr(tag, "transform")? {
+        Some(numbers) => numbers
+            .split_whitespace()
+            .map(|n| n.parse().ok().filter(|n: &f64| n.is_finite()))
+            .collect::<Option<Vec<f64>>>()
+            .and_then(|numbers| numbers.try_into().ok())
+            .ok_or_else(|| broken("a part's place is not 12 numbers"))?,
+        None => IN_PLACE,
+    };
+    // The path attribute is in the production extension, whatever its prefix.
+    let mut file = None;
+    for attribute in tag.attributes() {
+        let attribute = attribute.map_err(broken)?;
+        if attribute.key.local_name().as_ref() == "path" {
+            file = Some(attribute.value.trim_start_matches('/').to_string());
+        }
+    }
+    Ok(Placed {
+        file,
+        object: object.into_owned(),
+        at,
+    })
+}

@@ -14,6 +14,7 @@
 
 pub mod cad;
 pub mod gen3d;
+mod layout;
 pub mod mesh_worker;
 pub mod paint;
 pub mod painted;

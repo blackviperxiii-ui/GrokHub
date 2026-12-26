@@ -1,5 +1,6 @@
 use std::io::{Cursor, Write};
 
+use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
 use super::threemf::read_3mf_bytes;
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
@@ -79,4 +80,76 @@ fn the_same_model_has_one_size_in_every_unit() {
         sized(r#"unit="micron""#, [609600.0, 304800.0, 152400.0]),
         in_mm
     );
+}
+
+/// Two parts painted and saved in Bambu Studio, on plates next to each other.
+const TWO_PLATES: &[u8] = include_bytes!("../../data/test_painted_3mf/bambu-studio.3mf");
+
+#[test]
+fn a_slicer_project_is_measured_with_every_part_where_it_was_saved() {
+    let bounds = read_3mf_bytes(TWO_PLATES).unwrap().bounds_mm.unwrap();
+    let rounded = |p: [f64; 3]| p.map(|v| (v * 100.0).round() / 100.0);
+    assert_eq!(rounded(bounds.min), [139.18, 110.27, 0.0]);
+    assert_eq!(rounded(bounds.max), [455.37, 142.46, 6.36]);
+    assert_eq!(rounded(bounds.extents), [316.19, 32.18, 6.36]);
+}
+
+#[test]
+fn parts_are_turned_and_moved_in_the_order_the_file_nests_them() {
+    // A 10 x 20 x 30 box, moved 100 along x inside its object, then the object
+    // turned a quarter around z, which takes +x to +y, and moved 5 along x.
+    let objects = format!(
+        r#"{}<object id="2" type="model"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 100 0 0"/></components></object>"#,
+        solid(1, [10.0, 20.0, 30.0])
+    );
+    let items = r#"<item objectid="2" transform="0 1 0 -1 0 0 0 0 1 5 0 0"/>"#;
+    let info = read_3mf_bytes(&package("", &objects, items)).unwrap();
+    let bounds = info.bounds_mm.unwrap();
+    assert_eq!(bounds.min, [-15.0, 100.0, 0.0]);
+    assert_eq!(bounds.max, [5.0, 110.0, 30.0]);
+}
+
+#[test]
+fn a_part_that_is_missing_or_never_ends_gives_no_size() {
+    let bounds = |objects: &str, items: &str| {
+        read_3mf_bytes(&package("", objects, items))
+            .ok()
+            .and_then(|info| info.bounds_mm)
+    };
+    let part = solid(1, [10.0, 10.0, 10.0]);
+    assert!(bounds(&part, r#"<item objectid="1"/>"#).is_some());
+    assert!(bounds(&part, r#"<item objectid="1"/><item objectid="9"/>"#).is_none());
+    let endless = r#"<object id="1" type="model"><components><component objectid="1"/></components></object>"#;
+    assert!(bounds(endless, r#"<item objectid="1"/>"#).is_none());
+}
+
+#[test]
+fn the_split_check_counts_the_space_between_saved_parts() {
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-threemf-split-{}-{}",
+        std::process::id(),
+        crate::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let route = |name: &str, bytes: &[u8]| {
+        let input = dir.join(name);
+        std::fs::write(&input, bytes).unwrap();
+        let job = SplitJob::k2_plus(input, dir.join("out"), dir.join("config"));
+        split_oversized(&job, &mut HostDrivers).unwrap().route
+    };
+    let part = solid(1, [20.0, 20.0, 20.0]);
+    let apart = |x: u32| {
+        format!(r#"<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 {x} 0 0"/>"#)
+    };
+    // No tool is set, so a file that needs a split ends at the last route.
+    assert_eq!(
+        route("close.3mf", &package("", &part, &apart(330))),
+        SplitRoute::AlreadyFits
+    );
+    assert_eq!(
+        route("far.3mf", &package("", &part, &apart(331))),
+        SplitRoute::CleaveCopilot
+    );
+    assert_eq!(route("plates.3mf", TWO_PLATES), SplitRoute::AlreadyFits);
+    let _ = std::fs::remove_dir_all(&dir);
 }

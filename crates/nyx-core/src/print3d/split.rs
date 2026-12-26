@@ -513,7 +513,7 @@ fn is_multi_object_3mf(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
         && read_3mf(path)
-            .map(|info| info.object_count >= 2)
+            .map(|info| info.object_count.max(info.build_item_count) >= 2)
             .unwrap_or(false)
 }
 
