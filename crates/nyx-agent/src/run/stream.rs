@@ -11,8 +11,8 @@ use super::events::{
 };
 use super::prepare::PreparedRequest;
 use super::{
-    LoopEvent, LoopIn, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP, BAD_ARGS_TOOL,
-    BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
+    LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
+    BAD_ARGS_TOOL, BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
 };
 
 /// Times one turn picks itself back up after a busy or dropped model.
@@ -74,6 +74,56 @@ fn resume_wait(attempt: u32, cancel: &CancelToken) -> bool {
 fn rate_wait_note(wait: std::time::Duration) -> String {
     let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
     format!("\n\nGrok is busy right now, trying again in {secs} s.\n\n")
+}
+
+/// Note one rate-limit wait. The thought keeps the wait in seconds; the
+/// retry event is the line the chat shows on this turn or helper.
+fn note_rate_retry(
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    state.retry_attempt = state.retry_attempt.saturating_add(1);
+    state.retry_open = true;
+    on_event(LoopEvent::Retry {
+        helper: input.agent_id.map(str::to_string),
+        attempt: state.retry_attempt,
+        state: RetryPhase::Retrying,
+    });
+}
+
+/// The call answered after a rate-limit wait.
+fn note_rate_recovered(
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if !state.retry_open {
+        return;
+    }
+    state.retry_open = false;
+    on_event(LoopEvent::Retry {
+        helper: input.agent_id.map(str::to_string),
+        attempt: state.retry_attempt,
+        state: RetryPhase::Recovered,
+    });
+}
+
+/// Drop a retry line that will not recover: give-up or stop.
+fn clear_rate_retry(
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) {
+    if !state.retry_open {
+        return;
+    }
+    state.retry_open = false;
+    on_event(LoopEvent::Retry {
+        helper: input.agent_id.map(str::to_string),
+        attempt: state.retry_attempt,
+        state: RetryPhase::Cleared,
+    });
 }
 
 /// Trail span: a Grok request was billed past xAI's long-context price step.
@@ -245,6 +295,10 @@ pub(super) fn stream_and_decode_step(
     // Hermes 4 (and similar) put `<think>` in content; fold those into the
     // Thought panel even when the tags split across chunks or never close.
     let mut think_tags = nyx_core::ThinkTagFold::new();
+    // The stream sink cannot borrow `state`: the call also reads
+    // `state.router_turn_id`. Retry counts move back onto `state` after.
+    let mut retry_attempt = state.retry_attempt;
+    let mut retry_open = state.retry_open;
     let streamed = crate::route::live::stream_routed_for_turn(
         input.client,
         &prepared.req,
@@ -271,7 +325,16 @@ pub(super) fn stream_and_decode_step(
                 }
                 None => on_event(LoopEvent::Thought(text)),
             },
-            StreamEvent::RateWait(wait) => on_event(LoopEvent::Thought(rate_wait_note(wait))),
+            StreamEvent::RateWait(wait) => {
+                retry_attempt = retry_attempt.saturating_add(1);
+                retry_open = true;
+                on_event(LoopEvent::Retry {
+                    helper: input.agent_id.map(str::to_string),
+                    attempt: retry_attempt,
+                    state: RetryPhase::Retrying,
+                });
+                on_event(LoopEvent::Thought(rate_wait_note(wait)));
+            }
             // An online refusal is answered again on this computer's model:
             // what it streamed leaves the chat, and the step keeps only the
             // new answer.
@@ -290,6 +353,8 @@ pub(super) fn stream_and_decode_step(
         state.router_turn_id,
         prepared.hybrid_text.then_some(user_text),
     );
+    state.retry_attempt = retry_attempt;
+    state.retry_open = retry_open;
     emit_think_tag_out(
         think_tags.finish(),
         &mut thoughts,
@@ -326,6 +391,7 @@ pub(super) fn stream_and_decode_step(
     }
     let mut turn = match streamed {
         Ok(turn) => {
+            note_rate_recovered(input, state, &mut *on_event);
             if prepared.req.hosted_search
                 && !state.native_search_failed
                 && shown.trim().is_empty()
@@ -357,6 +423,7 @@ pub(super) fn stream_and_decode_step(
             turn
         }
         Err(ClientError::Cancelled) => {
+            clear_rate_retry(input, state, &mut *on_event);
             return StepOutcome::Stop(StopReason::Cancelled);
         }
         Err(err) if err.is_context_length() => {
@@ -458,13 +525,18 @@ pub(super) fn stream_and_decode_step(
                 ) {
                     history.push(cabin_note(&packet));
                 }
+                if matches!(err, ClientError::RateLimited { .. }) {
+                    note_rate_retry(input, state, &mut *on_event);
+                }
                 on_event(LoopEvent::Thought(resume_thought(state.resumes)));
                 if !resume_wait(state.resumes, input.cancel) {
+                    clear_rate_retry(input, state, &mut *on_event);
                     return StepOutcome::Stop(StopReason::Cancelled);
                 }
                 state.turns = state.turns.saturating_sub(1);
                 return StepOutcome::RetryStep;
             }
+            clear_rate_retry(input, state, &mut *on_event);
             return StepOutcome::Stop(StopReason::Error(final_error(&err)));
         }
     };

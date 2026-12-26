@@ -2562,6 +2562,35 @@ describe("Chat", () => {
 });
 
 describe("applyEvent", () => {
+  it("shows one rate-limit line, then the recovered line, and drops a retry that stops", () => {
+    let retrying = { kind: "retry" as const, attempt: 1, state: "retrying" as const };
+    let again = { kind: "retry" as const, attempt: 2, state: "retrying" as const };
+    const recovered = { kind: "retry" as const, attempt: 2, state: "recovered" as const };
+    let items: Item[] = [{ kind: "user", text: "go" }];
+    items = applyEvent(items, retrying);
+    items = applyEvent(items, again);
+    expect(items.filter((item) => item.kind === "retry")).toEqual([
+      { kind: "retry", state: "retrying", text: "Rate limited, retrying" },
+    ]);
+    items = applyEvent(items, recovered);
+    expect(items.filter((item) => item.kind === "retry")).toEqual([
+      { kind: "retry", state: "recovered", text: "Retried after rate limit" },
+    ]);
+    items = applyEvent(items, { kind: "text", text: "All done." });
+    expect(items.some((item) => item.kind === "assistant" && item.text === "All done.")).toBe(true);
+    let stopped: Item[] = [{ kind: "user", text: "go" }];
+    stopped = applyEvent(stopped, retrying);
+    stopped = applyEvent(stopped, { kind: "retry", attempt: 1, state: "cleared" });
+    expect(stopped.filter((item) => item.kind === "retry")).toEqual([]);
+    const helper = applyEvent([{ kind: "user", text: "go" }], {
+      kind: "retry",
+      helper: "s1",
+      attempt: 1,
+      state: "retrying",
+    });
+    expect(helper.filter((item) => item.kind === "retry")).toEqual([]);
+  });
+
   it("a reply emitted twice in one turn is one bubble, and two turns stay two", () => {
     let once: Item[] = [{ kind: "user", text: "hey" }];
     once = applyEvent(once, { kind: "text", text: "Hey there." });

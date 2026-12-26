@@ -7106,6 +7106,16 @@ button.primary:not(.quick-chip) {
   font-size: var(--font-body);
 }
 
+.retry-line {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: var(--font-body);
+}
+
+.retry-line.recovered {
+  color: var(--muted);
+}
+
 .connector-add {
   display: grid;
   gap: 0.6rem;
@@ -11302,6 +11312,16 @@ fieldset.channel label {
 
 .helper-strip-check {
   color: var(--fg);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-retry {
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-recovered {
+  color: var(--muted);
   font-size: var(--font-caption);
 }
 

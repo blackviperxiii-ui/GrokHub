@@ -149,6 +149,20 @@ describe("HelperStrip", () => {
     expect(api.getQueue).toHaveBeenCalledTimes(2);
   });
 
+  it("shows a rate-limit retry on the helper row, then the recovered line", async () => {
+    api.getQueue.mockResolvedValue(
+      queue([{ ...helper("s1"), retry: "retrying" }]),
+    );
+    render(<HelperStrip conversationId="c1" />);
+    expect(await screen.findByText("Rate limited, retrying")).toBeInTheDocument();
+    api.getQueue.mockResolvedValue(
+      queue([{ ...helper("s1"), retry: "recovered" }]),
+    );
+    await act(async () => changed?.("c1"));
+    expect(await screen.findByText("Retried after rate limit")).toBeInTheDocument();
+    expect(screen.queryByText("Rate limited, retrying")).not.toBeInTheDocument();
+  });
+
   it("does not show another chat's helpers after a switch", async () => {
     api.getQueue.mockImplementation((id) =>
       Promise.resolve(queue(id === "c1" ? [helper("s1")] : [helper("s9")])),

@@ -229,6 +229,16 @@ export function HelperStrip({ conversationId }: { conversationId: string }) {
               <span className="helper-strip-title">{task.title}</span>
               {task.model && <span className="helper-strip-model">{task.model}</span>}
               {task.live && line && <span className="helper-strip-progress">{line}</span>}
+              {task.retry === "retrying" && (
+                <span className="helper-strip-retry" role="status">
+                  Rate limited, retrying
+                </span>
+              )}
+              {task.retry === "recovered" && (
+                <span className="helper-strip-recovered" role="status">
+                  Retried after rate limit
+                </span>
+              )}
               {ended && <span className="helper-strip-end">{ended}</span>}
               {done && result && <span className="helper-strip-result">{result}</span>}
               <span className="helper-strip-timer">{formatHelperTime(seconds)}</span>

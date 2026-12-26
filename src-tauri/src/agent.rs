@@ -345,6 +345,14 @@ pub enum UiEvent {
         id: String,
         prompt: String,
     },
+    /// A rate-limit wait. `helper` is set when a helper hit it. Never saved
+    /// as reply text. `state` is `retrying`, `recovered`, or `cleared`.
+    Retry {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        helper: Option<String>,
+        attempt: u32,
+        state: String,
+    },
 }
 
 /// One finding on a findings card.
@@ -605,6 +613,15 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             }
             UiEvent::McpApp { id, app }
         }
+        AcpEvent::Retry {
+            helper,
+            attempt,
+            state,
+        } => UiEvent::Retry {
+            helper,
+            attempt,
+            state,
+        },
         AcpEvent::Elicit(ask) => UiEvent::Elicit {
             id: ask.tool_call_id,
             server: ask.server_name,

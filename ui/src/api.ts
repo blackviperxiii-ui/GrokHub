@@ -313,6 +313,14 @@ export type ChatEvent =
   | {
       kind: "todos";
       todos: TodoWire[];
+    }
+  /** A rate-limit wait on the lead turn, or on a helper when `helper` is set.
+   * Never saved as reply text. `state` is retrying, recovered, or cleared. */
+  | {
+      kind: "retry";
+      helper?: string;
+      attempt: number;
+      state: "retrying" | "recovered" | "cleared";
     };
 
 /** A quick chip: the chip engine picked it for this moment (`chips.rs`).
@@ -5305,6 +5313,8 @@ export interface QueueTask {
   model?: string;
   /** Only on a helper of a session whose Tasks panel is live. */
   progress?: QueueProgress;
+  /** `retrying` or `recovered` while a rate-limit line belongs on this row. */
+  retry?: string;
 }
 
 /** A to-do as the Code tab's Tasks panel shows it. */

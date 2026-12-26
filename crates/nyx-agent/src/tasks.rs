@@ -158,6 +158,9 @@ struct TaskSlot {
     route: Mutex<Option<crate::route::live::RouteSeen>>,
     /// A subagent's progress, kept only when it started with the watch on.
     progress: Option<Mutex<Progress>>,
+    /// Rate-limit line for this helper: `retrying`, `recovered`, or empty.
+    /// Kept even when the watch is off, so the helper row can still show it.
+    retry: Mutex<String>,
     /// A command's workspace, where a long read of its output is saved
     /// whole. Helpers have none: their results are already capped and saved.
     workspace: Option<PathBuf>,
@@ -451,6 +454,7 @@ impl TaskHub {
             model: String::new(),
             route: Mutex::new(None),
             progress: None,
+            retry: Mutex::new(String::new()),
             workspace: Some(cwd.to_path_buf()),
         });
         self.lock().tasks.insert(id.to_string(), Arc::clone(&slot));
@@ -604,6 +608,7 @@ impl TaskHub {
                     log: VecDeque::new(),
                 })
             }),
+            retry: Mutex::new(String::new()),
             workspace: None,
         });
         self.lock().tasks.insert(id.clone(), slot);
@@ -668,6 +673,19 @@ impl TaskHub {
     /// it started, or its token use so far. Does nothing while the watch is
     /// off, for a helper that started with it off, or for any other event.
     pub(crate) fn note_step(&self, id: &str, ev: &crate::LoopEvent) {
+        if let crate::LoopEvent::Retry { state, .. } = ev {
+            let Ok(slot) = self.task(id) else {
+                return;
+            };
+            let word = match state {
+                crate::RetryPhase::Retrying => "retrying",
+                crate::RetryPhase::Recovered => "recovered",
+                crate::RetryPhase::Cleared => "",
+            };
+            *slot.retry.lock().unwrap_or_else(|err| err.into_inner()) = word.to_string();
+            self.mark();
+            return;
+        }
         if !watching() {
             return;
         }
@@ -708,6 +726,13 @@ impl TaskHub {
         let Ok(slot) = self.task(id) else {
             return;
         };
+        // A helper that ended while still retrying did not recover.
+        {
+            let mut retry = slot.retry.lock().unwrap_or_else(|err| err.into_inner());
+            if retry.as_str() == "retrying" {
+                retry.clear();
+            }
+        }
         let Some(mut progress) = slot.progress() else {
             return;
         };
@@ -716,6 +741,20 @@ impl TaskHub {
         if tokens > 0 {
             progress.tokens = tokens;
         }
+    }
+
+    /// Helper `id`'s rate-limit line, or empty when none is showing.
+    pub fn retry(&self, id: &str) -> String {
+        self.lock()
+            .tasks
+            .get(id)
+            .map(|slot| {
+                slot.retry
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone()
+            })
+            .unwrap_or_default()
     }
 
     /// Helper `id`'s progress. `None` for a command, a monitor, an unknown
@@ -1661,6 +1700,42 @@ mod tests {
     }
 
     #[test]
+    fn helper_retry_is_recorded_for_the_row() {
+        let _watch = WatchScope::set(false);
+        let hub = TaskHub::new("p-retry");
+        hub.register_agent(None, "look", no_kill(), "grok-4")
+            .unwrap();
+        hub.note_step(
+            "s1",
+            &crate::LoopEvent::Retry {
+                helper: Some("s1".into()),
+                attempt: 1,
+                state: crate::RetryPhase::Retrying,
+            },
+        );
+        assert_eq!(hub.retry("s1"), "retrying");
+        hub.note_step(
+            "s1",
+            &crate::LoopEvent::Retry {
+                helper: Some("s1".into()),
+                attempt: 1,
+                state: crate::RetryPhase::Recovered,
+            },
+        );
+        assert_eq!(hub.retry("s1"), "recovered");
+        hub.note_step(
+            "s1",
+            &crate::LoopEvent::Retry {
+                helper: Some("s1".into()),
+                attempt: 2,
+                state: crate::RetryPhase::Retrying,
+            },
+        );
+        hub.note_end("s1", &crate::Usage::default());
+        assert_eq!(hub.retry("s1"), "");
+    }
+
+    #[test]
     fn watch_off_records_no_progress() {
         let _watch = WatchScope::set(false);
         let hub = TaskHub::new("p2");
@@ -2352,10 +2427,7 @@ mod tests {
         assert_dead(fg_pid);
         assert_dead(bg_pid);
         assert_dead(wt_pid);
-        assert!(
-            rows.iter().all(|r| r.status == "cancelled"),
-            "{rows:?}"
-        );
+        assert!(rows.iter().all(|r| r.status == "cancelled"), "{rows:?}");
         forget_session(&session);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);

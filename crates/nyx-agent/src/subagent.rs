@@ -1785,6 +1785,7 @@ fn forwardable(ev: &LoopEvent) -> bool {
             | LoopEvent::Elicit(_)
             | LoopEvent::Task { .. }
             | LoopEvent::Plan(_)
+            | LoopEvent::Retry { .. }
     )
 }
 
@@ -2578,6 +2579,16 @@ fn fork_task(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_retry_is_forwarded_to_the_parent() {
+        assert!(forwardable(&LoopEvent::Retry {
+            helper: Some("s1".into()),
+            attempt: 1,
+            state: crate::RetryPhase::Retrying,
+        }));
+        assert!(!forwardable(&LoopEvent::Thought("busy".into())));
+    }
 
     #[test]
     fn a_child_result_is_fenced_and_a_long_one_is_capped_with_the_rest_spooled() {

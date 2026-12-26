@@ -1,0 +1,1 @@
+- Chat: a rate-limit wait shows "Rate limited, retrying" on the turn or helper row, then "Retried after rate limit" once it recovers.
