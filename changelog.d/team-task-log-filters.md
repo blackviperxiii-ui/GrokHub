@@ -1,0 +1,1 @@
+- Agents: filter the task log by status (All, Running, Failed) or by agent, with a Clear filter button.
