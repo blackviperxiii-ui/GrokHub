@@ -12,6 +12,7 @@
 use std::io::Write;
 
 fn main() {
+    nyx_core::test_support::data_dir::use_real_data_dir();
     let Some(hash) = std::env::args().nth(1) else {
         eprintln!("usage: replay_request <request hash>");
         std::process::exit(2);

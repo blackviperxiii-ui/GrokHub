@@ -967,11 +967,14 @@ mod tests {
     fn detect_uses_cli_found_only_at_fallback_path() {
         let dir = std::env::temp_dir().join(format!("nyx-ts-detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let stub = write_stub(
-            &dir,
-            "tailscale",
-            "#!/bin/sh\nprintf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"box.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"]},\"Peer\":{}}'\n",
-        );
+        let json = r#"{"BackendState":"Running","Self":{"DNSName":"box.tailnet.ts.net.","TailscaleIPs":["100.64.0.9"]},"Peer":{}}"#;
+        let stub = if cfg!(windows) {
+            let batch = format!("@echo off\r\necho {json}\r\n");
+            write_stub(&dir, "tailscale.cmd", &batch)
+        } else {
+            let script = format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n");
+            write_stub(&dir, "tailscale", &script)
+        };
         let status = detect_tailscale_from(Some(std::ffi::OsStr::new("")), &[stub], &[]);
         assert_eq!(status.state, TailscaleLinkState::Running);
         assert!(status.running);

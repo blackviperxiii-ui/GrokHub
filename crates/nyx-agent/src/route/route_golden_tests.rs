@@ -57,6 +57,21 @@ const CASES: &[(&str, &str, [Expected; 3])] = &[
 
 #[test]
 fn golden_routes_cover_the_three_catalog_setups() {
+    check_golden_routes("golden");
+}
+
+/// What an earlier test left behind in this process is not part of a setup.
+#[test]
+fn golden_routes_ignore_a_busy_machine_left_by_another_test() {
+    super::local_sidecar::set_holder(super::local_sidecar::SidecarHolder::Code);
+    super::local_gov::apply(nyx_core::local_governor::Level::Throttle, "test");
+    super::gaming::set_active(true);
+    check_golden_routes("golden-busy");
+}
+
+/// `tag` keeps one test's chats apart from another's: the router remembers
+/// a chat's last model for the whole process.
+fn check_golden_routes(tag: &str) {
     let mut failures = String::new();
     for (index, (name, plan, warm)) in [
         ("plan", true, false),
@@ -66,7 +81,7 @@ fn golden_routes_cover_the_three_catalog_setups() {
     .into_iter()
     .enumerate()
     {
-        let dir = setup(&format!("route-golden-{name}"), plan, false, warm);
+        let dir = setup(&format!("route-{tag}-{name}"), plan, false, warm);
         {
             let _cfg = ConfigGuard::set(&dir);
             let _runtime = warm.then(|| ForceOn::with(Some(Arc::new(Rt))));
@@ -74,7 +89,7 @@ fn golden_routes_cover_the_three_catalog_setups() {
                 let picked = pick(
                     &dir,
                     plan,
-                    &format!("golden-{name}-{kind}"),
+                    &format!("{tag}-{name}-{kind}"),
                     prompt,
                     2_000,
                     false,

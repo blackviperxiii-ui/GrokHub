@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
 
+use nyx_core::test_support::mesh_worker::FakeWorker;
 use serde_json::json;
 
 use crate::gate::{Gate, PermMode};
@@ -50,61 +51,34 @@ fn cube_ascii_stl(size: f64) -> String {
     out
 }
 
-fn write_fake_worker(dir: &std::path::Path) -> PathBuf {
-    let exe = if cfg!(windows) {
-        "mesh-worker.exe"
-    } else {
-        "mesh-worker"
-    };
-    let script = dir.join(exe);
-    let code = r#"#!/usr/bin/env python3
-import json, shutil, sys
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-send({"jsonrpc": "2.0", "method": "ready", "params": {"version": "test"}})
-metrics = {
-    "vertex_count": 8,
-    "face_count": 12,
-    "is_watertight": True,
-    "is_winding_consistent": True,
-    "euler_number": 2,
-    "volume_mm3": 8000.0,
-    "surface_area_mm2": 600.0,
-    "bounds_mm": {"min": [0.0, 0.0, 0.0], "max": [20.0, 20.0, 20.0], "extents": [20.0, 20.0, 20.0]},
-    "fits_build_volume": True,
-    "overhang_face_count": 0,
-    "overhang_area_ratio": 0.0,
-    "needs_supports": False,
+/// The other end of [`fake_worker`].
+#[test]
+fn fake_mesh_worker_child() {
+    nyx_core::test_support::mesh_worker::serve_if_child();
 }
-for line in sys.stdin:
-    msg = json.loads(line)
-    mid = msg["id"]
-    m = msg["method"]
-    p = msg.get("params", {})
-    if m == "shutdown":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
-        break
-    if m == "repair":
-        shutil.copyfile(p["input_path"], p["output_path"])
-        out = dict(metrics)
-        out["output_path"] = p["output_path"]
-        out["repaired"] = True
-        send({"jsonrpc": "2.0", "id": mid, "result": out})
-    elif m == "inspect":
-        send({"jsonrpc": "2.0", "id": mid, "result": metrics})
-    elif m == "cad_capabilities":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"available": False, "version": None, "license": "Apache-2.0"}})
-    else:
-        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": m}})
-"#;
-    fs::write(&script, code).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    script
+
+/// Every mesh is a sound 20 mm cube to this thread's mesh worker.
+fn fake_worker() -> super::ForceWorker {
+    let worker = FakeWorker {
+        watertight: true,
+        volume_mm3: 8000.0,
+        extents_mm: [20.0; 3],
+    };
+    super::ForceWorker::set(worker.launch("tools::cad::tests::fake_mesh_worker_child"))
+}
+
+/// An installed worker is found with no Python and no setting.
+#[test]
+fn the_installed_mesh_worker_is_the_one_that_runs() {
+    let cfg = temp_dir("installed-worker");
+    let bin = cfg.join("bin").join("mesh-worker");
+    fs::create_dir_all(&bin).unwrap();
+    assert!(super::find_worker_launch(&cfg, &cfg).is_none());
+    let exe = bin.join(format!("mesh-worker{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&exe, b"").unwrap();
+    let launch = super::find_worker_launch(&cfg, &cfg).unwrap();
+    assert_eq!((launch.program, launch.args), (exe, Vec::new()));
+    let _ = fs::remove_dir_all(cfg);
 }
 
 fn spawn_fake_comfyui(stl_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
@@ -213,10 +187,9 @@ fn readonly_gate_allows_cad_status_and_blocks_mutating_cad_tools() {
 fn cad_tools_run_repair_export_and_gen3d_license_guard() {
     let dir = temp_dir("run");
     let cfg = dir.join("cfg");
-    fs::create_dir_all(cfg.join("bin/mesh-worker")).unwrap();
+    fs::create_dir_all(&cfg).unwrap();
     let _cfg = crate::perm::ConfigGuard::set(&cfg);
-    let fake_worker = write_fake_worker(&cfg.join("bin/mesh-worker"));
-    let _ = fake_worker; // installed at `{cfg}/bin/mesh-worker/mesh-worker`
+    let _worker = fake_worker();
 
     let raw_stl = dir.join("part.stl");
     fs::write(&raw_stl, cube_ascii_stl(20.0)).unwrap();
@@ -309,10 +282,9 @@ fn cad_compile_runs_openscad_and_loopback_vlm_critique() {
 
     let dir = temp_dir("compile-vlm");
     let cfg = dir.join("cfg");
-    fs::create_dir_all(cfg.join("bin/mesh-worker")).unwrap();
     fs::create_dir_all(cfg.join("bin/openscad")).unwrap();
     let _cfg = crate::perm::ConfigGuard::set(&cfg);
-    write_fake_worker(&cfg.join("bin/mesh-worker"));
+    let _worker = fake_worker();
 
     // Fake OpenSCAD CLI emitting a 20 mm cube STL and reporting success.
     let fake_scad = cfg.join("bin/openscad/openscad");

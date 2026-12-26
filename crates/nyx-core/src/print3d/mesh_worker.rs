@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::matter_sidecar::{extract_archive, is_sealed, seal_install, Fetch};
 use crate::model_download::sha256_hex;
 use crate::proc_util::{command, isolate_process_tree, TreeGuard};
-use crate::runtime_download::{platform_key, PlatformAsset};
+use crate::runtime_download::{find_on_path, platform_key, PlatformAsset};
 use crate::ssrf::runtime_download_url_ok;
 
 const MANIFEST_JSON: &str = include_str!("../../data/mesh_worker_sidecar.json");
@@ -145,6 +145,20 @@ pub fn download_and_seal(
     }
     Ok(entry)
 }
+
+/// Python on `PATH`, for running the worker from a source checkout. An
+/// installed app never uses it. Windows' "get Python from the Store" stand-ins
+/// are empty files and don't count.
+pub fn dev_python() -> Option<PathBuf> {
+    ["python3", "python"].into_iter().find_map(|name| {
+        find_on_path(&format!("{name}{}", std::env::consts::EXE_SUFFIX))
+            .filter(|path| path.metadata().is_ok_and(|meta| meta.len() > 0))
+    })
+}
+
+/// Why nothing can check, repair or split a mesh when no worker is found.
+pub const MISSING: &str =
+    "the mesh repair tool is not installed, and this version of Nyx Agent can't download it yet";
 
 /// How to spawn the mesh-worker process.
 #[derive(Debug, Clone)]

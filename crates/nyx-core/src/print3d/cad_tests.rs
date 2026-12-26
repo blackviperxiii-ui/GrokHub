@@ -5,19 +5,20 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use crate::matter_sidecar::installer_forbids;
+use crate::test_support::mesh_worker::FakeWorker;
 use crate::tool_engine;
 
 use super::cad::{
-    build_openscad_args, compile_openscad, export_repaired_3mf, parse_bracket_spec,
-    render_bracket_build123d, render_bracket_scad, run_cad_loop, run_mandatory_repair,
-    validate_openscad_builds, CadBackend, CadLoopConfig, CadLoopDrivers, CadLoopError,
-    CritiqueVerdict, OpenScadError, OpenScadRequest, RepairGateError, RepairedMesh, OPENSCAD,
+    build_openscad_args, export_repaired_3mf, parse_bracket_spec, render_bracket_build123d,
+    render_bracket_scad, run_cad_loop, run_mandatory_repair, validate_openscad_builds, CadBackend,
+    CadLoopConfig, CadLoopDrivers, CadLoopError, CritiqueVerdict, OpenScadError, OpenScadRequest,
+    RepairGateError, RepairedMesh, OPENSCAD,
 };
 use super::gen3d::{
     build_comfy_workflow, generate_and_repair, probe_comfyui, select_model,
@@ -74,78 +75,23 @@ fn cube_ascii_stl(size: f64) -> String {
     out
 }
 
-fn fake_worker_script(dir: &Path, watertight: bool, volume: f64, extents: [f64; 3]) -> PathBuf {
-    let script = dir.join(format!(
-        "fake_worker_{}_{}_{}.py",
-        watertight, volume as i64, extents[0] as i64
-    ));
-    let wt = if watertight { "True" } else { "False" };
-    let fits = if extents[0] <= K2_PLUS_BUILD_MM[0]
-        && extents[1] <= K2_PLUS_BUILD_MM[1]
-        && extents[2] <= K2_PLUS_BUILD_MM[2]
-    {
-        "True"
-    } else {
-        "False"
+fn fake_worker(watertight: bool, volume_mm3: f64, extents_mm: [f64; 3]) -> WorkerLaunch {
+    let worker = FakeWorker {
+        watertight,
+        volume_mm3,
+        extents_mm,
     };
-    let code = format!(
-        r#"
-import json, shutil, sys
-def send(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
-send({{"jsonrpc": "2.0", "method": "ready", "params": {{"version": "test"}}}})
-metrics = {{
-    "vertex_count": 8,
-    "face_count": 12,
-    "is_watertight": {wt},
-    "is_winding_consistent": True,
-    "euler_number": 2,
-    "volume_mm3": {volume},
-    "surface_area_mm2": 600.0,
-    "bounds_mm": {{"min": [0.0, 0.0, 0.0], "max": [{ex}, {ey}, {ez}], "extents": [{ex}, {ey}, {ez}]}},
-    "fits_build_volume": {fits},
-    "overhang_face_count": 0,
-    "overhang_area_ratio": 0.0,
-    "needs_supports": False,
-}}
-for line in sys.stdin:
-    msg = json.loads(line)
-    mid = msg["id"]
-    method = msg["method"]
-    p = msg.get("params", {{}})
-    if method == "shutdown":
-        send({{"jsonrpc": "2.0", "id": mid, "result": {{"ok": True}}}})
-        break
-    if method == "repair":
-        shutil.copyfile(p["input_path"], p["output_path"])
-        out = dict(metrics)
-        out["output_path"] = p["output_path"]
-        out["repaired"] = True
-        send({{"jsonrpc": "2.0", "id": mid, "result": out}})
-    elif method == "inspect":
-        send({{"jsonrpc": "2.0", "id": mid, "result": metrics}})
-    elif method == "cad_capabilities":
-        send({{"jsonrpc": "2.0", "id": mid, "result": {{"available": False, "version": None, "license": "Apache-2.0"}}}})
-    else:
-        send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32601, "message": method}}}})
-"#,
-        ex = extents[0],
-        ey = extents[1],
-        ez = extents[2],
-    );
-    fs::write(&script, code).unwrap();
-    script
+    worker.launch("print3d::cad_tests::fake_mesh_worker_child")
 }
 
-fn spawn_fake_worker(script: &Path) -> MeshWorkerClient {
-    let launch = WorkerLaunch {
-        program: PathBuf::from("python3"),
-        args: vec![script.display().to_string()],
-        env: Vec::new(),
-        dir: None,
-    };
-    MeshWorkerClient::spawn(&launch, Duration::from_secs(5)).unwrap()
+/// The other end of [`fake_worker`].
+#[test]
+fn fake_mesh_worker_child() {
+    crate::test_support::mesh_worker::serve_if_child();
+}
+
+fn spawn_fake_worker(launch: &WorkerLaunch) -> MeshWorkerClient {
+    MeshWorkerClient::spawn(launch, Duration::from_secs(20)).unwrap()
 }
 
 #[test]
@@ -206,7 +152,9 @@ fn openscad_args_enforce_manifold_and_validate_defines() {
 #[cfg(unix)]
 #[test]
 fn openscad_compile_runs_fake_cli_and_supports_cancellation() {
+    use super::cad::compile_openscad;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
     let dir = temp_dir("fake-scad");
     let scad = dir.join("part.scad");
     let stl = dir.join("part.stl");
@@ -265,8 +213,8 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
     fs::write(&raw, cube_ascii_stl(20.0)).unwrap();
 
     // 1. Valid watertight mesh within K2 Plus volume -> passes + exports 3MF + passes slice gate check
-    let ok_worker_py = fake_worker_script(&dir, true, 8000.0, [20.0, 20.0, 20.0]);
-    let mut ok_worker = spawn_fake_worker(&ok_worker_py);
+    let ok_worker_launch = fake_worker(true, 8000.0, [20.0, 20.0, 20.0]);
+    let mut ok_worker = spawn_fake_worker(&ok_worker_launch);
     let repaired_path = dir.join("repaired.stl");
     let token = run_mandatory_repair(
         &mut ok_worker,
@@ -313,8 +261,8 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
     ));
 
     // 2. Non-watertight mesh -> rejected.
-    let leaky_py = fake_worker_script(&dir, false, 8000.0, [20.0, 20.0, 20.0]);
-    let mut leaky = spawn_fake_worker(&leaky_py);
+    let leaky_launch = fake_worker(false, 8000.0, [20.0, 20.0, 20.0]);
+    let mut leaky = spawn_fake_worker(&leaky_launch);
     let err = run_mandatory_repair(
         &mut leaky,
         &raw,
@@ -327,8 +275,8 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
     assert!(matches!(err, Err(RepairGateError::NotWatertight { .. })));
 
     // 3. Oversized mesh (> 350 mm K2 Plus) -> rejected.
-    let big_py = fake_worker_script(&dir, true, 50_000_000.0, [400.0, 100.0, 100.0]);
-    let mut big = spawn_fake_worker(&big_py);
+    let big_launch = fake_worker(true, 50_000_000.0, [400.0, 100.0, 100.0]);
+    let mut big = spawn_fake_worker(&big_launch);
     let err = run_mandatory_repair(
         &mut big,
         &raw,
@@ -344,8 +292,8 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
     ));
 
     // 4. Zero-volume mesh -> rejected.
-    let zero_py = fake_worker_script(&dir, true, 0.0, [20.0, 20.0, 20.0]);
-    let mut zero = spawn_fake_worker(&zero_py);
+    let zero_launch = fake_worker(true, 0.0, [20.0, 20.0, 20.0]);
+    let mut zero = spawn_fake_worker(&zero_launch);
     let err = run_mandatory_repair(
         &mut zero,
         &raw,
@@ -388,8 +336,8 @@ struct ScriptedDrivers {
     dir: PathBuf,
     compile_calls: usize,
     repair_calls: usize,
-    worker_ok: PathBuf,
-    worker_bad: PathBuf,
+    worker_ok: WorkerLaunch,
+    worker_bad: WorkerLaunch,
     critique_calls: Arc<AtomicUsize>,
     always_fail_repair: bool,
 }
@@ -436,12 +384,12 @@ impl CadLoopDrivers for ScriptedDrivers {
     ) -> Result<RepairedMesh, RepairGateError> {
         self.repair_calls += 1;
         let use_bad = self.always_fail_repair || self.repair_calls == 1;
-        let script = if use_bad {
+        let launch = if use_bad {
             &self.worker_bad
         } else {
             &self.worker_ok
         };
-        let mut client = spawn_fake_worker(script);
+        let mut client = spawn_fake_worker(launch);
         let res = run_mandatory_repair(
             &mut client,
             raw_stl,
@@ -492,8 +440,8 @@ impl CadLoopDrivers for ScriptedDrivers {
 #[test]
 fn closed_loop_recovers_from_compile_repair_and_vlm_critique() {
     let dir = temp_dir("loop");
-    let worker_ok = fake_worker_script(&dir, true, 8000.0, [20.0, 20.0, 20.0]);
-    let worker_bad = fake_worker_script(&dir, false, 8000.0, [20.0, 20.0, 20.0]);
+    let worker_ok = fake_worker(true, 8000.0, [20.0, 20.0, 20.0]);
+    let worker_bad = fake_worker(false, 8000.0, [20.0, 20.0, 20.0]);
     let mut drivers = ScriptedDrivers {
         dir: dir.clone(),
         compile_calls: 0,
@@ -671,8 +619,8 @@ fn gen3d_loopback_comfyui_runs_mandatory_repair_and_exports_3mf() {
     assert!(status.reachable);
     assert!(status.rocm_detected);
 
-    let worker_py = fake_worker_script(&dir, true, 27_000.0, [30.0, 30.0, 30.0]);
-    let mut worker = spawn_fake_worker(&worker_py);
+    let worker_launch = fake_worker(true, 27_000.0, [30.0, 30.0, 30.0]);
+    let mut worker = spawn_fake_worker(&worker_launch);
     let out_3mf = dir.join("gen3d.3mf");
     let outcome = generate_and_repair(
         &base,

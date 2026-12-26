@@ -1518,8 +1518,15 @@ mod tests {
     fn bin_on_path_keeps_windows_drive_letters_and_pathext() {
         let root = std::env::temp_dir().join(format!("grokhub-winpath-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let drive_c = root.join("C:").join("Program Files").join("nodejs");
-        let drive_d = root.join("D:").join("tools");
+        // Windows allows no `C:` folder inside another, and the temp folder
+        // brings a real drive letter there.
+        let (c, d) = if cfg!(windows) {
+            ("c", "d")
+        } else {
+            ("C:", "D:")
+        };
+        let drive_c = root.join(c).join("Program Files").join("nodejs");
+        let drive_d = root.join(d).join("tools");
         std::fs::create_dir_all(&drive_c).unwrap();
         std::fs::create_dir_all(&drive_d).unwrap();
         std::fs::write(drive_c.join("npx.cmd"), b"").unwrap();

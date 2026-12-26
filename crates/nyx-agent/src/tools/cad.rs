@@ -32,7 +32,6 @@ use nyx_core::print3d::{
     OPENSCAD_VERSION,
 };
 use nyx_core::proc_util;
-use nyx_core::runtime_download::find_on_path;
 use serde_json::{json, Value};
 
 use super::{reach, str_field, ToolCtx, ToolOutput};
@@ -115,7 +114,36 @@ fn defines_from(args: &Value) -> BTreeMap<String, String> {
     out
 }
 
+/// Tests only: every CAD call on this thread uses `launch`, until dropped.
+#[cfg(test)]
+struct ForceWorker;
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_WORKER: std::cell::RefCell<Option<WorkerLaunch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl ForceWorker {
+    fn set(launch: WorkerLaunch) -> Self {
+        FORCED_WORKER.with(|slot| *slot.borrow_mut() = Some(launch));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceWorker {
+    fn drop(&mut self) {
+        FORCED_WORKER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunch> {
+    #[cfg(test)]
+    if let Some(launch) = FORCED_WORKER.with(|slot| slot.borrow().clone()) {
+        return Some(launch);
+    }
     if let Ok(raw) = std::env::var(MESH_WORKER_ENV) {
         let trimmed = raw.trim();
         let p = PathBuf::from(trimmed);
@@ -135,7 +163,7 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
     }
     let dev_dir = workspace.join("sidecars/mesh-worker");
     if dev_dir.is_dir() {
-        let python = find_on_path("python3").or_else(|| find_on_path("python"))?;
+        let python = print3d::mesh_worker::dev_python()?;
         return Some(WorkerLaunch::python_dev(&python, workspace));
     }
     None
@@ -143,9 +171,10 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
 
 fn spawn_worker(config_dir: &Path, workspace: &Path) -> Result<MeshWorkerClient, ToolOutput> {
     let launch = find_worker_launch(config_dir, workspace).ok_or_else(|| {
-        ToolOutput::err(
-            "nyx-mesh-worker sidecar not found (install into bin/mesh-worker or set MESH_WORKER_BIN)",
-        )
+        ToolOutput::err(format!(
+            "Nothing was made: {}. Every model has to pass its checks before it is saved as 3MF. {MESH_WORKER_ENV} can name a copy of the tool.",
+            print3d::mesh_worker::MISSING
+        ))
     })?;
     MeshWorkerClient::spawn(&launch, WORKER_READY_TIMEOUT)
         .map_err(|e| ToolOutput::err(format!("failed to start mesh-worker: {e}")))

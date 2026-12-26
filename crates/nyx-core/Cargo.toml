@@ -10,6 +10,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Tests get a temp data folder instead of the app's own (test_support/data_dir.rs).
+# Only for other crates' `[dev-dependencies]`.
+test-support = []
+
 [dependencies]
 nyx-proto = { path = "../nyx-proto" }
 serde.workspace = true

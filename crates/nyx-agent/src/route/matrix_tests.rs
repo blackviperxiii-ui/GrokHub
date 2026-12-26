@@ -95,7 +95,17 @@ const GROK: &[&str] = &[
     "grok-code-fast-1",
 ];
 
+/// The state of the whole process that a route reads: who holds the on-device
+/// model, the governor's level and whether a game runs. Any of them left over
+/// from an earlier test sends light chat online.
+fn a_quiet_machine() {
+    super::local_sidecar::clear_holder();
+    super::local_gov::reset_for_test();
+    super::gaming::set_active(false);
+}
+
 pub(super) fn setup(label: &str, grok: bool, claude: bool, with_local: bool) -> std::path::PathBuf {
+    a_quiet_machine();
     let dir = test_dir(label);
     providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
     let mut reg = Registry::default();

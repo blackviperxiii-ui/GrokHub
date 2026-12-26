@@ -270,15 +270,22 @@ fn strip_config_dir_prefix(input: &str, config_dir: &Path) -> String {
     }
     let mut candidates = vec![raw.to_string()];
     let fwd = raw.replace('\\', "/");
-    if fwd != raw {
-        candidates.push(fwd);
-    }
     let mut s = input.to_string();
+    if fwd != raw {
+        // A tool call keeps its arguments as JSON text, which writes each
+        // backslash of a Windows path twice.
+        let escaped = raw.replace('\\', r"\\");
+        s = s.replace(&format!(r"{escaped}\\"), "");
+        candidates.extend([escaped, fwd]);
+    }
+    // A backslash is a separator only after a Windows path written plainly.
+    // Anywhere else it starts a JSON escape, such as the `\"` that ends a
+    // quoted path, and taking it would break the arguments.
+    if raw.contains('\\') {
+        s = s.replace(&format!("{raw}\\"), "");
+    }
     for base in candidates {
-        let slash = format!("{base}/");
-        let backslash = format!("{base}\\");
-        s = s.replace(&slash, "");
-        s = s.replace(&backslash, "");
+        s = s.replace(&format!("{base}/"), "");
         if base.len() > 4 {
             s = strip_standalone_prefix(&s, &base);
         }
@@ -307,9 +314,11 @@ fn strip_standalone_prefix(input: &str, needle: &str) -> String {
 
 /// Remove machine-local paths, secrets, and mesh tokens from text leaving this device.
 pub fn sanitize_sync_text(input: &str, config_dir: &Path) -> String {
-    let normalized = normalize_attach_send_paths(input);
-    let stripped = strip_config_dir_prefix(&normalized, config_dir);
-    let shared = crate::redact::redact_for_share(&stripped);
+    // The folder first: a ". " in it (a Windows user called "A. User") would
+    // end the send line's path early.
+    let stripped = strip_config_dir_prefix(input, config_dir);
+    let normalized = normalize_attach_send_paths(&stripped);
+    let shared = crate::redact::redact_for_share(&normalized);
     redact_mesh_tokens(&shared)
 }
 
@@ -1795,9 +1804,39 @@ mod tests {
         assert!(!wire.contains(&mesh_tok));
 
         let local_b = localize_sync_text(&wire, b);
-        assert!(local_b.contains("/tmp/device-b/sessions/shell-1/attach/notes.md."));
+        // B's own separators, so its agent can open the file.
+        let on_b = attach_file_path(b, "shell-1", "notes.md");
+        assert!(
+            local_b.contains(&format!("{}.", on_b.display())),
+            "{local_b}"
+        );
         let re_wire = sanitize_sync_text(&local_b, b);
         assert_eq!(re_wire, wire);
+    }
+
+    #[test]
+    fn a_windows_data_folder_never_reaches_the_other_device() {
+        let cfg = Path::new(r"C:\Users\A. User\AppData\Roaming\NyxAgent");
+        let line = |path: &str| format!("File n.md is on this computer at {path}. Read it.");
+        assert_eq!(
+            sanitize_sync_text(
+                &line(r"C:\Users\A. User\AppData\Roaming\NyxAgent\sessions\shell-1\attach\n.md"),
+                cfg
+            ),
+            line("sessions/shell-1/attach/n.md")
+        );
+        // A tool call's arguments are JSON inside a string.
+        let arguments = json!({"path": format!(r"{}\notes\a.txt", cfg.display())}).to_string();
+        let wire = sanitize_sync_text(&arguments, cfg);
+        assert_eq!(wire, r#"{"path":"notes\\a.txt"}"#);
+        let bare = json!({"dir": cfg}).to_string();
+        assert_eq!(sanitize_sync_text(&bare, cfg), r#"{"dir":""}"#);
+        // The folder in quotes: what is left is still JSON.
+        for cfg in [cfg, Path::new("/home/user/.config/NyxAgent")] {
+            let command = |dir: &str| json!({"command": format!("ls \"{dir}\"\nls")}).to_string();
+            let wire = sanitize_sync_text(&command(&cfg.display().to_string()), cfg);
+            assert_eq!(wire, command(""));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::split::{
     FALLBACK_ORDER, K2_PLUS_BUILD_MM,
 };
 use super::WorkerLaunch;
+use crate::test_support::mesh_worker::{python_with_mesh_packages, FakeWorker};
 
 struct Scratch(PathBuf);
 
@@ -221,25 +222,53 @@ fn host_designer_parts_are_used_when_each_file_fits() {
     assert!(got.parts.iter().all(|p| p.fits));
 }
 
+/// The other end of the stand-in worker below.
+#[test]
+fn fake_mesh_worker_child() {
+    crate::test_support::mesh_worker::serve_if_child();
+}
+
+#[test]
+fn host_manifold_takes_the_parts_a_mesh_worker_made() {
+    let tmp = Scratch::new("host-fake-worker");
+    let mut job = oversized_job(&tmp);
+    let worker = FakeWorker {
+        watertight: true,
+        volume_mm3: 640_000.0,
+        extents_mm: [400.0, 40.0, 40.0],
+    };
+    job.mesh_launch = Some(worker.launch("print3d::split_tests::fake_mesh_worker_child"));
+    let got = split_oversized(&job, &mut HostDrivers).unwrap();
+    assert_eq!(got.route, SplitRoute::ManifoldPlane);
+    assert_eq!((got.parts.len(), got.connectors), (2, 2));
+    assert!(got
+        .parts
+        .iter()
+        .all(|part| part.fits && part.path.is_file()));
+    assert_eq!(got.not_split(), None);
+}
+
+#[test]
+fn a_split_with_no_tool_installed_says_why() {
+    let tmp = Scratch::new("no-tools");
+    let got = split_oversized(&oversized_job(&tmp), &mut HostDrivers).unwrap();
+    assert_eq!(
+        got.not_split().unwrap(),
+        "Nothing was split: no designer pre-split files that each fit; OrcaSlicer is not installed; the mesh repair tool is not installed, and this version of Nyx Agent can't download it yet; Blender is not installed."
+    );
+}
+
+/// The real worker on a real mesh. It needs Python with the worker's own
+/// packages, so without them the run says so and stops.
 #[test]
 fn host_manifold_splits_oversized_bar_with_connectors() {
+    let Some(py) = python_with_mesh_packages() else {
+        eprintln!("skipped: no Python with trimesh, manifold3d and numpy on PATH");
+        return;
+    };
     let tmp = Scratch::new("host-manifold");
-    let input = tmp.0.join("bar.stl");
-    let py = PathBuf::from("python3");
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let bar_py = tmp.0.join("make_bar.py");
-    fs::write(
-        &bar_py,
-        "import trimesh,sys\ntrimesh.creation.box(extents=[400.0,40.0,40.0]).export(sys.argv[1])\n",
-    )
-    .unwrap();
-    let status = std::process::Command::new(&py)
-        .args([bar_py.to_str().unwrap(), input.to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success(), "python3 must write the oversized fixture");
-
-    let mut job = SplitJob::k2_plus(input, tmp.0.join("out"), tmp.0.join("config"));
+    let mut job = oversized_job(&tmp);
     job.mesh_launch = Some(WorkerLaunch::python_dev(&py, &repo));
     let got = split_oversized(&job, &mut HostDrivers).unwrap();
     assert_eq!(got.route, SplitRoute::ManifoldPlane);

@@ -962,11 +962,14 @@ fn chats_and_attachments_never_leak_secrets_tokens_scratch_or_local_paths() {
     let mut link = Direct::to(&a, now);
     cur.sync_over(&b, &a, &mut link, PAGE_BYTES).unwrap();
     let wire = serde_json::to_string(&link.pulled).unwrap();
+    // As the wire would write it: a Windows path has its backslashes doubled.
+    let as_json = |path: &str| serde_json::to_string(path).unwrap().replace('"', "");
+    let wire_cfg = as_json(&local_cfg);
     for needle in [
         SECRET,
         mesh_tok.as_str(),
         "/home/user/private-repo",
-        local_cfg.as_str(),
+        wire_cfg.as_str(),
         "shell-scratch-local",
         "never sync scratch chat",
         "leaked.txt",
@@ -985,10 +988,8 @@ fn chats_and_attachments_never_leak_secrets_tokens_scratch_or_local_paths() {
 
     // Attachment send-line path on B is localized to B's config dir and re-sanitizes cleanly.
     let b_texts = b.read_chat_texts("shell-sec");
-    assert!(b_texts[0].contains(&format!(
-        "{}/sessions/shell-sec/attach/safe.txt.",
-        b.dir.display()
-    )));
+    let on_b = mesh_chat::attach_file_path(&b.dir, "shell-sec", "safe.txt");
+    assert!(b_texts[0].contains(&format!("{}.", on_b.display())));
     // First pull from A -> B has no cursor yet, so B sends canonical state; A applies zero changes
     // and B's config path never crosses the wire.
     let mut rev_link = Direct::to(&b, now + 10);
@@ -996,7 +997,7 @@ fn chats_and_attachments_never_leak_secrets_tokens_scratch_or_local_paths() {
     assert_eq!(rev_run.applied.chats_applied, 0);
     assert_eq!(rev_run.applied.attachments_applied, 0);
     let rev_wire = serde_json::to_string(&rev_link.pulled).unwrap();
-    assert!(!rev_wire.contains(&b.dir.to_string_lossy().to_string()));
+    assert!(!rev_wire.contains(&as_json(&b.dir.to_string_lossy())));
     assert!(!rev_wire.contains(SECRET));
     // Once both directions have cursors, a quiet sync moves zero chats or attachments.
     let mut quiet = Direct::to(&b, now + 20);
