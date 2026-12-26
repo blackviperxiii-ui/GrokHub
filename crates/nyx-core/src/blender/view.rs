@@ -44,7 +44,7 @@ pub struct Shot {
     pub bytes_base64: String,
 }
 
-/// `ui/src/features/print-lab/headlessPreviews.ts` reads this.
+/// `ui/src/features/print-lab/previewShots.ts` reads this.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Shots {
     pub shots: Vec<Shot>,
