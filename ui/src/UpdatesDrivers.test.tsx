@@ -1,12 +1,18 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { UpdateOffer, UpdatesPage } from "./api";
+import type { ShellUpdatePhase, UpdateOffer, UpdatesPage } from "./api";
+import { RESTART } from "./features/shell-update/phase";
 
 const api = vi.hoisted(() => ({
   getUpdatesPage: vi.fn<() => Promise<UpdatesPage>>(),
   runUpdateOffer: vi.fn<(offer: UpdateOffer) => Promise<string>>(),
   installShellUpdate: vi.fn<() => Promise<void>>(),
+  restartShellUpdate: vi.fn<() => Promise<void>>(),
+  getShellUpdatePhase: vi.fn<() => Promise<ShellUpdatePhase>>(),
+  onShellUpdateProgress: vi.fn<(handler: (phase: ShellUpdatePhase) => void) => Promise<() => void>>(),
+  progress: null as ((phase: ShellUpdatePhase) => void) | null,
+  stopProgress: vi.fn(),
 }));
 
 vi.mock("./api", () => api);
@@ -37,9 +43,16 @@ const PAGE: UpdatesPage = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  api.progress = null;
   api.getUpdatesPage.mockResolvedValue(PAGE);
   api.runUpdateOffer.mockResolvedValue("System updated. A restart may be needed for some of it.");
   api.installShellUpdate.mockResolvedValue();
+  api.restartShellUpdate.mockResolvedValue();
+  api.getShellUpdatePhase.mockResolvedValue({ kind: "idle" });
+  api.onShellUpdateProgress.mockImplementation(async (handler) => {
+    api.progress = handler;
+    return api.stopProgress;
+  });
 });
 
 describe("Updates & Drivers", () => {
@@ -187,5 +200,98 @@ describe("Updates & Drivers", () => {
     });
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
+  });
+
+  it("shows Downloading on the Nyx Agent card while the shell update downloads", async () => {
+    api.getShellUpdatePhase.mockResolvedValue({
+      kind: "downloading",
+      version: "3.6.0",
+      pct: 42,
+    });
+    render(<UpdatesDrivers />);
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
+    const button = within(own).getByRole("button", { name: "Downloading…" });
+    expect(button).toBeDisabled();
+    expect(within(own).queryByRole("button", { name: "Update" })).toBeNull();
+  });
+
+  it("offers Restart to update when the shell update is ready, and restarts on tap", async () => {
+    api.getShellUpdatePhase.mockResolvedValue({ kind: "ready", version: "3.6.0" });
+    render(<UpdatesDrivers />);
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
+    await userEvent.click(within(own).getByRole("button", { name: RESTART }));
+    expect(api.restartShellUpdate).toHaveBeenCalledTimes(1);
+    expect(api.installShellUpdate).not.toHaveBeenCalled();
+  });
+
+  it("offers Retry download and the failure note when the shell update fails", async () => {
+    api.getShellUpdatePhase.mockResolvedValue({
+      kind: "failed",
+      note: "Signature check failed",
+    });
+    render(<UpdatesDrivers />);
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
+    expect(within(own).getByText("Signature check failed")).toBeInTheDocument();
+    await userEvent.click(within(own).getByRole("button", { name: "Retry download" }));
+    expect(api.installShellUpdate).toHaveBeenCalledTimes(1);
+    expect(api.restartShellUpdate).not.toHaveBeenCalled();
+  });
+
+  it("follows live progress from downloading to ready", async () => {
+    render(<UpdatesDrivers />);
+    const own = await screen.findByRole("generic", { name: "Nyx Agent" });
+    expect(within(own).getByRole("button", { name: "Update" })).toBeInTheDocument();
+    act(() => api.progress?.({ kind: "downloading", version: "3.6.0", pct: 10 }));
+    expect(within(own).getByRole("button", { name: "Downloading…" })).toBeDisabled();
+    act(() => api.progress?.({ kind: "ready", version: "3.6.0" }));
+    expect(within(own).getByRole("button", { name: RESTART })).toBeEnabled();
+  });
+
+  it("stops listening for shell update progress on unmount", async () => {
+    const view = render(<UpdatesDrivers />);
+    await screen.findByText("3 waiting");
+    expect(api.getShellUpdatePhase).toHaveBeenCalledTimes(1);
+    expect(api.onShellUpdateProgress).toHaveBeenCalledTimes(1);
+    view.unmount();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(api.stopProgress).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a long group expand and collapse instead of a static and-N-more line", async () => {
+    const items = Array.from({ length: 8 }, (_, i) => ({
+      name: `pkg-${i + 1}`,
+      from: null,
+      to: null,
+    }));
+    api.getUpdatesPage.mockResolvedValue({
+      ...PAGE,
+      groups: [
+        {
+          kind: "system",
+          title: "System",
+          line: "8 packages waiting",
+          items,
+          offer: { offer: "updateSystem", label: "Update system", held: null },
+        },
+      ],
+    });
+    render(<UpdatesDrivers />);
+    const system = await screen.findByRole("generic", { name: "System" });
+    expect(within(system).getByText("pkg-1")).toBeInTheDocument();
+    expect(within(system).getByText("pkg-6")).toBeInTheDocument();
+    expect(within(system).queryByText("pkg-7")).toBeNull();
+    expect(within(system).queryByText("pkg-8")).toBeNull();
+    expect(within(system).queryByText("and 2 more")).toBeNull();
+
+    await userEvent.click(within(system).getByRole("button", { name: "Show all 8" }));
+    expect(within(system).getByText("pkg-7")).toBeInTheDocument();
+    expect(within(system).getByText("pkg-8")).toBeInTheDocument();
+
+    await userEvent.click(within(system).getByRole("button", { name: "Show fewer" }));
+    expect(within(system).queryByText("pkg-7")).toBeNull();
+    expect(within(system).queryByText("pkg-8")).toBeNull();
+    expect(within(system).getByRole("button", { name: "Show all 8" })).toBeInTheDocument();
   });
 });
