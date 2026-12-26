@@ -113,12 +113,11 @@ export interface RunFooter {
 }
 
 /** Footer once the helper turn has ended and no helper of it is still live. */
-export function runFooter(note: RunNote, helpers: readonly QueueTask[], now: number): RunFooter | null {
+export function runFooter(note: RunNote, helpers: readonly QueueTask[]): RunFooter | null {
   const mine = turnHelpers(note, helpers);
-  if (mine.length === 0 || note.ended === null) return null;
+  if (mine.length === 0 || note.endedAt === null) return null;
   if (mine.some((task) => task.live)) return null;
-  const endedAt = note.endedAt ?? now;
-  const seconds = Math.max(0, Math.floor((endedAt - note.startedAt) / 1000));
+  const seconds = Math.max(0, Math.floor((note.endedAt - note.startedAt) / 1000));
   const split = splitSources(note.reply);
   const sources = split && split.sources.length > 0 ? split.sources.length : null;
   return { time: formatRunTime(seconds), sources, tokens: runTokens(note, mine) };

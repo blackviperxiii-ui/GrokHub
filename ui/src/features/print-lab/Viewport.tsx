@@ -26,10 +26,8 @@ const FIT_NOTES: Record<FitVerdict, string> = {
 
 type Load =
   | { kind: "loading" }
-  | { kind: "ready"; model: string; object: Object3D; scene: typeof import("./ViewportScene") }
-  | { kind: "failed"; model: string; text: string };
-
-const LOADING: Load = { kind: "loading" };
+  | { kind: "ready"; object: Object3D; scene: typeof import("./ViewportScene") }
+  | { kind: "failed"; text: string };
 
 type SplitState =
   | { kind: "idle" }
@@ -54,6 +52,76 @@ function splitSummary(name: string, outcome: SplitOutcome): string {
   return `Split into ${parts}${pins}. Saved in ${splitFolder(name)}.`;
 }
 
+/** One model from its file: its size and fit, what a split said about it, and
+ * the 3D view. Key it by model, so a new pick never shows the freed one. */
+function PickedModel({
+  model,
+  pose,
+  split,
+  onSplit,
+}: {
+  model: string;
+  pose: ModelPose;
+  split: SplitState;
+  onSplit: () => void;
+}) {
+  const [load, setLoad] = useState<Load>({ kind: "loading" });
+
+  useEffect(() => {
+    let live = true;
+    let dispose: (() => void) | undefined;
+    Promise.all([import("./ViewportScene"), import("./loadMesh"), printLabPreview(model || undefined)])
+      .then(async ([scene, loader, asset]) => {
+        if (!live) return;
+        const format = asModelFormat(asset.format);
+        if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
+        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
+        dispose = () => loader.disposeMesh(object);
+        if (!live) {
+          dispose();
+          return;
+        }
+        setLoad({ kind: "ready", object, scene });
+      })
+      .catch((err) => {
+        if (live) setLoad({ kind: "failed", text: errorText(err) });
+      });
+    return () => {
+      live = false;
+      dispose?.();
+    };
+  }, [model]);
+
+  const fit = useMemo(() => (load.kind === "ready" ? load.scene.checkFit(load.object, pose) : null), [load, pose]);
+  const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
+
+  return (
+    <>
+      {load.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
+      {load.kind === "failed" && <p role="alert">{load.text}</p>}
+      {fit && (
+        <p>
+          Bounding box {formatSize(fit.size)}. {FIT_NOTES[fit.verdict]}
+        </p>
+      )}
+      {showSplit && (
+        <p>
+          <button type="button" onClick={onSplit} disabled={split.kind === "busy"}>
+            {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
+          </button>
+        </p>
+      )}
+      {split.kind === "failed" && <p role="alert">{split.text}</p>}
+      {split.kind === "done" && <p role="status">{split.text}</p>}
+      {load.kind === "ready" && (
+        <PreviewBoundary hint="The size and fit check still work.">
+          <load.scene.ViewportScene object={load.object} pose={pose} />
+        </PreviewBoundary>
+      )}
+    </>
+  );
+}
+
 export function Viewport({
   picked: controlledPicked,
   onPickedChange,
@@ -70,7 +138,6 @@ export function Viewport({
   const picked = controlledPicked ?? localPicked;
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
   const [listError, setListError] = useState<string | null>(null);
-  const [load, setLoad] = useState<Load>(LOADING);
   const [split, setSplit] = useState<SplitState>({ kind: "idle" });
   const [importing, setImporting] = useState(false);
   const [listed, setListed] = useState(false);
@@ -113,42 +180,7 @@ export function Viewport({
     };
   }, [modelsKey]);
 
-  useEffect(() => {
-    let live = true;
-    let dispose: (() => void) | undefined;
-    setLoad(LOADING);
-    Promise.all([import("./ViewportScene"), import("./loadMesh"), printLabPreview(picked || undefined)])
-      .then(async ([scene, loader, asset]) => {
-        if (!live) return;
-        const format = asModelFormat(asset.format);
-        if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
-        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
-        dispose = () => loader.disposeMesh(object);
-        if (!live) {
-          dispose();
-          return;
-        }
-        setLoad({ kind: "ready", model: picked, object, scene });
-      })
-      .catch((err) => {
-        if (live) setLoad({ kind: "failed", model: picked, text: errorText(err) });
-      });
-    return () => {
-      live = false;
-      dispose?.();
-    };
-  }, [picked]);
-
-  // The render right after a new pick still holds the old model.
-  const current = load.kind !== "loading" && load.model === picked ? load : LOADING;
-  const fit = useMemo(
-    () => (current.kind === "ready" ? current.scene.checkFit(current.object, pose) : null),
-    [current, pose],
-  );
-
   const turn = (axis: keyof ModelPose) => setPose((now) => ({ ...now, [axis]: now[axis] + STEP }));
-
-  const showSplit = Boolean(picked) && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   async function splitForK2Plus() {
     if (!picked || splitHere.kind === "busy") return;
@@ -232,27 +264,7 @@ export function Viewport({
         <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
       )}
       {listError && <p role="alert">{listError}</p>}
-      {current.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
-      {current.kind === "failed" && <p role="alert">{current.text}</p>}
-      {fit && (
-        <p>
-          Bounding box {formatSize(fit.size)}. {FIT_NOTES[fit.verdict]}
-        </p>
-      )}
-      {showSplit && (
-        <p>
-          <button type="button" onClick={() => void splitForK2Plus()} disabled={splitHere.kind === "busy"}>
-            {splitHere.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
-          </button>
-        </p>
-      )}
-      {splitHere.kind === "failed" && <p role="alert">{splitHere.text}</p>}
-      {splitHere.kind === "done" && <p role="status">{splitHere.text}</p>}
-      {current.kind === "ready" && (
-        <PreviewBoundary key={current.model} hint="The size and fit check still work.">
-          <current.scene.ViewportScene object={current.object} pose={pose} />
-        </PreviewBoundary>
-      )}
+      <PickedModel key={picked} model={picked} pose={pose} split={splitHere} onSplit={() => void splitForK2Plus()} />
     </div>
   );
 }
