@@ -18,7 +18,7 @@ function helpersOf(tasks: QueueTask[]): QueueTask[] {
 
 interface RunPhaseProps {
   conversationId: string;
-  /** Changes when this chat sends. 0 is a chat that hasn't sent yet. */
+  /** Goes up each time the chat on screen sends. */
   runSeq: number;
 }
 
@@ -35,13 +35,12 @@ function ChatRunPhase({ conversationId, runSeq }: RunPhaseProps) {
   const [note, setNote] = useState<RunNote>(emptyRun);
   const [helpers, setHelpers] = useState<QueueTask[]>([]);
   const helpersRef = useRef(helpers);
-  // Right after a chat switch this is still the last chat's number, which starts nothing here.
+  // Sends from before this chat opened start nothing here.
   const seqRef = useRef(runSeq);
 
   useEffect(() => {
     if (runSeq === seqRef.current) return;
     seqRef.current = runSeq;
-    if (runSeq === 0) return;
     const known = helpersRef.current.map((task) => task.id);
     setNote((prev) => startRun(prev, known, Date.now()));
   }, [runSeq]);

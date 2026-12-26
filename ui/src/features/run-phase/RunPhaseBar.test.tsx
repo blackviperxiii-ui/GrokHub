@@ -94,14 +94,12 @@ describe("RunPhaseBar", () => {
     act(() => api.tasks?.("chat-1"));
     expect(await screen.findByRole("status")).toHaveTextContent("1 working");
 
-    // Chat still passes the last chat's number on the render that switches, then 0.
     view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={1} />);
-    view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={0} />);
     await waitFor(() => expect(api.getQueue).toHaveBeenCalledWith("chat-2"));
     await act(async () => {});
     expect(screen.queryByRole("status")).toBeNull();
 
-    view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={1} />);
+    view.rerender(<RunPhaseBar conversationId="chat-2" runSeq={2} />);
     api.getQueue.mockResolvedValue({ todos: [], tasks: [helper("a", true, 10), helper("b", true, 10)] });
     act(() => api.tasks?.("chat-2"));
     expect(await screen.findByRole("status")).toHaveTextContent("1 working");
