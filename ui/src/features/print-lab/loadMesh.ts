@@ -88,8 +88,14 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
   }
 }
 
+/** Bounds from the points themselves. By default Three.js turns each part's own
+ * box, which makes a part saved at an angle look bigger than it is. */
+export function boundsMm(object: THREE.Object3D): THREE.Box3 {
+  return new THREE.Box3().setFromObject(object, true);
+}
+
 export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: number } {
-  const box = new THREE.Box3().setFromObject(object);
+  const box = boundsMm(object);
   const size = new THREE.Vector3();
   box.getSize(size);
   return { x: size.x, y: size.y, z: size.z };
@@ -98,7 +104,7 @@ export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: n
 /** Preview instances own their parsed resources. Drop them when a model closes. */
 export function disposeMesh(root: THREE.Object3D) {
   root.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) return;
+    if (!(child instanceof THREE.Mesh || child instanceof THREE.Line || child instanceof THREE.Points)) return;
     child.geometry.dispose();
     for (const material of Array.isArray(child.material) ? child.material : [child.material]) {
       for (const value of Object.values(material)) if (value instanceof THREE.Texture) value.dispose();

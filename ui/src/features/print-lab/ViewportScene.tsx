@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Brush, Evaluator, INTERSECTION } from "three-bvh-csg";
-import { BedLayout, meshSizeMm } from "./loadMesh";
+import { BedLayout, boundsMm, meshSizeMm } from "./loadMesh";
 import { fitsBuildVolume, isOnBed, K2_PLUS_VOLUME_MM, type BoundsMm } from "./volume";
 
 export interface ModelPose {
@@ -48,12 +48,12 @@ export function placeModel(object: THREE.Object3D, pose: ModelPose, centered = f
   const placed = new THREE.Group();
   placed.add(object.clone(true));
   placed.rotation.set(pose.rx, pose.ry, pose.rz);
-  const box = new THREE.Box3().setFromObject(placed);
+  const box = boundsMm(placed);
   placed.position.sub(box.getCenter(new THREE.Vector3()));
   if (!centered) {
     placed.position.z += (box.max.z - box.min.z) / 2;
     if (object instanceof BedLayout) {
-      const saved = new THREE.Box3().setFromObject(object).getCenter(new THREE.Vector3());
+      const saved = boundsMm(object).getCenter(new THREE.Vector3());
       placed.position.x += saved.x - K2_PLUS_VOLUME_MM / 2;
       placed.position.y += saved.y - K2_PLUS_VOLUME_MM / 2;
     }
@@ -116,7 +116,7 @@ export type FitVerdict = "fits" | "off-bed" | "too-big" | "outside";
 export function checkFit(object: THREE.Object3D, pose: ModelPose): { size: BoundsMm; verdict: FitVerdict } {
   const placed = placeModel(object, pose);
   const size = meshSizeMm(placed);
-  const { min, max } = new THREE.Box3().setFromObject(placed);
+  const { min, max } = boundsMm(placed);
   if (fitsBuildVolume(size) && isOnBed(min, max)) return { size, verdict: "fits" };
   // Build items can be moved one by one, so a layout is too big only when one of them is.
   if (object instanceof BedLayout && placed.children[0].children.every((item) => fitsBuildVolume(meshSizeMm(item)))) {

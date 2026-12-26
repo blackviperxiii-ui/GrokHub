@@ -101,6 +101,16 @@ describe("build-volume fit", () => {
     expect(turned.verdict).toBe("too-big");
   });
 
+  it("measures a round part saved at an angle by its outline", () => {
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(150, 150, 10, 64));
+    disc.rotation.set(0, Math.PI / 4, 0);
+    const parts = new THREE.Group();
+    parts.add(disc);
+    const { size, verdict } = checkFit(parts, UPRIGHT);
+    expect(size.x).toBeCloseTo(300, 3);
+    expect(verdict).toBe("fits");
+  });
+
   it("never says a layout fits when part of it is off the bed", () => {
     expect(checkFit(layout(20, [100, 100], [300, 100]), UPRIGHT).verdict).toBe("fits");
     // Together they are 330 mm wide, which would fit in the middle of the bed.

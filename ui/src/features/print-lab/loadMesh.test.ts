@@ -39,9 +39,9 @@ describe("3D artifact loader", () => {
       expect(free).toHaveBeenCalledTimes(1);
       // A binary STL with one triangle whose first corner is not a number.
       const broken = new DataView(new ArrayBuffer(84 + 50));
-      broken.setUint32(80, 1);
-      broken.setFloat32(84 + 12, NaN);
-      broken.setFloat32(84 + 24, 5);
+      broken.setUint32(80, 1, true);
+      broken.setFloat32(84 + 12, NaN, true);
+      broken.setFloat32(84 + 24, 5, true);
       await expect(loadMesh("stl", broken.buffer)).rejects.toThrow("The model has no renderable geometry.");
       expect(free).toHaveBeenCalledTimes(2);
     } finally { free.mockRestore(); log.mockRestore(); }
@@ -73,7 +73,7 @@ describe("3D artifact loader", () => {
     let meshes = 0;
     model.traverse((child) => { if (child instanceof THREE.Mesh) meshes++; });
     expect(meshes).toBe(4);
-    const { min, max } = new THREE.Box3().setFromObject(model);
+    const { min, max } = new THREE.Box3().setFromObject(model, true);
     expect(min.toArray()).toEqual([125, 109, 0]);
     expect(max.toArray()).toEqual([447, 131, 4]);
     expect(model).toBeInstanceOf(BedLayout);
@@ -85,8 +85,8 @@ describe("3D artifact loader", () => {
     expect(() => check3mfArchive(data)).not.toThrow();
     const view = new DataView(data);
     for (let offset = 0; offset < data.byteLength - 28; offset++) {
-      if (view.getUint32(offset) === 0x02014b50) {
-        view.setUint32(offset + 24, 129 * 1024 * 1024);
+      if (view.getUint32(offset, true) === 0x02014b50) {
+        view.setUint32(offset + 24, 129 * 1024 * 1024, true);
         break;
       }
     }
