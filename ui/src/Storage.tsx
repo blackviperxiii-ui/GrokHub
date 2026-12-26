@@ -1,7 +1,15 @@
 import { errorText } from "./errorText";
 import { useEffect, useState } from "react";
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
-import { getStorage, storageBringOver, storageOpen, storageReset, type StorageAnswer, type StorageView } from "./storageApi";
+import {
+  getStorage,
+  storageBringOver,
+  storageChange,
+  storageOpen,
+  storageReset,
+  type StorageAnswer,
+  type StorageView,
+} from "./storageApi";
 import { ConfirmRow } from "./ui";
 
 /** Settings → Privacy & data → Storage: one Open per folder, where local
@@ -39,7 +47,7 @@ export function Storage() {
     try {
       const got = await work();
       setView(got.view);
-      setStatus(got.status);
+      setStatus(got.status || null);
     } catch (err) {
       setStatus(errorText(err));
     } finally {
@@ -79,7 +87,17 @@ export function Storage() {
         </p>
       ) : (
         <>
-          <p className="note">{view.filesLine}</p>
+          <div className="storage-row" role="group" aria-label="Your files">
+            <span className="note card-status">{view.filesLine}</span>
+            <div className="card-buttons">
+              <button type="button" className="quiet" disabled={busy} onClick={() => void open("files")}>
+                Open
+              </button>
+              <button type="button" className="quiet" disabled={busy} onClick={() => void run(storageChange)}>
+                Change folder…
+              </button>
+            </div>
+          </div>
           <ul className="storage-rows" aria-label="Folders">
             {[...view.folders, view.models].map((f) => (
               <li key={f.key} className="storage-row" aria-label={f.line}>

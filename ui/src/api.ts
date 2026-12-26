@@ -4386,6 +4386,7 @@ export interface ErrorReportsExport {
   json: string;
   markdown: string;
   path: string | null;
+  token?: string | null;
   status: string;
 }
 
@@ -7021,8 +7022,8 @@ export interface ModSuggestion {
 }
 
 /** The Mods rail; also starts discovery when it is due. */
-export function modsGames(): Promise<ModGamesView> {
-  return invoke<ModGamesView>("mods_games");
+export function modsGames(refresh?: boolean): Promise<ModGamesView> {
+  return refresh ? invoke<ModGamesView>("mods_games", { refresh: true }) : invoke<ModGamesView>("mods_games");
 }
 
 export function modsBrowse(game: string, source: string, list: ModList, page: number): Promise<ModPage> {

@@ -191,6 +191,7 @@ export function Mods() {
   const [got, setGot] = useState<{ key: string; page: ModPage; rejected: boolean } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [railError, setRailError] = useState<string | null>(null);
+  const [refreshingRail, setRefreshingRail] = useState(false);
   const [showCant, setShowCant] = useState(false);
   // The mod whose drawer is open; a For you card opens its own mod even
   // when the list on screen doesn't hold it.
@@ -217,8 +218,8 @@ export function Mods() {
     }
   }
 
-  function loadRail() {
-    return modsGames().then(
+  function loadRail(refresh = false) {
+    return modsGames(refresh ? true : undefined).then(
       (v) => {
         setView(
           v && Array.isArray(v.games)
@@ -232,6 +233,17 @@ export function Mods() {
   }
   function loadForYou() {
     modsForYou().then((list) => setForYou(Array.isArray(list) ? list : []), () => setForYou([]));
+  }
+  async function refreshGames() {
+    if (refreshingRail) return;
+    setRefreshingRail(true);
+    setRailError(null);
+    loadForYou();
+    try {
+      await loadRail(true);
+    } finally {
+      setRefreshingRail(false);
+    }
   }
   const loadAll = useEffectEvent(() => {
     loadRail();
@@ -342,21 +354,40 @@ export function Mods() {
           <button
             type="button"
             className="quiet"
-            onClick={() => {
-              setRailError(null);
-              loadRail();
-              loadForYou();
-            }}
+            disabled={refreshingRail}
+            onClick={() => void refreshGames()}
           >
             Retry
           </button>
         </p>
       )}
       {view === null && !railError && <p className="empty">Loading your games…</p>}
-      {view && view.games.length === 0 && view.cant.length === 0 && <p className="empty">{NO_GAMES}</p>}
+      {view && view.games.length === 0 && view.cant.length === 0 && (
+        <div className="mods-empty">
+          <p className="empty">{NO_GAMES}</p>
+          <button
+            type="button"
+            className="quiet"
+            disabled={refreshingRail}
+            onClick={() => void refreshGames()}
+          >
+            {refreshingRail ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      )}
       {view && (view.games.length > 0 || view.cant.length > 0) && (
         <div className="mods-body">
           <nav className="mods-rail" aria-label="Moddable games">
+            <div className="mods-rail-head">
+              <button
+                type="button"
+                className="quiet"
+                disabled={refreshingRail}
+                onClick={() => void refreshGames()}
+              >
+                {refreshingRail ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
             {view.games.length === 0 && <p className="empty">{NO_GAMES}</p>}
             <ul>
               {view.games.map((g) => (
@@ -445,7 +476,7 @@ export function Mods() {
                   />
                 </div>
                 {tab === "installed" && !asked ? (
-                  <InstalledTab game={game} install={install} />
+                  <InstalledTab game={game} install={install} offline={view.offline} />
                 ) : (
                   <div
                     className={opened ? "mods-browse has-drawer" : "mods-browse"}

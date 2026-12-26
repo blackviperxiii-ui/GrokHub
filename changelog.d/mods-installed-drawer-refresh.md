@@ -1,0 +1,1 @@
+- Mods: add View button on Installed rows to open mod details and check updates, plus a Refresh button on the Mods games rail and empty state to rescan installed games.

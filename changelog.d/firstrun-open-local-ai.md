@@ -1,0 +1,1 @@
+- FirstRunV2: add an `Open Local AI` button on the Local model step when the PC can run a local model, navigating directly to Settings → Local AI and closing the wizard.

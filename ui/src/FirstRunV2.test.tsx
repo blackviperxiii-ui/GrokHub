@@ -374,6 +374,40 @@ describe("FirstRunV2", () => {
     await act(async () => signIn.reject(new Error("The sign-in timed out.")));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("shows Open Local AI when the PC can run a local model and navigates cleanly", async () => {
+    const openLocalAi = vi.fn();
+    saveAt("local");
+    render(<FirstRunV2 after onAsk={() => {}} onOpenLocalAi={openLocalAi} />);
+    const openBtn = await screen.findByRole("button", { name: "Open Local AI" });
+    await userEvent.click(openBtn);
+    expect(openLocalAi).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(loadFirstRunV2().stage).toBe("skipped");
+  });
+
+  it("hides Open Local AI when the PC cannot run a local model", async () => {
+    const openLocalAi = vi.fn();
+    mock.getLocalAi.mockResolvedValue({
+      ...LOCAL_AI,
+      picker: { models: [{ id: "big", name: "Big", size: "40 GB", bucket: "wontFit" }], onThisPc: [], selected: "" },
+      engine: { ...LOCAL_AI.engine, state: "unavailable" },
+    });
+    saveAt("local");
+    render(<FirstRunV2 after onAsk={() => {}} onOpenLocalAi={openLocalAi} />);
+    expect(
+      await screen.findByText(/This PC does not look ready for an on-device model yet/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Local AI" })).toBeNull();
+    expect(openLocalAi).not.toHaveBeenCalled();
+  });
+
+  it("hides Open Local AI when no navigation handler is provided", async () => {
+    saveAt("local");
+    render(<FirstRunV2 after onAsk={() => {}} />);
+    expect(await screen.findByText(/This PC can run a local model/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Local AI" })).toBeNull();
+  });
 });
 
 function saveAt(step: FirstRunV2Step) {

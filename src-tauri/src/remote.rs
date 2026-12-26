@@ -2483,6 +2483,7 @@ mod tests {
             "change_files_folder",
             "pick_folder",
             "get_storage",
+            "storage_change",
             "storage_reset",
             "storage_bring_over",
             "storage_open",

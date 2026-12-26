@@ -53,6 +53,7 @@ export function FirstRunV2({
   after,
   auto = true,
   onAsk,
+  onOpenLocalAi,
 }: {
   /** True once Auto Setup's first-run window is closed. */
   after: boolean;
@@ -60,6 +61,8 @@ export function FirstRunV2({
   auto?: boolean;
   /** Send a first chat message (opens Chat). */
   onAsk: (text: string) => void;
+  /** Open Settings → Local AI directly from the Local model step. */
+  onOpenLocalAi?: () => void;
 }) {
   const [progress, setProgress] = useState<FirstRunV2Progress>(() => loadFirstRunV2());
   const [onboardPending, setOnboardPending] = useState(true);
@@ -287,7 +290,20 @@ export function FirstRunV2({
       break;
     case "local":
       title = "Local model";
-      body = loadFailed ? null : <LocalOffer view={local} />;
+      body = loadFailed ? null : (
+        <LocalOffer
+          view={local}
+          busy={busy}
+          onOpenLocalAi={
+            onOpenLocalAi
+              ? () => {
+                  skipAll();
+                  onOpenLocalAi();
+                }
+              : undefined
+          }
+        />
+      );
       break;
     case "import":
       title = "Import notes";
@@ -532,7 +548,15 @@ export function FirstRunV2({
   );
 }
 
-function LocalOffer({ view }: { view: LocalAiView | null }) {
+function LocalOffer({
+  view,
+  busy = false,
+  onOpenLocalAi,
+}: {
+  view: LocalAiView | null;
+  busy?: boolean;
+  onOpenLocalAi?: () => void;
+}) {
   if (view === null) return <p className="note">Checking this PC…</p>;
   const can =
     view.picker.models.some((m) => m.bucket === "fast" || m.bucket === "ok" || m.bucket === "slow") ||
@@ -557,6 +581,13 @@ function LocalOffer({ view }: { view: LocalAiView | null }) {
         Status: {view.status.state}
         {view.status.model ? ` · ${view.status.model}` : ""}. Engine: {view.engine.state}.
       </p>
+      {onOpenLocalAi && (
+        <div className="card-buttons">
+          <button type="button" className="chip" disabled={busy} onClick={onOpenLocalAi}>
+            Open Local AI
+          </button>
+        </div>
+      )}
     </>
   );
 }

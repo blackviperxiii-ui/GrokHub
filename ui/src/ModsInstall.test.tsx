@@ -513,7 +513,17 @@ describe("the Installed tab", () => {
   it("Uninstall asks first, with what it deletes and puts back", async () => {
     const user = userEvent.setup();
     inst.modsInstalled.mockResolvedValue({
-      ours: [{ key: "nexus:2100", name: "Better Crops", version: "1.0.0", offlineOnly: null }],
+      ours: [
+        {
+          key: "nexus:2100",
+          source: "nexus",
+          sourceLabel: "Nexus Mods",
+          modId: "2100",
+          name: "Better Crops",
+          version: "1.0.0",
+          offlineOnly: null,
+        },
+      ],
       others: [{ name: "Workshop item 5", detail: "1.0 MB, from Steam Workshop", link: null }],
       recovered: null,
     });
@@ -607,5 +617,100 @@ describe("the Installed tab", () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it("opens the mod detail drawer from View, supports Update with pointer-only sheet confirmation, and restores focus on Close and Escape", async () => {
+    const user = userEvent.setup();
+    inst.modsInstalled.mockResolvedValue({
+      ours: [
+        {
+          key: "nexus:2100",
+          source: "nexus",
+          sourceLabel: "Nexus Mods",
+          modId: "2100",
+          name: "Better Crops",
+          version: "1.0.0",
+          offlineOnly: null,
+        },
+        {
+          key: "legacy-only",
+          source: null,
+          sourceLabel: null,
+          modId: null,
+          name: "Legacy Mod",
+          version: "0.9.0",
+          offlineOnly: null,
+        },
+      ],
+      others: [],
+      recovered: null,
+    });
+    inst.modsFiles.mockResolvedValue({
+      files: [
+        {
+          id: "12",
+          name: "Main file 1.1.0",
+          line: "1.1.0 · 920 KB",
+          offer: { kind: "update", was: "1.0.0" },
+          waiting: false,
+        },
+      ],
+      blocked: null,
+      needs: ["SMAPI"],
+      about: "Crops grow even better.",
+      author: "farmer",
+      pageUrl: "https://www.nexusmods.com/stardewvalley/mods/2100",
+      note: null,
+    });
+    inst.modsPlanInstall.mockResolvedValue({
+      token: 15,
+      title: "Update Better Crops 1.1.0?",
+      primary: "Update",
+      into: "Into Stardew Valley",
+      lists: [{ title: "The installed version comes out first", rows: [] }],
+      notes: [],
+    });
+    inst.modsConfirm.mockResolvedValue("Better Crops 1.1.0 is in. Uninstall puts every file back.");
+
+    render(<Installed />);
+    const rows = within(await screen.findByRole("list", { name: "Installed mods" }));
+    const viewButtons = rows.getAllByRole("button", { name: "View" });
+    // Legacy row without source/modId omits View while keeping Uninstall.
+    expect(viewButtons).toHaveLength(1);
+    expect(rows.getAllByRole("button", { name: "Uninstall" })).toHaveLength(2);
+
+    const viewBtn = viewButtons[0];
+    await user.click(viewBtn);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    expect(document.activeElement).toBe(drawer.getByRole("heading", { name: "Better Crops", level: 3 }));
+    expect(inst.modsFiles).toHaveBeenCalledWith("stardew", "nexus", "2100", "");
+    expect(await drawer.findByText("by farmer on Nexus Mods")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Open on Nexus Mods" })).toBeInTheDocument();
+    expect(drawer.getByText("1.0.0 installed")).toBeInTheDocument();
+
+    // Escape closes the drawer and restores focus to View.
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("complementary", { name: "Better Crops details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
+
+    // Reopen, start Update, and verify locked pointer-only confirmation rules stay unchanged.
+    await user.click(viewBtn);
+    const reopened = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    await user.click(await reopened.findByRole("button", { name: "Update" }));
+    expect(inst.modsPlanInstall).toHaveBeenCalledWith("stardew", "nexus", "2100", "Better Crops", "12");
+    const sheet = within(await screen.findByRole("dialog", { name: "Update Better Crops 1.1.0?" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Update" }), { detail: 0 });
+    expect(inst.modsConfirm).not.toHaveBeenCalled();
+    expect(sheet.getByRole("status")).toHaveTextContent(
+      "Click or tap this button to confirm. Keys can't approve changes to game files.",
+    );
+    fireEvent.click(sheet.getByRole("button", { name: "Update" }), { detail: 1 });
+    await waitFor(() => expect(inst.modsConfirm).toHaveBeenCalledWith(15));
+    expect(await screen.findByText("Better Crops 1.1.0 is in. Uninstall puts every file back.")).toBeInTheDocument();
+
+    // Close button closes the drawer and restores focus to View even after an update reload.
+    await user.click(reopened.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("complementary", { name: "Better Crops details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
   });
 });

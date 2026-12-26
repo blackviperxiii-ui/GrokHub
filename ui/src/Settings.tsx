@@ -659,7 +659,18 @@ export function Settings({
               {section === "aiModels" && caps.localAi && <AiModels />}
               {section === "webAccess" && caps.webAccess && <WebAccess />}
               {section === "labs" && caps.plugins && <Labs />}
-              {section === "errorReports" && <ErrorReports />}
+              {section === "errorReports" && (
+                <ErrorReports
+                  onOpenDiagnostics={
+                    caps.plugins
+                      ? () => {
+                          open("labs");
+                          setJumpTarget((now) => ({ text: "Diagnostics", n: (now?.n ?? 0) + 1 }));
+                        }
+                      : undefined
+                  }
+                />
+              )}
               {section === "about" && (
                 <>
                   <About version={loaded.version} />

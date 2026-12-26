@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModGame, ModGamesView, ModList, ModPage, ModRow, ModSuggestion } from "./api";
 
 const api = vi.hoisted(() => ({
-  modsGames: vi.fn<() => Promise<ModGamesView>>(),
+  modsGames: vi.fn<(refresh?: boolean) => Promise<ModGamesView>>(),
   modsBrowse: vi.fn<(game: string, source: string, list: ModList, page: number) => Promise<ModPage>>(),
   modsSearch: vi.fn<(game: string, source: string, text: string, page: number) => Promise<ModPage>>(),
   modsNewFinds: vi.fn<(game: string, source: string, page: number) => Promise<ModPage>>(),
@@ -157,12 +157,31 @@ describe("Mods", () => {
     expect(drawer.getByRole("button", { name: "Install" })).toBeEnabled();
   });
 
-  it("lists what is installed on the Installed tab without asking a source", async () => {
+  it("lists what is installed on the Installed tab without asking a source and opens its drawer from View", async () => {
     const user = userEvent.setup();
     install.modsInstalled.mockResolvedValue({
-      ours: [{ key: "modrinth:AANobbMI", name: "Sodium", version: "0.6.0", offlineOnly: null }],
+      ours: [
+        {
+          key: "modrinth:AANobbMI",
+          source: "modrinth",
+          sourceLabel: "Modrinth",
+          modId: "AANobbMI",
+          name: "Sodium",
+          version: "0.6.0",
+          offlineOnly: null,
+        },
+      ],
       others: [],
       recovered: null,
+    });
+    install.modsFiles.mockResolvedValue({
+      files: [{ id: "f2", name: "Sodium 0.6.1", line: "0.6.1 · 1.2 MB", offer: { kind: "update", was: "0.6.0" }, waiting: false }],
+      blocked: null,
+      needs: [],
+      about: "Renders faster.",
+      author: "jellysquid3",
+      pageUrl: "https://modrinth.com/mod/sodium",
+      note: null,
     });
     render(<Mods />);
     await screen.findByRole("list", { name: "Mods" });
@@ -172,6 +191,12 @@ describe("Mods", () => {
     expect(rows.getByText("Sodium")).toBeInTheDocument();
     expect(install.modsInstalled).toHaveBeenCalledWith("minecraft");
     expect(api.modsBrowse).not.toHaveBeenCalled();
+    await user.click(rows.getByRole("button", { name: "View" }));
+    const drawer = within(await screen.findByRole("complementary", { name: "Sodium details" }));
+    expect(install.modsFiles).toHaveBeenCalledWith("minecraft", "modrinth", "AANobbMI", "");
+    expect(await drawer.findByText("by jellysquid3 on Modrinth")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Open on Modrinth" })).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Update" })).toBeEnabled();
   });
 
   it("searches after typing pauses", async () => {
@@ -333,11 +358,27 @@ describe("Mods", () => {
     expect(api.modsHideGame).toHaveBeenCalledTimes(2);
   });
 
-  it("says when no game here can be modded", async () => {
-    api.modsGames.mockResolvedValue({ games: [], cant: [], status: "", offline: false });
+  it("says when no game here can be modded and lets Refresh rescan installed games", async () => {
+    const user = userEvent.setup();
+    api.modsGames
+      .mockResolvedValueOnce({ games: [], cant: [], status: "", offline: false })
+      .mockResolvedValueOnce(RAIL);
     render(<Mods />);
     expect(await screen.findByText(NO_GAMES)).toBeInTheDocument();
     expect(api.modsBrowse).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(api.modsGames).toHaveBeenLastCalledWith(true);
+    expect(await screen.findByRole("navigation", { name: "Moddable games" })).toBeInTheDocument();
+  });
+
+  it("lets Refresh on the games rail rescan installed games on demand", async () => {
+    const user = userEvent.setup();
+    render(<Mods />);
+    const rail = within(await screen.findByRole("navigation", { name: "Moddable games" }));
+    await user.click(rail.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(api.modsGames).toHaveBeenCalledTimes(2));
+    expect(api.modsGames).toHaveBeenLastCalledWith(true);
+    expect(api.modsForYou).toHaveBeenCalledTimes(2);
   });
 
   it("fetches and renders CSP-safe data thumbnails, keeps blanks as placeholders, and falls back on error", async () => {

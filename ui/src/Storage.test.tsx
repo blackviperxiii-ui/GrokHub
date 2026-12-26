@@ -6,6 +6,7 @@ import type { StorageAnswer, StorageView } from "./storageApi";
 
 const api = vi.hoisted(() => ({
   getStorage: vi.fn<() => Promise<StorageView>>(),
+  storageChange: vi.fn<() => Promise<StorageAnswer>>(),
   storageReset: vi.fn<() => Promise<StorageAnswer>>(),
   storageBringOver: vi.fn<() => Promise<StorageAnswer>>(),
   storageOpen: vi.fn<(key: string) => Promise<void>>(),
@@ -150,5 +151,66 @@ describe("Storage", () => {
       expect(chatsOpen).toBeEnabled();
       expect(imagesOpen).toBeEnabled();
     });
+  });
+
+  it("opens the root files folder and changes it via Change folder…", async () => {
+    const nextView = view({
+      filesLine: "Your files: /mnt/data/files. Exports, recordings, images and reports go here.",
+      canReset: true,
+    });
+    api.storageChange.mockResolvedValueOnce({
+      view: nextView,
+      status: "New files go to /mnt/data/files. Files already saved stay where they are.",
+    });
+
+    render(<Storage />);
+    const filesRow = within(await screen.findByRole("group", { name: "Your files" }));
+    await userEvent.click(filesRow.getByRole("button", { name: "Open" }));
+    expect(api.storageOpen).toHaveBeenCalledWith("files");
+
+    await userEvent.click(filesRow.getByRole("button", { name: "Change folder…" }));
+    expect(api.storageChange).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText("Your files: /mnt/data/files. Exports, recordings, images and reports go here."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "New files go to /mnt/data/files. Files already saved stay where they are.",
+    );
+  });
+
+  it("leaves status empty when Change folder… picker is cancelled", async () => {
+    api.storageChange.mockResolvedValueOnce({ view: view(), status: "" });
+    render(<Storage />);
+    const filesRow = within(await screen.findByRole("group", { name: "Your files" }));
+    await userEvent.click(filesRow.getByRole("button", { name: "Change folder…" }));
+    expect(api.storageChange).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("disables root and folder buttons while Change folder… is in flight", async () => {
+    let finishChange!: (a: StorageAnswer) => void;
+    api.storageChange.mockReturnValueOnce(
+      new Promise((res) => {
+        finishChange = res;
+      }),
+    );
+    render(<Storage />);
+    const filesRow = within(await screen.findByRole("group", { name: "Your files" }));
+    const rootOpen = filesRow.getByRole("button", { name: "Open" });
+    const changeBtn = filesRow.getByRole("button", { name: "Change folder…" });
+
+    await userEvent.click(changeBtn);
+    expect(rootOpen).toBeDisabled();
+    expect(changeBtn).toBeDisabled();
+
+    finishChange({
+      view: view(),
+      status: "Can't use that folder: pick a full folder path.",
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Can't use that folder: pick a full folder path.",
+    );
+    expect(rootOpen).toBeEnabled();
+    expect(changeBtn).toBeEnabled();
   });
 });

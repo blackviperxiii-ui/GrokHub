@@ -445,7 +445,12 @@ fn the_drawer_lists_files_with_their_line_and_what_the_main_file_needs() {
 #[test]
 fn installed_lists_ours_once_and_keeps_the_rest() {
     let view = installed_view(
-        vec![manifest("nexus:2100", "1.0.0")],
+        vec![
+            manifest("nexus:2100", "1.0.0"),
+            manifest("modrinth:AANobbMI", "0.6.0"),
+            manifest("unknown:99", "0.1.0"),
+            manifest("malformed", "0.1.0"),
+        ],
         vec![
             OtherRow {
                 name: "BetterCrops".into(),
@@ -460,9 +465,36 @@ fn installed_lists_ours_once_and_keeps_the_rest() {
         ],
     );
     assert_eq!(view.ours[0].key, "nexus:2100");
+    assert_eq!(view.ours[0].source, Some("nexus"));
+    assert_eq!(view.ours[0].source_label, Some("Nexus Mods"));
+    assert_eq!(view.ours[0].mod_id.as_deref(), Some("2100"));
     assert_eq!(view.ours[0].version, "1.0.0");
+
+    assert_eq!(view.ours[1].source, Some("modrinth"));
+    assert_eq!(view.ours[1].source_label, Some("Modrinth"));
+    assert_eq!(view.ours[1].mod_id.as_deref(), Some("AANobbMI"));
+
+    assert_eq!(view.ours[2].source, None);
+    assert_eq!(view.ours[2].source_label, None);
+    assert_eq!(view.ours[2].mod_id, None);
+
+    assert_eq!(view.ours[3].source, None);
+    assert_eq!(view.ours[3].mod_id, None);
+
     assert_eq!(view.others.len(), 1);
     assert_eq!(view.others[0].name, "Workshop item 5");
+}
+
+#[test]
+fn split_mod_key_roundtrips_all_sources_and_rejects_bad_keys() {
+    for src in Source::ALL {
+        let key = mod_key(src, "mod-42:v1");
+        assert_eq!(split_mod_key(&key), Some((src, "mod-42:v1")));
+    }
+    assert_eq!(split_mod_key("nexus:"), None);
+    assert_eq!(split_mod_key(":2100"), None);
+    assert_eq!(split_mod_key("bogus:2100"), None);
+    assert_eq!(split_mod_key("2100"), None);
 }
 
 #[test]

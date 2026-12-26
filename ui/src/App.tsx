@@ -1278,7 +1278,12 @@ export function App() {
           )}
           {caps.autoSetup && (
             <Suspense fallback={<Loading />}>
-              <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+              <FirstRunV2
+                after={auto.reply !== null && !auto.reply.firstRun}
+                auto={false}
+                onAsk={askNow}
+                onOpenLocalAi={caps.localAi ? () => run({ kind: "settings", section: "localAi" }) : undefined}
+              />
             </Suspense>
           )}
       {palette === "all" && (
