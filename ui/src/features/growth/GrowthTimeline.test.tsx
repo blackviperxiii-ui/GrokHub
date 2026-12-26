@@ -13,7 +13,7 @@ const item: GrowthEntry = {
   atMs: 1_800_000_000_000, pinned: false, actions: ["pin", "forget", "wrong"], diff: [],
 };
 const soul: GrowthEntry = {
-  id: "soul:9", title: "How Nyx responds (SOUL.md)", kind: "soul", why: "Repeated tone evidence",
+  id: "soul:9", title: "How Nyx responds", kind: "soul", why: "Repeated tone evidence",
   atMs: 1_900_000_000_000, pinned: false, actions: ["undo"], diff: ["- Old tone", "+ New tone"],
 };
 function pane() {
@@ -33,6 +33,15 @@ describe("Growth timeline", () => {
     await user.click(within(list).getByText("Show changed lines"));
     expect(within(list).getByText(/\+ New tone/)).toBeVisible();
     expect(within(list).getByText("Repeated signal")).toBeInTheDocument();
+  });
+
+  it("names a tone change and its actions in plain words", async () => {
+    api.getGrowth.mockResolvedValue([soul]);
+    render(pane());
+    const row = await screen.findByRole("listitem", { name: "How Nyx responds" });
+    expect(within(row).getByText(/^Tone & style update · /)).toBeVisible();
+    expect(screen.getByText("Recent changes and the evidence behind them. Only actions available for each item are shown.")).toBeVisible();
+    expect(screen.queryByText(/SOUL\.md/)).toBeNull();
   });
 
   it("shows only saved action results and rereads that state on a reload", async () => {

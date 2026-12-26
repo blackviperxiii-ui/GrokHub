@@ -12,6 +12,7 @@ import { Toggle } from "./Toggle";
 import { NyxCard } from "./NyxCard";
 import { useNyxTiles } from "./nyx";
 import { COMPANION_NAME, PRODUCT_NAME } from "./brand";
+import { OPEN_EVENT } from "./onboardApi";
 
 export const PERSONALITY_NOTE =
   `${COMPANION_NAME} is the single voice for every chat. Her core stays consistent, and how she responds can evolve with you. Personality changes tone, not safety, approvals, or facts.`;
@@ -23,6 +24,7 @@ export const AGE_CHANGES =
   "What changes: Nyx can use mature humor at the Heat level you pick. Safety boundaries and approvals stay the same.";
 export const AGE_YES = "I'm 18 or older";
 export const AGE_NO = "Not now";
+export const RUN_GET_TO_KNOW = "Run Get to know you";
 export const HEAT = "Heat";
 export const HEAT_HINT =
   'How crude the jokes get. You can also say "roast me harder" or "ease off" in a chat.';
@@ -36,9 +38,12 @@ const HEAT_DIAL: { value: Heat; label: string }[] = [
 export function Personality({
   onOpenSoul,
   onOpenGrowth,
+  getToKnowYou = false,
 }: {
   onOpenSoul?: () => void;
   onOpenGrowth?: () => void;
+  /** Whether this window can open Get to know you; web and phone can't. */
+  getToKnowYou?: boolean;
 } = {}) {
   const [page, setPage] = useState<PersonalityPage | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -86,8 +91,13 @@ export function Personality({
         <p className="note">{PERSONALITY_NOTE}</p>
         {nyx && <p className="card-detail-line plain">{nyx.description}</p>}
         <div className="card-buttons">
-          {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds (SOUL.md)</button>}
+          {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds</button>}
           {onOpenGrowth && <button type="button" className="quiet personality-link" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
+          {getToKnowYou && (
+            <button type="button" className="quiet personality-link" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
+              {RUN_GET_TO_KNOW}
+            </button>
+          )}
         </div>
       </section>
 
