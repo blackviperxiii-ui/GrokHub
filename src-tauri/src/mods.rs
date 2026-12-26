@@ -173,9 +173,20 @@ pub fn client(config_dir: &Path) -> Arc<ModClient> {
 /// This PC's rail: Steam, Battle.net and Minecraft, read at most once a
 /// minute.
 pub fn rail_now(now_ms: u64) -> Rail {
-    if let Some((at, rail)) = &state().rail {
-        if now_ms.saturating_sub(*at) < RAIL_TTL_MS {
-            return rail.clone();
+    rail_read(now_ms, false)
+}
+
+/// Rescan Steam, Battle.net and Minecraft immediately, bypassing the rail cache.
+pub fn rail_refresh(now_ms: u64) -> Rail {
+    rail_read(now_ms, true)
+}
+
+fn rail_read(now_ms: u64, force: bool) -> Rail {
+    if !force {
+        if let Some((at, rail)) = &state().rail {
+            if now_ms.saturating_sub(*at) < RAIL_TTL_MS {
+                return rail.clone();
+            }
         }
     }
     let steam = nyx_core::steam::detect_root()
@@ -211,7 +222,7 @@ pub fn browse_of(name: &str) -> Result<Browse, String> {
 }
 
 /// A Workshop item's Steam client link as its web page; anything else as is.
-fn web_page(url: &str) -> String {
+pub(crate) fn web_page(url: &str) -> String {
     match url.strip_prefix("steam://url/CommunityFilePage/") {
         Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
             format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}")
