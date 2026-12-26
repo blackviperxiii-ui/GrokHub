@@ -189,9 +189,11 @@ pub fn parse_3mf(bytes: &[u8]) -> (Option<Vec<u8>>, Option<Mesh>) {
 }
 
 fn attr_text<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!(" {name}=\"");
-    let at = tag.find(&key)? + key.len();
-    tag[at..].split('"').next()
+    let key = format!("{name}=\"");
+    let (at, _) = tag
+        .match_indices(&key)
+        .find(|(at, _)| tag[..*at].ends_with(|c: char| c.is_ascii_whitespace()))?;
+    tag[at + key.len()..].split('"').next()
 }
 
 fn attr(tag: &str, name: &str) -> Option<f32> {
@@ -786,6 +788,7 @@ mod tests {
         assert_eq!(size(""), Some([2.0, 4.0, 10.0]));
         assert_eq!(size(r#" unit="millimeter""#), Some([2.0, 4.0, 10.0]));
         assert_eq!(size(r#" unit="inch""#), Some([50.8, 101.6, 254.0]));
+        assert_eq!(size("\nunit=\"inch\""), Some([50.8, 101.6, 254.0]));
         assert_eq!(size(r#" unit="parsec""#), None);
     }
 
