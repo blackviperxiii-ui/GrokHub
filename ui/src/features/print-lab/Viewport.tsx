@@ -57,10 +57,12 @@ export function Viewport({
   picked: controlledPicked,
   onPickedChange,
   onSplitDone,
+  modelsKey = 0,
 }: {
   picked?: string;
   onPickedChange?: (model: string) => void;
   onSplitDone?: () => void;
+  modelsKey?: number;
 } = {}) {
   const [models, setModels] = useState<ModelFile[]>([]);
   const [localPicked, setLocalPicked] = useState<string>("");
@@ -108,7 +110,7 @@ export function Viewport({
     return () => {
       live = false;
     };
-  }, []);
+  }, [modelsKey]);
 
   useEffect(() => {
     let live = true;

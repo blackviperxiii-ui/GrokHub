@@ -49,10 +49,20 @@ describe("Active Print rail", () => {
     await user.click(screen.getByRole("button", {name: "Pause"}));
     await user.click(screen.getByRole("button", {name: "Cancel"}));
     expect(onRequest.mock.calls).toEqual([["pause",job],["cancel",job]]);
+    expect(screen.queryByRole("button", { name: "Open in Print Lab" })).toBeNull();
     expect(printActionRequest("cancel",job)).toContain('exact file still match');
     expect(printActionRequest("pause",job)).toContain('"fixture.gcode"');
     view.rerender(<RailProvider bounds={{width: 320,height: 480}}><ActivePrintCard prints={[{...job,state:"finished"}]} onRequest={onRequest}/></RailProvider>);
     expect(screen.queryByRole("region",{name:"Active Print"})).toBeNull();
+  });
+  it("jumps to Print Lab from an active job", async () => {
+    const user = userEvent.setup();
+    const onOpenPrintLab = vi.fn();
+    render(<RailProvider bounds={{ width: 320, height: 480 }}>
+      <ActivePrintCard prints={[job]} onRequest={vi.fn()} onOpenPrintLab={onOpenPrintLab} />
+    </RailProvider>);
+    await user.click(screen.getByRole("button", { name: "Open in Print Lab" }));
+    expect(onOpenPrintLab).toHaveBeenCalledOnce();
   });
   it("uses core priority ahead of filler but never displaces critical", () => {
     const cards = [

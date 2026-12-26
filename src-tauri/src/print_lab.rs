@@ -574,6 +574,21 @@ pub(crate) async fn print_lab_import(app: AppHandle) -> Result<Option<ModelFile>
     }
 }
 
+/// Copy a Library/chat 3D artifact into `print-lab/`.
+#[tauri::command]
+pub(crate) async fn print_lab_import_artifact(
+    state: State<'_, ShellState>,
+    path: String,
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::artifacts::import_print_lab_model(&dir, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Reveal `<config_dir>/print-lab/` in the OS file manager.
 #[tauri::command]
 pub(crate) async fn print_lab_open_folder(state: State<'_, ShellState>) -> Result<(), String> {
@@ -852,5 +867,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_artifact_copies_a_chat_model_and_rejects_outside_paths() {
+        let dir = temp_dir("artifact-import");
+        let attach = dir.join("sessions").join("shell-1").join("attach");
+        std::fs::create_dir_all(&attach).unwrap();
+        let src = attach.join("part.stl");
+        std::fs::write(&src, cube_stl()).unwrap();
+        let imported =
+            crate::artifacts::import_print_lab_model(&dir, &src.display().to_string()).unwrap();
+        assert_eq!(imported.name, "part.stl");
+        assert_eq!(imported.format, "stl");
+        assert_eq!(
+            std::fs::read(dir.join(MODELS_DIR).join("part.stl")).unwrap(),
+            cube_stl()
+        );
+
+        let outside = dir.join("secret.stl");
+        std::fs::write(&outside, cube_stl()).unwrap();
+        assert!(
+            crate::artifacts::import_print_lab_model(&dir, &outside.display().to_string()).is_err()
+        );
+        assert!(!dir.join(MODELS_DIR).join("secret.stl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

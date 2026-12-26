@@ -6184,6 +6184,7 @@ pub fn run() {
             print_lab::print_lab_filament,
             print_lab::print_lab_split,
             print_lab::print_lab_import,
+            print_lab::print_lab_import_artifact,
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,

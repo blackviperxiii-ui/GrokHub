@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,7 @@ vi.mock("./api", () => ({
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
   printLabImport: vi.fn(),
+  printLabImportArtifact: vi.fn(),
   printLabOpenFolder: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
   printLabFilament: vi.fn(),
@@ -89,6 +90,7 @@ describe("PrintLab", () => {
     vi.mocked(loadMesh).mockImplementation(async () => boxMesh(20, 20, 20));
     vi.mocked(api.printLabSplit).mockReset();
     vi.mocked(api.printLabImport).mockReset();
+    vi.mocked(api.printLabImportArtifact).mockReset();
     vi.mocked(api.printLabOpenFolder).mockReset();
     vi.mocked(api.printLabOpenFolder).mockResolvedValue(undefined);
     vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
@@ -113,7 +115,8 @@ describe("PrintLab", () => {
 
     await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
     expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
-    expect(screen.getByLabelText("K2 Plus webcam")).toBeVisible();
+    expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("K2 Plus webcam")).not.toBeInTheDocument();
     expect(await screen.findByText(/Box 1 slot 1: PLA/)).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
@@ -330,6 +333,70 @@ describe("PrintLab", () => {
     await openTab("Printers & CFS");
     expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
     expect(screen.queryByText(/calibrat/i)).not.toBeInTheDocument();
+  });
+
+  it("shows a safe printer thumbnail and live job details, and skips unsafe URIs", async () => {
+    const user = userEvent.setup();
+    const safe = "data:image/png;base64,AAAA";
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      name: "K2 Plus",
+      reachable: true,
+      error: null,
+      model: "K2 Plus",
+      bucket: "Moonraker",
+      state: "printing",
+      file: "fixture.gcode",
+      progressPct: 42,
+      etaSecs: 125,
+      layer: 4,
+      layers: 10,
+      nozzle: { now: 210, target: 215 },
+      bed: { now: 59, target: 60 },
+      chamber: { now: 32, target: 35 },
+      thumbnail: safe,
+      slots: [],
+      k2Plus: true,
+      calibrationDefault: true,
+    });
+    const { rerender } = render(<PrintLab />);
+    await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
+    expect(await screen.findByText("fixture.gcode")).toBeVisible();
+    expect(screen.getByText("Layer 4/10")).toBeVisible();
+    expect(screen.getByText("ETA 3m")).toBeVisible();
+    expect(screen.getByText("Chamber 32/35 °C")).toBeVisible();
+    expect(screen.getByAltText("K2 Plus print preview")).toHaveAttribute("src", safe);
+    expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
+
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      ...(await api.printLabTelemetry("K2 Plus")),
+      thumbnail: "javascript:alert(1)",
+    });
+    rerender(<PrintLab key="unsafe" />);
+    await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
+    expect(await screen.findByText("fixture.gcode")).toBeVisible();
+    expect(screen.queryByAltText("K2 Plus print preview")).not.toBeInTheDocument();
+  });
+
+  it("opens on Printers and CFS when asked, and imports a Library model into Viewport", async () => {
+    vi.mocked(api.printLabImportArtifact).mockResolvedValue({ name: "part.stl", format: "stl" });
+    vi.mocked(api.printLabModels).mockImplementation(async () =>
+      vi.mocked(api.printLabImportArtifact).mock.calls.length > 0
+        ? [
+            { name: "bracket.stl", format: "stl" },
+            { name: "part.stl", format: "stl" },
+          ]
+        : [{ name: "bracket.stl", format: "stl" }],
+    );
+    const printers = render(<PrintLab startTab="printers" />);
+    expect(screen.getByRole("tab", { name: "Printers & CFS" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
+    printers.unmount();
+
+    render(<PrintLab startTab="viewport" importPath="/home/user/.config/NyxAgent/sessions/chat/attach/part.stl" />);
+    expect(api.printLabImportArtifact).toHaveBeenCalledWith(
+      "/home/user/.config/NyxAgent/sessions/chat/attach/part.stl",
+    );
+    await waitFor(() => expect(screen.getByLabelText("Model file")).toHaveValue("part.stl"));
   });
 
   it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {

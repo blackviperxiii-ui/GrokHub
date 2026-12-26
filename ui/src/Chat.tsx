@@ -1951,6 +1951,7 @@ function ChatInner({
   onOpenSettings,
   onSignIn = onOpenSettings,
   onOpenView,
+  onOpenPrintLab,
   onOpenSection,
   onOpenPalette,
   prefill,
@@ -1975,6 +1976,8 @@ function ChatInner({
   /** `/memory`, `/connectors` and the like open their page, and so does a
    * chip that goes somewhere. `false` back: this app has no such page. */
   onOpenView?: (view: View) => boolean | void;
+  /** Jump Chat's active print into Print Lab → Printers & CFS. */
+  onOpenPrintLab?: () => void;
   /** `/plugins` opens the Marketplace page where plugins are on; the rest open their Settings section. */
   onOpenSection?: (section: "labs" | "localAi") => void;
   /** `/palette` opens the command palette. */
@@ -5133,7 +5136,7 @@ function ChatInner({
         {lane}
         {sideWide && (activePrints.length > 0 ? (
           <RailProvider className="chat-snapshot">
-            <ActivePrintCard prints={activePrints} disabled={busy} onRequest={(action, print) => {
+            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
               if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
             }} />
           </RailProvider>
@@ -5176,7 +5179,7 @@ function ChatInner({
               onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
-          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onRequest={(action, print) => {
+          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
             if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
           }} />}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}

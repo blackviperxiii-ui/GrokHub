@@ -546,9 +546,11 @@ function GalleryMore({
 function ArtifactsGallery({
   query,
   onOpenChat,
+  onOpenPrintLab,
 }: {
   query: string;
   onOpenChat?: (id: string) => void;
+  onOpenPrintLab?: (path: string) => void;
 }) {
   const [items, setItems] = useState<ChatArtifact[] | null>(null);
   const [open, setOpen] = useState<{ item: ChatArtifact; attempt: number } | null>(null);
@@ -684,6 +686,11 @@ function ArtifactsGallery({
                   <button type="button" className="quiet" onClick={() => openArtifact(item)}>
                     {item.kind === "model3d" && inShell() ? "Preview 3D model" : "Open"}
                   </button>
+                  {item.kind === "model3d" && onOpenPrintLab && (
+                    <button type="button" className="quiet" onClick={() => onOpenPrintLab(item.path)}>
+                      Open in Print Lab
+                    </button>
+                  )}
                   {item.kind !== "link" && typeof revealChatArtifact === "function" && (
                     <button
                       type="button"
@@ -968,7 +975,10 @@ function CreationsGallery({ query }: { query: string }) {
 }
 
 /** The Library page: Steam and Battle.net covers, with a companion frame. */
-export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = {}) {
+export function Library({
+  onOpenChat,
+  onOpenPrintLab,
+}: { onOpenChat?: (id: string) => void; onOpenPrintLab?: (path: string) => void } = {}) {
   const [page, setPage] = useState<LibraryPage | null>(null);
   const [bnet, setBnet] = useState<BattlenetGame[]>([]);
   const [mission, setMission] = useState<Mission | null>(null);
@@ -1136,7 +1146,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
       {tab === "creations" ? (
         <CreationsGallery query={query} />
       ) : tab === "artifacts" ? (
-        <ArtifactsGallery query={query} onOpenChat={onOpenChat} />
+        <ArtifactsGallery query={query} onOpenChat={onOpenChat} onOpenPrintLab={onOpenPrintLab} />
       ) : (
         <>
           {loadError && <LoadErrorBanner message={loadError} onRetry={retryLoad} />}

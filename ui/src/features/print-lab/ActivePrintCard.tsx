@@ -142,9 +142,10 @@ function eta(secs: number | null): string {
   return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m left` : `${min}m left`;
 }
 
-export function ActivePrintCard({ prints, onRequest, disabled = false }: {
+export function ActivePrintCard({ prints, onRequest, onOpenPrintLab, disabled = false }: {
   prints: readonly TelemetryView[];
   onRequest: (action: PrintAction, print: TelemetryView) => void;
+  onOpenPrintLab?: () => void;
   disabled?: boolean;
 }) {
   const active = prints.filter(isActivePrint);
@@ -172,6 +173,9 @@ export function ActivePrintCard({ prints, onRequest, disabled = false }: {
         <div className="active-print-actions">
           <button type="button" disabled={disabled || !print.file || print.state === "paused"} onClick={() => onRequest("pause", print)}>Pause</button>
           <button type="button" disabled={disabled || !print.file} onClick={() => onRequest("cancel", print)}>Cancel</button>
+          {onOpenPrintLab && (
+            <button type="button" onClick={onOpenPrintLab}>Open in Print Lab</button>
+          )}
         </div>
       </article>;
     })}

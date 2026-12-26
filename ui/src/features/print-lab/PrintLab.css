@@ -35,10 +35,10 @@
   padding: 12px;
 }
 
-.print-lab-webcam {
-  min-height: 96px;
-  display: grid;
-  place-items: center;
+.print-lab-thumb {
+  display: block;
+  width: 100%;
+  height: auto;
   margin: 8px 0;
   background: color-mix(in srgb, currentColor 8%, transparent);
 }

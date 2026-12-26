@@ -122,6 +122,10 @@ export function printLabOpenFolder(): Promise<void> {
   return call<void>("print_lab_open_folder");
 }
 
+export function printLabImportArtifact(path: string): Promise<ModelFile> {
+  return call<ModelFile>("print_lab_import_artifact", { path });
+}
+
 export function chatModelPreview(path: string): Promise<PreviewAsset> {
   return call<PreviewAsset>("chat_model_preview", { path });
 }
