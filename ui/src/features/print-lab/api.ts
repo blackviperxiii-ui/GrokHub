@@ -49,8 +49,14 @@ export interface TelemetryView {
 }
 
 export interface ModelFile {
+  /** Path relative to the Print Lab folder, with forward slashes. */
   name: string;
   format: string;
+  size?: number;
+  /** Milliseconds since the Unix epoch. */
+  modified?: number;
+  /** Parent model name for a split part. */
+  splitOf?: string;
 }
 
 export interface PreviewAsset {
@@ -145,4 +151,36 @@ export function printLabImportArtifact(path: string): Promise<ModelFile> {
 
 export function chatModelPreview(path: string): Promise<PreviewAsset> {
   return call<PreviewAsset>("chat_model_preview", { path });
+}
+
+export async function printLabImportDropped(file: File): Promise<ModelFile> {
+  if (file.size > 32 * 1024 * 1024) throw new Error("That model is over 32 MiB.");
+  const bytesBase64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Couldn't read the dropped model."));
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result !== "string") {
+        reject(new Error("Couldn't read the dropped model."));
+        return;
+      }
+      resolve(result.slice(result.indexOf(",") + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+  return call<ModelFile>("print_lab_import_dropped", { name: file.name, bytesBase64 });
+}
+
+export function printLabRename(
+  name: string,
+  newName: string,
+): Promise<ModelFile & { movedSplits?: [string, string] }> {
+  return call<ModelFile & { movedSplits?: [string, string] }>("print_lab_rename_model", {
+    name,
+    newName,
+  });
+}
+
+export function printLabDelete(name: string): Promise<void> {
+  return call<void>("print_lab_delete_model", { name, confirmed: true });
 }
