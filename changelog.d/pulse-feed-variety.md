@@ -1,1 +1,1 @@
-- Pulse: Today mixes areas with exploration, taste learning, area filters, a variety toggle, and More like this on feed posts.
+- Pulse: Today mixes areas with exploration, taste learning, and More like this on feed posts.
