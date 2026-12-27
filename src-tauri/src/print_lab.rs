@@ -10,7 +10,7 @@ use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
@@ -514,17 +514,69 @@ pub(crate) async fn print_lab_filament(
         .map_err(|e| e.to_string())?
 }
 
+pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
+
+/// Fetch the mesh repair tool when this install does not already have it.
+#[tauri::command]
+pub(crate) async fn print_lab_ensure_mesh_worker(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_mesh_worker(&app, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+    if nyx_core::print3d::mesh_worker::worker_ready(config_dir) {
+        return Ok(());
+    }
+    nyx_core::print3d::mesh_worker::ensure_installed(
+        config_dir,
+        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &mut |progress| {
+            let _ = app.emit(MESH_WORKER_EVENT, progress);
+        },
+    )
+    .map(|_| ())
+}
+
 /// Split a Print Lab model that exceeds the K2 Plus build volume.
 #[tauri::command]
 pub(crate) async fn print_lab_split(
+    app: AppHandle,
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<SplitOutcome, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || split_named_model(&dir, &name))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        split_retrying_missing_worker(&dir, &name, || ensure_mesh_worker(&app, &dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Split with whatever is already on this computer. Download the worker only
+/// when that split failed because the mesh repair tool is missing.
+fn split_retrying_missing_worker(
+    config_dir: &Path,
+    name: &str,
+    ensure: impl FnOnce() -> Result<(), String>,
+) -> Result<SplitOutcome, String> {
+    match split_named_model(config_dir, name) {
+        Ok(outcome) => Ok(outcome),
+        Err(why)
+            if !nyx_core::print3d::mesh_worker::worker_ready(config_dir)
+                && why.contains(nyx_core::print3d::mesh_worker::MISSING) =>
+        {
+            ensure()?;
+            split_named_model(config_dir, name)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// The views Blender rendered last, of the model called `name` when given.
@@ -851,6 +903,20 @@ mod tests {
                 assert!(why.starts_with("Nothing was split: "), "{why}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_of_a_missing_model_does_not_download_the_worker() {
+        let dir = temp_dir("split-missing");
+        let mut downloaded = false;
+        let err = split_retrying_missing_worker(&dir, "nope.stl", || {
+            downloaded = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!downloaded);
+        assert_eq!(err, "That model isn't in the Print Lab folder.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

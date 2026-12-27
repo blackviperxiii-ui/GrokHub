@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../errorText";
 import {
+  onMeshWorkerProgress,
   printLabImport,
   printLabModels,
   printLabOpenFolder,
   printLabPreview,
   printLabSplit,
+  type MeshWorkerProgress,
   type ModelFile,
   type SplitOutcome,
 } from "./api";
@@ -31,9 +33,18 @@ type Load =
 
 type SplitState =
   | { kind: "idle" }
-  | { kind: "busy"; model: string }
+  | { kind: "busy"; model: string; progress: MeshWorkerProgress | null }
   | { kind: "failed"; model: string; text: string }
   | { kind: "done"; model: string; text: string };
+
+function downloadNote(progress: MeshWorkerProgress | null): string {
+  if (!progress || progress.received <= 0) return "Getting the mesh repair tool…";
+  if (progress.total && progress.total > 0) {
+    const pct = Math.min(100, Math.round((progress.received / progress.total) * 100));
+    return `Downloading the mesh repair tool… ${pct}%`;
+  }
+  return `Downloading the mesh repair tool… ${progress.received} bytes`;
+}
 
 function splitFolder(name: string): string {
   const stem = name.replace(/\.[^.]+$/, "") || "model";
@@ -111,7 +122,15 @@ function PickedModel({
           </button>
         </p>
       )}
-      {split.kind === "failed" && <p role="alert">{split.text}</p>}
+      {split.kind === "busy" && <p role="status">{downloadNote(split.progress)}</p>}
+      {split.kind === "failed" && (
+        <p role="alert">
+          {split.text}{" "}
+          <button type="button" onClick={onSplit}>
+            Retry
+          </button>
+        </p>
+      )}
       {split.kind === "done" && <p role="status">{split.text}</p>}
       {load.kind === "ready" && (
         <PreviewBoundary hint="The size and fit check still work.">
@@ -186,13 +205,18 @@ export function Viewport({
   async function splitForK2Plus() {
     if (!picked || splitHere.kind === "busy") return;
     const model = picked;
-    setSplit({ kind: "busy", model });
+    setSplit({ kind: "busy", model, progress: null });
+    const stop = await onMeshWorkerProgress((progress) => {
+      setSplit((now) => (now.kind === "busy" && now.model === model ? { ...now, progress } : now));
+    });
     try {
       const outcome = await printLabSplit(model);
       setSplit({ kind: "done", model, text: splitSummary(model, outcome) });
       onSplitDone?.();
     } catch (err) {
       setSplit({ kind: "failed", model, text: errorText(err) });
+    } finally {
+      stop();
     }
   }
 

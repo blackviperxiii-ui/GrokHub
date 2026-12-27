@@ -1,4 +1,4 @@
-import { call } from "../../transport";
+import { call, subscribe } from "../../transport";
 
 export interface FleetCard {
   name: string;
@@ -112,6 +112,23 @@ export interface SplitOutcome {
 
 export function printLabSplit(name: string): Promise<SplitOutcome> {
   return call<SplitOutcome>("print_lab_split", { name });
+}
+
+export interface MeshWorkerProgress {
+  received: number;
+  total: number | null;
+}
+
+export const MESH_WORKER_EVENT = "print-lab://mesh-worker";
+
+export function printLabEnsureMeshWorker(): Promise<void> {
+  return call<void>("print_lab_ensure_mesh_worker");
+}
+
+export function onMeshWorkerProgress(
+  handler: (progress: MeshWorkerProgress) => void,
+): Promise<() => void> {
+  return subscribe<MeshWorkerProgress>(MESH_WORKER_EVENT, handler);
 }
 
 export function printLabImport(): Promise<ModelFile | null> {

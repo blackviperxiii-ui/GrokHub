@@ -151,14 +151,7 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
             return Some(WorkerLaunch::binary(p));
         }
     }
-    let base = print3d::mesh_worker::install_dir(config_dir);
-    let exe = if cfg!(windows) {
-        format!("{}.exe", print3d::mesh_worker::ENTRY_NAME)
-    } else {
-        print3d::mesh_worker::ENTRY_NAME.to_string()
-    };
-    let installed = base.join(exe);
-    if installed.is_file() {
+    if let Some(installed) = print3d::mesh_worker::sealed_entry(config_dir) {
         return Some(WorkerLaunch::binary(installed));
     }
     let dev_dir = workspace.join("sidecars/mesh-worker");
@@ -170,7 +163,19 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
 }
 
 fn spawn_worker(config_dir: &Path, workspace: &Path) -> Result<MeshWorkerClient, ToolOutput> {
-    let launch = find_worker_launch(config_dir, workspace).ok_or_else(|| {
+    if find_worker_launch(config_dir, workspace).is_none()
+        && print3d::mesh_worker::launch_without_download(config_dir).is_none()
+    {
+        print3d::mesh_worker::ensure_installed(
+            config_dir,
+            &print3d::mesh_worker::HttpFetch,
+            &mut |_| {},
+        )
+        .map_err(|e| ToolOutput::err(format!("Nothing was made: {e}")))?;
+    }
+    let launch = find_worker_launch(config_dir, workspace)
+        .or_else(|| print3d::mesh_worker::launch_without_download(config_dir))
+        .ok_or_else(|| {
         ToolOutput::err(format!(
             "Nothing was made: {}. Every model has to pass its checks before it is saved as 3MF. {MESH_WORKER_ENV} can name a copy of the tool.",
             print3d::mesh_worker::MISSING

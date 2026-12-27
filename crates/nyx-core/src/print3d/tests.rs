@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::matter_sidecar::{is_sealed, Fetch};
+use crate::matter_sidecar::{is_sealed, seal_install, Fetch};
 use crate::model_download::sha256_hex;
 use crate::runtime_download::PlatformAsset;
 
@@ -236,12 +236,141 @@ fn mesh_worker_seals_good_hash_and_refuses_bad_hash() {
     let dirty = Scratch::new("bad-hash");
     m.asset.sha256 = "f".repeat(64);
     let err = download_and_seal(&dirty.0, &m, &BytesFetch(body)).unwrap_err();
-    assert!(err.contains("sha256 mismatch"), "{err}");
+    assert!(err.contains("checksum") || err.contains("sha256"), "{err}");
     assert!(!is_sealed(
         &install_dir(&dirty.0),
         &m.asset.sha256,
         &m.version
     ));
+}
+
+struct ProgressFetch {
+    body: Vec<u8>,
+    fail: Option<String>,
+}
+
+impl Fetch for ProgressFetch {
+    fn open(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.open_with_progress(url, &mut |_, _| {})
+    }
+
+    fn open_with_progress(
+        &self,
+        _url: &str,
+        on: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        if let Some(why) = &self.fail {
+            return Err(why.clone());
+        }
+        let total = self.body.len() as u64;
+        let mid = (self.body.len() / 2).max(1) as u64;
+        on(mid.min(total), Some(total));
+        on(total, Some(total));
+        Ok(self.body.clone())
+    }
+}
+
+#[test]
+fn mesh_worker_download_reports_progress_and_refuses_a_short_body() {
+    let tmp = Scratch::new("progress");
+    let body = tiny_tgz_with_entry();
+    let good = sha256_hex(&body);
+    let m = Manifest {
+        version: "0.1.0-1".into(),
+        platform_key: "linux-x86_64".into(),
+        asset: PlatformAsset {
+            url: "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-linux-x86_64.tar.gz".into(),
+            size: body.len() as u64,
+            sha256: good,
+            format: "tar.gz".into(),
+            version: None,
+        },
+    };
+    let mut seen = Vec::new();
+    let entry = super::mesh_worker::download_and_seal_progress(
+        &tmp.0,
+        &m,
+        &ProgressFetch {
+            body: body.clone(),
+            fail: None,
+        },
+        &mut |p| seen.push((p.received, p.total)),
+    )
+    .unwrap();
+    assert!(entry.is_file());
+    assert_eq!(
+        seen.last().copied(),
+        Some((body.len() as u64, Some(body.len() as u64)))
+    );
+    assert!(seen.len() >= 2, "{seen:?}");
+
+    let short = Scratch::new("short");
+    let mut truncated = m.clone();
+    truncated.asset.size = body.len() as u64 + 9;
+    let err = super::mesh_worker::download_and_seal(
+        &short.0,
+        &truncated,
+        &ProgressFetch { body, fail: None },
+    )
+    .unwrap_err();
+    assert!(err.contains("bytes"), "{err}");
+}
+
+#[test]
+fn mesh_worker_download_failure_can_be_retried() {
+    let tmp = Scratch::new("retry");
+    let body = tiny_tgz_with_entry();
+    let good = sha256_hex(&body);
+    let m = Manifest {
+        version: "0.1.0-1".into(),
+        platform_key: "linux-x86_64".into(),
+        asset: PlatformAsset {
+            url: "https://github.com/blackviperxiii-ui/GrokHub/releases/download/mesh-worker-0.1.0-1/mesh-worker-linux-x86_64.tar.gz".into(),
+            size: body.len() as u64,
+            sha256: good.clone(),
+            format: "tar.gz".into(),
+            version: None,
+        },
+    };
+    let err = super::mesh_worker::download_and_seal(
+        &tmp.0,
+        &m,
+        &ProgressFetch {
+            body: body.clone(),
+            fail: Some("Couldn't download the mesh repair tool (HTTP 404).".into()),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("404"), "{err}");
+    assert!(!is_sealed(&install_dir(&tmp.0), &good, &m.version));
+
+    let entry =
+        super::mesh_worker::download_and_seal(&tmp.0, &m, &ProgressFetch { body, fail: None })
+            .unwrap();
+    assert!(entry.is_file());
+    assert!(is_sealed(&install_dir(&tmp.0), &good, &m.version));
+}
+
+#[test]
+fn unsealed_mesh_worker_is_not_treated_as_installed() {
+    let tmp = Scratch::new("unsealed");
+    let dir = install_dir(&tmp.0);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        format!("{ENTRY_NAME}.exe")
+    } else {
+        ENTRY_NAME.to_string()
+    });
+    fs::write(&exe, b"partial").unwrap();
+
+    if let Some(launch) = super::mesh_worker::launch_without_download(&tmp.0) {
+        assert_ne!(launch.program, exe);
+    }
+
+    let manifest = super::mesh_worker::manifest_for_host().expect("host mesh worker manifest");
+    seal_install(&dir, &manifest.asset.sha256, &manifest.version).unwrap();
+    let launch = super::mesh_worker::launch_without_download(&tmp.0).unwrap();
+    assert_eq!(launch.program, exe);
 }
 
 #[cfg(unix)]

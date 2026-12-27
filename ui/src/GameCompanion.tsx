@@ -12,6 +12,13 @@ export type CompanionTarget =
   | { kind: "steam"; appId: number; lastPlayed: number }
   | { kind: "battlenet"; seed: number };
 
+/** Steam app ids supported by Valve Game State Integration (Counter-Strike 2, Dota 2). */
+const GAME_WATCH_STEAM_APP_IDS = new Set([730, 570]);
+
+export function supportsGameWatch(target: CompanionTarget): boolean {
+  return target.kind === "steam" && GAME_WATCH_STEAM_APP_IDS.has(target.appId);
+}
+
 /** Note key used for load_notes / save_notes. */
 export function noteIdFor(target: CompanionTarget): number {
   return target.kind === "steam" ? target.appId : target.seed;
@@ -229,7 +236,7 @@ export function GameCompanion({
           <ExternalLink href={frame.guidesUrl}>Top-rated community guides</ExternalLink>
         </p>
       )}
-      <GameWatch compact />
+      {supportsGameWatch(target) && <GameWatch compact />}
       {children && (
         <div className="game-companion-slot" aria-label="Game screen">
           {children}
