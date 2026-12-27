@@ -1707,7 +1707,7 @@ mod tests {
             let name = store.file_name().unwrap();
             let sneaky = store.parent().unwrap().join("nope").join("..").join(name);
             let out = write_to(&cfg, &ws, &sneaky);
-            assert!(out.failed, "{}", out.text);
+            assert!(out.failed, "write tool should refuse to change consent files");
             assert_eq!(out.text, "only your click changes the consent files");
             assert_eq!(std::fs::read_to_string(&store).unwrap(), "{}");
             assert!(!store.parent().unwrap().join("nope").exists());
@@ -1848,9 +1848,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marks).unwrap(), "notes.md\n");
         // A project's own files of these names are fine.
         let out = write_to(&cfg, &ws, &ws.join("trusted_folders.json"));
-        assert!(!out.failed, "{}", out.text);
+        assert!(!out.failed, "write tool should write the project trusted_folders.json");
         let out = write_to(&cfg, &ws, &ws.join("grokhub/tainted-files"));
-        assert!(!out.failed, "{}", out.text);
+        assert!(!out.failed, "write tool should write the project grokhub/tainted-files");
         let _ = std::fs::remove_dir_all(&root);
     }
 
