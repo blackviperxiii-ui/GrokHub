@@ -1211,7 +1211,7 @@ export function App() {
           {canHalt && haltShown(desktopOn, busy) && <HaltButton onHalt={halt} />}
           <ActivityDock
             items={Object.values(activity)}
-            onOpenChat={() => setView("chat")}
+            onOpenChat={(chat) => (printLabChat.owns(chat) ? openSaved(chat) : setView("chat"))}
             onOpenAutomations={() => setView("automations")}
             cardFor={(chat) => cardChats[chat]}
             onOpenCard={(id) => {

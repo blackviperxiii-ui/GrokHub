@@ -1,6 +1,7 @@
 import {
   answerElicit,
   cancelChat,
+  helperQuestions,
   listChats,
   loadChat,
   onChatEvent,
@@ -21,6 +22,15 @@ export const PRINT_LAB_CHAT_KEY = "nyx.print-lab.chat";
 export const PRINT_LAB_CHAT_TITLE = "Print Lab";
 export const PRINT_LAB_CHAT_LINES = 40;
 
+export function isPrintLabChat(id: string): boolean {
+  return id.startsWith(PRINT_LAB_CHAT_PREFIX);
+}
+
+/** Who shows the turn that runs now. "chat": it was sent from Chat, or a
+ * helper woke it, and Chat shows its questions, so no question is asked in two
+ * places. */
+export type PrintLabTurn = "none" | "here" | "chat";
+
 /** A question from the chat, until the turn that asked it ends. */
 export type PrintLabAsk = {
   item: ElicitItem;
@@ -35,7 +45,7 @@ export type PrintLabChatState = {
   lines: TranscriptLine[];
   said: string | null;
   reply: ReplyFold;
-  running: boolean;
+  turn: PrintLabTurn;
   asks: PrintLabAsk[];
   draft: string;
   error: string | null;
@@ -44,7 +54,7 @@ export type PrintLabChatState = {
 function savedChat(): string | null {
   try {
     const id = localStorage.getItem(PRINT_LAB_CHAT_KEY);
-    return id?.startsWith(PRINT_LAB_CHAT_PREFIX) ? id : null;
+    return id && isPrintLabChat(id) ? id : null;
   } catch {
     return null;
   }
@@ -75,7 +85,7 @@ export function createPrintLabChat() {
     lines: [],
     said: null,
     reply: EMPTY_REPLY,
-    running: false,
+    turn: "none",
     asks: [],
     draft: "",
     error: null,
@@ -83,7 +93,6 @@ export function createPrintLabChat() {
   const listeners = new Set<() => void>();
   let listening: Promise<unknown> | null = null;
   let loads = 0;
-  let sending = false;
 
   function set(next: Partial<PrintLabChatState>) {
     state = { ...state, ...next };
@@ -93,11 +102,10 @@ export function createPrintLabChat() {
   const helperAsks = () => state.asks.filter(({ item }) => item.helper && !item.answer);
 
   /** The turn is over: its reply is in the saved chat, and only a helper's
-   * question still waits. An answered card stays until the next message. A
-   * message sent from here runs until its call returns, just after `done`. */
-  function endTurn() {
+   * question still waits. An answered card stays until the next message. */
+  function endTurn(turn: PrintLabTurn = "none") {
     set({
-      running: sending,
+      turn,
       said: null,
       reply: EMPTY_REPLY,
       asks: state.asks.filter(({ item }) => item.helper || item.answer),
@@ -107,22 +115,19 @@ export function createPrintLabChat() {
   function onEvent({ conversationId, event, helper }: ChatEnvelope) {
     if (conversationId !== state.chat) return;
     if (event.kind === "elicit") {
-      // A turn started in Chat shows its question there.
-      if (!helper && !state.running) return;
+      if (!helper && state.turn !== "here") return;
       if (state.asks.some(({ item }) => item.id === event.id)) return;
       set({ asks: [...state.asks, { item: { ...event, answer: null, helper }, tries: 0 }] });
       return;
     }
-    if (event.kind === "awake") {
-      set({ running: true });
-      return;
-    }
     if (helper) return;
+    if (state.turn === "none" && ["awake", "thought", "text", "tool"].includes(event.kind)) set({ turn: "chat" });
     const reply = foldReply(state.reply, event);
     if (reply !== state.reply) set({ reply });
     if (event.kind === "error") set({ error: event.message });
     if (event.kind === "done") {
-      endTurn();
+      // A message sent from here runs until its call returns, just after this.
+      endTurn(state.turn === "here" ? "here" : "none");
       void refresh();
     }
   }
@@ -144,7 +149,9 @@ export function createPrintLabChat() {
     const load = ++loads;
     try {
       const { lines } = await loadChat(chat, PRINT_LAB_CHAT_LINES);
-      if (load === loads && state.chat === chat) set({ lines });
+      if (load !== loads || state.chat !== chat) return;
+      set({ lines });
+      await matchHelperAsks(chat);
     } catch (err) {
       const saved = await listChats().then(
         (rows) => rows.some((row) => row.id === chat),
@@ -160,6 +167,18 @@ export function createPrintLabChat() {
     }
   }
 
+  /** A helper's question can be answered in Chat, or asked before the drawer
+   * first opened. */
+  async function matchHelperAsks(chat: string) {
+    const shown = helperAsks().map(({ item }) => item.id);
+    const waiting = await helperQuestions(chat).catch(() => null);
+    if (!waiting || state.chat !== chat) return;
+    const still = new Set(waiting.map((event) => (event.kind === "elicit" ? event.id : "")));
+    const gone = new Set(shown.filter((id) => !still.has(id)));
+    if (gone.size > 0) set({ asks: state.asks.filter(({ item }) => item.answer || !gone.has(item.id)) });
+    waiting.forEach((event) => onEvent({ conversationId: chat, event, helper: true }));
+  }
+
   return {
     get: () => state,
     subscribe(tell: () => void) {
@@ -170,24 +189,24 @@ export function createPrintLabChat() {
     },
     /** The chat on screen when Print Lab is, for reply notices. */
     shownChat: () => (state.open ? (state.chat ?? undefined) : undefined),
-    /** `chat` is this one and its turn runs, so its questions wait here. */
-    owns: (chat: string) => state.running && state.chat === chat,
+    /** `chat` is this one and its turn was sent from here, so its questions
+     * wait here. */
+    owns: (chat: string) => state.turn === "here" && state.chat === chat,
 
     setOpen(open: boolean) {
       set({ open });
       if (!open) return;
       listen().catch((err: unknown) => set({ error: errorText(err) }));
-      if (!state.running) void refresh(true);
+      if (state.turn === "none") void refresh(true);
     },
     setDraft: (draft: string) => set({ draft }),
 
     /** Sends `text`. `untyped` names the parts of it the person didn't type. */
     async say(text: string, untyped: string[] = []) {
       const message = text.trim();
-      if (!message || state.running) return;
-      sending = true;
+      if (!message || state.turn !== "none") return;
       set({
-        running: true,
+        turn: "here",
         said: message,
         reply: EMPTY_REPLY,
         asks: helperAsks(),
@@ -203,13 +222,16 @@ export function createPrintLabChat() {
           saveChat(chat);
           set({ chat });
         }
-        await sendChat(chat, message, undefined, [], untyped);
-        if (fresh) await renameChat(chat, PRINT_LAB_CHAT_TITLE).catch(() => {});
+        try {
+          await sendChat(chat, message, undefined, [], untyped);
+        } finally {
+          // A turn that failed late is saved too.
+          if (fresh) await renameChat(chat, PRINT_LAB_CHAT_TITLE).catch(() => {});
+        }
         await refresh();
       } catch (err) {
         set({ error: errorText(err), draft: state.draft || message });
       } finally {
-        sending = false;
         endTurn();
       }
     },
@@ -221,6 +243,8 @@ export function createPrintLabChat() {
       } catch (err) {
         set({ error: errorText(err) });
       }
+      // A turn that broke off before its `done` would hold the box for good.
+      if (state.turn === "chat") endTurn();
     },
 
     async answer(item: ElicitItem, action: ElicitAction, value: string, field?: string) {
@@ -236,8 +260,9 @@ export function createPrintLabChat() {
       try {
         await answerElicit(chat, item.id, action, field ?? item.fieldName, value);
       } catch (err) {
-        // The agent never got it and still asks: give the card back.
-        mark(null, 1);
+        // The agent never got it. While it still asks, give the card back.
+        if (state.turn === "here" || item.helper) mark(null, 1);
+        else set({ asks: state.asks.filter((ask) => ask.item.id !== item.id) });
         set({ error: errorText(err) });
       }
     },

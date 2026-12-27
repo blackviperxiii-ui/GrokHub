@@ -69,6 +69,7 @@ describe("ActivityDock", () => {
 
     await userEvent.click(within(rows[0]).getByRole("button", { name: "Review" }));
     expect(onOpenChat).toHaveBeenCalledTimes(1);
+    expect(onOpenChat).toHaveBeenCalledWith("shell-2");
     await userEvent.click(toggle);
     await userEvent.click(
       within(within(dock).getByRole("listitem", { name: "summarize my inbox" })).getByRole("button", {

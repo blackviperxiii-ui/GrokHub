@@ -22,7 +22,7 @@ export function ActivityDock({
   now: fixedNow,
 }: {
   items: ActivityItem[];
-  onOpenChat: () => void;
+  onOpenChat: (chat: string) => void;
   onOpenAutomations: () => void;
   /** The work card a chat works, if any (keyed by conversation id). */
   cardFor?: (conversationId: string) => string | undefined;
@@ -87,7 +87,7 @@ export function ActivityDock({
                   className="quiet"
                   onClick={() => {
                     setOpen(false);
-                    if (item.kind === "chat") onOpenChat();
+                    if (item.kind === "chat") onOpenChat(item.key.slice("chat:".length));
                     else onOpenAutomations();
                   }}
                 >

@@ -116,6 +116,7 @@ import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
 import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
+import { isPrintLabChat, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
@@ -2623,7 +2624,8 @@ function ChatInner({
 
   function leaveChat(id: string) {
     parkOpenChat();
-    if (!runningChats.current.has(id)) closeChat(id).catch(() => {});
+    // Closing a chat stops its turn, and Print Lab may run one in this chat.
+    if (!runningChats.current.has(id) && !printLabChat.owns(id)) closeChat(id).catch(() => {});
   }
 
   function applyToChat(id: string, update: (now: Item[]) => Item[]) {
@@ -2843,7 +2845,8 @@ function ChatInner({
   function openChat(id: string) {
     // Picking the chat on screen keeps it, and drops a pick still waiting.
     if (id === conversationId) {
-      opening.current += 1;
+      const again = ++opening.current;
+      if (isPrintLabChat(id)) reloadPrintLab(id, again);
       return;
     }
     touched.current = true;
@@ -2861,6 +2864,24 @@ function ChatInner({
       },
       (err) => {
         if (opening.current === pick) setError(String(err));
+      },
+    );
+  }
+  /** Print Lab's drawer talks in this chat too, so what is on screen can be
+   * old. A helper's open question isn't in the saved lines, so it stays. */
+  function reloadPrintLab(id: string, pick: number) {
+    if (runningChats.current.has(id)) return;
+    loadChat(id).then(
+      (transcript) => {
+        if (opening.current !== pick || openNow.current !== id || runningChats.current.has(id)) return;
+        setItems((now) => [
+          ...itemsFrom(transcript),
+          ...now.filter((item) => item.kind === "elicit" && item.helper && item.answer === null),
+        ]);
+        setEarlier(transcript.earlier);
+      },
+      () => {
+        // Nothing saved yet, so what is on screen is all there is.
       },
     );
   }

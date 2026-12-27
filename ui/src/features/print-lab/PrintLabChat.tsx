@@ -80,10 +80,11 @@ export function PrintLabChat({
   onOpenChat?: (chat: string) => void;
   store?: PrintLabChatStore;
 }) {
-  const { open, chat, lines, said, reply, running, asks, draft, error } = useSyncExternalStore(
+  const { open, chat, lines, said, reply, turn, asks, draft, error } = useSyncExternalStore(
     store.subscribe,
     store.get,
   );
+  const running = turn !== "none";
   const waiting = waitingAsks(asks) > 0;
   if (!open) return null;
   return (
@@ -92,7 +93,7 @@ export function PrintLabChat({
         <h2>{PRODUCT_NAME}</h2>
         {onOpenChat && chat && (
           // Chat can't draw a turn it didn't start, so this waits for the end.
-          <button type="button" className="quiet" disabled={running} onClick={() => onOpenChat(chat)}>
+          <button type="button" className="quiet" disabled={turn === "here"} onClick={() => onOpenChat(chat)}>
             Open in Chat
           </button>
         )}
@@ -128,6 +129,7 @@ export function PrintLabChat({
         onStop={() => void store.stop()}
         follow
       >
+        {turn === "chat" && <p className="note">This reply was started in Chat. If it asks something, answer there.</p>}
         {waiting && <p role="status">{PRODUCT_NAME} waits for your answer.</p>}
         {asks.map(({ item, tries }) => (
           <ElicitCard

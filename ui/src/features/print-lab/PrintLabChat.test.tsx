@@ -9,6 +9,7 @@ import { createPrintLabChat, PRINT_LAB_CHAT_KEY, type PrintLabChatStore } from "
 vi.mock("../../api", () => ({
   answerElicit: vi.fn(),
   cancelChat: vi.fn(),
+  helperQuestions: vi.fn(),
   listChats: vi.fn(),
   loadChat: vi.fn(),
   onChatEvent: vi.fn(),
@@ -59,6 +60,7 @@ beforeEach(() => {
   localStorage.clear();
   vi.mocked(api.loadChat).mockResolvedValue(transcript([]));
   vi.mocked(api.listChats).mockResolvedValue([]);
+  vi.mocked(api.helperQuestions).mockResolvedValue([]);
   vi.mocked(api.renameChat).mockResolvedValue(undefined);
   vi.mocked(api.cancelChat).mockResolvedValue(undefined);
   vi.mocked(api.answerElicit).mockResolvedValue(undefined);
@@ -180,6 +182,38 @@ describe("PrintLabChat", () => {
     expect(screen.queryByRole("button", { name: /needs your answer/ })).toBeNull();
   });
 
+  it("shows a helper's question once, and lets it go when it was answered in Chat", async () => {
+    localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
+    vi.mocked(api.helperQuestions).mockResolvedValue([PREFLIGHT]);
+    const store = createPrintLabChat();
+    store.setOpen(true);
+    show(store);
+    expect(await screen.findByRole("button", { name: "Start print" })).toBeVisible();
+    await act(async () => emit({ conversationId: SAVED, event: PREFLIGHT, helper: true }));
+    expect(screen.getAllByRole("button", { name: "Start print" })).toHaveLength(1);
+
+    vi.mocked(api.helperQuestions).mockResolvedValue([]);
+    await act(async () => store.setOpen(true));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Start print" })).toBeNull());
+  });
+
+  it("follows a turn started in Chat, holds Send, and Stop frees the box when no end comes", async () => {
+    localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
+    const user = userEvent.setup();
+    const store = createPrintLabChat();
+    store.setOpen(true);
+    show(store);
+    await waitFor(() => expect(api.onChatEvent).toHaveBeenCalledTimes(1));
+    await act(async () => emit({ conversationId: SAVED, event: { kind: "awake" } }));
+    expect(screen.getByText(/started in Chat/)).toBeVisible();
+    expect(store.owns(SAVED)).toBe(false);
+    await act(async () => store.say("me too"));
+    expect(api.sendChat).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(api.cancelChat).toHaveBeenCalledWith(SAVED);
+    expect(await screen.findByRole("button", { name: "Send" })).toBeVisible();
+  });
+
   it("leaves a question to Chat when the turn was sent there", async () => {
     localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
     const store = createPrintLabChat();
@@ -235,7 +269,7 @@ describe("PrintLabChat", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     await act(async () => emit({ conversationId: sentTo(), event: { kind: "done", stop: "end_turn" } }));
     await act(async () => finish("end_turn"));
-    await waitFor(() => expect(store.get().running).toBe(false));
+    await waitFor(() => expect(store.get().turn).toBe("none"));
     expect(store.get().chat).toBe(sentTo());
     expect(localStorage.getItem(PRINT_LAB_CHAT_KEY)).toBe(sentTo());
   });
