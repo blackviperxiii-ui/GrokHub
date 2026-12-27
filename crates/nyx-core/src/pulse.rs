@@ -387,7 +387,7 @@ pub fn pulse_area(card: &UpdateCard) -> String {
         hint.push_str(tag);
         hint.push(' ');
     }
-    if let Some(pack) = pack_named_in(&hint) {
+    if let Some(pack) = crate::pulse_starter::best_pack_named_in(&hint) {
         return pack.id.to_string();
     }
     if let Some((kind, entry)) = card_source_place(card) {
@@ -400,7 +400,7 @@ pub fn pulse_area(card: &UpdateCard) -> String {
 
 /// Pack or category for a free-text topic, used to spread searches.
 pub fn topic_area(text: &str) -> String {
-    pack_named_in(text)
+    crate::pulse_starter::best_pack_named_in(text)
         .map(|p| p.id.to_string())
         .unwrap_or_else(|| categorize(text).key().to_string())
 }
@@ -444,16 +444,6 @@ pub fn preference_words(card: &UpdateCard) -> Vec<String> {
         push(card_category(card).label(), &mut out);
     }
     out
-}
-
-fn pack_named_in(text: &str) -> Option<&'static crate::pulse_starter::Pack> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    crate::pulse_starter::PACKS
-        .iter()
-        .find(|pack| pack.named_in(text))
 }
 
 fn card_source_place(card: &UpdateCard) -> Option<(crate::pulse_sources::SourceKind, String)> {
@@ -1306,6 +1296,17 @@ pub fn feed_day(cards: &[UpdateCard], inputs: &PulseInputs) -> (Vec<UpdateCard>,
     feed_day_ranked(cards, inputs, |_| true, std::convert::identity)
 }
 
+/// Like [`feed_day_ranked`], with persisted area taste and variety mode.
+pub fn feed_day_ranked_for(
+    cards: &[UpdateCard],
+    inputs: &PulseInputs,
+    allowed: impl Fn(&UpdateCard) -> bool,
+    rank: impl FnOnce(Vec<UpdateCard>) -> Vec<UpdateCard>,
+    profile: &crate::interests::InterestProfile,
+) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
+    feed_day_ranked_profile(cards, inputs, allowed, rank, Some(profile))
+}
+
 /// Personalize eligible cards before applying today's limits: a relevant
 /// recent post can win a slot, but never displace a newer day's boundary or
 /// break the per-source diversity cap. Areas are mixed in Today so the top
@@ -1316,6 +1317,16 @@ pub fn feed_day_ranked(
     inputs: &PulseInputs,
     allowed: impl Fn(&UpdateCard) -> bool,
     rank: impl FnOnce(Vec<UpdateCard>) -> Vec<UpdateCard>,
+) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
+    feed_day_ranked_profile(cards, inputs, allowed, rank, None)
+}
+
+fn feed_day_ranked_profile(
+    cards: &[UpdateCard],
+    inputs: &PulseInputs,
+    allowed: impl Fn(&UpdateCard) -> bool,
+    rank: impl FnOnce(Vec<UpdateCard>) -> Vec<UpdateCard>,
+    profile: Option<&crate::interests::InterestProfile>,
 ) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
     let now = inputs.now_ms;
     let mut posts: Vec<UpdateCard> = cards
@@ -1341,8 +1352,9 @@ pub fn feed_day_ranked(
         }
     }
     let mixed = mix_by_area(fresh_kept, pulse_area);
+    let diversified = diversify_today(mixed, inputs.now_ms, profile);
     let mut today = Vec::new();
-    for card in mixed {
+    for card in diversified {
         if today.len() < TODAY_MAX {
             today.push(card);
         } else {
@@ -1350,6 +1362,69 @@ pub fn feed_day_ranked(
         }
     }
     (today, older)
+}
+
+/// Apply the three-stage diversity rerank to today's eligible posts.
+pub fn diversify_today(
+    cards: Vec<UpdateCard>,
+    now_ms: u64,
+    profile: Option<&crate::interests::InterestProfile>,
+) -> Vec<UpdateCard> {
+    if cards.len() <= 1 {
+        return cards;
+    }
+    let empty_betas = std::collections::BTreeMap::new();
+    let betas = profile.map(|p| &p.area_betas).unwrap_or(&empty_betas);
+    let variety = if profile.is_some_and(|p| p.variety_more) {
+        crate::pulse_diversity::VarietyMode::MoreVariety
+    } else {
+        crate::pulse_diversity::VarietyMode::Balanced
+    };
+    let lock_in =
+        profile.is_some_and(|p| p.lock_in_pages > 0) || crate::area_taste::locked_in(betas, now_ms);
+    let mut area_count_24h = std::collections::BTreeMap::new();
+    let mut impressions = std::collections::BTreeMap::new();
+    for card in &cards {
+        let area = pulse_area(card);
+        *area_count_24h.entry(area.clone()).or_insert(0) += 1;
+        let n = betas
+            .get(&area)
+            .map(|b| b.impressions_in(now_ms, crate::area_taste::IMPRESSION_WINDOW_MS))
+            .unwrap_or(0);
+        impressions.insert(area, n);
+    }
+    let n = cards.len() as f64;
+    let cands: Vec<crate::pulse_diversity::Cand> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, card)| crate::pulse_diversity::Cand {
+            id: card.id.clone(),
+            area: pulse_area(card),
+            source: post_source(card).to_string(),
+            base: ((n - i as f64) / n).clamp(0.05, 1.0),
+            created_at: card.created_at,
+        })
+        .collect();
+    let opts = crate::pulse_diversity::RankOpts {
+        variety,
+        lock_in,
+        now_ms,
+        seed: now_ms ^ 0x9e37_79b9,
+        betas,
+        area_count_24h: &area_count_24h,
+        impressions: &impressions,
+    };
+    let order = crate::pulse_diversity::rerank(cands, &opts);
+    let mut by_id: std::collections::BTreeMap<String, UpdateCard> =
+        cards.into_iter().map(|c| (c.id.clone(), c)).collect();
+    let mut out = Vec::new();
+    for id in order {
+        if let Some(card) = by_id.remove(&id) {
+            out.push(card);
+        }
+    }
+    out.extend(by_id.into_values());
+    out
 }
 
 /// The Feed view as one list: today's set first, then the older posts.
@@ -3549,6 +3624,31 @@ mod tests {
             vec!["a1", "b1", "c1", "a2", "a3"]
         );
         assert_eq!(mixed.len(), 5);
+    }
+
+    #[test]
+    fn muted_area_never_enters_today() {
+        let now = 90_000_000;
+        let mut keep = source_post("keep", "food 0", now - 1);
+        keep.title = "Pasta dough tips".into();
+        keep.pulse.because = Some("pasta".into());
+        let mut muted = source_post("muted", "rust 0", now - 2);
+        muted.title = "Rust compiler notes".into();
+        muted.pulse.because = Some("Rust".into());
+        let inputs = PulseInputs {
+            now_ms: now,
+            ..Default::default()
+        };
+        let (today, _) = feed_day_ranked(
+            &[keep, muted],
+            &inputs,
+            |c| pulse_area(c) != "programming",
+            std::convert::identity,
+        );
+        assert_eq!(
+            today.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["keep"]
+        );
     }
 
     #[test]

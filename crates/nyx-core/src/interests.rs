@@ -183,7 +183,7 @@ pub struct InterestGraph {
     pub edges: Vec<InterestEdge>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InterestProfile {
     #[serde(default)]
     pub topics: Vec<Interest>,
@@ -202,6 +202,15 @@ pub struct InterestProfile {
     /// Cross-chat evidence and connection edges.
     #[serde(default)]
     pub graph: InterestGraph,
+    /// Discounted Beta taste per Pulse area.
+    #[serde(default)]
+    pub area_betas: std::collections::BTreeMap<String, crate::area_taste::AreaBeta>,
+    /// Balanced, or more exploration on Today.
+    #[serde(default)]
+    pub variety_more: bool,
+    /// Pages left on the lock-in circuit breaker.
+    #[serde(default)]
+    pub lock_in_pages: u8,
 }
 
 /// Trimmed, single-spaced, no bullet or trailing period, at most TOPIC_CHARS.
@@ -385,6 +394,10 @@ impl InterestProfile {
             }
         }
         self.edge_feedback(text, anchor, signal, now_ms);
+        let area = crate::pulse::topic_area(text);
+        let reward = crate::area_taste::signal_reward(signal);
+        let implicit = matches!(signal, InterestSignal::Opened);
+        crate::area_taste::observe_area(&mut self.area_betas, &area, reward, implicit, now_ms);
         moved
     }
 
@@ -674,6 +687,36 @@ impl InterestProfile {
                     q,
                     Some(anchor.clone()),
                 ));
+            }
+        }
+        if out.len() < max && !self.topics.is_empty() {
+            for pack in crate::pulse_starter::PACKS {
+                if out.len() >= max {
+                    break;
+                }
+                if self
+                    .topics
+                    .iter()
+                    .any(|t| t.muted && pack.named_in(&t.topic))
+                {
+                    continue;
+                }
+                if self
+                    .removed
+                    .iter()
+                    .any(|r| pack.named_in(r) || r.eq_ignore_ascii_case(pack.id))
+                {
+                    continue;
+                }
+                let followed = self.topics.iter().any(|t| pack.named_in(&t.topic));
+                if followed {
+                    continue;
+                }
+                let q = pack.label.to_string();
+                if !seen_q.insert(q.to_lowercase()) {
+                    continue;
+                }
+                out.push(crate::pulse_sources::Related::untracked(q, None));
             }
         }
         out
@@ -1462,7 +1505,10 @@ mod tests {
             .iter()
             .any(|e| e.from == "Rust" && e.to == "async runtimes" && e.chat_ids == ["a"]));
         // One co-mention chat is not enough to probe; neighbor is also already a ready interest.
-        assert!(p.probe_queries(PROBE_MAX).is_empty());
+        assert!(p
+            .probe_queries(PROBE_MAX)
+            .iter()
+            .all(|r| r.query != "async runtimes"));
         // A neighbor that is not itself a ready interest can be probed after two chats.
         p.graph.edges.push(InterestEdge {
             from: "Rust".into(),
@@ -1473,12 +1519,12 @@ mod tests {
             closed: false,
             last_seen_ms: 11,
         });
-        assert_eq!(
+        assert!(
             p.probe_queries(PROBE_MAX)
                 .iter()
-                .map(|r| (r.query.as_str(), r.topic.as_deref()))
-                .collect::<Vec<_>>(),
-            vec![("systems programming", Some("Rust"))]
+                .any(|r| r.query == "systems programming" && r.topic.as_deref() == Some("Rust")),
+            "{:?}",
+            p.probe_queries(PROBE_MAX)
         );
         p.feedback_anchored(
             "Why systems programming is hard",

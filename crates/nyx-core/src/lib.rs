@@ -138,6 +138,7 @@ pub mod ideas;
 pub mod image_engine;
 pub mod imagine;
 pub use nyx_proto::inhabit;
+pub mod area_taste;
 pub mod ask_offers;
 pub mod board_watch;
 /// The conversation core under every personality.
@@ -217,6 +218,7 @@ pub mod project;
 pub mod protected_surface;
 pub mod pulse;
 pub mod pulse_auto;
+pub mod pulse_diversity;
 pub mod pulse_ideas;
 pub mod pulse_sources;
 pub mod pulse_starter;
