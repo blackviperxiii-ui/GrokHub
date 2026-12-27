@@ -1,5 +1,16 @@
 import { viewingReply, shouldNotifyReplyFinished } from "./features/chat/replyNotifications";
-import { Activity, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { errorText } from "./errorText";
 import { PageBoundary } from "./features/page-boundary/PageBoundary";
 import { openProjectPicker } from "./features/projects/ProjectChip";
@@ -53,6 +64,7 @@ import { ActivityDock } from "./ActivityDock";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
+import { printLabChat } from "./features/print-lab/chatStore";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -312,7 +324,8 @@ export function App() {
   const chatShown = dockOn
     ? isDockable(view) && syncedDockLayout.panes.some((pane) => pane.tabs[pane.active] === "chat")
     : view === "chat";
-  const viewedChat = chatShown ? chatSession : undefined;
+  const drawerChat = useSyncExternalStore(printLabChat.subscribe, printLabChat.shownChat);
+  const viewedChat = chatShown ? chatSession : view === "print-lab" ? drawerChat : undefined;
   const viewedChatRef = useRef<string | undefined>(undefined);
   const remoteRef = useRef(Boolean(caps.remote));
   useLayoutEffect(() => {
@@ -816,6 +829,12 @@ export function App() {
   /** A saved chat, opened in Chat as History opens one. The web app has no
    * History, so there it switches to the browser's own chat. */
   function openSaved(id: string) {
+    // Chat can't draw a turn it didn't start, and an approval may wait in this one.
+    if (printLabChat.owns(id)) {
+      printLabChat.setOpen(true);
+      setView("print-lab");
+      return;
+    }
     if (caps.remote) setPrefill((now) => ({ text: "", n: (now?.n ?? 0) + 1, conversationId: id }));
     else setOpen((now) => ({ id, n: (now?.n ?? 0) + 1 }));
     setView("chat");
@@ -1113,6 +1132,7 @@ export function App() {
               key={printLabJump.n}
               startTab={printLabJump.tab}
               importPath={printLabJump.modelPath}
+              onOpenChat={openSaved}
             />
           </Page>
         ) : null;

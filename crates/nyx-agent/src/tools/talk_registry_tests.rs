@@ -264,3 +264,30 @@ fn hangout_picture_and_video_asks_offer_media_tools_up_front() {
     );
     assert!(wire(&after_vid).starts_with(wire(&after_img).trim_end_matches(']')));
 }
+
+#[test]
+fn print_lab_chat_offers_its_tools_up_front_and_other_chats_do_not() {
+    let lab = "shell-printlab-reg-1";
+    let other = "shell-reg-print-lab-other";
+    ensure_pinned_tools(lab);
+    ensure_pinned_tools(other);
+
+    // These three show with no printer saved and no Blender installed.
+    let sent = names(&turn(lab, &chat(), ON));
+    for name in ["print3d_printers", "blender_inspect_scene", "cad_status"] {
+        assert!(sent.iter().any(|n| n == name), "{name}: {sent:?}");
+    }
+    let plain = names(&turn(other, &chat(), ON));
+    assert!(
+        !plain
+            .iter()
+            .any(|n| n.starts_with("print3d_") || n.starts_with("cad_")),
+        "{plain:?}"
+    );
+    // A read-only turn still gets no tool that acts on a printer.
+    begin_turn(lab);
+    let readonly = names(&schemas_for_settings(&gate(true), ON));
+    for name in ["print3d_start", "print3d_control", "print3d_upload"] {
+        assert!(!readonly.iter().any(|n| n == name), "{name}: {readonly:?}");
+    }
+}

@@ -129,6 +129,7 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
             intent_connector: Some("notion"),
             card_connector: Some("jira"),
             recent_tools: &["recent__tool".into()],
+            pinned_tools: &[],
             cap: TOOL_CAP,
         },
     );

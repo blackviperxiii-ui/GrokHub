@@ -75,6 +75,7 @@ pub mod plugins;
 mod post_check;
 mod prefix_cache;
 pub mod prefix_guard;
+mod print_lab_chat;
 mod prompt;
 pub mod providers;
 mod reflect_pass;

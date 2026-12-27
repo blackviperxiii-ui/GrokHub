@@ -13,6 +13,7 @@ import {
   type FleetCard,
 } from "./api";
 import { HeadlessPreviews } from "./HeadlessPreviews";
+import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import { safePrintThumbnail } from "./thumbnail";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
@@ -178,9 +179,12 @@ function FilamentTab() {
 export function PrintLab({
   startTab,
   importPath,
+  onOpenChat,
 }: {
   startTab?: PrintLabTab;
   importPath?: string;
+  /** Opens a saved chat in Chat. */
+  onOpenChat?: (chat: string) => void;
 } = {}) {
   const [tab, setTab] = useState<PrintLabTab>(startTab ?? "viewport");
   const [pickedModel, setPickedModel] = useState<string>("");
@@ -214,42 +218,48 @@ export function PrintLab({
     <PageShell className="print-lab" aria-label="Print Lab">
       <PageHead title="Print Lab">View a model, check the fleet, and keep filament straight.</PageHead>
       {importError && <p role="alert">{importError}</p>}
-      <div
-        role="tablist"
-        aria-label="Print Lab tabs"
-        className="print-lab-tabs"
-        onKeyDown={onTabListKeyDown}
-      >
-        {PRINT_LAB_TABS.map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            id={`print-lab-tab-${id}`}
-            aria-selected={tab === id}
-            aria-controls={`print-lab-panel-${id}`}
-            tabIndex={tab === id ? 0 : -1}
-            onClick={() => setTab(id)}
-          >
-            {TAB_LABELS[id]}
-          </button>
-        ))}
+      <div className="print-lab-bar">
+        <div
+          role="tablist"
+          aria-label="Print Lab tabs"
+          className="print-lab-tabs"
+          onKeyDown={onTabListKeyDown}
+        >
+          {PRINT_LAB_TABS.map((id) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`print-lab-tab-${id}`}
+              aria-selected={tab === id}
+              aria-controls={`print-lab-panel-${id}`}
+              tabIndex={tab === id ? 0 : -1}
+              onClick={() => setTab(id)}
+            >
+              {TAB_LABELS[id]}
+            </button>
+          ))}
+        </div>
+        <PrintLabChatToggle />
       </div>
-      <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
-        {tab === "viewport" && (
-          <>
-            <Viewport
-              picked={pickedModel}
-              onPickedChange={setPickedModel}
-              onSplitDone={() => setPreviewReload((n) => n + 1)}
-              modelsKey={modelsKey}
-            />
-            <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
-          </>
-        )}
-        {tab === "slicer" && <SlicerTab />}
-        {tab === "printers" && <PrintersTab />}
-        {tab === "filament" && <FilamentTab />}
+      <div className="print-lab-body">
+        <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
+          {tab === "viewport" && (
+            <>
+              <Viewport
+                picked={pickedModel}
+                onPickedChange={setPickedModel}
+                onSplitDone={() => setPreviewReload((n) => n + 1)}
+                modelsKey={modelsKey}
+              />
+              <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
+            </>
+          )}
+          {tab === "slicer" && <SlicerTab />}
+          {tab === "printers" && <PrintersTab />}
+          {tab === "filament" && <FilamentTab />}
+        </div>
+        <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} />
       </div>
     </PageShell>
   );
