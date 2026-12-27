@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyCachedTheme, applyHostOs, applyTheme } from "./theme";
+import type { Theme } from "./api";
 import indexHtml from "../index.html?raw";
 
 afterEach(() => {
@@ -29,6 +30,27 @@ describe("theme", () => {
     expect(document.documentElement.dataset.theme).toBeUndefined();
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute("content")).toBe("#0b0b0d");
   });
+
+  it.each(["dark", "ops-dark", "oled-black", "soft-charcoal", "light"] as const)(
+    "stores and restores the known theme %s",
+    (theme) => {
+      applyTheme(theme);
+      expect(localStorage.getItem("shell.theme")).toBe(theme);
+      delete document.documentElement.dataset.theme;
+      applyCachedTheme();
+      expect(document.documentElement.dataset.theme).toBe(theme);
+    },
+  );
+
+  it.each(["system", undefined, "neon", "sk-abcdefghijklmnopqrstuv", "__proto__"])(
+    "clears the cached theme instead of storing %s",
+    (theme) => {
+      localStorage.setItem("shell.theme", "dark");
+      applyTheme(theme as Theme | undefined);
+      expect(localStorage.getItem("shell.theme")).toBeNull();
+      expect(document.documentElement.dataset.theme).toBeUndefined();
+    },
+  );
 
   it("ignores a cached value that isn't a theme", () => {
     localStorage.setItem("shell.theme", "neon");

@@ -200,6 +200,12 @@ import {
   type ToolRow,
 } from "./toolsUsed";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+function escapeMessageId(targetId: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(targetId)
+    : targetId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 
 const MessageActionBar = lazy(() =>
@@ -3382,10 +3388,7 @@ function ChatInner({
   const jumpRevealAction = useEffectEvent((targetId: string) => {
     const log = logRef.current;
     if (!log) return;
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
+    const escaped = escapeMessageId(targetId);
     const el = log.querySelector(`[data-msg-id="${escaped}"]`);
     if (el) {
       pendingMsgJumpRef.current = null;
@@ -3419,10 +3422,7 @@ function ChatInner({
     const targetId = pendingMsgJumpRef.current;
     const log = logRef.current;
     if (!targetId || !log) return;
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
+    const escaped = escapeMessageId(targetId);
     const el = log.querySelector(`[data-msg-id="${escaped}"]`);
     if (el) {
       pendingMsgJumpRef.current = null;
