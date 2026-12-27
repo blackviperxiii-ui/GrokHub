@@ -176,16 +176,150 @@ impl Fake {
             let Ok(mut ws) = tungstenite::accept(stream) else {
                 return;
             };
-            while let Ok(Message::Text(text)) = ws.read() {
-                let ask: Value = serde_json::from_str(text.as_str()).unwrap();
-                let cmd = ask["cmd"].as_str().unwrap().to_string();
-                let mut reply = state.lock().unwrap().clone();
-                if cmd != "GET_PRINT_STATUS" {
-                    note(&log, format!("cmd {cmd}"));
-                    reply = Map::from_iter([("status".to_string(), json!(cmd))]);
+            let mut incoming = Vec::new();
+            let mut expect = 0usize;
+            let mut key = String::new();
+            let mut name;
+            loop {
+                let got = match ws.read() {
+                    Ok(got) => got,
+                    Err(_) => break,
+                };
+                match got {
+                    Message::Text(text) => {
+                        let ask: Value = serde_json::from_str(text.as_str()).unwrap();
+                        let cmd = ask["cmd"].as_str().unwrap_or("").to_string();
+                        if cmd == "VERSION_CHECK" {
+                            let _ = ws.send(Message::text(r#"{"version":"1"}"#));
+                            continue;
+                        }
+                        if cmd == "START_FILE" {
+                            note(
+                                &log,
+                                format!("cmd START_FILE key {}", ask["key"].as_str().unwrap_or("")),
+                            );
+                            let now = state.lock().unwrap().clone();
+                            if now.get("busy") == Some(&json!(true)) {
+                                let _ = ws.send(Message::text(
+                                    json!({"cmd":"START_FILE","errorcode":1,"compress":false})
+                                        .to_string(),
+                                ));
+                                continue;
+                            }
+                            if let Some(want) = now.get("token").and_then(Value::as_str) {
+                                if ask.get("token").and_then(Value::as_str) != Some(want) {
+                                    let _ = ws.send(Message::text(
+                                        json!({"printStatus":"TOKEN_ERROR"}).to_string(),
+                                    ));
+                                    continue;
+                                }
+                            }
+                            key = ask["key"].as_str().unwrap_or("").to_string();
+                            name = ask["filename"].as_str().unwrap_or("").to_string();
+                            expect = ask["size"]
+                                .as_str()
+                                .and_then(|s| s.parse().ok())
+                                .or_else(|| ask["size"].as_u64().map(|n| n as usize))
+                                .unwrap_or(0);
+                            let offset = now
+                                .get("offset")
+                                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                                .unwrap_or(0) as usize;
+                            incoming = vec![0; offset.min(expect)];
+                            let compress = now.get("compress") != Some(&json!(false));
+                            let _ = ws.send(Message::text(
+                                json!({
+                                    "cmd": "START_FILE",
+                                    "compress": compress,
+                                    "errorcode": 0,
+                                    "offset": offset.to_string(),
+                                    "size": expect.to_string(),
+                                    "filename": name,
+                                    "key": key,
+                                })
+                                .to_string(),
+                            ));
+                            continue;
+                        }
+                        if cmd == "CANCEL_FILE" {
+                            note(&log, "cmd CANCEL_FILE".into());
+                            incoming.clear();
+                            let _ = ws.send(Message::text(
+                                json!({"cmd":"CANCEL_FILE","errorcode":0}).to_string(),
+                            ));
+                            continue;
+                        }
+                        let mut reply = state.lock().unwrap().clone();
+                        if cmd == "GET_PRINT_STATUS" {
+                            if let Some(want) = reply.get("token").and_then(Value::as_str) {
+                                if ask.get("token").and_then(Value::as_str) != Some(want) {
+                                    reply.insert("printStatus".into(), json!("TOKEN_ERROR"));
+                                }
+                            }
+                        } else {
+                            note(&log, format!("cmd {cmd}"));
+                            if cmd == "START_PRINT"
+                                && state.lock().unwrap().get("silent") == Some(&json!(true))
+                            {
+                                continue;
+                            }
+                            if cmd != "START_PRINT" {
+                                reply =
+                                    Map::from_iter([("status".to_string(), json!(cmd.clone()))]);
+                            } else {
+                                reply = Map::from_iter([
+                                    ("status".to_string(), json!("PRINT_PROCESSING")),
+                                    (
+                                        "filename".to_string(),
+                                        ask.get("filename").cloned().unwrap_or(json!("")),
+                                    ),
+                                ]);
+                            }
+                        }
+                        reply.insert("cmd".into(), json!(cmd));
+                        let _ = ws.send(Message::text(Value::Object(reply).to_string()));
+                    }
+                    Message::Binary(data) => {
+                        let compress = state.lock().unwrap().get("compress") != Some(&json!(false));
+                        let chunk = if compress {
+                            qunpack(&data)
+                        } else {
+                            data.to_vec()
+                        };
+                        incoming.extend_from_slice(&chunk);
+                        note(&log, format!("chunk {}", incoming.len()));
+                        if state.lock().unwrap().get("fail_chunk") == Some(&json!(true)) {
+                            let _ = ws.send(Message::text(
+                                json!({"cmd":"START_DATA","errorcode":2}).to_string(),
+                            ));
+                            continue;
+                        }
+                        let _ = ws.send(Message::text(
+                            json!({
+                                "cmd": "START_DATA",
+                                "errorcode": 0,
+                                "received": incoming.len().to_string(),
+                                "size": expect.to_string(),
+                                "key": key,
+                            })
+                            .to_string(),
+                        ));
+                        if incoming.len() >= expect && expect > 0 {
+                            let check = state
+                                .lock()
+                                .unwrap()
+                                .get("checkstate")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(1);
+                            let _ = ws.send(Message::text(
+                                json!({"cmd":"CHECK_DATA","checkstate": check, "key": key})
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
-                reply.insert("cmd".into(), json!(cmd));
-                let _ = ws.send(Message::text(Value::Object(reply).to_string()));
             }
         })
     }
@@ -194,6 +328,17 @@ impl Fake {
     pub fn stranger(&self) -> u16 {
         listen(drop)
     }
+}
+
+fn qunpack(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    if data.len() < 4 {
+        return Vec::new();
+    }
+    let mut z = flate2::read::ZlibDecoder::new(&data[4..]);
+    let mut out = Vec::new();
+    let _ = z.read_to_end(&mut out);
+    out
 }
 
 fn only(state: &Map<String, Value>, key: &str) -> Map<String, Value> {

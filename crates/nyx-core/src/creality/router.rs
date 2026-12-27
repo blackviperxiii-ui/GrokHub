@@ -19,7 +19,7 @@ pub enum Bucket {
     Moonraker,
     /// Stock Creality OS, over its WebSocket.
     CrealityOs,
-    /// A Halot resin printer: status, pause and stop only.
+    /// A Halot resin printer: status, LAN upload, start, pause and stop.
     Halot,
     OctoPrint,
     /// Marlin over USB serial.

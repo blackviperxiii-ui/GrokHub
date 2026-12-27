@@ -120,6 +120,8 @@ pub(super) enum Plan {
     OctoPrint,
     /// A file on the printer's SD card, over USB.
     Sd,
+    /// A Halot resin printer: `START_PRINT` with the file name.
+    Halot,
 }
 
 /// Proof that the checks passed for one file on one printer.
@@ -281,7 +283,10 @@ pub(super) fn find_file(
                 ..named()
             })
         }
-        Bucket::Halot | Bucket::Marlin => None,
+        Bucket::Marlin => None,
+        // No public source records a file-list command, so a Halot file is
+        // taken as named. The person confirms it on the card.
+        Bucket::Halot => Some(named()),
     })
 }
 
@@ -293,17 +298,6 @@ fn judge(
     found: Option<OnPrinter>,
 ) -> Preflight {
     let mut checks = Checks(Vec::new());
-    if snap.fingerprint.bucket == Bucket::Halot {
-        checks.add(
-            "Printer",
-            Verdict::Fail,
-            "A Halot resin printer can only be watched, paused and stopped from here.",
-        );
-        return Preflight {
-            checks: checks.0,
-            receipt: None,
-        };
-    }
     let state = snap.telemetry.state;
     let mut detail = format!("It is {}.", state.label());
     if let Some(why) = &snap.telemetry.message {
@@ -324,6 +318,11 @@ fn judge(
             "File",
             Verdict::Confirm,
             format!("{file} is on the printer's SD card."),
+        ),
+        Some(_) if snap.fingerprint.bucket == Bucket::Halot => checks.add(
+            "File",
+            Verdict::Confirm,
+            format!("{file} was uploaded. This printer does not list its files."),
         ),
         Some(_) => checks.add("File", Verdict::Pass, format!("{file} is on the printer.")),
         None => checks.add(
@@ -366,12 +365,22 @@ fn judge(
         (Some(ours), _) => Some(ours.clone()),
         (None, theirs) => theirs,
     };
-    let feed = feed(&snap, ask, job.as_ref(), &mut checks);
-    checks.add(
-        "Build plate",
-        Verdict::Confirm,
-        "The plate is on, clean and empty.",
-    );
+    let feed = if snap.fingerprint.bucket == Bucket::Halot {
+        checks.add(
+            "Vat",
+            Verdict::Confirm,
+            "The vat has resin, the film is intact, and the last print is off the plate.",
+        );
+        Some(Vec::new())
+    } else {
+        let feed = feed(&snap, ask, job.as_ref(), &mut checks);
+        checks.add(
+            "Build plate",
+            Verdict::Confirm,
+            "The plate is on, clean and empty.",
+        );
+        feed
+    };
 
     let failed = checks.0.iter().any(|c| c.verdict == Verdict::Fail);
     let receipt = match (failed, place, feed) {
@@ -398,6 +407,7 @@ fn judge(
                 _ if snap.fingerprint.creality_ws => Plan::Spool { path, self_test },
                 Bucket::OctoPrint => Plan::OctoPrint,
                 Bucket::Marlin => Plan::Sd,
+                Bucket::Halot => Plan::Halot,
                 _ => Plan::Moonraker,
             };
             Some(Receipt {

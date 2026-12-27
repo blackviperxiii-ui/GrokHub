@@ -63,6 +63,8 @@ if-addrs = "0.16"
 # Creality printers' status and command channel: plain `ws://` on the LAN, so
 # no TLS features. Already in the tree through nyx-agent.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# Halot screen-password token: DES-ECB, PKCS#7, then Base64.
+des = "0.9.0"
 
 # `@file:` opens without waiting on a FIFO (`O_NONBLOCK`). Already in the tree.
 [target.'cfg(unix)'.dependencies]
