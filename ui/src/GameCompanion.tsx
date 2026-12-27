@@ -17,6 +17,11 @@ export function noteIdFor(target: CompanionTarget): number {
   return target.kind === "steam" ? target.appId : target.seed;
 }
 
+function askAboutGameDraft(gameName: string): string {
+  const name = gameName.trim() || "this game";
+  return `About ${name}: `;
+}
+
 /**
  * Per-game companion frame: notes, news since last played, guides link, and
  * an optional slot for per-game screens.
@@ -24,9 +29,13 @@ export function noteIdFor(target: CompanionTarget): number {
 export function GameCompanion({
   target,
   children,
+  gameName,
+  onAsk,
 }: {
   target: CompanionTarget;
   children?: ReactNode;
+  gameName?: string;
+  onAsk?: (text: string) => void;
 }) {
   const [frame, setFrame] = useState<CompanionFrame | null>(null);
   const [newsError, setNewsError] = useState<string | null>(null);
@@ -35,6 +44,7 @@ export function GameCompanion({
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [notedGame, setNotedGame] = useState("");
 
   const noteId = noteIdFor(target);
   const steamAppId = target.kind === "steam" ? target.appId : null;
@@ -92,6 +102,7 @@ export function GameCompanion({
       (n) => {
         if (!live) return;
         lastSavedRef.current = n.note;
+        setNotedGame(n.game);
         setNoteLoaded(true);
         if (!dirtyRef.current) {
           draftRef.current = n.note;
@@ -179,6 +190,14 @@ export function GameCompanion({
       <button type="button" disabled={busy || (!noteLoaded && !dirty)} onClick={() => void persist(draft)}>
         Save note
       </button>
+      {onAsk && (
+        <button
+          type="button"
+          onClick={() => onAsk(askAboutGameDraft(gameName?.trim() || notedGame))}
+        >
+          Ask about this game
+        </button>
+      )}
       <div className="game-companion-news" aria-label="News since last played">
         <h3>Since you last played</h3>
         {frame === null && !newsError && <p className="card-status">Loading…</p>}

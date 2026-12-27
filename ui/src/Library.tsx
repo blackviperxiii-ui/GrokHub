@@ -978,7 +978,12 @@ function CreationsGallery({ query }: { query: string }) {
 export function Library({
   onOpenChat,
   onOpenPrintLab,
-}: { onOpenChat?: (id: string) => void; onOpenPrintLab?: (path: string) => void } = {}) {
+  onAsk,
+}: {
+  onOpenChat?: (id: string) => void;
+  onOpenPrintLab?: (path: string) => void;
+  onAsk?: (text: string) => void;
+} = {}) {
   const [page, setPage] = useState<LibraryPage | null>(null);
   const [bnet, setBnet] = useState<BattlenetGame[]>([]);
   const [mission, setMission] = useState<Mission | null>(null);
@@ -1251,7 +1256,12 @@ export function Library({
                     </div>
                   </>
                 )}
-                <GameCompanion key={tileKey(tile)} target={companionTarget(tile)}>
+                <GameCompanion
+                  key={tileKey(tile)}
+                  target={companionTarget(tile)}
+                  gameName={tileName(tile)}
+                  onAsk={onAsk}
+                >
                   {companionScreen(tile)}
                 </GameCompanion>
               </aside>

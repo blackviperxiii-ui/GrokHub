@@ -325,6 +325,24 @@ describe("Library", () => {
     expect(api.gameWow).toHaveBeenCalled();
   });
 
+  it("asks about the selected game with a Chat draft and does not send it", async () => {
+    const onAsk = vi.fn<(text: string) => void>();
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES.slice(0, 1) });
+    api.getBattlenet.mockResolvedValue({ found: true, games: BNET });
+    render(<Library onAsk={onAsk} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Portal 2" }));
+    const steamDetail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(steamDetail.getByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenLastCalledWith("About Portal 2: ");
+
+    await userEvent.click(screen.getByRole("button", { name: "World of Warcraft" }));
+    const bnetDetail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(bnetDetail.getByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(2);
+    expect(onAsk).toHaveBeenLastCalledWith("About World of Warcraft: ");
+  });
+
   it("mounts GW2, ESO and OSRS screens for their Steam tiles", async () => {
     api.getLibrary.mockResolvedValue({
       steamFound: true,
