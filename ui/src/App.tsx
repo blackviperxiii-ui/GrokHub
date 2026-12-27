@@ -1091,6 +1091,7 @@ export function App() {
           <Page key="library" shown={shown}>
             <Library
               onOpenChat={openSaved}
+              onAsk={ask}
               onOpenPrintLab={
                 caps.printLab && !caps.remote
                   ? (path) => openPrintLab("viewport", path)

@@ -129,6 +129,39 @@ describe("GameCompanion", () => {
     expect(box).toHaveValue("my fresh draft");
   });
 
+  it("asks about a Steam game by putting the name in a Chat draft", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const onAsk = vi.fn<(text: string) => void>();
+    render(
+      <GameCompanion
+        target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }}
+        gameName="Portal 2"
+        onAsk={onAsk}
+      />,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenCalledWith("About Portal 2: ");
+  });
+
+  it("asks about a Battle.net game using the tile name, not the note lookup fallback", async () => {
+    api.companionNote.mockResolvedValue({ game: "this game", note: "" });
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const onAsk = vi.fn<(text: string) => void>();
+    render(
+      <GameCompanion target={{ kind: "battlenet", seed: 42 }} gameName="World of Warcraft" onAsk={onAsk} />,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledWith("About World of Warcraft: ");
+  });
+
+  it("hides Ask about this game when Chat cannot take a draft", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    render(<GameCompanion target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />);
+    await screen.findByText(NO_NEWS);
+    expect(screen.queryByRole("button", { name: "Ask about this game" })).toBeNull();
+  });
+
   it("autosaves an unsaved note when switching games before Save is clicked", async () => {
     api.companionNote.mockResolvedValue({ game: "Portal 2", note: "" });
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
