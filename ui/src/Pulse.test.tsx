@@ -18,6 +18,7 @@ import type {
 const api = vi.hoisted(() => ({
   getPulse: vi.fn<() => Promise<PulsePage>>(),
   pulseAct: vi.fn<(id: string, act: PulseAct) => Promise<PulsePage>>(),
+  pulseSetVariety: vi.fn<(more: boolean) => Promise<PulsePage>>(),
   pulseDiscuss: vi.fn<(id: string) => Promise<PulseSeed>>(),
   pulseOffer: vi.fn<(id: string, index: number) => Promise<PulseSeed>>(),
   pulseLiveOpen: vi.fn<(id: string, index: number) => Promise<LiveView>>(),
@@ -58,6 +59,10 @@ import {
   FEED_EMPTY,
   IGNORED_NOTE,
   MORE_LIKE_NOTE,
+  MORE_LIKE_POST_NOTE,
+  VARIETY_BALANCED,
+  VARIETY_MORE,
+  AREA_ALL,
   NOT_INTERESTED_NOTE,
   DWELL_MS,
   DWELL_RATIO,
@@ -312,6 +317,7 @@ describe("Pulse", () => {
     await userEvent.click(within(card).getByRole("button", { name: "More" }));
     const items = within(card).getAllByRole("menuitem").map((b) => b.textContent);
     expect(items).toEqual([
+      "More like this",
       "Why I created this",
       "Not interested",
       "Less of this",
@@ -1838,5 +1844,45 @@ describe("Pulse", () => {
     await userEvent.click(screen.getByRole("button", { name: "For You" }));
     await userEvent.keyboard("j?");
     expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+  });
+
+  it("filters the feed by area pills and can ask for more variety", async () => {
+    const page: PulsePage = {
+      ...PAGE,
+      feed: [
+        post({ id: "rust", title: "Rust notes", area: "programming", areaLabel: "Programming" }),
+        post({ id: "food", title: "Pasta dough", area: "food", areaLabel: "Food" }),
+      ],
+      today: 2,
+      areas: [
+        { id: "programming", label: "Programming" },
+        { id: "food", label: "Food" },
+      ],
+      variety: "balanced",
+    };
+    api.getPulse.mockResolvedValue(page);
+    api.pulseSetVariety.mockResolvedValue({ ...page, variety: "more" });
+    render(<Pulse onRun={() => {}} />);
+    expect(await screen.findByText("Rust notes")).toBeInTheDocument();
+    expect(screen.getByText("Pasta dough")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Food" }));
+    expect(screen.queryByText("Rust notes")).not.toBeInTheDocument();
+    expect(screen.getByText("Pasta dough")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: AREA_ALL }));
+    expect(screen.getByText("Rust notes")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: VARIETY_MORE }));
+    expect(api.pulseSetVariety).toHaveBeenCalledWith(true);
+    expect(VARIETY_BALANCED).toBe("Balanced");
+  });
+
+  it("More like this on a feed post records the signal", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseAct.mockResolvedValue(PAGE);
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "More like this" }));
+    expect(api.pulseAct).toHaveBeenCalledWith("post-1", "moreLike");
+    expect(MORE_LIKE_POST_NOTE).toContain("posts");
   });
 });

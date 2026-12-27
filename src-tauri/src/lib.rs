@@ -4068,6 +4068,10 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             state,
             arg(args, "day")?,
         ))?),
+        "pulse_set_variety" => out(block_on(commands::pulse::pulse_set_variety(
+            state,
+            arg(args, "more")?,
+        ))?),
         "pulse_act" => {
             let act: pulse::Act = arg(args, "act")?;
             if !remote::web_may_pulse(&act) {
@@ -5747,6 +5751,7 @@ pub fn run() {
             workflow_proof::workflow_evidence_image,
             know_me::know_me_wipe,
             commands::pulse::get_pulse,
+            commands::pulse::pulse_set_variety,
             commands::pulse::pulse_act,
             commands::pulse::pulse_review_apply,
             commands::pulse::pulse_pause_automation,

@@ -5307,6 +5307,36 @@ label.toggle-row {
   line-height: 1;
 }
 
+.pulse-feed-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 auto 12px;
+  max-width: 880px;
+}
+.pulse-area-pills,
+.pulse-variety {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pulse .pill {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.pulse .pill.on {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+}
+
 .pulse .rows.feed {
   width: 100%;
   /* Wide enough for body text plus a related image beside it later. */

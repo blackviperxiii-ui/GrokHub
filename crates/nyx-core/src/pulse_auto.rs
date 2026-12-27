@@ -79,6 +79,9 @@ pub struct AutoState {
     /// Lowercase lines the person took out of the box. Never written back.
     #[serde(default)]
     pub suppressed: Vec<String>,
+    /// Rotates the under-sampled starter pack `grow` samples below score 45.
+    #[serde(default)]
+    pub explore_turn: u64,
 }
 
 pub fn load(config_dir: &Path) -> AutoState {
@@ -431,6 +434,69 @@ fn grow(
         }
         if add_managed(settings, state, kind, entry, pack, change) {
             left -= 1;
+        }
+    }
+    grow_under_sampled(settings, state, score, blocked, change, &mut left);
+}
+
+/// A small rotating budget for starter packs that have not grown to 45 yet.
+fn grow_under_sampled(
+    settings: &mut SourceSettings,
+    state: &mut AutoState,
+    score: &dyn Fn(&Pack) -> u8,
+    blocked: &dyn Fn(&Pack) -> bool,
+    change: &mut Change,
+    left: &mut usize,
+) {
+    const EXPLORE_ADD: usize = 2;
+    let mut budget = EXPLORE_ADD.min(*left);
+    if budget == 0 {
+        return;
+    }
+    let packs: Vec<&Pack> = PACKS
+        .iter()
+        .filter(|p| !blocked(p) && score(p) < ADD_MIN_WEIGHT)
+        .filter(|p| {
+            !p.sources.iter().any(|(kind, entry)| match kind {
+                SourceKind::Reddit => settings
+                    .subreddits
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(entry)),
+                SourceKind::GithubReleases => settings
+                    .repos
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(entry)),
+                SourceKind::YouTube => settings
+                    .channels
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(entry)),
+                SourceKind::Rss => settings
+                    .feeds
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(entry)),
+                SourceKind::HackerNews | SourceKind::WebSearch => false,
+            })
+        })
+        .collect();
+    if packs.is_empty() {
+        return;
+    }
+    let start = (state.explore_turn as usize) % packs.len();
+    state.explore_turn = state.explore_turn.saturating_add(1);
+    for i in 0..packs.len() {
+        if budget == 0 {
+            break;
+        }
+        let pack = packs[(start + i) % packs.len()];
+        for (kind, entry) in pack.sources {
+            if budget == 0 {
+                break;
+            }
+            if add_managed(settings, state, *kind, entry, pack, change) {
+                budget -= 1;
+                *left = left.saturating_sub(1);
+                break;
+            }
         }
     }
 }

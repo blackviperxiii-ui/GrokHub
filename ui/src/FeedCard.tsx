@@ -414,6 +414,8 @@ export interface FeedCardProps {
   onSnooze?: () => void;
   /** Save: the post goes to the Saved page. Shown on source posts. */
   onSave?: () => void;
+  /** More like this: steer the next posts toward this card's area. */
+  onMoreLike?: () => void;
   /** A chip under the card other than Discuss: a fix, Ignore for now, or
    * Remind me later. */
   onChip?: (chip: PulseChip) => void;
@@ -466,6 +468,7 @@ export function FeedCard({
   onWhy,
   onSnooze,
   onSave,
+  onMoreLike,
   onChip,
   onReview,
   onIssue,
@@ -580,6 +583,17 @@ export function FeedCard({
             onCloseMenu={() => setMenu(false)}
             onDismiss={onDismiss}
           >
+            {onMoreLike && (
+              <MenuItem
+                disabled={busy}
+                onClick={() => {
+                  setMenu(false);
+                  onMoreLike();
+                }}
+              >
+                More like this
+              </MenuItem>
+            )}
             {onWhy && <MenuItem onClick={() => void askWhy()}>Why I created this</MenuItem>}
             {post.issue && onIssue && (
               <MenuItem

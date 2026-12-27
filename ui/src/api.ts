@@ -2076,6 +2076,10 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** Starter pack or Pulse category for the area filter. */
+  area?: string;
+  /** Human label for `area`. */
+  areaLabel?: string;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -2248,6 +2252,10 @@ export interface PulsePage {
   weatherNote?: string;
   /** An empty label is the unlabeled top group. */
   ideas: { label: string; ideas: PulseIdea[] }[];
+  /** Areas present on this page, for the filter pills. */
+  areas?: { id: string; label: string }[];
+  /** `balanced` or `more`. */
+  variety?: string;
 }
 
 export type PulseAct =
@@ -2288,6 +2296,11 @@ export function getPulse(): Promise<PulsePage> {
 
 export function pulseAct(id: string, act: PulseAct): Promise<PulsePage> {
   return invoke<PulsePage>("pulse_act", { id, act, day: localDay() });
+}
+
+/** Balanced (`more` false) or More variety (`more` true) for Today. */
+export function pulseSetVariety(more: boolean): Promise<PulsePage> {
+  return invoke<PulsePage>("pulse_set_variety", { more });
 }
 
 /** A weekly self-review card's Apply change, Revert or Save idea: the

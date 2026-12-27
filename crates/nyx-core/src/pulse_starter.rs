@@ -867,6 +867,37 @@ pub fn pack(id: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| p.id == id)
 }
 
+/// Best pack named by `text`: exact id or label, then the longest keyword,
+/// then how many keywords hit. Pack order is only a last tie-break.
+pub fn best_pack_named_in(text: &str) -> Option<&'static Pack> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&'static Pack, u32)> = None;
+    for pack in PACKS {
+        let mut score = 0u32;
+        if crate::interests::names_topic(text, pack.id) {
+            score += 1_000;
+        }
+        if crate::interests::names_topic(text, pack.label) {
+            score += 500;
+        }
+        for key in pack.keywords {
+            if crate::interests::names_topic(text, key) {
+                score += 10 + u32::try_from(key.len()).unwrap_or(0);
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, have)| score > have) {
+            best = Some((pack, score));
+        }
+    }
+    best.map(|(pack, _)| pack)
+}
+
 /// The first pack that lists this source. A source two areas share belongs to
 /// the first, so it is added and dropped once.
 pub fn pack_of(kind: SourceKind, entry: &str) -> Option<&'static Pack> {
@@ -943,6 +974,16 @@ mod tests {
                 pack.id
             );
         }
+    }
+
+    #[test]
+    fn best_pack_named_in_prefers_programming_over_tech() {
+        let pack = best_pack_named_in("software engineering rust").expect("pack");
+        assert_eq!(pack.id, "programming");
+        let tech = best_pack_named_in("gadgets").expect("tech");
+        assert_eq!(tech.id, "tech");
+        let business = best_pack_named_in("startup investing").expect("business");
+        assert_eq!(business.id, "business");
     }
 
     #[test]

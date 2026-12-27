@@ -690,15 +690,18 @@ fn taste_summary(
     }
 }
 
-/// Starter packs whose listed sources are not on the person's lists yet.
+/// Starter packs with no listed source yet, plus packs that still have only
+/// their lead source, so exploration does not dry up after the first seed.
 fn unfollowed_starter_areas(settings: &ps::SourceSettings) -> Vec<String> {
     nyx_core::pulse_starter::PACKS
         .iter()
         .filter(|pack| {
-            !pack
+            let followed = pack
                 .sources
                 .iter()
-                .any(|(kind, entry)| settings_follows(settings, *kind, entry))
+                .filter(|(kind, entry)| settings_follows(settings, *kind, entry))
+                .count();
+            followed <= 1
         })
         .map(|pack| pack.id.to_string())
         .collect()
