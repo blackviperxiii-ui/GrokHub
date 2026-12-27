@@ -514,8 +514,8 @@ fn add(args: &Value) -> Result<String, String> {
     if print.bucket == creality::Bucket::Halot {
         target.key = mcp::ask_secret(
             CARD,
-            "Paste this Halot printer's access token to see and pause its prints.",
-            "Access token",
+            "Type the password on this Halot printer's screen, or paste its access token, to see, send files to, pause and start its prints.",
+            "Password or token",
         );
     }
     if let Link::Usb { path } = &target.link {
@@ -903,7 +903,7 @@ pub fn add_schema() -> Value {
 pub fn upload_schema() -> Value {
     schema(
         UPLOAD,
-        "Copy a sliced .gcode file from this computer to a printer. Starts nothing.",
+        "Copy a sliced .gcode, .cxdlp or .cxdlpv4 file from this computer to a printer. Starts nothing.",
         json!({
             "printer": which(),
             "path": {"type": "string", "description": "Relative to the workspace, or full."},

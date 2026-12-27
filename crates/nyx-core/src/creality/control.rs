@@ -723,6 +723,12 @@ pub fn start(
             Some(&json!({"command": "select", "print": true})),
         )
         .map(|()| Sent { confirmed: false }),
+        Plan::Halot => done(halot::start_print(
+            ip,
+            ports.halot,
+            target.key.as_deref(),
+            &file,
+        )),
         Plan::Sd => Err(ControlError::not_sent("that printer is not on USB")),
     }
 }
@@ -902,9 +908,12 @@ pub(super) fn plain_name(name: &str) -> bool {
 
 /// Put a sliced file on the printer. It starts nothing.
 pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlError> {
-    if !plain_name(name) || !name.to_ascii_lowercase().ends_with(".gcode") {
+    let lower = name.to_ascii_lowercase();
+    let gcode = lower.ends_with(".gcode");
+    let resin = lower.ends_with(".cxdlp") || lower.ends_with(".cxdlpv4");
+    if !plain_name(name) || !(gcode || resin) {
         return Err(ControlError::refused(
-            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode",
+            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode, .cxdlp or .cxdlpv4",
         ));
     }
     let now = snapshot(target).map_err(ControlError::not_sent)?;
@@ -920,6 +929,15 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
             "a USB printer takes files on its SD card",
         ));
     };
+    if now.fingerprint.bucket == Bucket::Halot {
+        if !resin {
+            return Err(ControlError::refused(
+                "a Halot printer takes a .cxdlp or .cxdlpv4 file",
+            ));
+        }
+    } else if !gcode {
+        return Err(ControlError::refused("this printer takes a .gcode file"));
+    }
     match now.fingerprint.bucket {
         Bucket::Moonraker => {
             let root = [("root", "gcodes")];
@@ -955,7 +973,8 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
             name,
             bytes,
         ),
-        Bucket::Halot | Bucket::Marlin => Err(ControlError::refused(
+        Bucket::Halot => halot::upload(*ip, ports.halot, key, name, bytes),
+        Bucket::Marlin => Err(ControlError::refused(
             "files for this printer can't be sent from here",
         )),
     }

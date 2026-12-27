@@ -109,6 +109,16 @@ impl JsonSocket {
             .map_err(|_| "The printer closed the connection.".to_string())
     }
 
+    pub(super) fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.ws
+            .send(Message::binary(bytes))
+            .map_err(|_| "The printer closed the connection.".to_string())
+    }
+
+    pub(super) fn close(&mut self) {
+        let _ = self.ws.close(None);
+    }
+
     /// The next JSON object before `until`, or `None` once it passes.
     pub(super) fn next(&mut self, until: Instant) -> Result<Option<Map<String, Value>>, String> {
         self.ws.get_mut().until = until;

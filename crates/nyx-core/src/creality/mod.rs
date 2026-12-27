@@ -15,7 +15,9 @@
 //!
 //! Wire facts come from public notes on Creality's LAN protocol (port 9999),
 //! Moonraker's documented API and Marlin's G-code reference. Fields the
-//! firmware misspells (`humbnail`, `nozzleMaterailStatus`) are read as sent.
+//! firmware misspells (`humbnail`, `nozzleMaterailStatus`, `PRINT_STOPING`)
+//! are read as sent. Halot One, Sky and R6 upload is confirmed; Mage and
+//! Mage S upload is inferred; Halot X1 is unverified.
 
 mod cfs;
 mod control;

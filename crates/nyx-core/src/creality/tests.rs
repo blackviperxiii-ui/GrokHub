@@ -1194,7 +1194,7 @@ fn a_halot_takes_pause_and_stop_and_nothing_else() {
         .insert("printStatus".into(), json!("PRINT_PROCESSING"));
     fake.ports.halot = fake.halot();
     assert!(run(&fake, Action::Home(Axes::All)).is_err());
-    assert!(failed(&fake, ask()).contains("Halot"));
+    assert!(failed(&fake, ask()).contains("printing"));
     run(&fake, Action::Pause).unwrap();
     run(&fake, Action::Cancel).unwrap();
     // Its pause also resumes, so a paused one is not sent another.
@@ -1555,4 +1555,147 @@ fn two_materials_are_matched_together_before_one_start() {
     assert_eq!(mapping[1]["materialId"], 1);
     assert_eq!(sets[1]["multiColorPrint"]["enableSelfTest"], 1);
     assert!(fake.when("multiColorPrint") >= fake.when("colorMatch") + Duration::from_millis(1450));
+}
+
+fn idle_halot() -> Fake {
+    let mut fake = Fake::new();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("printStatus".into(), json!("PRINT_GENERAL"));
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("compress".into(), json!(false));
+    fake.ports.halot = fake.halot();
+    fake
+}
+
+fn resin(n: usize, tail: [u8; 4]) -> Vec<u8> {
+    let mut bytes = vec![7u8; n];
+    let at = bytes.len() - 4;
+    bytes[at..].copy_from_slice(&tail);
+    bytes
+}
+
+#[test]
+fn halot_des_short_and_long_tokens_and_token_error_fallback() {
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("token".into(), json!("dh0hxY3ELpKsR7ACiBVuXA=="));
+    let mut target = fake.target();
+    target.key = Some("12345".into());
+    assert_eq!(snapshot(&target).unwrap().telemetry.state, JobState::Idle);
+    upload(&target, "cube.cxdlp", &resin(8, [1, 0, 0, 0])).unwrap();
+
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("token".into(), json!("lTAPwGi4umM="));
+    let mut target = fake.target();
+    target.key = Some("1234".into());
+    assert_eq!(snapshot(&target).unwrap().telemetry.state, JobState::Idle);
+}
+
+#[test]
+fn a_halot_upload_sends_start_file_key_chunks_and_starts_nothing() {
+    let fake = idle_halot();
+    let plus = resin(8, [1, 0, 0, 0]);
+    upload(&fake.target(), "cube.cxdlp", &plus).unwrap();
+    assert!(fake.heard().iter().any(|h| h.contains("START_FILE key 1")));
+    assert_eq!(fake.count("START_PRINT"), 0);
+
+    let fake = idle_halot();
+    let minus = resin(8, [0xff, 0xff, 0xff, 0xff]);
+    upload(&fake.target(), "cube.cxdlpv4", &minus).unwrap();
+    assert!(fake.heard().iter().any(|h| h.contains("START_FILE key -1")));
+    assert!(upload(&fake.target(), "tiny.cxdlp", &[1, 2, 3]).is_err());
+}
+
+#[test]
+fn a_halot_upload_honors_compress_resume_busy_checkstate_and_cancel() {
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("compress".into(), json!(true));
+    upload(&fake.target(), "cube.cxdlp", &resin(32, [2, 0, 0, 0])).unwrap();
+
+    let fake = idle_halot();
+    let big = resin(1024 * 1024 + 16, [3, 0, 0, 0]);
+    upload(&fake.target(), "big.cxdlp", &big).unwrap();
+    assert!(fake.count("chunk ") >= 2);
+
+    let fake = idle_halot();
+    fake.state.lock().unwrap().insert("offset".into(), json!(4));
+    upload(&fake.target(), "cube.cxdlp", &resin(12, [4, 0, 0, 0])).unwrap();
+    assert!(fake.heard().iter().any(|h| h == "chunk 12"));
+
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("busy".into(), json!(true));
+    let err = upload(&fake.target(), "cube.cxdlp", &resin(8, [5, 0, 0, 0])).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)));
+
+    for check in [0, 1] {
+        let fake = idle_halot();
+        fake.state
+            .lock()
+            .unwrap()
+            .insert("checkstate".into(), json!(check));
+        upload(&fake.target(), "cube.cxdlp", &resin(8, [6, 0, 0, 0])).unwrap();
+    }
+
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("fail_chunk".into(), json!(true));
+    assert!(upload(&fake.target(), "cube.cxdlp", &resin(8, [7, 0, 0, 0])).is_err());
+    let until = Instant::now() + Duration::from_secs(1);
+    while fake.count("CANCEL_FILE") == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fake.count("CANCEL_FILE"), 1);
+}
+
+#[test]
+fn a_halot_start_sends_start_print_once_and_does_not_replay() {
+    let fake = idle_halot();
+    let checks = preflight(
+        &fake.target(),
+        PreflightAsk {
+            file: "cube.cxdlp".into(),
+            ..PreflightAsk::default()
+        },
+    )
+    .unwrap();
+    let permit = StartPermit::new(checks.receipt.unwrap(), tapped()).unwrap();
+    assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
+    assert_eq!(fake.count("START_PRINT"), 1);
+
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("silent".into(), json!(true));
+    let checks = preflight(
+        &fake.target(),
+        PreflightAsk {
+            file: "cube.cxdlp".into(),
+            ..PreflightAsk::default()
+        },
+    )
+    .unwrap();
+    let permit = StartPermit::new(checks.receipt.unwrap(), tapped()).unwrap();
+    assert!(matches!(
+        start(permit, PACE, &GO),
+        Err(ControlError::Unknown(_))
+    ));
+    assert_eq!(fake.count("START_PRINT"), 1);
 }

@@ -1,0 +1,1 @@
+- Halot resin printers can take a `.cxdlp` or `.cxdlpv4` file over LAN and start it after the usual checks. Pause and stop stay one-shot.
