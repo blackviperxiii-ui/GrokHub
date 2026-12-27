@@ -250,6 +250,43 @@ describe("Chat quoted replies and emoji reactions", () => {
     expect(targetBlock).toHaveClass("msg-jump-highlight");
   });
 
+  it.each([
+    ["fallback", "msg\\"],
+    ["fallback", 'msg\\"quoted"'],
+    ["native", 'msg\\"quoted"'],
+  ])("jumps to a message with special characters using %s escaping (%s)", async (mode, id) => {
+    const transcript: Transcript = {
+      ...TRANSCRIPT,
+      lines: [
+        { id, role: "assistant", text: "Special answer" },
+        {
+          id: "m-2",
+          role: "user",
+          text: "Follow-up question",
+          replyTo: { id, role: "assistant", text: "Special answer" },
+        },
+      ],
+    };
+    api.getStartChat.mockResolvedValue(transcript);
+    const nativeEscape = vi.spyOn(CSS, "escape");
+    vi.stubGlobal("CSS", mode === "native" ? { escape: nativeEscape } : undefined);
+    try {
+      render(<Chat onOpenSettings={() => {}} />);
+      const target = (await screen.findAllByText("Special answer"))
+        .map((el) => el.closest("[data-msg-id]"))
+        .find((el) => el?.getAttribute("data-msg-id") === id) as HTMLElement;
+      expect(target).toBeTruthy();
+      const scrollSpy = vi.fn();
+      target.scrollIntoView = scrollSpy;
+      fireEvent.click(await screen.findByRole("button", { name: /Jump to quoted message: Special answer/ }));
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      if (mode === "native") expect(nativeEscape).toHaveBeenCalledWith(id);
+    } finally {
+      nativeEscape.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("supports quick reactions, searchable full emoji picker, and tap-to-remove on user and agent messages", async () => {
     render(<Chat onOpenSettings={() => {}} />);
 
