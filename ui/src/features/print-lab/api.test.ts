@@ -1,0 +1,36 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { call } from "../../transport";
+import { printLabDelete, printLabImportDropped } from "./api";
+
+vi.mock("../../transport", () => ({ call: vi.fn(), subscribe: vi.fn() }));
+
+describe("Print Lab library API", () => {
+  beforeEach(() => {
+    vi.mocked(call).mockReset();
+    vi.mocked(call).mockResolvedValue(undefined);
+  });
+
+  it("sends dropped file bytes as base64", async () => {
+    const file = new File([new Uint8Array([0, 1, 2, 255])], "part.stl");
+    await printLabImportDropped(file);
+    expect(call).toHaveBeenCalledWith("print_lab_import_dropped", {
+      name: "part.stl",
+      bytesBase64: "AAEC/w==",
+    });
+  });
+
+  it("rejects oversized dropped files before sending them", async () => {
+    const file = new File(["x"], "huge.stl");
+    Object.defineProperty(file, "size", { value: 32 * 1024 * 1024 + 1 });
+    await expect(printLabImportDropped(file)).rejects.toThrow("That model is over 32 MiB.");
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("sends confirmation with a delete request", async () => {
+    await printLabDelete("splits/bar/part.stl");
+    expect(call).toHaveBeenCalledWith("print_lab_delete_model", {
+      name: "splits/bar/part.stl",
+      confirmed: true,
+    });
+  });
+});

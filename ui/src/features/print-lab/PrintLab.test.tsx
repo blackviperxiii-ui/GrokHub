@@ -131,11 +131,11 @@ describe("PrintLab", () => {
     expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
     expect(api.printLabBlenderPreviews).toHaveBeenCalledWith(undefined);
 
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith("bracket.stl");
 
-    await user.selectOptions(screen.getByLabelText("Model file"), "");
+    await user.click(await screen.findByRole("button", { name: "Sample cube" }));
     expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith(undefined);
   });
 
@@ -145,7 +145,7 @@ describe("PrintLab", () => {
     expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
@@ -159,7 +159,7 @@ describe("PrintLab", () => {
     expect(await screen.findByText(/Too big for the K2 Plus 350 mm cube/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     const split = await screen.findByRole("button", { name: "Split for K2 Plus" });
     expect(split).toBeEnabled();
     const previewCalls = vi.mocked(api.printLabBlenderPreviews).mock.calls.length;
@@ -183,7 +183,7 @@ describe("PrintLab", () => {
       }),
     );
     render(<PrintLab />);
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(screen.getByRole("button", { name: "Splitting…" })).toBeDisabled();
     finish(SPLIT_OK);
@@ -216,8 +216,8 @@ describe("PrintLab", () => {
 
     await user.click(screen.getByRole("button", { name: "Import model…" }));
     expect(api.printLabImport).toHaveBeenCalledOnce();
-    expect(await screen.findByLabelText("Model file")).toHaveValue("imported.stl");
-    expect(screen.getByRole("option", { name: "imported.stl" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Open imported.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Open imported.stl" })).toBeVisible();
   });
 
   it("shows an inline alert in plain language when import rejects a bad file", async () => {
@@ -247,7 +247,7 @@ describe("PrintLab", () => {
     vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
     vi.mocked(api.printLabSplit).mockRejectedValue(new Error("That model isn't in the Print Lab folder."));
     render(<PrintLab />);
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("That model isn't in the Print Lab folder.");
     expect(screen.getByRole("button", { name: "Split for K2 Plus" })).toBeEnabled();
@@ -271,7 +271,7 @@ describe("PrintLab", () => {
         }),
     );
     render(<PrintLab />);
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Getting the mesh repair tool…");
     act(() => {
@@ -290,7 +290,7 @@ describe("PrintLab", () => {
       .mockRejectedValueOnce(new Error("The mesh repair tool download did not match its checksum, so it was refused."))
       .mockResolvedValueOnce(SPLIT_OK);
     render(<PrintLab />);
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "The mesh repair tool download did not match its checksum, so it was refused.",
@@ -447,7 +447,7 @@ describe("PrintLab", () => {
     expect(api.printLabImportArtifact).toHaveBeenCalledWith(
       "/home/user/.config/NyxAgent/sessions/chat/attach/part.stl",
     );
-    await waitFor(() => expect(screen.getByLabelText("Model file")).toHaveValue("part.stl"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Open part.stl" })).toHaveAttribute("aria-pressed", "true"));
   });
 
   it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {

@@ -62,7 +62,7 @@ describe("Viewport", () => {
     expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
     expect(sample.freed).toEqual([]);
 
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText(/Bounding box 40 × 50 × 60 mm/)).toBeVisible();
     expect(sample.freed).toEqual(["geometry", "material"]);
     expect(bracket.freed).toEqual([]);
@@ -91,7 +91,7 @@ describe("Viewport", () => {
     render(<Viewport />);
     expect(await screen.findByTestId("scene")).toBeInTheDocument();
 
-    await user.selectOptions(await screen.findByLabelText("Model file"), "broken.stl");
+    await user.click(await screen.findByRole("button", { name: "Open broken.stl" }));
     expect(screen.getByRole("status")).toHaveTextContent("Loading the 3D viewport…");
     expect(screen.queryByTestId("scene")).not.toBeInTheDocument();
     expect(screen.queryByText(/Bounding box/)).not.toBeInTheDocument();
@@ -111,7 +111,7 @@ describe("Viewport", () => {
     render(<Viewport />);
     expect(await screen.findByRole("alert")).toHaveTextContent("3D rendering is unavailable on this device.");
     expect(screen.getByText("Bounding box 20 × 20 × 20 mm. Fits the K2 Plus 350 mm cube.")).toBeVisible();
-    expect(screen.getByLabelText("Model file")).toBeEnabled();
+    expect(screen.getByRole("searchbox", { name: "Search models" })).toBeEnabled();
   });
 
   it("measures the model again when it is turned", async () => {
@@ -136,7 +136,7 @@ describe("Viewport", () => {
     vi.mocked(loadMesh).mockResolvedValueOnce(boxModel(20, 20, 20).mesh).mockResolvedValueOnce(parts);
     render(<Viewport />);
     expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
-    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText("Bounding box 330 × 20 × 20 mm. As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
@@ -159,7 +159,7 @@ describe("Viewport", () => {
     await user.click(importBtn);
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(alertSpy).not.toHaveBeenCalled();
-    expect(screen.getByLabelText("Model file")).toHaveValue("bracket.stl");
+    expect(await screen.findByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("shows an inline alert instead of window.alert when Open folder fails and clears it on success", async () => {
