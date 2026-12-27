@@ -139,4 +139,52 @@ describe("Viewport", () => {
     expect(await screen.findByText("Bounding box 330 × 20 × 20 mm. As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
   });
+
+  it("shows an inline alert instead of window.alert when Import model fails and clears it on success", async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.mocked(loadMesh).mockResolvedValue(boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabImport)
+      .mockRejectedValueOnce(new Error("Unsupported file format."))
+      .mockResolvedValueOnce({ name: "bracket.stl", format: "stl" });
+    render(<Viewport />);
+    const importBtn = await screen.findByRole("button", { name: "Import model…" });
+
+    await user.click(importBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported file format.");
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(importBtn).toBeEnabled();
+
+    await user.click(importBtn);
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Model file")).toHaveValue("bracket.stl");
+  });
+
+  it("shows an inline alert instead of window.alert when Open folder fails and clears it on success", async () => {
+    const user = userEvent.setup();
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.mocked(loadMesh).mockResolvedValue(boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabOpenFolder)
+      .mockRejectedValueOnce(new Error("Folder does not exist."))
+      .mockResolvedValueOnce(undefined);
+    render(<Viewport />);
+    const openBtn = await screen.findByRole("button", { name: "Open folder" });
+
+    await user.click(openBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Folder does not exist.");
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    await user.click(openBtn);
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    vi.mocked(api.printLabOpenFolder).mockRejectedValueOnce(new Error("Permission denied."));
+    vi.mocked(api.printLabImport).mockResolvedValueOnce({ name: "bracket.stl", format: "stl" });
+    await user.click(openBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Permission denied.");
+    await user.click(screen.getByRole("button", { name: "Import model…" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
 });
