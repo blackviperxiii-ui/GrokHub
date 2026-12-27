@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   cancelChat,
   loadChat,
@@ -10,6 +10,8 @@ import {
   type TranscriptLine,
 } from "./api";
 import { newConversationId } from "./Chat";
+import { ChatTail } from "./features/chat/ChatTail";
+import { EMPTY_REPLY, foldReply } from "./features/chat/replyFold";
 
 /** How many of the card chat's newest lines the card shows. */
 export const CARD_CHAT_LINES = 12;
@@ -98,29 +100,12 @@ export function CardChat({
     if (!chat) return;
     let gone = false;
     let unlisten: (() => void) | undefined;
-    const fold = { text: "", mark: 0, afterTool: false };
+    let fold = EMPTY_REPLY;
     void onChatEvent(({ conversationId, event }) => {
       if (gone || conversationId !== chat) return;
-      if (event.kind === "text") {
-        if (fold.afterTool) {
-          fold.mark = fold.text.length;
-          fold.afterTool = false;
-        }
-        fold.text += event.text;
-        setLive(fold.text);
-      } else if (event.kind === "tool") {
-        fold.afterTool = true;
-      } else if (event.kind === "draftDropped") {
-        fold.text = fold.text.slice(0, fold.mark);
-        fold.afterTool = false;
-        setLive(fold.text);
-      } else if (event.kind === "done" || event.kind === "error") {
-        fold.text = "";
-        fold.mark = 0;
-        fold.afterTool = false;
-        setLive("");
-        setReload((n) => n + 1);
-      }
+      fold = foldReply(fold, event);
+      setLive(fold.text);
+      if (event.kind === "done" || event.kind === "error") setReload((n) => n + 1);
     }).then((off) => {
       if (gone) off();
       else unlisten = off;
@@ -131,8 +116,7 @@ export function CardChat({
     };
   }, [chat]);
 
-  async function say(event?: FormEvent) {
-    event?.preventDefault();
+  async function say() {
     const text = draft.trim();
     if ((chat && !text) || running || sendingRef.current) return;
     const savedDraft = draft;
@@ -165,68 +149,22 @@ export function CardChat({
     }
   }
 
-  function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void say();
-    }
-  }
-
   return (
-    <section className="work-chat" aria-label="Card chat">
-      {(lines.length > 0 || said || live) && (
-        <ol className="work-chat-lines">
-          {lines.map((line, i) => {
-            const latestAssistant = i === lines.length - 1 && line.role === "assistant" && !live && !running;
-            return (
-              <li key={i} className={`work-chat-line ${line.role}`}>
-                {latestAssistant ? (
-                  <span role="status" aria-live="polite">
-                    {line.text}
-                  </span>
-                ) : (
-                  line.text
-                )}
-              </li>
-            );
-          })}
-          {said && <li className="work-chat-line user">{said}</li>}
-          {live && (
-            <li className="work-chat-line assistant">
-              <span role="status" aria-live="polite">
-                {live}
-              </span>
-            </li>
-          )}
-        </ol>
-      )}
-      {running && !live && (
-        <p className="card-status" role="status" aria-live="polite">
-          Working…
-        </p>
-      )}
-      <form className="work-chat-say" onSubmit={(e) => void say(e)}>
-        <textarea
-          aria-label="Message the card's agent"
-          placeholder={chatHint(Boolean(chat), done)}
-          rows={2}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={onKey}
-        />
-        <div className="card-buttons">
-          {running ? (
-            <button type="button" className="danger" disabled={!chat} onClick={() => void stop()}>
-              Stop
-            </button>
-          ) : (
-            <button type="submit" className="cta" disabled={Boolean(chat) && !draft.trim()}>
-              {chat ? "Send" : "Work on it"}
-            </button>
-          )}
-        </div>
-      </form>
-    </section>
+    <ChatTail
+      label="Card chat"
+      inputLabel="Message the card's agent"
+      placeholder={chatHint(Boolean(chat), done)}
+      lines={lines}
+      said={said}
+      live={live}
+      running={running}
+      draft={draft}
+      onDraft={setDraft}
+      sendLabel={chat ? "Send" : "Work on it"}
+      canSend={!chat || Boolean(draft.trim())}
+      onSend={() => void say()}
+      canStop={Boolean(chat)}
+      onStop={() => void stop()}
+    />
   );
 }

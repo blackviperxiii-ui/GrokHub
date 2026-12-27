@@ -152,8 +152,10 @@ pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
 /// Order 0.5: this Hangout turn is small talk, so its first step offers no
 /// tools. A tool call on such a turn re-runs the step with tools on.
 pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool {
-    // A Code tab turn is never small talk.
+    // A Code tab turn is never small talk, and "How's the print?" in Print
+    // Lab's chat needs the printer tools.
     !crate::code_guard::is_set(conversation_id)
+        && !crate::print_lab_chat::is_print_lab(conversation_id)
         && crate::checkpoint::turn_brief(conversation_id)
             .is_some_and(|brief| tools::hangout::chat_only(&brief, user_text))
 }
@@ -322,6 +324,13 @@ pub(super) fn prepare_turn_context(
     let volatile_intentions = match (volatile_intentions, research) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b.map(str::to_string)),
+    };
+    let print_lab = (input.depth == 0)
+        .then(|| crate::print_lab_chat::turn_note(input.conversation_id))
+        .flatten();
+    let volatile_intentions = match (volatile_intentions, print_lab) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
     };
     // A run that stopped mid-turn resumes from its work ledger. This runs
     // before the turn marks itself open, so an open turn on disk is the
@@ -526,6 +535,7 @@ pub(super) fn build_step_request(
     } else {
         if input.depth == 0 {
             tools::registry::ensure_media_tools(input.conversation_id, user_text);
+            tools::registry::ensure_pinned_tools(input.conversation_id);
             tools::registry::ensure_intent_tools(
                 input.conversation_id,
                 user_text,
@@ -555,6 +565,11 @@ pub(super) fn build_step_request(
                 },
             );
             let recent = tools::registry::recent_tools(input.conversation_id);
+            let pinned = if input.depth == 0 {
+                tools::registry::pinned_tools(input.conversation_id)
+            } else {
+                Vec::new()
+            };
             let session_kind = if input.depth > 0 {
                 tools::rank::SessionKind::Helper
             } else if crate::code_guard::is_set(input.conversation_id) {
@@ -569,6 +584,7 @@ pub(super) fn build_step_request(
                     intent_connector: intent.named_connector(),
                     card_connector: board_connector.as_deref(),
                     recent_tools: &recent,
+                    pinned_tools: &pinned,
                     cap: tools::rank::TOOL_CAP,
                 },
             )

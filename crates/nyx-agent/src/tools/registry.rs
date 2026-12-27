@@ -352,6 +352,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+/// The toolsets Print Lab's chat always has.
+const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
+
+/// The tools pinned to `session`: none, except in Print Lab's own chat.
+pub(crate) fn pinned_tools(session: &str) -> Vec<&'static str> {
+    if !crate::print_lab_chat::is_print_lab(session) {
+        return Vec::new();
+    }
+    all_defs()
+        .map(|def| def.name)
+        .filter(|name| toolset_for(name).is_some_and(|set| PRINT_LAB_TOOLSETS.contains(&set)))
+        .collect()
+}
+
+/// Offers the pinned tools up front, at the volatile tail like
+/// [`ensure_media_tools`]. The gate still decides what each turn is offered,
+/// and every printer action keeps its own approval card.
+pub(crate) fn ensure_pinned_tools(session: &str) {
+    for name in pinned_tools(session) {
+        remember_loaded(session, name);
+    }
+}
+
 const INTENT_MCP_CAP: usize = 12;
 
 /// Pre-load matching connected MCP tools into the session volatile tail when the ask
