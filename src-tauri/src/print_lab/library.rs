@@ -208,6 +208,9 @@ pub fn rename_model(config_dir: &Path, name: &str, new_name: &str) -> Result<Mod
     if requested.is_empty() {
         return Err("Enter a new name for the model.".into());
     }
+    if requested == "." || requested == ".." {
+        return Err("Enter a file name without folders or special characters.".into());
+    }
     let requested_path = Path::new(requested);
     let target = match format_of(requested_path) {
         Some(found) if found == format => requested.to_string(),
