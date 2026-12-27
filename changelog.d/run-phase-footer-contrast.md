@@ -1,0 +1,1 @@
+- Chat: use the theme muted color token for the run phase footer so it passes light-theme contrast.

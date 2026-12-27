@@ -110,6 +110,7 @@ export default defineConfig(({ command, mode }) => {
         /Fleet\.css/,
         /Team\.css/,
         /Automations\.css/,
+        /run-phase\.css/,
       ],
     },
     // Workers stay up between files, so each loads vitest, jsdom and the
