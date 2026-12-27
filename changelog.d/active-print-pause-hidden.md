@@ -1,1 +1,0 @@
-- Pause `ActivePrintCard` 15s LAN printer polling while the window is hidden (`document.hidden`) and resume with a fresh poll when visible again.

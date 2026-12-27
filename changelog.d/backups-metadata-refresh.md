@@ -1,1 +1,0 @@
-- Settings → Action backups: show localized timestamp, formatted size, item count, restored time, and add a `Refresh` button.

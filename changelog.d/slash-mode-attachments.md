@@ -1,1 +1,0 @@
-- Include staged files when an inline /plan, /chat or idle /btw command sends a message.

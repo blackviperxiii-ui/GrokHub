@@ -1,1 +1,0 @@
-- Doctor: resolve Windows MCP commands with OS PATH splitting and PATHEXT.

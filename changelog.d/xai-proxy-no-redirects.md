@@ -1,1 +1,0 @@
-- Refuse redirects on official xAI requests and automatically pause/fall back from an unexpected Grok CLI proxy redirect.

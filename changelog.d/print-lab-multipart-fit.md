@@ -1,1 +1,0 @@
-- Print Lab: a file with several parts now shows all of them where they were saved, and the size and fit cover the whole model. It used to look at the first part only, so an oversized model could read "Fits". A 3MF whose saved parts run off the K2 Plus bed now says so.

@@ -1,1 +1,0 @@
-- Library: Ask about this game on the companion frame opens Chat with the game named in the draft.

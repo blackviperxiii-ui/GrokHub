@@ -1,1 +1,0 @@
-- 3D models: the size check behind Split for K2 Plus now measures every part of a 3MF where it was saved, the same way Print Lab does. It used to stack all parts at one spot, so a wide layout could count as fitting. It also reads slicer projects with painted parts, which it used to refuse.

@@ -1,1 +1,0 @@
-- Personal: search-to-fill saved locations with one active place for Pulse Weather; an existing weather city moves into the list.

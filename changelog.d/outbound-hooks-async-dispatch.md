@@ -1,1 +1,0 @@
-- Dispatch matching outbound lifecycle webhook deliveries asynchronously through a bounded background queue (`outbound_hooks.rs`) so `emit()` returns immediately without stalling the agent loop or session deletion.

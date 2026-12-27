@@ -1,1 +1,0 @@
-- Error reports: add outcome filter pills (All, Needs a dev, Healed), a toolbar Refresh button, and single-report Copy Markdown on the detail card.

@@ -1,4 +1,0 @@
-- Print Lab's Split now says why nothing was split when no split tool is installed, instead of "Split into 0 parts".
-- Model repair says plainly that its mesh tool can't be downloaded yet.
-- Device sync on Windows no longer sends the app folder's path in a tool call's arguments, and attachments sync for Windows user names with a dot and a space.
-- Tests run in a temp data folder and can't write into the app's own.

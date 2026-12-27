@@ -1,1 +1,0 @@
-- Harden connector URL host parsing and GitHub `owner/name` repo checks.

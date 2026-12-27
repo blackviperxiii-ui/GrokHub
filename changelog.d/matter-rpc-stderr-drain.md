@@ -1,1 +1,0 @@
-- Matter sidecar: drain stderr and time out stalled JSON-RPC reads so the controller cannot deadlock.

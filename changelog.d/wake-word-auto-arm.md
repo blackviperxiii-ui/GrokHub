@@ -1,1 +1,0 @@
-- Wake word: arm listening automatically at start and when Listen for wake phrases is turned on, if mic consent is already on.

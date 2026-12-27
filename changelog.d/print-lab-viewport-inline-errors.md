@@ -1,1 +1,0 @@
-- Print Lab: show inline alerts instead of window.alert when importing a model or opening the models folder fails.

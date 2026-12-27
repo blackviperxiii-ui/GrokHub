@@ -1,1 +1,0 @@
-- Get to know you still opens after Auto Setup writes only a built-in Tone line to SOUL.md.

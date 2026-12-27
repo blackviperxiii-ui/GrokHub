@@ -1,1 +1,0 @@
-- Clippy: use `then_some` for cheap `bool::then` closures in PC health average util and bandit mean.

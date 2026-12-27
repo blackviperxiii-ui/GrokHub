@@ -1,1 +1,0 @@
-- Chat: a turn that uses helpers shows a phase pill (Planning, N working, Writing, Done) and a footer with time, sources and tokens when the run ends.

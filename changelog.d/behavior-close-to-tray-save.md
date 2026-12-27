@@ -1,1 +1,0 @@
-- Keep queued Chat behavior changes when toggling Close to tray before a save finishes.

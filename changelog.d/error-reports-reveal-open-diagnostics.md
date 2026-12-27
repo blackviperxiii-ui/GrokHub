@@ -1,1 +1,0 @@
-- Error reports: return a reveal token on zip export for Show in folder and add an Open Diagnostics shortcut on Needs a dev report detail cards.

@@ -1,1 +1,0 @@
-- Track `git -C` branch switches in `chat_merge::decide`, including `-C .`, and keep the hidden `pull` guard without a second `"pull"` literal for `offline_guard`.

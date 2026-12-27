@@ -1,1 +1,0 @@
-- Reject invalid negative Home Assistant levels and cover positions instead of wrapping or defaulting to fully open.

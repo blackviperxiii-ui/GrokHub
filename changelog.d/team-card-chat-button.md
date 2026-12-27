@@ -1,1 +1,0 @@
-- Agents: each agent card has a Chat button that starts a message to that agent, and the no-paired-computers hint has an Open Devices button.
