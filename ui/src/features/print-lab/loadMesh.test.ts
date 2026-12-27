@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
-import { zipSync } from "three/examples/jsm/libs/fflate.module.js";
+import { zipSync, type Zippable } from "three/examples/jsm/libs/fflate.module.js";
 import { BedLayout, check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
 
 function bytes(text: string): ArrayBuffer {
@@ -98,8 +98,13 @@ describe("3D artifact loader", () => {
     const inch = '<model unit="inch">';
     const quoted = encode(`<?xml version="1.0"?>\n<!-- ${inch} --><!DOCTYPE model><!-- ${inch} -->${new TextDecoder().decode(modelXml(TRIANGLE, items)).slice(21)}`);
     const stray = modelXml("", "", 'unit="inch"');
-    for (const more of [{ "3D/model.model": quoted }, { "3D/a.model": stray, "3D/model.model": modelXml(TRIANGLE, items) }]) {
-      const model = await loadMesh("3mf", zipSync({ ...more, "_rels/.rels": RELS }).buffer as ArrayBuffer);
+    // Each archive is its own Zippable. Mixing the two shapes in one inferred
+    // array makes "3D/a.model" optional, and zipSync rejects that.
+    const quotedRoot: Zippable = { "3D/model.model": quoted };
+    const strayModel: Zippable = { "3D/a.model": stray, "3D/model.model": modelXml(TRIANGLE, items) };
+    for (const more of [quotedRoot, strayModel]) {
+      const archive: Zippable = { ...more, "_rels/.rels": RELS };
+      const model = await loadMesh("3mf", zipSync(archive).buffer as ArrayBuffer);
       expect(meshSizeMm(model).x).toBe(12);
       disposeMesh(model);
     }
