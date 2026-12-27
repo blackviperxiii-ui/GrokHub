@@ -120,6 +120,16 @@ fn resolved_entry(dir: &Path) -> Option<PathBuf> {
     alt.is_file().then_some(alt)
 }
 
+/// Installed binary only when the host manifest's seal receipt is present.
+pub fn sealed_entry(config_dir: &Path) -> Option<PathBuf> {
+    let manifest = manifest_for_host()?;
+    let dir = install_dir(config_dir);
+    if !is_sealed(&dir, &manifest.asset.sha256, &manifest.version) {
+        return None;
+    }
+    resolved_entry(&dir)
+}
+
 /// Bytes received so far while the mesh worker archive downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,9 +204,9 @@ pub fn worker_ready(config_dir: &Path) -> bool {
     launch_without_download(config_dir).is_some()
 }
 
-/// Installed binary, then Python from a source checkout. Never downloads.
+/// Sealed install, then Python from a source checkout. Never downloads.
 pub fn launch_without_download(config_dir: &Path) -> Option<WorkerLaunch> {
-    if let Some(entry) = resolved_entry(&install_dir(config_dir)) {
+    if let Some(entry) = sealed_entry(config_dir) {
         return Some(WorkerLaunch::binary(entry));
     }
     let python = dev_python()?;

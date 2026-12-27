@@ -151,14 +151,7 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
             return Some(WorkerLaunch::binary(p));
         }
     }
-    let base = print3d::mesh_worker::install_dir(config_dir);
-    let exe = if cfg!(windows) {
-        format!("{}.exe", print3d::mesh_worker::ENTRY_NAME)
-    } else {
-        print3d::mesh_worker::ENTRY_NAME.to_string()
-    };
-    let installed = base.join(exe);
-    if installed.is_file() {
+    if let Some(installed) = print3d::mesh_worker::sealed_entry(config_dir) {
         return Some(WorkerLaunch::binary(installed));
     }
     let dev_dir = workspace.join("sidecars/mesh-worker");

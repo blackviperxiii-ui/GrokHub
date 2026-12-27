@@ -553,11 +553,30 @@ pub(crate) async fn print_lab_split(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_mesh_worker(&app, &dir)?;
-        split_named_model(&dir, &name)
+        split_retrying_missing_worker(&dir, &name, || ensure_mesh_worker(&app, &dir))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Split with whatever is already on this computer. Download the worker only
+/// when that split failed because the mesh repair tool is missing.
+fn split_retrying_missing_worker(
+    config_dir: &Path,
+    name: &str,
+    ensure: impl FnOnce() -> Result<(), String>,
+) -> Result<SplitOutcome, String> {
+    match split_named_model(config_dir, name) {
+        Ok(outcome) => Ok(outcome),
+        Err(why)
+            if !nyx_core::print3d::mesh_worker::worker_ready(config_dir)
+                && why.contains(nyx_core::print3d::mesh_worker::MISSING) =>
+        {
+            ensure()?;
+            split_named_model(config_dir, name)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// The views Blender rendered last, of the model called `name` when given.
@@ -884,6 +903,20 @@ mod tests {
                 assert!(why.starts_with("Nothing was split: "), "{why}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_of_a_missing_model_does_not_download_the_worker() {
+        let dir = temp_dir("split-missing");
+        let mut downloaded = false;
+        let err = split_retrying_missing_worker(&dir, "nope.stl", || {
+            downloaded = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!downloaded);
+        assert_eq!(err, "That model isn't in the Print Lab folder.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

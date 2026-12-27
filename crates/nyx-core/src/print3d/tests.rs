@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::matter_sidecar::{is_sealed, Fetch};
+use crate::matter_sidecar::{is_sealed, seal_install, Fetch};
 use crate::model_download::sha256_hex;
 use crate::runtime_download::PlatformAsset;
 
@@ -349,6 +349,28 @@ fn mesh_worker_download_failure_can_be_retried() {
             .unwrap();
     assert!(entry.is_file());
     assert!(is_sealed(&install_dir(&tmp.0), &good, &m.version));
+}
+
+#[test]
+fn unsealed_mesh_worker_is_not_treated_as_installed() {
+    let tmp = Scratch::new("unsealed");
+    let dir = install_dir(&tmp.0);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        format!("{ENTRY_NAME}.exe")
+    } else {
+        ENTRY_NAME.to_string()
+    });
+    fs::write(&exe, b"partial").unwrap();
+
+    if let Some(launch) = super::mesh_worker::launch_without_download(&tmp.0) {
+        assert_ne!(launch.program, exe);
+    }
+
+    let manifest = super::mesh_worker::manifest_for_host().expect("host mesh worker manifest");
+    seal_install(&dir, &manifest.asset.sha256, &manifest.version).unwrap();
+    let launch = super::mesh_worker::launch_without_download(&tmp.0).unwrap();
+    assert_eq!(launch.program, exe);
 }
 
 #[cfg(unix)]
