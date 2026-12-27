@@ -173,4 +173,90 @@ describe("HelperStrip", () => {
     expect(screen.queryByText("Helper s1")).not.toBeInTheDocument();
     expect(await screen.findByText("Helper s9")).toBeInTheDocument();
   });
+
+  it("shows an inline error with Try again when loading the helper queue fails", async () => {
+    const user = userEvent.setup();
+    api.getQueue
+      .mockRejectedValueOnce("queue offline")
+      .mockResolvedValueOnce(queue([helper("s1")]));
+    render(<HelperStrip conversationId="c1" />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load helpers: queue offline");
+    expect(screen.queryByText(/Total /)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Helper s1")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.getQueue).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a detail error with Try again instead of Loading when expanding a live helper fails", async () => {
+    const user = userEvent.setup();
+    api.getQueue.mockResolvedValue(queue([helper("s1")]));
+    api.getTaskDetail
+      .mockRejectedValueOnce("detail timeout")
+      .mockResolvedValueOnce({ steps: ["inspect", "patch"], result: "all set" });
+    render(<HelperStrip conversationId="c1" />);
+    await user.click(await screen.findByRole("button", { name: "Show details for Helper s1" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("detail timeout");
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("patch")).toBeInTheDocument();
+    expect(screen.getByText("all set")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("surfaces a failed background detail load for a finished helper with Try again", async () => {
+    const user = userEvent.setup();
+    api.getQueue.mockResolvedValue(queue([helper("s1", false)]));
+    api.getTaskDetail
+      .mockRejectedValueOnce("log missing")
+      .mockResolvedValueOnce({ steps: ["read"], result: "recovered result" });
+    render(<HelperStrip conversationId="c1" />);
+    expect(await screen.findByText("Helper s1")).toBeInTheDocument();
+    await waitFor(() => expect(api.getTaskDetail).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: "Show details for Helper s1" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("log missing");
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findAllByText("recovered result")).toHaveLength(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("wires aria-controls to the Steer form and submits via the Send button", async () => {
+    const user = userEvent.setup();
+    api.getQueue.mockResolvedValue(queue([helper("s1")]));
+    api.steerTask.mockResolvedValue(queue([helper("s1")]));
+    render(<HelperStrip conversationId="c1" />);
+    const toggle = await screen.findByRole("button", { name: "Steer Helper s1" });
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    await user.click(toggle);
+    const box = screen.getByRole("textbox", { name: "What Helper s1 should do next" });
+    const form = box.closest("form");
+    expect(form).toHaveAttribute("id", controlsId);
+    const send = screen.getByRole("button", { name: "Send" });
+    expect(send).toBeDisabled();
+    await user.type(box, "   ");
+    expect(send).toBeDisabled();
+    await user.type(box, " run lint ");
+    expect(send).toBeEnabled();
+    await user.click(send);
+    expect(api.steerTask).toHaveBeenCalledWith("c1", "s1", "run lint");
+    await waitFor(() => expect(screen.queryByRole("textbox")).not.toBeInTheDocument());
+  });
+
+  it("returns focus to that helper's Steer button when Escape closes the Steer box", async () => {
+    const user = userEvent.setup();
+    api.getQueue.mockResolvedValue(queue([helper("s1"), helper("s2")]));
+    render(<HelperStrip conversationId="c1" />);
+    const steer2 = await screen.findByRole("button", { name: "Steer Helper s2" });
+    await user.click(steer2);
+    const box = screen.getByRole("textbox", { name: "What Helper s2 should do next" });
+    expect(box).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(steer2).toHaveFocus();
+  });
 });
