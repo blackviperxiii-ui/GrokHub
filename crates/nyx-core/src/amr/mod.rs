@@ -2044,6 +2044,8 @@ Glow stays white.
             edges: vec![],
             skills: vec![],
             prefs: vec![],
+            chats: vec![],
+            attachments: vec![],
         };
         store.merge_delta(&delta, bumped_pause_ms + 1_000).unwrap();
         let exported = store

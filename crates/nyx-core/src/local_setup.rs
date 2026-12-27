@@ -46,7 +46,7 @@ pub enum ModelKind {
     /// A standard chat model (counts toward [`STANDARD_MODEL_CAP`]).
     #[default]
     Chat,
-    /// A large expert-offloaded chat model (outside [`STANDARD_MODEL_CAP`]).
+    /// An optional nonstandard chat-capable model (outside [`STANDARD_MODEL_CAP`]).
     Big,
     /// A speculative-decoding draft model for one chat model.
     Drafter,
@@ -129,6 +129,8 @@ pub enum UseCase {
     Vision,
     ImageGen,
     VideoGen,
+    #[serde(rename = "cad-3d")]
+    Cad3d,
     /// Speech to text and text to speech.
     Voice,
 }
@@ -142,6 +144,7 @@ impl UseCase {
             UseCase::Vision => "Vision",
             UseCase::ImageGen => "Image gen",
             UseCase::VideoGen => "Video gen",
+            UseCase::Cad3d => "3D & CAD",
             UseCase::Voice => "Voice",
         }
     }
@@ -799,7 +802,7 @@ impl LocalModel {
         self.revision.unwrap_or("main")
     }
 
-    /// A model you chat with: standard `chat` models and expert-offloaded
+    /// A model you chat with: standard `chat` models and optional
     /// `big` models, never a drafter, voice, image or other specialty row.
     pub fn is_chat(&self) -> bool {
         matches!(self.kind, ModelKind::Chat | ModelKind::Big)
@@ -852,6 +855,14 @@ pub fn is_official_build(m: &LocalModel) -> bool {
         return false;
     }
     let owner = m.repo.split('/').next().unwrap_or("");
+    // This pinned community quant uses clean publisher weights, rather than a
+    // modified/abliterated checkpoint. Do not classify the uploader wholesale.
+    if m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+        && m.repo == "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+        && m.sha256 == "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a"
+    {
+        return true;
+    }
     OFFICIAL_PUBLISHERS
         .iter()
         .any(|p| p.eq_ignore_ascii_case(owner))
@@ -953,12 +964,12 @@ pub fn standard_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &Local
     catalog.iter().filter(|m| counts_toward_cap(m))
 }
 
-/// Large (`big`) models that live outside [`STANDARD_MODEL_CAP`].
+/// Optional nonstandard (`big`) models that live outside [`STANDARD_MODEL_CAP`].
 pub fn big_models() -> impl Iterator<Item = &'static LocalModel> {
     big_models_in(local_models())
 }
 
-/// Large (`big`) models inside `catalog`.
+/// Optional nonstandard (`big`) models inside `catalog`.
 pub fn big_models_in(catalog: &[LocalModel]) -> impl Iterator<Item = &LocalModel> {
     catalog.iter().filter(|m| m.kind == ModelKind::Big)
 }
@@ -1247,7 +1258,8 @@ mod tests {
             model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap()
         ));
         for id in [
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1269,7 +1281,6 @@ mod tests {
             "nous-hermes4-14b-abliterated-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "qwen4-35b-a3b-uncensored-q4_k_m",
         ];
         const DEDICATED: &[&str] = &[
@@ -1278,11 +1289,11 @@ mod tests {
             "nous-hermes4-14b-abliterated-q4_k_m",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "qwen4-35b-a3b-uncensored-q4_k_m",
         ];
         const OFFICIAL: &[&str] = &[
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1402,7 +1413,7 @@ mod tests {
     #[test]
     fn the_catalog_stays_inside_12_standard_chat_models_and_checks_big_rows() {
         let all = local_models();
-        assert_eq!(all.len(), 33, "catalog parsed");
+        assert_eq!(all.len(), 42, "catalog parsed");
         // Literal floor: count() == CAP alone would pass for any matching pair.
         assert_eq!(STANDARD_MODEL_CAP, 12);
         let chat: Vec<_> = standard_models().map(|m| m.id).collect();
@@ -1418,10 +1429,16 @@ mod tests {
         // Meta Muse Glimmer 1.5, official coding rows, official Ministral
         // 3 8B and 14B Reasoning).
         const OFFICIAL_STOCK: &[&str] = &[
+            "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+            "qwen3.6-35b-a3b-cad-ud-iq3_s",
+            "qwen3.5-9b-cad-q4_k_m",
+            "qwen3-vl-8b-instruct-cad-q4_k_m",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+            "nvidia-nemotron3.5-lightning-30b-a3b-mtp",
             "qwen4-35b-a3b-mtp",
             "muse-glimmer-1.5-30b-q4_k",
             "muse-glimmer-1.5-30b-dflash",
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "devstral-small2-24b-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
@@ -1440,8 +1457,16 @@ mod tests {
                 assert!(m.abliterated.is_none(), "{}", m.id);
                 let want = match m.id {
                     "muse-glimmer-1.5-30b-q4_k" | "muse-glimmer-1.5-30b-dflash" => "meta-models",
-                    "qwen3-coder-30b-a3b-q4_k_m" | "qwen4-35b-a3b-mtp" => "ggml-org",
-                    "qwen2.5-coder-7b-instruct-q4_k_m" => "Qwen",
+                    "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" => "bartowski",
+                    "qwen4-35b-a3b-mtp"
+                    | "nvidia-nemotron3.5-lightning-30b-a3b-q4_0"
+                    | "nvidia-nemotron3.5-lightning-30b-a3b-mtp" => "ggml-org",
+                    "qwen2.5-coder-7b-instruct-q4_k_m" | "qwen3-vl-8b-instruct-cad-q4_k_m" => {
+                        "Qwen"
+                    }
+                    "qwen3.6-35b-a3b-cad-ud-q4_k_m"
+                    | "qwen3.6-35b-a3b-cad-ud-iq3_s"
+                    | "qwen3.5-9b-cad-q4_k_m" => "unsloth",
                     "devstral-small2-24b-q4_k_m" => "unsloth",
                     "mistral-ministral3-14b-reasoning-q4_k_m"
                     | "mistral-ministral3-8b-reasoning-q4_k_m" => "mistralai",
@@ -1504,7 +1529,7 @@ mod tests {
             .iter()
             .filter(|m| m.kind == ModelKind::VisionProjector)
             .collect();
-        assert_eq!(projectors.len(), 7);
+        assert_eq!(projectors.len(), 11);
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
@@ -1514,6 +1539,15 @@ mod tests {
                 assert_eq!(v.remote_name(), "mmproj-model-bf16.gguf", "{}", v.id);
             } else if v.id == "devstral-small2-24b-mmproj" {
                 assert_eq!(v.remote_name(), "mmproj-BF16.gguf", "{}", v.id);
+            } else if v.id.starts_with("qwen3.6-") || v.id.starts_with("qwen3.5-") {
+                assert_eq!(v.remote_name(), "mmproj-F16.gguf", "{}", v.id);
+            } else if v.id.starts_with("qwen3-vl-8b-instruct-cad-") {
+                assert_eq!(
+                    v.remote_name(),
+                    "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+                    "{}",
+                    v.id
+                );
             } else if v.id == "mistral-ministral3-14b-reasoning-mmproj" {
                 assert_eq!(
                     v.remote_name(),
@@ -1573,7 +1607,7 @@ mod tests {
         assert!(model_by_id("allenai-olmo3-7b-instruct-heretic-q4_k_s").is_none());
         assert!(model_by_id("hf-smollm3-3b-heretic-q4_k_m").is_none());
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| {
+            model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").map(|m| {
                 (
                     m.tier,
                     m.optional,
@@ -1585,7 +1619,7 @@ mod tests {
             Some((
                 "T4",
                 true,
-                "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335",
+                "03a38c83897fe361cd2f30dd0e53c86dcbe76049191f590ef5c2ab279415501a",
                 UseCase::Coding,
                 true,
             ))
@@ -1620,7 +1654,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            model_by_id("qwen3-coder-30b-a3b-q4_k_m").map(|m| m.ctx_default),
+            model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").map(|m| m.ctx_default),
             Some(32_768)
         );
         // AC-3: Muse 1.5 (official Meta GGUF) and Hermes stay in the catalog.
@@ -2004,12 +2038,12 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 20);
+        assert_eq!(v_base, 24);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&catalog).count(), 1);
+        assert_eq!(big_models_in(&catalog).count(), 5);
         for m in big_models_in(&catalog) {
             assert_eq!(m.kind, ModelKind::Big);
             assert!(m.is_chat());
@@ -2027,7 +2061,7 @@ bytes = 9
             standard_models_in(&combined).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
         );
-        assert_eq!(big_models_in(&combined).count(), 3);
+        assert_eq!(big_models_in(&combined).count(), 7);
     }
 
     #[test]
@@ -2078,7 +2112,6 @@ bytes = 3221225472
     #[test]
     fn new_rows_must_use_trusted_uploaders() {
         const GRANDFATHERED: &[&str] = &[
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
             "mistral-ministral3-3b-heretic-drafter-q4_k_m",
             "parakeet-tdt-0.6b-v3-int8",
@@ -2169,7 +2202,7 @@ place = "disk"
         assert_eq!(STANDARD_MODEL_CAP, 12);
         assert_eq!(standard_models().count(), 12);
         assert_eq!(standard_models().count(), STANDARD_MODEL_CAP);
-        assert_eq!(big_models().count(), 1);
+        assert_eq!(big_models().count(), 5);
         for big in big_models() {
             assert!(big.optional, "{} must stay optional", big.id);
             let owner = big.repo.split('/').next().unwrap_or("");
@@ -2272,19 +2305,93 @@ place = "disk"
     }
 
     #[test]
+    fn lightning_stock_and_its_heads_use_verified_pinned_artifacts() {
+        let target = model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+        let draft = model_by_id(target.drafter.unwrap()).unwrap();
+        let base = "https://huggingface.co/ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF/resolve/75d8aba6a80eb9481ae3802f39ed8abb06d6e2e0/";
+        assert_eq!(
+            crate::model_download::download_url(target),
+            format!("{base}{}", target.file)
+        );
+        assert_eq!(
+            crate::model_download::download_url(draft),
+            format!("{base}{}", draft.file)
+        );
+        assert_eq!(
+            target.sha256,
+            "b09a3de2c7459c63590e23f4ddc52670d12dc7c28fd834e71cb6c917423b133b"
+        );
+        assert_eq!(
+            draft.sha256,
+            "04a4dd5c6fe79d12683be47faf186885fa1bc6930ce3eed0585d3038c1cad0f1"
+        );
+        assert_eq!((target.download_mb, draft.download_mb), (18_023, 1_103));
+        assert_eq!(
+            (target.min_llama_build, draft.min_llama_build),
+            (Some(13_560), Some(13_560))
+        );
+        assert_eq!(draft.pairs_with, Some(target.id));
+        assert_eq!(draft.kind, ModelKind::Drafter);
+        assert_eq!(target.profile.ctx_max, Some(262_144));
+        assert!(!target.uncensored);
+        assert!(is_official_build(target));
+    }
+
+    #[test]
+    fn cad_catalog_is_optional_pinned_and_vision_paired() {
+        let cad: Vec<_> = local_models()
+            .iter()
+            .filter(|m| use_case(m.id) == UseCase::Cad3d)
+            .collect();
+        assert_eq!(UseCase::Cad3d.label(), "3D & CAD");
+        assert_eq!(cad.len(), 4);
+        assert_eq!(standard_models().count(), 12);
+        assert!(!TRUSTED_UPLOADERS
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case("prithivMLmods")));
+        for m in cad {
+            assert!(m.optional && m.is_chat() && !counts_toward_cap(m));
+            assert!(!m.uncensored && m.abliterated.is_none());
+            assert_eq!(m.license, "Apache-2.0");
+            assert_eq!(m.evidence, Evidence::None);
+            assert_eq!(m.revision.unwrap().len(), 40);
+            assert_eq!(m.sha256.len(), 64);
+            assert_eq!(m.min_llama_build, Some(13_695));
+            assert!(
+                m.drafter.is_none(),
+                "no speculative pairing without evidence"
+            );
+            assert!(!m.fit, "leave placement to the measured tuner");
+            let v = model_by_id(m.projector.unwrap()).unwrap();
+            assert_eq!(v.kind, ModelKind::VisionProjector);
+            assert_eq!(v.pairs_with, Some(m.id));
+            assert_eq!(v.repo, m.repo);
+            assert_eq!(v.revision, m.revision);
+            assert_eq!(v.sha256.len(), 64);
+            assert!(m.mem_mb.unwrap() >= m.run_mb + v.run_mb);
+            assert!(m.min_budget.gpu.unwrap() >= m.mem_mb.unwrap());
+            assert!(crate::model_library::good_for(m).contains("does not generate meshes"));
+        }
+    }
+
+    #[test]
     fn curated_chat_and_big_ids_match_the_keep_list() {
         assert_eq!(STANDARD_MODEL_CAP, 12);
         const KEEP: &[&str] = &[
             "qwen4-35b-a3b-uncensored-q4_k_m",
-            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
+            "qwen3.6-35b-a3b-cad-ud-q4_k_m",
             "hermes-4.3-36b-heretic-i1-iq4_xs",
-            "qwen3-coder-30b-a3b-q4_k_m",
+            "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
             "gemma-4-26b-a4b-it-abliterated-q4_k",
             "muse-glimmer-1.5-30b-q4_k",
             "devstral-small2-24b-q4_k_m",
+            "qwen3.6-35b-a3b-cad-ud-iq3_s",
             "nous-hermes4-14b-abliterated-q4_k_m",
             "mistral-ministral3-14b-reasoning-q4_k_m",
+            "qwen3.5-9b-cad-q4_k_m",
             "mistral-ministral3-8b-reasoning-q4_k_m",
+            "qwen3-vl-8b-instruct-cad-q4_k_m",
             "gemma-4-e4b-it-abliterated-q4_k",
             "qwen2.5-coder-7b-instruct-q4_k_m",
             "gemma-4-e2b-it-abliterated-q4_k",

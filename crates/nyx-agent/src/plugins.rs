@@ -779,10 +779,13 @@ thread_local! {
 /// race on the process-wide HOME variable.
 fn plugin_home() -> Option<PathBuf> {
     #[cfg(test)]
-    if let Some(home) = HOME_OVERRIDE.with(|slot| slot.borrow().clone()) {
-        return Some(home);
+    {
+        HOME_OVERRIDE.with(|slot| slot.borrow().clone())
     }
-    nyx_core::user_home()
+    #[cfg(not(test))]
+    {
+        nyx_core::user_home()
+    }
 }
 
 #[cfg(test)]

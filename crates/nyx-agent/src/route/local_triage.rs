@@ -80,13 +80,16 @@ fn ask_server(base_url: &str, token: &str, prompt: &str, cap: Duration) -> Resul
         connect: Duration::from_millis(300),
         read: Some(cap),
         overall: Some(cap),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let text = agent
         .post(&format!("{base_url}/v1/chat/completions"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(body)
-        .map_err(|e| format!("triage request failed: {e}"))?
+        .map_err(|e| format!("triage request failed: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_string()
         .map_err(|e| format!("triage reply: {e}"))?;
     local_spec::reply_text(&text).ok_or_else(|| "triage reply was empty".into())

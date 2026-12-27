@@ -167,6 +167,10 @@ pub struct Post {
     pub weather_severity: String,
     /// Local expiry line on an alert, empty when none.
     pub weather_until: String,
+    /// Starter pack or Pulse category for the area filter.
+    pub area: String,
+    /// Human label for `area`.
+    pub area_label: String,
 }
 
 /// A Done for you card's state, as the page needs it.
@@ -350,6 +354,17 @@ pub struct Page {
     pub note: String,
     /// One line when Pulse Weather is on and no place is set yet.
     pub weather_note: String,
+    /// Areas present on this page, for the filter pills.
+    pub areas: Vec<AreaPill>,
+    /// `balanced` or `more`.
+    pub variety: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AreaPill {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -689,6 +704,8 @@ fn post(
                 format!("Until {}", nyx_core::pulse_weather::local_clock(ms, offset))
             })
             .unwrap_or_default(),
+        area: pc::pulse_area(card),
+        area_label: pc::preference_label(card),
     }
 }
 
@@ -797,7 +814,11 @@ fn build(
         ..Default::default()
     };
     let by_id = |id: &str| cards.iter().find(|c| c.id == id);
-    let profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    let mut profile = nyx_core::interests::load(&config_dir.join(nyx_core::interests::FILE_NAME));
+    nyx_core::area_taste::decay_all(&mut profile.area_betas, now_ms);
+    if nyx_core::area_taste::locked_in(&profile.area_betas, now_ms) && profile.lock_in_pages == 0 {
+        profile.lock_in_pages = nyx_core::area_taste::LOCK_IN_PAGES;
+    }
     let taste = card_taste::load(config_dir);
     let source_cache = ps::load_cache(&config_dir.join(ps::CACHE_FILE));
     let signals = card_taste::PulseSignals::from_stores(
@@ -810,13 +831,25 @@ fn build(
     // Rank before Today quotas so an eligible, relevant post can win a slot
     // rather than being left under Earlier by the pre-ranking time sort.
     let muted_areas = muted_pack_ids(&profile);
-    let (mut today, mut older) = pc::feed_day_ranked(
+    let (mut today, mut older) = pc::feed_day_ranked_for(
         cards,
         &inputs,
         |c| signals.allows_card(c) && !muted_areas.iter().any(|area| area == &pc::pulse_area(c)),
         |posts| card_taste::rank_live_with_signals(posts, &signals, now_ms),
+        &profile,
     );
     nyx_core::pulse_weather::pin_alerts(&mut today, &mut older, now_ms, pc::TODAY_MAX);
+    for card in &today {
+        nyx_core::area_taste::note_impression(
+            &mut profile.area_betas,
+            &pc::pulse_area(card),
+            now_ms,
+        );
+    }
+    if profile.lock_in_pages > 0 {
+        profile.lock_in_pages -= 1;
+    }
+    let _ = nyx_core::interests::save(&config_dir.join(nyx_core::interests::FILE_NAME), &profile);
     let shown: Vec<UpdateCard> = today.iter().chain(older.iter()).cloned().collect();
     // Only marks which posts are saved; a damaged file shows on the Saved page.
     let saved_list = ps::load_saved(&saved_path(config_dir)).unwrap_or_default();
@@ -828,6 +861,25 @@ fn build(
             .collect(),
         note: pulse_feed::state(config_dir).note,
         weather_note: crate::pulse_weather::page_note(config_dir),
+        areas: {
+            let mut seen = Vec::new();
+            for card in &shown {
+                let id = pc::pulse_area(card);
+                if seen.iter().any(|p: &AreaPill| p.id == id) {
+                    continue;
+                }
+                let label = nyx_core::pulse_starter::pack(&id)
+                    .map(|p| p.label.to_string())
+                    .unwrap_or_else(|| pc::card_category(card).label().to_string());
+                seen.push(AreaPill { id, label });
+            }
+            seen
+        },
+        variety: if profile.variety_more {
+            "more".into()
+        } else {
+            "balanced".into()
+        },
         ideas: pc::group_ideas(cards, &inputs)
             .into_iter()
             .map(|(cat, rows)| Group {
@@ -1086,8 +1138,12 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 false
             } else {
                 note(config_dir, &card.title, LedgerReason::Liked, &day.date)?;
-                idea_feedback(config_dir, &card, InterestSignal::MoreLikeThis, now_ms)?;
-                pulse_feed::with_ideas_state(config_dir, |s| s.note_more_like(&card.title))?;
+                if feed_post {
+                    source_more_like(config_dir, &card, now_ms)?;
+                } else {
+                    idea_feedback(config_dir, &card, InterestSignal::MoreLikeThis, now_ms)?;
+                    pulse_feed::with_ideas_state(config_dir, |s| s.note_more_like(&card.title))?;
+                }
                 if let Some(saved) = cards.iter_mut().find(|c| c.id == id) {
                     saved.reaction = Some(CardReaction::Up);
                 }
@@ -1107,6 +1163,13 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
                 false
             } else {
                 learn_taste(config_dir, &card, Some(Reaction::Dwell), None, now_ms)?;
+                note_area_reward(
+                    config_dir,
+                    &card,
+                    nyx_core::area_taste::DWELL_REWARD,
+                    true,
+                    now_ms,
+                )?;
                 false
             }
         }
@@ -1405,6 +1468,34 @@ fn take_mute(
     };
     save_mute_undo(config_dir, &file)?;
     Ok(Some((snap.settings, snap.auto)))
+}
+
+fn note_area_reward(
+    config_dir: &Path,
+    card: &UpdateCard,
+    reward: f64,
+    implicit: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    let path = config_dir.join(nyx_core::interests::FILE_NAME);
+    let mut profile = nyx_core::interests::load(&path);
+    nyx_core::area_taste::observe_area(
+        &mut profile.area_betas,
+        &pc::pulse_area(card),
+        reward,
+        implicit,
+        now_ms,
+    );
+    nyx_core::interests::save(&path, &profile)
+}
+
+/// Persist Balanced / More variety for the next Pulse page.
+pub fn set_variety(config_dir: &Path, more: bool) -> Result<Page, String> {
+    let path = config_dir.join(nyx_core::interests::FILE_NAME);
+    let mut profile = nyx_core::interests::load(&path);
+    profile.variety_more = more;
+    nyx_core::interests::save(&path, &profile)?;
+    load(config_dir, None, nyx_core::now_ms())
 }
 
 /// More like this on a source or written Pulse post: topic weight, anchor edge,
@@ -2597,14 +2688,8 @@ mod tests {
             !reactions_path(&d.config).exists(),
             "Dismiss × must not create reactions.json"
         );
-        assert!(
-            !beliefs.exists(),
-            "Dismiss × must not write learn beliefs"
-        );
-        assert!(
-            !signals.exists(),
-            "Dismiss × must not append learn signals"
-        );
+        assert!(!beliefs.exists(), "Dismiss × must not write learn beliefs");
+        assert!(!signals.exists(), "Dismiss × must not append learn signals");
         // Explicit Not this does train reactions.
         let d2 = dirs("not-this-trains", &sample());
         act(&d2.config, "idea-1", Act::NotInterested, &day(), NOW).expect("not interested");
@@ -2739,6 +2824,8 @@ mod tests {
                 ideas: Vec::new(),
                 note: String::new(),
                 weather_note: nyx_core::pulse_weather::UNSET_NOTE.to_string(),
+                areas: Vec::new(),
+                variety: "balanced".into(),
             })
         );
     }
@@ -3238,16 +3325,21 @@ mod tests {
         assert_eq!(ids.first().copied(), Some("preferred"), "{ids:?}");
 
         // Dismissing remains strictly zero-penalty across all signal stores.
+        // Reloading the page may note another impression, but it must not move
+        // topic weights or the area Beta mass.
         let before_taste = card_taste::load(&d.config);
         let before_interests =
             nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
         let before_cache = ps::load_cache(&d.config.join(ps::CACHE_FILE));
         act(&d.config, "plain", Act::Dismiss, &day(), NOW + 1).expect("dismiss");
         assert_eq!(card_taste::load(&d.config), before_taste);
-        assert_eq!(
-            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME)),
-            before_interests
-        );
+        let after_interests =
+            nyx_core::interests::load(&d.config.join(nyx_core::interests::FILE_NAME));
+        assert_eq!(after_interests.topics, before_interests.topics);
+        assert_eq!(after_interests.graph, before_interests.graph);
+        for beta in after_interests.area_betas.values() {
+            assert_eq!((beta.s, beta.f), (0.0, 0.0));
+        }
         assert_eq!(
             ps::load_cache(&d.config.join(ps::CACHE_FILE)).source_bias,
             before_cache.source_bias

@@ -86,7 +86,7 @@ fn hub_agent() -> crate::http::Agent {
     crate::http::agent(crate::http::Opts {
         connect: Duration::from_secs(10),
         overall: Some(Duration::from_secs(20)),
-        redirects: 2,
+        redirects: 0,
         public_only: true,
         ..Default::default()
     })
@@ -105,13 +105,26 @@ fn ensure_public_https(url: &str) -> Result<(), String> {
 }
 
 fn get_text(url: &str) -> Result<String, String> {
-    ensure_public_https(url)?;
-    let resp = hub_agent()
-        .get(url)
-        .header("User-Agent", "GrokHub-SkillsHub/1.0")
-        .header("Accept", "application/json, text/plain, text/markdown, */*")
-        .call()
-        .map_err(|e| format!("Skills Hub: {e}"))?;
+    get_text_with(&hub_agent(), url, &ensure_public_https)
+}
+
+fn get_text_with(
+    agent: &crate::http::Agent,
+    url: &str,
+    check: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    let resp = crate::http::get_following(
+        agent,
+        url,
+        &[
+            ("User-Agent", "GrokHub-SkillsHub/1.0"),
+            ("Accept", "application/json, text/plain, text/markdown, */*"),
+        ],
+        2,
+        "while fetching from Skills Hub",
+        check,
+    )
+    .map_err(|e| format!("Skills Hub: {e}"))?;
     let status = resp.status();
     if !(200..300).contains(&status) {
         return Err(format!("Skills Hub: http {status}"));
@@ -813,6 +826,74 @@ pub fn install_hub_skill(skills_dir: &Path, hit: &HubHit) -> Result<InstallOutco
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn refuses_https_to_http_redirect_before_dialing_destination() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.cert.der().clone()], key.into())
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = format!("https://{}/skill", listener.local_addr().unwrap());
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/skill", destination.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let conn = rustls::ServerConnection::new(config).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"GET /skill HTTP/1.1"));
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        // Only the scripted first hop may use loopback and a self-signed
+        // certificate. Every redirect still runs the production URL check.
+        let agent = crate::http::agent(crate::http::Opts {
+            redirects: 0,
+            loopback_self_signed: true,
+            overall: Some(Duration::from_secs(3)),
+            ..Default::default()
+        });
+        let check = |url: &str| {
+            if url == start {
+                Ok(())
+            } else {
+                ensure_public_https(url)
+            }
+        };
+        assert_eq!(
+            get_text_with(&agent, &start, &check).unwrap_err(),
+            "Skills Hub: Skills Hub only uses https URLs"
+        );
+        server.join().unwrap();
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn clawhub_search_keeps_skill_family_only() {

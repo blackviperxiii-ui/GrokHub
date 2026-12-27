@@ -1,7 +1,10 @@
 use super::*;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use nyx_agent::{ClientError, PermMode, ResponsesRequest, StreamEvent, TurnOutput};
+use nyx_agent::{
+    ClientError, DesktopOps, PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
+};
 use nyx_core::wire::PermissionMode;
 use nyx_core::work_resume::InterruptCause;
 use nyx_core::{BoardStatus, WorkStep};
@@ -598,4 +601,190 @@ fn end_of_treats_verification_exhausted_as_failure_with_reason() {
         delivery: nyx_core::Delivery::NoDestination,
     };
     assert_eq!(end_of(&passed), RunEnd::Done);
+}
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<Arc<Mutex<Vec<String>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct WatchDesktop(Arc<Mutex<Vec<String>>>);
+
+impl DesktopOps for WatchDesktop {
+    fn halted(&self) -> bool {
+        false
+    }
+
+    fn locked(&self) -> bool {
+        false
+    }
+
+    fn call(&self, name: &str, _args: &serde_json::Value) -> ToolOutput {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name.to_string());
+        ToolOutput::ok("shot")
+    }
+}
+
+pub(super) fn watch_desktop() -> Option<Box<dyn DesktopOps>> {
+    WATCH.with(|w| {
+        w.borrow()
+            .as_ref()
+            .map(|calls| Box::new(WatchDesktop(Arc::clone(calls))) as Box<dyn DesktopOps>)
+    })
+}
+
+fn watch_shots() -> Arc<Mutex<Vec<String>>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    WATCH.with(|w| *w.borrow_mut() = Some(Arc::clone(&calls)));
+    calls
+}
+
+fn save_desktop_control(config: &Path, on: bool) {
+    crate::settings::save(
+        config,
+        &crate::settings::ShellSettings {
+            desktop_control: on,
+            ..crate::settings::ShellSettings::default()
+        },
+    )
+    .expect("settings");
+}
+
+fn shots(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn resume_with_desktop(dir: &Path, id: &str) {
+    let never = |_: &str| false;
+    let gate = RunGate {
+        desktop: true,
+        ..ALWAYS
+    };
+    let prepared = prepare(dir, id, "grok-4.7", gate, false, &never, 0, NOW).expect("prepared");
+    run(
+        dir,
+        prepared,
+        Arc::new(Answers),
+        "grok-4.7",
+        temp_dir("shot-ws"),
+    );
+}
+
+#[test]
+fn a_window_resume_with_desktop_control_on_takes_the_pre_run_screenshot() {
+    let dir = temp_dir("shot-on");
+    save_desktop_control(&dir, true);
+    seed(
+        &dir,
+        vec![interrupted(
+            "w-1",
+            WorkKind::Background,
+            PermissionMode::AlwaysApprove,
+        )],
+    );
+    let calls = watch_shots();
+    resume_with_desktop(&dir, "w-1");
+    assert_eq!(shots(&calls), ["screenshot"]);
+}
+
+#[test]
+fn a_browser_origin_resume_does_not_screenshot() {
+    use nyx_agent::web_origin::{mark_card, CardPart, RunOrigin};
+    let dir = temp_dir("shot-web");
+    save_desktop_control(&dir, true);
+    seed(
+        &dir,
+        vec![interrupted(
+            "web-1",
+            WorkKind::Background,
+            PermissionMode::AlwaysApprove,
+        )],
+    );
+    mark_card(&dir, "web-1", &[CardPart::Steps]).expect("mark");
+    let never = |_: &str| false;
+    let gate = RunGate {
+        desktop: true,
+        ..ALWAYS
+    };
+    let prepared =
+        prepare(&dir, "web-1", "grok-4.7", gate, false, &never, 0, NOW).expect("prepared");
+    assert_eq!(prepared.gate.origin, RunOrigin::Browser);
+    assert!(prepared.gate.desktop);
+    assert!(!prepared.gate.gate().desktop);
+    let calls = watch_shots();
+    run(
+        &dir,
+        prepared,
+        Arc::new(Answers),
+        "grok-4.7",
+        temp_dir("shot-web-ws"),
+    );
+    assert_eq!(shots(&calls), Vec::<String>::new());
+}
+
+#[test]
+fn a_resume_after_desktop_control_goes_off_does_not_screenshot() {
+    let dir = temp_dir("shot-off");
+    save_desktop_control(&dir, true);
+    seed(
+        &dir,
+        vec![interrupted(
+            "off-1",
+            WorkKind::Background,
+            PermissionMode::AlwaysApprove,
+        )],
+    );
+    let never = |_: &str| false;
+    let gate = RunGate {
+        desktop: true,
+        ..ALWAYS
+    };
+    let prepared =
+        prepare(&dir, "off-1", "grok-4.7", gate, false, &never, 0, NOW).expect("prepared");
+    save_desktop_control(&dir, false);
+    let calls = watch_shots();
+    run(
+        &dir,
+        prepared,
+        Arc::new(Answers),
+        "grok-4.7",
+        temp_dir("shot-off-ws"),
+    );
+    assert_eq!(shots(&calls), Vec::<String>::new());
+}
+
+#[test]
+fn a_resume_of_a_browser_session_does_not_screenshot() {
+    use nyx_agent::web_origin::{start_run, RunOrigin};
+    let dir = temp_dir("shot-session");
+    save_desktop_control(&dir, true);
+    seed(
+        &dir,
+        vec![interrupted(
+            "sess-1",
+            WorkKind::Background,
+            PermissionMode::AlwaysApprove,
+        )],
+    );
+    start_run(&dir, "s-1", RunOrigin::Browser).expect("browser session");
+    let gate = RunGate {
+        desktop: true,
+        ..ALWAYS
+    };
+    let prepared =
+        prepare(&dir, "sess-1", "grok-4.7", gate, false, &intact_s1, 0, NOW).expect("prepared");
+    assert_eq!(prepared.session_id, "s-1");
+    assert_eq!(prepared.gate.origin, RunOrigin::Window);
+    let calls = watch_shots();
+    run(
+        &dir,
+        prepared,
+        Arc::new(Answers),
+        "grok-4.7",
+        temp_dir("shot-session-ws"),
+    );
+    assert_eq!(shots(&calls), Vec::<String>::new());
 }

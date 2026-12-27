@@ -7,9 +7,11 @@
 //! up to date: changed pages are rewritten, and pages for nodes that were
 //! superseded or sealed since are removed. A line the user pauses, forgets
 //! or wipes leaves the wiki right then, its page and its index line, so the
-//! folder never keeps a copy of a line recall leaves out. A page is ours only
-//! when its frontmatter carries `amr_export: 1`, so notes the user adds to
-//! the folder are never touched.
+//! folder never keeps a copy of a line recall leaves out. A sync merge that
+//! seals a plain node, and a restore that leaves a node sealed, forgotten,
+//! paused or missing, do the same. A page is ours only when its frontmatter
+//! carries `amr_export: 1`, so notes the user adds to the folder are never
+//! touched.
 //!
 //! Sealed (personal or sensitive) nodes never get a page, and a link to one
 //! is left out, so even its id stays out of the folder.
@@ -572,6 +574,223 @@ mod tests {
         assert!(
             page.contains("distinct from SOUL.md, MEMORY.md, and USER.md"),
             "{page}"
+        );
+    }
+
+    fn personal(id: &str, updated: &str, body: &str) -> NodeDraft {
+        NodeDraft {
+            updated: updated.into(),
+            sensitivity: Sensitivity::Personal,
+            ..draft(id, body)
+        }
+    }
+
+    #[test]
+    fn a_sealing_merge_takes_the_plain_wiki_page_and_index_line_out_right_away() {
+        let local_tmp = Tmp::new("seal-merge");
+        let remote_tmp = Tmp::new("seal-merge-remote");
+        let local = store(&local_tmp);
+        let remote = store(&remote_tmp);
+        local
+            .remember(&draft("dock-layout", "Berth 4 is ours."))
+            .unwrap();
+        local
+            .remember(&draft("tide-table", "High tide is at noon."))
+            .unwrap();
+        local.export_wiki().unwrap();
+        let dir = local.wiki_dir();
+        assert!(dir.join("dock-layout.md").is_file());
+        assert!(fs::read_to_string(dir.join("index.md"))
+            .unwrap()
+            .contains("[[dock-layout]]"));
+
+        remote
+            .remember(&personal(
+                "dock-layout",
+                "2026-10-09T00:00:00Z",
+                "Berth 4 is ours.",
+            ))
+            .unwrap();
+        let delta = remote
+            .export_delta_since_at(0, "peer-b", 1_791_500_000_000)
+            .unwrap();
+        local.merge_delta(&delta, 1_791_500_001_000).unwrap();
+
+        assert!(local.root().join("nodes/dock-layout.sealed").is_file());
+        assert!(!dir.join("dock-layout.md").exists());
+        assert!(dir.join("tide-table.md").is_file());
+        let index = fs::read_to_string(dir.join("index.md")).unwrap();
+        assert!(!index.contains("dock-layout"), "{index}");
+        assert!(index.contains("[[tide-table]]"), "{index}");
+        assert!(!index.contains("Berth 4"), "{index}");
+    }
+
+    #[test]
+    fn a_sealing_merge_succeeds_when_the_wiki_folder_is_missing() {
+        let local_tmp = Tmp::new("seal-merge-nowiki");
+        let remote_tmp = Tmp::new("seal-merge-nowiki-remote");
+        let local = store(&local_tmp);
+        let remote = store(&remote_tmp);
+        local
+            .remember(&draft("dock-layout", "Berth 4 is ours."))
+            .unwrap();
+        remote
+            .remember(&personal(
+                "dock-layout",
+                "2026-10-09T00:00:00Z",
+                "Berth 4 is ours.",
+            ))
+            .unwrap();
+        let delta = remote
+            .export_delta_since_at(0, "peer-b", 1_791_500_000_000)
+            .unwrap();
+        local.merge_delta(&delta, 1_791_500_001_000).unwrap();
+        assert!(!local.wiki_dir().exists());
+        assert!(local.root().join("nodes/dock-layout.sealed").is_file());
+    }
+
+    #[test]
+    fn restore_drops_wiki_pages_for_nodes_that_are_no_longer_plain() {
+        let tmp = Tmp::new("restore-wiki");
+        let remote_tmp = Tmp::new("restore-wiki-remote");
+        let local = store(&tmp);
+        let remote = store(&remote_tmp);
+        local
+            .remember(&draft("stay-plain", "Keep this line."))
+            .unwrap();
+        local
+            .remember(&draft("will-seal", "Seal this line."))
+            .unwrap();
+        local
+            .remember(&draft("will-forget", "Forget this line."))
+            .unwrap();
+        local
+            .remember(&draft("will-pause", "Pause this line."))
+            .unwrap();
+        local.export_wiki().unwrap();
+
+        remote
+            .remember(&draft("backup-anchor", "Anchor the first backup."))
+            .unwrap();
+        let first = local
+            .merge_delta(
+                &remote
+                    .export_delta_since_at(0, "peer-b", 1_791_500_000_000)
+                    .unwrap(),
+                1_791_500_001_000,
+            )
+            .unwrap();
+        let plain_backup = first.backup_dir.expect("pre-merge backup");
+
+        remote
+            .remember(&personal(
+                "will-seal",
+                "2026-10-09T00:00:00Z",
+                "Seal this line.",
+            ))
+            .unwrap();
+        local
+            .merge_delta(
+                &remote
+                    .export_delta_since_at(0, "peer-b", 1_791_500_002_000)
+                    .unwrap(),
+                1_791_500_003_000,
+            )
+            .unwrap();
+        local.forget("will-forget").unwrap();
+        local.set_paused("will-pause", true).unwrap();
+
+        remote
+            .remember(&draft("sealed-anchor", "Anchor the sealed backup."))
+            .unwrap();
+        let sealed_merge = local
+            .merge_delta(
+                &remote
+                    .export_delta_since_at(0, "peer-b", 1_791_500_004_000)
+                    .unwrap(),
+                1_791_500_005_000,
+            )
+            .unwrap();
+        let mixed_backup = sealed_merge.backup_dir.expect("mixed backup");
+
+        assert!(local.restore_sync_backup(&plain_backup).unwrap());
+        local.export_wiki().unwrap();
+        let dir = local.wiki_dir();
+        assert!(dir.join("will-seal.md").is_file());
+        assert!(dir.join("will-forget.md").is_file());
+        assert!(dir.join("will-pause.md").is_file());
+        assert!(dir.join("stay-plain.md").is_file());
+
+        local
+            .remember(&draft("after-backup", "This node is not in the backup."))
+            .unwrap();
+        local.export_wiki().unwrap();
+        assert!(dir.join("after-backup.md").is_file());
+
+        assert!(local.restore_sync_backup(&mixed_backup).unwrap());
+        assert!(!dir.join("will-seal.md").exists());
+        assert!(!dir.join("will-forget.md").exists());
+        assert!(!dir.join("will-pause.md").exists());
+        assert!(!dir.join("after-backup.md").exists());
+        assert!(dir.join("stay-plain.md").is_file());
+        let index = fs::read_to_string(dir.join("index.md")).unwrap();
+        assert!(!index.contains("will-seal"), "{index}");
+        assert!(!index.contains("will-forget"), "{index}");
+        assert!(!index.contains("will-pause"), "{index}");
+        assert!(!index.contains("after-backup"), "{index}");
+        assert!(index.contains("[[stay-plain]]"), "{index}");
+        assert!(!index.contains("Seal this line."), "{index}");
+    }
+
+    #[test]
+    fn restoring_a_plain_backup_leaves_the_page_for_the_next_export() {
+        let local_tmp = Tmp::new("restore-unseal");
+        let remote_tmp = Tmp::new("restore-unseal-remote");
+        let local = store(&local_tmp);
+        let remote = store(&remote_tmp);
+        local
+            .remember(&draft("dock-layout", "Berth 4 is ours."))
+            .unwrap();
+        local.export_wiki().unwrap();
+        remote
+            .remember(&personal(
+                "dock-layout",
+                "2026-10-09T00:00:00Z",
+                "Berth 4 is ours.",
+            ))
+            .unwrap();
+        let merged = local
+            .merge_delta(
+                &remote
+                    .export_delta_since_at(0, "peer-b", 1_791_500_000_000)
+                    .unwrap(),
+                1_791_500_001_000,
+            )
+            .unwrap();
+        let backup = merged.backup_dir.expect("plain backup");
+        assert!(!local.wiki_dir().join("dock-layout.md").exists());
+
+        assert!(local.restore_sync_backup(&backup).unwrap());
+        assert!(local.root().join("nodes/dock-layout.md").is_file());
+        assert!(!local.wiki_dir().join("dock-layout.md").exists());
+        local.export_wiki().unwrap();
+        assert!(local.wiki_dir().join("dock-layout.md").is_file());
+        assert!(fs::read_to_string(local.wiki_dir().join("index.md"))
+            .unwrap()
+            .contains("[[dock-layout]]"));
+    }
+
+    #[test]
+    fn a_scratch_restore_still_returns_scratch() {
+        let tmp = Tmp::new("restore-scratch");
+        let mut store = store(&tmp);
+        store
+            .remember(&draft("dock-layout", "Berth 4 is ours."))
+            .unwrap();
+        store.set_scratch(true);
+        assert_eq!(
+            store.restore_sync_backup("sync-1"),
+            Err(crate::amr::AmrError::Scratch)
         );
     }
 }

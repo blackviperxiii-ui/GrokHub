@@ -13,6 +13,9 @@ use crate::harness::{entry_id, private_write, ChangeKind, ChangeTarget};
 /// Folder under the cabin config for one mirror JSON per entity.
 pub const HOME_DEVICES_DIR: &str = "home-devices";
 
+/// Nested scene restores allowed under one undo. Deeper member trees refuse.
+pub(crate) const SCENE_UNDO_DEPTH_CAP: usize = 8;
+
 /// One Home Assistant entity's last-known state, kept for undo.
 pub struct DeviceTarget<'a> {
     pub config_dir: &'a Path,
@@ -190,7 +193,53 @@ fn sync_matter_state_text(device_id: &str) -> Result<String, String> {
     ))
 }
 
+fn scene_member_bytes(members: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+    members
+        .iter()
+        .map(|m| serde_json::to_vec(m).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// Walk every scene member (and nested scenes) before any restore call.
+fn refuse_if_scene_members_blocked(members: &[Vec<u8>], depth: usize) -> Result<(), String> {
+    if depth >= SCENE_UNDO_DEPTH_CAP {
+        return Err("Won't undo that: scene undo is nested too deep.".into());
+    }
+    for mb in members {
+        if snapshot_exposes(mb) {
+            return Err(
+                "Won't undo that: replaying it would unlock, open a garage or gate, or disarm."
+                    .into(),
+            );
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(mb) else {
+            continue;
+        };
+        let entity_id = v.get("entity_id").and_then(Value::as_str).unwrap_or("");
+        let domain = entity_id.split_once('.').map(|(d, _)| d).unwrap_or("");
+        if domain != "scene" {
+            continue;
+        }
+        if let Some(nested) = v
+            .get("attributes")
+            .and_then(|a| a.get("members"))
+            .and_then(Value::as_array)
+        {
+            let nested_bytes = scene_member_bytes(nested)?;
+            refuse_if_scene_members_blocked(&nested_bytes, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
+    restore_snapshot_at(bytes, 0)
+}
+
+fn restore_snapshot_at(bytes: &[u8], depth: usize) -> Result<(), String> {
+    if depth > SCENE_UNDO_DEPTH_CAP {
+        return Err("Won't undo that: scene undo is nested too deep.".into());
+    }
     let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let entity_id = v
         .get("entity_id")
@@ -231,12 +280,13 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
                 host.call_service("cover", "close_cover", Some(entity_id), None)?;
             } else if !exposes(kind, Action::OpenCover { position: None }) {
                 // Blind/shade open is free to restore.
-                let mut data = Map::new();
                 if let Some(pos) = attrs.get("current_position") {
+                    let mut data = Map::new();
                     data.insert("position".into(), pos.clone());
+                    host.call_service("cover", "set_cover_position", Some(entity_id), Some(&data))?;
+                } else {
+                    host.call_service("cover", "open_cover", Some(entity_id), None)?;
                 }
-                let data_ref = if data.is_empty() { None } else { Some(&data) };
-                host.call_service("cover", "open_cover", Some(entity_id), data_ref)?;
             } else {
                 return Err(
                     "Won't undo that: replaying it would unlock, open a garage or gate, or disarm."
@@ -258,15 +308,10 @@ fn restore_snapshot(bytes: &[u8]) -> Result<(), String> {
         "scene" => {
             // Scene undo is a snapshot of members; restore each member.
             if let Some(members) = attrs.get("members").and_then(Value::as_array) {
-                for m in members {
-                    let mb = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-                    if snapshot_exposes(&mb) {
-                        return Err(
-                            "Won't undo that: replaying it would unlock, open a garage or gate, or disarm."
-                                .into(),
-                        );
-                    }
-                    restore_snapshot(&mb)?;
+                let member_bytes = scene_member_bytes(members)?;
+                refuse_if_scene_members_blocked(&member_bytes, depth)?;
+                for mb in &member_bytes {
+                    restore_snapshot_at(mb, depth + 1)?;
                 }
             }
         }
@@ -316,4 +361,258 @@ pub fn record_free(
         },
     )?;
     Ok((text, change.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::home_assistant::{HomeAssistantOps, TestHost};
+    use nyx_core::home_devices::{CoverKind, DeviceKind};
+    use std::sync::{Arc, Mutex};
+
+    type RecordedCall = (String, Option<Map<String, Value>>);
+
+    struct RecHost {
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl RecHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl HomeAssistantOps for RecHost {
+        fn list_entities(
+            &self,
+            _domain: Option<&str>,
+            _area: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn get_state(&self, entity_id: &str) -> Result<String, String> {
+            Ok(format!(
+                "entity_id: {entity_id}\nstate: off\nattributes:\n{{}}"
+            ))
+        }
+        fn list_services(&self, _domain: Option<&str>) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn call_service(
+            &self,
+            domain: &str,
+            service: &str,
+            entity_id: Option<&str>,
+            data: Option<&Map<String, Value>>,
+        ) -> Result<String, String> {
+            self.calls.lock().unwrap().push((
+                format!("{domain}.{service}:{}", entity_id.unwrap_or("")),
+                data.cloned(),
+            ));
+            Ok("ok".into())
+        }
+    }
+
+    fn scratch(label: &str) -> (PathBuf, crate::perm::ConfigGuard) {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let guard = crate::perm::ConfigGuard::set(&dir);
+        (dir, guard)
+    }
+
+    fn put_snap(dir: &Path, entity_id: &str, snap: &Value) -> Result<(), String> {
+        let bytes = serde_json::to_vec(snap).unwrap();
+        DeviceTarget {
+            config_dir: dir,
+            entity_id,
+        }
+        .put(Some(&bytes))
+    }
+
+    #[test]
+    fn restore_cover_with_current_position_uses_set_cover_position() {
+        let (dir, _cfg) = scratch("restore-cover-pos");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+        home_assistant::set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+
+        put_snap(
+            &dir,
+            "cover.blind",
+            &json!({
+                "entity_id": "cover.blind",
+                "state": "open",
+                "attributes": { "current_position": 40 }
+            }),
+        )
+        .unwrap();
+
+        let calls = host.take();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "cover.set_cover_position:cover.blind");
+        assert_eq!(
+            calls[0]
+                .1
+                .as_ref()
+                .and_then(|d| d.get("position"))
+                .and_then(Value::as_u64),
+            Some(40)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_cover_without_position_uses_open_cover_with_no_data() {
+        let (dir, _cfg) = scratch("restore-cover-none");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+        home_assistant::set_kind("cover.blind", DeviceKind::Cover(CoverKind::Blind));
+
+        put_snap(
+            &dir,
+            "cover.blind",
+            &json!({
+                "entity_id": "cover.blind",
+                "state": "open",
+                "attributes": {}
+            }),
+        )
+        .unwrap();
+
+        let calls = host.take();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "cover.open_cover:cover.blind");
+        assert!(calls[0].1.is_none(), "{calls:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn nested_scenes(depth: usize) -> Value {
+        let mut snap = json!({
+            "entity_id": "light.leaf",
+            "state": "on",
+            "attributes": {}
+        });
+        for i in 0..depth {
+            snap = json!({
+                "entity_id": format!("scene.n{i}"),
+                "state": "scening",
+                "attributes": { "members": [snap] }
+            });
+        }
+        snap
+    }
+
+    #[test]
+    fn scene_undo_rejects_when_nested_past_depth_cap() {
+        let (dir, _cfg) = scratch("scene-depth");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+
+        let snap = nested_scenes(SCENE_UNDO_DEPTH_CAP + 1);
+        let err = put_snap(&dir, snap["entity_id"].as_str().unwrap(), &snap).unwrap_err();
+        assert!(err.contains("too deep"), "{err}");
+        assert!(host.take().is_empty(), "{:?}", host.take());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_undo_within_depth_cap_restores_the_leaf() {
+        let (dir, _cfg) = scratch("scene-depth-ok");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+
+        let snap = nested_scenes(1);
+        put_snap(&dir, snap["entity_id"].as_str().unwrap(), &snap).unwrap();
+        let calls = host.take();
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["light.turn_on:light.leaf"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_undo_refuses_before_any_member_when_a_later_member_exposes() {
+        let (dir, _cfg) = scratch("scene-all-or-nothing");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+        home_assistant::set_kind("lock.front", DeviceKind::Lock);
+
+        let snap = json!({
+            "entity_id": "scene.movie",
+            "state": "scening",
+            "attributes": {
+                "members": [
+                    {
+                        "entity_id": "light.kitchen",
+                        "state": "on",
+                        "attributes": { "brightness_pct": 80 }
+                    },
+                    {
+                        "entity_id": "lock.front",
+                        "state": "unlocked",
+                        "attributes": {}
+                    }
+                ]
+            }
+        });
+        let err = put_snap(&dir, "scene.movie", &snap).unwrap_err();
+        assert!(err.contains("Won't undo"), "{err}");
+        assert!(
+            host.take().is_empty(),
+            "no member should restore before the refuse, got {:?}",
+            host.take()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_undo_restores_free_members() {
+        let (dir, _cfg) = scratch("scene-free");
+        let host = RecHost::new();
+        let _g = TestHost::set(host.clone());
+
+        let snap = json!({
+            "entity_id": "scene.evening",
+            "state": "scening",
+            "attributes": {
+                "members": [
+                    {
+                        "entity_id": "light.kitchen",
+                        "state": "on",
+                        "attributes": { "brightness_pct": 20 }
+                    },
+                    {
+                        "entity_id": "switch.lamp",
+                        "state": "off",
+                        "attributes": {}
+                    }
+                ]
+            }
+        });
+        put_snap(&dir, "scene.evening", &snap).unwrap();
+        let ids: Vec<String> = host.take().into_iter().map(|c| c.0).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "light.turn_on:light.kitchen".to_string(),
+                "switch.turn_off:switch.lamp".to_string()
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

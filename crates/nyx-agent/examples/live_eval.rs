@@ -121,6 +121,7 @@ use nyx_agent::{
 };
 
 fn main() {
+    nyx_core::test_support::data_dir::use_real_data_dir();
     // Read before the scratch folder takes over GROKHUB_CONFIG.
     let real_config = nyx_core::paths::config_dir();
     let app_config = nyx_agent::perm::config_dir();

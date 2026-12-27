@@ -18,7 +18,9 @@ import {
   type TeamPage,
 } from "./teamApi";
 import { ago } from "./Devices";
+import { errorText } from "./errorText";
 import { startPoll } from "./features/poll/startPoll";
+import { NO_MATCHING_TASKS, TASK_OUTCOMES, TaskLogFilter, useTaskFilter, type TaskOutcome } from "./features/team/taskLogFilter";
 import { PageShell } from "./LayoutPrimitives";
 import { ConfirmRow, PageHead, StatusLine, useNote } from "./ui";
 import "./features/team/Team.css";
@@ -62,6 +64,7 @@ export const KEPT_FOLDER =
   "Its chats and memory stay in its folder and come back if you make an agent with the same name.";
 export const SHARE_LEGEND = "Paired computers that can message it";
 export const NO_COMPUTERS = "No computer is paired yet. Pair one in Devices, under Share.";
+export const OPEN_DEVICES = "Open Devices";
 export const GONE_COMPUTER = "A computer that's no longer paired";
 export const SHARE_PAUSED = "Sharing is paused, so no computer can message it until you tick one.";
 export const DISCARD_QUESTION = "Discard unsaved changes?";
@@ -90,6 +93,17 @@ function computerLabel(c: PairedComputer, all: PairedComputer[], now: number): s
   const seen = c.lastSeen > 0 ? `Last used ${ago(c.lastSeen, now)}` : "Paired, not used yet";
   const twin = all.some((o) => o.id !== c.id && o.name === c.name);
   return `${c.name} · ${seen}${twin ? ` · ${idTail(c.id)}` : ""}`;
+}
+
+/** The agent's name, with its id only when the name could also mean another
+ * agent: its name in any case, or its id (a renamed agent keeps the old one).
+ * A removed agent is left with its id. */
+function distinctName(id: string, all: AgentProfile[]): string {
+  const a = all.find((o) => o.id === id);
+  if (!a) return id;
+  const name = a.name.toLowerCase();
+  const twin = all.some((o) => o.id !== id && (o.name.toLowerCase() === name || o.id === name));
+  return twin ? `${a.name} (${id})` : a.name;
 }
 
 /** A file id from a name: lowercase letters, digits and dashes, at most 40
@@ -210,22 +224,12 @@ function useDiscardGuard<T>() {
   };
 }
 
-function taskPillClass(state: AgentTaskState): string {
-  switch (state) {
-    case "TASK_STATE_COMPLETED":
-      return " team-pill--ok";
-    case "TASK_STATE_FAILED":
-    case "TASK_STATE_REJECTED":
-      return " team-pill--error";
-    case "TASK_STATE_WORKING":
-    case "TASK_STATE_SUBMITTED":
-    case "TASK_STATE_INPUT_REQUIRED":
-    case "TASK_STATE_AUTH_REQUIRED":
-      return " team-pill--warn";
-    default:
-      return "";
-  }
-}
+const PILL_CLASSES: Record<TaskOutcome, string> = {
+  running: " team-pill--warn",
+  answered: " team-pill--ok",
+  failed: " team-pill--error",
+  stopped: "",
+};
 
 function SkeletonCard({ text }: { text: string }) {
   return (
@@ -240,8 +244,17 @@ function SkeletonCard({ text }: { text: string }) {
 }
 
 /** The person's agents and teams, and the log of what each was asked.
- * `shown` keeps the log fresh only while the page is on screen. */
-export function Team({ shown = true }: { shown?: boolean }) {
+ * `shown` keeps the log fresh only while the page is on screen. `onChat`
+ * fills Chat's box; `onOpenDevices` is left out where there is no Devices page. */
+export function Team({
+  shown = true,
+  onChat,
+  onOpenDevices,
+}: {
+  shown?: boolean;
+  onChat?: (text: string) => void;
+  onOpenDevices?: () => void;
+}) {
   const [page, setPage] = useState<TeamPage | null>(null);
   const [tasks, setTasks] = useState<AgentTask[] | null>(null);
   const agentGuard = useDiscardGuard<AgentDraft>();
@@ -249,10 +262,13 @@ export function Team({ shown = true }: { shown?: boolean }) {
   const agent = agentGuard.draft;
   const team = teamGuard.draft;
   const [confirm, setConfirm] = useState<Confirm>(null);
+  const filter = useTaskFilter(tasks ?? []);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail, clear } = useNote();
   const tasksSeq = useRef(0);
   const pollErrRef = useRef<string | null>(null);
+  /** Set while a save or remove is in flight, so a second click starts nothing. */
+  const running = useRef(false);
   const noteRef = useRef(note);
 
   useEffect(() => {
@@ -299,7 +315,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
         (err: unknown) => {
           if (!live || seq !== tasksSeq.current) return;
           setTasks((kept) => kept ?? []);
-          const msg = String(err);
+          const msg = errorText(err);
           if (pollErrRef.current !== msg) {
             pollErrRef.current = msg;
             fail(err);
@@ -317,6 +333,8 @@ export function Team({ shown = true }: { shown?: boolean }) {
   }, [shown, fail, clear]);
 
   async function run(work: () => Promise<TeamPage>, done: string) {
+    if (running.current) return false;
+    running.current = true;
     setBusy(true);
     try {
       setPage(await work());
@@ -327,6 +345,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
       fail(err);
       return false;
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }
@@ -356,6 +375,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
       tasksSeq.current += 1;
       setTasks([]);
       setConfirm(null);
+      filter.clear();
       ok("Cleared the task log.");
     } catch (err) {
       fail(err);
@@ -423,6 +443,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 onCancel={agentGuard.requestCancel}
                 onConfirmDiscard={agentGuard.confirmDiscard}
                 onKeepEditing={agentGuard.keepEditing}
+                onOpenDevices={onOpenDevices}
               />
             )}
             {page.agents.length === 0 && <p className="empty">{AGENTS_EMPTY}</p>}
@@ -442,6 +463,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
                           onCancel={agentGuard.requestCancel}
                           onConfirmDiscard={agentGuard.confirmDiscard}
                           onKeepEditing={agentGuard.keepEditing}
+                          onOpenDevices={onOpenDevices}
                         />
                       </li>
                     );
@@ -482,6 +504,11 @@ export function Team({ shown = true }: { shown?: boolean }) {
                         />
                       ) : (
                         <div className="card-buttons">
+                          {onChat && (
+                            <button type="button" className="quiet" onClick={() => onChat(`Ask my agent ${distinctName(a.id, page.agents)}: `)}>
+                              Chat
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="quiet"
@@ -621,6 +648,7 @@ export function Team({ shown = true }: { shown?: boolean }) {
           <h2>Task log</h2>
           {tasks !== null && (
             <span className="team-section-meta">
+              {filter.active && `${filter.matches.length} of `}
               {tasks.length} {tasks.length === 1 ? "entry" : "entries"}
             </span>
           )}
@@ -649,41 +677,46 @@ export function Team({ shown = true }: { shown?: boolean }) {
                 </button>
               </div>
             )}
-            <ul className="rows" aria-label="Task log">
-              {tasks.map((t) => {
-                const who =
-                  t.from === "person"
-                    ? "You"
-                    : "agent" in t.from
-                      ? name(t.from.agent)
-                      : "A paired computer";
-                const endedText = new Date(t.ended_ms).toLocaleString(undefined, {
-                  month: "short",
-                  day: "numeric",
-                  hour: "numeric",
-                  minute: "2-digit",
-                });
-                const taskMeta = [`${who} asked ${name(t.to)}`, endedText].filter(Boolean).join(" · ");
-                return (
-                  <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
-                    <div className="team-card-head">
-                      <div className="card-title">{t.asked}</div>
-                      <span className={`team-pill${taskPillClass(t.state)}`}>
-                        <span className="team-dot" aria-hidden="true" />
-                        {STATE_LABELS[t.state]}
-                      </span>
-                    </div>
-                    <div className="card-status">{taskMeta}</div>
-                    {t.reply && (
-                      <details>
-                        <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
-                        <p className="team-reply">{t.reply}</p>
-                      </details>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <TaskLogFilter filter={filter} agentLabel={(id) => distinctName(id, page?.agents ?? [])} />
+            {filter.matches.length === 0 ? (
+              <p className="empty">{NO_MATCHING_TASKS}</p>
+            ) : (
+              <ul className="rows" aria-label="Task log">
+                {filter.matches.map((t) => {
+                  const who =
+                    t.from === "person"
+                      ? "You"
+                      : "agent" in t.from
+                        ? name(t.from.agent)
+                        : "A paired computer";
+                  const endedText = new Date(t.ended_ms).toLocaleString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  });
+                  const taskMeta = [`${who} asked ${name(t.to)}`, endedText].filter(Boolean).join(" · ");
+                  return (
+                    <li key={t.id} className="card team-task" aria-label={`${who} asked ${name(t.to)}`}>
+                      <div className="team-card-head">
+                        <div className="card-title">{t.asked}</div>
+                        <span className={`team-pill${PILL_CLASSES[TASK_OUTCOMES[t.state]] ?? ""}`}>
+                          <span className="team-dot" aria-hidden="true" />
+                          {STATE_LABELS[t.state]}
+                        </span>
+                      </div>
+                      <div className="card-status">{taskMeta}</div>
+                      {t.reply && (
+                        <details>
+                          <summary>{t.state === "TASK_STATE_COMPLETED" ? "Answer" : "Why"}</summary>
+                          <p className="team-reply">{t.reply}</p>
+                        </details>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </>
         )}
       </section>
@@ -701,6 +734,7 @@ function AgentForm({
   onCancel,
   onConfirmDiscard,
   onKeepEditing,
+  onOpenDevices,
 }: {
   draft: AgentDraft;
   page: TeamPage;
@@ -711,6 +745,7 @@ function AgentForm({
   onCancel: () => void;
   onConfirmDiscard: () => void;
   onKeepEditing: () => void;
+  onOpenDevices?: () => void;
 }) {
   const [p, setP] = useState(draft.profile);
   // Null until read, and where there's no hub to share from (a phone).
@@ -735,7 +770,14 @@ function AgentForm({
 
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
-  useEffect(() => nameRef.current?.focus(), []);
+  const focused = useRef(false);
+  // Once: the effect runs again each time the page is shown, and would scroll a
+  // form the person left part way down (a trip to Devices) back to the top.
+  useEffect(() => {
+    if (focused.current) return;
+    focused.current = true;
+    nameRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -848,7 +890,16 @@ function AgentForm({
       {computers && (
         <fieldset>
           <legend>{SHARE_LEGEND}</legend>
-          {computers.length === 0 && gone.length === 0 && <p className="empty">{NO_COMPUTERS}</p>}
+          {computers.length === 0 && gone.length === 0 && (
+            <div className="team-hint">
+              <p className="empty">{NO_COMPUTERS}</p>
+              {onOpenDevices && (
+                <button type="button" className="quiet" onClick={onOpenDevices}>
+                  {OPEN_DEVICES}
+                </button>
+              )}
+            </div>
+          )}
           {paused(p) && <p className="team-about">{SHARE_PAUSED}</p>}
           {computers.map((c) => (
             <label key={c.id} className="team-check">

@@ -62,9 +62,9 @@ vi.mock("./WebAccess", () => ({ WebAccess: () => <p>Web access panel</p> }));
 vi.mock("./Labs", () => ({ Labs: () => <p>Labs panel</p> }));
 const personality = vi.hoisted(() => ({ throws: false }));
 vi.mock("./Personality", () => ({
-  Personality: ({ onOpenSoul, onOpenGrowth }: { onOpenSoul?: () => void; onOpenGrowth?: () => void }) => {
+  Personality: ({ onOpenSoul, onOpenGrowth, getToKnowYou }: { onOpenSoul?: () => void; onOpenGrowth?: () => void; getToKnowYou?: boolean }) => {
     if (personality.throws) throw new Error("personality blew up");
-    return <><p>Personality panel</p>{onOpenSoul && <button type="button" onClick={onOpenSoul}>Open SOUL</button>}{onOpenGrowth && <button type="button" onClick={onOpenGrowth}>Open Growth</button>}</>;
+    return <><p>Personality panel</p>{onOpenSoul && <button type="button" onClick={onOpenSoul}>Open SOUL</button>}{onOpenGrowth && <button type="button" onClick={onOpenGrowth}>Open Growth</button>}{getToKnowYou && <p>Can get to know you</p>}</>;
   },
 }));
 vi.mock("./Playbooks", () => ({ Playbooks: () => <p>Playbooks panel</p> }));
@@ -136,7 +136,18 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
 vi.mock("./Privacy", () => ({
   Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
 }));
-vi.mock("./features/error-reports/ErrorReports", () => ({ ErrorReports: () => <p>Error reports panel</p> }));
+vi.mock("./features/error-reports/ErrorReports", () => ({
+  ErrorReports: ({ onOpenDiagnostics }: { onOpenDiagnostics?: () => void }) => (
+    <div>
+      <p>Error reports panel</p>
+      {onOpenDiagnostics && (
+        <button type="button" onClick={onOpenDiagnostics}>
+          Open Diagnostics
+        </button>
+      )}
+    </div>
+  ),
+}));
 vi.mock("./Background", () => ({ Background: () => <p>Background panel</p> }));
 // Auto setup has its own tests (AutoSetup.test.tsx); here it stands for a page
 // that saves settings on its own.
@@ -239,6 +250,26 @@ describe("Settings", () => {
     expect(searchSettings(DESKTOP, "soul").some((entry) => entry.id === "personality-nyx")).toBe(true);
     expect(searchSettings(DESKTOP, "growth").some((entry) => entry.id === "personality-growth")).toBe(true);
     expect(searchSettings(DESKTOP, "dynamic chat").some((entry) => entry.section === "personality")).toBe(false);
+  });
+
+  it("offers Get to know you in Personality, and in search, only where it can open", async () => {
+    const found = (caps: Capabilities) =>
+      searchSettings(caps, "get to know").some((entry) => entry.id === "personality-get-to-know");
+    const web = { ...DESKTOP, autoSetup: false };
+    expect(found(DESKTOP)).toBe(true);
+    expect(found(web)).toBe(false);
+
+    const { unmount } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Personality");
+    expect(await screen.findByText("Can get to know you")).toBeInTheDocument();
+    unmount();
+
+    render(<Settings caps={web} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Personality");
+    expect(await screen.findByText("Personality panel")).toBeInTheDocument();
+    expect(screen.queryByText("Can get to know you")).toBeNull();
   });
 
   it("a section that throws keeps both menus, and another section still opens", async () => {
@@ -997,6 +1028,33 @@ describe("Settings", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores Escape while Settings stays mounted but hidden", async () => {
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <Settings caps={DESKTOP} shown={false} onClose={onClose} backTo="Chat" />,
+    );
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(<Settings caps={DESKTOP} shown onClose={onClose} backTo="Chat" />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads settings when shown flips from false to true", async () => {
+    api.getSettings.mockResolvedValue(shape({ version: "3.1.0" }));
+    const { rerender } = render(<Settings caps={DESKTOP} shown />);
+    await openSection("About");
+    expect(await screen.findByText("Version 3.1.0")).toBeInTheDocument();
+
+    api.getSettings.mockResolvedValue(shape({ version: "3.2.0" }));
+    rerender(<Settings caps={DESKTOP} shown={false} />);
+    rerender(<Settings caps={DESKTOP} shown />);
+    expect(await screen.findByText("Version 3.2.0")).toBeInTheDocument();
+    expect(screen.queryByText("Version 3.1.0")).toBeNull();
+  });
+
   it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
     const { SECTION_LABELS } = await import("./sections");
     expect(Object.keys(SECTION_LABELS)).toEqual([
@@ -1088,5 +1146,16 @@ describe("Settings", () => {
     expect(settingsCss).toMatch(/\.local-ai \.local-library\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
     expect(settingsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
     expect(settingsCss).toMatch(/:root\[data-reduce-motion="true"\]/);
+  });
+
+  it("jumps from Error reports Open Diagnostics shortcut to Labs when plugins capability is enabled", async () => {
+    api.getSettings.mockResolvedValue(shape({}));
+    render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    await openSection("Error reports");
+    expect(screen.getByText("Error reports panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open Diagnostics" }));
+    expect(screen.getByText("Labs panel")).toBeInTheDocument();
+    expect(screen.queryByText("Error reports panel")).toBeNull();
   });
 });

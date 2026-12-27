@@ -39,6 +39,7 @@ import { GameCompanion, type CompanionTarget } from "./GameCompanion";
 import { companionScreen } from "./games";
 import { safeExternalUrl } from "./external";
 import { inShell } from "./transport";
+import { ModelArtifactPreview } from "./features/print-lab/ModelArtifactPreview";
 
 export type LibraryTab =
   | "all"
@@ -97,6 +98,8 @@ export function artifactKindLabel(kind: ChatArtifact["kind"]): string {
       return "Image";
     case "video":
       return "Video";
+    case "model3d":
+      return "3D model";
     case "file":
       return "File";
     case "link":
@@ -543,9 +546,11 @@ function GalleryMore({
 function ArtifactsGallery({
   query,
   onOpenChat,
+  onOpenPrintLab,
 }: {
   query: string;
   onOpenChat?: (id: string) => void;
+  onOpenPrintLab?: (path: string) => void;
 }) {
   const [items, setItems] = useState<ChatArtifact[] | null>(null);
   const [open, setOpen] = useState<{ item: ChatArtifact; attempt: number } | null>(null);
@@ -663,6 +668,15 @@ function ArtifactsGallery({
                   {artifactKindLabel(item.kind)}
                   {item.chatTitle ? ` · ${item.chatTitle}` : ""}
                 </span>
+                {item.kind === "model3d" && inShell() && open?.item.id === item.id && (
+                  <div className="artifact-model-preview">
+                    <ModelArtifactPreview key={open.attempt} path={item.path} />
+                    <div className="card-media-actions">
+                      <button type="button" className="quiet" onClick={() => void run(() => openChatArtifact(item.path))}>Open original</button>
+                      <button type="button" className="quiet" onClick={() => setOpen(null)}>Close preview</button>
+                    </div>
+                  </div>
+                )}
                 <div className="card-media-actions">
                   {onOpenChat && (
                     <button type="button" className="quiet" onClick={() => onOpenChat(item.chatId)}>
@@ -670,8 +684,13 @@ function ArtifactsGallery({
                     </button>
                   )}
                   <button type="button" className="quiet" onClick={() => openArtifact(item)}>
-                    Open
+                    {item.kind === "model3d" && inShell() ? "Preview 3D model" : "Open"}
                   </button>
+                  {item.kind === "model3d" && onOpenPrintLab && (
+                    <button type="button" className="quiet" onClick={() => onOpenPrintLab(item.path)}>
+                      Open in Print Lab
+                    </button>
+                  )}
                   {item.kind !== "link" && typeof revealChatArtifact === "function" && (
                     <button
                       type="button"
@@ -737,7 +756,7 @@ function ArtifactsGallery({
           }}
         />
       )}
-      {open && open.item.kind !== "image" && open.item.kind !== "video" && (
+      {open && open.item.kind !== "image" && open.item.kind !== "video" && !(open.item.kind === "model3d" && inShell()) && (
         <ArtifactDialog
           name={open.item.name}
           onOpen={() =>
@@ -956,7 +975,15 @@ function CreationsGallery({ query }: { query: string }) {
 }
 
 /** The Library page: Steam and Battle.net covers, with a companion frame. */
-export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = {}) {
+export function Library({
+  onOpenChat,
+  onOpenPrintLab,
+  onAsk,
+}: {
+  onOpenChat?: (id: string) => void;
+  onOpenPrintLab?: (path: string) => void;
+  onAsk?: (text: string) => void;
+} = {}) {
   const [page, setPage] = useState<LibraryPage | null>(null);
   const [bnet, setBnet] = useState<BattlenetGame[]>([]);
   const [mission, setMission] = useState<Mission | null>(null);
@@ -1124,7 +1151,7 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
       {tab === "creations" ? (
         <CreationsGallery query={query} />
       ) : tab === "artifacts" ? (
-        <ArtifactsGallery query={query} onOpenChat={onOpenChat} />
+        <ArtifactsGallery query={query} onOpenChat={onOpenChat} onOpenPrintLab={onOpenPrintLab} />
       ) : (
         <>
           {loadError && <LoadErrorBanner message={loadError} onRetry={retryLoad} />}
@@ -1229,7 +1256,12 @@ export function Library({ onOpenChat }: { onOpenChat?: (id: string) => void } = 
                     </div>
                   </>
                 )}
-                <GameCompanion key={tileKey(tile)} target={companionTarget(tile)}>
+                <GameCompanion
+                  key={tileKey(tile)}
+                  target={companionTarget(tile)}
+                  gameName={tileName(tile)}
+                  onAsk={onAsk}
+                >
                   {companionScreen(tile)}
                 </GameCompanion>
               </aside>

@@ -58,6 +58,10 @@ pub fn can_batch_call(name: &str, arguments: &str) -> bool {
     if session_native(name) || crate::mcp::is_mcp_call(name, arguments) {
         return false;
     }
+    // Each one starts a Blender: one at a time, where Stop reaches it.
+    if name == super::blender::INSPECT {
+        return false;
+    }
     true
 }
 

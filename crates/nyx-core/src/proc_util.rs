@@ -91,17 +91,159 @@ pub fn silence_windows_hard_errors() {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn isolate_process_tree(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe and runs only in the forked child.
+    // The new session leader's process group ID equals the child PID.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn isolate_process_tree(_cmd: &mut Command) {}
+
+#[cfg(unix)]
+pub(crate) struct TreeGuard {
+    pgid: i32,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl TreeGuard {
+    pub(crate) fn attach(child: &std::process::Child) -> Self {
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        Self {
+            pgid,
+            armed: pgid > 1,
+        }
+    }
+
+    pub(crate) fn kill_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            unsafe {
+                libc::killpg(self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct TreeGuard {
+    job: windows_sys::Win32::Foundation::HANDLE,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl TreeGuard {
+    pub(crate) fn attach(child: &std::process::Child) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Self {
+                    job: std::ptr::null_mut(),
+                    armed: false,
+                };
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const _,
+                u32::try_from(std::mem::size_of_val(&limits)).unwrap_or(u32::MAX),
+            );
+            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+                CloseHandle(job);
+                return Self {
+                    job: std::ptr::null_mut(),
+                    armed: false,
+                };
+            }
+            Self { job, armed: true }
+        }
+    }
+
+    pub(crate) fn kill_now(&mut self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if self.armed && !self.job.is_null() {
+            self.armed = false;
+            unsafe {
+                TerminateJobObject(self.job, 1);
+            }
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        self.kill_now();
+        if !self.job.is_null() {
+            unsafe {
+                CloseHandle(self.job);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) struct TreeGuard;
+
+#[cfg(not(any(unix, windows)))]
+impl TreeGuard {
+    pub(crate) fn attach(_child: &std::process::Child) -> Self {
+        Self
+    }
+
+    pub(crate) fn kill_now(&mut self) {}
+
+    pub(crate) fn disarm(&mut self) {}
+}
+
 /// Run `cmd` and return its stdout if it exits successfully and its stdout
-/// closes within `timeout`; otherwise kill it and return `None`. Keeps at
-/// most `cap` bytes. stdout is drained on a side thread so a full pipe can't
-/// stall the child, and that thread is never waited on past the deadline
-/// (a grandchild still holding the pipe only keeps the side thread alive).
+/// closes within `timeout`; otherwise kill its process tree and return `None`.
+/// Keeps at most `cap` bytes. stdout is drained on a side thread so a full pipe
+/// can't stall the child; on timeout or pipe-drain timeout the process group
+/// (Unix) or Job Object (Windows) is killed so grandchildren and drain threads exit.
 pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     hide_windows_console(cmd);
+    isolate_process_tree(cmd);
     let mut child = cmd.spawn().ok()?;
+    let mut tree = TreeGuard::attach(&child);
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -118,15 +260,18 @@ pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<S
                 std::thread::sleep(Duration::from_millis(15));
             }
             _ => {
+                tree.kill_now();
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
         }
     };
-    let buf = rx
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .ok()?;
+    let Ok(buf) = rx.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return None;
+    };
+    tree.disarm();
     status
         .success()
         .then(|| String::from_utf8_lossy(&buf).into_owned())
@@ -137,12 +282,14 @@ pub fn output_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<S
 pub struct Captured {
     /// The command exited with status 0.
     pub success: bool,
+    /// The exit code; `None` when a signal ended the command (Unix).
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
 
-/// Run `cmd` to its end like [`Command::output`], but kill it and return
-/// `None` when it does not exit and close both pipes within `timeout` or
+/// Run `cmd` to its end like [`Command::output`], but kill its process tree and
+/// return `None` when it does not exit and close both pipes within `timeout` or
 /// cannot start. Unlike [`output_within`] a non-zero exit still returns the
 /// output, so a caller can report stderr. Keeps at most `cap` bytes per
 /// stream; the pipes are drained on side threads so a full pipe can't stall
@@ -152,7 +299,9 @@ pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_windows_console(cmd);
+    isolate_process_tree(cmd);
     let mut child = cmd.spawn().ok()?;
+    let mut tree = TreeGuard::attach(&child);
     let stdout = drain_capped(child.stdout.take()?, cap);
     let stderr = drain_capped(child.stderr.take()?, cap);
     let start = Instant::now();
@@ -163,20 +312,113 @@ pub fn capture_within(cmd: &mut Command, timeout: Duration, cap: u64) -> Option<
                 std::thread::sleep(Duration::from_millis(15));
             }
             _ => {
+                tree.kill_now();
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
         }
     };
-    let stdout = stdout
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .ok()?;
-    let stderr = stderr
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .ok()?;
+    let Ok(stdout) = stdout.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return None;
+    };
+    let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return None;
+    };
+    tree.disarm();
     Some(Captured {
         success: status.success(),
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Outcome of [`capture_cancellable`].
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    Completed(Captured),
+    Cancelled,
+    TimedOut,
+    SpawnFailed(String),
+}
+
+/// Run `cmd` like [`capture_within`], polling `cancelled` while waiting and
+/// killing the entire process tree immediately on cancellation or timeout.
+pub fn capture_cancellable(
+    cmd: &mut Command,
+    timeout: Duration,
+    cap: u64,
+    cancelled: impl Fn() -> bool,
+) -> CaptureOutcome {
+    if cancelled() {
+        return CaptureOutcome::Cancelled;
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_windows_console(cmd);
+    isolate_process_tree(cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return CaptureOutcome::SpawnFailed(err.to_string()),
+    };
+    let mut tree = TreeGuard::attach(&child);
+    let Some(stdout_pipe) = child.stdout.take() else {
+        tree.kill_now();
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::SpawnFailed("child stdout unavailable".into());
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        tree.kill_now();
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::SpawnFailed("child stderr unavailable".into());
+    };
+    let stdout = drain_capped(stdout_pipe, cap);
+    let stderr = drain_capped(stderr_pipe, cap);
+    let start = Instant::now();
+    let status = loop {
+        if cancelled() {
+            tree.kill_now();
+            let _ = child.kill();
+            let _ = child.wait();
+            return CaptureOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                tree.kill_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return CaptureOutcome::TimedOut;
+            }
+            Err(err) => {
+                tree.kill_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return CaptureOutcome::SpawnFailed(err.to_string());
+            }
+        }
+    };
+    let Ok(stdout) = stdout.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return CaptureOutcome::TimedOut;
+    };
+    let Ok(stderr) = stderr.recv_timeout(timeout.saturating_sub(start.elapsed())) else {
+        tree.kill_now();
+        return CaptureOutcome::TimedOut;
+    };
+    tree.disarm();
+    CaptureOutcome::Completed(Captured {
+        success: status.success(),
+        code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -236,22 +478,96 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     #[test]
     fn output_within_does_not_wait_on_a_grandchild_holding_stdout() {
         // The shell exits at once; the backgrounded sleep keeps stdout open.
+        let pid_file = std::env::temp_dir().join(format!(
+            "grokhub-proc-util-hold-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > {:?}; echo early", pid_file);
         let start = Instant::now();
-        let out = output_within(
-            &mut shell("sleep 30 & echo early"),
-            Duration::from_millis(500),
-            64,
-        );
+        let out = output_within(&mut shell(&script), Duration::from_millis(500), 64);
         assert_eq!(out, None);
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "{:?}",
             start.elapsed()
         );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_pid_gone(pid),
+            "grandchild pid {pid} survived output_within pipe-drain timeout"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_within_kills_grandchild_process_tree_on_timeout() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "grokhub-proc-util-out-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > {:?}; sleep 30", pid_file);
+        let out = output_within(&mut shell(&script), Duration::from_millis(300), 64);
+        assert_eq!(out, None);
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_pid_gone(pid),
+            "grandchild pid {pid} survived output_within timeout"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_within_kills_grandchild_process_tree_on_timeout() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "grokhub-proc-util-cap-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > {:?}; sleep 30", pid_file);
+        let out = capture_within(&mut shell(&script), Duration::from_millis(300), 64);
+        assert!(out.is_none());
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert!(
+            wait_pid_gone(pid),
+            "grandchild pid {pid} survived capture_within timeout"
+        );
+        let _ = std::fs::remove_file(&pid_file);
     }
 
     #[test]
@@ -575,5 +891,30 @@ mod tests {
         };
         pos == 0
             || !line.as_bytes()[pos - 1].is_ascii_alphanumeric() && line.as_bytes()[pos - 1] != b'_'
+    }
+
+    #[test]
+    fn capture_cancellable_stops_running_subprocess_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        #[cfg(windows)]
+        let mut cmd = shell("ping -n 30 127.0.0.1 >nul");
+        #[cfg(not(windows))]
+        let mut cmd = shell("sleep 30");
+        let start = Instant::now();
+        let out = capture_cancellable(&mut cmd, Duration::from_secs(30), 4096, || {
+            cancel.load(Ordering::SeqCst)
+        });
+        let elapsed = start.elapsed();
+        stopper.join().unwrap();
+        assert!(matches!(out, CaptureOutcome::Cancelled), "{out:?}");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     }
 }

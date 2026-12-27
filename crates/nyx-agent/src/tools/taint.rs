@@ -11,8 +11,8 @@ use std::sync::Mutex;
 
 use super::fence;
 
-/// Workspace-relative paths of marked files, one per line.
-const TAINT_FILE: &str = ".grokhub/tainted-files";
+/// Workspace-relative paths of marked files, one per line, oldest first.
+pub(crate) const TAINT_FILE: &str = ".grokhub/tainted-files";
 /// Oldest marks drop past this, so the list stays small.
 const MAX_MARKS: usize = 2_000;
 
@@ -24,12 +24,11 @@ pub fn after_write(workspace: &Path, path: &Path, whole_file: bool) {
     };
     if fence::run_saw_untrusted() {
         update(workspace, |marks| {
-            marks.insert(key);
+            marks.retain(|mark| *mark != key);
+            marks.push(key);
         });
     } else if whole_file {
-        update(workspace, |marks| {
-            marks.remove(&key);
-        });
+        update(workspace, |marks| marks.retain(|mark| *mark != key));
     }
 }
 
@@ -56,10 +55,15 @@ fn taint_path(workspace: &Path) -> PathBuf {
     workspace.join(TAINT_FILE)
 }
 
-fn load(workspace: &Path) -> BTreeSet<String> {
-    std::fs::read_to_string(taint_path(workspace))
-        .map(|text| marks(&text))
-        .unwrap_or_default()
+/// The marks in the order they were made, oldest first.
+fn load(workspace: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(taint_path(workspace)).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && seen.insert(*line))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The paths a mark list's text names.
@@ -85,7 +89,7 @@ pub(crate) fn spooled(path: &str) -> bool {
     path.starts_with(spool) || path.contains(&format!("/{spool}"))
 }
 
-fn update(workspace: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
+fn update(workspace: &Path, change: impl FnOnce(&mut Vec<String>)) {
     static TAINT_LOCK: Mutex<()> = Mutex::new(());
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let _guard = TAINT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,12 +99,8 @@ fn update(workspace: &Path, change: impl FnOnce(&mut BTreeSet<String>)) {
     if marks == before {
         return;
     }
-    while marks.len() > MAX_MARKS {
-        let Some(first) = marks.iter().next().cloned() else {
-            break;
-        };
-        marks.remove(&first);
-    }
+    let over = marks.len().saturating_sub(MAX_MARKS);
+    marks.drain(..over);
     let path = taint_path(workspace);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -146,6 +146,20 @@ mod tests {
             is_tainted(&ws, &spooled),
             "spooled outputs are outside text"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn the_oldest_mark_drops_past_the_cap_not_the_first_by_name() {
+        let ws = crate::harness::test_dir("taint-cap");
+        let old: String = (0..MAX_MARKS).map(|i| format!("z{i:05}\n")).collect();
+        std::fs::create_dir_all(ws.join(".grokhub")).unwrap();
+        std::fs::write(taint_path(&ws), old).unwrap();
+        update(&ws, |marks| marks.push("a.md".into()));
+        let kept = load(&ws);
+        assert_eq!(kept.len(), MAX_MARKS);
+        assert_eq!(kept.first().map(String::as_str), Some("z00001"));
+        assert_eq!(kept.last().map(String::as_str), Some("a.md"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

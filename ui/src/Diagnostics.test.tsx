@@ -163,4 +163,61 @@ describe("Diagnostics", () => {
     expect(err).toHaveAttribute("role", "status");
     expect(err).toHaveClass("status--error");
   });
+
+  it("shows Try again when initial load fails and reloads cleanly", async () => {
+    api.getDiagnostics
+      .mockRejectedValueOnce("Diagnostics unavailable")
+      .mockResolvedValueOnce(off);
+    render(<Diagnostics />);
+    const err = await screen.findByText("Diagnostics unavailable");
+    expect(err).toHaveAttribute("role", "status");
+    expect(err).toHaveClass("status--error");
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(DIAGNOSTICS_NOTE)).toBeVisible();
+    expect(api.getDiagnostics).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores late getDiagnostics and listChats settlement after unmount", async () => {
+    let resolveDiag!: (p: DiagnosticsPage) => void;
+    let resolveChats!: (rows: ChatRow[]) => void;
+    api.getDiagnostics.mockReturnValueOnce(new Promise((res) => { resolveDiag = res; }));
+    api.listChats.mockReturnValueOnce(new Promise((res) => { resolveChats = res; }));
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { unmount } = render(<Diagnostics />);
+      unmount();
+      resolveDiag(on);
+      resolveChats([{ id: "shell-1", title: "Late chat", created: 1, updated: 2 }]);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(errSpy).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("clears an open preview and Show in folder token when Chat to include changes", async () => {
+    api.getDiagnostics.mockResolvedValue(on);
+    api.diagnosticsPreview.mockResolvedValue(shown);
+    api.diagnosticsSave.mockResolvedValue({
+      token: "saved-1",
+      path: "/x/a.zip",
+      status: "Saved a.zip to Diagnostics",
+    });
+    render(<Diagnostics />);
+    const select = await screen.findByRole("combobox", { name: "Chat to include" });
+
+    // Open preview, then change chat -> preview clears
+    await userEvent.click(screen.getByRole("button", { name: "Make a bundle" }));
+    expect(await screen.findByLabelText("Diagnostics preview")).toBeVisible();
+    await userEvent.selectOptions(select, "shell-1");
+    expect(screen.queryByLabelText("Diagnostics preview")).not.toBeInTheDocument();
+
+    // Save bundle, then change chat -> Show in folder clears
+    await userEvent.click(screen.getByRole("button", { name: "Make a bundle" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("button", { name: "Show in folder" })).toBeVisible();
+    await userEvent.selectOptions(select, "");
+    expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument();
+  });
 });

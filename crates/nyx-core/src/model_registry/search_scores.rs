@@ -216,7 +216,10 @@ mod tests {
         assert_eq!(for_id("grok-4.7"), Some(96));
         assert_eq!(for_id("anthropic/claude-sonnet-5-5"), Some(93));
         assert_eq!(for_id("openrouter/anthropic/claude-sonnet-5.5"), Some(93));
-        assert_eq!(for_id("qwen3-coder-30b-a3b-q4_k_m"), Some(55));
+        assert_eq!(
+            for_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"),
+            Some(55)
+        );
         assert_eq!(for_id("acme/never-heard-of-it"), None);
         assert_eq!(for_id("local:tiny"), None);
         assert_eq!(for_id("openai/gpt-6.1-sol"), for_id("chatgpt/gpt-6.1-sol"));

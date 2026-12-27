@@ -92,6 +92,17 @@ pub(crate) async fn get_pulse(
     off_main(move || pulse::load(&dir, day.as_ref(), nyx_core::now_ms())).await?
 }
 
+/// Balanced or More variety for Today's Pulse page.
+#[tauri::command]
+pub(crate) async fn pulse_set_variety(
+    state: State<'_, ShellState>,
+    more: bool,
+) -> Result<pulse::Page, String> {
+    capabilities::needs(capabilities::current().pulse, "Pulse")?;
+    let dir = state.config_dir.clone();
+    off_main(move || pulse::set_variety(&dir, more)).await?
+}
+
 /// Keeps a card's report for its chat's next message and hands back the rest.
 fn card_seed(state: &ShellState, seed: pulse::Seed) -> pulse::Seed {
     if let Some(carry) = seed.carry.clone() {

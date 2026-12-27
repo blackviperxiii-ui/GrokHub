@@ -17,3 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 keyring.workspace = true
 
+[dev-dependencies]
+# Keeps the tests out of the app's real data folder.
+nyx-core = { path = "../nyx-core", features = ["test-support"] }

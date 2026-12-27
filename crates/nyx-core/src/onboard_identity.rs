@@ -120,7 +120,16 @@ pub fn is_seed(doc: &str) -> bool {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    body == [MEMORY_SEED_LINE]
+    if body == [MEMORY_SEED_LINE] {
+        return true;
+    }
+    match body.as_slice() {
+        [line] => {
+            let line = line.trim_start_matches("- ").trim();
+            TONES.into_iter().any(|t| tone_line(t) == Some(line))
+        }
+        _ => false,
+    }
 }
 
 /// One safe line from an answer: trimmed, joined onto one line, clipped,

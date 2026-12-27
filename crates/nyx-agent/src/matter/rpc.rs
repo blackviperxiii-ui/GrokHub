@@ -4,13 +4,24 @@ use super::bridge::{self, BridgeDeviceSpec, BridgeStatus, BridgedCommand};
 use super::store;
 use crate::keyring_blob::Backend;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// JSON-RPC lines larger than this fail instead of growing without bound.
+const LINE_CAP: usize = 1 << 20;
+
+enum StdoutMsg {
+    Line(String),
+    Closed,
+    Err(String),
+}
 
 /// How the sidecar process is launched.
 #[derive(Debug, Clone)]
@@ -50,13 +61,25 @@ impl Launch {
 pub struct Client {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: Receiver<StdoutMsg>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_drain: Option<JoinHandle<()>>,
     config_dir: PathBuf,
     backend: Box<dyn Backend + Send>,
 }
 
 impl Client {
     pub fn spawn(
+        launch: &Launch,
+        config_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+    ) -> Result<Self, String> {
+        let mut client = Self::connect(launch, config_dir, backend)?;
+        client.wait_ready(Duration::from_secs(30))?;
+        Ok(client)
+    }
+
+    fn connect(
         launch: &Launch,
         config_dir: &Path,
         backend: Box<dyn Backend + Send>,
@@ -77,20 +100,24 @@ impl Client {
             .map_err(|e| format!("matter sidecar spawn: {e}"))?;
         let stdin = child.stdin.take().ok_or("matter sidecar stdin")?;
         let stdout = child.stdout.take().ok_or("matter sidecar stdout")?;
-        let mut client = Self {
+        let stderr = child.stderr.take().ok_or("matter sidecar stderr")?;
+        let stderr_drain = std::thread::spawn(move || drain_stderr(stderr));
+        let (tx, stdout_rx) = mpsc::channel();
+        let stdout_reader = std::thread::spawn(move || read_stdout_lines(stdout, tx));
+        Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout_rx,
+            stdout_reader: Some(stdout_reader),
+            stderr_drain: Some(stderr_drain),
             config_dir: config_dir.to_path_buf(),
             backend,
-        };
-        client.wait_ready(Duration::from_secs(30))?;
-        Ok(client)
+        })
     }
 
     fn wait_ready(&mut self, budget: Duration) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + budget;
-        while std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
             let line = self.read_line_deadline(deadline)?;
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -108,28 +135,42 @@ impl Client {
         Err("matter sidecar ready timeout".into())
     }
 
-    fn read_line_deadline(&mut self, deadline: std::time::Instant) -> Result<String, String> {
+    fn read_line_deadline(&mut self, deadline: Instant) -> Result<String, String> {
         loop {
-            if std::time::Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.kill_child();
                 return Err("matter sidecar read timeout".into());
             }
-            // Non-blocking-ish: BufReader has no poll; rely on process producing lines.
-            let mut line = String::new();
-            // Set a short read by checking child liveness between attempts is hard
-            // without async; block on read_line and bound overall in callers.
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("matter sidecar read: {e}"))?;
-            if n == 0 {
-                return Err("matter sidecar closed stdout".into());
+            match self.stdout_rx.recv_timeout(left) {
+                Ok(StdoutMsg::Line(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    return Ok(trimmed.to_string());
+                }
+                Ok(StdoutMsg::Closed) => {
+                    return Err("matter sidecar closed stdout".into());
+                }
+                Ok(StdoutMsg::Err(err)) => {
+                    self.kill_child();
+                    return Err(err);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.kill_child();
+                    return Err("matter sidecar read timeout".into());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("matter sidecar closed stdout".into());
+                }
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            return Ok(trimmed.to_string());
         }
+    }
+
+    fn kill_child(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     fn handle_storage(&mut self, req: &Value) -> Result<(), String> {
@@ -199,7 +240,7 @@ impl Client {
             message: e,
         })?;
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let line = self.read_line_deadline(deadline).map_err(|e| MatterError {
                 code: "io".into(),
@@ -354,9 +395,66 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_child();
+        if let Some(handle) = self.stdout_reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_drain.take() {
+            let _ = handle.join();
+        }
     }
+}
+
+fn drain_stderr(pipe: ChildStderr) {
+    let mut reader = pipe;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_stdout_lines(stdout: ChildStdout, tx: mpsc::Sender<StdoutMsg>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let mut line = String::new();
+        match read_line_capped(&mut reader, &mut line, LINE_CAP) {
+            Ok(0) => {
+                let _ = tx.send(StdoutMsg::Closed);
+                break;
+            }
+            Ok(_) => {
+                if tx.send(StdoutMsg::Line(line)).is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(StdoutMsg::Err(format!("matter sidecar read: {err}")));
+                break;
+            }
+        }
+    }
+}
+
+fn read_line_capped(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    cap: usize,
+) -> Result<usize, String> {
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let n = reader
+        .by_ref()
+        .take(limit)
+        .read_line(line)
+        .map_err(|err| err.to_string())?;
+    if line.len() > cap {
+        return Err("message too large".into());
+    }
+    Ok(n)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,5 +607,91 @@ mod tests {
 
         let stopped = client.bridge_stop().expect("stop bridge");
         assert!(!stopped.running);
+    }
+
+    fn node_launch(script: &str) -> Launch {
+        Launch {
+            program: PathBuf::from("node"),
+            args: vec!["-e".into(), script.into()],
+            env: vec![],
+            dir: None,
+        }
+    }
+
+    fn connect_fake(label: &str, script: &str) -> Client {
+        let config = crate::harness::test_dir(label);
+        use_key_store_for(&config, Arc::new(MemoryKeyStore::new()));
+        Client::connect(
+            &node_launch(script),
+            &config,
+            Box::new(crate::matter::store::MemBackend::default()),
+        )
+        .expect("spawn fake sidecar")
+    }
+
+    #[test]
+    fn sidecar_stderr_over_64kib_does_not_block_ready() {
+        let script = r#"
+            const fs = require('fs');
+            fs.writeSync(2, 'x'.repeat(80 * 1024));
+            fs.writeSync(1, '{"method":"ready"}\n');
+            setInterval(() => {}, 1000);
+        "#;
+        let started = Instant::now();
+        let config = crate::harness::test_dir("matter-rpc-stderr-flood");
+        use_key_store_for(&config, Arc::new(MemoryKeyStore::new()));
+        let client = Client::spawn(
+            &node_launch(script),
+            &config,
+            Box::new(crate::matter::store::MemBackend::default()),
+        )
+        .expect("ready after stderr flood");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stderr flood blocked ready for {:?}",
+            started.elapsed()
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn stalled_sidecar_without_newline_hits_read_deadline() {
+        let script = r#"
+            const fs = require('fs');
+            fs.writeSync(1, '{"method":"rea');
+            setInterval(() => {}, 1000);
+        "#;
+        let mut client = connect_fake("matter-rpc-stall", script);
+        let started = Instant::now();
+        let err = client
+            .wait_ready(Duration::from_millis(400))
+            .expect_err("stalled sidecar must time out");
+        assert_eq!(err, "matter sidecar read timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "deadline was not enforced: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            client.child.try_wait().ok().flatten().is_some(),
+            "timeout must kill the sidecar"
+        );
+    }
+
+    #[test]
+    fn oversized_stdout_line_is_rejected() {
+        let script = format!(
+            r#"
+            const fs = require('fs');
+            fs.writeSync(1, 'x'.repeat({cap} + 8) + '\n');
+            setInterval(() => {{}}, 1000);
+            "#,
+            cap = LINE_CAP
+        );
+        let mut client = connect_fake("matter-rpc-line-cap", &script);
+        let err = client
+            .wait_ready(Duration::from_secs(5))
+            .expect_err("oversized line must fail");
+        assert_eq!(err, "matter sidecar read: message too large");
     }
 }

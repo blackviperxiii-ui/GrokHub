@@ -55,6 +55,26 @@ function syncOsSchemeListener(pinned: boolean) {
 /** The last theme Settings applied, kept so the next start paints in it. */
 const CACHE_KEY = "shell.theme";
 
+function cachedThemeLiteral(theme: Theme | undefined): Exclude<Theme, "system"> | undefined {
+  switch (theme) {
+    case "dark":
+      return "dark";
+    case "ops-dark":
+      return "ops-dark";
+    case "oled-black":
+      return "oled-black";
+    case "soft-charcoal":
+      return "soft-charcoal";
+    case "light":
+      return "light";
+    case "system":
+    case undefined:
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
 /** Puts Settings → Appearance on the page. Dark maps to Ops Dark tokens. */
 export function applyTheme(theme: Theme | undefined) {
   const root = document.documentElement;
@@ -64,7 +84,8 @@ export function applyTheme(theme: Theme | undefined) {
   syncThemeColor(pinned ? theme : undefined);
   syncOsSchemeListener(pinned);
   try {
-    if (pinned && theme) localStorage.setItem(CACHE_KEY, theme);
+    const safeTheme = cachedThemeLiteral(theme);
+    if (safeTheme) localStorage.setItem(CACHE_KEY, safeTheme);
     else localStorage.removeItem(CACHE_KEY);
   } catch {
     // Storage can be off (private windows); the theme still applies.

@@ -266,6 +266,13 @@ pub enum AcpEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
+    /// A rate-limit wait on the lead turn (`helper` empty) or one helper.
+    /// `state` is `retrying`, `recovered`, or `cleared`.
+    Retry {
+        helper: Option<String>,
+        attempt: u32,
+        state: String,
+    },
     Done {
         stop_reason: String,
     },

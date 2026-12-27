@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import css from "./styles.css?raw";
+import runPhaseCss from "./features/run-phase/run-phase.css?raw";
 
 /**
  * Locks in the WCAG contrast of the theme colors in styles.css, so a palette
@@ -146,5 +147,44 @@ describe("theme contrast", () => {
     expect(resolve(vars, "accent")).toBe("#d7263d");
     expect(resolve(vars, "amber")).toBe("#ff9f1a");
     expect(resolve(vars, "line")).toBe("#3a161d");
+  });
+});
+
+function cssDecl(sheet: string, selector: string, prop: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const block = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(sheet)?.[1];
+  if (!block) throw new Error(`missing rule for ${selector}`);
+  const match = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`).exec(block);
+  if (!match) throw new Error(`missing ${prop} in ${selector}`);
+  return match[1].trim();
+}
+
+function resolveColor(vars: Record<string, string>, value: string): string {
+  if (value.startsWith("var(") && value.endsWith(")")) {
+    const token = value.slice(4, -1).trim();
+    if (!token.startsWith("--")) throw new Error(`unexpected var() token: ${value}`);
+    return resolve(vars, token.slice(2));
+  }
+  if (!/^#[0-9a-f]{6}$/i.test(value)) throw new Error(`not a plain hex color or var(): ${value}`);
+  return value;
+}
+
+describe("run-phase.css contrast", () => {
+  it("resolves .run-phase-footer to at least 4.5:1 on bg and panel in every theme", () => {
+    const footerColor = cssDecl(runPhaseCss, ".run-phase-footer", "color");
+    for (const id of THEMES) {
+      const vars = theme(rules, id);
+      const fg = resolveColor(vars, footerColor);
+      expect(contrast(fg, resolve(vars, "bg"))).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(fg, resolve(vars, "panel"))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("keeps .run-phase-pill colors and contrast unchanged", () => {
+    const bg = cssDecl(runPhaseCss, ".run-phase-pill", "background");
+    const fg = cssDecl(runPhaseCss, ".run-phase-pill", "color");
+    expect(bg).toBe("#2a2d31");
+    expect(fg).toBe("#e7e9ea");
+    expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
   });
 });

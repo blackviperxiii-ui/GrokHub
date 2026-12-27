@@ -19,6 +19,9 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DAILY_CAP: usize = 10;
 /// At most this many stories from one `source_name` in a single day's drop.
 pub const PER_SOURCE_MAX: usize = 3;
+/// At most this many stories from one area in a day's drop, relaxed when the
+/// pool has fewer areas.
+pub const PER_AREA_MAX: usize = 3;
 /// Canonical URLs remembered so the same link is not picked again.
 pub const RECENT_URL_MAX: usize = 400;
 /// Titles kept for same-story dedupe alongside URLs.
@@ -184,11 +187,8 @@ pub fn pick(
     let mut seen = seen_urls(ledger);
     let mut titles: Vec<String> = ledger.recent_titles.clone();
     let mut per_source: BTreeMap<String, usize> = BTreeMap::new();
-    let mut out = Vec::new();
+    let mut pool = Vec::new();
     for r in ranked {
-        if out.len() >= limit {
-            break;
-        }
         if !settings.on(r.item.kind) {
             continue;
         }
@@ -210,8 +210,14 @@ pub fn pick(
         seen.insert(key.clone());
         titles.push(r.item.title.clone());
         *per_source.entry(name).or_insert(0) += 1;
-        out.push(r.clone());
+        pool.push(r.clone());
     }
+    let out = crate::pulse_diversity::mix_and_cap(
+        pool,
+        |r| crate::pulse_sources::item_area(&r.item, r.because.as_deref()),
+        PER_AREA_MAX,
+        limit,
+    );
     if !out.is_empty() {
         record_pick(ledger, &out, now_ms);
     }
@@ -338,6 +344,51 @@ mod tests {
         let got = pick(&s, &rows, &mut ledger, T0);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].item.title, "HN story");
+    }
+
+    #[test]
+    fn pick_caps_one_area_when_others_exist() {
+        let s = DailyDropSettings {
+            enabled: true,
+            rss: true,
+            ..DailyDropSettings::default()
+        };
+        let mut rows = Vec::new();
+        for i in 0..6 {
+            let mut row = ranked(
+                SourceKind::Rss,
+                &format!("Rust compiler notes {i}"),
+                &format!("https://rust.test/{i}"),
+                &format!("rust-{i}"),
+                90 - i as u32,
+            );
+            row.because = Some("Rust".into());
+            rows.push(row);
+        }
+        for i in 0..3 {
+            let mut row = ranked(
+                SourceKind::Rss,
+                &format!("Pasta dough tips {i}"),
+                &format!("https://food.test/{i}"),
+                &format!("food-{i}"),
+                70 - i as u32,
+            );
+            row.because = Some("pasta".into());
+            rows.push(row);
+        }
+        let mut ledger = DailyDropLedger::default();
+        let got = pick(&s, &rows, &mut ledger, T0);
+        assert!(got.iter().any(|r| r.because.as_deref() == Some("pasta")));
+        let first: Vec<_> = got.iter().take(6).collect();
+        let rust_first = first
+            .iter()
+            .filter(|r| r.because.as_deref() == Some("Rust"))
+            .count();
+        assert!(
+            rust_first <= 3,
+            "{rust_first} {:?}",
+            got.iter().map(|r| r.because.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

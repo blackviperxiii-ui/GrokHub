@@ -23,6 +23,7 @@ export interface StorageAnswer {
 }
 
 export const getStorage = () => call<StorageView>("get_storage");
+export const storageChange = () => call<StorageAnswer>("storage_change");
 export const storageReset = () => call<StorageAnswer>("storage_reset");
 export const storageBringOver = () => call<StorageAnswer>("storage_bring_over");
 export const storageOpen = (key: string) => call<void>("storage_open", { key });

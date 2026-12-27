@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   checkShellUpdate,
   getShellUpdatePhase,
@@ -26,16 +26,60 @@ export const checkFailedNote = (why: string) =>
 /** Settings → About → Updates: the channel, Check now, Download, Restart. */
 export function Updates() {
   const [view, setView] = useState<UpdateView | null>(null);
+  const [loading, setLoading] = useState(true);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<"check" | "download" | "restart" | null>(null);
   const [phase, setPhase] = useState<ShellUpdatePhase>({ kind: "idle" });
+  const loadSeq = useRef(0);
+
+  const loadStatus = useCallback(() => {
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setNote(null);
+    getUpdateStatus().then(
+      (next) => {
+        if (seq !== loadSeq.current) return;
+        setView(next);
+        setLoading(false);
+      },
+      (err) => {
+        if (seq !== loadSeq.current) return;
+        setNote(errorText(err));
+        setLoading(false);
+      },
+    );
+  }, []);
 
   useEffect(() => {
-    getUpdateStatus().then(setView, (err) => setNote(errorText(err)));
-    getShellUpdatePhase().then(setPhase, () => {});
-    const offAvailable = onUpdateAvailable((found) => setView(found));
-    const offProgress = onShellUpdateProgress(setPhase);
+    let live = true;
+    const seq = ++loadSeq.current;
+    getUpdateStatus().then(
+      (next) => {
+        if (seq !== loadSeq.current) return;
+        setView(next);
+        setLoading(false);
+      },
+      (err) => {
+        if (seq !== loadSeq.current) return;
+        setNote(errorText(err));
+        setLoading(false);
+      },
+    );
+    getShellUpdatePhase().then(
+      (next) => {
+        if (live) setPhase(next);
+      },
+      () => {},
+    );
+    const offAvailable = onUpdateAvailable((found) => {
+      if (live) setView(found);
+    });
+    const offProgress = onShellUpdateProgress((next) => {
+      if (live) setPhase(next);
+    });
     return () => {
+      live = false;
+      loadSeq.current += 1;
       void offAvailable.then((stop) => stop());
       void offProgress.then((stop) => stop());
     };
@@ -56,7 +100,7 @@ export function Updates() {
     try {
       const found = await checkShellUpdate();
       setView(found);
-      if (!found.available) setNote(UP_TO_DATE);
+      if (!found.available && !found.checkFailed) setNote(UP_TO_DATE);
     } catch (err) {
       setNote(errorText(err));
     } finally {
@@ -87,7 +131,27 @@ export function Updates() {
     }
   }
 
-  if (!view) return note ? <p className="note">{note}</p> : null;
+  if (!view) {
+    return (
+      <div className="updates" role="group" aria-label="Updates">
+        <h3>Updates</h3>
+        {loading ? (
+          <p className="note" role="status">
+            Checking updates…
+          </p>
+        ) : (
+          <>
+            <p className="note" role="status">
+              {note ?? "Couldn't check update status."}
+            </p>
+            <button type="button" onClick={() => loadStatus()}>
+              Try again
+            </button>
+          </>
+        )}
+      </div>
+    );
+  }
 
   const ready = phase.kind === "ready";
   const downloading = phase.kind === "downloading" || busy === "download";

@@ -91,6 +91,11 @@ pub struct PeerIdentityRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_url: Option<String>,
     pub joined_at: u64,
+    /// The other computer joined this one and opened its own hub back to it
+    /// (`/v1/fleet/mesh-link`), so this side can start sync too. The bearer
+    /// token is derived from the pairing's sync root key, never stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_link: bool,
 }
 
 /// One candidate endpoint produced by identity resolution.
@@ -796,6 +801,7 @@ mod tests {
             tailscale_dns_name: None,
             cloudflare_url: None,
             joined_at: 100,
+            mesh_link: false,
         };
         let mut st = PeerReconnectState::new(&record, 1_000);
         assert_eq!(st.on_failure(1_000, 0, "down".into()), 800);
@@ -825,6 +831,7 @@ mod tests {
             tailscale_dns_name: Some("desk.tailnet.ts.net".into()),
             cloudflare_url: Some("https://desk.example.com".into()),
             joined_at: 50,
+            mesh_link: false,
         };
         let mdns_hits = [
             // Impostor with wrong fingerprint must be ignored!
@@ -937,6 +944,7 @@ mod tests {
             tailscale_dns_name: None,
             cloudflare_url: None,
             joined_at: 123,
+            mesh_link: false,
         };
         upsert_peer(&dir, rec.clone()).unwrap();
         let loaded = load_peers(&dir);

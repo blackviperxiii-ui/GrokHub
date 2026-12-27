@@ -843,6 +843,15 @@ impl Agent {
     }
 }
 
+/// Resolve an HTTP redirect against the URL that supplied it. Callers must
+/// validate the resulting destination before making a new request.
+pub fn resolve_redirect(url: &str, location: &str) -> Result<String, String> {
+    url::Url::parse(url)
+        .and_then(|base| base.join(location))
+        .map(Into::into)
+        .map_err(|e| e.to_string())
+}
+
 /// GET `url` and follow up to `max_hops` redirects by hand, for an agent built
 /// with `redirects: 0`. `check` sees every URL before it is dialed; `headers`
 /// go on every hop, so a `range` reaches the CDN a release or model host
@@ -872,10 +881,8 @@ pub fn get_following(
         let location = resp
             .header("location")
             .ok_or_else(|| format!("redirect missing Location {what} (HTTP {status})"))?;
-        url = url::Url::parse(&url)
-            .and_then(|base| base.join(location))
-            .map_err(|e| format!("bad redirect Location {what}: {e}"))?
-            .into();
+        url = resolve_redirect(&url, location)
+            .map_err(|e| format!("bad redirect Location {what}: {e}"))?;
     }
     Err(format!("too many redirects {what}"))
 }

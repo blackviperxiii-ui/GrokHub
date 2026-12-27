@@ -1,9 +1,7 @@
 # Compass: Pulse runs itself (interests box and sources)
-
 ## Owns
 - The feed box ("What should your feed cover?") as the one thing a person steers, and the source lists behind it (the Pulse source lists in app.json), both kept up to date by `reconcile` with no card and no setting.
 - The generic free starter list (`PACKS`) and the file of what Pulse did, `{config}/pulse-auto.json` (`AutoState`).
-
 ## Quick commands
 - `GROKHUB_CONFIG=$(mktemp -d) cargo test -p nyx-core pulse_auto pulse_starter -- --test-threads=1`
 - `GROKHUB_CONFIG=$(mktemp -d) cargo test --manifest-path src-tauri/Cargo.toml pulse_auto -- --test-threads=1`
@@ -30,8 +28,7 @@
 - The first pass follows every area when the setup answers name none, else the named areas plus one lead each; later passes add at most `ADD_PER_RUN` sources.
 - Long lists are read in turns of `LIST_PER_RUN`, and seeding interleaves areas so the first turn already mixes them.
 - Card Mute writes the pack label (for example Programming). `named_in` then treats that pack as blocked, so a later pass does not add those sources back. Undo Mute clears that mute and restores the managed sources Mute dropped.
+- Explicit topic mutes take precedence over every rank boost and filter search candidates after context blending. Eligible posts are ranked before assigning Today slots, while the date cutoff and per-source cap still apply. Source feedback and writer bookkeeping share a short cache transaction; no network/model work holds the transaction lock.
 
 ## See also
 - [nyx-core](nyx-core.md), [nudge-watchers](nudge-watchers.md)
-
-Explicit topic mutes take precedence over every rank boost and filter search candidates after context blending. Eligible posts are ranked before assigning Today slots, while the date cutoff and per-source cap still apply. Source feedback and writer bookkeeping share a short cache transaction; no network/model work holds the transaction lock.

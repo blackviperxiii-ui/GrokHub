@@ -398,7 +398,7 @@ fn apply_writes_the_restore_point_span_before_the_first_mutating_span() {
     assert_eq!(spans[1].path, "B");
     // The backup holds the file as it was before step 1.
     assert_eq!(
-        std::fs::read(backup_dir(&dir, &run.id).join("0.bak")).unwrap(),
+        std::fs::read(backup_dir(&dir, &run.id).unwrap().join("0.bak")).unwrap(),
         b"[Resolve]\nDNS=1.1.1.1\n"
     );
 }

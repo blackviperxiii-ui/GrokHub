@@ -1,14 +1,17 @@
 //! Code tab, project and ship IPC commands.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_keep, code_range, code_runs, code_ship, current, fleet, lead,
-    off_main, projects, settings, ship_gate, turns, vstack_sync, workspace, workspace_of,
-    ShellState,
+    code, code_activity, code_range, code_runs, code_ship, current, lead, off_main, projects,
+    settings, ship_gate, vstack_sync, workspace, workspace_of, ShellState,
 };
+#[cfg(test)]
+use crate::{code_keep, turns};
 
 /// Code tab: the project list and which project is open.
 #[tauri::command]
@@ -17,268 +20,6 @@ pub(crate) async fn code_projects(
 ) -> Result<projects::CodeProjects, String> {
     let (dir, bound) = (state.config_dir.clone(), current(&state).workspace);
     off_main(move || projects::listing(&dir, &bound)).await?
-}
-
-const CODE_SWITCH_BUSY: &str =
-    "A test run is still going. Stop it or wait for it to end, then switch projects.";
-
-/// Opens `folder` as the project the app works in, as `/project bind` does,
-/// and answers with the list again.
-fn open_code_project(state: &ShellState, folder: &str) -> Result<projects::CodeProjects, String> {
-    if folder.trim().is_empty() {
-        return Err("Pick a folder to open.".into());
-    }
-    let bound = current(state).workspace;
-    if code_runs::running() && !projects::is_open(folder, &bound) {
-        return Err(CODE_SWITCH_BUSY.into());
-    }
-    let done = projects::run(
-        &state.config_dir,
-        &bound,
-        projects::Op::Bind(folder.to_string()),
-    )?;
-    let path = done.workspace.unwrap_or_else(|| bound.clone());
-    {
-        let mut settings_guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = settings_guard.clone();
-        next.workspace = path.clone();
-        settings::save(&state.config_dir, &next)?;
-        *settings_guard = next;
-    }
-    // Local open: pick up origin URL and preferred branch; never check out.
-    // Do not overwrite a user branch override (`force: false`).
-    let linked = nyx_code::link::inspect_local(Path::new(&path), None);
-    let _ = projects::apply_link(
-        &state.config_dir,
-        &path,
-        linked.remote_url.as_deref(),
-        Some(linked.preferred_branch.as_str()),
-        false,
-    );
-    projects::listing(&state.config_dir, &path)
-}
-
-/// Code tab: switch to a project from the list, or open a folder by path.
-#[tauri::command]
-pub(crate) async fn code_project_open(
-    app: AppHandle,
-    path: String,
-) -> Result<projects::CodeProjects, String> {
-    off_main(move || open_code_project(&app.state::<ShellState>(), &path)).await?
-}
-
-/// Code tab: Open folder. The system picker, then that folder opens; `None`
-/// when the picker was closed.
-#[tauri::command]
-pub(crate) async fn code_project_pick(
-    app: AppHandle,
-) -> Result<Option<projects::CodeProjects>, String> {
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        off_main(move || {
-            let picked = app
-                .dialog()
-                .file()
-                .set_title("Open a project folder")
-                .blocking_pick_folder()
-                .and_then(|p| p.into_path().ok());
-            match picked {
-                Some(dir) => {
-                    open_code_project(&app.state::<ShellState>(), &dir.to_string_lossy()).map(Some)
-                }
-                None => Ok(None),
-            }
-        })
-        .await?
-    }
-    #[cfg(mobile)]
-    {
-        let _ = app;
-        Err(crate::attach::NO_PICKER.into())
-    }
-}
-
-/// Code tab: New project. Makes it under the work root and opens it.
-#[tauri::command]
-pub(crate) async fn code_project_new(
-    app: AppHandle,
-    name: String,
-) -> Result<projects::CodeProjects, String> {
-    off_main(move || {
-        let state = app.state::<ShellState>();
-        let dir = projects::create(&state.config_dir, &name)?;
-        open_code_project(&state, &dir)
-    })
-    .await?
-}
-
-/// Code tab: link a remote git URL (clone under the work root) and open it.
-/// Uses the saved GitHub PAT for HTTPS github.com clones only; never returns
-/// the token. Existing local folders are reused, never wiped.
-#[tauri::command]
-pub(crate) async fn code_project_link_remote(
-    app: AppHandle,
-    url: String,
-    preferred_branch: Option<String>,
-) -> Result<projects::CodeProjects, String> {
-    off_main(move || {
-        let state = app.state::<ShellState>();
-        let token = nyx_agent::route::providers::named_key(
-            &state.config_dir,
-            nyx_agent::route::providers::NamedKey::GithubToken,
-        )
-        .ok()
-        .flatten();
-        let work_root = PathBuf::from(nyx_core::cabin_work_root(
-            cfg!(windows),
-            std::env::var("HOME").ok().as_deref(),
-            std::env::var("USERPROFILE").ok().as_deref(),
-        ));
-        let linked = nyx_code::link::link_remote(
-            &url,
-            &work_root,
-            token.as_deref().map(String::as_str),
-            preferred_branch.as_deref(),
-        )?;
-        drop(token);
-        let _ = open_code_project(&state, &linked.path)?;
-        projects::apply_link(
-            &state.config_dir,
-            &linked.path,
-            linked.remote_url.as_deref(),
-            Some(linked.preferred_branch.as_str()),
-            true,
-        )?;
-        let _ = linked.note;
-        projects::listing(&state.config_dir, &linked.path)
-    })
-    .await?
-}
-
-/// Code tab: set or clear the open project's preferred working branch.
-#[tauri::command]
-pub(crate) async fn code_project_set_branch(
-    app: AppHandle,
-    project_id: String,
-    branch: Option<String>,
-) -> Result<projects::CodeProjects, String> {
-    off_main(move || {
-        let state = app.state::<ShellState>();
-        projects::set_preferred_branch(&state.config_dir, &project_id, branch.as_deref())?;
-        let bound = current(&state).workspace;
-        projects::listing(&state.config_dir, &bound)
-    })
-    .await?
-}
-
-/// Code tab: discovered repo rules for the open project (918.5 handoff shape).
-#[tauri::command]
-pub(crate) async fn code_project_rules(
-    state: State<'_, ShellState>,
-) -> Result<nyx_agent::RepoRulesBundle, String> {
-    let (dir, bound) = (state.config_dir.clone(), current(&state).workspace);
-    off_main(move || {
-        if bound.trim().is_empty() {
-            return Err("Open a project first.".into());
-        }
-        let path = PathBuf::from(&bound);
-        let nodes = projects::load(&dir).unwrap_or_default();
-        let node = nodes.iter().find(|n| {
-            n.kind == nyx_core::ProjectKind::Project && projects::is_open(&n.path, &bound)
-        });
-        let project_id = node.map(|n| n.id.as_str()).unwrap_or("");
-        let override_branch = node.and_then(|n| n.preferred_branch.as_deref());
-        let remote = node
-            .and_then(|n| n.remote_url.clone())
-            .or_else(|| nyx_code::link::remote_url(&path));
-        let has_beta = nyx_code::link::has_beta(&path);
-        let default_branch = nyx_code::ship::default_branch(&path);
-        let repo = nyx_code::repo::repo(&path);
-        Ok(nyx_agent::discover_repo_rules(
-            &path,
-            nyx_agent::RepoRulesInput {
-                project_id,
-                remote_url: remote.as_deref(),
-                preferred_branch: override_branch,
-                active_branch: repo.branch.as_deref(),
-                default_branch: default_branch.as_deref(),
-                has_beta,
-                sync: repo.is_repo.then_some(nyx_agent::RepoSync {
-                    ahead: repo.ahead,
-                    behind: repo.behind,
-                    upstream: repo.upstream.clone(),
-                }),
-            },
-        ))
-    })
-    .await?
-}
-
-/// Code tab: recent Claude Code sessions that match the open workspace.
-#[tauri::command]
-pub(crate) async fn claude_sessions_list(
-    state: State<'_, ShellState>,
-) -> Result<Vec<nyx_code::claude_import::ClaudeSessionRow>, String> {
-    let workspace = current(&state).workspace;
-    // off_main wraps T; return the Vec directly (same shape as list_connectors).
-    off_main(move || {
-        let Some(dir) = fleet::claude_dir() else {
-            return Vec::new();
-        };
-        nyx_code::claude_import::list_sessions(&dir, &workspace, false)
-    })
-    .await
-}
-
-/// Code tab: import one Claude Code session JSONL into sanitized context.
-#[tauri::command]
-pub(crate) async fn claude_session_import(
-    path: String,
-) -> Result<nyx_code::claude_import::ClaudeImport, String> {
-    off_main(move || {
-        let Some(dir) = fleet::claude_dir() else {
-            return Err("Claude Code isn't on this computer.".into());
-        };
-        nyx_code::claude_import::import_session(Path::new(&path), &dir)
-    })
-    .await?
-}
-
-/// Code tab: pick a Claude Code `.jsonl` under `~/.claude/projects/` and import it.
-#[tauri::command]
-pub(crate) async fn claude_session_pick(
-    app: AppHandle,
-) -> Result<Option<nyx_code::claude_import::ClaudeImport>, String> {
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_dialog::DialogExt;
-        off_main(move || {
-            let Some(dir) = fleet::claude_dir() else {
-                return Err("Claude Code isn't on this computer.".into());
-            };
-            let projects = dir.join("projects");
-            let mut picker = app
-                .dialog()
-                .file()
-                .set_title("Import a Claude Code session")
-                .add_filter("Claude session", &["jsonl"]);
-            if projects.is_dir() {
-                picker = picker.set_directory(&projects);
-            }
-            let picked = picker.blocking_pick_file().and_then(|p| p.into_path().ok());
-            match picked {
-                Some(path) => nyx_code::claude_import::import_session(&path, &dir).map(Some),
-                None => Ok(None),
-            }
-        })
-        .await?
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = app;
-        Err("Picking a Claude session file needs the desktop app.".into())
-    }
 }
 
 /// Code tab: the session's saved plan, as last shown or as the person
@@ -291,27 +32,10 @@ pub(crate) fn code_session_plan(
     lead::read_plan(&state.config_dir, &conversation_id)
 }
 
-/// Code tab: where this session left off, or nothing when it has no checkpoint.
-#[tauri::command]
-pub(crate) fn code_session_left(
-    state: State<'_, ShellState>,
-    conversation_id: String,
-) -> Option<code_keep::LeftOff> {
-    code_keep::read(&state.config_dir, &conversation_id)
-}
-
-/// Code tab: the message Resume sends, from the saved checkpoint.
-#[tauri::command]
-pub(crate) fn code_session_resume(
-    state: State<'_, ShellState>,
-    conversation_id: String,
-) -> Result<String, String> {
-    code_resume_noted(&state.config_dir, &conversation_id)
-}
-
 /// The Code tab's resume prompt for `conversation_id`, noted with the chat
 /// as typed by no one: it is built from the session's plan and to-dos,
 /// which the model wrote.
+#[cfg(test)]
 pub(crate) fn code_resume_noted(
     config_dir: &Path,
     conversation_id: &str,
@@ -326,23 +50,6 @@ pub(crate) fn code_resume_noted(
         &nyx_core::Typed::nothing(),
     )?;
     Ok(prompt)
-}
-
-/// Code tab: the workspace's repo, read only.
-#[tauri::command]
-pub(crate) async fn code_repo(state: State<'_, ShellState>) -> Result<code::Repo, String> {
-    let dir = workspace(&state);
-    off_main(move || code::repo(&dir)).await
-}
-
-/// Code tab: one changed file's diff, read only.
-#[tauri::command]
-pub(crate) async fn code_diff(
-    state: State<'_, ShellState>,
-    path: String,
-) -> Result<code::Diff, String> {
-    let dir = workspace(&state);
-    off_main(move || code::diff(&dir, &path)).await?
 }
 
 /// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
@@ -428,17 +135,6 @@ fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, P
     Ok((state.config_dir.clone(), dir))
 }
 
-/// Code tab: the app's built-in skills, read only.
-#[tauri::command]
-pub(crate) async fn code_builtins(
-    state: State<'_, ShellState>,
-) -> Result<Vec<code::Builtin>, String> {
-    let dir = workspace(&state);
-    let config = state.config_dir.clone();
-    let home = nyx_core::user_home();
-    off_main(move || code::builtins(&dir, home.as_deref(), &config)).await
-}
-
 /// Code tab: the test command to show. With `conversation_id`, for the
 /// folder that session works in.
 #[tauri::command]
@@ -490,13 +186,6 @@ pub(crate) async fn code_test_run(
         result
     })
     .await?
-}
-
-/// Code tab: stop the test run in progress, and everything it
-/// started. False when nothing was running. Desktop only.
-#[tauri::command]
-pub(crate) async fn code_run_stop() -> Result<bool, String> {
-    off_main(code_runs::stop).await
 }
 
 /// Code tab: what a push or "Open PR into" would run, or why it won't.

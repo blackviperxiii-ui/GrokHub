@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LearnedRow, MemoryRow } from "../../api";
 import { errorText } from "../../errorText";
-import { notifyPersonalChange } from "../../personalChanges";
+import { notifyPersonalChange } from "../memory/personalChanges";
 import { actGrowth, getGrowth, type GrowthAction, type GrowthEntry } from "./growthApi";
 
 export const GROWTH_TITLE = "What Nyx Learned & Growth";
 const KINDS: Record<GrowthEntry["kind"], string> = {
   playbook: "Playbook rule",
-  soul: "SOUL.md change",
+  soul: "Tone & style update",
   openLoop: "Open loop",
   workflow: "Anticipated habit",
 };
@@ -119,7 +119,7 @@ export function GrowthTimeline({
   return (
     <section aria-labelledby="growth-heading">
       <h2 id="growth-heading">{GROWTH_TITLE}</h2>
-      <p className="note">Recent changes and the evidence behind them. Only actions supported by the original store are shown.</p>
+      <p className="note">Recent changes and the evidence behind them. Only actions available for each item are shown.</p>
       {readError ? (
         <div role="status">
           <p className="note">Couldn’t read Growth: {readError}</p>

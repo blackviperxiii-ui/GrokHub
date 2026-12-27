@@ -44,6 +44,7 @@ export const IDEAS_EMPTY = "Nothing for you yet. I'll add one when I spot someth
 export const PROMPT_LABEL = "What should your feed cover?";
 export const SAVED_NOTE = "Saved. A new post is on its way.";
 export const MORE_LIKE_NOTE = "Got it. More ideas like this next time.";
+export const MORE_LIKE_POST_NOTE = "Got it. More posts like this next time.";
 export const NOT_INTERESTED_NOTE = "Got it. Fewer ideas like this.";
 export const DISLIKE_NOTE = "Got it. A few less like that.";
 export const LESS_NOTE = "Got it. Less of that topic.";
@@ -270,6 +271,7 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
 export function Pulse({
   onRun,
   onOpenInterests,
+  onOpenPersonal,
   onOpenModel,
   remote = false,
 }: {
@@ -277,6 +279,8 @@ export function Pulse({
   onRun: (text: string, conversationId?: string) => void;
   /** Settings → Pulse, where interests are added. */
   onOpenInterests?: () => void;
+  /** Personal → Locations, where weather places are saved. */
+  onOpenPersonal?: () => void;
   /** Settings → Local AI's model library, on a catalog model. Left out
    * where local models don't run. */
   onOpenModel?: (id: string) => void;
@@ -836,9 +840,15 @@ export function Pulse({
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
       {page?.weatherNote && tab === "feed" && (
-        <p className="note" role="status">
-          {page.weatherNote}
-        </p>
+        onOpenPersonal ? (
+          <button type="button" className="note" onClick={onOpenPersonal}>
+            {page.weatherNote}
+          </button>
+        ) : (
+          <p className="note" role="status">
+            {page.weatherNote}
+          </p>
+        )
       )}
       {tab === "feed" && (
         <ul
@@ -885,6 +895,7 @@ export function Pulse({
                 onWhy={() => pulseWhy(post.id)}
                 onSnooze={() => void act(post.id, "snooze", "Snoozed until 9 AM.")}
                 onSave={() => void act(post.id, "save", "Saved. It's on the Saved page.")}
+                onMoreLike={() => void act(post.id, "moreLike", MORE_LIKE_POST_NOTE)}
                 onChip={(c) => void chip(post.id, c)}
                 onReview={() => void review(post.id)}
                 onIssue={() => copyIssue(post.id)}

@@ -822,7 +822,7 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
             ..ModelMeta::default()
         };
         let strong = ModelMeta {
-            id: "local:qwen3-coder:30b".into(),
+            id: "local:nvidia-nemotron-labs-cascade-3:30b".into(),
             context_length: Some(65_536),
             tool_calling: Some(true),
             ..ModelMeta::default()
@@ -862,7 +862,10 @@ fn heavy_skill_local_only_picks_strongest_local_or_requests_confirm_never_cloud(
     };
     let strong_route = Router::choose(&input, &reg_both, &profiles, &table, 1_000);
     assert!(!strong_route.no_route);
-    assert_eq!(strong_route.model, "local:qwen3-coder:30b");
+    assert_eq!(
+        strong_route.model,
+        "local:nvidia-nemotron-labs-cascade-3:30b"
+    );
     assert_eq!(strong_route.needs_confirm, None);
     assert!(
         strong_route
@@ -1071,10 +1074,10 @@ fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
         None
     ));
     assert!(crate::route::local::meets_heavy_skill_bar(
-        "local:qwen3-coder:30b",
+        "local:nvidia-nemotron-labs-cascade-3:30b",
         None,
         Some(&ModelMeta {
-            id: "local:qwen3-coder:30b".into(),
+            id: "local:nvidia-nemotron-labs-cascade-3:30b".into(),
             tool_calling: Some(true),
             ..ModelMeta::default()
         })
@@ -1084,7 +1087,7 @@ fn heavy_skill_local_only_runs_under_bar_stand_in_and_non_coding() {
         use nyx_core::model_registry::profile::{
             is_native_tool_allowlisted, ModelProfile, ProbeResult, RuntimeSettings,
         };
-        let id = "qwen3-coder-30b-a3b-q4_k_m";
+        let id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
         let meta = ModelMeta {
             id: id.into(),
             tool_calling: None,
@@ -1169,9 +1172,13 @@ fn a_no_coding_local_only_turn_emits_no_confirm_card() {
 fn code_local_only_picks_coding_tagged_models_never_hermes() {
     use crate::route::local::{is_coding_local_id, no_coding_local_confirm_reason};
 
-    assert!(is_coding_local_id("local:qwen3-coder:30b"));
+    assert!(is_coding_local_id(
+        "local:nvidia-nemotron-labs-cascade-3:30b"
+    ));
     assert!(is_coding_local_id("local:devstral-small2:24b"));
-    assert!(is_coding_local_id("qwen3-coder-30b-a3b-q4_k_m"));
+    assert!(is_coding_local_id(
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+    ));
     assert!(!is_coding_local_id("local:hermes:14b"));
     assert!(!is_coding_local_id("nous-hermes4-14b-abliterated-q4_k_m"));
     assert!(!is_coding_local_id("local:gpt-oss:20b"));
@@ -1191,7 +1198,7 @@ fn code_local_only_picks_coding_tagged_models_never_hermes() {
         ..ModelMeta::default()
     };
     let coder = ModelMeta {
-        id: "local:qwen3-coder:30b".into(),
+        id: "local:nvidia-nemotron-labs-cascade-3:30b".into(),
         context_length: Some(65_536),
         tool_calling: Some(true),
         ..ModelMeta::default()
@@ -1235,7 +1242,8 @@ fn code_local_only_picks_coding_tagged_models_never_hermes() {
     let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
     assert!(!route.no_route);
     assert!(
-        route.model == "local:qwen3-coder:30b" || route.model == "local:devstral-small2:24b",
+        route.model == "local:nvidia-nemotron-labs-cascade-3:30b"
+            || route.model == "local:devstral-small2:24b",
         "got {}",
         route.model
     );
@@ -1299,9 +1307,9 @@ fn every_catalog_coding_model_is_abliterated() {
     }
     // Literal ids the Code pool names (Order 0.096).
     let ids: Vec<_> = coding.iter().map(|m| m.id).collect();
-    assert!(ids.iter().any(|id| id.contains("qwen3-coder")));
+    assert!(ids.iter().any(|id| id.contains("nemotron-labs-cascade-3")));
     assert!(ids.iter().any(|id| id.contains("devstral")));
-    assert!(ids.contains(&"qwen3-coder-30b-a3b-q4_k_m"));
+    assert!(ids.contains(&"nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"));
     assert!(ids.contains(&"devstral-small2-24b-q4_k_m"));
     assert!(!ids.contains(&"openai-gpt-oss-20b-heretic-mxfp4_moe"));
     assert!(!ids.contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
@@ -1322,10 +1330,14 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     ));
 
     // KEEP coding rows (and their local:/filename aliases) qualify.
-    assert!(is_coding_local_id("qwen3-coder-30b-a3b-q4_k_m"));
-    assert!(is_coding_local_id("local:qwen3-coder:30b"));
     assert!(is_coding_local_id(
-        "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+    ));
+    assert!(is_coding_local_id(
+        "local:nvidia-nemotron-labs-cascade-3:30b"
+    ));
+    assert!(is_coding_local_id(
+        "Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf"
     ));
     assert!(is_coding_local_id("devstral-small2-24b-q4_k_m"));
     // Cut gpt-oss catalog id is no longer a coding pick.
@@ -1341,7 +1353,7 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
         ..ModelMeta::default()
     };
     let coder = ModelMeta {
-        id: "qwen3-coder-30b-a3b-q4_k_m".into(),
+        id: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into(),
         context_length: Some(32_768),
         tool_calling: Some(true),
         ..ModelMeta::default()
@@ -1362,12 +1374,12 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
         best_local_for_heavy(
             &[
                 "gemma-4-e4b-it-abliterated-q4_k",
-                "qwen3-coder-30b-a3b-q4_k_m"
+                "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
             ],
             &profiles,
             &reg,
         ),
-        Some("qwen3-coder-30b-a3b-q4_k_m")
+        Some("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m")
     );
 
     // Code local-only routing picks the KEEP coder row.
@@ -1393,5 +1405,5 @@ fn coding_routing_prefers_coder_catalog_ids_and_excludes_cut_qwen25() {
     };
     let route = Router::choose(&input, &reg, &profiles, &table, 1_000);
     assert!(!route.no_route);
-    assert_eq!(route.model, "qwen3-coder-30b-a3b-q4_k_m");
+    assert_eq!(route.model, "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m");
 }

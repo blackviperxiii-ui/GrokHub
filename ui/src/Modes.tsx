@@ -4,6 +4,7 @@ import { externalUrlOk } from "./external";
 import { PRODUCT_NAME } from "./brand";
 import { ExternalLink } from "./ui";
 import { ReplyChips } from "./ReplyChips";
+import { isPrintPreflight, PrintApprovalPanel } from "./features/print-lab/PrintApprovalPanel";
 
 export type ElicitItem = {
   kind: "elicit";
@@ -78,6 +79,8 @@ export function ElicitCard({
     if (item.fieldName && !value.trim()) return;
     onAnswer("accept", value);
   }
+
+  if (isPrintPreflight(item)) return <PrintApprovalPanel key={item.id} item={item} onAnswer={onAnswer} />;
 
   return (
     <div className="card elicit" role="group" aria-label={title}>

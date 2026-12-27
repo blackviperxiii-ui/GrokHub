@@ -18,7 +18,6 @@ crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
 crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.output()
 crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.status()
 crates/nyx-agent/src/work.rs:unbounded-command:let _ = tree.status();
 crates/nyx-agent/src/workflow_gate.rs:unbounded-command:.status();
@@ -30,9 +29,7 @@ crates/nyx-core/src/at_context.rs:unbounded-command:.output()
 crates/nyx-desktop/src/foreground.rs:unbounded-command:.output()
 crates/nyx-desktop/src/signals.rs:unbounded-command:.status()
 crates/nyx-desktop/src/signals.rs:unbounded-command:.output()
-src-tauri/src/audio_check.rs:unbounded-command:let out = cmd.output().ok()?;
 src-tauri/src/headless_service.rs:unbounded-command:.output()
-src-tauri/src/pc_files_run.rs:unbounded-command:let out = cmd.output().ok()?;
 # Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
 crates/nyx-core/src/http.rs:unbounded-command:let output = &self.buffers.output()[..amount];
 crates/nyx-core/src/thread_otbr.rs:unbounded-command:.output()

@@ -1,0 +1,116 @@
+name: Mesh worker
+
+# Builds the six pinned mesh-worker archives and publishes them on a
+# `mesh-worker-*` GitHub Release. This is not a product `vX.Y.Z` release:
+# `make_latest` stays false so the app updater still sees the product Latest.
+# After the assets exist, pin their size and SHA-256 in
+# `crates/nyx-core/data/mesh_worker_sidecar.json`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (must match mesh_worker_sidecar.json)
+        type: string
+        default: mesh-worker-0.1.0-1
+  push:
+    tags:
+      - "mesh-worker-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mesh-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: windows-aarch64
+            os: windows-11-arm
+          - platform: macos-aarch64
+            os: macos-latest
+          - platform: macos-x86_64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build and ping the worker
+        shell: bash
+        run: python scripts/build-mesh-worker.py --platform "${{ matrix.platform }}" --out dist-mesh-worker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mesh-worker-${{ matrix.platform }}
+          path: |
+            dist-mesh-worker/mesh-worker-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist-mesh-worker
+          pattern: mesh-worker-*
+          merge-multiple: true
+      - name: Collect archives and hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist-mesh-worker/mesh-worker-*.tar.gz dist-mesh-worker/mesh-worker-*.zip)
+          if ((${#files[@]} != 6)); then
+            echo "expected 6 archives, got ${#files[@]}" >&2
+            ls -la dist-mesh-worker >&2 || true
+            exit 1
+          fi
+          (cd dist-mesh-worker && sha256sum mesh-worker-*.tar.gz mesh-worker-*.zip | sort -k2 > SHA256SUMS)
+          cat dist-mesh-worker/SHA256SUMS
+          python3 - <<'PY'
+          import json, pathlib
+          rows = []
+          for path in sorted(pathlib.Path("dist-mesh-worker").glob("mesh-worker-*.json")):
+              rows.append(json.loads(path.read_text()))
+          pathlib.Path("dist-mesh-worker/manifest-report.json").write_text(json.dumps(rows, indent=2) + "\n")
+          print(json.dumps(rows, indent=2))
+          PY
+      - name: Publish the mesh-worker release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            mesh-worker-*) ;;
+            *) echo "refusing to publish non mesh-worker tag: $TAG" >&2; exit 1 ;;
+          esac
+          notes="Pinned mesh repair worker archives for Nyx Agent. Size and SHA-256 of each file are listed in SHA256SUMS."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-mesh-worker/mesh-worker-* dist-mesh-worker/SHA256SUMS dist-mesh-worker/manifest-report.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist-mesh-worker/mesh-worker-* dist-mesh-worker/SHA256SUMS dist-mesh-worker/manifest-report.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "$notes" \
+              --latest=false
+          fi

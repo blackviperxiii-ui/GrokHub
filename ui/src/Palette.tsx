@@ -164,7 +164,7 @@ export function Palette({
   const none = rows.length === 0;
   const { onChip } = sources;
   const { chats: findChats, slash: findSlash } = sources;
-  const at = Math.min(pick, rows.length - 1);
+  const at = Math.max(0, Math.min(pick, rows.length - 1));
   const canRestore = useCallback(() => restoreFocus.current, []);
   usePeek(list, "y", rows.length, paletteRoom);
   useModalFocus(box, true, canRestore, onClose);
@@ -205,10 +205,13 @@ export function Palette({
   }
 
   function onKeyDown(event: KeyboardEvent) {
+    const composing = event.nativeEvent.isComposing || event.keyCode === 229;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       onClose();
+    } else if (event.key === "Enter" && (composing || event.target instanceof HTMLButtonElement)) {
+      return;
     } else if (none && ["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) {
       event.preventDefault();
     } else if (event.key === "ArrowDown") {

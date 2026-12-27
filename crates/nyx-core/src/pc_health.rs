@@ -409,7 +409,7 @@ fn avg_util(samples: &[SensorSample], gpu: bool) -> Option<f32> {
             n += 1;
         }
     }
-    (n > 0).then(|| sum / n as f32)
+    (n > 0).then_some(sum / n as f32)
 }
 
 fn max_temp(samples: &[SensorSample], gpu: bool) -> Option<f32> {

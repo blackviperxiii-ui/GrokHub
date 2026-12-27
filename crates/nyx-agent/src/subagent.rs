@@ -1785,6 +1785,7 @@ fn forwardable(ev: &LoopEvent) -> bool {
             | LoopEvent::Elicit(_)
             | LoopEvent::Task { .. }
             | LoopEvent::Plan(_)
+            | LoopEvent::Retry { .. }
     )
 }
 
@@ -2578,6 +2579,16 @@ fn fork_task(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_retry_is_forwarded_to_the_parent() {
+        assert!(forwardable(&LoopEvent::Retry {
+            helper: Some("s1".into()),
+            attempt: 1,
+            state: crate::RetryPhase::Retrying,
+        }));
+        assert!(!forwardable(&LoopEvent::Thought("busy".into())));
+    }
 
     #[test]
     fn a_child_result_is_fenced_and_a_long_one_is_capped_with_the_rest_spooled() {
@@ -7892,14 +7903,24 @@ mod tests {
     fn general_helper_runs_on_the_worker_pick_and_the_lead_keeps_its_model() {
         use nyx_core::model_registry::store::save_registry;
         use nyx_core::model_registry::{ModelMeta, ModelRecord, ModelState, Registry, SourceKind};
-        const CODER: &str = "qwen3-coder-30b";
+        // Register a real, tool-capable coding model from the current catalog.
+        // The previous Qwen ID is retired; a Code helper must use a model
+        // that belongs to the coding surface.
+        const CODER: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
+        let catalog = nyx_core::local_setup::model_by_id(CODER).expect("catalog coding fixture");
+        assert_eq!(
+            nyx_core::local_setup::use_case(CODER),
+            nyx_core::local_setup::UseCase::Coding
+        );
+        assert!(catalog.tools());
+        assert!(catalog.skills.code >= crate::subagent_policy::WORKER_MIN_SKILL);
         let dir = scratch("worker-pick");
         let cfg = dir.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
         let mut reg = Registry::default();
         let mut meta = ModelMeta::bare(CODER);
-        meta.tool_calling = Some(true);
-        meta.card.caps.code = Some(85);
+        meta.tool_calling = Some(catalog.tools());
+        meta.card.caps.code = Some(catalog.skills.code);
         reg.models.insert(
             CODER.into(),
             ModelRecord {

@@ -1,9 +1,7 @@
 # Compass: the learning engine
-
 ## Owns
 - One stream of what happened (`Signal`: a time, a `Kind`, a `Subject` id, a number) and one store of what the app concluded (`Belief`: counters or a running average, a confidence, the user's Forget and Wrong).
 - The files under `{config}/learn` (signal log, one rotated copy, belief file, lock), local only. The one engine a running app shares (`hub`), and what the chip, card and run logs mean as signals (`sources`). Backup and move (`backup.rs`): `/learned backup` writes `{config}/learned-backup.json` (beliefs and decision state), `/learned import` takes it and keeps one restore point (`learn/restore.json`), `/learned restore` puts that back.
-
 ## Quick commands
 - `cargo test -p nyx-core --lib learn:: --locked`
 
@@ -30,8 +28,7 @@
 - Two apps share the folder: a save reads the file, replays this app's unsaved signals and writes it back under the lock. Never save the in-memory beliefs whole.
 - Before `start`, `note_all` does nothing, so tests of the logs record nothing. `crates/nyx-core/tests/learn_hub.rs` is its own binary because the hub is one per process.
 - Counts fade from `last_ms` with no timer. Forget lets later signals start the line fresh; Wrong never does. `Pinned` (`/learned always`) is the user's own rule: confidence 1, no fading, no votes. The `paused` file stops `note` in both apps within one tick. `Undo::Never` stops at an offer.
+- Pulse trait signals carry the strength of that action: an explicit like/dislike is one vote, while a glance, reopen or snooze contributes less. Weak evidence does not trip the abrupt reversal used for repeat explicit corrections. Pulse does not reuse legacy taste for a trait the user marked wrong or forgot. The learning pause changes a process-local recording generation; a pending router outcome may settle only in the same unpaused generation. Activity learning controls do not erase independent memory, chat, Pulse preference or local tuning stores.
 
 ## See also
 - [nyx-core](nyx-core.md), [self-improve](self-improve.md), [ask-offers](ask-offers.md), [heartbeat](heartbeat.md), [router](router.md)
-
-Pulse trait signals carry the strength of that action: an explicit like/dislike is one vote, while a glance, reopen or snooze contributes less. Weak evidence does not trip the abrupt reversal used for repeat explicit corrections. Pulse does not reuse legacy taste for a trait the user marked wrong or forgot. The learning pause changes a process-local recording generation; a pending router outcome may settle only in the same unpaused generation. Activity learning controls do not erase independent memory, chat, Pulse preference or local tuning stores.

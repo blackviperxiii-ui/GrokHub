@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CLEAR_FILTER, NO_MATCHING_TASKS } from "./features/team/taskLogFilter";
 import type { AgentProfile, AgentTask, AgentTeam, PairedComputer, TeamPage } from "./teamApi";
 
 const api = vi.hoisted(() => ({
@@ -25,6 +27,7 @@ import {
   KEPT_FOLDER,
   LEADS_TEAM,
   NO_COMPUTERS,
+  OPEN_DEVICES,
   SHARE_LEGEND,
   SHARE_PAUSED,
   Team,
@@ -602,6 +605,266 @@ describe("the task log when a read fails", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Team poll errors and repeat saves", () => {
+  it("clears a poll error thrown as an Error once the log reads again", async () => {
+    const asked: AgentTask = {
+      id: "task-1",
+      from: "person",
+      to: "writer",
+      state: "TASK_STATE_COMPLETED",
+      asked: "Status check?",
+      reply: "All green.",
+      started_ms: 1,
+      ended_ms: 2,
+    };
+    api.getAgentTasks
+      .mockResolvedValueOnce([asked])
+      .mockRejectedValueOnce(new Error("the log is busy"))
+      .mockResolvedValue([asked]);
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"], shouldAdvanceTime: true });
+    try {
+      render(<Team />);
+      expect(await screen.findByText("Status check?")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("the log is busy");
+      expect(status).not.toHaveTextContent("Error:");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves once when the form is sent twice before the page updates", async () => {
+    let finish: (page: TeamPage) => void = () => {};
+    api.saveAgent.mockImplementation(
+      () =>
+        new Promise<TeamPage>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<Team />);
+    await editWriter();
+    const form = screen.getByRole("form", { name: "Edit Writer" });
+
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(api.saveAgent).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      finish(PAGE);
+    });
+    expect(await screen.findByText("Saved Writer.")).toBeInTheDocument();
+  });
+});
+
+describe("filtering the task log", () => {
+  const entry = (id: string, from: AgentTask["from"], to: string, state: AgentTask["state"]): AgentTask => ({
+    id,
+    from,
+    to,
+    state,
+    asked: id,
+    reply: "",
+    started_ms: 1,
+    ended_ms: 2,
+  });
+  const LOG = [
+    entry("sent", "person", "writer", "TASK_STATE_SUBMITTED"),
+    entry("working", "person", "writer", "TASK_STATE_WORKING"),
+    entry("needs-answer", "person", "writer", "TASK_STATE_INPUT_REQUIRED"),
+    entry("needs-sign-in", "person", "writer", "TASK_STATE_AUTH_REQUIRED"),
+    entry("answered", "person", "writer", "TASK_STATE_COMPLETED"),
+    entry("stopped", "person", "writer", "TASK_STATE_CANCELED"),
+    entry("failed", "person", "writer", "TASK_STATE_FAILED"),
+    entry("refused", { agent: "planner" }, "writer", "TASK_STATE_REJECTED"),
+    entry("peer", { peer: "laptop-1" }, "writer", "TASK_STATE_COMPLETED"),
+  ];
+  const asked = () =>
+    within(screen.getByRole("list", { name: "Task log" }))
+      .getAllByRole("listitem")
+      .map((li) => li.querySelector(".card-title")?.textContent);
+  const chip = (label: string) =>
+    within(screen.getByRole("group", { name: "Filter by status" })).getByRole("button", { name: label });
+  const open = async (log: AgentTask[]) => {
+    api.getAgentTasks.mockResolvedValue(log);
+    render(<Team />);
+    await screen.findByRole("group", { name: "Filter by status" });
+  };
+  const agentSelect = () => screen.getByRole("combobox", { name: "Filter by agent" });
+
+  it("narrows to running or failed entries, and All brings everything back", async () => {
+    await open(LOG);
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: CLEAR_FILTER })).toBeNull();
+    expect(screen.getByText("9 entries")).toBeInTheDocument();
+
+    await userEvent.click(chip("Running"));
+    expect(asked()).toEqual(["sent", "working", "needs-answer", "needs-sign-in"]);
+    expect(chip("Running")).toHaveAttribute("aria-pressed", "true");
+    expect(chip("All")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("4 of 9 entries")).toBeInTheDocument();
+
+    await userEvent.click(chip("Failed"));
+    expect(asked()).toEqual(["failed", "refused"]);
+
+    await userEvent.click(chip("All"));
+    expect(asked()).toHaveLength(9);
+  });
+
+  it("filters by an agent on either side of a message, with status, until cleared", async () => {
+    await open(LOG);
+    expect(within(agentSelect()).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All agents",
+      "Writer",
+      "Planner",
+    ]);
+
+    await userEvent.selectOptions(agentSelect(), "Planner");
+    expect(asked()).toEqual(["refused"]);
+    await userEvent.click(chip("Running"));
+    expect(screen.getByText(NO_MATCHING_TASKS)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Task log" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: CLEAR_FILTER }));
+    expect(asked()).toHaveLength(9);
+    expect(agentSelect()).toHaveValue("");
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(NO_MATCHING_TASKS)).toBeNull();
+  });
+
+  it("offers no agent list when only one agent is in the log", async () => {
+    await open([entry("answered", "person", "writer", "TASK_STATE_COMPLETED")]);
+    expect(screen.queryByRole("combobox", { name: "Filter by agent" })).toBeNull();
+    await userEvent.click(chip("Failed"));
+    expect(screen.getByText(NO_MATCHING_TASKS)).toBeInTheDocument();
+    expect(screen.getByText("0 of 1 entry")).toBeInTheDocument();
+  });
+
+  it("tells agents with the same name apart, and names a removed one by its id", async () => {
+    api.getTeam.mockResolvedValue({ ...PAGE, agents: [agent(), agent({ id: "writer-2" })], teams: [] });
+    await open([
+      entry("a", "person", "writer", "TASK_STATE_COMPLETED"),
+      entry("b", "person", "writer-2", "TASK_STATE_COMPLETED"),
+      entry("c", "person", "old-helper", "TASK_STATE_COMPLETED"),
+    ]);
+    expect(within(agentSelect()).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All agents",
+      "Writer (writer)",
+      "Writer (writer-2)",
+      "old-helper",
+    ]);
+  });
+
+  it("starts unfiltered after the log is cleared", async () => {
+    api.clearAgentTasks.mockResolvedValue();
+    await open(LOG);
+    await userEvent.click(chip("Failed"));
+    await userEvent.click(screen.getByRole("button", { name: "Clear log" }));
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(await screen.findByText(TASKS_EMPTY)).toBeInTheDocument();
+    expect(screen.getByText("0 entries")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Filter by status" })).toBeNull();
+  });
+});
+
+describe("starting a chat from an agent card", () => {
+  it("hands Chat the start of a message to that agent", async () => {
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Chat" }));
+    expect(onChat).toHaveBeenCalledExactlyOnceWith("Ask my agent Planner: ");
+    expect((await card("Desk")).queryByRole("button", { name: "Chat" })).toBeNull();
+  });
+
+  it("names the id when two agents share a name", async () => {
+    api.getTeam.mockResolvedValue({ ...PAGE, agents: [agent(), agent({ id: "writer-2" })], teams: [] });
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    const rows = await screen.findAllByRole("listitem", { name: "Writer" });
+    await userEvent.click(within(rows[1]).getByRole("button", { name: "Chat" }));
+    expect(onChat).toHaveBeenCalledExactlyOnceWith("Ask my agent Writer (writer-2): ");
+  });
+
+  it("names the id when the name could also mean another agent", async () => {
+    api.getTeam.mockResolvedValue({
+      ...PAGE,
+      agents: [agent({ id: "planner", name: "Research" }), agent({ id: "planner-2", name: "Planner" })],
+      teams: [],
+    });
+    const onChat = vi.fn();
+    render(<Team onChat={onChat} />);
+    await userEvent.click((await card("Planner")).getByRole("button", { name: "Chat" }));
+    await userEvent.click((await card("Research")).getByRole("button", { name: "Chat" }));
+    expect(onChat.mock.calls).toEqual([["Ask my agent Planner (planner-2): "], ["Ask my agent Research: "]]);
+  });
+
+  it("offers no Chat button where there is no chat to open", async () => {
+    render(<Team />);
+    expect((await card("Writer")).queryByRole("button", { name: "Chat" })).toBeNull();
+  });
+});
+
+describe("the no-paired-computers hint", () => {
+  it("opens Devices from the hint without saving or closing the form", async () => {
+    const onOpenDevices = vi.fn();
+    render(<Team onOpenDevices={onOpenDevices} />);
+    const form = await editWriter();
+    await userEvent.click(await form.findByRole("button", { name: OPEN_DEVICES }));
+    expect(onOpenDevices).toHaveBeenCalledOnce();
+    expect(api.saveAgent).not.toHaveBeenCalled();
+    expect(screen.getByRole("form", { name: "Edit Writer" })).toBeInTheDocument();
+  });
+
+  it("has no button where there is no Devices page, or once a computer is paired", async () => {
+    const { unmount } = render(<Team />);
+    let form = await editWriter();
+    expect(await form.findByText(NO_COMPUTERS)).toBeInTheDocument();
+    expect(form.queryByRole("button", { name: OPEN_DEVICES })).toBeNull();
+    unmount();
+
+    api.pairedComputers.mockResolvedValue([LAPTOP]);
+    render(<Team onOpenDevices={vi.fn()} />);
+    form = await editWriter();
+    expect(await form.findByLabelText(LAPTOP_ROW)).toBeInTheDocument();
+    expect(form.queryByRole("button", { name: OPEN_DEVICES })).toBeNull();
+  });
+
+  it("keeps the typed form and reads the computers again after a trip to Devices", async () => {
+    const view = (shown: boolean) => (
+      <Activity mode={shown ? "visible" : "hidden"}>
+        <Team shown={shown} onOpenDevices={vi.fn()} />
+      </Activity>
+    );
+    const { rerender } = render(view(true));
+    await userEvent.click(await screen.findByRole("button", { name: "New role" }));
+    const form = within(screen.getByRole("form", { name: "New role" }));
+    await userEvent.type(form.getByLabelText("Name"), "Researcher");
+    expect(await form.findByText(NO_COMPUTERS)).toBeInTheDocument();
+
+    api.pairedComputers.mockResolvedValue([LAPTOP]);
+    screen.getByLabelText("Name").blur();
+    rerender(view(false));
+    rerender(view(true));
+
+    expect(await screen.findByLabelText(LAPTOP_ROW)).toBeInTheDocument();
+    expect(screen.getByLabelText("Name")).toHaveValue("Researcher");
+    expect(screen.getByLabelText("Name")).not.toHaveFocus();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("group", { name: DISCARD_QUESTION })).toBeInTheDocument();
   });
 });
 

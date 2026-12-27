@@ -24,7 +24,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { GrowthTimeline } from "./features/growth/GrowthTimeline";
-import { subscribePersonalChanges } from "./personalChanges";
+import { subscribePersonalChanges } from "./features/memory/personalChanges";
 
 export const LEARNED_NOTE = `What ${PRODUCT_NAME} worked out from how you use it: which quick chips and cards you take, and how runs go. It stays on this computer and holds counts only, never what you typed. Forget clears a line so it starts fresh. That's wrong stops a line from being counted or used again. Always makes a line your own rule, whatever is counted.`;
 export const LEARNED_PAUSED = "Activity learning is paused. Existing patterns stay in place. Personal cards, Pulse preferences, and local model tuning have separate controls.";

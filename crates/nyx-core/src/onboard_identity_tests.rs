@@ -212,6 +212,45 @@ fn seeds_and_pending() {
 }
 
 #[test]
+fn pending_stays_after_auto_setup_writes_the_soul_tone() {
+    let soul = with_tone("", "direct").unwrap();
+    assert_eq!(
+        soul,
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n"
+    );
+    assert!(is_seed(&soul));
+    let after_talk = Existing { soul, ..seeds() };
+    assert!(pending(&Progress::default(), &after_talk));
+    let confirmed = drafts(
+        &Answers {
+            tone: "direct".into(),
+            ..Answers::default()
+        },
+        &after_talk,
+        "2026-01-02",
+    );
+    assert_eq!(
+        confirmed.soul,
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n"
+    );
+    for tone in ["friendly", "playful"] {
+        assert!(is_seed(&with_tone("", tone).unwrap()), "{tone}");
+    }
+    // User-written SOUL.md stays non-seed, including a Tone line of their own
+    // and a built-in Tone line beside other words.
+    assert!(!is_seed("# Soul\n\n- Be brief\n"));
+    assert!(!is_seed("# Soul\n\n- Tone: like a pirate.\n"));
+    assert!(!is_seed(
+        "# Soul\n\n- Tone: direct. Short answers, the point first, no filler.\n- Never use emoji.\n"
+    ));
+    let written = Existing {
+        soul: "# Soul\n\n- Tone: like a pirate.\n".into(),
+        ..seeds()
+    };
+    assert!(!pending(&Progress::default(), &written));
+}
+
+#[test]
 fn the_talk_answer_lives_in_soul_md_as_one_tone_line() {
     // No Tone line yet: Nyx is friendly.
     assert_eq!(soul_tone(""), Some("friendly"));

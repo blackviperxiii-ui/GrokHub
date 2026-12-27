@@ -55,13 +55,13 @@ fn row(id: &str, name: &str, file: &str, quant: &str, body: &[u8]) -> LocalModel
         parts: &[],
         skills: Default::default(),
         profile: Default::default(),
-            best_for: &[],
-            avoid_for: &[],
-            speed_tier: None,
-            cost_efficiency: None,
-            tool_reliability: None,
-            why: None,
-            uncensored: false,
+        best_for: &[],
+        avoid_for: &[],
+        speed_tier: None,
+        cost_efficiency: None,
+        tool_reliability: None,
+        why: None,
+        uncensored: false,
         template_file: None,
         template_sha256: None,
         evidence: Default::default(),
@@ -90,6 +90,7 @@ struct Fake {
     opened: Mutex<Vec<String>>,
     in_use: Mutex<bool>,
     free_mb: Option<u64>,
+    engine_build: Option<u32>,
 }
 
 impl Fake {
@@ -101,6 +102,7 @@ impl Fake {
             opened: Mutex::new(Vec::new()),
             in_use: Mutex::new(false),
             free_mb: None,
+            engine_build: None,
         }
     }
 
@@ -162,6 +164,9 @@ impl Env for Fake {
     }
     fn free_mb(&self, _dir: &Path) -> Option<u64> {
         self.free_mb
+    }
+    fn engine_build(&self) -> Option<u32> {
+        self.engine_build
     }
     fn online(&self) -> bool {
         true
@@ -303,6 +308,69 @@ fn a_failed_download_keeps_the_old_model_working_and_is_tried_again() {
     );
     assert!(!dir.join("old.bin").exists());
     assert_eq!(fs::read(dir.join("new.bin")).unwrap(), NEW_BODY);
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn lightning_stock_replaces_the_retired_heretic_only_after_verified_download() {
+    let cfg = tmp("lightning-replacement");
+    let dir = cfg.join("models");
+    fs::create_dir_all(&dir).unwrap();
+    let live =
+        crate::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+    // Old display name is shared with the new row, but identity and file
+    // differ. Use tiny deterministic payloads instead of network weights.
+    let old = LocalModel {
+        repo: "mlasli/Nemotron-3.5-Lightning-30B-A3B-Heretic-Uncensored-Q4_K_M-GGUF",
+        ..row(
+            "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+            "NVIDIA Nemotron 3.5 Lightning 30B-A3B",
+            "old.bin",
+            "Q4_K_M",
+            OLD_BODY,
+        )
+    };
+    // Small, valid GGUF header so the real download scanner and hash
+    // verification both run; no fabricated model weights or live service.
+    let mut body = b"GGUF".to_vec();
+    body.extend(3u32.to_le_bytes());
+    body.extend(0u64.to_le_bytes());
+    body.extend(1u64.to_le_bytes());
+    body.extend(20u64.to_le_bytes());
+    body.extend(b"general.architecture");
+    body.extend(8u32.to_le_bytes());
+    body.extend(14u64.to_le_bytes());
+    body.extend(b"nemotron_h_moe");
+    let new = LocalModel {
+        sha256: leak(sha256_hex(&body)),
+        download_mb: 1,
+        ..*live
+    };
+    fs::write(dir.join(old.file), OLD_BODY).unwrap();
+    md::activate(&dir, &old).unwrap();
+    let retired = retire(&[old], &[new]);
+    assert_eq!(retired[0].replaced_by.as_deref(), Some(new.id));
+    record(&cfg, retired);
+    let mut env = Fake::new(&[new]);
+    env.serve(new.file, b"corrupt");
+    env.engine_build = Some(13_559);
+    assert!(run(&cfg, &dirs(&cfg), &env, 500).is_empty());
+    assert!(env.opened().is_empty());
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    assert_eq!(md::installed(&dir).unwrap().id, old.id);
+    assert_eq!(pending(&cfg).len(), 1);
+    env.engine_build = Some(13_560);
+    assert!(!run(&cfg, &dirs(&cfg), &env, 1_000).is_empty());
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    assert_eq!(md::installed(&dir).unwrap().id, old.id);
+    assert!(!dir.join(new.file).exists());
+    assert_eq!(pending(&cfg).len(), 1);
+    env.serve(new.file, &body);
+    assert!(!run(&cfg, &dirs(&cfg), &env, 2_000).is_empty());
+    assert!(!dir.join(old.file).exists());
+    assert_eq!(fs::read(dir.join(new.file)).unwrap(), body);
+    assert_eq!(md::installed(&dir).unwrap().id, new.id);
+    assert!(pending(&cfg).is_empty());
     let _ = fs::remove_dir_all(&cfg);
 }
 
@@ -586,4 +654,56 @@ fn multi_hop_chain_written_unflattened_and_dropped_successor_do_not_strand() {
     assert!(!dir2.join("old.bin").exists());
     assert_eq!(pending(&cfg2), Vec::new());
     let _ = fs::remove_dir_all(&cfg2);
+}
+
+#[test]
+fn cascade_replacement_keeps_qwen_until_download_is_verified() {
+    let cfg = tmp("cascade-upgrade");
+    let dir = cfg.join("models");
+    fs::create_dir_all(&dir).unwrap();
+    let mut old = row(
+        "qwen3-coder-30b-a3b-q4_k_m",
+        "Qwen",
+        "old.bin",
+        "Q4_K_M",
+        OLD_BODY,
+    );
+    old.repo = "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF";
+    let live =
+        crate::local_setup::model_by_id("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m").unwrap();
+    let mut body = b"GGUF".to_vec();
+    body.extend(3u32.to_le_bytes());
+    body.extend(0u64.to_le_bytes());
+    body.extend(1u64.to_le_bytes());
+    body.extend(20u64.to_le_bytes());
+    body.extend(b"general.architecture");
+    body.extend(8u32.to_le_bytes());
+    body.extend(14u64.to_le_bytes());
+    body.extend(b"nemotron_h_moe");
+    let new = LocalModel {
+        sha256: leak(sha256_hex(&body)),
+        download_mb: 1,
+        ..*live
+    };
+    fs::write(dir.join(old.file), OLD_BODY).unwrap();
+    md::activate(&dir, &old).unwrap();
+    let retired = retire(&[old], &[new]);
+    assert_eq!(retired[0].replaced_by.as_deref(), Some(new.id));
+    record(&cfg, retired);
+    let mut env = Fake::new(&[new]);
+    env.serve(new.file, b"wrong model bytes");
+    env.engine_build = Some(13_559);
+    run(&cfg, &dirs(&cfg), &env, 500);
+    assert!(env.opened().is_empty());
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    env.engine_build = Some(13_560);
+    run(&cfg, &dirs(&cfg), &env, 1_000);
+    assert_eq!(fs::read(dir.join(old.file)).unwrap(), OLD_BODY);
+    assert!(!pending(&cfg).is_empty());
+    env.serve(new.file, &body);
+    run(&cfg, &dirs(&cfg), &env, 2_000);
+    assert_eq!(fs::read(dir.join(new.file)).unwrap(), body);
+    assert!(!dir.join(old.file).exists());
+    assert!(pending(&cfg).is_empty());
+    let _ = fs::remove_dir_all(&cfg);
 }

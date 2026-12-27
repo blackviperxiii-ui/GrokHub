@@ -242,7 +242,7 @@ pub fn load_or_fetch_tailscale_cert(config_dir: &Path, dns_name: &str) -> Option
     let tmp_key = dir.join(format!(".tmp-tailscale-key-{pid}-{seq}.pem"));
     precreate_private(&tmp_cert);
     precreate_private(&tmp_key);
-    let mut cmd = nyx_core::proc_util::command("tailscale");
+    let mut cmd = nyx_core::proc_util::command(nyx_core::fleet_remote::tailscale_cli_or_name());
     cmd.args(["cert", "--cert-file"])
         .arg(&tmp_cert)
         .arg("--key-file")

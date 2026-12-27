@@ -598,4 +598,84 @@ mod tests {
         assert_eq!(day(1_795_651_200_000), "2026-11-26");
         assert_eq!(day(1_795_651_199_999), "2026-11-25");
     }
+
+    #[test]
+    fn synced_chat_loads_in_session_and_matches_session_search() {
+        let dir = crate::harness::test_dir("session-search-synced");
+        let _config = crate::perm::ConfigGuard::set(&dir);
+        let store = nyx_core::amr::AmrStore::at(dir.join("amr"));
+        store.init().unwrap();
+        let delta = nyx_core::hub_sync::AmrDelta {
+            version: nyx_core::hub_sync::AMR_DELTA_VERSION,
+            source_device_id: "peer-a".into(),
+            since_cursor: 0,
+            next_cursor: 1,
+            chats: vec![nyx_core::hub_sync::ChatSyncRecord {
+                id: "shell-synced-1".into(),
+                header: Some(nyx_core::hub_sync::ChatSyncHeader {
+                    id: "shell-synced-1".into(),
+                    title: "Synced harbor note".into(),
+                    created: 1_795_000_000_000,
+                    model: "grok-4.7".into(),
+                    renamed: false,
+                    title_updated_ms: 0,
+                    forked_from: String::new(),
+                }),
+                messages: vec![
+                    nyx_core::hub_sync::ChatSyncMessage {
+                        id: "m1".into(),
+                        ts_ms: 1_795_000_000_100,
+                        turn_id: "t1".into(),
+                        seq: 0,
+                        payload: json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "check the lantern beacon at pier nine"}],
+                        }),
+                    },
+                    nyx_core::hub_sync::ChatSyncMessage {
+                        id: "m2".into(),
+                        ts_ms: 1_795_000_000_100,
+                        turn_id: "t1".into(),
+                        seq: 1,
+                        payload: json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "input_text", "text": "The lantern beacon is lit."}],
+                        }),
+                    },
+                    nyx_core::hub_sync::ChatSyncMessage {
+                        id: "m3".into(),
+                        ts_ms: 1_795_000_000_100,
+                        turn_id: "t1".into(),
+                        seq: 2,
+                        payload: json!({
+                            "type": "usage",
+                            "input_tokens": 4,
+                            "output_tokens": 6,
+                            "reasoning_tokens": 0,
+                            "cost_in_usd_ticks": 0,
+                            "cached_tokens": 0,
+                            "meter": "",
+                            "at": 1_795_000_000_100u64,
+                        }),
+                    },
+                ],
+                updated_ms: 1_795_000_000_100,
+                deleted: false,
+                deleted_at_ms: 0,
+            }],
+            ..nyx_core::hub_sync::AmrDelta::default()
+        };
+        let report =
+            nyx_core::mesh_sync::apply_page(&store, &dir, &delta, 1_795_000_000_200).unwrap();
+        assert_eq!(report.chats_applied, 1);
+
+        let info = crate::session::load_session("shell-synced-1").unwrap();
+        assert_eq!(info.title, "Synced harbor note");
+        let pairs = crate::session::message_pairs(&info);
+        assert_eq!(pairs.len(), 2);
+        let found = search(&dir, "lantern beacon", 1, None).unwrap();
+        assert!(found.starts_with("2 hits"), "{found}");
+    }
 }

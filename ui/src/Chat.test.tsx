@@ -476,6 +476,30 @@ describe("Chat", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
+  it("a focus prefill puts the cursor after its text, ready to type on", async () => {
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    expect(box).not.toHaveFocus();
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Ask my agent Writer: ", n: 1, focus: true }} />);
+    expect(box).toHaveFocus();
+    await userEvent.keyboard("draft the launch post");
+    expect(box).toHaveValue("Ask my agent Writer: draft the launch post");
+    expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("a second focus prefill moves the cursor back to the end", async () => {
+    const opening = "Ask my agent Writer: ";
+    const { rerender } = render(<Chat onOpenSettings={() => {}} prefill={{ text: opening, n: 1, focus: true }} />);
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    await userEvent.type(box, "the launch post");
+    box.setSelectionRange(0, 0);
+    box.blur();
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: opening, n: 2, focus: true }} />);
+    expect(box).toHaveValue("Ask my agent Writer: the launch post");
+    expect(box).toHaveFocus();
+    expect(box.selectionStart).toBe(box.value.length);
+  });
+
   it("omits the duplicate Hangout TALK/TYPE header while keeping voice controls and the draft", async () => {
     render(<Chat onOpenSettings={() => {}} />);
     const box = screen.getByRole("textbox", { name: "Message" });
@@ -2467,7 +2491,7 @@ describe("Chat", () => {
   });
 
   describe("model badge on the page", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     /** What the page shows: replies and badges, in document order. */
@@ -2495,13 +2519,13 @@ describe("Chat", () => {
     const FIVE = [QWEN, QWEN, GROK, GROK, QWEN];
     const FIVE_ON_PAGE = [
       "reply:Reply 1.",
-      "badge:Qwen3-Coder 30B-A3B",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 2.",
       "reply:Reply 3.",
       "badge:Grok 4.7",
       "reply:Reply 4.",
       "reply:Reply 5.",
-      "badge:Qwen3-Coder 30B-A3B",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
     ];
 
     it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
@@ -2527,17 +2551,46 @@ describe("Chat", () => {
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
-      expect(onPage()).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B", "reply:Reply 2."]);
+      expect(onPage()).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B", "reply:Reply 2."]);
       await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
       await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
-      expect(onPage()).toEqual(["reply:Reply 3.", "badge:Qwen3-Coder 30B-A3B"]);
+      expect(onPage()).toEqual(["reply:Reply 3.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
   });
 });
 
 describe("applyEvent", () => {
+  it("shows one rate-limit line, then the recovered line, and drops a retry that stops", () => {
+    let retrying = { kind: "retry" as const, attempt: 1, state: "retrying" as const };
+    let again = { kind: "retry" as const, attempt: 2, state: "retrying" as const };
+    const recovered = { kind: "retry" as const, attempt: 2, state: "recovered" as const };
+    let items: Item[] = [{ kind: "user", text: "go" }];
+    items = applyEvent(items, retrying);
+    items = applyEvent(items, again);
+    expect(items.filter((item) => item.kind === "retry")).toEqual([
+      { kind: "retry", state: "retrying", text: "Rate limited, retrying" },
+    ]);
+    items = applyEvent(items, recovered);
+    expect(items.filter((item) => item.kind === "retry")).toEqual([
+      { kind: "retry", state: "recovered", text: "Retried after rate limit" },
+    ]);
+    items = applyEvent(items, { kind: "text", text: "All done." });
+    expect(items.some((item) => item.kind === "assistant" && item.text === "All done.")).toBe(true);
+    let stopped: Item[] = [{ kind: "user", text: "go" }];
+    stopped = applyEvent(stopped, retrying);
+    stopped = applyEvent(stopped, { kind: "retry", attempt: 1, state: "cleared" });
+    expect(stopped.filter((item) => item.kind === "retry")).toEqual([]);
+    const helper = applyEvent([{ kind: "user", text: "go" }], {
+      kind: "retry",
+      helper: "s1",
+      attempt: 1,
+      state: "retrying",
+    });
+    expect(helper.filter((item) => item.kind === "retry")).toEqual([]);
+  });
+
   it("a reply emitted twice in one turn is one bubble, and two turns stay two", () => {
     let once: Item[] = [{ kind: "user", text: "hey" }];
     once = applyEvent(once, { kind: "text", text: "Hey there." });
@@ -2633,7 +2686,7 @@ describe("applyEvent", () => {
   });
 
   describe("model badge: the first reply, then only a change of model", () => {
-    const QWEN = { model: "qwen3-coder-30b-a3b-q4_k_m", text: "Qwen3-Coder 30B-A3B" };
+    const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
     const reply = (items: Item[], n: number, who: { model: string; text: string }): Item[] => {
@@ -2660,7 +2713,7 @@ describe("applyEvent", () => {
       for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
         "reply:Reply 3.",
       ]);
@@ -2673,13 +2726,13 @@ describe("applyEvent", () => {
       });
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
         "reply:Reply 3.",
         "badge:Grok 4.7",
         "reply:Reply 4.",
         "reply:Reply 5.",
-        "badge:Qwen3-Coder 30B-A3B",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
@@ -2699,7 +2752,7 @@ describe("applyEvent", () => {
       for (const n of [1, 2]) before = reply(before, n, QWEN);
       const fresh = reply([], 1, QWEN);
       expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
-      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:Qwen3-Coder 30B-A3B"]);
+      expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
 
     it("a hidden repeat takes its under-bar marker and warning with it", () => {
@@ -3731,6 +3784,24 @@ describe("Chat steering", () => {
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
     expect(api.sendChat.mock.calls[1][1]).toBe("then deploy");
     expect(api.noteTaskHandoff).toHaveBeenCalledWith(id, "then deploy");
+    await act(async () => ends[1]("end_turn"));
+  });
+
+  it("Queue holds a message started by a focus prefill, as it does a typed one", async () => {
+    const ends = turns();
+    api.loadBusyMode.mockResolvedValue("steer");
+    const { rerender } = render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "initial task{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeVisible());
+    await userEvent.click(screen.getByRole("button", { name: "Queue" }));
+    rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "Ask my agent Writer: ", n: 1, focus: true }} />);
+    await userEvent.keyboard("draft the post{Enter}");
+    expect(screen.getByRole("list", { name: "Queued tasks" })).toHaveTextContent("Ask my agent Writer: draft the post");
+    expect(api.steerChat).not.toHaveBeenCalled();
+    await act(async () => ends[0]("end_turn"));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1][1]).toBe("Ask my agent Writer: draft the post");
     await act(async () => ends[1]("end_turn"));
   });
 

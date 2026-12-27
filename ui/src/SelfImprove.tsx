@@ -59,7 +59,11 @@ export function SelfImprove() {
           setAttempt((n) => n + 1);
         }}
       />
-    ) : null;
+    ) : (
+      <p className="note settings-loading" role="status">
+        Loading self-improvement…
+      </p>
+    );
   }
 
   async function quiet(on: boolean) {
@@ -134,6 +138,9 @@ export function SelfImprove() {
                 aria-hidden="true"
                 style={{ "--bar-w": `${Math.round((b.runs / most) * 160)}px` } as CSSProperties}
               />
+              <span className="note">
+                {b.runs} {b.runs === 1 ? "run" : "runs"}
+              </span>
             </li>
           ))}
         </ul>

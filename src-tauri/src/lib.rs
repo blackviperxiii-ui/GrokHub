@@ -38,7 +38,6 @@ pub mod chips;
 pub mod claude_chat;
 mod code_agent;
 mod code_keep;
-mod code_rollback;
 mod code_sessions;
 mod commands;
 mod model_lifecycle;
@@ -167,6 +166,7 @@ pub mod permissions;
 pub mod personality;
 pub mod playbooks;
 pub mod plugins;
+pub mod print_lab;
 pub mod privacy;
 pub mod proactive;
 pub mod project_hooks;
@@ -176,6 +176,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
@@ -3872,30 +3873,33 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             Ok(Value::Null)
         }
         "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
-        "load_held_followups" => out(commands::held_followups::load_held_followups(
+        "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
-        )),
-        "save_held_followups" => out(commands::held_followups::save_held_followups(
+        ))?),
+        "save_held_followups" => out(block_on(commands::held_followups::save_held_followups(
             state,
             drive(args)?,
             arg(args, "lines")?,
-        )),
-        "load_busy_mode" => out(commands::chat_handoff::load_busy_mode(state, drive(args)?)),
-        "save_busy_mode" => out(commands::chat_handoff::save_busy_mode(
+        ))?),
+        "load_busy_mode" => out(block_on(commands::chat_handoff::load_busy_mode(
+            state,
+            drive(args)?,
+        ))?),
+        "save_busy_mode" => out(block_on(commands::chat_handoff::save_busy_mode(
             state,
             drive(args)?,
             arg(args, "mode")?,
-        )),
-        "note_task_handoff" => out(commands::chat_handoff::note_task_handoff(
+        ))?),
+        "note_task_handoff" => out(block_on(commands::chat_handoff::note_task_handoff(
             state,
             drive(args)?,
             arg(args, "text")?,
-        )),
-        "load_task_handoff" => out(commands::chat_handoff::load_task_handoff(
+        ))?),
+        "load_task_handoff" => out(block_on(commands::chat_handoff::load_task_handoff(
             state,
             drive(args)?,
-        )),
+        ))?),
         "close_chat" => {
             close_chat(state, own(args)?);
             Ok(Value::Null)
@@ -4015,12 +4019,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             arg(args, "id")?,
             arg(args, "paused")?,
         )?),
-        "pin_memory_row" => out(commands::memory::pin_memory_row(
+        "pin_memory_row" => out(block_on(commands::memory::pin_memory_row(
             state,
             arg(args, "id")?,
             arg(args, "pinned")?,
-        )?),
-        "rollback_soul_memory" => out(commands::memory::rollback_soul_memory()?),
+        ))?),
+        "rollback_soul_memory" => out(block_on(commands::memory::rollback_soul_memory())?),
         "add_personal_fact" => out(commands::memory::add_personal_fact(
             state,
             arg(args, "text")?,
@@ -4063,6 +4067,10 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
         "get_pulse" => out(block_on(commands::pulse::get_pulse(
             state,
             arg(args, "day")?,
+        ))?),
+        "pulse_set_variety" => out(block_on(commands::pulse::pulse_set_variety(
+            state,
+            arg(args, "more")?,
         ))?),
         "pulse_act" => {
             let act: pulse::Act = arg(args, "act")?;
@@ -4440,6 +4448,22 @@ fn peer_turn(
     }
 }
 
+#[cfg(desktop)]
+fn scheduled_run_alert_body(result: &automations::RunResult) -> String {
+    if result.failed() {
+        match result
+            .failure_reason()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            Some(reason) => reason.to_string(),
+            None => "Scheduled run failed.".to_string(),
+        }
+    } else {
+        result.text.chars().take(160).collect()
+    }
+}
+
 /// Scheduled automations fire from here while the cabin is closed.
 #[cfg(desktop)]
 fn start_scheduler(app: &tauri::App) {
@@ -4453,11 +4477,7 @@ fn start_scheduler(app: &tauri::App) {
         move |fired| {
             let _ = handle.emit(scheduler::RAN_EVENT, fired);
             let failed = fired.result.failed();
-            let body: String = if failed {
-                fired.result.error.clone()
-            } else {
-                fired.result.text.chars().take(160).collect()
-            };
+            let body = scheduled_run_alert_body(&fired.result);
             let web = handle.state::<Arc<remote::WebAccess>>();
             web.notify_alert(&remote::RemoteAlert {
                 id: format!("sched:{}:{}", fired.id, nyx_core::now_ms()),
@@ -5602,24 +5622,17 @@ pub fn run() {
             commands::connectors::save_connector_key,
             commands::connectors::mcp_app_initialize,
             commands::connectors::mcp_app_call_tool,
-            commands::code::code_repo,
-            commands::code::code_diff,
             commands::code::code_turn_mark,
             commands::code::code_range_changes,
             commands::code::code_range_diff,
             commands::code::code_range_undo,
             commands::code::code_range_keep,
-            commands::code::code_builtins,
             commands::code::code_test_plan,
             commands::code::code_test_run,
-            commands::code::code_run_stop,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
             commands::code::code_activity_list,
-            code_rollback::code_revert_list,
-            code_rollback::code_revert_plan,
-            code_rollback::code_revert_run,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
             board_watch_cmd::board_watch_view,
@@ -5627,22 +5640,11 @@ pub fn run() {
             board_watch_cmd::board_watch_mark,
             board_watch_cmd::board_watch_boards,
             commands::code::code_projects,
-            commands::code::code_project_open,
-            commands::code::code_project_pick,
             commands::chat_project::chat_project_get,
             commands::chat_project::chat_project_attach,
             commands::chat_project::chat_project_pick,
             commands::chat_project::chat_project_detach,
-            commands::code::code_project_new,
-            commands::code::code_project_link_remote,
-            commands::code::code_project_set_branch,
-            commands::code::code_project_rules,
-            commands::code::claude_sessions_list,
-            commands::code::claude_session_import,
-            commands::code::claude_session_pick,
             commands::code::code_session_plan,
-            commands::code::code_session_left,
-            commands::code::code_session_resume,
             commands::code::get_code_ship,
             commands::code::save_code_ship,
             commands::code::vstack_sync_status,
@@ -5749,6 +5751,7 @@ pub fn run() {
             workflow_proof::workflow_evidence_image,
             know_me::know_me_wipe,
             commands::pulse::get_pulse,
+            commands::pulse::pulse_set_variety,
             commands::pulse::pulse_act,
             commands::pulse::pulse_review_apply,
             commands::pulse::pulse_pause_automation,
@@ -5780,6 +5783,11 @@ pub fn run() {
             commands::pulse::set_pulse_weather_enabled,
             commands::pulse::set_pulse_weather_units,
             commands::pulse::set_pulse_weather_place,
+            commands::personal_locations::get_personal_locations,
+            commands::personal_locations::search_personal_locations,
+            commands::personal_locations::add_personal_location,
+            commands::personal_locations::set_active_personal_location,
+            commands::personal_locations::remove_personal_location,
             commands::imagine::get_imagine,
             commands::imagine::imagine_generate,
             commands::imagine::imagine_cancel,
@@ -5791,6 +5799,7 @@ pub fn run() {
             commands::imagine::save_chat_media_to_library,
             commands::imagine::remove_creation,
             commands::imagine::list_chat_artifacts,
+            commands::imagine::chat_model_preview,
             commands::imagine::open_chat_artifact,
             commands::imagine::reveal_chat_artifact,
             commands::imagine::imagine_sign_in_start,
@@ -6072,6 +6081,7 @@ pub fn run() {
             commands::privacy::open_files_folder,
             commands::privacy::change_files_folder,
             storage::get_storage,
+            storage::storage_change,
             storage::storage_reset,
             storage::storage_bring_over,
             storage::storage_open,
@@ -6172,6 +6182,18 @@ pub fn run() {
             mods_install::mods_confirm,
             mods_install::mods_cancel,
             mods_install::mods_installed,
+            print_lab::print_lab_fleet,
+            print_lab::print_lab_telemetry,
+            print_lab::print_lab_models,
+            print_lab::print_lab_preview,
+            print_lab::print_lab_filament,
+            print_lab::print_lab_ensure_mesh_worker,
+            print_lab::print_lab_split,
+            print_lab::print_lab_import,
+            print_lab::print_lab_import_artifact,
+            print_lab::print_lab_open_folder,
+            print_lab::print_lab_blender_previews,
+            print_lab::blender_status,
             home_turn_on,
             home_setup,
             home_setup_steps,
@@ -6227,6 +6249,7 @@ fn quit_steps() {
     channels::stop_all();
     wake_word::stop_capture_loop();
     home_matter::stop_bridge();
+    let _ = nyx_agent::outbound_hooks::flush(nyx_agent::outbound_hooks::SHUTDOWN_TIMEOUT);
 }
 
 /// A Windows update ends the process from inside the updater (it starts the
@@ -8295,5 +8318,48 @@ mod lan_listeners_tests {
         assert!(!companions.view().on);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod scheduled_run_alert_body_tests {
+    use super::scheduled_run_alert_body;
+    use crate::automations::RunResult;
+
+    fn result(text: &str, error: &str, stop: &str) -> RunResult {
+        RunResult {
+            text: text.into(),
+            error: error.into(),
+            stop: stop.into(),
+            delivery: nyx_core::Delivery::Lost,
+        }
+    }
+
+    #[test]
+    fn failed_scheduled_run_alert_body_uses_failure_reason() {
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "",
+                "Add an xAI API key in Settings first.",
+                "error"
+            )),
+            "Add an xAI API key in Settings first."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result(
+                "NOT VERIFIED: cargo test still failing after 3 attempts",
+                "",
+                "verification_exhausted:Verification failed after 3 attempts (`cargo test`).",
+            )),
+            "Verification failed after 3 attempts (`cargo test`)."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("", "", "error")),
+            "Scheduled run failed."
+        );
+        assert_eq!(
+            scheduled_run_alert_body(&result("Disk is 91% full.", "", "end_turn")),
+            "Disk is 91% full."
+        );
     }
 }

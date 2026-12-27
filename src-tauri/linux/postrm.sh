@@ -116,6 +116,7 @@ wipe_projects
 wipe_linux_desktop_entries
 wipe_keychain_linux
 UNINSTALL_USERDATA_EOF
+    chmod 0444 "$WIPE" || true
 
     run_wipe() {
       name="$1"

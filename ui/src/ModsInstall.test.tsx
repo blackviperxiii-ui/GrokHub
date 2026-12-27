@@ -249,6 +249,24 @@ describe("the install sheet", () => {
     expect(files.queryByText("Couldn't open browser.")).not.toBeInTheDocument();
   });
 
+  it("says when it can't wait for a browser download, and clears that once Download works", async () => {
+    const user = userEvent.setup();
+    inst.modsWaitForBrowser.mockRejectedValueOnce(new Error("Couldn't reach the source: timed out"));
+    render(<Drawer />);
+    const files = within(await screen.findByRole("region", { name: "Files" }));
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    expect(await files.findByRole("status")).toHaveTextContent(
+      /^Couldn't get ready to pick up this download, so use Download on Nexus Mods again\. Couldn't reach the source: timed out$/,
+    );
+    expect(files.queryByRole("button", { name: "I downloaded it" })).not.toBeInTheDocument();
+    expect(inst.modsFiles).toHaveBeenCalledTimes(1);
+
+    await user.click(files.getByRole("button", { name: "Download on Nexus Mods" }));
+    await waitFor(() => expect(inst.modsFiles).toHaveBeenCalledTimes(2));
+    await screen.findByRole("region", { name: "Files" });
+    expect(screen.queryByText(/Couldn't get ready to pick up/)).not.toBeInTheDocument();
+  });
+
   it("unsubscribes onModsJob even when the component unmounts before subscribe resolves", async () => {
     const unlisten = vi.fn();
     let resolveSub: (fn: () => void) => void = () => {};
@@ -269,6 +287,41 @@ describe("the install sheet", () => {
     await user.click(files.getByRole("button", { name: "Install" }));
     expect(await screen.findByText("Close Stardew Valley first.")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("error lines", () => {
+  const why = new Error("Close Stardew Valley first.");
+
+  it("a failed plan and a failed confirm show the plain message", async () => {
+    const user = userEvent.setup();
+    inst.modsPlanInstall.mockRejectedValueOnce(why);
+    render(<Drawer />);
+    const files = within(await screen.findByRole("region", { name: "Files" }));
+    await user.click(files.getByRole("button", { name: "Install" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. OK$/),
+    );
+
+    inst.modsConfirm.mockRejectedValueOnce(why);
+    await user.click(files.getByRole("button", { name: "Install" }));
+    const sheet = within(await screen.findByRole("dialog"));
+    await user.click(sheet.getByRole("button", { name: "Install" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. OK$/),
+    );
+  });
+
+  it("a failed file list and a failed Installed read show the plain message", async () => {
+    inst.modsFiles.mockRejectedValueOnce(why);
+    const { unmount } = render(<Drawer />);
+    expect((await screen.findByRole("button", { name: "Retry" })).parentElement).toHaveTextContent(
+      /^Close Stardew Valley first\. Retry$/,
+    );
+    unmount();
+    inst.modsInstalled.mockRejectedValueOnce(why);
+    render(<Installed />);
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Close Stardew Valley first\. Retry$/);
   });
 });
 
@@ -460,7 +513,17 @@ describe("the Installed tab", () => {
   it("Uninstall asks first, with what it deletes and puts back", async () => {
     const user = userEvent.setup();
     inst.modsInstalled.mockResolvedValue({
-      ours: [{ key: "nexus:2100", name: "Better Crops", version: "1.0.0", offlineOnly: null }],
+      ours: [
+        {
+          key: "nexus:2100",
+          source: "nexus",
+          sourceLabel: "Nexus Mods",
+          modId: "2100",
+          name: "Better Crops",
+          version: "1.0.0",
+          offlineOnly: null,
+        },
+      ],
       others: [{ name: "Workshop item 5", detail: "1.0 MB, from Steam Workshop", link: null }],
       recovered: null,
     });
@@ -554,5 +617,100 @@ describe("the Installed tab", () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it("opens the mod detail drawer from View, supports Update with pointer-only sheet confirmation, and restores focus on Close and Escape", async () => {
+    const user = userEvent.setup();
+    inst.modsInstalled.mockResolvedValue({
+      ours: [
+        {
+          key: "nexus:2100",
+          source: "nexus",
+          sourceLabel: "Nexus Mods",
+          modId: "2100",
+          name: "Better Crops",
+          version: "1.0.0",
+          offlineOnly: null,
+        },
+        {
+          key: "legacy-only",
+          source: null,
+          sourceLabel: null,
+          modId: null,
+          name: "Legacy Mod",
+          version: "0.9.0",
+          offlineOnly: null,
+        },
+      ],
+      others: [],
+      recovered: null,
+    });
+    inst.modsFiles.mockResolvedValue({
+      files: [
+        {
+          id: "12",
+          name: "Main file 1.1.0",
+          line: "1.1.0 · 920 KB",
+          offer: { kind: "update", was: "1.0.0" },
+          waiting: false,
+        },
+      ],
+      blocked: null,
+      needs: ["SMAPI"],
+      about: "Crops grow even better.",
+      author: "farmer",
+      pageUrl: "https://www.nexusmods.com/stardewvalley/mods/2100",
+      note: null,
+    });
+    inst.modsPlanInstall.mockResolvedValue({
+      token: 15,
+      title: "Update Better Crops 1.1.0?",
+      primary: "Update",
+      into: "Into Stardew Valley",
+      lists: [{ title: "The installed version comes out first", rows: [] }],
+      notes: [],
+    });
+    inst.modsConfirm.mockResolvedValue("Better Crops 1.1.0 is in. Uninstall puts every file back.");
+
+    render(<Installed />);
+    const rows = within(await screen.findByRole("list", { name: "Installed mods" }));
+    const viewButtons = rows.getAllByRole("button", { name: "View" });
+    // Legacy row without source/modId omits View while keeping Uninstall.
+    expect(viewButtons).toHaveLength(1);
+    expect(rows.getAllByRole("button", { name: "Uninstall" })).toHaveLength(2);
+
+    const viewBtn = viewButtons[0];
+    await user.click(viewBtn);
+    const drawer = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    expect(document.activeElement).toBe(drawer.getByRole("heading", { name: "Better Crops", level: 3 }));
+    expect(inst.modsFiles).toHaveBeenCalledWith("stardew", "nexus", "2100", "");
+    expect(await drawer.findByText("by farmer on Nexus Mods")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Open on Nexus Mods" })).toBeInTheDocument();
+    expect(drawer.getByText("1.0.0 installed")).toBeInTheDocument();
+
+    // Escape closes the drawer and restores focus to View.
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("complementary", { name: "Better Crops details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
+
+    // Reopen, start Update, and verify locked pointer-only confirmation rules stay unchanged.
+    await user.click(viewBtn);
+    const reopened = within(await screen.findByRole("complementary", { name: "Better Crops details" }));
+    await user.click(await reopened.findByRole("button", { name: "Update" }));
+    expect(inst.modsPlanInstall).toHaveBeenCalledWith("stardew", "nexus", "2100", "Better Crops", "12");
+    const sheet = within(await screen.findByRole("dialog", { name: "Update Better Crops 1.1.0?" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Update" }), { detail: 0 });
+    expect(inst.modsConfirm).not.toHaveBeenCalled();
+    expect(sheet.getByRole("status")).toHaveTextContent(
+      "Click or tap this button to confirm. Keys can't approve changes to game files.",
+    );
+    fireEvent.click(sheet.getByRole("button", { name: "Update" }), { detail: 1 });
+    await waitFor(() => expect(inst.modsConfirm).toHaveBeenCalledWith(15));
+    expect(await screen.findByText("Better Crops 1.1.0 is in. Uninstall puts every file back.")).toBeInTheDocument();
+
+    // Close button closes the drawer and restores focus to View even after an update reload.
+    await user.click(reopened.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("complementary", { name: "Better Crops details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
   });
 });

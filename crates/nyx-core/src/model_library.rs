@@ -49,6 +49,9 @@ pub fn good_for(m: &LocalModel) -> String {
     if ls::use_case(m.id) == ls::UseCase::VideoGen {
         return "Makes short videos on this PC.".into();
     }
+    if ls::use_case(m.id) == ls::UseCase::Cad3d {
+        return "Optional CAD planning and visual reasoning assistant. Download its matching vision projector from Other to use images; it does not generate meshes directly. Speed and fit are estimates until benchmarked.".into();
+    }
     match m.kind {
         ModelKind::Drafter => match m.pairs_with.and_then(ls::model_by_id) {
             Some(pair) => format!("Makes {} reply faster.", pair.name),
@@ -514,10 +517,12 @@ mod tests {
         assert_eq!(video.tab(), ModelTab::Image);
         assert_eq!(good_for(video.model), "Makes short videos on this PC.");
         assert!(row_line(video).contains(" · Video gen"));
-        assert!(
-            row_line(by_id(&rows, "muse-glimmer-1.5-30b-q4_k")).contains(" · General chat")
-        );
-        assert!(row_line(by_id(&rows, "qwen3-coder-30b-a3b-q4_k_m")).contains(" · Coding"));
+        assert!(row_line(by_id(&rows, "muse-glimmer-1.5-30b-q4_k")).contains(" · General chat"));
+        assert!(row_line(by_id(
+            &rows,
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"
+        ))
+        .contains(" · Coding"));
         assert!(empty_tab_line(ModelTab::Image).starts_with("No image models yet"));
     }
 

@@ -213,30 +213,30 @@ fn cost_is_the_providers_figure_or_a_safe_estimate() {
 
 #[test]
 fn the_budget_stops_the_run_and_the_report_says_so() {
-    // Each response costs $0.01 and holds its input's price (well under
-    // $0.01) before it goes out, so a $0.03 cap allows exactly three
-    // answers. The careful ask's independent check is free here but still
-    // holds its input's price, so the third answer's check can't be covered
+    // Each synthetic response costs $0.10, comfortably above the changing
+    // system prompt and tool-schema input reservation. A $0.30 cap still
+    // allows exactly three answers. The careful ask's independent check is
+    // free here but still holds its input's price, so the third check can't be covered
     // and that try stops at the budget; a fourth answer is never sent.
     let client: Arc<dyn ModelClient + Send + Sync> = Arc::new(Fixed {
         answers: vec![("exactly the word READY", "READY")],
-        cost: 100_000_000,
+        cost: 1_000_000_000,
     });
     let opts = LiveOpts {
         k: 5,
         only: Some("exact-word".into()),
         ..LiveOpts::new("grok-4.3")
     };
-    let report = run_live(client, &opts, parse_budget("0.03").unwrap());
+    let report = run_live(client, &opts, parse_budget("0.30").unwrap());
     assert!(report.stopped_by_budget);
-    assert_eq!(report.spent_ticks, 300_000_000);
+    assert_eq!(report.spent_ticks, 3_000_000_000);
     assert_eq!(report.attempts.len(), 3);
     let passed = report.attempts.iter().filter(|a| a.pass).count();
     assert_eq!(passed, 2);
     assert!(report.attempts.iter().all(|a| a.task == "exact-word"));
     let md = render_live(&report);
     assert!(
-        md.contains("spent $0.0300 of $0.0300  ·  stopped at the budget"),
+        md.contains("spent $0.3000 of $0.3000  ·  stopped at the budget"),
         "{md}"
     );
     assert!(md.contains("| cached share | 60.0% |"), "{md}");

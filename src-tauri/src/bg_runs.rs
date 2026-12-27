@@ -198,6 +198,114 @@ pub fn any_live() -> bool {
     live_count() > 0
 }
 
+/// Snapshot of a background job's lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgJobPhase {
+    Running,
+    Done(String),
+    Failed(String),
+    Stopped,
+}
+
+/// Handle returned by [`start_job`] for cooperative cancellation and status queries.
+#[derive(Clone)]
+pub struct BgJobHandle {
+    id: u64,
+    title: String,
+    cancel: CancelToken,
+}
+
+impl BgJobHandle {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn cancel(&self) {
+        let _ = cancel_run(self.id);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
+
+/// Start a cancellable non-chat background job (such as slicing or mesh repair)
+/// tracked under the same [`BG_TASK_MAX`] limit and `/bg` status/stop commands.
+pub fn start_job<F>(title: &str, work: F) -> Result<BgJobHandle, String>
+where
+    F: FnOnce(CancelToken) -> Result<String, String> + Send + 'static,
+{
+    let title = bg_task_title(title);
+    if title.is_empty() {
+        return Err("Nothing to run".into());
+    }
+    let cancel = CancelToken::new();
+    let id = {
+        let mut all = runs();
+        let live = all
+            .iter()
+            .filter(|r| matches!(r.phase, Phase::Running))
+            .count();
+        if live + crate::run_resume::live_count() >= BG_TASK_MAX {
+            return Err(format!(
+                "{BG_TASK_MAX} background tasks are already running. Stop one first."
+            ));
+        }
+        let id = all.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        all.push(Run {
+            id,
+            title: title.clone(),
+            cancel: cancel.clone(),
+            stop_asked: false,
+            phase: Phase::Running,
+        });
+        id
+    };
+    let worker_cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let end = match work(worker_cancel.clone()) {
+            Ok(_) if worker_cancel.is_cancelled() => (BgEnd::Stopped, String::new()),
+            Ok(summary) => (BgEnd::Done, summary),
+            Err(_) if worker_cancel.is_cancelled() => (BgEnd::Stopped, String::new()),
+            Err(err) => (BgEnd::Failed(err), String::new()),
+        };
+        finish(id, end.0, &end.1);
+    });
+    Ok(BgJobHandle { id, title, cancel })
+}
+
+/// Cancel one running background job by ID. Returns `true` if a live job matched.
+pub fn cancel_run(id: u64) -> bool {
+    let mut all = runs();
+    if let Some(run) = all
+        .iter_mut()
+        .find(|r| r.id == id && matches!(r.phase, Phase::Running))
+    {
+        run.stop_asked = true;
+        run.cancel.cancel();
+        return true;
+    }
+    false
+}
+
+/// Read the current phase of background job `id`, if still listed.
+pub fn job_phase(id: u64) -> Option<BgJobPhase> {
+    runs().iter().find(|r| r.id == id).map(|r| match &r.phase {
+        Phase::Running => BgJobPhase::Running,
+        Phase::Ended(BgEnd::Done, body) => BgJobPhase::Done(body.clone()),
+        Phase::Ended(BgEnd::Failed(err), body) => BgJobPhase::Failed(if body.is_empty() {
+            err.clone()
+        } else {
+            body.clone()
+        }),
+        Phase::Ended(BgEnd::Stopped, _) => BgJobPhase::Stopped,
+    })
+}
+
 #[cfg(test)]
 pub fn clear_for_test() {
     runs().clear();
@@ -444,6 +552,80 @@ mod tests {
         );
         assert_eq!(stop_text(), "Stopped 3 background tasks");
         assert!(tokens.iter().all(CancelToken::is_cancelled));
+        clear_for_test();
+    }
+
+    #[test]
+    fn start_job_cancels_running_subprocess_via_cancel_run() {
+        use nyx_core::proc_util::{capture_cancellable, command, CaptureOutcome};
+        use std::time::{Duration, Instant};
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_for_test();
+
+        let handle = start_job("slice sample", |cancel| {
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = command("cmd");
+                c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = command("sleep");
+                c.arg("30");
+                c
+            };
+            match capture_cancellable(&mut cmd, Duration::from_secs(30), 4096, || {
+                cancel.is_cancelled()
+            }) {
+                CaptureOutcome::Cancelled => Err("cancelled".into()),
+                CaptureOutcome::Completed(_) => Ok("done".into()),
+                CaptureOutcome::TimedOut => Err("timeout".into()),
+                CaptureOutcome::SpawnFailed(e) => Err(e),
+            }
+        })
+        .expect("job started");
+
+        assert_eq!(live_count(), 1);
+        assert!(status().contains("Running · slice sample"), "{}", status());
+        let start = Instant::now();
+        assert!(cancel_run(handle.id()));
+        for _ in 0..100 {
+            if !any_live() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(live_count(), 0);
+        assert_eq!(job_phase(handle.id()), Some(BgJobPhase::Stopped));
+        clear_for_test();
+    }
+
+    #[test]
+    fn start_job_is_cancelled_by_stop_all() {
+        use std::time::Duration;
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_for_test();
+
+        let handle = start_job("repair mesh", |cancel| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err("stopped".into())
+        })
+        .expect("job started");
+
+        assert_eq!(stop_text(), "Stopped 1 background task");
+        for _ in 0..100 {
+            if !any_live() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(job_phase(handle.id()), Some(BgJobPhase::Stopped));
         clear_for_test();
     }
 }

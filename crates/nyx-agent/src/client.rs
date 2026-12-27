@@ -1270,6 +1270,7 @@ impl XaiClient {
         let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: Duration::from_secs(20),
             read: Some(socket_read_timeout(idle)),
+            redirects: 0,
             ..Default::default()
         });
         Self {
@@ -1450,10 +1451,14 @@ impl XaiClient {
             );
         }
         match response {
-            Ok(resp) if resp.status() < 400 => {
+            Ok(resp) if (200..300).contains(&resp.status()) => {
                 nyx_core::connectivity::note_global_transport_success(nyx_core::now_ms());
                 Ok(resp)
             }
+            Ok(resp) if (300..400).contains(&resp.status()) => Err(ClientError::Protocol(format!(
+                "HTTP {}: xAI redirects are not allowed",
+                resp.status()
+            ))),
             Ok(resp) => {
                 let status = resp.status();
                 nyx_core::connectivity::note_global_transport_hint(
@@ -1661,7 +1666,7 @@ impl XaiClient {
             .name("compact-read".into())
             .spawn(move || {
                 let reply = nyx_core::http::with_stop(&stop, || match call.send_json(body) {
-                    Ok(resp) if resp.status() < 400 => {
+                    Ok(resp) if (200..300).contains(&resp.status()) => {
                         let mut text = String::new();
                         CompactReply::Body(
                             resp.into_reader()
@@ -2732,6 +2737,51 @@ mod tests {
             crate::circuit_breaker::global().record_failure_at(&key, long_ago);
         }
         (client, key, hits)
+    }
+
+    #[test]
+    fn xai_rejects_307_without_following_location() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/unchecked", destination.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let request = crate::route::local_sidecar::fake_server::read_http_request(&mut stream);
+            assert!(request.is_ok());
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let client = XaiClient::new("test-bearer", AuthKind::ApiKey, Duration::from_secs(1))
+            .with_loopback_url(&url)
+            .unwrap();
+        let err = client
+            .post_guarded(
+                &url,
+                "redirect-test",
+                "application/json",
+                Some(Duration::from_secs(3)),
+                serde_json::json!({"input": "fixture"}),
+            )
+            .err()
+            .expect("307 must be rejected");
+        assert_eq!(
+            err,
+            ClientError::Protocol("HTTP 307: xAI redirects are not allowed".into())
+        );
+        server.join().unwrap();
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

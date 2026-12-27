@@ -25,6 +25,7 @@ import {
   useInstall,
   useOpenUrl,
 } from "./ModsInstall";
+import { errorText } from "./errorText";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead } from "./ui";
 import "./features/mods/Mods.css";
@@ -144,7 +145,7 @@ function ForYou({
   onNotForMe,
 }: {
   cards: ModSuggestion[];
-  onView: (s: ModSuggestion) => void;
+  onView: (s: ModSuggestion, opener: HTMLElement) => void;
   onNotForMe: (s: ModSuggestion) => void;
 }) {
   if (cards.length === 0) return null;
@@ -161,7 +162,7 @@ function ForYou({
             <h3>{s.mod.name}</h3>
             <p className="card-status">{s.why}</p>
             <div className="mods-row-actions">
-              <button type="button" onClick={() => onView(s)}>
+              <button type="button" onClick={(e) => onView(s, e.currentTarget)}>
                 View
               </button>
               <button type="button" onClick={() => onNotForMe(s)}>
@@ -186,9 +187,11 @@ export function Mods() {
   const [query, setQuery] = useState("");
   const [asked, setAsked] = useState("");
   const [pageNo, setPageNo] = useState(0);
-  const [got, setGot] = useState<{ key: string; page: ModPage } | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [got, setGot] = useState<{ key: string; page: ModPage; rejected: boolean } | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [railError, setRailError] = useState<string | null>(null);
+  const [refreshingRail, setRefreshingRail] = useState(false);
   const [showCant, setShowCant] = useState(false);
   // The mod whose drawer is open; a For you card opens its own mod even
   // when the list on screen doesn't hold it.
@@ -196,6 +199,10 @@ export function Mods() {
   const install = useInstall();
   const ask = useRef(0);
   const openerRef = useRef<HTMLElement | null>(null);
+  // One at a time: a dismissed card leaves at once, so the second half of a
+  // double click would land on the card that takes its place.
+  const dismissing = useRef(false);
+  const hiding = useRef(false);
 
   function openMod(m: ModRow, opener: HTMLElement) {
     openerRef.current = opener;
@@ -211,8 +218,8 @@ export function Mods() {
     }
   }
 
-  function loadRail() {
-    modsGames().then(
+  function loadRail(refresh = false) {
+    return modsGames(refresh ? true : undefined).then(
       (v) => {
         setView(
           v && Array.isArray(v.games)
@@ -221,11 +228,22 @@ export function Mods() {
         );
         setRailError(null);
       },
-      (err) => setRailError(String(err)),
+      (err) => setRailError(errorText(err)),
     );
   }
   function loadForYou() {
     modsForYou().then((list) => setForYou(Array.isArray(list) ? list : []), () => setForYou([]));
+  }
+  async function refreshGames() {
+    if (refreshingRail) return;
+    setRefreshingRail(true);
+    setRailError(null);
+    loadForYou();
+    try {
+      await loadRail(true);
+    } finally {
+      setRefreshingRail(false);
+    }
   }
   const loadAll = useEffectEvent(() => {
     loadRail();
@@ -248,9 +266,13 @@ export function Mods() {
 
   const gameId = game?.id;
   const src = source?.id;
-  const key = `${gameId}|${src}|${tab}|${asked}|${pageNo}`;
+  const key = `${gameId}|${src}|${tab}|${asked}|${pageNo}|${retry}`;
   // Until the answer for what is picked now comes, the list shows Looking.
-  const page = got?.key === key ? got.page : null;
+  const answer = got?.key === key ? got : null;
+  const page = answer?.page ?? null;
+  // A source that fails still answers, with a note over what the cache holds.
+  // Offline only looks the same, but asking again can't help there.
+  const failed = answer !== null && (answer.rejected || (answer.page.cached && !view?.offline));
   useEffect(() => {
     if (!gameId || !src || (tab === "installed" && !asked)) return;
     const n = ++ask.current;
@@ -262,12 +284,13 @@ export function Mods() {
     asking.then(
       (p) => {
         if (n !== ask.current) return;
-        setGot({ key, page: p });
+        setGot({ key, page: p, rejected: false });
         // Opening New finds clears its count on the rail.
         if (!asked && tab === "newFinds") reloadRail();
       },
       (err) => {
-        if (n === ask.current) setGot({ key, page: { mods: [], page: pageNo, more: false, note: String(err), cached: false } });
+        if (n !== ask.current) return;
+        setGot({ key, page: { mods: [], page: pageNo, more: false, note: errorText(err), cached: false }, rejected: true });
       },
     );
   }, [gameId, src, tab, asked, pageNo, key]);
@@ -279,26 +302,39 @@ export function Mods() {
     setPageNo(0);
   }
 
-  function viewSuggestion(s: ModSuggestion) {
+  function viewSuggestion(s: ModSuggestion, opener: HTMLElement) {
     setPickedId(s.game);
     setSourceId(s.source);
     setTab(s.tab);
     setQuery("");
     setAsked("");
     setPageNo(0);
-    setOpened(s.mod);
+    openMod(s.mod, opener);
   }
 
   async function notForMe(s: ModSuggestion) {
+    if (dismissing.current) return;
+    dismissing.current = true;
     setForYou((now) => now.filter((x) => x !== s));
-    await modsNotForMe(s.source, s.mod.id).catch((err) => setNote(String(err)));
+    await modsNotForMe(s.source, s.mod.id).then(
+      () => setNote(null),
+      (err) => setNote(errorText(err)),
+    );
+    dismissing.current = false;
     loadForYou();
   }
 
   async function hideSuggestions(g: ModGame) {
-    await modsHideGame(g.id, !g.suggestionsHidden).catch((err) => setNote(String(err)));
-    loadRail();
+    if (hiding.current) return;
+    hiding.current = true;
+    await modsHideGame(g.id, !g.suggestionsHidden).then(
+      () => setNote(null),
+      (err) => setNote(errorText(err)),
+    );
     loadForYou();
+    // The button flips what the rail says, so it waits for the new rail.
+    await loadRail();
+    hiding.current = false;
   }
 
   const subtitle = [SUBTITLE, view?.status].filter(Boolean).join(" ");
@@ -318,21 +354,40 @@ export function Mods() {
           <button
             type="button"
             className="quiet"
-            onClick={() => {
-              setRailError(null);
-              loadRail();
-              loadForYou();
-            }}
+            disabled={refreshingRail}
+            onClick={() => void refreshGames()}
           >
             Retry
           </button>
         </p>
       )}
       {view === null && !railError && <p className="empty">Loading your games…</p>}
-      {view && view.games.length === 0 && view.cant.length === 0 && <p className="empty">{NO_GAMES}</p>}
+      {view && view.games.length === 0 && view.cant.length === 0 && (
+        <div className="mods-empty">
+          <p className="empty">{NO_GAMES}</p>
+          <button
+            type="button"
+            className="quiet"
+            disabled={refreshingRail}
+            onClick={() => void refreshGames()}
+          >
+            {refreshingRail ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      )}
       {view && (view.games.length > 0 || view.cant.length > 0) && (
         <div className="mods-body">
           <nav className="mods-rail" aria-label="Moddable games">
+            <div className="mods-rail-head">
+              <button
+                type="button"
+                className="quiet"
+                disabled={refreshingRail}
+                onClick={() => void refreshGames()}
+              >
+                {refreshingRail ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
             {view.games.length === 0 && <p className="empty">{NO_GAMES}</p>}
             <ul>
               {view.games.map((g) => (
@@ -421,7 +476,7 @@ export function Mods() {
                   />
                 </div>
                 {tab === "installed" && !asked ? (
-                  <InstalledTab game={game} install={install} />
+                  <InstalledTab game={game} install={install} offline={view.offline} />
                 ) : (
                   <div
                     className={opened ? "mods-browse has-drawer" : "mods-browse"}
@@ -432,7 +487,19 @@ export function Mods() {
                   >
                     <div>
                     {page === null && <p className="empty">Looking…</p>}
-                    {page?.note && <p className="note">{page.note}</p>}
+                    {page?.note && (
+                      <p className="note" role="status">
+                        {page.note}
+                        {failed && (
+                          <>
+                            {" "}
+                            <button type="button" className="quiet" onClick={() => setRetry((n) => n + 1)}>
+                              Retry
+                            </button>
+                          </>
+                        )}
+                      </p>
+                    )}
                     {page && page.mods.length === 0 && !page.note && <p className="empty">{NOTHING}</p>}
                     {page && page.mods.length > 0 && (
                       <ul className="mods-list" aria-label="Mods">

@@ -545,6 +545,8 @@ fn ask_guard(
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(GUARD_TIMEOUT),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let reply: Value = agent
@@ -552,7 +554,8 @@ fn ask_guard(
         .header("Authorization", &format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .send_json(body)
-        .map_err(|e| format!("The picture guard didn't answer: {e}"))?
+        .map_err(|e| format!("The picture guard didn't answer: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_json()
         .map_err(|e| format!("The picture guard's answer was unreadable: {e}"))?;
     let text = reply["choices"][0]["message"]["content"]

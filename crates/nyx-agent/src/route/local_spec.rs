@@ -753,13 +753,16 @@ pub fn measure(base_url: &str, token: &str) -> Result<Timing, String> {
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(300)),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let text = agent
         .post(&format!("{base_url}/v1/chat/completions"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(body)
-        .map_err(|e| format!("speed test request failed: {e}"))?
+        .map_err(|e| format!("speed test request failed: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_string()
         .map_err(|e| format!("speed test reply: {e}"))?;
     ld::parse_timings(&text).ok_or_else(|| "the server didn't report its speed".to_string())
@@ -894,13 +897,16 @@ pub fn ask(base_url: &str, token: &str, prompt: &str) -> Result<Option<String>, 
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(300)),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let text = agent
         .post(&format!("{base_url}/v1/chat/completions"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(body)
-        .map_err(|e| format!("refusal check request failed: {e}"))?
+        .map_err(|e| format!("refusal check request failed: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_string()
         .map_err(|e| format!("refusal check reply: {e}"))?;
     Ok(reply_text(&text))

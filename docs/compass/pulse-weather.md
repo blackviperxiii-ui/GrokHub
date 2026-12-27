@@ -28,7 +28,7 @@
 ## Non-obvious
 - No clock yet: wait; do not treat UTC as local 5:00 AM.
 - Warnings and watches bypass quiet hours; advisories stay `held` until quiet ends.
-- Location: saved place, else profile query, else one IP lookup; never a hardcoded city.
+- Location: active Personal location, else saved place, else profile query, else one IP lookup; never a hardcoded city.
 
 ## See also
 - [pulse-auto](pulse-auto.md), [print-alerts](print-alerts.md)

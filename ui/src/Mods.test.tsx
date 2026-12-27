@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModGame, ModGamesView, ModList, ModPage, ModRow, ModSuggestion } from "./api";
 
 const api = vi.hoisted(() => ({
-  modsGames: vi.fn<() => Promise<ModGamesView>>(),
+  modsGames: vi.fn<(refresh?: boolean) => Promise<ModGamesView>>(),
   modsBrowse: vi.fn<(game: string, source: string, list: ModList, page: number) => Promise<ModPage>>(),
   modsSearch: vi.fn<(game: string, source: string, text: string, page: number) => Promise<ModPage>>(),
   modsNewFinds: vi.fn<(game: string, source: string, page: number) => Promise<ModPage>>(),
@@ -157,12 +157,31 @@ describe("Mods", () => {
     expect(drawer.getByRole("button", { name: "Install" })).toBeEnabled();
   });
 
-  it("lists what is installed on the Installed tab without asking a source", async () => {
+  it("lists what is installed on the Installed tab without asking a source and opens its drawer from View", async () => {
     const user = userEvent.setup();
     install.modsInstalled.mockResolvedValue({
-      ours: [{ key: "modrinth:AANobbMI", name: "Sodium", version: "0.6.0", offlineOnly: null }],
+      ours: [
+        {
+          key: "modrinth:AANobbMI",
+          source: "modrinth",
+          sourceLabel: "Modrinth",
+          modId: "AANobbMI",
+          name: "Sodium",
+          version: "0.6.0",
+          offlineOnly: null,
+        },
+      ],
       others: [],
       recovered: null,
+    });
+    install.modsFiles.mockResolvedValue({
+      files: [{ id: "f2", name: "Sodium 0.6.1", line: "0.6.1 · 1.2 MB", offer: { kind: "update", was: "0.6.0" }, waiting: false }],
+      blocked: null,
+      needs: [],
+      about: "Renders faster.",
+      author: "jellysquid3",
+      pageUrl: "https://modrinth.com/mod/sodium",
+      note: null,
     });
     render(<Mods />);
     await screen.findByRole("list", { name: "Mods" });
@@ -172,6 +191,12 @@ describe("Mods", () => {
     expect(rows.getByText("Sodium")).toBeInTheDocument();
     expect(install.modsInstalled).toHaveBeenCalledWith("minecraft");
     expect(api.modsBrowse).not.toHaveBeenCalled();
+    await user.click(rows.getByRole("button", { name: "View" }));
+    const drawer = within(await screen.findByRole("complementary", { name: "Sodium details" }));
+    expect(install.modsFiles).toHaveBeenCalledWith("minecraft", "modrinth", "AANobbMI", "");
+    expect(await drawer.findByText("by jellysquid3 on Modrinth")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Open on Modrinth" })).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: "Update" })).toBeEnabled();
   });
 
   it("searches after typing pauses", async () => {
@@ -191,6 +216,8 @@ describe("Mods", () => {
     await screen.findByRole("list", { name: "Mods" });
     await user.click(screen.getByRole("button", { name: "New finds" }));
     expect(await screen.findByText(/No new finds yet/)).toBeInTheDocument();
+    // Nothing failed, so there is nothing to retry.
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     expect(api.modsNewFinds).toHaveBeenCalledWith("minecraft", "modrinth", 0);
     api.modsBrowse.mockResolvedValue(page([]));
     await user.click(screen.getByRole("button", { name: "Updated" }));
@@ -217,11 +244,141 @@ describe("Mods", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "For you" })).not.toBeInTheDocument());
   });
 
-  it("says when no game here can be modded", async () => {
-    api.modsGames.mockResolvedValue({ games: [], cant: [], status: "", offline: false });
+  it("retries a list, a New finds page and a search that failed, with the same query", async () => {
+    const user = userEvent.setup();
+    const down = new Error("The source answered 503.");
+    api.modsBrowse.mockRejectedValueOnce(down);
+    render(<Mods />);
+    expect(await screen.findByRole("status")).toHaveTextContent(/^The source answered 503\. Retry$/);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Fabric API")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(api.modsBrowse.mock.calls).toEqual([
+      ["minecraft", "modrinth", "popular", 0],
+      ["minecraft", "modrinth", "popular", 0],
+    ]);
+
+    api.modsNewFinds.mockRejectedValueOnce(down).mockResolvedValue(page([mod({ id: "5", name: "Lithium" })]));
+    await user.click(screen.getByRole("button", { name: "New finds" }));
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Lithium")).toBeInTheDocument();
+    expect(api.modsNewFinds.mock.calls).toEqual([
+      ["minecraft", "modrinth", 0],
+      ["minecraft", "modrinth", 0],
+    ]);
+
+    api.modsSearch.mockRejectedValueOnce(down);
+    await user.type(screen.getByRole("searchbox", { name: "Search Minecraft: Java Edition mods" }), "iris");
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Iris Shaders")).toBeInTheDocument();
+    expect(api.modsSearch.mock.calls).toEqual([
+      ["minecraft", "modrinth", "iris", 0],
+      ["minecraft", "modrinth", "iris", 0],
+    ]);
+  });
+
+  it("offers Retry over the cached rows when the source fails, but not while Offline only is on", async () => {
+    const user = userEvent.setup();
+    api.modsBrowse.mockResolvedValueOnce(page([mod()], { note: "Couldn't reach the source: timed out", cached: true }));
+    const { unmount } = render(<Mods />);
+    expect(await screen.findByText("Sodium")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Fabric API")).toBeInTheDocument();
+    expect(screen.queryByText(/Couldn't reach the source/)).not.toBeInTheDocument();
+    unmount();
+
+    api.modsGames.mockResolvedValue({ ...RAIL, offline: true });
+    api.modsBrowse.mockResolvedValue(page([mod()], { note: "Offline only is on, so this is what Nyx Agent saw last.", cached: true }));
+    render(<Mods />);
+    expect(await screen.findByText(/Offline only is on, so this is/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
+  it("returns focus to a For you card's View when its drawer closes", async () => {
+    const user = userEvent.setup();
+    install.modsFiles.mockResolvedValue(DRAWER);
+    api.modsForYou.mockResolvedValue([
+      { game: "stardew", gameName: "Stardew Valley", source: "nexus", tab: "trending", why: "Trending now", mod: mod({ id: "77", name: "SpaceCore" }) },
+    ]);
+    render(<Mods />);
+    const viewBtn = within(await screen.findByRole("region", { name: "For you" })).getByRole("button", { name: "View" });
+    await user.click(viewBtn);
+    const drawer = within(await screen.findByRole("complementary", { name: "SpaceCore details" }));
+    await user.click(drawer.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("complementary", { name: "SpaceCore details" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(viewBtn));
+  });
+
+  it("a double click on Not for me drops one card, and a later success clears the error", async () => {
+    const user = userEvent.setup();
+    const card = (id: string, name: string): ModSuggestion => ({
+      game: "stardew",
+      gameName: "Stardew Valley",
+      source: "nexus",
+      tab: "trending",
+      why: "Trending now",
+      mod: mod({ id, name }),
+    });
+    const a = card("77", "SpaceCore");
+    const b = card("78", "Content Patcher");
+    api.modsForYou.mockResolvedValueOnce([a, b]).mockResolvedValue([b]);
+    let fail: (err: Error) => void = () => {};
+    api.modsNotForMe.mockReturnValueOnce(new Promise<void>((_, reject) => (fail = reject)));
+    render(<Mods />);
+    const row = within(await screen.findByRole("region", { name: "For you" }));
+    await user.click(row.getAllByRole("button", { name: "Not for me" })[0]);
+    // The next card is under the pointer now.
+    await user.click(row.getAllByRole("button", { name: "Not for me" })[0]);
+    expect(api.modsNotForMe.mock.calls).toEqual([["nexus", "77"]]);
+    expect(row.getByText("Content Patcher")).toBeInTheDocument();
+
+    fail(new Error("Couldn't save that."));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Couldn't save that\.$/);
+    await waitFor(() => expect(api.modsForYou).toHaveBeenCalledTimes(2));
+    api.modsForYou.mockResolvedValue([]);
+    await user.click(row.getByRole("button", { name: "Not for me" }));
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(api.modsNotForMe).toHaveBeenLastCalledWith("nexus", "78");
+  });
+
+  it("a double click on Hide suggestions saves once, and a later success clears the error", async () => {
+    const user = userEvent.setup();
+    let fail: (err: Error) => void = () => {};
+    api.modsHideGame.mockReturnValueOnce(new Promise<void>((_, reject) => (fail = reject)));
+    render(<Mods />);
+    const hide = await screen.findByRole("button", { name: "Hide suggestions for this game" });
+    await user.dblClick(hide);
+    expect(api.modsHideGame.mock.calls).toEqual([["minecraft", true]]);
+
+    fail(new Error("Couldn't save that."));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Couldn't save that\.$/);
+    await waitFor(() => expect(api.modsGames).toHaveBeenCalledTimes(2));
+    await user.click(hide);
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(api.modsHideGame).toHaveBeenCalledTimes(2);
+  });
+
+  it("says when no game here can be modded and lets Refresh rescan installed games", async () => {
+    const user = userEvent.setup();
+    api.modsGames
+      .mockResolvedValueOnce({ games: [], cant: [], status: "", offline: false })
+      .mockResolvedValueOnce(RAIL);
     render(<Mods />);
     expect(await screen.findByText(NO_GAMES)).toBeInTheDocument();
     expect(api.modsBrowse).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(api.modsGames).toHaveBeenLastCalledWith(true);
+    expect(await screen.findByRole("navigation", { name: "Moddable games" })).toBeInTheDocument();
+  });
+
+  it("lets Refresh on the games rail rescan installed games on demand", async () => {
+    const user = userEvent.setup();
+    render(<Mods />);
+    const rail = within(await screen.findByRole("navigation", { name: "Moddable games" }));
+    await user.click(rail.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(api.modsGames).toHaveBeenCalledTimes(2));
+    expect(api.modsGames).toHaveBeenLastCalledWith(true);
+    expect(api.modsForYou).toHaveBeenCalledTimes(2);
   });
 
   it("fetches and renders CSP-safe data thumbnails, keeps blanks as placeholders, and falls back on error", async () => {
@@ -275,7 +432,7 @@ describe("Mods", () => {
 
   it("says when the games can't be read, and Retry reads them again", async () => {
     const user = userEvent.setup();
-    api.modsGames.mockRejectedValueOnce("Mods is off on this device.");
+    api.modsGames.mockRejectedValueOnce(new Error("Mods is off on this device."));
     render(<Mods />);
     const line = await screen.findByText(`${RAIL_FAILED} Mods is off on this device.`, { exact: false });
     expect(screen.queryByText("Loading your games…")).not.toBeInTheDocument();

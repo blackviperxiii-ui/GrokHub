@@ -115,11 +115,12 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
+import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import { TodoProgress } from "./Progress";
-import { useMinWidth } from "./useMinWidth";
+import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
 import { Orb, orbFor, orbLabel } from "./Orb";
 import { activityOf, useNyx } from "./nyx";
@@ -171,6 +172,8 @@ import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
+import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
+import { publishRunEvent } from "./features/run-phase/runBus";
 import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
 import {
@@ -197,6 +200,12 @@ import {
   type ToolRow,
 } from "./toolsUsed";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+function escapeMessageId(targetId: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(targetId)
+    : targetId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 
 const MessageActionBar = lazy(() =>
@@ -278,6 +287,8 @@ export type Item =
   | Extract<ChatEvent, { kind: "recap" }>
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
+  /** A rate-limit line on this turn. Never saved as reply text. */
+  | { kind: "retry"; state: "retrying" | "recovered"; text: string }
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
   | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
   | ElicitItem;
@@ -308,6 +319,10 @@ function keepResend(items: Item[], resend: AskResend): Item[] {
   return items;
 }
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
+/** Shown on the turn while a rate-limit wait is still going. */
+export const RATE_RETRYING = "Rate limited, retrying";
+/** Shown on the turn once a rate-limit wait recovered. */
+export const RATE_RETRIED = "Retried after rate limit";
 /** Shown when the user scrolls up during a run (or a long log) so they can re-pin. */
 export const JUMP_TO_LATEST_LABEL = "Jump to latest";
 
@@ -360,6 +375,9 @@ export interface Prefill {
   /** Shorter line shown in chat when `send` is true and `text` carries extra
    * instructions for the model. */
   shown?: string;
+  /** The start of a message the person finishes: the cursor goes after it,
+   * and sending it counts as typed (Queue mode holds it like any other). */
+  focus?: boolean;
 }
 
 const PLACEHOLDER = `Message ${PRODUCT_NAME}`;
@@ -674,6 +692,28 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items, { ...event }];
     case "reasoningWhereConfirm":
       return [...items, { ...event, remember: false }];
+    // One retry line per turn. A helper's retry belongs on its own row.
+    // Several waits update that line; give-up and stop clear a line still retrying.
+    case "retry": {
+      if (event.helper) return items;
+      if (event.state === "cleared") {
+        return items.filter((item) => item.kind !== "retry" || item.state !== "retrying");
+      }
+      const line: Item = {
+        kind: "retry",
+        state: event.state,
+        text: event.state === "recovered" ? RATE_RETRIED : RATE_RETRYING,
+      };
+      let at = -1;
+      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
+        if (items[i].kind === "retry") {
+          at = i;
+          break;
+        }
+      }
+      if (at >= 0) return items.map((item, i) => (i === at ? line : item));
+      return withNotice(items, line);
+    }
     // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
     default:
       return items;
@@ -699,11 +739,13 @@ function withNotice(items: Item[], notice: Item): Item[] {
 /** The turn ended: stop streaming, and retire cards nobody answered. A
  * helper's question still waits, unless Halt stopped everything. */
 function settle(items: Item[], how: Ended = "ended"): Item[] {
-  return items.map((item) => {
-    if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
-    if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
-    return item;
-  });
+  return items
+    .filter((item) => item.kind !== "retry" || item.state !== "retrying")
+    .map((item) => {
+      if (item.kind === "assistant" && item.streaming) return { ...item, streaming: false };
+      if (item.kind === "elicit" && item.answer === null && (how === "halted" || !item.helper)) return { ...item, answer: how };
+      return item;
+    });
 }
 
 /** A helper's question, added once: it can come after the reply ended, and
@@ -1600,6 +1642,12 @@ function LogItem({
           {HALTED_LINE}
         </p>
       );
+    case "retry":
+      return (
+        <p className={item.state === "retrying" ? "retry-line" : "retry-line recovered"} role="status">
+          {item.text}
+        </p>
+      );
     case "tools":
       // Live groups render via ToolsUsedCard in the log map; a saved summary
       // line still lands here when mapped one-to-one.
@@ -1758,7 +1806,7 @@ function estimateVirtualRowHeight(
     const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
     return Math.min(480, Math.max(54, approxLines * 22 + 34));
   }
-  if (item.kind === "halted" || item.kind === "modelLine" || item.kind === "slash") return 48;
+  if (item.kind === "halted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;
   return 112;
 }
 
@@ -1947,6 +1995,7 @@ function ChatInner({
   onOpenSettings,
   onSignIn = onOpenSettings,
   onOpenView,
+  onOpenPrintLab,
   onOpenSection,
   onOpenPalette,
   prefill,
@@ -1971,6 +2020,8 @@ function ChatInner({
   /** `/memory`, `/connectors` and the like open their page, and so does a
    * chip that goes somewhere. `false` back: this app has no such page. */
   onOpenView?: (view: View) => boolean | void;
+  /** Jump Chat's active print into Print Lab → Printers & CFS. */
+  onOpenPrintLab?: () => void;
   /** `/plugins` opens the Marketplace page where plugins are on; the rest open their Settings section. */
   onOpenSection?: (section: "labs" | "localAi") => void;
   /** `/palette` opens the command palette. */
@@ -2024,6 +2075,8 @@ function ChatInner({
   const touched = useRef(false);
 
   const [busy, setBusy] = useState(false);
+  /** Bumps when the chat on screen sends, so a helper turn's phase pill starts clean. */
+  const [runSeq, setRunSeq] = useState(0);
   const project = useChatProject(conversationId, busy, !remote && !embedded);
   const bound = project.project;
   const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;
@@ -2273,6 +2326,7 @@ function ChatInner({
   }, [voice.session]);
   const sideWide = useMinWidth(SIDE_MIN_WIDTH);
   const leftWide = useMinWidth(DOCK_MIN_WIDTH);
+  const activePrints = useActivePrints(!remote && !embedded && active && leftWide && inShell());
 
   useEffect(() => {
     if (active) getSettings().then(setSettings, () => {});
@@ -2870,6 +2924,18 @@ function ChatInner({
     }
   }
 
+  /** `focus` prefills: unlike other window text, the message is the person's. */
+  const openings = useRef(new Set<string>());
+  const [caretToEnd, setCaretToEnd] = useState(0);
+  // After the commit that put the text in the box. A box holding an older
+  // draft scrolls too, or the new line sits out of sight under it.
+  useLayoutEffect(() => {
+    const box = composerRef.current;
+    if (!caretToEnd || !box) return;
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+    box.scrollTop = box.scrollHeight;
+  }, [caretToEnd]);
   // Only a new prefill acts; switching conversations must not re-run it, so the
   // conversation it reads is the latest, not a dependency.
   const applyPrefill = useEffectEvent((next: Prefill) => {
@@ -2923,6 +2989,10 @@ function ChatInner({
     // prompt) isn't the person's: it replaces another such text, but goes
     // under what the person typed, never over it.
     if (!next.text) return;
+    if (next.focus) {
+      openings.current.add(next.text);
+      setCaretToEnd(next.n);
+    }
     const typed = typedPart(draftNow.current, boxUntyped.current) !== "";
     // The same prompt again (a second click) is already in the box.
     if (typed && boxUntyped.current.includes(next.text) && draftNow.current.includes(next.text)) return;
@@ -2983,7 +3053,9 @@ function ChatInner({
       });
     };
 
-    void onChatEvent(({ conversationId: id, event, helper }) => {
+    void onChatEvent((envelope) => {
+      publishRunEvent(envelope);
+      const { conversationId: id, event, helper } = envelope;
       if (dropped) return;
       const sidePrefix = `${openNow.current}${SIDE_MARK}`;
       // A side answer streams into its own card, never the chat.
@@ -3034,6 +3106,7 @@ function ChatInner({
       if (!runningChats.current.has(id)) return;
       if (event.kind === "error") {
         flushPendingText();
+        applyToChat(id, (now) => now.filter((item) => item.kind !== "retry" || item.state !== "retrying"));
         if (onScreen) setError(event.message);
         else {
           const run = parkedRuns.current.get(id) ?? emptyParked<Item>();
@@ -3315,10 +3388,7 @@ function ChatInner({
   const jumpRevealAction = useEffectEvent((targetId: string) => {
     const log = logRef.current;
     if (!log) return;
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
+    const escaped = escapeMessageId(targetId);
     const el = log.querySelector(`[data-msg-id="${escaped}"]`);
     if (el) {
       pendingMsgJumpRef.current = null;
@@ -3352,10 +3422,7 @@ function ChatInner({
     const targetId = pendingMsgJumpRef.current;
     const log = logRef.current;
     if (!targetId || !log) return;
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(targetId)
-        : targetId.replace(/"/g, '\\"');
+    const escaped = escapeMessageId(targetId);
     const el = log.querySelector(`[data-msg-id="${escaped}"]`);
     if (el) {
       pendingMsgJumpRef.current = null;
@@ -3627,6 +3694,7 @@ function ChatInner({
     replyDone.current = onScreen ? false : replyDone.current;
     pageSend.current.add(from);
     noteRunning(from, true);
+    if (from === openNow.current) setRunSeq((n) => n + 1);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
     let stop = "";
@@ -4077,9 +4145,9 @@ function ChatInner({
           // A typed side question: beside the reply when one runs, else just answered.
           if (!text) setItems((now) => [...now, { kind: "slash", command, text: BTW_HINT }]);
           else if (busyRef.current && !remote) void askOnTheSide(text);
-          else void deliver(text, [], false, "chat");
+          else void deliver(text, files, files.length ? "files" : false, "chat");
         } else if (text) {
-          void deliver(text, [], false, effect.mode);
+          void deliver(text, files, files.length ? "files" : false, effect.mode);
         } else {
           nextAs.current = effect.mode;
           setItems((now) => [
@@ -4292,7 +4360,7 @@ function ChatInner({
         setError(remote ? SLASH_WAITS_REMOTE : SLASH_WAITS);
         return;
       }
-      const generated = boxUntyped.current.length > 0;
+      const generated = boxUntyped.current.some((piece) => !openings.current.has(piece));
       const side = /^\/(btw|side)\s+\S/i.test(text);
       setDraft("");
       boxUntyped.current = [];
@@ -4981,6 +5049,7 @@ function ChatInner({
           restarting={shellUpdate.restarting}
         />
       )}
+      {!remote && <RunPhaseBar conversationId={conversationId} runSeq={runSeq} />}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (
         <div className="reply-banner" role="region" aria-label="Replying to message">
@@ -5110,7 +5179,13 @@ function ChatInner({
       <div className="page-shell chat-frame chat-first" data-layout-shell="true">
         {leftWide && left}
         {lane}
-        {sideWide && snapshot}
+        {sideWide && (activePrints.length > 0 ? (
+          <RailProvider className="chat-snapshot">
+            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
+              if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
+            }} />
+          </RailProvider>
+        ) : snapshot)}
       </div>
     );
   }
@@ -5118,10 +5193,11 @@ function ChatInner({
   const cards = side !== undefined && leftWide;
   const railTodos = !remote && todoSummary.total > 0 && leftWide;
   const railNeedsYou = !remote && needsYou.length > 0 && leftWide;
+  const railPrints = activePrints.length > 0;
   return (
     <div className="page-shell chat-frame" data-layout-shell="true">
       {lane}
-      {(nyx || cards || railTodos || railNeedsYou) && (
+      {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
         <RailProvider className="chat-side">
           {!remote && needsYou.length > 0 && (
             <NeedsYouCard
@@ -5148,6 +5224,9 @@ function ChatInner({
               onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
+          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
+            if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
+          }} />}
           {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
         </RailProvider>

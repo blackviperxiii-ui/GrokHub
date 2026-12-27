@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FleetMachine, FleetRow, FleetUsage } from "./api";
@@ -11,6 +11,12 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+
+const blender = vi.hoisted(() => ({
+  fetchBlenderStatus: vi.fn(),
+}));
+
+vi.mock("./features/fleet/blenderTools", () => blender);
 
 import { Fleet, GROK_RESET, machineLine, NO_CLAUDE, NO_GROK, NO_OTHERS, PCT_ONLY, pctValue, resetsIn, ROLLING_NOTE, seenLine, tokens, tokensLine, usedOf } from "./Fleet";
 
@@ -63,6 +69,10 @@ beforeEach(() => {
   api.fleetMachines.mockResolvedValue([DESK, LAPTOP]);
   api.fleetUsage.mockResolvedValue(USAGE);
   api.getFleetRows.mockResolvedValue(ACTIVE_ROWS);
+  blender.fetchBlenderStatus.mockResolvedValue({
+    kind: "missing",
+    note: "Blender is not installed on this computer.",
+  });
 });
 
 describe("Fleet lines", () => {
@@ -138,13 +148,28 @@ describe("Fleet page", () => {
     expect(screen.getByLabelText("Antigravity")).toHaveTextContent("You filled this in 1 min ago.");
   });
 
+  it("shows detected Blender version and bridge status on Fleet", async () => {
+    blender.fetchBlenderStatus.mockResolvedValue({
+      kind: "found",
+      version: "4.2.3",
+      supported: true,
+      bridge: "idle",
+      cleaveInstalled: false,
+    });
+    render(<Fleet />);
+    expect(await screen.findByLabelText("Blender")).toHaveTextContent("Blender 4.2.3. Bridge idle.");
+    expect(screen.getByRole("heading", { name: "Detected tools" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
+  });
+
   it("hides Coding plans cards until the matching tool is detected", async () => {
     api.fleetMachines.mockResolvedValue([DESK]);
     api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
     api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
     const first = render(<Fleet />);
     expect(await screen.findByText(NO_OTHERS)).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Coding plans" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Track another plan" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Coding plans" })).toBeInTheDocument();
     expect(screen.queryByText(NO_CLAUDE)).not.toBeInTheDocument();
     expect(screen.queryByText(NO_GROK)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Claude")).not.toBeInTheDocument();
@@ -240,7 +265,8 @@ describe("Fleet page", () => {
     const first = render(<Fleet />);
     expect(await screen.findByText("Couldn’t load machines.")).toBeInTheDocument();
     expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Coding plans" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Coding plans" })).toBeInTheDocument();
+    expect(screen.getByText("Couldn’t load coding plan usage.")).toBeInTheDocument();
     first.unmount();
 
     api.fleetMachines.mockResolvedValue([DESK]);
@@ -362,5 +388,128 @@ describe("Fleet page", () => {
     const retry = await screen.findByRole("button", { name: "Try again" });
     await userEvent.click(retry);
     expect(await screen.findByText("desk-1")).toBeInTheDocument();
+  });
+
+  it("shows Coding plans Try again when usage load fails and recovers on retry", async () => {
+    api.fleetMachines.mockResolvedValue([DESK]);
+    api.fleetUsage.mockRejectedValueOnce("usage offline").mockResolvedValueOnce(USAGE);
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    render(<Fleet />);
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.getByRole("heading", { name: "Coding plans" })).toBeInTheDocument();
+    expect(screen.getByText("Couldn’t load coding plan usage.")).toBeInTheDocument();
+
+    await userEvent.click(retry);
+    expect(await screen.findByLabelText("Claude")).toBeInTheDocument();
+    expect(screen.queryByText("Couldn’t load coding plan usage.")).not.toBeInTheDocument();
+    expect(api.fleetUsage).toHaveBeenCalledTimes(2);
+  });
+
+  it("guards ManualCard against duplicate saves and disables Save and Cancel while saving", async () => {
+    let resolveSave!: (rows: FleetRow[]) => void;
+    api.setFleetRow.mockReturnValueOnce(new Promise<FleetRow[]>((r) => { resolveSave = r; }));
+    render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
+    const field = within(cursor).getByLabelText("Short window % used");
+    const saveBtn = within(cursor).getByRole("button", { name: "Save" });
+    const cancelBtn = within(cursor).getByRole("button", { name: "Cancel" });
+
+    act(() => {
+      fireEvent.click(saveBtn);
+      fireEvent.click(saveBtn);
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+
+    expect(api.setFleetRow).toHaveBeenCalledTimes(1);
+    expect(await within(cursor).findByRole("button", { name: "Saving…" })).toBeDisabled();
+    expect(cancelBtn).toBeDisabled();
+
+    // Escape must not close while saving.
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(within(cursor).getByLabelText("Short window % used")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave([{ ...ACTIVE_ROWS[0], windowPct: 33, updatedAt: NOW }, ACTIVE_ROWS[1]]);
+      await Promise.resolve();
+    });
+    expect(await within(cursor).findByText("Short window: 33% used")).toBeInTheDocument();
+    expect(within(cursor).getByRole("button", { name: "Update" })).toBeInTheDocument();
+  });
+
+  it("ignores Enter while IME composition is active in ManualCard", async () => {
+    render(<Fleet />);
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Update" }));
+    const field = within(cursor).getByLabelText("Short window % used");
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    expect(api.setFleetRow).not.toHaveBeenCalled();
+    expect(within(cursor).getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it("uses consistent Devices Join another computer copy when no machines are reported", async () => {
+    api.fleetMachines.mockResolvedValue([]);
+    render(<Fleet />);
+    expect(
+      await screen.findByText(
+        "No machines reported yet. On another computer, open Devices → Join another computer, or refresh in a moment.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Share with another computer/)).not.toBeInTheDocument();
+  });
+
+  it("opens Devices from the empty and single-computer Fleet states", async () => {
+    const onOpenDevices = vi.fn();
+    api.fleetMachines.mockResolvedValue([]);
+    const empty = render(<Fleet onOpenDevices={onOpenDevices} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Open Devices" }));
+    expect(onOpenDevices).toHaveBeenCalledTimes(1);
+    empty.unmount();
+
+    api.fleetMachines.mockResolvedValue([DESK]);
+    render(<Fleet onOpenDevices={onOpenDevices} />);
+    expect(await screen.findByText(NO_OTHERS)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Open Devices" }));
+    expect(onOpenDevices).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides Open Devices when Fleet has other computers or no Devices callback", async () => {
+    render(<Fleet onOpenDevices={vi.fn()} />);
+    expect(await screen.findByRole("list", { name: "Machines" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Devices" })).toBeNull();
+  });
+
+  it("reveals a hidden Cursor plan from Track another plan and fills it in", async () => {
+    api.fleetMachines.mockResolvedValue([DESK]);
+    api.fleetUsage.mockResolvedValue({ claude: null, grok: null });
+    api.getFleetRows.mockResolvedValue(EMPTY_ROWS);
+    const saved: FleetRow = {
+      id: "cursor",
+      windowPct: 20,
+      windowResetsAtMs: null,
+      periodPct: null,
+      periodResetsAtMs: null,
+      updatedAt: NOW,
+    };
+    api.setFleetRow.mockResolvedValue([saved, EMPTY_ROWS[1]]);
+    render(<Fleet />);
+    expect(await screen.findByRole("button", { name: "Track another plan" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Cursor")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Track another plan" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cursor" }));
+    const cursor = await screen.findByLabelText("Cursor");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Fill in" }));
+    await userEvent.type(within(cursor).getByLabelText("Short window % used"), "20");
+    await userEvent.click(within(cursor).getByRole("button", { name: "Save" }));
+    expect(api.setFleetRow).toHaveBeenCalledWith({
+      id: "cursor",
+      windowPct: 20,
+      windowResetsAtMs: null,
+      periodPct: null,
+      periodResetsAtMs: null,
+      updatedAt: 0,
+    });
+    expect(await within(cursor).findByText("Short window: 20% used")).toBeInTheDocument();
   });
 });

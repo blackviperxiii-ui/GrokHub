@@ -1696,7 +1696,7 @@ fn vision_helper_on_leaves_the_blind_actor_in_place() {
 
 #[test]
 fn explicit_adult_specialist_never_sticks_for_code_file_or_casual_turns() {
-    const QWEN_CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const QWEN_CODER: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
     const HERMES_ADULT: &str = "nous-hermes4-14b-abliterated-q4_k_m";
     let qwen = file(QWEN_CODER);
     let hermes = file(HERMES_ADULT);
@@ -1895,7 +1895,7 @@ fn an_18_plus_turn_leaves_a_plain_hermes_pick_for_the_abliterated_model_on_disk(
 
 #[test]
 fn an_18_plus_turn_never_falls_back_to_official_coding_or_reasoning_stock() {
-    const CODER: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const CODER: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
     const SMALL_CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
     const DEVSTRAL: &str = "devstral-small2-24b-q4_k_m";
     const REASONER: &str = "mistral-ministral3-14b-reasoning-q4_k_m";
@@ -2019,7 +2019,7 @@ fn an_18_plus_turn_keeps_the_loaded_e2b_when_the_larger_model_cannot_fit() {
 
 #[test]
 fn coding_only_and_non_coding_only_override_kept_loaded_and_respect_hardware_and_safety_gates() {
-    const CODING_BIG: &str = "qwen3-coder-30b-a3b-q4_k_m";
+    const CODING_BIG: &str = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
     const CODING_SMALL: &str = "devstral-small2-24b-q4_k_m";
     let coding_big = file(CODING_BIG);
     let coding_small = file(CODING_SMALL);

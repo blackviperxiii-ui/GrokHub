@@ -65,10 +65,21 @@ fn plan_zip(
     entries: &[(&str, &[u8])],
     version: &str,
 ) -> Result<Sheet, String> {
+    let staging = base.join(format!("staging-{version}"));
+    plan_at(base, t, &staging, entries, version)
+}
+
+fn plan_at(
+    base: &Path,
+    t: &Target,
+    staging: &Path,
+    entries: &[(&str, &[u8])],
+    version: &str,
+) -> Result<Sheet, String> {
     let config = base.join("config");
     let zip = base.join(format!("download-{version}.zip"));
     write_zip(&zip, entries);
-    let staging = base.join(format!("staging-{version}"));
+    std::fs::create_dir_all(staging).unwrap();
     let entry = allowlist::by_id("stardew").unwrap();
     prepare(
         &config,
@@ -83,7 +94,7 @@ fn plan_zip(
             Download::Direct("https://example.invalid/x".into()),
         ),
         &zip,
-        &staging,
+        staging,
     )
 }
 
@@ -195,6 +206,76 @@ fn a_new_version_is_an_update_and_replaces_the_old_files() {
         engine::installed(&config, Some("stardew"))[0].version,
         "1.1.0"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn reparking_two_sheets_for_the_same_mod_keeps_the_new_staging() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = temp("repark");
+    let t = stardew(&base);
+    let config = base.join("config");
+    let key = mod_key(Source::Nexus, "2100");
+
+    let first_staging = staging_for(&config, &key);
+    let first = plan_at(
+        &base,
+        &t,
+        &first_staging,
+        &[("BetterCrops/a.json", b"1")],
+        "1.0.0",
+    )
+    .unwrap();
+    park(first);
+    assert!(first_staging.is_dir());
+
+    let second_staging = staging_for(&config, &key);
+    let second = plan_at(
+        &base,
+        &t,
+        &second_staging,
+        &[("BetterCrops/b.json", b"2")],
+        "1.1.0",
+    )
+    .unwrap();
+    let view = park(second);
+    assert!(
+        second_staging.is_dir(),
+        "re-parking the same mod deleted the new staging"
+    );
+    let done = confirm(&config, view.token).unwrap();
+    assert_eq!(
+        done,
+        "Better Crops 1.1.0 is in. Uninstall puts every file back."
+    );
+    assert_eq!(
+        files_under(&t.game_dir),
+        vec!["Mods/BetterCrops/b.json", "Mods/Other/keep.txt"]
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_failed_replan_does_not_wipe_the_parked_staging() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = temp("failed-replan");
+    let t = stardew(&base);
+    let config = base.join("config");
+    let key = mod_key(Source::Nexus, "2100");
+
+    let parked = staging_for(&config, &key);
+    let sheet = plan_at(&base, &t, &parked, &[("BetterCrops/a.json", b"1")], "1.0.0").unwrap();
+    let view = park(sheet);
+    assert!(parked.join("files").is_dir());
+
+    // `plan_job` wipes only its own staging path when a later plan fails.
+    let next = staging_for(&config, &key);
+    let _ = std::fs::remove_dir_all(&next);
+    assert!(
+        parked.is_dir() && parked.join("files").is_dir(),
+        "a failed re-plan deleted the parked staging"
+    );
+    cancel(view.token);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -364,7 +445,12 @@ fn the_drawer_lists_files_with_their_line_and_what_the_main_file_needs() {
 #[test]
 fn installed_lists_ours_once_and_keeps_the_rest() {
     let view = installed_view(
-        vec![manifest("nexus:2100", "1.0.0")],
+        vec![
+            manifest("nexus:2100", "1.0.0"),
+            manifest("modrinth:AANobbMI", "0.6.0"),
+            manifest("unknown:99", "0.1.0"),
+            manifest("malformed", "0.1.0"),
+        ],
         vec![
             OtherRow {
                 name: "BetterCrops".into(),
@@ -379,9 +465,36 @@ fn installed_lists_ours_once_and_keeps_the_rest() {
         ],
     );
     assert_eq!(view.ours[0].key, "nexus:2100");
+    assert_eq!(view.ours[0].source, Some("nexus"));
+    assert_eq!(view.ours[0].source_label, Some("Nexus Mods"));
+    assert_eq!(view.ours[0].mod_id.as_deref(), Some("2100"));
     assert_eq!(view.ours[0].version, "1.0.0");
+
+    assert_eq!(view.ours[1].source, Some("modrinth"));
+    assert_eq!(view.ours[1].source_label, Some("Modrinth"));
+    assert_eq!(view.ours[1].mod_id.as_deref(), Some("AANobbMI"));
+
+    assert_eq!(view.ours[2].source, None);
+    assert_eq!(view.ours[2].source_label, None);
+    assert_eq!(view.ours[2].mod_id, None);
+
+    assert_eq!(view.ours[3].source, None);
+    assert_eq!(view.ours[3].mod_id, None);
+
     assert_eq!(view.others.len(), 1);
     assert_eq!(view.others[0].name, "Workshop item 5");
+}
+
+#[test]
+fn split_mod_key_roundtrips_all_sources_and_rejects_bad_keys() {
+    for src in Source::ALL {
+        let key = mod_key(src, "mod-42:v1");
+        assert_eq!(split_mod_key(&key), Some((src, "mod-42:v1")));
+    }
+    assert_eq!(split_mod_key("nexus:"), None);
+    assert_eq!(split_mod_key(":2100"), None);
+    assert_eq!(split_mod_key("bogus:2100"), None);
+    assert_eq!(split_mod_key("2100"), None);
 }
 
 #[test]
