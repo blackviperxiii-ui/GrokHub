@@ -157,6 +157,7 @@ export function Viewport({
   const picked = controlledPicked ?? localPicked;
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
   const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [split, setSplit] = useState<SplitState>({ kind: "idle" });
   const [importing, setImporting] = useState(false);
   const [listed, setListed] = useState(false);
@@ -226,6 +227,7 @@ export function Viewport({
 
   async function importModel() {
     if (importing) return;
+    setActionError(null);
     setImporting(true);
     try {
       const imported = await printLabImport();
@@ -233,17 +235,18 @@ export function Viewport({
       await refreshModels();
       pickModel(imported.name);
     } catch (err) {
-      window.alert(errorText(err));
+      setActionError(errorText(err));
     } finally {
       setImporting(false);
     }
   }
 
   async function openFolder() {
+    setActionError(null);
     try {
       await printLabOpenFolder();
     } catch (err) {
-      window.alert(errorText(err));
+      setActionError(errorText(err));
     }
   }
 
@@ -284,6 +287,7 @@ export function Viewport({
           Open folder
         </button>
       </div>
+      {actionError && <p role="alert">{actionError}</p>}
       {listed && models.length === 0 && (
         <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
       )}

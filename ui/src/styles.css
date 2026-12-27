@@ -11348,12 +11348,31 @@ fieldset.channel label {
   padding-left: 1.2rem;
 }
 
+.helper-strip-error,
+.helper-strip-detail-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-error p,
+.helper-strip-detail-error p {
+  margin: 0;
+}
+
 .helper-strip-steer {
   flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .helper-strip-steer input {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   box-sizing: border-box;
 }
 

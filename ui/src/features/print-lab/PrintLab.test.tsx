@@ -220,14 +220,16 @@ describe("PrintLab", () => {
     expect(screen.getByRole("option", { name: "imported.stl" })).toBeVisible();
   });
 
-  it("alerts in plain language when import rejects a bad file", async () => {
+  it("shows an inline alert in plain language when import rejects a bad file", async () => {
     const user = userEvent.setup();
     const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
     vi.mocked(api.printLabImport).mockRejectedValue(new Error("Print Lab opens STL, 3MF, OBJ and GLB files."));
     render(<PrintLab />);
     expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Import model…" }));
-    expect(alert).toHaveBeenCalledExactlyOnceWith("Print Lab opens STL, 3MF, OBJ and GLB files.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Print Lab opens STL, 3MF, OBJ and GLB files.");
+    expect(alert).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Import model…" })).toBeEnabled();
     alert.mockRestore();
   });
 

@@ -1,0 +1,1 @@
+- Chat: show inline retry errors for failed helper queue/detail loads, add a Steer Send button, and restore focus on Escape.

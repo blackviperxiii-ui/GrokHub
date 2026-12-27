@@ -69,6 +69,8 @@ describe("WakeWordSettings", () => {
         if (a.kind === "setEnabled" && a.on) {
           page.micConsent = true;
           page.enabled = true;
+          page.phase = "armed";
+          page.listeningActive = true;
         }
         if (a.kind === "setAllowInGames") {
           page.micConsent = true;
@@ -106,6 +108,30 @@ describe("WakeWordSettings", () => {
     await waitFor(() => expect(gamesToggle).toBeEnabled());
     await userEvent.click(gamesToggle);
     expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setAllowInGames", on: true });
+  });
+
+  it("shows waiting after restart when listening was left on", async () => {
+    api.getWakeWord.mockResolvedValue({
+      ...basePage(),
+      micConsent: true,
+      enabled: true,
+      phase: "armed",
+      listeningActive: true,
+    });
+    render(<WakeWordSettings />);
+    expect(await screen.findByText(/^Status: Waiting for the wake phrase/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop arming" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Arm listening" })).toBeNull();
+  });
+
+  it("arms in the same step as turning Listen for wake phrases on", async () => {
+    api.getWakeWord.mockResolvedValue({ ...basePage(), micConsent: true });
+    const user = userEvent.setup();
+    render(<WakeWordSettings />);
+    await user.click(await screen.findByRole("button", { name: "Listen for wake phrases" }));
+    expect(api.wakeWordAct).toHaveBeenCalledWith({ kind: "setEnabled", on: true });
+    expect(await screen.findByText(/^Status: Waiting for the wake phrase/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop arming" })).toBeInTheDocument();
   });
 
   function deferred<T>() {

@@ -19,7 +19,7 @@
   display: flex;
   gap: 10px;
   margin: 0;
-  color: #8b949e;
+  color: var(--muted);
   font-size: 12px;
   line-height: 18px;
 }
