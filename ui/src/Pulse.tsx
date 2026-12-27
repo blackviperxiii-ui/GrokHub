@@ -4,7 +4,6 @@ import {
   getFeedPrompt,
   getPulse,
   pulseAct,
-  pulseSetVariety,
   pulseDiscuss,
   pulseDoneStop,
   pulseDoneUndo,
@@ -46,9 +45,6 @@ export const PROMPT_LABEL = "What should your feed cover?";
 export const SAVED_NOTE = "Saved. A new post is on its way.";
 export const MORE_LIKE_NOTE = "Got it. More ideas like this next time.";
 export const MORE_LIKE_POST_NOTE = "Got it. More posts like this next time.";
-export const VARIETY_BALANCED = "Balanced";
-export const VARIETY_MORE = "More variety";
-export const AREA_ALL = "All";
 export const NOT_INTERESTED_NOTE = "Got it. Fewer ideas like this.";
 export const DISLIKE_NOTE = "Got it. A few less like that.";
 export const LESS_NOTE = "Got it. Less of that topic.";
@@ -302,7 +298,6 @@ export function Pulse({
   const [instructionsDraft, setInstructionsDraft] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paged, setPaged] = useState(PAGE_SIZE);
-  const [areaFilter, setAreaFilter] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ id: string; index: number } | null>(null);
   const [openById, setOpenById] = useState<Record<string, boolean>>({});
   /** The PC health idea whose options window is open. */
@@ -420,11 +415,8 @@ export function Pulse({
     }, { intervalMs: REFRESH_MS });
   }, [landed]);
 
-  const filteredFeed =
-    page?.feed.filter((post) => !areaFilter || post.area === areaFilter) ?? [];
-  const total = filteredFeed.length;
-  const todayIds = new Set((page?.feed ?? []).slice(0, page?.today ?? 0).map((post) => post.id));
-  const today = filteredFeed.filter((post) => todayIds.has(post.id)).length;
+  const total = page?.feed.length ?? 0;
+  const today = page?.today ?? 0;
   // Without IntersectionObserver nothing can tell when the end is in view, so every post shows.
   const shown = typeof IntersectionObserver === "undefined" ? total : paged;
   const more = tab === "feed" && shown < total;
@@ -438,7 +430,7 @@ export function Pulse({
     return () => seen.disconnect();
   }, [more, shown]);
 
-  const visibleFeed = filteredFeed.slice(0, shown);
+  const visibleFeed = page?.feed.slice(0, shown) ?? [];
   const activeIndex = (() => {
     if (!selected || visibleFeed.length === 0) return -1;
     const exact = visibleFeed.findIndex((p) => p.id === selected.id);
@@ -847,55 +839,6 @@ export function Pulse({
         </div>
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
-      {tab === "feed" && page && (
-        <div className="pulse-feed-controls">
-          <div className="pulse-area-pills" role="toolbar" aria-label="Filter by area">
-            <button
-              type="button"
-              className={areaFilter === null ? "pill on" : "pill"}
-              aria-pressed={areaFilter === null}
-              onClick={() => setAreaFilter(null)}
-            >
-              {AREA_ALL}
-            </button>
-            {(page.areas ?? []).map((area) => (
-              <button
-                key={area.id}
-                type="button"
-                className={areaFilter === area.id ? "pill on" : "pill"}
-                aria-pressed={areaFilter === area.id}
-                onClick={() => setAreaFilter(area.id)}
-              >
-                {area.label}
-              </button>
-            ))}
-          </div>
-          <div className="pulse-variety" role="group" aria-label="Variety">
-            <button
-              type="button"
-              className={(page.variety ?? "balanced") === "balanced" ? "pill on" : "pill"}
-              aria-pressed={(page.variety ?? "balanced") === "balanced"}
-              disabled={busy}
-              onClick={() => {
-                void pulseSetVariety(false).then(landed, fail);
-              }}
-            >
-              {VARIETY_BALANCED}
-            </button>
-            <button
-              type="button"
-              className={page.variety === "more" ? "pill on" : "pill"}
-              aria-pressed={page.variety === "more"}
-              disabled={busy}
-              onClick={() => {
-                void pulseSetVariety(true).then(landed, fail);
-              }}
-            >
-              {VARIETY_MORE}
-            </button>
-          </div>
-        </div>
-      )}
       {page?.weatherNote && tab === "feed" && (
         onOpenPersonal ? (
           <button type="button" className="note" onClick={onOpenPersonal}>
