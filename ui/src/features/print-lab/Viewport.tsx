@@ -1,17 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { errorText } from "../../errorText";
 import {
   onMeshWorkerProgress,
+  printLabDelete,
   printLabImport,
+  printLabImportDropped,
   printLabModels,
   printLabOpenFolder,
   printLabPreview,
+  printLabRename,
   printLabSplit,
   type MeshWorkerProgress,
   type ModelFile,
   type SplitOutcome,
 } from "./api";
 import { asModelFormat, decodeBase64 } from "./decode";
+import { ModelLibrary } from "./ModelLibrary";
+import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { formatSize, K2_PLUS_VOLUME_MM } from "./volume";
 import type { Object3D } from "three";
@@ -47,7 +52,8 @@ function downloadNote(progress: MeshWorkerProgress | null): string {
 }
 
 function splitFolder(name: string): string {
-  const stem = name.replace(/\.[^.]+$/, "") || "model";
+  const file = name.slice(name.lastIndexOf("/") + 1);
+  const stem = file.replace(/\.[^.]+$/, "") || "model";
   return `print-lab/splits/${stem}`;
 }
 
@@ -155,23 +161,33 @@ export function Viewport({
   const [models, setModels] = useState<ModelFile[]>([]);
   const [localPicked, setLocalPicked] = useState<string>("");
   const picked = controlledPicked ?? localPicked;
+  const currentPicked = useRef(picked);
+  currentPicked.current = picked;
   const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [split, setSplit] = useState<SplitState>({ kind: "idle" });
   const [importing, setImporting] = useState(false);
   const [listed, setListed] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [mutating, setMutating] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const listRequest = useRef(0);
   const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
 
   function refreshModels() {
+    const request = ++listRequest.current;
     return printLabModels().then(
       (files) => {
+        if (request !== listRequest.current) return files;
         setModels(files);
         setListed(true);
         setListError(null);
         return files;
       },
       (err) => {
+        if (request !== listRequest.current) return [] as ModelFile[];
         setListed(true);
         setListError(errorText(err));
         return [] as ModelFile[];
@@ -181,15 +197,16 @@ export function Viewport({
 
   useEffect(() => {
     let live = true;
+    const request = ++listRequest.current;
     printLabModels().then(
       (files) => {
-        if (live) {
+        if (live && request === listRequest.current) {
           setModels(files);
           setListed(true);
         }
       },
       (err) => {
-        if (live) {
+        if (live && request === listRequest.current) {
           setListed(true);
           setListError(errorText(err));
         }
@@ -212,6 +229,8 @@ export function Viewport({
     try {
       const outcome = await printLabSplit(model);
       setSplit({ kind: "done", model, text: splitSummary(model, outcome) });
+      changedModels();
+      await refreshModels();
       onSplitDone?.();
     } catch (err) {
       setSplit({ kind: "failed", model, text: errorText(err) });
@@ -225,19 +244,106 @@ export function Viewport({
     onPickedChange?.(next);
   }
 
+  function changedModels() {
+    clearModelThumbnails();
+    setRevision((n) => n + 1);
+  }
+
+  const busy = importing || mutating || split.kind === "busy";
+
   async function importModel() {
-    if (importing) return;
+    if (importing || mutating) return;
     setActionError(null);
+    setNotice(null);
     setImporting(true);
     try {
       const imported = await printLabImport();
       if (!imported) return;
+      changedModels();
       await refreshModels();
       pickModel(imported.name);
     } catch (err) {
       setActionError(errorText(err));
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function importDropped(files: File[]) {
+    if (files.length === 0) return;
+    if (busy) {
+      setActionError("Wait for the current Print Lab action to finish, then drop the files again.");
+      return;
+    }
+    setActionError(null);
+    setNotice(null);
+    setImporting(true);
+    const errors: string[] = [];
+    let last: ModelFile | null = null;
+    try {
+      for (const file of files) {
+        try {
+          const dot = file.name.lastIndexOf(".");
+          const format = dot >= 0 ? asModelFormat(file.name.slice(dot + 1).toLowerCase()) : null;
+          if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
+          last = await printLabImportDropped(file);
+        } catch (err) {
+          errors.push(`${file.name}: ${errorText(err)}`);
+        }
+      }
+      if (last) {
+        changedModels();
+        await refreshModels();
+        pickModel(last.name);
+      }
+      if (errors.length) setActionError(errors.join(" "));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  function hasFiles(event: DragEvent<HTMLDivElement>): boolean {
+    return Array.from(event.dataTransfer.types).includes("Files");
+  }
+
+  async function renameModel(name: string, newName: string): Promise<boolean> {
+    if (busy) return false;
+    setMutating(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const renamed = await printLabRename(name, newName);
+      if (currentPicked.current === name) pickModel(renamed.name);
+      setSplit((now) => (now.kind !== "idle" && now.model === name ? { kind: "idle" } : now));
+      changedModels();
+      await refreshModels();
+      return true;
+    } catch (err) {
+      setActionError(errorText(err));
+      return false;
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function deleteModel(name: string): Promise<boolean> {
+    if (busy) return false;
+    setMutating(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await printLabDelete(name);
+      if (currentPicked.current === name) pickModel("");
+      setSplit((now) => (now.kind !== "idle" && now.model === name ? { kind: "idle" } : now));
+      changedModels();
+      await refreshModels();
+      setNotice(`Deleted ${name}. A recoverable copy is in print-lab-trash.`);
+      return true;
+    } catch (err) {
+      setActionError(errorText(err));
+      return false;
+    } finally {
+      setMutating(false);
     }
   }
 
@@ -251,23 +357,43 @@ export function Viewport({
   }
 
   return (
-    <div className="print-lab-viewport">
+    <div
+      className="print-lab-viewport"
+      onDragOver={(event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = busy ? "none" : "copy";
+        setDragging(!busy);
+      }}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+          setDragging(false);
+        }
+      }}
+      onDrop={(event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setDragging(false);
+        void importDropped(Array.from(event.dataTransfer.files));
+      }}
+    >
+      <ModelLibrary
+        models={models}
+        picked={picked}
+        busy={busy}
+        dragging={dragging}
+        revision={revision}
+        onPick={pickModel}
+        onRename={renameModel}
+        onDelete={deleteModel}
+        onRefresh={() => {
+          changedModels();
+          void refreshModels();
+        }}
+      />
       <div className="print-lab-toolbar">
-        <label>
-          Model
-          <select
-            value={picked}
-            onChange={(event) => pickModel(event.target.value)}
-            aria-label="Model file"
-          >
-            <option value="">Sample cube</option>
-            {models.map((file) => (
-              <option key={file.name} value={file.name}>
-                {file.name}
-              </option>
-            ))}
-          </select>
-        </label>
         <button type="button" onClick={() => turn("rx")}>
           Rotate X
         </button>
@@ -280,7 +406,7 @@ export function Viewport({
         <button type="button" onClick={() => setPose({ rx: 0, ry: 0, rz: 0 })}>
           Reset orientation
         </button>
-        <button type="button" onClick={() => void importModel()} disabled={importing}>
+        <button type="button" onClick={() => void importModel()} disabled={busy}>
           {importing ? "Importing…" : "Import model…"}
         </button>
         <button type="button" onClick={() => void openFolder()}>
@@ -288,6 +414,7 @@ export function Viewport({
         </button>
       </div>
       {actionError && <p role="alert">{actionError}</p>}
+      {notice && <p role="status">{notice}</p>}
       {listed && models.length === 0 && (
         <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
       )}

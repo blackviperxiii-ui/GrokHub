@@ -14,6 +14,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/library.rs"]
+pub(crate) mod library;
+
 pub const MODELS_DIR: &str = "print-lab";
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -82,6 +85,14 @@ pub struct TelemetryView {
 pub struct ModelFile {
     pub name: String,
     pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Last modified, in milliseconds since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    /// The `splits/<stem>` folder this part belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -310,11 +321,9 @@ pub fn list_models(config_dir: &Path) -> Result<Vec<ModelFile>, String> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        files.push(ModelFile {
-            name: name.to_string(),
-            format: format.to_string(),
-        });
+        files.push(library::model_file(name.to_string(), format, &path, None));
     }
+    library::index_splits(&dir, &mut files)?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }
@@ -410,10 +419,7 @@ pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> 
     let dir = models_folder(config_dir)?;
     let dest = dir.join(name);
     std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save the model: {e}"))?;
-    Ok(ModelFile {
-        name: name.to_string(),
-        format: format.to_string(),
-    })
+    Ok(library::model_file(name.to_string(), format, &dest, None))
 }
 
 fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -805,12 +811,22 @@ mod tests {
         let models = dir.join(MODELS_DIR);
         std::fs::create_dir_all(&models).unwrap();
         std::fs::write(models.join("part.stl"), cube_stl()).unwrap();
+        let modified = std::fs::metadata(dir.join(MODELS_DIR).join("part.stl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let listed = list_models(&dir).unwrap();
         assert_eq!(
             listed,
             vec![ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }]
         );
         let preview = preview_asset(&dir, Some("part.stl")).unwrap();
@@ -927,11 +943,21 @@ mod tests {
         let good = src_dir.join("part.stl");
         std::fs::write(&good, cube_stl()).unwrap();
         let imported = import_model(&dir, &good).unwrap();
+        let modified = std::fs::metadata(dir.join(MODELS_DIR).join("part.stl"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         assert_eq!(
             imported,
             ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }
         );
         assert_eq!(
@@ -942,7 +968,10 @@ mod tests {
             list_models(&dir).unwrap(),
             vec![ModelFile {
                 name: "part.stl".into(),
-                format: "stl".into()
+                format: "stl".into(),
+                size: Some(684),
+                modified: Some(modified),
+                split_of: None,
             }]
         );
 

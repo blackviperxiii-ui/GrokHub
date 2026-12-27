@@ -1,0 +1,596 @@
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+use base64::Engine;
+use tauri::State;
+
+use super::{
+    format_of, models_dir, models_folder, require_print_lab, ModelFile, PREVIEW_MAX_BYTES,
+};
+use crate::ShellState;
+
+static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+const TRASH_DIR: &str = "print-lab-trash";
+const BAD_PATH: &str = "That model path isn't allowed.";
+const UNSUPPORTED: &str = "Print Lab opens STL, 3MF, OBJ and GLB files.";
+
+pub(super) fn model_file(
+    name: String,
+    format: &str,
+    path: &Path,
+    split_of: Option<String>,
+) -> ModelFile {
+    let meta = fs::metadata(path).ok();
+    ModelFile {
+        name,
+        format: format.to_string(),
+        size: meta.as_ref().map(fs::Metadata::len),
+        modified: meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64),
+        split_of,
+    }
+}
+
+pub(super) fn index_splits(root: &Path, files: &mut Vec<ModelFile>) -> Result<(), String> {
+    let splits = root.join("splits");
+    let mut pending = vec![(splits, "splits".to_string())];
+    while let Some((dir, relative)) = pending.pop() {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("The Print Lab splits folder can't be read: {e}")),
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("The Print Lab splits folder can't be read: {e}")),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let name = format!("{relative}/{file_name}");
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push((path, name));
+            } else if kind.is_file() && relative != "splits" {
+                if let Some(format) = format_of(&path) {
+                    let parent = name.split('/').nth(1).unwrap_or_default().to_string();
+                    files.push(model_file(name, format, &path, Some(parent)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a library identifier without following links below the models folder.
+fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let parts: Vec<&str> = name.split('/').collect();
+    if name.trim() != name
+        || name.contains(['\\', '\0'])
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        || Path::new(name)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || (parts.len() > 1 && (parts[0] != "splits" || parts.len() < 3))
+    {
+        return Err(BAD_PATH.into());
+    }
+    if format_of(Path::new(name)).is_none() {
+        return Err(UNSUPPORTED.into());
+    }
+    let mut path = models_dir(config_dir);
+    for (i, part) in parts.iter().enumerate() {
+        path.push(part);
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                "That model isn't in the Print Lab folder.".to_string()
+            } else {
+                format!("Couldn't read the model: {e}")
+            }
+        })?;
+        let last = i + 1 == parts.len();
+        if meta.file_type().is_symlink() || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err(BAD_PATH.into());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_filename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.len() > 255
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        || !matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+    {
+        return Err("Enter a file name without folders or special characters.".into());
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && matches!(base.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        return Err("That file name is reserved by the system. Choose another name.".into());
+    }
+    if format_of(Path::new(name)).is_none() {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(())
+}
+
+fn sibling(name: &str, file_name: &str) -> String {
+    match name.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{file_name}"),
+        None => file_name.to_string(),
+    }
+}
+
+/// Move a file only when the destination is free.
+fn move_new(source: &Path, dest: &Path) -> Result<(), String> {
+    let exists = || "A model with that name already exists. Choose another name.".to_string();
+    match fs::hard_link(source, dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(exists()),
+        Err(_) => {
+            // Some filesystems, such as FAT, do not support hard links.
+            let mut input =
+                fs::File::open(source).map_err(|e| format!("Couldn't read the model: {e}"))?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::AlreadyExists {
+                        exists()
+                    } else {
+                        format!("Couldn't rename the model: {e}")
+                    }
+                })?;
+            let copied = (|| -> std::io::Result<()> {
+                std::io::copy(&mut input, &mut output)?;
+                let meta = input.metadata()?;
+                output.set_permissions(meta.permissions())?;
+                if let Ok(modified) = meta.modified() {
+                    output.set_modified(modified)?;
+                }
+                output.sync_all()
+            })();
+            if let Err(e) = copied {
+                drop(output);
+                let _ = fs::remove_file(dest);
+                return Err(format!("Couldn't rename the model: {e}"));
+            }
+        }
+    }
+    if let Err(e) = fs::remove_file(source) {
+        let _ = fs::remove_file(dest);
+        return Err(format!("Couldn't rename the model: {e}"));
+    }
+    Ok(())
+}
+
+pub fn rename_model(config_dir: &Path, name: &str, new_name: &str) -> Result<ModelFile, String> {
+    let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = library_path(config_dir, name)?;
+    let format = format_of(&source).ok_or(UNSUPPORTED)?;
+    let requested = new_name.trim();
+    // Check the raw input too, so control characters at the ends are not hidden by trimming.
+    if new_name.chars().any(char::is_control) {
+        return Err("Enter a file name without folders or special characters.".into());
+    }
+    if requested.is_empty() {
+        return Err("Enter a new name for the model.".into());
+    }
+    let requested_path = Path::new(requested);
+    let target = match format_of(requested_path) {
+        Some(found) if found == format => requested.to_string(),
+        Some(_) => {
+            return Err(format!(
+                "Keep the .{} extension. Renaming does not convert the model.",
+                format
+            ));
+        }
+        None => {
+            let ext = source
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or(format);
+            format!("{requested}.{ext}")
+        }
+    };
+    validate_filename(&target)?;
+    let renamed = sibling(name, &target);
+    let dest = source.with_file_name(&target);
+    if renamed != name {
+        let case_only = name.to_lowercase() == renamed.to_lowercase();
+        let exact_dest = match fs::read_dir(source.parent().unwrap_or(Path::new(""))) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name() == std::ffi::OsStr::new(&target)),
+            Err(e) => return Err(format!("Couldn't read the models folder: {e}")),
+        };
+        if case_only && !exact_dest && fs::symlink_metadata(&dest).is_ok() {
+            // Case-insensitive filesystem: the destination names the same file.
+            fs::rename(&source, &dest).map_err(|e| format!("Couldn't rename the model: {e}"))?;
+        } else {
+            move_new(&source, &dest)?;
+        }
+    }
+    let parent = renamed
+        .strip_prefix("splits/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(parent, _)| parent.to_string());
+    Ok(model_file(renamed, format, &dest, parent))
+}
+
+/// Move one confirmed model to a recoverable folder beside `print-lab/`.
+pub fn delete_model(config_dir: &Path, name: &str, confirmed: bool) -> Result<(), String> {
+    if !confirmed {
+        return Err("Confirm before deleting this model.".into());
+    }
+    let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = library_path(config_dir, name)?;
+    let trash = config_dir.join(TRASH_DIR);
+    match fs::create_dir(&trash) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Couldn't create the Print Lab trash folder: {e}")),
+    }
+    let meta = fs::symlink_metadata(&trash).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("The Print Lab trash folder isn't allowed.".into());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let folder = loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let folder = trash.join(format!("{stamp}-{n}"));
+        match fs::create_dir(&folder) {
+            Ok(()) => break folder,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't create the Print Lab trash folder: {e}")),
+        }
+    };
+    let file_name = source.file_name().ok_or(BAD_PATH)?;
+    fs::rename(&source, folder.join(file_name)).map_err(|e| {
+        let _ = fs::remove_dir(&folder);
+        format!("Couldn't delete the model: {e}")
+    })
+}
+
+/// Save a dropped file as a new top-level model, numbering it if the name is taken.
+pub fn import_dropped(
+    config_dir: &Path,
+    name: &str,
+    bytes_base64: &str,
+) -> Result<ModelFile, String> {
+    validate_filename(name)?;
+    if bytes_base64.len() as u64 > PREVIEW_MAX_BYTES.div_ceil(3) * 4 {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64)
+        .map_err(|_| "Couldn't read the dropped model.".to_string())?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = models_folder(config_dir)?;
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let format = format_of(path).ok_or(UNSUPPORTED)?;
+    for n in 1..=10_000 {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let dest = dir.join(&candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!("Couldn't save the model: {e}"));
+                }
+                return Ok(model_file(candidate, format, &dest, None));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't save the model: {e}")),
+        }
+    }
+    Err("Too many models have that name. Rename the file and try again.".into())
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_import_dropped(
+    state: State<'_, ShellState>,
+    name: String,
+    bytes_base64: String,
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || import_dropped(&dir, &name, &bytes_base64))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_rename_model(
+    state: State<'_, ShellState>,
+    name: String,
+    new_name: String,
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || rename_model(&dir, &name, &new_name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_delete_model(
+    state: State<'_, ShellState>,
+    name: String,
+    confirmed: bool,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || delete_model(&dir, &name, confirmed))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::print_lab::{list_models, preview_asset};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "print-lab-library-{}-{}-{n}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(dir.join("print-lab")).unwrap();
+            Self(dir)
+        }
+        fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let mut path = self.0.join("print-lab");
+            path.extend(name.split('/'));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn indexes_top_level_and_nested_splits_with_metadata() {
+        let t = Temp::new();
+        t.put("bar.stl", b"parent");
+        t.put("splits/bar/bar_1.STL", b"one");
+        t.put("splits/bar/manifold/deep/bar_2.obj", b"second");
+        t.put("splits/orphan/part.3mf", b"three");
+        t.put("splits/bar/notes.txt", b"notes");
+        t.put("other/hidden.stl", b"hidden");
+        let listed = list_models(&t.0).unwrap();
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|m| {
+                (
+                    m.name.as_str(),
+                    m.format.as_str(),
+                    m.size,
+                    m.split_of.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("bar.stl", "stl", Some(6), None),
+                ("splits/bar/bar_1.STL", "stl", Some(3), Some("bar")),
+                (
+                    "splits/bar/manifold/deep/bar_2.obj",
+                    "obj",
+                    Some(6),
+                    Some("bar")
+                ),
+                ("splits/orphan/part.3mf", "3mf", Some(5), Some("orphan")),
+            ]
+        );
+        assert!(listed.iter().all(|m| m.modified.is_some_and(|v| v > 0)));
+        let preview = preview_asset(&t.0, Some("splits/bar/manifold/deep/bar_2.obj")).unwrap();
+        assert_eq!(preview.format, "obj");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(preview.bytes_base64)
+                .unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn renames_models_and_preserves_split_grouping() {
+        let t = Temp::new();
+        let original = t.put("bar.stl", b"parent");
+        t.put("taken.stl", b"taken");
+        let part = t.put("splits/bar/manifold/part.obj", b"part");
+
+        let renamed = rename_model(&t.0, "bar.stl", "beam").unwrap();
+        assert_eq!(renamed.name, "beam.stl");
+        assert!(!original.exists());
+        assert_eq!(fs::read(t.0.join("print-lab/beam.stl")).unwrap(), b"parent");
+
+        assert!(rename_model(&t.0, "beam.stl", "taken.stl").is_err());
+        assert!(rename_model(&t.0, "beam.stl", "beam.obj").is_err());
+        assert_eq!(fs::read(t.0.join("print-lab/taken.stl")).unwrap(), b"taken");
+        assert_eq!(fs::read(t.0.join("print-lab/beam.stl")).unwrap(), b"parent");
+
+        let renamed = rename_model(&t.0, "splits/bar/manifold/part.obj", "left.obj").unwrap();
+        assert_eq!(renamed.name, "splits/bar/manifold/left.obj");
+        assert_eq!(renamed.split_of.as_deref(), Some("bar"));
+        assert!(!part.exists());
+
+        let cased = rename_model(&t.0, "beam.stl", "Beam.stl").unwrap();
+        assert_eq!(cased.name, "Beam.stl");
+        let names: Vec<_> = list_models(&t.0)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["Beam.stl", "splits/bar/manifold/left.obj", "taken.stl"]
+        );
+    }
+
+    #[test]
+    fn rename_and_delete_reject_traversal_and_delete_requires_confirmation() {
+        let t = Temp::new();
+        let model = t.put("part.stl", b"keep");
+        let other = t.put("other/file.stl", b"other");
+        let outside = t.0.join("outside.stl");
+        fs::write(&outside, b"outside").unwrap();
+
+        for bad in [
+            "",
+            "../outside.stl",
+            "splits/../part.stl",
+            "splits/bar/../../../outside.stl",
+            "/outside.stl",
+            "..\\outside.stl",
+            "C:\\outside.stl",
+            "./part.stl",
+            "splits//bar/part.stl",
+            "other/file.stl",
+        ] {
+            assert!(rename_model(&t.0, bad, "new.stl").is_err(), "{bad}");
+            assert!(delete_model(&t.0, bad, true).is_err(), "{bad}");
+        }
+        for bad in [
+            "",
+            "..",
+            "../outside",
+            "../outside.stl",
+            "splits/new.stl",
+            "..\\outside.stl",
+            "C:outside.stl",
+            "CON.stl",
+            "bad\n.stl",
+        ] {
+            assert!(rename_model(&t.0, "part.stl", bad).is_err(), "{bad}");
+        }
+        assert!(delete_model(&t.0, "part.stl", false).is_err());
+        assert_eq!(fs::read(&model).unwrap(), b"keep");
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+
+        let part = t.put("splits/part/piece.stl", b"piece");
+        delete_model(&t.0, "part.stl", true).unwrap();
+        assert!(!model.exists());
+        assert_eq!(fs::read(&part).unwrap(), b"piece");
+        delete_model(&t.0, "splits/part/piece.stl", true).unwrap();
+        assert!(!part.exists());
+        assert!(list_models(&t.0).unwrap().is_empty());
+
+        let mut recovered: Vec<Vec<u8>> = fs::read_dir(t.0.join(TRASH_DIR))
+            .unwrap()
+            .map(|entry| {
+                let mut files = fs::read_dir(entry.unwrap().path()).unwrap();
+                fs::read(files.next().unwrap().unwrap().path()).unwrap()
+            })
+            .collect();
+        recovered.sort();
+        assert_eq!(recovered, vec![b"keep".to_vec(), b"piece".to_vec()]);
+    }
+
+    #[test]
+    fn dropped_imports_keep_existing_files_and_validate_input() {
+        let t = Temp::new();
+        t.put("part.stl", b"original");
+        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let first = import_dropped(&t.0, "part.stl", &encode(b"new")).unwrap();
+        assert_eq!(first.name, "part (2).stl");
+        assert_eq!(first.size, Some(3));
+        assert_eq!(
+            fs::read(t.0.join("print-lab/part.stl")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read(t.0.join("print-lab/part (2).stl")).unwrap(),
+            b"new"
+        );
+        assert!(import_dropped(&t.0, "../escape.stl", &encode(b"x")).is_err());
+        assert!(import_dropped(&t.0, "notes.txt", &encode(b"x")).is_err());
+        assert!(import_dropped(&t.0, "bad.stl", "%%%").is_err());
+        assert!(!t.0.join("escape.stl").exists());
+        assert_eq!(list_models(&t.0).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_links_are_not_indexed_or_changed() {
+        let t = Temp::new();
+        let outside = t.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.stl"), b"outside").unwrap();
+        fs::create_dir_all(t.0.join("print-lab/splits/bar")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.0.join("print-lab/splits/linked")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.stl"),
+            t.0.join("print-lab/splits/bar/link.stl"),
+        )
+        .unwrap();
+        assert!(list_models(&t.0).unwrap().is_empty());
+        for name in ["splits/linked/secret.stl", "splits/bar/link.stl"] {
+            assert!(rename_model(&t.0, name, "new.stl").is_err());
+            assert!(delete_model(&t.0, name, true).is_err());
+        }
+        assert_eq!(fs::read(outside.join("secret.stl")).unwrap(), b"outside");
+    }
+}

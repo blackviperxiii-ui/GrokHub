@@ -1,0 +1,211 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import * as THREE from "three";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
+import { loadMesh } from "./loadMesh";
+import { clearModelThumbnails } from "./thumbnail";
+import { Viewport } from "./Viewport";
+
+vi.mock("./api", () => ({
+  printLabModels: vi.fn(),
+  printLabPreview: vi.fn(),
+  printLabSplit: vi.fn(),
+  onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
+  printLabImport: vi.fn(),
+  printLabImportDropped: vi.fn(),
+  printLabRename: vi.fn(),
+  printLabDelete: vi.fn(),
+  printLabOpenFolder: vi.fn(),
+}));
+vi.mock("./loadMesh", async (original) => ({
+  ...(await original<typeof import("./loadMesh")>()),
+  loadMesh: vi.fn(),
+}));
+vi.mock("@react-three/fiber", () => ({
+  Canvas: () => <div data-testid="scene" />,
+  useFrame: vi.fn(),
+  useThree: vi.fn(),
+}));
+
+const PART = "splits/bar/manifold/bar_1.obj";
+let files: api.ModelFile[];
+
+function opened(): string[] {
+  return screen
+    .queryAllByRole("button", { name: /^Open (?!folder)/ })
+    .map((button) => button.getAttribute("aria-label") ?? "");
+}
+
+describe("Print Lab model library", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearModelThumbnails();
+    files = [
+      { name: "bar.stl", format: "stl", size: 2048, modified: Date.UTC(2026, 0, 2, 12) },
+      { name: "gear.3mf", format: "3mf", size: 3 * 1024 * 1024, modified: Date.UTC(2026, 0, 3, 12) },
+      { name: PART, format: "obj", size: 512, modified: Date.UTC(2026, 0, 1, 12), splitOf: "bar" },
+      { name: "splits/orphan/piece.glb", format: "glb", size: 100, splitOf: "orphan" },
+    ];
+    vi.mocked(api.printLabModels).mockImplementation(async () => [...files]);
+    vi.mocked(api.printLabPreview).mockImplementation(async (name) => ({
+      name: name ?? "sample",
+      format: files.find((file) => file.name === name)?.format ?? "stl",
+      bytesBase64: "",
+    }));
+    vi.mocked(loadMesh).mockImplementation(async () => {
+      const size = vi.mocked(api.printLabPreview).mock.calls.at(-1)?.[0] === PART ? 40 : 20;
+      return new THREE.Mesh(new THREE.BoxGeometry(size, size, size), new THREE.MeshStandardMaterial());
+    });
+  });
+
+  it("searches and filters models and shows their metadata and split groups", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<Viewport />);
+    const bar = await screen.findByRole("button", { name: "Open bar.stl" });
+    expect(within(bar).getByText("STL · 2.0 KB")).toBeVisible();
+    expect(bar.querySelector("time")).toHaveAttribute("datetime", "2026-01-02T12:00:00.000Z");
+    expect(within(screen.getByRole("group", { name: "Split parts of bar" })).getByRole("button", {
+      name: `Open ${PART}`,
+    })).toBeVisible();
+    expect(screen.getByRole("group", { name: "Split parts of orphan" })).toBeVisible();
+
+    const search = screen.getByRole("searchbox", { name: "Search models" });
+    await user.type(search, "BAR");
+    expect(opened()).toEqual(["Open bar.stl", `Open ${PART}`]);
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Format" }), "obj");
+    expect(opened()).toEqual([`Open ${PART}`]);
+
+    await user.clear(search);
+    await user.selectOptions(screen.getByRole("combobox", { name: "Format" }), "all");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Show" }), "splits");
+    expect(opened()).toEqual([`Open ${PART}`, "Open splits/orphan/piece.glb"]);
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Show" }), "models");
+    expect(opened()).toEqual(["Open bar.stl", "Open gear.3mf"]);
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Sort by" }), "size");
+    expect(opened()).toEqual(["Open gear.3mf", "Open bar.stl"]);
+
+    await user.type(search, "missing");
+    expect(opened()).toEqual([]);
+    expect(screen.getByText("No models match your search or filters.")).toBeVisible();
+  });
+
+  it("opens top-level models and split parts in the viewport", async () => {
+    const user = userEvent.setup({ delay: null });
+    const changed = vi.fn();
+    render(<Viewport onPickedChange={changed} />);
+    await user.click(await screen.findByRole("button", { name: "Open gear.3mf" }));
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("gear.3mf"));
+    expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: `Open ${PART}` }));
+    expect(await screen.findByText(/Bounding box 40 × 40 × 40 mm/)).toBeVisible();
+    expect(api.printLabPreview).toHaveBeenCalledWith(PART);
+    expect(changed).toHaveBeenLastCalledWith(PART);
+    expect(screen.getByRole("button", { name: `Open ${PART}` })).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByRole("button", { name: "Sample cube" }));
+    expect(changed).toHaveBeenLastCalledWith("");
+  });
+
+  it("imports dropped models, reports unsupported files, and opens the imported model", async () => {
+    vi.mocked(api.printLabImportDropped).mockImplementation(async (file) => {
+      const added = { name: file.name, format: "stl", size: file.size };
+      files.push(added);
+      return added;
+    });
+    render(<Viewport />);
+    const library = await screen.findByRole("region", { name: "Model library" });
+    const good = new File(["solid model"], "new.stl");
+    const bad = new File(["text"], "notes.txt");
+    const dataTransfer = { types: ["Files"], files: [good, bad], dropEffect: "none" };
+    fireEvent.dragOver(library, { dataTransfer });
+    expect(screen.getByText("Drop to import these models.")).toBeVisible();
+    fireEvent.drop(library, { dataTransfer });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "notes.txt: Print Lab opens STL, 3MF, OBJ and GLB files.",
+    );
+    expect(api.printLabImportDropped).toHaveBeenCalledTimes(1);
+    expect(api.printLabImportDropped).toHaveBeenCalledWith(good);
+    expect(await screen.findByRole("button", { name: "Open new.stl" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("renames the selected split part and keeps it open", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(api.printLabRename).mockImplementation(async (name, newName) => {
+      if (newName === "taken") throw new Error("A model with that name already exists.");
+      const renamed = { name: "splits/bar/manifold/left.obj", format: "obj", splitOf: "bar" };
+      files = files.map((file) => (file.name === name ? renamed : file));
+      return renamed;
+    });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: `Open ${PART}` }));
+    await user.click(screen.getByRole("button", { name: `Rename ${PART}` }));
+    const input = screen.getByRole("textbox", { name: "New name" });
+    await user.clear(input);
+    await user.type(input, "taken");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("A model with that name already exists.");
+
+    await user.clear(screen.getByRole("textbox", { name: "New name" }));
+    await user.type(screen.getByRole("textbox", { name: "New name" }), "left");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    expect(
+      await screen.findByRole("button", { name: "Open splits/bar/manifold/left.obj" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: `Open ${PART}` })).not.toBeInTheDocument();
+  });
+
+  it("deletes only after confirmation and returns the viewport to the sample", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(api.printLabDelete).mockImplementation(async (name) => {
+      files = files.filter((file) => file.name !== name);
+    });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
+    await user.click(screen.getByRole("button", { name: "Delete bar.stl" }));
+    expect(api.printLabDelete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.printLabDelete).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Open bar.stl" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Delete bar.stl" }));
+    await user.click(screen.getByRole("button", { name: "Confirm delete" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Open bar.stl" })).not.toBeInTheDocument(),
+    );
+    expect(api.printLabDelete).toHaveBeenCalledWith("bar.stl");
+    expect(screen.getByRole("button", { name: "Sample cube" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: `Open ${PART}` })).toBeVisible();
+  });
+
+  it("shows new split parts after splitting a model", async () => {
+    const user = userEvent.setup({ delay: null });
+    files = [{ name: "long.stl", format: "stl" }];
+    vi.mocked(loadMesh).mockImplementation(
+      async () => new THREE.Mesh(new THREE.BoxGeometry(400, 20, 20), new THREE.MeshStandardMaterial()),
+    );
+    vi.mocked(api.printLabSplit).mockImplementation(async () => {
+      files.push({ name: "splits/long/long_1.stl", format: "stl", splitOf: "long" });
+      return {
+        route: "manifold",
+        skipped: [],
+        parts: [{ path: "long_1.stl", extents_mm: [200, 20, 20], fits: true }],
+        connectors: 0,
+        copilot: null,
+        purchased: false,
+      };
+    });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open long.stl" }));
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("button", { name: "Open splits/long/long_1.stl" })).toBeVisible();
+  });
+});

@@ -1,0 +1,151 @@
+.print-lab-library {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+
+.print-lab-library[data-dragging="true"] {
+  border-color: currentColor;
+  outline: 2px dashed currentColor;
+  outline-offset: -4px;
+}
+
+.print-lab-library-head,
+.print-lab-library-filters,
+.print-lab-library-actions,
+.print-lab-library-edit > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.print-lab-library-head h3 {
+  margin: 0 auto 0 0;
+}
+
+.print-lab-library-filters {
+  align-items: end;
+  margin-top: 12px;
+}
+
+.print-lab-library-filters label,
+.print-lab-library-edit label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.print-lab-library-filters label:first-child {
+  flex: 1 1 200px;
+}
+
+.print-lab-library input,
+.print-lab-library select {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.print-lab-library-hint {
+  margin: 8px 0;
+  font-size: 0.875rem;
+}
+
+.print-lab-library-list {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.print-lab-library-list h4 {
+  margin: 12px 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-list h4 span {
+  font-weight: 400;
+}
+
+.print-lab-library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.print-lab-library-card {
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.print-lab-library-card[data-selected="true"] {
+  border-color: currentColor;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.print-lab-library .print-lab-library-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.print-lab-library-thumb {
+  display: flex;
+  flex: 0 0 64px;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-size: 0.75rem;
+}
+
+.print-lab-library-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.print-lab-library-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-info strong {
+  font-size: 0.9rem;
+}
+
+.print-lab-library-actions {
+  margin-top: 8px;
+}
+
+.print-lab-library-edit {
+  margin-top: 8px;
+}
+
+.print-lab-library-edit p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-edit label {
+  margin-bottom: 8px;
+}
