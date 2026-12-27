@@ -171,8 +171,14 @@ export async function printLabImportDropped(file: File): Promise<ModelFile> {
   return call<ModelFile>("print_lab_import_dropped", { name: file.name, bytesBase64 });
 }
 
-export function printLabRename(name: string, newName: string): Promise<ModelFile> {
-  return call<ModelFile>("print_lab_rename_model", { name, newName });
+export function printLabRename(
+  name: string,
+  newName: string,
+): Promise<ModelFile & { movedSplits?: [string, string] }> {
+  return call<ModelFile & { movedSplits?: [string, string] }>("print_lab_rename_model", {
+    name,
+    newName,
+  });
 }
 
 export function printLabDelete(name: string): Promise<void> {

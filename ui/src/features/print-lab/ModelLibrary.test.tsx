@@ -186,6 +186,44 @@ describe("Print Lab model library", () => {
     expect(screen.getByRole("button", { name: `Open ${PART}` })).toBeVisible();
   });
 
+  it("keeps a selected split part open when its parent is renamed", async () => {
+    const user = userEvent.setup();
+    const moved = "splits/beam/manifold/bar_1.obj";
+    vi.mocked(api.printLabRename).mockImplementation(async () => {
+      files = files.map((file) => {
+        if (file.name === "bar.stl") return { ...file, name: "beam.stl" };
+        if (file.name === PART) return { ...file, name: moved, splitOf: "beam" };
+        return file;
+      });
+      return { name: "beam.stl", format: "stl", movedSplits: ["splits/bar", "splits/beam"] };
+    });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: `Open ${PART}` }));
+    await user.click(screen.getByRole("button", { name: "Rename bar.stl" }));
+    const input = screen.getByRole("textbox", { name: "New name" });
+    await user.clear(input);
+    await user.type(input, "beam");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    const group = await screen.findByRole("group", { name: "Split parts of beam" });
+    expect(within(group).getByRole("button", { name: `Open ${moved}` })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith(moved));
+  });
+
+  it("reloads the selected model when the library is refreshed", async () => {
+    const user = userEvent.setup();
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
+    expect(await screen.findByText(/Bounding box 20 × 20 × 20 mm/)).toBeVisible();
+    vi.mocked(loadMesh).mockImplementation(
+      async () => new THREE.Mesh(new THREE.BoxGeometry(60, 70, 80), new THREE.MeshStandardMaterial()),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh models" }));
+    expect(await screen.findByText(/Bounding box 60 × 70 × 80 mm/)).toBeVisible();
+  });
+
   it("shows new split parts after splitting a model", async () => {
     const user = userEvent.setup({ delay: null });
     files = [{ name: "long.stl", format: "stl" }];

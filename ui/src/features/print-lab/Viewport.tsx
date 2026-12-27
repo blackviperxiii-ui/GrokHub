@@ -171,6 +171,7 @@ export function Viewport({
   const [listed, setListed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [mutating, setMutating] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const listRequest = useRef(0);
@@ -261,6 +262,7 @@ export function Viewport({
       if (!imported) return;
       changedModels();
       await refreshModels();
+      if (currentPicked.current === imported.name) setPreviewRevision((n) => n + 1);
       pickModel(imported.name);
     } catch (err) {
       setActionError(errorText(err));
@@ -313,7 +315,12 @@ export function Viewport({
     setNotice(null);
     try {
       const renamed = await printLabRename(name, newName);
-      if (currentPicked.current === name) pickModel(renamed.name);
+      const current = currentPicked.current;
+      if (current === name) {
+        pickModel(renamed.name);
+      } else if (renamed.movedSplits && current.startsWith(`${renamed.movedSplits[0]}/`)) {
+        pickModel(`${renamed.movedSplits[1]}/${current.slice(renamed.movedSplits[0].length + 1)}`);
+      }
       setSplit((now) => (now.kind !== "idle" && now.model === name ? { kind: "idle" } : now));
       changedModels();
       await refreshModels();
@@ -390,6 +397,7 @@ export function Viewport({
         onDelete={deleteModel}
         onRefresh={() => {
           changedModels();
+          setPreviewRevision((n) => n + 1);
           void refreshModels();
         }}
       />
@@ -419,7 +427,7 @@ export function Viewport({
         <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
       )}
       {listError && <p role="alert">{listError}</p>}
-      <PickedModel key={picked} model={picked} pose={pose} split={splitHere} onSplit={() => void splitForK2Plus()} />
+      <PickedModel key={`${modelsKey}:${previewRevision}:${picked}`} model={picked} pose={pose} split={splitHere} onSplit={() => void splitForK2Plus()} />
     </div>
   );
 }

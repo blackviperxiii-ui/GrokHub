@@ -196,7 +196,26 @@ fn move_new(source: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamedModel {
+    #[serde(flatten)]
+    pub model: ModelFile,
+    /// Previous and new split folder identifiers, when the split parts moved too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_splits: Option<[String; 2]>,
+}
+
+#[cfg(test)]
 pub fn rename_model(config_dir: &Path, name: &str, new_name: &str) -> Result<ModelFile, String> {
+    rename_with_splits(config_dir, name, new_name).map(|r| r.model)
+}
+
+pub fn rename_with_splits(
+    config_dir: &Path,
+    name: &str,
+    new_name: &str,
+) -> Result<RenamedModel, String> {
     let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let source = library_path(config_dir, name)?;
     let format = format_of(&source).ok_or(UNSUPPORTED)?;
@@ -231,6 +250,64 @@ pub fn rename_model(config_dir: &Path, name: &str, new_name: &str) -> Result<Mod
     validate_filename(&target)?;
     let renamed = sibling(name, &target);
     let dest = source.with_file_name(&target);
+
+    let old_stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let new_stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let splits = models_dir(config_dir).join("splits");
+    let old_splits = splits.join(old_stem);
+    let new_splits = splits.join(new_stem);
+    let mut moved_splits = None;
+    if old_stem != new_stem {
+        match fs::symlink_metadata(&splits) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                match fs::symlink_metadata(&old_splits) {
+                    Ok(meta) => {
+                        if !meta.is_dir() || meta.file_type().is_symlink() {
+                            return Err(BAD_PATH.into());
+                        }
+                        let shared = super::list_models(config_dir)?.iter().any(|m| {
+                            m.name != name
+                                && Path::new(&m.name).file_stem().and_then(|s| s.to_str())
+                                    == Some(old_stem)
+                        });
+                        if !shared {
+                            match fs::symlink_metadata(&new_splits) {
+                                Ok(_) => {
+                                    let case_only =
+                                        old_stem.to_lowercase() == new_stem.to_lowercase();
+                                    let exact = fs::read_dir(&splits)
+                                        .map_err(|e| e.to_string())?
+                                        .filter_map(Result::ok)
+                                        .any(|e| e.file_name() == std::ffi::OsStr::new(new_stem));
+                                    if !case_only || exact {
+                                        return Err(
+                                            "A split folder with that name already exists. Choose another name."
+                                                .into(),
+                                        );
+                                    }
+                                }
+                                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    return Err(format!("Couldn't read the split folder: {e}"))
+                                }
+                            }
+                            moved_splits =
+                                Some([format!("splits/{old_stem}"), format!("splits/{new_stem}")]);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Couldn't read the split folder: {e}")),
+                }
+            }
+            Ok(_) => return Err(BAD_PATH.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Couldn't read the split folder: {e}")),
+        }
+    }
+
     if renamed != name {
         let case_only = name.to_lowercase() == renamed.to_lowercase();
         let exact_dest = match fs::read_dir(source.parent().unwrap_or(Path::new(""))) {
@@ -246,11 +323,41 @@ pub fn rename_model(config_dir: &Path, name: &str, new_name: &str) -> Result<Mod
             move_new(&source, &dest)?;
         }
     }
+    let mut renamed = renamed;
+    let mut dest = dest;
+    if let Some([from, to]) = &moved_splits {
+        if let Err(e) = fs::rename(&old_splits, &new_splits) {
+            let rollback = if dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .zip(source.file_name().and_then(|n| n.to_str()))
+                .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase())
+            {
+                fs::rename(&dest, &source).map_err(|e| e.to_string())
+            } else {
+                move_new(&dest, &source)
+            };
+            return Err(match rollback {
+                Ok(()) => format!("Couldn't rename the split folder: {e}"),
+                Err(back) => format!(
+                    "Couldn't rename the split folder: {e}. The model could not be restored: {back}"
+                ),
+            });
+        }
+        if let Some(rest) = renamed.strip_prefix(&format!("{from}/")) {
+            renamed = format!("{to}/{rest}");
+            dest = models_dir(config_dir);
+            dest.extend(renamed.split('/'));
+        }
+    }
     let parent = renamed
         .strip_prefix("splits/")
         .and_then(|rest| rest.split_once('/'))
         .map(|(parent, _)| parent.to_string());
-    Ok(model_file(renamed, format, &dest, parent))
+    Ok(RenamedModel {
+        model: model_file(renamed, format, &dest, parent),
+        moved_splits,
+    })
 }
 
 /// Move one confirmed model to a recoverable folder beside `print-lab/`.
@@ -356,10 +463,10 @@ pub(crate) async fn print_lab_rename_model(
     state: State<'_, ShellState>,
     name: String,
     new_name: String,
-) -> Result<ModelFile, String> {
+) -> Result<RenamedModel, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || rename_model(&dir, &name, &new_name))
+    tauri::async_runtime::spawn_blocking(move || rename_with_splits(&dir, &name, &new_name))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -474,9 +581,9 @@ mod tests {
         assert_eq!(fs::read(t.0.join("print-lab/taken.stl")).unwrap(), b"taken");
         assert_eq!(fs::read(t.0.join("print-lab/beam.stl")).unwrap(), b"parent");
 
-        let renamed = rename_model(&t.0, "splits/bar/manifold/part.obj", "left.obj").unwrap();
-        assert_eq!(renamed.name, "splits/bar/manifold/left.obj");
-        assert_eq!(renamed.split_of.as_deref(), Some("bar"));
+        let renamed = rename_model(&t.0, "splits/beam/manifold/part.obj", "left.obj").unwrap();
+        assert_eq!(renamed.name, "splits/beam/manifold/left.obj");
+        assert_eq!(renamed.split_of.as_deref(), Some("beam"));
         assert!(!part.exists());
 
         let cased = rename_model(&t.0, "beam.stl", "Beam.stl").unwrap();
@@ -488,7 +595,37 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["Beam.stl", "splits/bar/manifold/left.obj", "taken.stl"]
+            ["Beam.stl", "splits/Beam/manifold/left.obj", "taken.stl"]
+        );
+    }
+
+    #[test]
+    fn renaming_parent_moves_its_split_parts_without_overwriting() {
+        let t = Temp::new();
+        t.put("bar.stl", b"parent");
+        let part = t.put("splits/bar/manifold/part.stl", b"part");
+        t.put("splits/taken/other.stl", b"other");
+
+        assert!(rename_with_splits(&t.0, "bar.stl", "taken").is_err());
+        assert!(part.exists());
+        assert_eq!(fs::read(t.0.join("print-lab/bar.stl")).unwrap(), b"parent");
+
+        let renamed = rename_with_splits(&t.0, "bar.stl", "beam").unwrap();
+        assert_eq!(renamed.model.name, "beam.stl");
+        assert_eq!(
+            renamed.moved_splits,
+            Some(["splits/bar".to_string(), "splits/beam".to_string()])
+        );
+        assert!(!part.exists());
+        let listed = list_models(&t.0).unwrap();
+        let moved = listed
+            .iter()
+            .find(|m| m.name == "splits/beam/manifold/part.stl")
+            .unwrap();
+        assert_eq!(moved.split_of.as_deref(), Some("beam"));
+        assert_eq!(
+            fs::read(t.0.join("print-lab/splits/beam/manifold/part.stl")).unwrap(),
+            b"part"
         );
     }
 
