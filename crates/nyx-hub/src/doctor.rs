@@ -450,9 +450,6 @@ fn command_resolves(cmd: &str) -> bool {
     if path.is_absolute() || cmd.contains('/') || cmd.contains('\\') {
         return path.is_file();
     }
-    #[cfg(windows)]
-    let path_env = std::env::var("PATH").unwrap_or_default().replace(';', ":");
-    #[cfg(not(windows))]
     let path_env = std::env::var("PATH").unwrap_or_default();
     let home = nyx_core::user_home()
         .map(|p| p.to_string_lossy().into_owned())
@@ -608,6 +605,63 @@ mod tests {
         assert_eq!(broken.len(), 1, "{broken:?}");
         assert_eq!(broken[0].0, "weather");
         assert_eq!(broken[0].1, "definitely-not-a-real-mcp-binary-966");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_mcp_resolves_a_stdio_command_on_path() {
+        let d = temp("mcp-on-path");
+        let bindir = d.join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let name = "nyx-doctor-mcp-on-path-966";
+        std::fs::write(bindir.join(name), b"").unwrap();
+        std::fs::write(
+            d.join("mcp.json"),
+            format!(r#"{{"mcpServers":{{"local":{{"command":"{name}"}}}}}}"#),
+        )
+        .unwrap();
+        let prev = std::env::var_os("PATH");
+        let mut path = bindir.as_os_str().to_os_string();
+        if let Some(ref old) = prev {
+            path.push(if cfg!(windows) { ";" } else { ":" });
+            path.push(old);
+        }
+        unsafe { std::env::set_var("PATH", &path) };
+        let broken = broken_mcp_commands(&d);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("PATH", v) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+        assert!(broken.is_empty(), "{broken:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn broken_mcp_resolves_a_stdio_command_via_pathext() {
+        let d = temp("mcp-pathext");
+        let bindir = d.join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let name = "nyx-doctor-mcp-pathext-966";
+        std::fs::write(bindir.join(format!("{name}.cmd")), b"").unwrap();
+        std::fs::write(
+            d.join("mcp.json"),
+            format!(r#"{{"mcpServers":{{"local":{{"command":"{name}"}}}}}}"#),
+        )
+        .unwrap();
+        let prev = std::env::var_os("PATH");
+        let mut path = bindir.as_os_str().to_os_string();
+        if let Some(ref old) = prev {
+            path.push(";");
+            path.push(old);
+        }
+        unsafe { std::env::set_var("PATH", &path) };
+        let broken = broken_mcp_commands(&d);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("PATH", v) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+        assert!(broken.is_empty(), "{broken:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

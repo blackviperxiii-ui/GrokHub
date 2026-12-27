@@ -217,7 +217,11 @@ pub(crate) async fn export_error_reports(
     save: bool,
 ) -> Result<error_reports::Export, String> {
     let dir = state.config_dir.clone();
-    off_main(move || error_reports::export(&dir, save)).await?
+    let mut exported = off_main(move || error_reports::export(&dir, save)).await??;
+    if save {
+        error_reports::attach_reveal_token(&mut exported, &state.saves);
+    }
+    Ok(exported)
 }
 
 #[tauri::command]

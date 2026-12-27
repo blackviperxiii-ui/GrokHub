@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use nyx_core::desktop_mcp::DesktopWindows;
 #[cfg(not(any(target_os = "linux", windows)))]
 use nyx_core::desktop_mcp::{WindowGeom, WindowPrint, APPS_MSG, GEOMETRY_MSG, TRASH_MSG};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 use nyx_core::desktop_mcp::{WindowPrint, WindowRow};
 
 /// First window (in list order) whose title holds `want`, any case.

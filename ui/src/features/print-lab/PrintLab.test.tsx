@@ -1,0 +1,464 @@
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import * as THREE from "three";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PrintLab } from "./PrintLab";
+import * as api from "./api";
+import { loadMesh } from "./loadMesh";
+
+vi.mock("./api", () => ({
+  printLabFleet: vi.fn(),
+  printLabTelemetry: vi.fn(),
+  printLabModels: vi.fn(),
+  printLabPreview: vi.fn(),
+  printLabSplit: vi.fn(),
+  printLabEnsureMeshWorker: vi.fn(),
+  onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
+  printLabImport: vi.fn(),
+  printLabImportArtifact: vi.fn(),
+  printLabOpenFolder: vi.fn(),
+  printLabBlenderPreviews: vi.fn(),
+  printLabFilament: vi.fn(),
+}));
+
+vi.mock("./loadMesh", async (original) => ({
+  ...(await original<typeof import("./loadMesh")>()),
+  loadMesh: vi.fn(),
+}));
+
+vi.mock("@react-three/fiber", () => ({
+  Canvas: () => <div data-testid="scene" />,
+  useFrame: vi.fn(),
+  useThree: vi.fn(),
+}));
+
+function boxMesh(x: number, y: number, z: number) {
+  return new THREE.Mesh(new THREE.BoxGeometry(x, y, z), new THREE.MeshStandardMaterial());
+}
+
+const SPLIT_OK: api.SplitOutcome = {
+  route: "manifold_plane",
+  skipped: [],
+  parts: [
+    { path: "print-lab/splits/bar/bar_1.stl", extents_mm: [200, 40, 40], fits: true },
+    { path: "print-lab/splits/bar/bar_2.stl", extents_mm: [200, 40, 40], fits: true },
+  ],
+  connectors: 2,
+  copilot: null,
+  purchased: false,
+};
+
+describe("PrintLab", () => {
+  beforeEach(() => {
+    vi.mocked(api.printLabBlenderPreviews).mockReset();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }],
+    });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      name: "K2 Plus",
+      reachable: true,
+      error: null,
+      model: "K2 Plus",
+      bucket: "Moonraker",
+      state: "idle",
+      file: null,
+      progressPct: 0,
+      etaSecs: null,
+      layer: null,
+      layers: null,
+      nozzle: { now: 24, target: 0 },
+      bed: { now: 23, target: 0 },
+      chamber: null,
+      thumbnail: null,
+      slots: [
+        {
+          boxId: 1,
+          slotId: 0,
+          state: "rfid",
+          material: "PLA",
+          name: "Hyper PLA",
+          color: "#112233",
+          percent: 80,
+          selected: true,
+        },
+      ],
+      k2Plus: true,
+      calibrationDefault: true,
+    });
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bracket.stl", format: "stl" }]);
+    vi.mocked(api.printLabPreview).mockImplementation((name) =>
+      Promise.resolve({ name: name ?? "sample", format: "stl", bytesBase64: "" }),
+    );
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(20, 20, 20));
+    vi.mocked(api.printLabSplit).mockReset();
+    vi.mocked(api.printLabImport).mockReset();
+    vi.mocked(api.printLabImportArtifact).mockReset();
+    vi.mocked(api.printLabOpenFolder).mockReset();
+    vi.mocked(api.printLabOpenFolder).mockResolvedValue(undefined);
+    vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
+    vi.mocked(api.printLabFilament).mockResolvedValue({
+      spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
+    });
+  });
+
+  it("renders the four tabs and opens each pane", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(screen.getByRole("tab", { name: "Viewport" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Slicer" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Printers & CFS" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Filament Ledger" })).toBeVisible();
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Slicer" }));
+    expect(screen.getByText(/Slicing stays in a later phase/)).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
+    expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
+    expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("K2 Plus webcam")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Box 1 slot 1: PLA/)).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
+    expect(await screen.findByText(/PLA #112233/)).toBeVisible();
+  });
+
+  it("passes the selected Viewport model to HeadlessPreviews", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Headless Blender previews appear here/)).toBeVisible();
+    expect(api.printLabBlenderPreviews).toHaveBeenCalledWith(undefined);
+
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bracket.stl");
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith("bracket.stl");
+
+    await user.selectOptions(screen.getByLabelText("Model file"), "");
+    expect(api.printLabBlenderPreviews).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("hides Split for K2 Plus on the sample cube and on a model that fits", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Model file"), "bracket.stl");
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+  });
+
+  it("splits an oversized saved model, reports the parts, and refreshes headless previews", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockResolvedValue(SPLIT_OK);
+    render(<PrintLab />);
+    expect(await screen.findByText(/Too big for the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Split for K2 Plus" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Model file"), "bar.stl");
+    const split = await screen.findByRole("button", { name: "Split for K2 Plus" });
+    expect(split).toBeEnabled();
+    const previewCalls = vi.mocked(api.printLabBlenderPreviews).mock.calls.length;
+
+    await user.click(split);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Split into 2 parts and 2 connectors. Saved in print-lab/splits/bar.",
+    );
+    expect(api.printLabSplit).toHaveBeenCalledExactlyOnceWith("bar.stl");
+    expect(vi.mocked(api.printLabBlenderPreviews).mock.calls.length).toBeGreaterThan(previewCalls);
+  });
+
+  it("disables Split for K2 Plus while a split is running", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    let finish: (outcome: api.SplitOutcome) => void = () => {};
+    vi.mocked(api.printLabSplit).mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(screen.getByRole("button", { name: "Splitting…" })).toBeDisabled();
+    finish(SPLIT_OK);
+    expect(await screen.findByText(/Split into 2 parts/)).toBeVisible();
+  });
+
+  it("shows an empty-state helper when only the sample cube is available", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([]);
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(
+      screen.getByText("No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Import model…" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Open folder" })).toBeEnabled();
+  });
+
+  it("imports a model, refreshes the list, and selects it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels)
+      .mockResolvedValueOnce([{ name: "bracket.stl", format: "stl" }])
+      .mockResolvedValueOnce([
+        { name: "bracket.stl", format: "stl" },
+        { name: "imported.stl", format: "stl" },
+      ]);
+    vi.mocked(api.printLabImport).mockResolvedValue({ name: "imported.stl", format: "stl" });
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    expect(screen.queryByText(/No saved models yet/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Import model…" }));
+    expect(api.printLabImport).toHaveBeenCalledOnce();
+    expect(await screen.findByLabelText("Model file")).toHaveValue("imported.stl");
+    expect(screen.getByRole("option", { name: "imported.stl" })).toBeVisible();
+  });
+
+  it("shows an inline alert in plain language when import rejects a bad file", async () => {
+    const user = userEvent.setup();
+    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+    vi.mocked(api.printLabImport).mockRejectedValue(new Error("Print Lab opens STL, 3MF, OBJ and GLB files."));
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Import model…" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Print Lab opens STL, 3MF, OBJ and GLB files.");
+    expect(alert).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Import model…" })).toBeEnabled();
+    alert.mockRestore();
+  });
+
+  it("opens the Print Lab models folder", async () => {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    expect(await screen.findByText(/Fits the K2 Plus 350 mm cube/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Open folder" }));
+    expect(api.printLabOpenFolder).toHaveBeenCalledOnce();
+  });
+
+  it("shows a plain error when the split fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockRejectedValue(new Error("That model isn't in the Print Lab folder."));
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("That model isn't in the Print Lab folder.");
+    expect(screen.getByRole("button", { name: "Split for K2 Plus" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("shows mesh repair tool download progress while splitting", async () => {
+    const user = userEvent.setup();
+    let emit: ((progress: api.MeshWorkerProgress) => void) | undefined;
+    vi.mocked(api.onMeshWorkerProgress).mockImplementation(async (handler) => {
+      emit = handler;
+      return () => {};
+    });
+    let finish: (outcome: api.SplitOutcome) => void = () => {};
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Getting the mesh repair tool…");
+    act(() => {
+      emit?.({ received: 50, total: 100 });
+    });
+    expect(await screen.findByText("Downloading the mesh repair tool… 50%")).toBeVisible();
+    finish(SPLIT_OK);
+    expect(await screen.findByText(/Split into 2 parts/)).toBeVisible();
+  });
+
+  it("retries a failed split from the Retry button", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit)
+      .mockRejectedValueOnce(new Error("The mesh repair tool download did not match its checksum, so it was refused."))
+      .mockResolvedValueOnce(SPLIT_OK);
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The mesh repair tool download did not match its checksum, so it was refused.",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Split into 2 parts");
+    expect(api.printLabSplit).toHaveBeenCalledTimes(2);
+  });
+
+  async function openTab(name: string) {
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    await user.click(screen.getByRole("tab", { name }));
+    return user;
+  }
+
+  it("says no printers are saved only once the fleet has loaded empty", async () => {
+    let answer: (fleet: api.FleetView) => void = () => {};
+    vi.mocked(api.printLabFleet).mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await openTab("Printers & CFS");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading your printers…");
+    expect(screen.queryByText("No printers saved yet.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+
+    answer({ printers: [] });
+    expect(await screen.findByText("No printers saved yet.")).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("shows why the fleet didn't load and tries again on Retry", async () => {
+    vi.mocked(api.printLabFleet).mockRejectedValueOnce(new Error("fleet.toml is not readable"));
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your printers: fleet.toml is not readable");
+    expect(screen.queryByText("No printers saved yet.")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows why a printer check failed and tries again on Retry", async () => {
+    vi.mocked(api.printLabTelemetry).mockRejectedValueOnce(new Error("socket closed"));
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't check this printer: socket closed");
+    expect(screen.queryByText("Checking this printer…")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry K2 Plus" }));
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("offers Retry when a printer doesn't answer", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabTelemetry).mockResolvedValueOnce({ ...online, reachable: false, error: "No answer from 192.168.1.40." });
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByRole("alert")).toHaveTextContent("No answer from 192.168.1.40.");
+    await user.click(screen.getByRole("button", { name: "Retry K2 Plus" }));
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+  });
+
+  it("explains a USB printer without an error or a Retry that can't help", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [{ name: "K2 Plus", link: "USB", lan: false, k2Plus: true }] });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...online, reachable: false, error: "USB telemetry needs an explicit connection in Chat." });
+    await openTab("Printers & CFS");
+    expect(await screen.findByText("USB telemetry needs an explicit connection in Chat.")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
+  it("reads the printers and their temperatures again on Refresh", async () => {
+    const before = await api.printLabTelemetry("K2 Plus");
+    const user = await openTab("Printers & CFS");
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    vi.mocked(api.printLabFleet).mockResolvedValue({
+      printers: [{ name: "Garage K1", link: "192.168.1.41", lan: true, k2Plus: false }],
+    });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...before, nozzle: { now: 220, target: 220 } });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("heading", { name: "Garage K1" })).toBeVisible();
+    expect(await screen.findByText("Nozzle 220/220 °C")).toBeVisible();
+  });
+
+  it("states the calibration rule and offers no switch that would forget it", async () => {
+    await openTab("Printers & CFS");
+    expect(await screen.findByText(/levels and calibrates before each print/)).toBeVisible();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  });
+
+  it("claims nothing about calibration for a printer the app has no default for", async () => {
+    const online = await api.printLabTelemetry("K2 Plus");
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({ ...online, calibrationDefault: false });
+    await openTab("Printers & CFS");
+    expect(await screen.findByText("Nozzle 24/0 °C")).toBeVisible();
+    expect(screen.queryByText(/calibrat/i)).not.toBeInTheDocument();
+  });
+
+  it("shows a safe printer thumbnail and live job details, and skips unsafe URIs", async () => {
+    const user = userEvent.setup();
+    const safe = "data:image/png;base64,AAAA";
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      name: "K2 Plus",
+      reachable: true,
+      error: null,
+      model: "K2 Plus",
+      bucket: "Moonraker",
+      state: "printing",
+      file: "fixture.gcode",
+      progressPct: 42,
+      etaSecs: 125,
+      layer: 4,
+      layers: 10,
+      nozzle: { now: 210, target: 215 },
+      bed: { now: 59, target: 60 },
+      chamber: { now: 32, target: 35 },
+      thumbnail: safe,
+      slots: [],
+      k2Plus: true,
+      calibrationDefault: true,
+    });
+    const { rerender } = render(<PrintLab />);
+    await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
+    expect(await screen.findByText("fixture.gcode")).toBeVisible();
+    expect(screen.getByText("Layer 4/10")).toBeVisible();
+    expect(screen.getByText("ETA 3m")).toBeVisible();
+    expect(screen.getByText("Chamber 32/35 °C")).toBeVisible();
+    expect(screen.getByAltText("K2 Plus print preview")).toHaveAttribute("src", safe);
+    expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
+
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      ...(await api.printLabTelemetry("K2 Plus")),
+      thumbnail: "javascript:alert(1)",
+    });
+    rerender(<PrintLab key="unsafe" />);
+    await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
+    expect(await screen.findByText("fixture.gcode")).toBeVisible();
+    expect(screen.queryByAltText("K2 Plus print preview")).not.toBeInTheDocument();
+  });
+
+  it("opens on Printers and CFS when asked, and imports a Library model into Viewport", async () => {
+    vi.mocked(api.printLabImportArtifact).mockResolvedValue({ name: "part.stl", format: "stl" });
+    vi.mocked(api.printLabModels).mockImplementation(async () =>
+      vi.mocked(api.printLabImportArtifact).mock.calls.length > 0
+        ? [
+            { name: "bracket.stl", format: "stl" },
+            { name: "part.stl", format: "stl" },
+          ]
+        : [{ name: "bracket.stl", format: "stl" }],
+    );
+    const printers = render(<PrintLab startTab="printers" />);
+    expect(screen.getByRole("tab", { name: "Printers & CFS" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
+    printers.unmount();
+
+    render(<PrintLab startTab="viewport" importPath="/home/user/.config/NyxAgent/sessions/chat/attach/part.stl" />);
+    expect(api.printLabImportArtifact).toHaveBeenCalledWith(
+      "/home/user/.config/NyxAgent/sessions/chat/attach/part.stl",
+    );
+    await waitFor(() => expect(screen.getByLabelText("Model file")).toHaveValue("part.stl"));
+  });
+
+  it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {
+    vi.mocked(api.printLabFilament).mockRejectedValueOnce(new Error("ledger is locked"));
+    const user = await openTab("Filament Ledger");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load the filament ledger: ledger is locked");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/PLA #112233/)).toBeVisible();
+
+    vi.mocked(api.printLabFilament).mockResolvedValue({ spools: [] });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("No filament recorded yet.")).toBeVisible();
+  });
+});

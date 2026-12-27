@@ -7,7 +7,7 @@ use nyx_core::desktop_mcp::{
     LOCK_MSG,
 };
 
-use super::keys::{vk_mods, vk_of};
+use super::keys::{vk_mods, vk_of, windows_text_events, WindowsTextKey};
 
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
@@ -225,21 +225,14 @@ impl DesktopBackend for WindowsBackend {
             return Err(LOCK_MSG.into());
         }
         let mut inputs = Vec::new();
-        for ch in text.chars() {
-            if ch == '\n' || ch == '\r' {
-                inputs.push(Self::key_input(VK_RETURN, 0, 0));
-                inputs.push(Self::key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
-                continue;
-            }
-            for unit in utf16_units(ch) {
-                inputs.push(Self::key_input(0, unit, KEYEVENTF_UNICODE));
-                inputs.push(Self::key_input(
-                    0,
-                    unit,
-                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                ));
-            }
-        }
+        windows_text_events(text, |key, up| {
+            let (vk, scan, flags) = match key {
+                WindowsTextKey::Return => (VK_RETURN, 0, 0),
+                WindowsTextKey::Unicode(unit) => (0, unit, KEYEVENTF_UNICODE),
+            };
+            let flags = flags | if up { KEYEVENTF_KEYUP } else { 0 };
+            inputs.push(Self::key_input(vk, scan, flags));
+        });
         self.send(&inputs)
     }
 

@@ -390,4 +390,78 @@ describe("OnboardStage", () => {
     expect(await screen.findByText("Saved USER.md. Edit any of it later in Settings → Personal.")).toBeInTheDocument();
     expect(screen.getByText(note)).toBeInTheDocument();
   });
+
+  it("disables Back and Skip for now while saving on Review and finishes transitioning to Saved", async () => {
+    shell({ step: "review" });
+    const plain = mock.onboard.getMockImplementation()!;
+    let finish = () => {};
+    mock.onboard.mockImplementation((act) =>
+      act.act === "save"
+        ? new Promise((done) => {
+            finish = () => void plain(act).then(done);
+          })
+        : plain(act),
+    );
+    render(<OnboardStage after />);
+    const save = await screen.findByRole("button", { name: "Save" });
+    const back = screen.getByRole("button", { name: "Back" });
+    const skip = screen.getByRole("button", { name: "Skip for now" });
+    await userEvent.click(save);
+    expect(save).toBeDisabled();
+    expect(back).toBeDisabled();
+    expect(skip).toBeDisabled();
+    await userEvent.click(back);
+    await userEvent.click(skip);
+    expect(acts().filter((a) => a === "keep" || a === "skip")).toEqual([]);
+    finish();
+    expect(
+      await screen.findByText("Saved USER.md, SOUL.md, MEMORY.md and 2 Personal rows. Edit any of it later in Settings → Personal."),
+    ).toBeInTheDocument();
+  });
+
+  it("disables Cancel while saving in /import Review and finishes transitioning to Saved", async () => {
+    const doneState: OnboardReply = {
+      ...BASE,
+      pending: false,
+      stage: "done",
+      step: "done",
+      answers: EMPTY_ANSWERS,
+      openclaw: true,
+    };
+    const withNotes: Drafts = { ...DRAFTS, user: `${DRAFTS.user}\n## From OpenClaw USER.md\n\nLikes tea.\n` };
+    let finish = () => {};
+    mock.onboard.mockImplementation((act) => {
+      switch (act.act) {
+        case "view":
+          return Promise.resolve(doneState);
+        case "draft":
+          return Promise.resolve({ ...doneState, drafts: DRAFTS });
+        case "openclaw":
+          return Promise.resolve({ ...doneState, drafts: withNotes });
+        case "save":
+          return new Promise<OnboardReply>((done) => {
+            finish = () =>
+              done({
+                ...doneState,
+                pending: true,
+                saved: { files: ["USER.md"], skipped: [], rows: 0, amr: true },
+              });
+          });
+        default:
+          return Promise.resolve(doneState);
+      }
+    });
+    render(<OnboardStage after />);
+    await waitFor(() => expect(acts()).toEqual(["view"]));
+    window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { import: true } }));
+    const save = await screen.findByRole("button", { name: "Save" });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    await userEvent.click(save);
+    expect(save).toBeDisabled();
+    expect(cancel).toBeDisabled();
+    await userEvent.click(cancel);
+    expect(screen.getByRole("dialog", { name: "Check what I'll save" })).toBeInTheDocument();
+    finish();
+    expect(await screen.findByText("Saved USER.md. Edit any of it later in Settings → Personal.")).toBeInTheDocument();
+  });
 });

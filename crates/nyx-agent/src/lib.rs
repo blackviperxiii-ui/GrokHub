@@ -236,14 +236,15 @@ pub use retry::{
 };
 pub use run::{
     bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
-    JobToolSetGuard, LoopEvent, LoopIn, LoopOut, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP,
-    REPEAT_REPLAN, TRUNCATED_TOOL,
+    JobToolSetGuard, LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept,
+    BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
-    list_sessions, load_session, local_title, merge_history, message_pairs, reaction_rows,
+    list_sessions, load_session, local_title, merge_history, message_pairs, notify_history_changed,
+    reaction_rows,
     record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
     session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
     usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,

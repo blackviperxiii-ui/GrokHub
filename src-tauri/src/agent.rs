@@ -345,6 +345,21 @@ pub enum UiEvent {
         id: String,
         prompt: String,
     },
+    /// A rate-limit wait. `helper` is set when a helper hit it. Never saved
+    /// as reply text. `state` is `retrying`, `recovered`, or `cleared`.
+    Retry {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        helper: Option<String>,
+        attempt: u32,
+        state: String,
+    },
+    /// Session token totals. The chat footer shows them on a helper run.
+    /// Not saved as reply text.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        total_tokens: u64,
+    },
 }
 
 /// One finding on a findings card.
@@ -605,6 +620,20 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             }
             UiEvent::McpApp { id, app }
         }
+        AcpEvent::Retry {
+            helper,
+            attempt,
+            state,
+        } => UiEvent::Retry {
+            helper,
+            attempt,
+            state,
+        },
+        AcpEvent::Usage(usage) => UiEvent::Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+        },
         AcpEvent::Elicit(ask) => UiEvent::Elicit {
             id: ask.tool_call_id,
             server: ask.server_name,
@@ -3119,13 +3148,19 @@ mod tests {
                 warning: None,
             })
         );
-        nyx_agent::route::local_live::keep_line(id, "Qwen3-Coder 30B-A3B".into());
-        nyx_agent::route::local_live::keep_model(id, "qwen3-coder-30b-a3b-q4_k_m".into());
+        nyx_agent::route::local_live::keep_line(
+            id,
+            "NVIDIA Nemotron-Labs Cascade-3 30B-A3B".into(),
+        );
+        nyx_agent::route::local_live::keep_model(
+            id,
+            "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into(),
+        );
         assert_eq!(
             model_line_event(SessionMode::Chat, id),
             Some(UiEvent::ModelLine {
-                text: "Qwen3-Coder 30B-A3B".into(),
-                model: Some("qwen3-coder-30b-a3b-q4_k_m".into()),
+                text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B".into(),
+                model: Some("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into()),
                 under_bar: false,
                 warning: None,
             })
@@ -3171,6 +3206,19 @@ mod tests {
             })
             .expect("json"),
             serde_json::json!({"kind": "unsteered", "texts": ["then deploy"]})
+        );
+        assert_eq!(
+            ui_event(AcpEvent::Usage(nyx_core::wire::GrokUsage {
+                input_tokens: 4,
+                output_tokens: 6,
+                total_tokens: 10,
+                ..nyx_core::wire::GrokUsage::default()
+            })),
+            Some(UiEvent::Usage {
+                input_tokens: 4,
+                output_tokens: 6,
+                total_tokens: 10,
+            })
         );
         assert_eq!(
             serde_json::to_value(UiEvent::Awake).expect("json"),

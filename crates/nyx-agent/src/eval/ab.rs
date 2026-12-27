@@ -451,6 +451,9 @@ fn run_one_task(
     // Every arm and rerun reuses this id; the Auto judge keeps a chat's asks
     // in memory, so start clean or a later arm's judge sees earlier arms' asks.
     crate::auto_review::forget_asks(&session);
+    // The guard too, or each arm's first request counts as a break in the
+    // last arm's prefix.
+    crate::prefix_guard::forget(&crate::prefix_guard::run_key(&session, 0, None));
     let start = Instant::now();
     let prompts = std::iter::once(&task.prompt).chain(&task.followups);
     let mut done = None;

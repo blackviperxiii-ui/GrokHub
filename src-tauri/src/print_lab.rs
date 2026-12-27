@@ -1,0 +1,1000 @@
+//! Print Lab IPC: the saved Creality fleet, one printer's telemetry, preview
+//! meshes under the config folder, the filament ledger, oversized-model split,
+//! and Blender status for Fleet. Fleet shapes come from [`nyx_core::creality`];
+//! this module does not speak a printer protocol.
+
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine;
+use nyx_core::blender::view::{shots, status, Shots, Status};
+use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
+use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::{capabilities, ShellState};
+
+pub const MODELS_DIR: &str = "print-lab";
+pub const LEDGER_FILE: &str = "print-lab-filament.json";
+const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetCard {
+    pub name: String,
+    pub link: String,
+    pub lan: bool,
+    pub k2_plus: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetView {
+    pub printers: Vec<FleetCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TempView {
+    pub now: f32,
+    pub target: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotView {
+    pub box_id: i64,
+    pub slot_id: i64,
+    pub state: String,
+    pub material: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub percent: Option<f32>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryView {
+    pub name: String,
+    pub reachable: bool,
+    pub error: Option<String>,
+    pub model: Option<String>,
+    pub bucket: Option<String>,
+    pub state: Option<String>,
+    pub file: Option<String>,
+    pub progress_pct: Option<f32>,
+    pub eta_secs: Option<u64>,
+    pub layer: Option<u32>,
+    pub layers: Option<u32>,
+    pub nozzle: Option<TempView>,
+    pub bed: Option<TempView>,
+    pub chamber: Option<TempView>,
+    pub thumbnail: Option<String>,
+    pub slots: Vec<SlotView>,
+    pub k2_plus: bool,
+    pub calibration_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFile {
+    pub name: String,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewAsset {
+    pub name: String,
+    pub format: String,
+    pub bytes_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilamentSpool {
+    pub id: String,
+    pub material: String,
+    pub color: String,
+    pub grams: f32,
+    pub printer: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilamentLedger {
+    #[serde(default)]
+    pub spools: Vec<FilamentSpool>,
+}
+
+fn require_print_lab() -> Result<(), String> {
+    capabilities::needs(capabilities::current().print_lab, "Print Lab")
+}
+
+fn link_label(link: &Link) -> String {
+    match link {
+        Link::Lan { ip, .. } => ip.to_string(),
+        Link::Usb { path } => path.display().to_string(),
+    }
+}
+
+fn is_k2_plus(model: Option<&str>, name: &str) -> bool {
+    let hay = format!("{} {}", model.unwrap_or(""), name).to_ascii_lowercase();
+    hay.contains("k2 plus") || hay.contains("k2plus")
+}
+
+pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
+    let fleet = Fleet::load(config_dir)?;
+    let printers = fleet
+        .known(config_dir)
+        .into_iter()
+        .map(|(name, target)| FleetCard {
+            k2_plus: is_k2_plus(None, &name),
+            link: link_label(&target.link),
+            lan: matches!(&target.link, Link::Lan { .. }),
+            name,
+        })
+        .collect();
+    Ok(FleetView { printers })
+}
+
+fn slots_of(cfs: Option<&Cfs>) -> Vec<SlotView> {
+    let Some(cfs) = cfs else {
+        return Vec::new();
+    };
+    cfs.boxes
+        .iter()
+        .flat_map(|unit| {
+            unit.slots.iter().map(|slot| SlotView {
+                box_id: slot.at.box_id,
+                slot_id: slot.at.slot_id,
+                state: format!("{:?}", slot.state).to_ascii_lowercase(),
+                material: slot.material.clone(),
+                name: slot.name.clone(),
+                color: slot.color.clone(),
+                percent: slot.percent,
+                selected: slot.selected,
+            })
+        })
+        .collect()
+}
+
+fn temp_view(temp: Option<nyx_core::creality::Temp>) -> Option<TempView> {
+    temp.map(|t| TempView {
+        now: t.now,
+        target: t.target,
+    })
+}
+
+fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
+    let model = snap.fingerprint.model.clone();
+    let k2_plus = is_k2_plus(model.as_deref(), name);
+    let Telemetry {
+        state,
+        file,
+        progress_pct,
+        eta_secs,
+        layer,
+        layers,
+        nozzle,
+        bed,
+        chamber,
+        thumbnail,
+        ..
+    } = snap.telemetry;
+    TelemetryView {
+        name: name.to_string(),
+        reachable: true,
+        error: None,
+        model,
+        bucket: Some(snap.fingerprint.bucket.label().to_string()),
+        state: Some(state.label().to_string()),
+        file,
+        progress_pct,
+        eta_secs,
+        layer,
+        layers,
+        nozzle: temp_view(nozzle),
+        bed: temp_view(bed),
+        chamber: temp_view(chamber),
+        thumbnail,
+        slots: slots_of(snap.cfs.as_ref()),
+        k2_plus,
+        calibration_default: k2_plus,
+    }
+}
+
+fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
+    TelemetryView {
+        name: name.to_string(),
+        reachable: false,
+        error: Some(error),
+        model: None,
+        bucket: None,
+        state: None,
+        file: None,
+        progress_pct: None,
+        eta_secs: None,
+        layer: None,
+        layers: None,
+        nozzle: None,
+        bed: None,
+        chamber: None,
+        thumbnail: None,
+        slots: Vec::new(),
+        k2_plus,
+        calibration_default: k2_plus,
+    }
+}
+
+pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, String> {
+    let fleet = Fleet::load(config_dir)?;
+    let Some((found, target)) = fleet
+        .known(config_dir)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    else {
+        return Err("That printer isn't in the saved fleet.".into());
+    };
+    let k2_plus = is_k2_plus(None, &found);
+    // This endpoint may be polled with nobody here. Opening USB can restart
+    // a board mid-print; leave the explicit Connect approval to print3d.
+    if matches!(&target.link, Link::Usb { .. }) {
+        return Ok(unreachable(
+            &found,
+            k2_plus,
+            "USB telemetry needs an explicit connection in Chat.".into(),
+        ));
+    }
+    match nyx_core::creality::snapshot(&target) {
+        Ok(snap) => Ok(telemetry_from_snapshot(&found, snap)),
+        Err(error) => Ok(unreachable(&found, k2_plus, error)),
+    }
+}
+
+fn models_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(MODELS_DIR)
+}
+
+pub(crate) fn format_of(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    MODEL_EXTS.iter().copied().find(|allowed| *allowed == ext)
+}
+
+fn safe_model_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Pick a model file.".into());
+    }
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err("That model path isn't allowed.".into());
+    }
+    if format_of(candidate).is_none() {
+        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+    }
+    let root = models_dir(config_dir);
+    let path = root.join(candidate);
+    let root_canon = root.canonicalize().unwrap_or(root);
+    if let Ok(canon) = path.canonicalize() {
+        if !canon.starts_with(&root_canon) {
+            return Err("That model path isn't allowed.".into());
+        }
+        return Ok(canon);
+    }
+    Ok(path)
+}
+
+pub fn list_models(config_dir: &Path) -> Result<Vec<ModelFile>, String> {
+    let dir = models_dir(config_dir);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("The Print Lab models folder can't be read: {e}")),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(format) = format_of(&path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        files.push(ModelFile {
+            name: name.to_string(),
+            format: format.to_string(),
+        });
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+fn cube_stl() -> Vec<u8> {
+    let mut out = vec![0u8; 80];
+    out.extend_from_slice(&12u32.to_le_bytes());
+    let faces: [[f32; 9]; 12] = [
+        [0., 0., 0., 20., 0., 0., 20., 20., 0.],
+        [0., 0., 0., 20., 20., 0., 0., 20., 0.],
+        [0., 0., 20., 20., 20., 20., 20., 0., 20.],
+        [0., 0., 20., 0., 20., 20., 20., 20., 20.],
+        [0., 0., 0., 0., 0., 20., 20., 0., 20.],
+        [0., 0., 0., 20., 0., 20., 20., 0., 0.],
+        [0., 20., 0., 20., 20., 0., 20., 20., 20.],
+        [0., 20., 0., 20., 20., 20., 0., 20., 20.],
+        [0., 0., 0., 0., 20., 0., 0., 20., 20.],
+        [0., 0., 0., 0., 20., 20., 0., 0., 20.],
+        [20., 0., 0., 20., 0., 20., 20., 20., 20.],
+        [20., 0., 0., 20., 20., 20., 20., 20., 0.],
+    ];
+    for tri in faces {
+        out.extend_from_slice(&[0u8; 12]);
+        for v in tri {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out
+}
+
+/// Read a regular model with a hard cap even if it grows during the read.
+pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() || meta.len() > PREVIEW_MAX_BYTES {
+        return Err("That model is not a regular file under 32 MiB.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
+    if !file
+        .metadata()
+        .map_err(|_| "Couldn't read the model.")?
+        .is_file()
+    {
+        return Err("That model is not a regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Couldn't read the model.")?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is too large to preview.".into());
+    }
+    Ok(bytes)
+}
+
+pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAsset, String> {
+    let (file_name, format, bytes) = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        None => ("cube.stl".to_string(), "stl".to_string(), cube_stl()),
+        Some(name) => {
+            let path = safe_model_path(config_dir, name)?;
+            let format = format_of(&path)
+                .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ and GLB files.".to_string())?
+                .to_string();
+            let bytes = read_model_bytes(&path)?;
+            (name.to_string(), format, bytes)
+        }
+    };
+    Ok(PreviewAsset {
+        name: file_name,
+        format,
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// Copy a regular STL/3MF/OBJ/GLB under 32 MiB into the Print Lab folder.
+pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
+    let Some(format) = format_of(src) else {
+        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+    };
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "That model file has no name.".to_string())?;
+    if Path::new(name)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err("That model path isn't allowed.".into());
+    }
+    let bytes = read_import_bytes(src)?;
+    let dir = models_folder(config_dir)?;
+    let dest = dir.join(name);
+    std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save the model: {e}"))?;
+    Ok(ModelFile {
+        name: name.to_string(),
+        format: format.to_string(),
+    })
+}
+
+fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() {
+        return Err("That model is not a regular file.".into());
+    }
+    if meta.len() > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
+    if !file
+        .metadata()
+        .map_err(|_| "Couldn't read the model.")?
+        .is_file()
+    {
+        return Err("That model is not a regular file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Couldn't read the model.")?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    Ok(bytes)
+}
+
+pub fn models_folder(config_dir: &Path) -> Result<PathBuf, String> {
+    let dir = models_dir(config_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("The Print Lab models folder can't be opened: {e}"))?;
+    Ok(dir)
+}
+
+pub fn filament_ledger(config_dir: &Path) -> Result<FilamentLedger, String> {
+    match std::fs::read_to_string(config_dir.join(LEDGER_FILE)) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|_| "The filament ledger can't be read.".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FilamentLedger::default()),
+        Err(e) => Err(format!("The filament ledger can't be read: {e}")),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_fleet(state: State<'_, ShellState>) -> Result<FleetView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || fleet_view(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_telemetry(
+    state: State<'_, ShellState>,
+    name: String,
+) -> Result<TelemetryView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || telemetry_view(&dir, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_models(
+    state: State<'_, ShellState>,
+) -> Result<Vec<ModelFile>, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || list_models(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_preview(
+    state: State<'_, ShellState>,
+    name: Option<String>,
+) -> Result<PreviewAsset, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || preview_asset(&dir, name.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_filament(
+    state: State<'_, ShellState>,
+) -> Result<FilamentLedger, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || filament_ledger(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
+
+/// Fetch the mesh repair tool when this install does not already have it.
+#[tauri::command]
+pub(crate) async fn print_lab_ensure_mesh_worker(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_mesh_worker(&app, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+    if nyx_core::print3d::mesh_worker::worker_ready(config_dir) {
+        return Ok(());
+    }
+    nyx_core::print3d::mesh_worker::ensure_installed(
+        config_dir,
+        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &mut |progress| {
+            let _ = app.emit(MESH_WORKER_EVENT, progress);
+        },
+    )
+    .map(|_| ())
+}
+
+/// Split a Print Lab model that exceeds the K2 Plus build volume.
+#[tauri::command]
+pub(crate) async fn print_lab_split(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    name: String,
+) -> Result<SplitOutcome, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        split_retrying_missing_worker(&dir, &name, || ensure_mesh_worker(&app, &dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Split with whatever is already on this computer. Download the worker only
+/// when that split failed because the mesh repair tool is missing.
+fn split_retrying_missing_worker(
+    config_dir: &Path,
+    name: &str,
+    ensure: impl FnOnce() -> Result<(), String>,
+) -> Result<SplitOutcome, String> {
+    match split_named_model(config_dir, name) {
+        Ok(outcome) => Ok(outcome),
+        Err(why)
+            if !nyx_core::print3d::mesh_worker::worker_ready(config_dir)
+                && why.contains(nyx_core::print3d::mesh_worker::MISSING) =>
+        {
+            ensure()?;
+            split_named_model(config_dir, name)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// The views Blender rendered last, of the model called `name` when given.
+#[tauri::command]
+pub(crate) async fn print_lab_blender_previews(
+    state: State<'_, ShellState>,
+    name: Option<String>,
+) -> Result<Shots, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || shots(&dir, name.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Native picker, then copy into `print-lab/`. `None` when the picker closed.
+#[tauri::command]
+pub(crate) async fn print_lab_import(app: AppHandle) -> Result<Option<ModelFile>, String> {
+    require_print_lab()?;
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let dir = app.state::<ShellState>().config_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(path) = app
+                .dialog()
+                .file()
+                .set_title("Import a Print Lab model")
+                .add_filter(
+                    "Models",
+                    &["stl", "3mf", "obj", "glb", "STL", "3MF", "OBJ", "GLB"],
+                )
+                .blocking_pick_file()
+                .and_then(|p| p.into_path().ok())
+            else {
+                return Ok(None);
+            };
+            import_model(&dir, &path).map(Some)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(crate::attach::NO_PICKER.into())
+    }
+}
+
+/// Copy a Library/chat 3D artifact into `print-lab/`.
+#[tauri::command]
+pub(crate) async fn print_lab_import_artifact(
+    state: State<'_, ShellState>,
+    path: String,
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::artifacts::import_print_lab_model(&dir, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Reveal `<config_dir>/print-lab/` in the OS file manager.
+#[tauri::command]
+pub(crate) async fn print_lab_open_folder(state: State<'_, ShellState>) -> Result<(), String> {
+    require_print_lab()?;
+    capabilities::needs(cfg!(desktop), "Opening the Print Lab folder")?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = models_folder(&dir)?;
+        crate::privacy::open_folder(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Which Blender Fleet's Detected tools card shows, and whether its live
+/// bridge is on.
+#[tauri::command]
+pub(crate) async fn blender_status(state: State<'_, ShellState>) -> Result<Status, String> {
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || status(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, String> {
+    let input = safe_model_path(config_dir, name)?;
+    if !input.is_file() {
+        return Err("That model isn't in the Print Lab folder.".into());
+    }
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let output_dir = models_dir(config_dir).join("splits").join(stem);
+    let mut job = SplitJob::k2_plus(input, output_dir, config_dir.to_path_buf());
+    job.build_volume_mm = K2_PLUS_BUILD_MM;
+    let outcome = split_on_host(&job)?;
+    match outcome.not_split() {
+        Some(why) => Err(why),
+        None => Ok(outcome),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_core::creality::{FleetPrinter, Ports};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "print-lab-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fleet_lists_a_saved_k2_plus_by_name() {
+        let dir = temp_dir("fleet");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "K2 Plus".into(),
+            link: Link::Lan {
+                ip: "192.168.1.40".parse().unwrap(),
+                ports: Ports::default(),
+            },
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+        let view = fleet_view(&dir).unwrap();
+        assert_eq!(view.printers.len(), 1);
+        assert_eq!(view.printers[0].name, "K2 Plus");
+        assert_eq!(view.printers[0].link, "192.168.1.40");
+        assert!(view.printers[0].k2_plus);
+        assert!(view.printers[0].lan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_supplies_active_print_layer_eta_and_temperatures() {
+        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, Temp};
+        let snapshot = Snapshot {
+            fingerprint: Fingerprint {
+                bucket: Bucket::CrealityOs,
+                creality_ws: true,
+                mac: None,
+                model: Some("K2 Plus".into()),
+            },
+            telemetry: Telemetry {
+                state: JobState::Printing,
+                file: Some("fixture.gcode".into()),
+                progress_pct: Some(33.0),
+                eta_secs: Some(123),
+                layer: Some(3),
+                layers: Some(9),
+                nozzle: Some(Temp {
+                    now: 211.,
+                    target: 215.,
+                }),
+                bed: Some(Temp {
+                    now: 59.,
+                    target: 60.,
+                }),
+                chamber: None,
+                limits: Limits::default(),
+                light: None,
+                message: None,
+                thumbnail: None,
+                nozzle_material_status: None,
+            },
+            cfs: None,
+        };
+        let view = telemetry_from_snapshot("K2", snapshot);
+        assert_eq!(view.state.as_deref(), Some("printing"));
+        assert_eq!((view.layer, view.layers), (Some(3), Some(9)));
+        assert_eq!(view.eta_secs, Some(123));
+        assert_eq!(view.nozzle.unwrap().target, 215.0);
+        assert!(view.reachable);
+    }
+
+    #[test]
+    fn background_telemetry_never_opens_a_saved_usb_printer() {
+        let dir = temp_dir("usb");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "USB printer".into(),
+            link: Link::Usb {
+                path: dir.join("absent-port"),
+            },
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+        assert!(!fleet_view(&dir).unwrap().printers[0].lan);
+        let view = telemetry_view(&dir, "USB printer").unwrap();
+        assert!(!view.reachable);
+        assert!(view.error.unwrap().contains("explicit connection"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_rejects_parent_paths_and_serves_the_cube() {
+        let dir = temp_dir("preview");
+        assert!(preview_asset(&dir, Some("../secret.stl")).is_err());
+        let cube = preview_asset(&dir, None).unwrap();
+        assert_eq!(cube.name, "cube.stl");
+        assert_eq!(cube.format, "stl");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cube.bytes_base64)
+            .unwrap();
+        assert_eq!(&bytes[80..84], &12u32.to_le_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_reads_a_model_from_the_print_lab_folder() {
+        let dir = temp_dir("model");
+        let models = dir.join(MODELS_DIR);
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("part.stl"), cube_stl()).unwrap();
+        let listed = list_models(&dir).unwrap();
+        assert_eq!(
+            listed,
+            vec![ModelFile {
+                name: "part.stl".into(),
+                format: "stl".into()
+            }]
+        );
+        let preview = preview_asset(&dir, Some("part.stl")).unwrap();
+        assert_eq!(preview.name, "part.stl");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_filament_ledger_is_empty() {
+        let dir = temp_dir("ledger");
+        assert!(filament_ledger(&dir).unwrap().spools.is_empty());
+        std::fs::write(
+            dir.join(LEDGER_FILE),
+            r##"{"spools":[{"id":"a","material":"PLA","color":"#112233","grams":800,"printer":"K2 Plus"}]}"##,
+        )
+        .unwrap();
+        let ledger = filament_ledger(&dir).unwrap();
+        assert_eq!(ledger.spools[0].material, "PLA");
+        assert_eq!(ledger.spools[0].grams, 800.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn k2_plus_calibration_defaults_on() {
+        assert!(is_k2_plus(Some("K2 Plus"), "shop"));
+        assert!(is_k2_plus(None, "K2 Plus"));
+        assert!(!is_k2_plus(Some("K1 Max"), "corner"));
+    }
+
+    /// A 400 x 40 x 40 mm bar, longer than the K2 Plus.
+    fn bar_stl() -> Vec<u8> {
+        let corner = |i: usize| {
+            [
+                if i & 1 == 0 { 0.0f32 } else { 400.0 },
+                if i & 2 == 0 { 0.0 } else { 40.0 },
+                if i & 4 == 0 { 0.0 } else { 40.0 },
+            ]
+        };
+        let faces = [
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 6, 7],
+            [2, 7, 3],
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+        ];
+        let mut out = vec![0u8; 80];
+        out.extend((faces.len() as u32).to_le_bytes());
+        for face in faces {
+            out.extend([0u8; 12]);
+            for v in face.into_iter().flat_map(corner) {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend([0u8; 2]);
+        }
+        out
+    }
+
+    /// With no split tool on this computer the button says why. With Python
+    /// and the mesh worker's packages, the real worker cuts the bar.
+    #[test]
+    fn print_lab_split_makes_parts_that_fit_or_says_why() {
+        let dir = temp_dir("split");
+        let models = dir.join(MODELS_DIR);
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("bar.stl"), bar_stl()).unwrap();
+        let real = nyx_core::test_support::mesh_worker::python_with_mesh_packages().is_some();
+        match split_named_model(&dir, "bar.stl") {
+            Ok(got) => {
+                assert!(got.parts.len() >= 2, "{}", got.parts.len());
+                assert!(!got.purchased);
+                for part in &got.parts {
+                    assert!(part.path.is_file(), "{}", part.path.display());
+                    assert!(part.fits);
+                    assert!(part.extents_mm.iter().all(|mm| *mm <= 350.0));
+                }
+                if real {
+                    assert_eq!(got.route, nyx_core::print3d::SplitRoute::ManifoldPlane);
+                    assert!(got.connectors >= 1, "connectors={}", got.connectors);
+                }
+            }
+            Err(why) => {
+                assert!(!real, "{why}");
+                assert!(why.starts_with("Nothing was split: "), "{why}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_of_a_missing_model_does_not_download_the_worker() {
+        let dir = temp_dir("split-missing");
+        let mut downloaded = false;
+        let err = split_retrying_missing_worker(&dir, "nope.stl", || {
+            downloaded = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!downloaded);
+        assert_eq!(err, "That model isn't in the Print Lab folder.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_copies_a_model_and_rejects_bad_ext_or_size() {
+        let dir = temp_dir("import");
+        let src_dir = temp_dir("import-src");
+        let good = src_dir.join("part.stl");
+        std::fs::write(&good, cube_stl()).unwrap();
+        let imported = import_model(&dir, &good).unwrap();
+        assert_eq!(
+            imported,
+            ModelFile {
+                name: "part.stl".into(),
+                format: "stl".into()
+            }
+        );
+        assert_eq!(
+            std::fs::read(dir.join(MODELS_DIR).join("part.stl")).unwrap(),
+            cube_stl()
+        );
+        assert_eq!(
+            list_models(&dir).unwrap(),
+            vec![ModelFile {
+                name: "part.stl".into(),
+                format: "stl".into()
+            }]
+        );
+
+        let bad = src_dir.join("notes.txt");
+        std::fs::write(&bad, b"not a model").unwrap();
+        assert_eq!(
+            import_model(&dir, &bad).unwrap_err(),
+            "Print Lab opens STL, 3MF, OBJ and GLB files."
+        );
+
+        let huge = src_dir.join("huge.stl");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(PREVIEW_MAX_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            import_model(&dir, &huge).unwrap_err(),
+            "That model is over 32 MiB."
+        );
+        assert!(!dir.join(MODELS_DIR).join("huge.stl").exists());
+        assert!(!dir.join(MODELS_DIR).join("notes.txt").exists());
+
+        let folder = models_folder(&dir).unwrap();
+        assert_eq!(folder, dir.join(MODELS_DIR));
+        assert!(folder.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_artifact_copies_a_chat_model_and_rejects_outside_paths() {
+        let dir = temp_dir("artifact-import");
+        let attach = dir.join("sessions").join("shell-1").join("attach");
+        std::fs::create_dir_all(&attach).unwrap();
+        let src = attach.join("part.stl");
+        std::fs::write(&src, cube_stl()).unwrap();
+        let imported =
+            crate::artifacts::import_print_lab_model(&dir, &src.display().to_string()).unwrap();
+        assert_eq!(imported.name, "part.stl");
+        assert_eq!(imported.format, "stl");
+        assert_eq!(
+            std::fs::read(dir.join(MODELS_DIR).join("part.stl")).unwrap(),
+            cube_stl()
+        );
+
+        let outside = dir.join("secret.stl");
+        std::fs::write(&outside, cube_stl()).unwrap();
+        assert!(
+            crate::artifacts::import_print_lab_model(&dir, &outside.display().to_string()).is_err()
+        );
+        assert!(!dir.join(MODELS_DIR).join("secret.stl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

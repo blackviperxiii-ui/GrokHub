@@ -160,6 +160,10 @@ fn open_knows_each_folder_and_refuses_others() {
     let (config, home) = (d.join("config"), d.join("home"));
     change(&config, &d.join("files"));
     assert_eq!(
+        folder_for(&config, Some(&home), "files").expect("files"),
+        d.join("files")
+    );
+    assert_eq!(
         folder_for(&config, Some(&home), "Reports").expect("reports"),
         d.join("files/Reports")
     );
@@ -172,4 +176,40 @@ fn open_knows_each_folder_and_refuses_others() {
         folder_for(&config, Some(&home), "Secrets").unwrap_err(),
         "No folder called Secrets."
     );
+}
+
+#[test]
+fn apply_change_updates_root_handles_cancel_and_rejects_invalid_path() {
+    let d = dir("apply-change");
+    let config = d.join("config");
+    let before = user_files::files_root(&config);
+
+    let cancelled = apply_change(&config, None);
+    assert_eq!(cancelled.status, "");
+    assert_eq!(user_files::files_root(&config), before);
+    assert!(!cancelled.view.can_reset);
+
+    let bad = apply_change(&config, Some(Path::new("relative-folder")));
+    assert_eq!(bad.status, "Can't use that folder: pick a full folder path.");
+    assert_eq!(user_files::files_root(&config), before);
+    assert!(!bad.view.can_reset);
+
+    let picked = d.join("custom-files");
+    let updated = apply_change(&config, Some(&picked));
+    assert_eq!(
+        updated.status,
+        format!(
+            "New files go to {}. Files already saved stay where they are.",
+            picked.display()
+        )
+    );
+    assert_eq!(user_files::files_root(&config), picked);
+    assert_eq!(
+        updated.view.files_line,
+        format!(
+            "Your files: {}. Exports, recordings, images and reports go here.",
+            picked.display()
+        )
+    );
+    assert!(updated.view.can_reset);
 }

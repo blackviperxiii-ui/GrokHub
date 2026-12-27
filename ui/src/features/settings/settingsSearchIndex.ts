@@ -300,6 +300,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "What Nyx Learned & Growth",
   },
   {
+    id: "personality-get-to-know",
+    section: "personality",
+    label: "Run Get to know you",
+    help: "Answer a few questions so Nyx knows how you like to work.",
+    keywords: ["get to know you", "onboarding", "questions", "about me"],
+    targetText: "Run Get to know you",
+    requires: (c) => Boolean(c.autoSetup),
+  },
+  {
     id: "personality-adults-heat",
     section: "personality",
     label: "Adults-only and Heat",

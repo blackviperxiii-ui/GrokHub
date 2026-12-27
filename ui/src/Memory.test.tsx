@@ -1,4 +1,4 @@
-import { notifyPersonalChange } from "./personalChanges";
+import { notifyPersonalChange } from "./features/memory/personalChanges";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,6 +55,14 @@ const api = vi.hoisted(() => ({
   exportMemoryWiki: vi.fn<() => Promise<string>>(),
   wipePersonal:
     vi.fn<() => Promise<{ removed: number; locked: number; notes: MemoryNotes }>>(),
+}));
+
+vi.mock("./features/personal-locations/api", () => ({
+  getPersonalLocations: vi.fn(async () => ({ activeId: null, locations: [] })),
+  searchPersonalLocations: vi.fn(async () => []),
+  addPersonalLocation: vi.fn(),
+  setActivePersonalLocation: vi.fn(),
+  removePersonalLocation: vi.fn(),
 }));
 
 vi.mock("./api", () => ({
@@ -207,6 +215,12 @@ describe("Memory", () => {
 
   afterEach(() => {
     resetEditorDirtyForTests();
+  });
+
+  it("shows the Locations section on Personal", async () => {
+    api.getMemory.mockResolvedValue(notes());
+    render(<Memory />);
+    expect(await screen.findByRole("region", { name: "Locations" })).toBeInTheDocument();
   });
 
   it("links from desktop Personal to the Growth timeline", async () => {

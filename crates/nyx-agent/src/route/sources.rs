@@ -45,7 +45,7 @@ pub fn fetch_xai_api_key(config_dir: &Path, bearer: &str) -> Result<Value, Strin
         .any_status()
         .call()
         .map_err(|e| e.to_string())?;
-    if resp.status() >= 400 {
+    if !success_status(resp.status()) {
         return Err(format!("HTTP {}", resp.status()));
     }
     let body = read_capped(resp)?;
@@ -57,12 +57,22 @@ pub const PROBE_CLASS: &str = "background:probe";
 /// A listing body larger than this is refused.
 const BODY_CAP: u64 = 4 * 1024 * 1024;
 
-fn agent(timeout: Duration) -> nyx_core::http::Agent {
-    nyx_core::http::agent(nyx_core::http::Opts {
+fn agent_opts(timeout: Duration) -> nyx_core::http::Opts {
+    nyx_core::http::Opts {
         connect: Duration::from_secs(15),
         overall: Some(timeout),
+        redirects: 0,
+        public_only: true,
         ..Default::default()
-    })
+    }
+}
+
+fn agent(timeout: Duration) -> nyx_core::http::Agent {
+    nyx_core::http::agent(agent_opts(timeout))
+}
+
+fn success_status(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 fn read_capped(resp: nyx_core::http::Response) -> Result<String, String> {
@@ -99,7 +109,7 @@ impl XaiApiSource {
             .any_status()
             .call()
             .map_err(|e| e.to_string())?;
-        if resp.status() >= 400 {
+        if !success_status(resp.status()) {
             return Err(format!("HTTP {}", resp.status()));
         }
         read_capped(resp)
@@ -214,7 +224,7 @@ impl ProbeTransport for XaiProbeTransport {
             .any_status()
             .send_json(call.body.clone());
         let resp = match resp {
-            Ok(r) if r.status() >= 400 => {
+            Ok(r) if !success_status(r.status()) => {
                 return Ok(ProbeReply {
                     status: r.status(),
                     latency_ms: started.elapsed().as_millis() as u64,
@@ -361,6 +371,51 @@ pub fn eval_span(call: &ProbeCall, reply: &ProbeReply) -> Span {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_agent_refuses_private_ips_and_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let timeout = Duration::from_secs(2);
+        let opts = agent_opts(timeout);
+        assert!(opts.public_only);
+        assert_eq!(opts.redirects, 0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        assert!(agent(timeout).get(&url).call().is_err());
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        drop(listener);
+
+        // Same options, with the resolver permitted to reach only our fixture.
+        let fixture_agent = nyx_core::http::agent(nyx_core::http::Opts {
+            public_only: false,
+            ..agent_opts(timeout)
+        });
+        for status in [301, 307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/models", listener.local_addr().unwrap());
+            let task = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 {status} Redirect\r\nLocation: /unauthorized-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            let resp = fixture_agent.get(&url).any_status().call().unwrap();
+            assert_eq!(resp.status(), status);
+            assert!(!success_status(resp.status()));
+            task.join().unwrap();
+        }
+        assert!(success_status(200));
+    }
+
     use super::*;
     use nyx_core::model_registry::probe::{tool_call, ProbeKind};
 

@@ -184,7 +184,7 @@ pub const LIST_MAX: usize = 300;
 /// turns, so a big starter list never makes one check slow.
 pub const LIST_PER_RUN: usize = 16;
 /// Interest topics searched on Hacker News, Reddit and Web search per run.
-pub const TOPIC_QUERIES: usize = 3;
+pub const TOPIC_QUERIES: usize = 6;
 /// Most results kept from one DuckDuckGo Lite page.
 pub const WEB_SEARCH_MAX: usize = 10;
 /// How far back a topic search looks.
@@ -2374,10 +2374,7 @@ pub fn item_area(item: &SourceItem, because: Option<&str>) -> String {
     text.push_str(&item.title);
     text.push(' ');
     text.push_str(&item.summary);
-    if let Some(pack) = crate::pulse_starter::PACKS
-        .iter()
-        .find(|pack| pack.named_in(&text))
-    {
+    if let Some(pack) = crate::pulse_starter::best_pack_named_in(&text) {
         return pack.id.to_string();
     }
     if let Ok(entry) = canonical_entry(item.kind, &item.url) {
@@ -2454,7 +2451,12 @@ pub fn pick_new_mixed(
     explore_areas: &[String],
 ) -> Vec<Ranked> {
     let eligible = eligible_ranked(ranked, cache, posted_urls, posted_titles);
-    let mixed = crate::pulse::mix_by_area(eligible, |r| item_area(&r.item, r.because.as_deref()));
+    let mixed = crate::pulse_diversity::mix_and_cap(
+        eligible,
+        |r| item_area(&r.item, r.because.as_deref()),
+        3,
+        ranked.len().max(POSTS_PER_RUN),
+    );
     let wants_explore = |r: &Ranked| {
         let area = item_area(&r.item, r.because.as_deref());
         (!shown_areas.is_empty() && !shown_areas.iter().any(|a| a == &area))
@@ -3165,13 +3167,16 @@ mod tests {
             vec![
                 format!("https://hn.algolia.com/api/v1/search?query=air%20compressors&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
                 format!("https://hn.algolia.com/api/v1/search?query=Rust&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
+                format!("https://hn.algolia.com/api/v1/search?query=xAI&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
                 format!("https://hn.algolia.com/api/v1/search?query=F1&tags=story&numericFilters=created_at_i%3E{since}&hitsPerPage=10"),
                 "https://www.reddit.com/r/rust/hot.json?limit=15&raw_json=1".to_string(),
                 "https://www.reddit.com/search.json?q=air%20compressors&sort=top&t=week&limit=10&raw_json=1".to_string(),
                 "https://www.reddit.com/search.json?q=Rust&sort=top&t=week&limit=10&raw_json=1".to_string(),
+                "https://www.reddit.com/search.json?q=xAI&sort=top&t=week&limit=10&raw_json=1".to_string(),
                 "https://www.reddit.com/search.json?q=F1&sort=top&t=week&limit=10&raw_json=1".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=air%20compressors".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=Rust".to_string(),
+                "https://lite.duckduckgo.com/lite/?q=xAI".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=F1".to_string(),
                 "https://github.com/emilk/egui/releases.atom".to_string(),
                 "https://www.youtube.com/feeds/videos.xml?channel_id=UCxxxxxxxxxxxxxxxxxxxxxx".to_string(),
@@ -3207,6 +3212,7 @@ mod tests {
                 "https://lite.duckduckgo.com/lite/?q=Rust".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=xAI".to_string(),
                 "https://lite.duckduckgo.com/lite/?q=F1".to_string(),
+                "https://lite.duckduckgo.com/lite/?q=extra".to_string(),
             ]
         );
         let mut off = s;
@@ -3946,16 +3952,31 @@ mod tests {
             .collect();
         assert_eq!(
             topic_queries(&topics, 0),
-            vec!["Rust".to_string(), "xAI".into(), "F1".into()]
+            vec![
+                "Rust".to_string(),
+                "xAI".into(),
+                "F1".into(),
+                "compressors".into()
+            ]
         );
         assert_eq!(
             topic_queries(&topics, 1),
-            vec!["Rust".to_string(), "xAI".into(), "F1".into()],
-            "distinct areas fill the three searches before a fourth topic"
+            vec![
+                "Rust".to_string(),
+                "xAI".into(),
+                "F1".into(),
+                "compressors".into()
+            ],
+            "distinct areas fill the searches before a later topic"
         );
         assert_eq!(
             topic_queries(&topics, 2),
-            vec!["Rust".to_string(), "xAI".into(), "F1".into()]
+            vec![
+                "Rust".to_string(),
+                "xAI".into(),
+                "F1".into(),
+                "compressors".into()
+            ]
         );
         assert_eq!(
             topic_queries(&topics[..2], 9),
@@ -4141,12 +4162,12 @@ mod tests {
             .map(|t| (*t).into())
             .collect();
         let got = topic_queries(&topics, 0);
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 4);
         let areas: Vec<String> = got.iter().map(|t| topic_area(t)).collect();
         let mut uniq = areas.clone();
         uniq.sort();
         uniq.dedup();
-        assert_eq!(uniq.len(), 3, "{got:?} {areas:?}");
+        assert!(uniq.len() >= 3, "{got:?} {areas:?}");
         assert!(got.iter().any(|t| t == "Rust"));
         assert!(got.iter().any(|t| t == "F1"));
     }
@@ -4435,7 +4456,7 @@ mod tests {
             &["Helldivers 2".into()],
             NOW,
         );
-        assert_eq!(reqs.len(), 3);
+        assert!(reqs.len() >= 3 && reqs.len() <= TOPIC_QUERIES);
         assert!(reqs.iter().all(|r| r.url.contains("search_by_date?query=")));
         assert!(reqs
             .iter()

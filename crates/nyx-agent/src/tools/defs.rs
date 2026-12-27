@@ -5,9 +5,10 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    code_explore, connections, control, desktop, glob, grep, home_assistant, list_dir, local_ai,
-    lsp, media, models_check, mods, preference, ptc, read_file, repo_map, run_routine,
-    save_routine, search_replace, session_search, shell, show_panel, web_fetch, web_search, write,
+    blender, cad, code_explore, connections, control, desktop, glob, grep, home_assistant,
+    list_dir, local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file,
+    repo_map, run_routine, save_routine, search_replace, session_search, shell, show_panel,
+    web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -58,6 +59,25 @@ fn home_assistant_action_on(gate: &Gate) -> bool {
     not_readonly(gate) && home_assistant::available()
 }
 
+/// Only once the person saved a printer, so other lists stay as they were.
+fn print3d_on(_gate: &Gate) -> bool {
+    print3d::known()
+}
+
+/// A person has to be here to see the machine (`crate::gate::is_physical`).
+fn print3d_action_on(gate: &Gate) -> bool {
+    look_on(gate) && print3d::known()
+}
+
+/// Only with Blender on this computer, so other lists stay as they were.
+fn blender_on(gate: &Gate) -> bool {
+    not_readonly(gate) && blender::installed()
+}
+
+fn blender_here(gate: &Gate) -> bool {
+    look_on(gate) && blender::installed()
+}
+
 /// Only once the person has a routine the chat may start, so other lists stay
 /// as they were.
 fn routines_on(gate: &Gate) -> bool {
@@ -88,7 +108,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 27] = [
+    static DEFS: [ToolDef; 32] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -272,6 +292,41 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: home_assistant_on,
         },
         ToolDef {
+            name: print3d::PRINTERS,
+            blurb: "Find and list 3D printers",
+            defer: true,
+            schema: print3d::printers_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: print3d::STATUS,
+            blurb: "Read a 3D printer's status and filament slots",
+            defer: true,
+            schema: print3d::status_schema,
+            visible: print3d_on,
+        },
+        ToolDef {
+            name: print3d::PREFLIGHT,
+            blurb: "Check that a 3D print can start",
+            defer: true,
+            schema: print3d::preflight_schema,
+            visible: print3d_on,
+        },
+        ToolDef {
+            name: blender::INSPECT,
+            blurb: "Read a 3D model with Blender",
+            defer: true,
+            schema: blender::inspect_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: cad::STATUS,
+            blurb: "Check local CAD and Gen3D readiness",
+            defer: true,
+            schema: cad::status_schema,
+            visible: always,
+        },
+        ToolDef {
             name: ptc::NAME,
             blurb: "Run a multi-tool Python script",
             defer: true,
@@ -285,7 +340,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 38] = [
+    static DEFS: [ToolDef; 48] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -518,6 +573,76 @@ pub fn action_defs() -> &'static [ToolDef] {
             defer: true,
             schema: home_assistant::run_scene_schema,
             visible: home_assistant_action_on,
+        },
+        ToolDef {
+            name: print3d::ADD,
+            blurb: "Save a 3D printer",
+            defer: true,
+            schema: print3d::add_schema,
+            visible: look_on,
+        },
+        ToolDef {
+            name: print3d::UPLOAD,
+            blurb: "Copy a sliced file to a 3D printer",
+            defer: true,
+            schema: print3d::upload_schema,
+            visible: print3d_action_on,
+        },
+        ToolDef {
+            name: print3d::START,
+            blurb: "Start a checked 3D print on the person's tap",
+            defer: true,
+            schema: print3d::start_schema,
+            visible: print3d_action_on,
+        },
+        ToolDef {
+            name: print3d::CONTROL,
+            blurb: "Pause, stop, heat or move a 3D printer on the person's tap",
+            defer: true,
+            schema: print3d::control_schema,
+            visible: print3d_action_on,
+        },
+        ToolDef {
+            name: blender::RUN_SCRIPT,
+            blurb: "Run a Python script in Blender",
+            defer: true,
+            schema: blender::run_script_schema,
+            visible: blender_on,
+        },
+        ToolDef {
+            name: blender::PREVIEW,
+            blurb: "Render four views of a 3D model",
+            defer: true,
+            schema: blender::preview_schema,
+            visible: blender_on,
+        },
+        ToolDef {
+            name: blender::INSTALL_BRIDGE,
+            blurb: "Add Nyx's bridge to the person's Blender",
+            defer: true,
+            schema: blender::install_bridge_schema,
+            visible: blender_here,
+        },
+        ToolDef {
+            name: cad::COMPILE,
+            blurb: "Compile parametric CAD and export watertight 3MF",
+            defer: true,
+            schema: cad::compile_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: cad::GEN3D,
+            blurb: "Generate local 3D mesh via ComfyUI ROCm and repair",
+            defer: true,
+            schema: cad::gen3d_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: cad::REPAIR_EXPORT,
+            blurb: "Repair a mesh and export verified watertight 3MF",
+            defer: true,
+            schema: cad::repair_export_schema,
+            visible: not_readonly,
         },
         ToolDef {
             name: show_panel::SHOW_PANEL,

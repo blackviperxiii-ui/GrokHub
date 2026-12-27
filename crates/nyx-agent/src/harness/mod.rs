@@ -170,6 +170,7 @@ pub use git_words::{
     command_may_push, git_call, git_compiled_in, git_may_push, git_path_changed, git_runs_own,
     is_git_name, plain_assignment, read_shell, GitCall, Run, ShellRead, HIDDEN,
 };
+pub(crate) use hard::script_words;
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,

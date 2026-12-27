@@ -303,6 +303,9 @@ const BACKGROUND_TOOLS: &[&str] = &[
     "connection_find",
     "automation_list",
     "know_me_tags",
+    // A 3D printer's status and CFS. Nothing that acts on one is ever here.
+    "print3d_printers",
+    "print3d_status",
 ];
 
 #[cfg(test)]

@@ -74,6 +74,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./features/print-lab/ModelArtifactPreview", () => ({ ModelArtifactPreview: ({path}: {path: string}) => <div role="img" aria-label={`3D preview for ${path}`} /> }));
 
 import {
   filterGames,
@@ -322,6 +323,24 @@ describe("Library", () => {
     expect(api.companionFrame).toHaveBeenCalledWith(42, 0, null);
     expect(await detail.findByRole("region", { name: "World of Warcraft" })).toBeVisible();
     expect(api.gameWow).toHaveBeenCalled();
+  });
+
+  it("asks about the selected game with a Chat draft and does not send it", async () => {
+    const onAsk = vi.fn<(text: string) => void>();
+    api.getLibrary.mockResolvedValue({ steamFound: true, games: GAMES.slice(0, 1) });
+    api.getBattlenet.mockResolvedValue({ found: true, games: BNET });
+    render(<Library onAsk={onAsk} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Portal 2" }));
+    const steamDetail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(steamDetail.getByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenLastCalledWith("About Portal 2: ");
+
+    await userEvent.click(screen.getByRole("button", { name: "World of Warcraft" }));
+    const bnetDetail = within(screen.getByRole("complementary", { name: "Game details" }));
+    await userEvent.click(bnetDetail.getByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(2);
+    expect(onAsk).toHaveBeenLastCalledWith("About World of Warcraft: ");
   });
 
   it("mounts GW2, ESO and OSRS screens for their Steam tiles", async () => {
@@ -1070,6 +1089,40 @@ describe("Library", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("folder is gone");
     expect(screen.getByRole("status")).not.toHaveTextContent("[object Object]");
     expect(screen.getByRole("status")).not.toHaveTextContent("Error:");
+  });
+
+  it("opens and closes a 3D artifact inline in the desktop gallery", async () => {
+    const path = "/home/user/.config/NyxAgent/sessions/model-chat/attach/part.stl";
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([{ id:"model-chat:attach:part.stl", kind:"model3d", name:"part.stl", path, chatId:"model-chat", chatTitle:"Design chat", created:1700000000000 }]);
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library />);
+      await userEvent.click(screen.getByRole("button", {name:"Artifacts"}));
+      await screen.findByRole("button", {name:"Open part.stl"});
+      expect(screen.queryByRole("img",{name:`3D preview for ${path}`})).toBeNull();
+      await userEvent.click(screen.getByRole("button",{name:"Preview 3D model"}));
+      expect(screen.getByRole("img",{name:`3D preview for ${path}`})).toBeVisible();
+      expect(api.openChatArtifact).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button",{name:"Close preview"}));
+      expect(screen.queryByRole("img",{name:`3D preview for ${path}`})).toBeNull();
+    } finally { delete win.__TAURI_INTERNALS__; }
+  });
+
+  it("opens a 3D artifact in Print Lab from the gallery", async () => {
+    const path = "/home/user/.config/NyxAgent/sessions/model-chat/attach/part.stl";
+    const onOpenPrintLab = vi.fn();
+    api.getLibrary.mockResolvedValue({ steamFound: false, games: [] });
+    api.listChatArtifacts.mockResolvedValue([{ id:"model-chat:attach:part.stl", kind:"model3d", name:"part.stl", path, chatId:"model-chat", chatTitle:"Design chat", created:1700000000000 }]);
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      render(<Library onOpenPrintLab={onOpenPrintLab} />);
+      await userEvent.click(screen.getByRole("button", {name:"Artifacts"}));
+      await userEvent.click(await screen.findByRole("button", { name: "Open in Print Lab" }));
+      expect(onOpenPrintLab).toHaveBeenCalledExactlyOnceWith(path);
+    } finally { delete win.__TAURI_INTERNALS__; }
   });
 
   it("saves image and video artifacts to Library and hides the button on file and link rows", async () => {

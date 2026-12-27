@@ -25,17 +25,96 @@ pub fn connector_url_allowed(url: &str, extra: &[String]) -> bool {
 }
 
 fn host_of(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = rest.split('/').next()?;
-    if authority.contains('@') {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let host = authority.split(':').next()?.to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
+    let rest = strip_https(url)?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
+    parse_authority_host(authority)
+}
+
+fn strip_https(url: &str) -> Option<&str> {
+    let prefix = url.get(..8)?;
+    prefix.eq_ignore_ascii_case("https://").then_some(&url[8..])
+}
+
+fn parse_authority_host(authority: &str) -> Option<String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let port = match after {
+            "" => None,
+            other => Some(other.strip_prefix(':')?),
+        };
+        validate_port(port)?;
+        let ip: std::net::Ipv6Addr = inside.parse().ok()?;
+        return Some(ip.to_string());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    validate_port(port)?;
+    normalize_host(host)
+}
+
+fn validate_port(port: Option<&str>) -> Option<()> {
+    match port {
+        None => Some(()),
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u16 = p.parse().ok()?;
+            (n != 0).then_some(())
+        }
+    }
+}
+
+fn normalize_host(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.to_string());
+    }
+    let lower = host.to_ascii_lowercase();
+    if !lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    if lower.starts_with('.') || lower.contains("..") {
+        return None;
+    }
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+    }
+    Some(lower)
+}
+
+fn github_owner_repo(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    if name.contains('/') || !github_segment_ok(owner) || !github_segment_ok(name) {
+        return None;
+    }
+    Some((owner, name))
+}
+
+fn github_segment_ok(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false;
+    }
+    segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 pub fn extract_connector_cmds(text: &str) -> Vec<ConnectorCmd> {
@@ -124,13 +203,13 @@ pub fn github_api_path(tool: &str, args: &str) -> Result<String, String> {
         "list_repos" | "repos" => Ok("/user/repos?per_page=20&sort=updated".into()),
         "list_issues" | "issues" => {
             let mut repo = arg_of(&a, &["repo", "repository"]);
-            if !repo.contains('/') {
+            if github_owner_repo(&repo).is_none() && !repo.contains('/') {
                 let q = arg_of(&a, &["q", "query"]);
-                if q.contains('/') {
+                if github_owner_repo(&q).is_some() {
                     repo = q;
                 }
             }
-            if !repo.contains('/') {
+            if github_owner_repo(&repo).is_none() {
                 return Err(
                     "Need repo:owner/name  e.g. CONNECTOR_CMD: github list_issues repo:vercel/next.js"
                         .into(),
@@ -261,5 +340,74 @@ mod tests {
             arg_of(&parse_connector_args("query:foo language:ts"), &["query"]),
             "foo"
         );
+    }
+
+    #[test]
+    fn host_of_rejects_query_fragment_and_backslash_bypasses() {
+        assert!(
+            !connector_url_allowed("https://evil.com?.grok.com", &[]),
+            "? must end the authority so a grok.com suffix cannot impersonate the host"
+        );
+        assert!(
+            !connector_url_allowed("https://evil.com#.grok.com", &[]),
+            "# must end the authority so a grok.com suffix cannot impersonate the host"
+        );
+        assert!(
+            !connector_url_allowed("https://evil.com\\.grok.com", &[]),
+            "backslash must end the authority so a grok.com suffix cannot impersonate the host"
+        );
+        assert!(connector_url_allowed(
+            "https://grok.com?next=https://evil.com",
+            &[]
+        ));
+        assert!(connector_url_allowed(
+            "https://GROK.COM/rest/connectors",
+            &[]
+        ));
+        assert!(connector_url_allowed(
+            "HTTPS://grok.com/rest/connectors",
+            &[]
+        ));
+        assert!(connector_url_allowed(
+            "https://grok.com./rest/connectors",
+            &[]
+        ));
+        assert!(connector_url_allowed(
+            "https://grok.com:443/rest/connectors",
+            &[]
+        ));
+        assert!(!connector_url_allowed("https://grok.com:99999/x", &[]));
+        assert!(!connector_url_allowed("https://grok.com:abc/x", &[]));
+        assert!(!connector_url_allowed("https://grok.com /x", &[]));
+        assert!(!connector_url_allowed("https://grok.com\n/x", &[]));
+        assert!(!connector_url_allowed(
+            "https://user:pass@grok.com/rest/connectors",
+            &[]
+        ));
+        assert!(!connector_url_allowed("https://[::1]/x", &[]));
+        assert!(connector_url_allowed("https://[::1]/x", &["::1".into()]));
+        assert!(!connector_url_allowed("https://[::1]?.grok.com", &[]));
+    }
+
+    #[test]
+    fn github_repo_must_be_two_safe_segments() {
+        assert_eq!(
+            github_api_path("list_issues", "repo:vercel/next.js").as_deref(),
+            Ok("/repos/vercel/next.js/issues?state=open&per_page=15")
+        );
+        assert_eq!(
+            github_api_path("list_issues", "query:owner/name").as_deref(),
+            Ok("/repos/owner/name/issues?state=open&per_page=15")
+        );
+        assert!(github_api_path("list_issues", "repo:../../user/emails?x=").is_err());
+        assert!(github_api_path("list_issues", "query:../../user/emails?x=").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/name/extra").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/name?x=").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/name#frag").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/na%2fme").is_err());
+        assert!(github_api_path("list_issues", "repo:own er/name").is_err());
+        assert!(github_api_path("list_issues", "repo:./name").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/..").is_err());
+        assert!(github_api_path("list_issues", "repo:owner/.").is_err());
     }
 }

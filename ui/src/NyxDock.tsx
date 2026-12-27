@@ -6,7 +6,7 @@ import { NyxCard } from "./NyxCard";
 import { MOOD_LABEL, type Mood } from "./nyx";
 import { inShell } from "./transport";
 import { useDesktopNyx } from "./useDesktopNyx";
-import { useMinWidth } from "./useMinWidth";
+import { useMinWidth } from "./features/rail/useMinWidth";
 import { useRailSlot } from "./features/rail/RailContext";
 
 /** Narrower windows keep the whole width for the chat. Keep in step with the

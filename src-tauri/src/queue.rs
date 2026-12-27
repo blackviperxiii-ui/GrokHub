@@ -34,6 +34,9 @@ pub struct Task {
     /// A helper's progress, when this app watched it run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    /// `retrying` or `recovered` while a rate-limit line belongs on this row.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub retry: String,
 }
 
 /// How far a helper has got: its tool steps, the last tool's name, the
@@ -571,6 +574,10 @@ pub fn queue(config_dir: &Path, conversation_id: &str) -> Queue {
                 .as_ref()
                 .and_then(|hub| hub.progress(&row.id))
                 .map(|progress| progress_of(&progress, now_ms)),
+            retry: hub
+                .as_ref()
+                .map(|hub| hub.retry(&row.id))
+                .unwrap_or_default(),
         })
         .collect();
     Queue {
@@ -688,6 +695,7 @@ mod tests {
             live,
             model: String::new(),
             progress: None,
+            retry: String::new(),
         }
     }
 

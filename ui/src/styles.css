@@ -6552,7 +6552,7 @@ th,
 .imagine-tile-foot {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-8);
   min-width: 0;
 }
 
@@ -7104,6 +7104,16 @@ button.primary:not(.quick-chip) {
   margin: 0;
   color: var(--danger-text);
   font-size: var(--font-body);
+}
+
+.retry-line {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: var(--font-body);
+}
+
+.retry-line.recovered {
+  color: var(--muted);
 }
 
 .connector-add {
@@ -11258,13 +11268,19 @@ fieldset.channel label {
   min-width: 12rem;
 }
 
-/* Running helpers above the composer: one quiet row each, Steer and Stop. */
+/* Helpers above the composer: live last step, timers, kept results. */
 .helper-strip ul {
   list-style: none;
   margin: 0 0 8px;
   padding: 0;
   display: grid;
   gap: 4px;
+}
+
+.helper-strip-total {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: var(--font-caption);
 }
 
 .helper-strip-row {
@@ -11286,17 +11302,77 @@ fieldset.channel label {
 
 .helper-strip-model,
 .helper-strip-progress,
-.helper-strip-note {
+.helper-strip-note,
+.helper-strip-timer,
+.helper-strip-end,
+.helper-strip-result {
   color: var(--muted);
   font-size: var(--font-caption);
 }
 
+.helper-strip-check {
+  color: var(--fg);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-retry {
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-recovered {
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-result {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 8rem;
+}
+
+.helper-strip-chevron {
+  padding: 0 4px;
+}
+
+.helper-strip-detail {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-detail ol {
+  margin: 0 0 4px;
+  padding-left: 1.2rem;
+}
+
+.helper-strip-error,
+.helper-strip-detail-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger-text);
+  font-size: var(--font-caption);
+}
+
+.helper-strip-error p,
+.helper-strip-detail-error p {
+  margin: 0;
+}
+
 .helper-strip-steer {
   flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .helper-strip-steer input {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   box-sizing: border-box;
 }
 

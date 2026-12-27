@@ -1,0 +1,173 @@
+//! The printers a person saved, in `creality-fleet.json` in the config folder.
+//!
+//! Printers saved for print alerts are listed too, so one is set up once.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::{Link, Ports, Target};
+use crate::print_alerts::{self, PrintAlertsLedger, PrinterKind};
+
+pub const FLEET_FILE: &str = "creality-fleet.json";
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPrinter {
+    /// What the person calls it, unique in the fleet.
+    pub name: String,
+    pub link: Link,
+    /// A Halot printer's access token. Kept in this private file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fleet {
+    #[serde(default)]
+    pub printers: Vec<FleetPrinter>,
+}
+
+impl Fleet {
+    /// The saved fleet. A missing file is an empty one; a damaged file is an
+    /// error, so it is never written over.
+    pub fn load(config_dir: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(config_dir.join(FLEET_FILE)) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|_| "The saved printer list can't be read.".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("The saved printer list can't be read: {e}")),
+        }
+    }
+
+    pub fn save(&self, config_dir: &Path) -> Result<(), String> {
+        let text = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::work_file::write_private_atomic(&config_dir.join(FLEET_FILE), &text)
+    }
+
+    /// Add a printer, or point a saved name at a new link.
+    pub fn put(&mut self, printer: FleetPrinter) {
+        self.printers
+            .retain(|p| !p.name.eq_ignore_ascii_case(&printer.name));
+        self.printers.push(printer);
+    }
+
+    /// Every printer Nyx knows by name, with what it needs to reach it.
+    pub fn known(&self, config_dir: &Path) -> Vec<(String, Target)> {
+        let ledger = std::fs::read_to_string(config_dir.join(print_alerts::LEDGER_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<PrintAlertsLedger>(&t).ok())
+            .unwrap_or_default();
+        self.with_alert_printers(&ledger)
+    }
+
+    fn with_alert_printers(&self, ledger: &PrintAlertsLedger) -> Vec<(String, Target)> {
+        let mut all: Vec<(String, Target)> = self
+            .printers
+            .iter()
+            .map(|p| {
+                let target = Target {
+                    link: p.link.clone(),
+                    key: p.key.clone(),
+                };
+                (p.name.clone(), target)
+            })
+            .collect();
+        for (id, saved) in &ledger.printers {
+            let Ok(at) = saved.endpoint.parse::<SocketAddr>() else {
+                continue;
+            };
+            let same_ip = |t: &&mut (String, Target)| matches!(&t.1.link, Link::Lan { ip, .. } if *ip == at.ip());
+            if let Some((_, target)) = all.iter_mut().find(same_ip) {
+                target.key = target.key.take().or_else(|| saved.api_key.clone());
+                continue;
+            }
+            let mut ports = Ports::default();
+            match saved.kind {
+                PrinterKind::Moonraker => ports.moonraker = at.port(),
+                PrinterKind::OctoPrint => ports.octoprint = at.port(),
+            }
+            let name = if saved.name.trim().is_empty() {
+                id.clone()
+            } else {
+                saved.name.trim().to_string()
+            };
+            let link = Link::Lan { ip: at.ip(), ports };
+            let key = saved.api_key.clone();
+            all.push((name, Target { link, key }));
+        }
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::print_alerts::SavedPrinter;
+
+    fn lan(ip: &str) -> Link {
+        Link::Lan {
+            ip: ip.parse().unwrap(),
+            ports: Ports::default(),
+        }
+    }
+
+    #[test]
+    fn a_saved_fleet_reads_back_and_a_damaged_one_is_an_error() {
+        let dir = tempfile_dir("fleet-roundtrip");
+        let mut fleet = Fleet::default();
+        assert!(Fleet::load(&dir).unwrap().printers.is_empty());
+        fleet.put(FleetPrinter {
+            name: "Big one".into(),
+            link: lan("192.168.1.40"),
+            key: None,
+        });
+        fleet.put(FleetPrinter {
+            name: "big ONE".into(),
+            link: lan("192.168.1.41"),
+            key: Some("fake-token".into()),
+        });
+        fleet.save(&dir).unwrap();
+        let back = Fleet::load(&dir).unwrap();
+        assert_eq!(back.printers.len(), 1);
+        assert_eq!(back.printers[0].link, lan("192.168.1.41"));
+        assert_eq!(back.printers[0].key.as_deref(), Some("fake-token"));
+
+        std::fs::write(dir.join(FLEET_FILE), "{not json").unwrap();
+        assert!(Fleet::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_print_alert_printer_joins_the_fleet_with_its_port_and_key() {
+        let mut ledger = PrintAlertsLedger::default();
+        ledger.printers.insert(
+            "shed".into(),
+            SavedPrinter {
+                endpoint: "192.168.1.50:8080".into(),
+                kind: PrinterKind::OctoPrint,
+                name: String::new(),
+                enabled: true,
+                api_key: Some("fake-key".into()),
+            },
+        );
+        let known = Fleet::default().with_alert_printers(&ledger);
+        let (name, target) = &known[0];
+        assert_eq!(name, "shed");
+        assert_eq!(target.key.as_deref(), Some("fake-key"));
+        let Link::Lan { ports, .. } = &target.link else {
+            panic!("a network printer");
+        };
+        assert_eq!(ports.octoprint, 8080);
+        assert_eq!(ports.stock, 9999);
+        assert!(!format!("{target:?}").contains("fake-key"));
+    }
+
+    fn tempfile_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nyx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

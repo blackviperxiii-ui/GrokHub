@@ -160,16 +160,6 @@ export function Behavior({
     return run;
   }
 
-  function save(
-    closeToTray: boolean,
-    next: Shape,
-    done: string,
-    scope: "chat" | "notifications",
-    syncQuiet = false,
-  ) {
-    return enqueueSave(() => ({ closeToTray, next }), done, scope, syncQuiet);
-  }
-
   function change(over: Partial<Shape>, done: string) {
     void enqueueSave(
       (base) => ({ closeToTray: base.closeToTray, next: { ...base.behavior, ...over } }),
@@ -257,7 +247,13 @@ export function Behavior({
         {tray && (
           <Toggle
             checked={loaded.closeToTray}
-            onChange={(on) => void save(on, b, "Close to tray saved", "notifications")}
+            onChange={(on) =>
+              void enqueueSave(
+                (base) => ({ closeToTray: on, next: base.behavior }),
+                "Close to tray saved",
+                "notifications",
+              )
+            }
           >
             Closing the window keeps {PRODUCT_NAME} in the tray
           </Toggle>

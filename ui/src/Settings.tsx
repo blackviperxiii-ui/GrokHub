@@ -115,6 +115,7 @@ export function Settings({
   onOpenStore,
   onOpenSoul,
   onOpenGrowth,
+  onOpenPersonal,
 }: {
   caps: Capabilities;
   shown?: boolean;
@@ -130,6 +131,7 @@ export function Settings({
   onOpenStore?: () => void;
   onOpenSoul?: () => void;
   onOpenGrowth?: () => void;
+  onOpenPersonal?: () => void;
 }) {
   const [settings, setSettings] = useState<Shape | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -183,6 +185,7 @@ export function Settings({
 
   // Runs each time Settings shows.
   useEffect(() => {
+    if (!shown) return;
     const seq = ++loadSeq.current;
     getSettings().then(
       (next) => {
@@ -192,7 +195,7 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
-  }, [fail]);
+  }, [fail, shown]);
 
   function retryLoad() {
     clear();
@@ -333,7 +336,7 @@ export function Settings({
   }, [category, settings, caps.remote]);
 
   useEffect(() => {
-    if (!onClose) return;
+    if (!shown || !onClose) return;
     function onKey(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       // Esc belongs to a field or list that is using it, such as the palette.
@@ -343,7 +346,7 @@ export function Settings({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, shown]);
 
   // Every switch applies at once.
   async function flipAutostart(on: boolean) {
@@ -623,7 +626,9 @@ export function Settings({
                   onToast={emitToast}
                 />
               )}
-              {section === "personality" && <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} />}
+              {section === "personality" && (
+                <Personality onOpenSoul={onOpenSoul} onOpenGrowth={onOpenGrowth} getToKnowYou={Boolean(caps.autoSetup)} />
+              )}
               {section === "playbooks" && (
                 <>
                   <Playbooks />
@@ -641,7 +646,7 @@ export function Settings({
               {section === "pulse" && caps.pulse && <SteamPulseSources />}
               {section === "pulse" && caps.pulse && caps.localAi && <LocalModelsSource />}
               {section === "pulse" && caps.pulse && <KnowMe />}
-              {section === "pulse" && caps.pulse && <PulseWeather />}
+              {section === "pulse" && caps.pulse && <PulseWeather onOpenPersonal={onOpenPersonal} />}
               {section === "pulse" && caps.pulse && <PulseAuto />}
               {section === "pulse" && caps.pulse && <PcHealth />}
               {section === "localAi" && caps.localAi && refusalRetry()}
@@ -654,7 +659,18 @@ export function Settings({
               {section === "aiModels" && caps.localAi && <AiModels />}
               {section === "webAccess" && caps.webAccess && <WebAccess />}
               {section === "labs" && caps.plugins && <Labs />}
-              {section === "errorReports" && <ErrorReports />}
+              {section === "errorReports" && (
+                <ErrorReports
+                  onOpenDiagnostics={
+                    caps.plugins
+                      ? () => {
+                          open("labs");
+                          setJumpTarget((now) => ({ text: "Diagnostics", n: (now?.n ?? 0) + 1 }));
+                        }
+                      : undefined
+                  }
+                />
+              )}
               {section === "about" && (
                 <>
                   <About version={loaded.version} />

@@ -1889,8 +1889,10 @@ mod tests {
         assert_eq!(
             kept,
             [
+                "blender-splitting",
                 "brainstorm",
                 "cited-research",
+                "creality-tuning",
                 "day-and-week-planner",
                 "decision-helper",
                 "draft-a-message",
@@ -1902,6 +1904,7 @@ mod tests {
                 "money-literacy",
                 "name-and-tagline",
                 "outline-anything",
+                "print-lab",
                 "quiz-and-flashcards",
                 "recipe-and-meals",
                 "roast-and-banter",
@@ -1926,7 +1929,7 @@ mod tests {
 
         let page = remove_chat(&cfg, &ws, Some(&home), "summarize").expect("remove");
         assert_eq!(chat_names(&page, true), ["summarize"]);
-        assert_eq!(chat_names(&page, false).len(), 27);
+        assert_eq!(chat_names(&page, false).len(), 30);
         assert!(!find(&page, "summarize").on);
 
         // A later load, as after an update or a fresh default-pack install,

@@ -492,6 +492,8 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
         }],
         note: String::new(),
         weather_note: String::new(),
+        areas: Vec::new(),
+        variety: "balanced".into(),
     };
     let skill = daily_drop_view(&page(true));
     assert_eq!(skill.buttons.len(), 1);

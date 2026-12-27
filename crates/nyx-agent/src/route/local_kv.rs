@@ -87,13 +87,16 @@ fn slot_call(base_url: &str, token: &str, action: &str, file: &str) -> Result<Va
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(2),
         read: Some(SAVE_TIMEOUT),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     agent
         .post(&format!("{base_url}/slots/0?action={action}"))
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(json!({ "filename": file }))
-        .map_err(|e| format!("slot {action}: {e}"))?
+        .map_err(|e| format!("slot {action}: {e}"))
+        .and_then(super::local_http::reject_redirect)?
         .into_json()
         .map_err(|e| format!("slot {action} reply: {e}"))
 }
@@ -180,6 +183,8 @@ fn warm_up(base_url: &str, token: &str) {
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(2),
         read: Some(Duration::from_secs(60)),
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
     });
     let started = std::time::Instant::now();
@@ -191,7 +196,7 @@ fn warm_up(base_url: &str, token: &str) {
             "max_tokens": 1,
             "stream": false,
         }))
-        .is_ok();
+        .is_ok_and(|r| r.status() == 200);
     if ok {
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         health::log_ms("warmup", None, Some(ms));

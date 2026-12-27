@@ -225,8 +225,8 @@ async function readFrames(body: ReadableStream<Uint8Array>, now: Link) {
       let cut = buffered.indexOf("\n\n");
       while (cut >= 0) {
         const frame = buffered.slice(0, cut);
-        dispatch(frame);
         saw(now, frame);
+        dispatch(frame);
         buffered = buffered.slice(cut + 2);
         cut = buffered.indexOf("\n\n");
       }
@@ -282,8 +282,16 @@ export function dispatch(frame: string) {
   } catch {
     return;
   }
-  if (typeof parsed.event !== "string") return;
-  for (const fn of handlers.get(parsed.event) ?? []) fn(parsed.payload);
+  if (!parsed || typeof parsed.event !== "string") return;
+  for (const fn of handlers.get(parsed.event) ?? []) {
+    try {
+      fn(parsed.payload);
+    } catch {
+      // A broken subscriber must not interrupt the stream or its siblings.
+      // Avoid logging the event payload or an error that might contain it.
+      console.error("Remote event subscriber failed");
+    }
+  }
 }
 
 /**

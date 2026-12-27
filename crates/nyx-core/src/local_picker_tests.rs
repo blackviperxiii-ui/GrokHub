@@ -445,6 +445,8 @@ fn budgets_from_2_gb_to_48_gb_map_to_one_default_and_tier() {
 fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
     let all: Vec<&LocalModel> = crate::local_setup::standard_models().collect();
     assert_eq!(all.len(), 12, "data/local_catalog.toml parses");
+    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
+    let pinned_build = build_number(&pinned.version).expect("numbered engine");
     // The other makers' rows: optional, pinned, and never claiming an engine
     // newer than they need. Uncensored builds carry heretic/abliterated in the
     // id; Meta's official Muse Glimmer 1.5 is publisher stock without that.
@@ -457,7 +459,8 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
                 matches!(
                     owner,
                     "meta-models" | "ggml-org" | "unsloth" | "mistralai" | "Qwen"
-                ),
+                ) || (owner == "bartowski"
+                    && m.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m"),
                 "{}",
                 m.id
             );
@@ -475,7 +478,11 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             m.id
         );
         assert!(m.download_mb > 0 && m.run_mb > m.download_mb, "{}", m.id);
-        assert!(m.min_llama_build.is_none_or(|b| b <= 13_368), "{}", m.id);
+        assert!(
+            m.min_llama_build.is_none_or(|b| b <= pinned_build),
+            "{}",
+            m.id
+        );
     }
     // The defaults the picker chooses from stay the three curated Gemma 4 builds.
     let models: Vec<&LocalModel> = all.into_iter().filter(|m| !m.optional).collect();
@@ -552,10 +559,6 @@ fn the_catalog_is_huihui_ai_abliterated_gemma_4_all_pinned() {
             .collect::<Vec<_>>(),
         ["Gemma 4 E2B"]
     );
-    // The pinned engine is new enough for every row, and its x86 builds carry
-    // the AVX-only CPU variants.
-    let pinned = crate::runtime_download::manifest_for_key("linux-x86_64").expect("pinned");
-    assert_eq!(build_number(&pinned.version), Some(13_368));
 }
 
 #[test]
@@ -989,7 +992,7 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
     let pinned = crate::runtime_download::manifest_for_key("linux-x86_64")
         .expect("pinned engine")
         .version;
-    assert_eq!(pinned, "b13368");
+    assert_eq!(pinned, "b13695");
     let p = Profile {
         llama_build: build_number(&pinned),
         ..cpu_only(65_536)
@@ -1003,12 +1006,34 @@ fn the_pinned_engine_runs_qwen4_so_its_rows_show_on_a_big_enough_machine() {
 }
 
 #[test]
+fn lightning_requires_the_fixed_engine_and_enough_ram() {
+    let m = crate::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+    let old = Profile {
+        llama_build: Some(13_368),
+        ..cpu_only(65_536)
+    };
+    let (bucket, why) = rate(&old, m, None);
+    assert_eq!(bucket, H);
+    assert!(why.contains("b13560"));
+    let new = Profile {
+        llama_build: Some(13_560),
+        ..old
+    };
+    assert_ne!(rate(&new, m, None).0, H);
+    let small = Profile {
+        ram_mb: 8_192,
+        ..new
+    };
+    assert_eq!(rate(&small, m, None).0, H);
+}
+
+#[test]
 fn curated_chat_and_big_ids_match_the_keep_list() {
     const KEEP: &[&str] = &[
         "qwen4-35b-a3b-uncensored-q4_k_m",
-        "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
+        "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
         "hermes-4.3-36b-heretic-i1-iq4_xs",
-        "qwen3-coder-30b-a3b-q4_k_m",
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
         "gemma-4-26b-a4b-it-abliterated-q4_k",
         "muse-glimmer-1.5-30b-q4_k",
         "devstral-small2-24b-q4_k_m",
@@ -1018,6 +1043,10 @@ fn curated_chat_and_big_ids_match_the_keep_list() {
         "gemma-4-e4b-it-abliterated-q4_k",
         "qwen2.5-coder-7b-instruct-q4_k_m",
         "gemma-4-e2b-it-abliterated-q4_k",
+        "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+        "qwen3.6-35b-a3b-cad-ud-iq3_s",
+        "qwen3.5-9b-cad-q4_k_m",
+        "qwen3-vl-8b-instruct-cad-q4_k_m",
     ];
     let mut got: Vec<&str> = local_models()
         .iter()
@@ -1136,4 +1165,52 @@ fn current_backend_picker_does_not_borrow_another_engine_build() {
     let unknown = format!("exact-engine-v1:4096:123|host{LOADED_BACKEND_SCOPE}Unknown");
     history.insert_measured(&unknown, model, Some(13_368), 80.0, None);
     assert!(history.for_verified_engine(&unknown, 13_368).is_empty());
+}
+
+#[test]
+fn cascade_coding_row_requires_compatible_engine_and_memory() {
+    let id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
+    for (build, ram, expected_hidden) in [
+        (13_559, 65_536, true),
+        (13_560, 16_384, true),
+        (13_560, 65_536, false),
+    ] {
+        let p = Profile {
+            llama_build: Some(build),
+            ..cpu_only(ram)
+        };
+        let rows = score(&p, local_models(), &BenchCache::new());
+        let item = rows.iter().find(|r| r.model.id == id).unwrap();
+        assert_eq!(item.bucket == H, expected_hidden);
+        assert!(!item.preselected);
+    }
+}
+
+#[test]
+fn cad_models_check_projector_space_and_never_preselect() {
+    let m = crate::local_setup::model_by_id("qwen3.6-35b-a3b-cad-ud-iq3_s").unwrap();
+    let proj = crate::local_setup::model_by_id(m.projector.unwrap()).unwrap();
+    let p = Profile {
+        llama_build: Some(13_695),
+        free_disk_mb: disk_needed_mb(m) + crate::local_setup::total_download_mb(proj) - 1,
+        ..gpu(&[16_384], 32_768)
+    };
+    let (bucket, reason) = rate(&p, m, None);
+    assert_eq!(bucket, H);
+    assert!(reason.contains("free disk"));
+    let p = Profile {
+        free_disk_mb: p.free_disk_mb + 1,
+        ..p
+    };
+    assert_ne!(rate(&p, m, None).0, H);
+    let older = Profile {
+        llama_build: Some(13_694),
+        ..p.clone()
+    };
+    assert_eq!(rate(&older, m, None).0, H);
+    let picks = score(&p, local_models(), &BenchCache::new());
+    assert!(picks
+        .iter()
+        .filter(|x| crate::local_setup::use_case(x.model.id) == crate::local_setup::UseCase::Cad3d)
+        .all(|x| !x.preselected));
 }

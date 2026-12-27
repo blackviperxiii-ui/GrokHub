@@ -207,6 +207,26 @@ describe("ModelLibrary", () => {
     expect(screen.queryByRole("region", { name: "Recent model changes" })).toBeNull();
   });
 
+  it("labels the optional CAD assistant and keeps it individually downloadable", async () => {
+    const view = library();
+    view.tabs[0].rows.push({
+      id: "qwen3.5-9b-cad-q4_k_m",
+      name: "Qwen3.5 9B CAD",
+      line: "Qwen3.5 9B CAD · 5.4 GB · Fits this PC · 3D & CAD · Apache-2.0",
+      useCase: "3D & CAD",
+      about: "Optional CAD planning and visual reasoning assistant. Download its matching vision projector from Other to use images; it does not generate meshes directly.",
+      state: "download",
+    });
+    api.getModelLibrary.mockResolvedValue(view);
+    api.downloadModels.mockResolvedValue(view);
+    render(<ModelLibrary />);
+    const row = await screen.findByRole("listitem", { name: "Qwen3.5 9B CAD" });
+    expect(row).toHaveTextContent("3D & CAD");
+    expect(row).toHaveTextContent("does not generate meshes directly");
+    await userEvent.click(within(row).getByRole("button", { name: "Download Qwen3.5 9B CAD" }));
+    expect(api.downloadModels).toHaveBeenCalledWith(["qwen3.5-9b-cad-q4_k_m"]);
+  });
+
   it("shows the tabs and the rows, with In use and Download", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     render(<ModelLibrary />);

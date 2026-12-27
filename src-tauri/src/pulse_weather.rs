@@ -83,12 +83,20 @@ fn settings_path_note(settings: &WeatherSettings, state: &WeatherState) -> Strin
     wx::UNSET_NOTE.to_string()
 }
 
-pub fn load_settings(config_dir: &Path) -> WeatherSettings {
+pub fn load_settings_raw(config_dir: &Path) -> WeatherSettings {
     nyx_core::app_json::read(config_dir)
         .ok()
         .and_then(|map| map.get(wx::SETTINGS_KEY).cloned())
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+pub fn load_settings(config_dir: &Path) -> WeatherSettings {
+    let mut settings = load_settings_raw(config_dir);
+    if let Some(place) = crate::personal_locations::active_place(config_dir) {
+        settings.place = Some(place);
+    }
+    settings
 }
 
 fn save_settings(config_dir: &Path, settings: &WeatherSettings) -> Result<(), String> {
@@ -154,6 +162,10 @@ pub fn set_place(
         settings.place = None;
         settings.query.clear();
         save_settings(config_dir, &settings)?;
+        let listed = crate::personal_locations::load(config_dir);
+        if let Some(id) = listed.active_id.clone() {
+            let _ = crate::personal_locations::remove(config_dir, &id);
+        }
         let mut state = load_state(config_dir);
         state.locate_tried = false;
         state.note = wx::UNSET_NOTE.to_string();
@@ -171,10 +183,11 @@ pub fn set_place(
     let Some(place) = wx::parse_geocode(&body) else {
         return Err("No matching city or ZIP.".into());
     };
-    let mut settings = load_settings(config_dir);
+    let mut settings = load_settings_raw(config_dir);
     settings.query = query.to_string();
-    settings.place = Some(place);
+    settings.place = Some(place.clone());
     save_settings(config_dir, &settings)?;
+    let _ = crate::personal_locations::adopt_place(config_dir, &place);
     let mut state = load_state(config_dir);
     state.note.clear();
     state.locate_tried = true;
@@ -198,7 +211,12 @@ fn resolve_place(
     state: &mut WeatherState,
     net: &dyn WeatherNet,
 ) -> Option<Place> {
+    if let Some(place) = crate::personal_locations::active_place(config_dir) {
+        settings.place = Some(place.clone());
+        return Some(place);
+    }
     if let Some(place) = settings.place.clone() {
+        let _ = crate::personal_locations::adopt_place(config_dir, &place);
         return Some(place);
     }
     if let Some(query) = wx::location_query_from_profile(&profile_text(config_dir)) {
@@ -211,6 +229,7 @@ fn resolve_place(
                 settings.place = Some(place.clone());
                 settings.query = query;
                 let _ = save_settings(config_dir, settings);
+                let _ = crate::personal_locations::adopt_place(config_dir, &place);
                 state.note.clear();
                 return Some(place);
             }
@@ -228,6 +247,7 @@ fn resolve_place(
                     settings.units = Units::Celsius;
                 }
                 let _ = save_settings(config_dir, settings);
+                let _ = crate::personal_locations::adopt_place(config_dir, &place);
                 state.note.clear();
                 return Some(place);
             }
@@ -443,6 +463,35 @@ mod tests {
         assert_eq!(place.label, "River City, Texas");
         assert_eq!(place.country_code, "US");
         assert_eq!(place.lat, 30.27);
+        assert_eq!(place.lon, -97.74);
+        let listed = crate::personal_locations::view(&config);
+        assert_eq!(listed.locations.len(), 1);
+        assert_eq!(listed.locations[0].city, "River City");
+    }
+
+    #[test]
+    fn pulse_weather_reads_migrated_personal_location() {
+        let (config, _guard) = dirs("migrate-personal");
+        save_settings(
+            &config,
+            &WeatherSettings {
+                place: Some(Place {
+                    label: "River City, Texas".into(),
+                    lat: 30.27,
+                    lon: -97.74,
+                    country_code: "US".into(),
+                }),
+                query: "78701".into(),
+                ..WeatherSettings::default()
+            },
+        )
+        .expect("settings");
+        let listed = crate::personal_locations::view(&config);
+        assert_eq!(listed.locations.len(), 1);
+        assert_eq!(listed.locations[0].lat, 30.27);
+        let view = view(&config);
+        let place = view.place.expect("active");
+        assert_eq!(place.label, "River City, Texas");
         assert_eq!(place.lon, -97.74);
     }
 }

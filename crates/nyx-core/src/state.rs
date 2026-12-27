@@ -52,6 +52,11 @@ pub struct Peer {
     /// Unix ms of the last heartbeat/status/fleet ping received from this peer.
     #[serde(default)]
     pub last_heartbeat_ms: u64,
+    /// Opened by this hub for a computer it joined (a mesh link): the peer
+    /// may only sync, never use compute, snapshots, frames, the fleet list or
+    /// shared agents. Pairing by code clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_link: bool,
 }
 
 fn default_sync_epoch() -> u64 {
@@ -83,6 +88,7 @@ impl Peer {
             sync_epoch: 1,
             last_seen,
             last_heartbeat_ms: last_seen,
+            mesh_link: false,
         }
     }
 
@@ -128,6 +134,7 @@ impl Peer {
             sync_epoch: self.sync_epoch,
             last_seen: self.last_seen,
             last_heartbeat_ms: self.last_heartbeat_ms,
+            mesh_link: self.mesh_link,
         }
     }
 }
@@ -254,6 +261,7 @@ impl HubState {
             p.sync_epoch = sync_epoch;
             p.last_seen = now;
             p.last_heartbeat_ms = now;
+            p.mesh_link = false;
             let out = p.clone();
             self.pair = None;
             return Ok(out);
@@ -268,6 +276,7 @@ impl HubState {
             sync_epoch: self.sync_epoch.max(1),
             last_seen: now,
             last_heartbeat_ms: now,
+            mesh_link: false,
         };
         self.peers.push(peer.clone());
         self.pair = None;
@@ -294,6 +303,36 @@ impl HubState {
             peer.public_key = stored.public_key.clone();
         }
         Ok(peer)
+    }
+
+    /// Open this hub to a computer it joined (a mesh link), so that computer
+    /// can start sync too. `token` is derived from the pairing's sync root key.
+    /// A computer paired here by code keeps its own token and full access; a
+    /// stale token on a mesh-link peer is replaced. Returns whether the peer
+    /// list changed.
+    pub fn ensure_link_peer(&mut self, id: &str, name: &str, token: &str, now: u64) -> bool {
+        let id = id.trim();
+        if id.is_empty() || token.is_empty() || id == self.device_id {
+            return false;
+        }
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) {
+            if !peer.mesh_link || peer.matches_token(token) {
+                return false;
+            }
+            let fresh = Peer::new(id, name, token, now);
+            peer.token = fresh.token;
+            peer.token_sha256 = fresh.token_sha256;
+            return true;
+        }
+        let mut peer = Peer::new(id, name, token, now);
+        peer.mesh_link = true;
+        self.peers.push(peer);
+        true
+    }
+
+    /// Whether `id` is a mesh-link peer this hub opened (not a code pairing).
+    pub fn is_link_peer(&self, id: &str) -> bool {
+        self.peers.iter().any(|p| p.id == id && p.mesh_link)
     }
 
     /// Forget a paired peer on explicit unpair and rotate `sync_epoch` to lock
@@ -1159,5 +1198,36 @@ mod tests {
         assert_eq!(reloaded.sync_epoch, 2);
         assert!(reloaded.peers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mesh_link_peer_is_scoped_and_never_replaces_a_code_pairing() {
+        let mut st = HubState::empty();
+        st.device_id = "hub-self".into();
+        assert!(!st.ensure_link_peer("hub-self", "Me", "mesh_a", 1));
+        assert!(st.ensure_link_peer("hub-x", "X", "mesh_a", 1));
+        assert!(st.is_link_peer("hub-x"));
+        assert_eq!(st.peer_for_token("mesh_a").unwrap().id, "hub-x");
+        assert!(!st.ensure_link_peer("hub-x", "X", "mesh_a", 2));
+        // A stale mesh token is replaced.
+        assert!(st.ensure_link_peer("hub-x", "X", "mesh_b", 3));
+        assert!(st.peer_for_token("mesh_a").is_none());
+        assert!(st.peer_for_token("mesh_b").unwrap().mesh_link);
+        // Pairing by code takes the peer over: full access, its own token,
+        // and the mesh token can no longer replace it.
+        let code = st.rotate_pair().code;
+        let paired = st.pair_with(&code, "hub-x", "X").unwrap();
+        assert!(!paired.mesh_link);
+        assert!(!st.is_link_peer("hub-x"));
+        assert!(!st.ensure_link_peer("hub-x", "X", "mesh_b", 4));
+        assert!(st.peer_for_token("mesh_b").is_none());
+        assert_eq!(st.peer_for_token(&paired.token).unwrap().id, "hub-x");
+        assert_eq!(st.peers.len(), 1);
+        // The scope survives a save.
+        st.ensure_link_peer("hub-y", "Y", "mesh_y", 5);
+        let disk = state_for_disk(&st);
+        let back: HubState = serde_json::from_str(&serde_json::to_string(&disk).unwrap()).unwrap();
+        assert!(back.is_link_peer("hub-y"));
+        assert!(!back.is_link_peer("hub-x"));
     }
 }

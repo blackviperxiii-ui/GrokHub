@@ -129,6 +129,17 @@ pub enum NeedReason {
 /// Bytes source for tests and production downloads.
 pub trait Fetch: Send + Sync {
     fn open(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// Same as [`Self::open`], reporting bytes received as they arrive.
+    fn open_with_progress(
+        &self,
+        url: &str,
+        on: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        let bytes = self.open(url)?;
+        on(bytes.len() as u64, Some(bytes.len() as u64));
+        Ok(bytes)
+    }
 }
 
 /// Download `manifest` into `{config}/bin/matter-controller`, verify sha256,
@@ -176,7 +187,11 @@ pub fn download_and_seal(
     Ok(entry)
 }
 
-fn extract_archive(bytes: &[u8], format: ArchiveFormat, dir: &Path) -> Result<(), String> {
+pub(crate) fn extract_archive(
+    bytes: &[u8],
+    format: ArchiveFormat,
+    dir: &Path,
+) -> Result<(), String> {
     match format {
         ArchiveFormat::TarGz => {
             let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
@@ -214,17 +229,26 @@ fn extract_archive(bytes: &[u8], format: ArchiveFormat, dir: &Path) -> Result<()
         ArchiveFormat::TarBz2 => {
             return Err("matter sidecar does not use tar.bz2".into());
         }
+        ArchiveFormat::AppImage => {
+            return Err("matter sidecar does not use appimage".into());
+        }
     }
     Ok(())
 }
 
-/// Paths that must **not** appear in the installer payload (sidecar / Node).
+/// Paths that must **not** appear in the installer payload (sidecars / Node / slicers).
 pub const FORBIDDEN_INSTALLER_NAMES: &[&str] = &[
     "matter-controller",
     "matter_sidecar",
     "node.exe",
     "nodejs",
     "@matter",
+    "mesh-worker",
+    "mesh_worker",
+    "orcaslicer",
+    "orca-slicer",
+    "openscad",
+    "manifold3d",
 ];
 
 /// True when `name` (a bundle file basename or path segment) is forbidden.
@@ -361,6 +385,12 @@ mod tests {
             .contains("matter"));
         assert!(installer_forbids("nodejs"));
         assert!(installer_forbids("@matter/main"));
+        assert!(installer_forbids("mesh-worker"));
+        assert!(installer_forbids("mesh_worker"));
+        assert!(installer_forbids("orcaslicer"));
+        assert!(installer_forbids("orca-slicer"));
+        assert!(installer_forbids("openscad"));
+        assert!(installer_forbids("manifold3d"));
     }
 
     #[test]

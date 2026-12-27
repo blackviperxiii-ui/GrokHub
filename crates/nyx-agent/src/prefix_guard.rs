@@ -312,6 +312,15 @@ pub fn run_key(conversation_id: &str, depth: u32, agent_id: Option<&str>) -> Str
     format!("{conversation_id}#{depth}#{}", agent_id.unwrap_or(""))
 }
 
+/// Drop everything kept for run `key`: a chat that starts over under the same
+/// id has no earlier request to extend.
+pub fn forget(key: &str) {
+    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    g.last.remove(key);
+    g.noted.remove(key);
+    g.breaks.remove(key);
+}
+
 /// Breaks recorded for a run (expected ones included), oldest first.
 pub fn breaks(key: &str) -> Vec<PrefixBreak> {
     GUARD

@@ -1,14 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionMode, Settings, Staged, StageOutcome } from "./api";
+import type { SessionMode, Settings, SlashEffect, Staged, StageOutcome } from "./api";
 
 const api = vi.hoisted(() => ({
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode, attachments?: string[]) => Promise<string>>(),
   stageAttachment: vi.fn<(id: string, name: string, data: string) => Promise<Staged>>(),
   pickAttachments: vi.fn<(id: string) => Promise<StageOutcome[]>>(),
   removeAttachment: vi.fn<(id: string, path: string) => Promise<void>>(),
-  runSlash: vi.fn<(line: string, id?: string) => Promise<{ kind: "turn"; text: string }>>(),
+  runSlash: vi.fn<(line: string, id?: string) => Promise<SlashEffect>>(),
 }));
 
 vi.mock("./api", async () => {
@@ -132,6 +132,49 @@ describe("composer attachments", () => {
     expect(api.sendChat).toHaveBeenCalledWith(id, "/deep-research check its claims", "chat", [paper.path]);
     expect(screen.queryByRole("button", { name: "Remove paper.md" })).toBeNull();
     expect(screen.getByText(/\/deep-research check its claims\s+File paper\.md/)).toHaveAttribute("data-role", "user");
+  });
+
+  it.each([
+    ["plan", "plan"],
+    ["chat", "chat"],
+    ["btw", "chat"],
+  ] as const)("/%s sends the staged attachment and clears only its chips", async (mode, sentMode) => {
+    const paper = staged("paper.md");
+    api.stageAttachment.mockResolvedValue(paper);
+    api.runSlash.mockResolvedValue({ kind: "mode", mode, text: "review this" });
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([new File(["claims"], "paper.md")]);
+    await screen.findByText("File paper.md");
+
+    await userEvent.type(screen.getByLabelText("Message"), `/${mode} review this{Enter}`);
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const id = api.stageAttachment.mock.calls[0][0];
+    expect(api.sendChat).toHaveBeenCalledWith(id, "review this", sentMode, [paper.path]);
+    expect(screen.queryByRole("button", { name: "Remove paper.md" })).toBeNull();
+    expect(screen.getByText(/review this\s+File paper\.md/)).toHaveAttribute("data-role", "user");
+    expect(api.removeAttachment).not.toHaveBeenCalled();
+  });
+
+  it("bare /plan keeps staged attachments for the next message", async () => {
+    const paper = staged("paper.md");
+    api.stageAttachment.mockResolvedValue(paper);
+    api.runSlash.mockResolvedValue({ kind: "mode", mode: "plan", text: null });
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([new File(["claims"], "paper.md")]);
+    await screen.findByText("File paper.md");
+
+    await userEvent.type(screen.getByLabelText("Message"), "/plan{Enter}");
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue(""));
+    expect(api.sendChat).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Remove paper.md" })).toBeVisible();
+    await userEvent.type(screen.getByLabelText("Message"), "review this{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat).toHaveBeenCalledWith(
+      api.stageAttachment.mock.calls[0][0],
+      "review this",
+      "plan",
+      [paper.path],
+    );
   });
 
   it("a file alone can be sent", async () => {

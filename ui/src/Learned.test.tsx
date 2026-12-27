@@ -18,7 +18,7 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 vi.mock("./features/growth/growthApi", () => ({ getGrowth: async () => [], actGrowth: vi.fn() }));
 
-import { notifyPersonalChange } from "./personalChanges";
+import { notifyPersonalChange } from "./features/memory/personalChanges";
 
 import {
   ASK_NO,

@@ -223,12 +223,50 @@ fn answer(config: &Path, status: String) -> Answer {
     }
 }
 
+/// Apply a picked folder from the system dialog, or leave Storage unchanged
+/// when the picker was closed (`None`).
+pub fn apply_change(config: &Path, picked: Option<&Path>) -> Answer {
+    let status = match picked {
+        Some(dir) => change(config, dir),
+        None => String::new(),
+    };
+    answer(config, status)
+}
+
 #[tauri::command]
 pub(crate) async fn get_storage(
     state: tauri::State<'_, crate::ShellState>,
 ) -> Result<StorageView, String> {
     let dir = state.config_dir.clone();
     crate::off_main(move || view(&dir, home().as_deref(), previous_root().as_deref())).await
+}
+
+#[tauri::command]
+pub(crate) async fn storage_change(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::ShellState>,
+) -> Result<Answer, String> {
+    crate::capabilities::needs(cfg!(desktop), "Changing where your files go")?;
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let dir = state.config_dir.clone();
+        crate::off_main(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title("Where should your files go?")
+                .blocking_pick_folder()
+                .and_then(|p| p.into_path().ok());
+            apply_change(&dir, picked.as_deref())
+        })
+        .await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Err("Changing where your files go works on your computer.".into())
+    }
 }
 
 #[tauri::command]

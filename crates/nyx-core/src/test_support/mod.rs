@@ -3,4 +3,8 @@
 //! Prefer [`shell`] over raw `echo word word`, hardcoded `/tmp/`, or
 //! hand-joined `/` path strings so both CI hosts see the same literals.
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod data_dir;
+#[cfg(any(test, feature = "test-support"))]
+pub mod mesh_worker;
 pub mod shell;

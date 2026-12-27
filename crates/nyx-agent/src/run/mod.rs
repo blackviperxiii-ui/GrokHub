@@ -293,6 +293,32 @@ pub enum LoopEvent {
         paths: Vec<String>,
         replaced_text: Option<String>,
     },
+    /// A rate-limit wait on this turn or helper. `helper` is the helper id,
+    /// or `None` for the lead turn. The chat keeps one line and updates it.
+    Retry {
+        helper: Option<String>,
+        attempt: u32,
+        state: RetryPhase,
+    },
+}
+
+/// Where a rate-limit retry stands. `Cleared` drops a line that is still
+/// retrying: the model gave up, or the person stopped the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPhase {
+    Retrying,
+    Recovered,
+    Cleared,
+}
+
+impl RetryPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retrying => "retrying",
+            Self::Recovered => "recovered",
+            Self::Cleared => "cleared",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -517,6 +543,11 @@ struct TurnState {
     trimmed: bool,
     prompt_mark: Option<(u64, usize)>,
     native_search_failed: bool,
+    /// Rate-limit retries noted on this turn, so the next wait updates the
+    /// same chat line.
+    retry_attempt: u32,
+    /// A retry line is showing and has not recovered or been cleared.
+    retry_open: bool,
 }
 
 impl TurnState {
@@ -656,6 +687,8 @@ impl TurnState {
             trimmed: false,
             prompt_mark: None,
             native_search_failed: false,
+            retry_attempt: 0,
+            retry_open: false,
         }
     }
 }

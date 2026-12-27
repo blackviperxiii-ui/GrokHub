@@ -117,17 +117,18 @@ pub(crate) fn pause_memory_row(
 }
 
 #[tauri::command]
-pub(crate) fn pin_memory_row(
+pub(crate) async fn pin_memory_row(
     state: State<'_, ShellState>,
     id: String,
     pinned: bool,
 ) -> Result<memory::Notes, String> {
-    memory::pin_row(&workspace(&state), &id, pinned)
+    let work = workspace(&state);
+    off_main(move || memory::pin_row(&work, &id, pinned)).await?
 }
 
 #[tauri::command]
-pub(crate) fn rollback_soul_memory() -> Result<memory::MemoryFiles, String> {
-    memory::rollback_soul()
+pub(crate) async fn rollback_soul_memory() -> Result<memory::MemoryFiles, String> {
+    off_main(memory::rollback_soul).await?
 }
 
 #[tauri::command]

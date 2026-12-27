@@ -538,10 +538,10 @@ mod tests {
     }
 
     /// Order 0.109: catalog `tools` badge (or a passing tool probe) → native.
-    /// Qwen3-Coder 30B-A3B must not route as text-only.
+    /// NVIDIA Nemotron-Labs Cascade-3 30B-A3B must not route as text-only.
     #[test]
     fn catalog_tools_badge_allowlists_qwen3_coder_and_tool_calling_false_stays_text() {
-        let id = "qwen3-coder-30b-a3b-q4_k_m";
+        let id = "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m";
         let meta = ModelMeta {
             id: id.into(),
             tool_calling: None,

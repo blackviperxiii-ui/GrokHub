@@ -1,4 +1,6 @@
 use image::ImageEncoder;
+use std::fs::{Metadata, OpenOptions};
+use std::io::{self, Read};
 use std::path::Path;
 
 use base64::Engine;
@@ -45,6 +47,38 @@ fn check_read_size(len: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn check_regular(meta: &Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    check_read_size(meta.len()).map_err(io::Error::other)
+}
+
+fn read_bounded(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)?;
+    check_read_size(bytes.len() as u64).map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    // Check before opening: special files need not have a meaningful length.
+    check_regular(&std::fs::metadata(path)?)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A FIFO can replace the file after the metadata check. Don't wait for
+    // a writer on Unix; verify the opened descriptor before reading it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    check_regular(&file.metadata()?)?;
+    // A regular file can grow during the read, so metadata alone is not a cap.
+    read_bounded(file)
+}
+
 pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
     let raw = str_field(args, "target_file");
     if raw.is_empty() {
@@ -60,24 +94,9 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
             Err(e) => return ToolOutput::err(e),
         },
     };
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            if let Err(msg) = check_read_size(meta.len()) {
-                return ToolOutput::err(msg);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ToolOutput::err_kind(
-                format!("read {}: {e}", path.display()),
-                super::ToolErrorKind::NotFound,
-                "Check the path or create the file.",
-            );
-        }
-        Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
-    }
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_regular_file(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return ToolOutput::err_kind(
                 format!("read {}: {e}", path.display()),
                 super::ToolErrorKind::NotFound,
@@ -413,6 +432,45 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
         assert!(!img.text.contains("base64,"), "the picture goes once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_directory_and_oversize_regular_file() {
+        let dir = crate::harness::test_dir("read-regular");
+        let result = run(&dir, None, &json!({"target_file": "."}));
+        assert!(result.failed && result.text.contains("not a regular file"));
+        let path = dir.join("oversize");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_READ_BYTES + 1)
+            .unwrap();
+        let result = run(&dir, None, &json!({"target_file": "oversize"}));
+        assert!(result.failed && result.text.contains("file is too large"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_without_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::harness::test_dir("read-fifo");
+        let path = dir.join("fifo");
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: raw is a valid NUL-terminated path in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        let result = run(&dir, None, &json!({"target_file": "fifo"}));
+        assert!(result.failed && result.text.contains("not a regular file"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bounded_reader_stops_at_one_byte_past_limit() {
+        let exactly = io::repeat(b'x').take(MAX_READ_BYTES);
+        assert_eq!(read_bounded(exactly).unwrap().len() as u64, MAX_READ_BYTES);
+        let mut growing = io::repeat(b'x').take(MAX_READ_BYTES + 100);
+        let err = read_bounded(&mut growing).unwrap_err();
+        assert!(err.to_string().contains("file is too large"));
+        assert_eq!(growing.limit(), 99);
     }
 
     #[test]

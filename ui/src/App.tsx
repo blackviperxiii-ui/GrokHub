@@ -135,6 +135,7 @@ const Journal = retryableLazy(VIEW_LOADERS.journal);
 const Library = retryableLazy(VIEW_LOADERS.library);
 const Memory = retryableLazy(VIEW_LOADERS.memory);
 const Mods = retryableLazy(VIEW_LOADERS.mods);
+const PrintLab = retryableLazy(VIEW_LOADERS["print-lab"]);
 const Objectives = retryableLazy(VIEW_LOADERS.objectives);
 const Pulse = retryableLazy(VIEW_LOADERS.pulse);
 const Skills = retryableLazy(VIEW_LOADERS.skills);
@@ -215,6 +216,18 @@ export function App() {
   const dev = useDeveloperSettings(!caps.remote && Boolean(caps.code), view);
   // The palette (Ctrl+K, Command).
   const [palette, setPalette] = useState<false | "all">(false);
+  const [printLabJump, setPrintLabJump] = useState<{
+    tab: "viewport" | "printers";
+    modelPath?: string;
+    n: number;
+  }>({ tab: "viewport", n: 0 });
+  const openPrintLab = useCallback(
+    (tab: "viewport" | "printers", modelPath?: string) => {
+      setPrintLabJump((now) => ({ tab, modelPath, n: now.n + 1 }));
+      if (hasPage(caps, "print-lab")) setView("print-lab");
+    },
+    [caps, setView],
+  );
   const [railPrefs, setRailPrefs] = useState<RailPrefs>(() => loadRailPrefs());
   const setRail = useCallback((next: RailPrefs) => {
     setRailPrefs(next);
@@ -636,7 +649,12 @@ export function App() {
       const action = alert.conversationId
         ? { kind: "chat" as const, label: "Open chat", id: alert.conversationId }
         : undefined;
-      notify(alert.kind === "needs_you" ? "info" : "success", alert.body, action, alert.title);
+      notify(
+        alert.kind === "run_error" ? "error" : alert.kind === "needs_you" ? "info" : "success",
+        alert.body,
+        action,
+        alert.title,
+      );
       if (
         caps.remote &&
         typeof Notification !== "undefined" &&
@@ -776,6 +794,12 @@ export function App() {
     setView("chat");
   }
 
+  /** A Team card's Chat: the start of a message in the box, ready to type on. */
+  function messageAgent(text: string) {
+    setPrefill((now) => ({ text, n: (now?.n ?? 0) + 1, focus: true }));
+    setView("chat");
+  }
+
   // The palette's commands this shell can run; the others have no row yet.
   const runners: CommandRunners = {
     "new-chat": newChat,
@@ -856,6 +880,9 @@ export function App() {
                 onOpenSettings={() => setView("settings")}
                 onSignIn={() => run({ kind: "settings", section: "account" })}
                 onOpenView={openView}
+                onOpenPrintLab={
+                  caps.printLab && !caps.remote ? () => openPrintLab("printers") : undefined
+                }
                 onOpenSection={(section) =>
                   // `/plugins` lands on the Marketplace, where plugins moved from Labs.
                   section === "labs" && openView("marketplace") ? undefined : run({ kind: "settings", section })
@@ -957,6 +984,7 @@ export function App() {
             <Pulse
               onRun={ask}
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
+              onOpenPersonal={() => setView("memory")}
               onOpenModel={caps.localAi ? openModel : undefined}
               remote={Boolean(caps.remote)}
             />
@@ -998,7 +1026,11 @@ export function App() {
       case "team":
         return opened.has("team") && !caps.remote ? (
           <Page key="team" shown={shown}>
-            <Team shown={shown} />
+            <Team
+              shown={shown}
+              onChat={messageAgent}
+              onOpenDevices={hasPage(caps, "devices") ? () => setView("devices") : undefined}
+            />
           </Page>
         ) : null;
       case "history":
@@ -1057,13 +1089,31 @@ export function App() {
       case "library":
         return opened.has("library") && caps.library ? (
           <Page key="library" shown={shown}>
-            <Library onOpenChat={openSaved} />
+            <Library
+              onOpenChat={openSaved}
+              onAsk={ask}
+              onOpenPrintLab={
+                caps.printLab && !caps.remote
+                  ? (path) => openPrintLab("viewport", path)
+                  : undefined
+              }
+            />
           </Page>
         ) : null;
       case "mods":
         return opened.has("mods") && caps.mods && !caps.remote ? (
           <Page key="mods" shown={shown}>
             <Mods />
+          </Page>
+        ) : null;
+      case "print-lab":
+        return opened.has("print-lab") && caps.printLab && !caps.remote ? (
+          <Page key="print-lab" shown={shown}>
+            <PrintLab
+              key={printLabJump.n}
+              startTab={printLabJump.tab}
+              importPath={printLabJump.modelPath}
+            />
           </Page>
         ) : null;
       case "settings":
@@ -1079,6 +1129,7 @@ export function App() {
               onToast={notify}
               onOpenStore={() => setView("skills")}
               onOpenSoul={() => { setMemoryFocus((now) => ({ n: (now?.n ?? 0) + 1 })); setView("memory"); }}
+              onOpenPersonal={() => setView("memory")}
               onOpenGrowth={() => run({ kind: "settings", section: "privacy", targetText: "What Nyx Learned & Growth" })}
             />
           </Page>
@@ -1086,13 +1137,20 @@ export function App() {
       case "devices":
         return opened.has("devices") && caps.webAccess && !caps.remote ? (
           <Page key="devices" shown={shown}>
-            <Devices onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })} onRun={askNow} />
+            <Devices
+              shown={shown}
+              onOpenWebAccess={() => run({ kind: "settings", section: "webAccess" })}
+              onRun={askNow}
+            />
           </Page>
         ) : null;
       case "fleet":
         return opened.has("fleet") && caps.webAccess && !caps.remote ? (
           <Page key="fleet" shown={shown}>
-            <Fleet shown={shown} />
+            <Fleet
+              shown={shown}
+              onOpenDevices={hasPage(caps, "devices") ? () => setView("devices") : undefined}
+            />
           </Page>
         ) : null;
       case "agents":
@@ -1260,7 +1318,12 @@ export function App() {
           )}
           {caps.autoSetup && (
             <Suspense fallback={<Loading />}>
-              <FirstRunV2 after={auto.reply !== null && !auto.reply.firstRun} auto={false} onAsk={askNow} />
+              <FirstRunV2
+                after={auto.reply !== null && !auto.reply.firstRun}
+                auto={false}
+                onAsk={askNow}
+                onOpenLocalAi={caps.localAi ? () => run({ kind: "settings", section: "localAi" }) : undefined}
+              />
             </Suspense>
           )}
       {palette === "all" && (

@@ -1,0 +1,35 @@
+# Compass: Creality printers and the print3d tools
+
+## Owns
+- `crates/nyx-core/src/creality/`: which protocol a printer speaks (`probe`), its status and CFS (`snapshot`), the checks before a print (`preflight`), and every command to a printer (`start`, `act`).
+- `crates/nyx-agent/src/tools/print3d.rs`: the `print3d` toolset and the card each physical step waits on.
+
+## Quick commands
+- `cargo test -p nyx-core --lib creality --locked`
+- `cargo test -p nyx-agent --lib print3d --locked`
+
+## Key files
+- `crates/nyx-core/src/creality/router.rs`: the ports asked, in order, and `Fingerprint`.
+- `crates/nyx-core/src/creality/control.rs`: `UserTap`, `ActionPermit`, `StartPermit`, `watch_slots`.
+- `crates/nyx-core/src/creality/preflight.rs`: `Check`, `Receipt`, `SelfTest`.
+- `crates/nyx-agent/src/gate.rs`: `is_physical` refuses these tools with nobody here.
+
+## Change recipe
+- New printer protocol: a `Bucket`, a probe that proves the protocol, then a fake in `crates/nyx-core/src/creality/fake.rs`.
+- New command: an `Action`, its rule in `allowed`, and its card text in `print3d.rs`. New tool that acts: add it to `PHYSICAL`.
+
+## What breaks it
+- Picking a protocol by model name: an Ender-3 V3 SE is Marlin and a V3 KE is Creality OS.
+- Retrying a command. `ControlError::Unknown` means it may have run.
+- Sending an empty `colorMatch` list, or `multiColorPrint` less than 1.5 s after it (`match_to_start`).
+
+## What depends on it
+- `offline_guard` and `egress_coverage` count its connections. Printers saved for print alerts join its fleet (`FLEET_FILE`).
+
+## Non-obvious
+- A permit is spent by value and a `Receipt` starts one print. The printer is probed and read again right before each command.
+- `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started.
+- Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
+
+## See also
+- [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)

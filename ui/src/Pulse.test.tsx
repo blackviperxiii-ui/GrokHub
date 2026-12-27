@@ -58,6 +58,7 @@ import {
   FEED_EMPTY,
   IGNORED_NOTE,
   MORE_LIKE_NOTE,
+  MORE_LIKE_POST_NOTE,
   NOT_INTERESTED_NOTE,
   DWELL_MS,
   DWELL_RATIO,
@@ -312,6 +313,7 @@ describe("Pulse", () => {
     await userEvent.click(within(card).getByRole("button", { name: "More" }));
     const items = within(card).getAllByRole("menuitem").map((b) => b.textContent);
     expect(items).toEqual([
+      "More like this",
       "Why I created this",
       "Not interested",
       "Less of this",
@@ -630,6 +632,21 @@ describe("Pulse", () => {
     const end = screen.getByRole("separator");
     expect(end).toHaveTextContent(DAY_END);
     expect(end.previousElementSibling).toHaveAttribute("aria-label", TITLE);
+  });
+
+  it("the weather note opens Personal locations", async () => {
+    api.getPulse.mockResolvedValue({
+      ...PAGE,
+      weatherNote: "Add a location in Personal → Locations to get the daily forecast.",
+    });
+    const onOpenPersonal = vi.fn();
+    render(<Pulse onRun={() => {}} onOpenPersonal={onOpenPersonal} />);
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: "Add a location in Personal → Locations to get the daily forecast.",
+      }),
+    );
+    expect(onOpenPersonal).toHaveBeenCalled();
   });
 
   it("an empty feed says what the writer found and offers interests", async () => {
@@ -1823,5 +1840,41 @@ describe("Pulse", () => {
     await userEvent.click(screen.getByRole("button", { name: "For You" }));
     await userEvent.keyboard("j?");
     expect(screen.queryByRole("dialog", { name: "Pulse keyboard shortcuts" })).not.toBeInTheDocument();
+  });
+
+  it("shows posts from every area in the supplied order without feed controls", async () => {
+    api.getPulse.mockResolvedValue({
+      ...PAGE,
+      feed: [
+        post({ id: "rust", title: "Rust notes" }),
+        post({ id: "food", title: "Pasta dough" }),
+        post({ id: "older", title: "Earlier update" }),
+      ],
+      today: 2,
+    });
+    render(<Pulse onRun={() => {}} />);
+    expect(await screen.findByText("Rust notes")).toBeInTheDocument();
+    const feed = screen.getByRole("list", { name: "Pulse feed" });
+    const rows = Array.from(feed.children);
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toHaveTextContent("Rust notes");
+    expect(rows[1]).toHaveTextContent("Pasta dough");
+    expect(rows[2]).toHaveTextContent(DAY_END);
+    expect(rows[3]).toHaveTextContent("Earlier update");
+    expect(screen.queryByRole("toolbar", { name: "Filter by area" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Variety" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Balanced" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "More variety" })).not.toBeInTheDocument();
+  });
+
+  it("More like this on a feed post records the signal", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    api.pulseAct.mockResolvedValue(PAGE);
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: TITLE });
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "More like this" }));
+    expect(api.pulseAct).toHaveBeenCalledWith("post-1", "moreLike");
+    expect(MORE_LIKE_POST_NOTE).toContain("posts");
   });
 });

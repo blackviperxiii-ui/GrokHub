@@ -17,6 +17,7 @@ pub(crate) mod media;
 pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod pc;
+pub(crate) mod personal_locations;
 pub(crate) mod personalities;
 pub(crate) mod privacy;
 pub(crate) mod pulse;

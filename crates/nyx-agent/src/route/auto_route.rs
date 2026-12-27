@@ -264,11 +264,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
             .uncensored_local
             .as_ref()
             .filter(|l| l.fits_vram)
-            .or_else(|| {
-                ctx.local
-                    .as_ref()
-                    .filter(|l| l.uncensored && l.fits_vram)
-            });
+            .or_else(|| ctx.local.as_ref().filter(|l| l.uncensored && l.fits_vram));
         if let Some(loc) = pick {
             if ctx.is_code || !ctx.code_holds_sidecar {
                 return AutoDecision {
@@ -432,10 +428,11 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
     let big = ctx.big_or_multi_step || ctx.planned_steps >= HYBRID_MIN_STEPS;
     if big {
         let best = pick_best_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
-        let local_exec_ok = ctx
-            .local
-            .as_ref()
-            .is_some_and(|l| l.fits_vram && l.supports_tools && !l.malformed_over_threshold);
+        let local_exec_ok = (ctx.is_code || !ctx.code_holds_sidecar)
+            && ctx
+                .local
+                .as_ref()
+                .is_some_and(|l| l.fits_vram && l.supports_tools && !l.malformed_over_threshold);
         let hybrid_wins = ctx.planned_steps >= HYBRID_MIN_STEPS
             && local_exec_ok
             && ctx
@@ -711,6 +708,37 @@ mod tests {
         assert_eq!(lose.rule, "auto:big_online");
         assert_eq!(lose.mode, AutoMode::Single);
         assert!(lose.planner_model.is_none());
+    }
+
+    #[test]
+    fn winning_hybrid_chat_respects_code_sidecar_hold() {
+        let mut ctx = base_ctx();
+        ctx.big_or_multi_step = true;
+        ctx.planned_steps = 4;
+        ctx.hybrid = Some(HybridEstimate {
+            planned_steps: 4,
+            single_online_ms: 20_000,
+            single_online_cost_usd: 0.10,
+            hybrid_total_ms: 12_000,
+            hybrid_total_cost_usd: 0.04,
+            local_tok_s: Some(45.0),
+        });
+        let prompt = "update 4 modules";
+        assert_eq!(auto_route(prompt, &ctx).mode, AutoMode::PlanExecute);
+
+        ctx.code_holds_sidecar = true;
+        let held = auto_route(prompt, &ctx);
+        assert_eq!(held.rule, "auto:big_online");
+        assert_eq!(held.mode, AutoMode::Single);
+        assert!(!held.gpu_load_allowed);
+        assert!(held.planner_model.is_none());
+        assert!(held.executor_model.is_none());
+        assert!(matches!(held.target, AutoTarget::Online { .. }));
+
+        ctx.is_code = true;
+        let owner = auto_route(prompt, &ctx);
+        assert_eq!(owner.mode, AutoMode::PlanExecute);
+        assert!(owner.gpu_load_allowed);
     }
 
     #[test]

@@ -111,6 +111,10 @@ pub trait Env {
     fn release(&self, files: &[PathBuf]) -> bool;
     /// Free space where `dir` is, in MB, when known.
     fn free_mb(&self, dir: &Path) -> Option<u64>;
+    /// The verified installed runtime build, not the offered manifest.
+    fn engine_build(&self) -> Option<u32> {
+        None
+    }
     /// Whether downloads are allowed now.
     fn online(&self) -> bool;
 }
@@ -177,6 +181,15 @@ fn successor<'a>(
     new: &'a [LocalModel],
     old_ids: &BTreeSet<&str>,
 ) -> Option<&'a LocalModel> {
+    // Catalog replacements can change both publisher and family. Keep the
+    // installed predecessor until its exact successor has downloaded safely.
+    if old.id == "qwen3-coder-30b-a3b-q4_k_m"
+        && let Some(row) = new.iter().find(|n| {
+            n.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" && n.kind == old.kind
+        })
+    {
+        return Some(row);
+    }
     let mut found: Vec<&LocalModel> = new
         .iter()
         .filter(|n| {
@@ -490,6 +503,14 @@ fn replace(config_dir: &Path, dirs: &Dirs, env: &dyn Env, e: &Retired, new_id: &
     let Some(new) = env.lookup(new_id) else {
         return clean_up(config_dir, dirs, env, e);
     };
+    // Do not download/swap to a newer-engine model until the actual installed
+    // engine is known compatible. The manifest pin alone does not prove this.
+    if new
+        .min_llama_build
+        .is_some_and(|need| env.engine_build().is_none_or(|have| have < need))
+    {
+        return Step::Keep(None);
+    }
     let old_bases: Vec<PathBuf> = dirs.of(e.folder);
     let installed: Vec<(usize, &PathBuf)> = old_bases
         .iter()

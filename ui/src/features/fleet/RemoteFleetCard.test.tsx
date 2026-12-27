@@ -17,7 +17,14 @@ import { AWAY_TOGGLE_LABEL, RemoteFleetCard } from "./RemoteFleetCard";
 const BASE_OFF: RemoteFleetView = {
   awayFromHome: false,
   offlineBlocked: false,
-  tailscale: { installed: false, running: false, selfDnsName: null, selfIps: [], onlinePeers: 0 },
+  tailscale: {
+    installed: false,
+    running: false,
+    state: "notInstalled",
+    selfDnsName: null,
+    selfIps: [],
+    onlinePeers: 0,
+  },
   cloudflareWarp: { installed: false, connected: false, mode: null, organization: null, privateIps: [] },
   cloudflared: { installed: false, version: null },
   tunnelEnabled: false,
@@ -62,6 +69,7 @@ describe("RemoteFleetCard", () => {
       tailscale: {
         installed: true,
         running: true,
+        state: "running",
         selfDnsName: "laptop.tailnet.ts.net",
         selfIps: ["100.64.0.5"],
         onlinePeers: 2,
@@ -96,5 +104,59 @@ describe("RemoteFleetCard", () => {
 
     expect(api.setCloudflareTunnel).toHaveBeenCalledWith(true, "hub.example.com");
     expect(await screen.findByText(/http:\/\/127\.0\.0\.1:18766/)).toBeInTheDocument();
+  });
+
+  it("shows each Tailscale state, retries detection, and hides Get Tailscale unless it is missing", async () => {
+    const cases: Array<{ state: RemoteFleetView["tailscale"]["state"]; text: string; installed: boolean }> = [
+      { state: "notInstalled", text: "Not installed", installed: false },
+      { state: "serviceUnreachable", text: "Installed (service unreachable)", installed: true },
+      { state: "stopped", text: "Installed (stopped)", installed: true },
+      { state: "needsLogin", text: "Installed (needs login)", installed: true },
+      { state: "checkFailed", text: "Check failed or timed out", installed: true },
+    ];
+
+    for (const row of cases) {
+      api.getRemoteFleetStatus.mockResolvedValue({
+        ...BASE_OFF,
+        awayFromHome: true,
+        tailscale: { ...BASE_OFF.tailscale, installed: row.installed, state: row.state },
+        noToolsHint: row.state === "notInstalled" ? BASE_OFF.noToolsHint : null,
+      });
+      render(<RemoteFleetCard />);
+      const tools = await screen.findByLabelText("Detected remote network tools");
+      expect(tools).toHaveTextContent(row.text);
+      expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+      if (row.state === "notInstalled") {
+        expect(screen.getByRole("button", { name: "Get Tailscale" })).toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole("button", { name: "Get Tailscale" })).not.toBeInTheDocument();
+      }
+      cleanup();
+    }
+
+    api.getRemoteFleetStatus.mockResolvedValue({
+      ...BASE_OFF,
+      awayFromHome: true,
+      tailscale: { ...BASE_OFF.tailscale, installed: true, state: "checkFailed" },
+      noToolsHint: null,
+    });
+    render(<RemoteFleetCard />);
+    await screen.findByLabelText("Detected remote network tools");
+    api.getRemoteFleetStatus.mockResolvedValue({
+      ...BASE_OFF,
+      awayFromHome: true,
+      tailscale: {
+        installed: true,
+        running: false,
+        state: "needsLogin",
+        selfDnsName: null,
+        selfIps: [],
+        onlinePeers: 0,
+      },
+      noToolsHint: null,
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Installed (needs login)")).toBeInTheDocument();
+    expect(api.getRemoteFleetStatus.mock.calls.length).toBeGreaterThan(1);
   });
 });

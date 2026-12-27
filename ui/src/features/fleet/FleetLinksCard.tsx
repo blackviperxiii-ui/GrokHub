@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
@@ -14,6 +14,8 @@ import { StatusLine, useNote } from "../../ui";
 import "./Fleet.css";
 
 const LINK_POLL_MS = 10_000;
+/** How many peer rows to paint before "Show more", so a large tailnet stays responsive. */
+export const LINK_PAGE = 40;
 
 export const LINK_STATUS_LABELS: Record<FleetLink["status"], string> = {
   connected: "Connected",
@@ -25,13 +27,24 @@ export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, stri
   idle: "Waiting to sync",
   synced: "Synced",
   offline_queued: "Queued offline",
-  paused: "Memory locked",
+  paused: "Sync paused (memory locked)",
   error: "Sync error",
 };
 
-export const BACKGROUND_SERVICE_LABEL = "Keep fleet links running when app is quit";
+export const BACKGROUND_SERVICE_LABEL = "Keep paired links running when app is quit";
 export const BACKGROUND_SERVICE_HELP =
-  "Closing the window keeps links alive in the tray by default. Turn this on to also keep paired links connected after quit or reboot.";
+  "Closing the window keeps paired links alive in the tray by default. Turn this on to also keep the links available for background sync after quit or reboot.";
+export const SEARCH_PEERS = "Search paired devices";
+export const NO_MATCHING_PEERS = "No paired devices match that search.";
+
+export type FleetLinkFilter = "all" | "online" | "offline" | "error";
+
+export const LINK_FILTERS: { id: FleetLinkFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "online", label: "Online" },
+  { id: "offline", label: "Offline" },
+  { id: "error", label: "Sync error" },
+];
 
 function dotClass(status: FleetLink["status"]): string {
   if (status === "connected") return "fleet-pill fleet-pill--live";
@@ -59,18 +72,52 @@ function syncLine(link: FleetLink, now: number): string {
   return `Sync: ${label}`;
 }
 
-/** Quiet auto-reconnect status list for paired outbound Fleet links plus the
+/** True when this peer's last sync failed and Retry should show. */
+export function peerSyncFailed(link: FleetLink): boolean {
+  return (link.syncState ?? "idle") === "error" || Boolean(link.lastSyncError);
+}
+
+/** Case-insensitive match on name, address, transport, and id. */
+export function fleetLinkMatches(link: FleetLink, query: string, filter: FleetLinkFilter): boolean {
+  const q = query.trim().toLowerCase();
+  if (q) {
+    const hay = `${link.hubName} ${link.address} ${link.transport} ${link.hubId}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  switch (filter) {
+    case "all":
+      return true;
+    case "online":
+      return link.status === "connected";
+    case "offline":
+      return link.status !== "connected";
+    case "error":
+      return peerSyncFailed(link);
+    default: {
+      const exhaustive: never = filter;
+      return exhaustive;
+    }
+  }
+}
+
+/** Quiet auto-reconnect status list for every paired mesh peer, plus the
  * optional background login service toggle. */
 export function FleetLinksCard({
   refreshKey = 0,
   onUnpaired,
+  shown = true,
 }: {
   refreshKey?: number;
   onUnpaired?: () => void;
+  /** False while the page is off screen: no reads or polls. */
+  shown?: boolean;
 }) {
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
   const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<FleetLinkFilter>("all");
+  const [visibleCount, setVisibleCount] = useState(LINK_PAGE);
   const busyRef = useRef(false);
   const seqRef = useRef(0);
   const [now, setNow] = useState(() => Date.now());
@@ -93,11 +140,18 @@ export function FleetLinksCard({
   }, []);
 
   useEffect(() => {
+    if (!shown) return;
     refresh();
     getFleetService().then(setService, () => setService(null));
-    const stop = startPoll(refresh, { intervalMs: LINK_POLL_MS });
-    return () => stop();
-  }, [refresh, refreshKey]);
+    return startPoll(refresh, { intervalMs: LINK_POLL_MS });
+  }, [refresh, refreshKey, shown]);
+
+  const filtered = useMemo(() => {
+    if (!links) return [];
+    return links.filter((link) => fleetLinkMatches(link, query, filter));
+  }, [links, query, filter]);
+
+  const visible = filtered.slice(0, visibleCount);
 
   async function handleSyncNow(hubId: string) {
     if (busyRef.current) return;
@@ -161,54 +215,98 @@ export function FleetLinksCard({
   return (
     <div className="fleet-links-panel" aria-label="Persistent fleet links">
       {links && links.length > 0 && (
-        <ul className="rows" aria-label="Fleet links">
-          {links.map((link) => {
-            const quarantined = link.quarantinedSkills ?? [];
-            return (
-              <li key={link.hubId} className="card device">
-                <div className="fleet-card-head">
-                  <div className="card-title">{link.hubName}</div>
-                  <div className="fleet-card-head">
-                    {link.usingHostGpu && <span className="fleet-pill fleet-pill--live">Using Host GPU</span>}
-                    <span className={dotClass(link.status)} aria-label={`${link.hubName} status`}>
-                      <span className="fleet-dot" aria-hidden="true" />
-                      {LINK_STATUS_LABELS[link.status]}
-                    </span>
-                  </div>
-                </div>
-                <div className="card-status">
-                  {link.transport} · {link.address} · {agoText(link.lastSeenAt, now)}
-                </div>
-                <div className="card-detail-line">{syncLine(link, now)}</div>
-                {link.lastSyncError && <div className="card-detail-line">{link.lastSyncError}</div>}
-                {quarantined.length > 0 && (
-                  <div className="card-detail-line">
-                    Quarantined {quarantined.length} unverified{" "}
-                    {quarantined.length === 1 ? "skill" : "skills"}: {quarantined.join(", ")}
-                  </div>
-                )}
-                <div className="card-buttons">
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={busy}
-                    onClick={() => void handleSyncNow(link.hubId)}
-                  >
-                    Sync now
-                  </button>
-                  <button
-                    type="button"
-                    className="quiet"
-                    disabled={busy}
-                    onClick={() => void handleUnpair(link.hubId)}
-                  >
-                    Revoke
-                  </button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          <div className="fleet-links-toolbar">
+            <input
+              type="search"
+              aria-label={SEARCH_PEERS}
+              placeholder={SEARCH_PEERS}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setVisibleCount(LINK_PAGE);
+              }}
+            />
+            <div className="fleet-links-filters" role="group" aria-label="Filter paired devices">
+              {LINK_FILTERS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={filter === item.id ? "primary" : "quiet"}
+                  aria-pressed={filter === item.id}
+                  onClick={() => {
+                    setFilter(item.id);
+                    setVisibleCount(LINK_PAGE);
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {filtered.length === 0 ? (
+            <p className="empty">{NO_MATCHING_PEERS}</p>
+          ) : (
+            <ul className="rows fleet-links-list" aria-label="Paired devices">
+              {visible.map((link) => {
+                const quarantined = link.quarantinedSkills ?? [];
+                const failed = peerSyncFailed(link);
+                return (
+                  <li key={link.hubId} className="card device">
+                    <div className="fleet-card-head">
+                      <div className="card-title">{link.hubName}</div>
+                      <div className="fleet-card-head">
+                        {link.usingHostGpu && <span className="fleet-pill fleet-pill--live">Using Host GPU</span>}
+                        {link.meshLink && <span className="fleet-pill">Paired here</span>}
+                        <span
+                          className={dotClass(link.status)}
+                          aria-label={`${link.hubName} ${LINK_STATUS_LABELS[link.status]}`}
+                        >
+                          <span className="fleet-dot" aria-hidden="true" />
+                          {LINK_STATUS_LABELS[link.status]}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="card-status">
+                      {link.transport} · {link.address} · {agoText(link.lastSeenAt, now)}
+                    </div>
+                    <div className="card-detail-line">{syncLine(link, now)}</div>
+                    {link.lastSyncError && <div className="card-detail-line">{link.lastSyncError}</div>}
+                    {quarantined.length > 0 && (
+                      <div className="card-detail-line">
+                        Quarantined {quarantined.length} unverified{" "}
+                        {quarantined.length === 1 ? "skill" : "skills"}: {quarantined.join(", ")}
+                      </div>
+                    )}
+                    <div className="card-buttons">
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        onClick={() => void handleSyncNow(link.hubId)}
+                      >
+                        {failed ? "Retry" : "Sync now"}
+                      </button>
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        onClick={() => void handleUnpair(link.hubId)}
+                      >
+                        Revoke
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {filtered.length > visibleCount && (
+            <button type="button" className="quiet" onClick={() => setVisibleCount((n) => n + LINK_PAGE)}>
+              Show more
+            </button>
+          )}
+        </>
       )}
       {(!service || !(links && links.length > 0)) && <StatusLine note={note} />}
       {service && (

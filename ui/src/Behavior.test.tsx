@@ -120,6 +120,29 @@ describe("Behavior", () => {
     expect(screen.queryByLabelText("Pause scheduled work over budget")).toBeNull();
   });
 
+  it("keeps a pending chat change when close to tray is queued", async () => {
+    let resolveChat!: (saved: BehaviorPage) => void;
+    api.saveBehavior
+      .mockImplementationOnce(() => new Promise<BehaviorPage>((resolve) => { resolveChat = resolve; }))
+      .mockImplementationOnce(async (closeToTray, behavior) => ({ closeToTray, behavior }));
+    const onCloseToTray = vi.fn();
+    render(<Behavior tray onCloseToTray={onCloseToTray} />);
+    const autocomplete = await screen.findByLabelText("Sentence autocomplete");
+    const tray = screen.getByLabelText(/keeps Nyx Agent in the tray/);
+    await userEvent.click(autocomplete);
+    expect(api.saveBehavior).toHaveBeenCalledWith(true, { ...OFF, autocomplete: true });
+    await userEvent.click(tray);
+    // The tray save was queued against the old rendered page while chat is still saving.
+    expect(api.saveBehavior).toHaveBeenCalledTimes(1);
+    expect(autocomplete).not.toBeChecked();
+    await act(async () => { resolveChat(page({ autocomplete: true })); });
+
+    await waitFor(() => expect(api.saveBehavior).toHaveBeenLastCalledWith(false, { ...OFF, autocomplete: true }));
+    expect(autocomplete).toBeChecked();
+    expect(tray).not.toBeChecked();
+    expect(onCloseToTray).toHaveBeenCalledWith(false);
+  });
+
   it("composer glow starts off and saves at once", async () => {
     render(<Behavior tray onCloseToTray={() => {}} />);
     const glow = await screen.findByLabelText("Composer glow");

@@ -13,7 +13,11 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("./api", () => api);
-vi.mock("./GameWatch", () => ({ GameWatch: () => <p>Game watcher compact</p> }));
+vi.mock("./GameWatch", () => ({
+  GameWatch: ({ compact }: { compact?: boolean }) => (
+    <p>{compact ? "Game watcher compact" : "Game watcher full"}</p>
+  ),
+}));
 
 import { GameCompanion, NEWS_UNAVAILABLE, NO_NEWS, noteIdFor } from "./GameCompanion";
 
@@ -129,6 +133,39 @@ describe("GameCompanion", () => {
     expect(box).toHaveValue("my fresh draft");
   });
 
+  it("asks about a Steam game by putting the name in a Chat draft", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const onAsk = vi.fn<(text: string) => void>();
+    render(
+      <GameCompanion
+        target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }}
+        gameName="Portal 2"
+        onAsk={onAsk}
+      />,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenCalledWith("About Portal 2: ");
+  });
+
+  it("asks about a Battle.net game using the tile name, not the note lookup fallback", async () => {
+    api.companionNote.mockResolvedValue({ game: "this game", note: "" });
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const onAsk = vi.fn<(text: string) => void>();
+    render(
+      <GameCompanion target={{ kind: "battlenet", seed: 42 }} gameName="World of Warcraft" onAsk={onAsk} />,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Ask about this game" }));
+    expect(onAsk).toHaveBeenCalledWith("About World of Warcraft: ");
+  });
+
+  it("hides Ask about this game when Chat cannot take a draft", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    render(<GameCompanion target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />);
+    await screen.findByText(NO_NEWS);
+    expect(screen.queryByRole("button", { name: "Ask about this game" })).toBeNull();
+  });
+
   it("autosaves an unsaved note when switching games before Save is clicked", async () => {
     api.companionNote.mockResolvedValue({ game: "Portal 2", note: "" });
     api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
@@ -142,5 +179,35 @@ describe("GameCompanion", () => {
     rerender(<GameCompanion key="battlenet-9" target={{ kind: "battlenet", seed: 9 }} />);
     await waitFor(() => expect(api.companionSetNote).toHaveBeenCalledWith(620, "remember turret puzzle"));
     unmount();
+  });
+
+  it("shows the compact Game watcher switch for Counter-Strike 2 (730) and Dota 2 (570)", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const { rerender } = render(
+      <GameCompanion key="steam-730" target={{ kind: "steam", appId: 730, lastPlayed: 1_700_000_000 }} />,
+    );
+    expect(await screen.findByText("Game watcher compact")).toBeVisible();
+
+    rerender(
+      <GameCompanion key="steam-570" target={{ kind: "steam", appId: 570, lastPlayed: 1_700_000_000 }} />,
+    );
+    expect(await screen.findByText("Game watcher compact")).toBeVisible();
+  });
+
+  it("hides the compact Game watcher switch for other Steam games and Battle.net games", async () => {
+    api.companionFrame.mockResolvedValue({ note: "", news: [], guidesUrl: null });
+    const { rerender } = render(
+      <GameCompanion key="steam-620" target={{ kind: "steam", appId: 620, lastPlayed: 1_700_000_000 }} />,
+    );
+    await screen.findByText(NO_NEWS);
+    expect(screen.queryByText("Game watcher compact")).not.toBeInTheDocument();
+
+    rerender(<GameCompanion key="battlenet-730" target={{ kind: "battlenet", seed: 730 }} />);
+    await screen.findByText(NEWS_UNAVAILABLE);
+    expect(screen.queryByText("Game watcher compact")).not.toBeInTheDocument();
+
+    rerender(<GameCompanion key="battlenet-570" target={{ kind: "battlenet", seed: 570 }} />);
+    await screen.findByText(NEWS_UNAVAILABLE);
+    expect(screen.queryByText("Game watcher compact")).not.toBeInTheDocument();
   });
 });

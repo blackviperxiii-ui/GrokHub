@@ -32,6 +32,22 @@ const B12963_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b129
 /// The pinned engine's `llama-server --help` (b13368 / llama.cpp v1.2.0).
 const B13368_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b13368.txt");
 
+/// Captured from the managed b13695 Linux Vulkan binary (trailing whitespace trimmed).
+const B13695_HELP: &str = include_str!("../tests/fixtures/llama_server_help_b13695.txt");
+
+#[test]
+fn b13695_prefers_live_spec_flags_for_mtp() {
+    let f = parse_help(B13695_HELP);
+    assert_eq!(f.model.as_deref(), Some("--spec-draft-model"));
+    assert_eq!(f.ngl.as_deref(), Some("--spec-draft-ngl"));
+    assert_eq!(f.max.as_deref(), Some("--spec-draft-n-max"));
+    assert_eq!(f.spec_type.as_deref(), Some("--spec-type"));
+    assert!(f.supports(DraftKind::Mtp) && f.supports(DraftKind::Simple));
+    let flags = help_flags(B13695_HELP);
+    assert_eq!(flags.get("--draft-max"), Some(&true));
+    assert_eq!(flags.get("--spec-draft-n-max"), Some(&false));
+}
+
 /// An older engine, before `--spec-*`.
 const OLD_HELP: &str = "\
 -md,   --model-draft FNAME              draft model for speculative decoding (default: unused)
@@ -309,11 +325,10 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         .map(|p| (p.target.id, p.drafter.id))
         .collect();
     // Curated non-Gemma pairs: Simple same-vocab drafters, Qwen4 MTP, and
-    // Muse Glimmer 1.5 DFlash. Count dropped by one when Qwen3.8-Flash-Next
-    // left (#3088), then rose by one when Muse 1.5 gained its DFlash row,
-    // and again when Ministral 3 8B Reasoning joined the curated set.
+    // Muse Glimmer 1.5 DFlash and Lightning MTP. Cascade replaces the
+    // old Qwen3-Coder slot but has no compatible draft heads.
     assert_eq!(others.len(), 8, "{others:?}");
-    assert_eq!(simple.len(), 6, "{others:?}");
+    assert_eq!(simple.len(), 5, "{others:?}");
     assert!(
         others
             .iter()
@@ -330,6 +345,17 @@ fn every_gemma_pairs_with_its_own_mtp_heads() {
         vec![("qwen4-35b-a3b-uncensored-q4_k_m", "qwen4-35b-a3b-mtp")]
     );
     assert_eq!(mtp, Vec::<(&str, &str)>::new());
+    let m = |id| local_setup::model_by_id(id).unwrap();
+    let lightning = m("nvidia-nemotron3.5-lightning-30b-a3b-q4_0");
+    let heads = m("nvidia-nemotron3.5-lightning-30b-a3b-mtp");
+    assert_eq!(compatible(lightning, heads), Ok(()));
+    assert_eq!(DraftKind::of(heads), DraftKind::Mtp);
+    // Same tokenizer family does not authorize heads on another model.
+    let other = LocalModel {
+        id: "other-nemotron",
+        ..*lightning
+    };
+    assert_eq!(compatible(&other, heads), Err(Mismatch::OtherModelsHeads));
     let want: Vec<(&str, &str, DraftKind)> = ["26b-a4b", "e4b", "e2b"]
         .iter()
         .map(|s| {
@@ -557,11 +583,11 @@ fn a_pair_needs_the_model_and_its_drafter_when_it_launches_with_it() {
         (pair_mb(q4u, false), pair_mb(q4u, true)),
         (q4u.run_mb, q4u.run_mb + m("qwen4-35b-a3b-mtp").run_mb)
     );
-    // No drafter in the catalog: the model alone either way.
-    let solo = m("nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m");
+    // Lightning MTP uses separate memory, not folded into target run_mb.
+    let solo = m("nvidia-nemotron3.5-lightning-30b-a3b-q4_0");
     assert_eq!(
         (pair_mb(solo, false), pair_mb(solo, true)),
-        (24_279, 24_279)
+        (19_200, 19_200 + 1_650)
     );
 }
 
@@ -759,7 +785,7 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
     assert!(!old_engine.supports(DraftKind::Mtp));
 }
 
-/// Every curated Chat-tab model (12 chat + 1 big): its draft model, or why not.
+/// Every curated Chat-tab model (12 standard + 5 optional): its draft model, or why not.
 const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
     (
         "qwen4-35b-a3b-uncensored-q4_k_m",
@@ -767,9 +793,14 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen4-35b-a3b-mtp"),
     ),
     (
-        "nvidia-nemotron3.5-lightning-30b-a3b-heretic-q4_k_m",
-        "nemotron3.5",
+        "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m",
+        "nemotron-cascade3",
         Err("no draft model shares its vocabulary"),
+    ),
+    (
+        "qwen3.6-35b-a3b-cad-ud-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
     ),
     (
         "hermes-4.3-36b-heretic-i1-iq4_xs",
@@ -777,9 +808,9 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
     ),
     (
-        "qwen3-coder-30b-a3b-q4_k_m",
-        "qwen3",
-        Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
+        "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
+        "nemotron3.5",
+        Ok("nvidia-nemotron3.5-lightning-30b-a3b-mtp"),
     ),
     (
         "gemma-4-26b-a4b-it-abliterated-q4_k",
@@ -797,6 +828,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
+        "qwen3.6-35b-a3b-cad-ud-iq3_s",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "nous-hermes4-14b-abliterated-q4_k_m",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
@@ -807,9 +843,19 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
     ),
     (
+        "qwen3.5-9b-cad-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "mistral-ministral3-8b-reasoning-q4_k_m",
         "mistral-tekken",
         Ok("mistral-ministral3-3b-heretic-drafter-q4_k_m"),
+    ),
+    (
+        "qwen3-vl-8b-instruct-cad-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
     ),
     (
         "gemma-4-e4b-it-abliterated-q4_k",
@@ -832,7 +878,7 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 13);
+    assert_eq!(chat.len(), 17);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {
@@ -850,7 +896,7 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
                     m.id
                 );
             }
-            (m.id, m.vocab.unwrap(), best)
+            (m.id, m.vocab.unwrap_or(""), best)
         })
         .collect();
     assert_eq!(seen, AUDIT);
@@ -860,9 +906,9 @@ fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
 #[test]
 fn a_drafter_of_another_vocabulary_or_size_or_model_is_refused_with_its_reason() {
     let m = |id| local_setup::model_by_id(id).unwrap();
-    let coder = m("qwen3-coder-30b-a3b-q4_k_m");
+    let coder = m("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m");
     let qwen3_06 = m("qwen3-0.6b-heretic-drafter-q4_k_m");
-    assert_eq!(compatible(coder, qwen3_06), Ok(()));
+    assert_eq!(compatible(coder, qwen3_06), Err(Mismatch::OtherVocab));
     assert_eq!(Mismatch::OtherVocab.reason(), "it uses another vocabulary");
     assert_eq!(
         compatible(coder, m("gemma-4-e2b-it-abliterated-mtp")),

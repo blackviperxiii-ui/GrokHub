@@ -350,11 +350,10 @@ fn set_level(
     ep: &MatterEndpoint,
     args: &Value,
 ) -> ToolOutput {
-    let level = args
-        .get("level")
-        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
-        .unwrap_or(0)
-        .min(100) as u8;
+    let Some(level) = args.get("level").and_then(Value::as_u64) else {
+        return ToolOutput::err("level must be a non-negative integer (0–100).");
+    };
+    let level = level.min(100) as u8;
     let host = host.clone();
     let ep = ep.clone();
     with_undo(device_id, "home_set_level", || {
@@ -416,10 +415,13 @@ fn open_cover(
     args: &Value,
 ) -> ToolOutput {
     let kind = kind_of(device_id).unwrap_or(DeviceKind::Cover(CoverKind::Unknown));
-    let position = args
-        .get("position")
-        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
-        .map(|n| n.min(100) as u8);
+    let position = match args.get("position") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(n) => Some(n.min(100) as u8),
+            None => return ToolOutput::err("position must be a non-negative integer (0–100)."),
+        },
+    };
     let action = Action::OpenCover { position };
     let hard = exposes(kind, action);
     let args_v = match position {
@@ -585,6 +587,34 @@ mod tests {
             }
             Ok("1".into())
         }
+    }
+
+    #[test]
+    fn negative_matter_levels_and_positions_do_not_invoke_devices() {
+        let fake = FakeMatter::new();
+        let _g = TestHost::set(fake.clone());
+        let light = "matter:fab:20:1";
+        let cover = "matter:fab:21:1";
+        set_kind(light, DeviceKind::Light);
+        set_kind(cover, DeviceKind::Cover(CoverKind::Blind));
+
+        for device in [light, cover] {
+            for level in [json!(-1), json!(i64::MIN), json!(-0.5)] {
+                let out = home_assistant::run(
+                    home_assistant::SET_LEVEL,
+                    &json!({"device": device, "level": level}),
+                );
+                assert!(out.failed && out.text.contains("level"), "{}", out.text);
+            }
+        }
+        for position in [json!(-1), json!(i64::MIN), json!(-0.5), Value::Null] {
+            let out = home_assistant::run(
+                home_assistant::OPEN_COVER,
+                &json!({"device": cover, "position": position}),
+            );
+            assert!(out.failed && out.text.contains("position"), "{}", out.text);
+        }
+        assert!(fake.invokes.lock().unwrap().is_empty());
     }
 
     #[test]

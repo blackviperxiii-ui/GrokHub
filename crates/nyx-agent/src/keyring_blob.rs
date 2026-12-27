@@ -18,6 +18,9 @@ pub const PLATFORM_UTF16_LIMIT: usize = 1280;
 /// Max UTF-16 units per chunk (headroom under [`PLATFORM_UTF16_LIMIT`]).
 pub const CHUNK_UTF16_MAX: usize = 1200;
 
+/// Maximum number of chunk entries supported by reads, writes and cleanup.
+const MAX_CHUNKS: usize = 64;
+
 /// One named keyring slot under a fixed service. The OS backend uses
 /// `keyring`; tests use an in-memory map.
 pub trait Backend {
@@ -160,8 +163,7 @@ pub fn split_utf16(s: &str, max: usize) -> Vec<String> {
 /// Delete `base.from` … leftover higher indexes. Leaves the count entry alone.
 fn clear_chunk_tail(backend: &dyn Backend, base: &str, from: usize) -> Result<(), String> {
     // Bound the scan so a corrupt count cannot loop forever.
-    const SCAN_CAP: usize = 64;
-    for i in from..SCAN_CAP {
+    for i in from..MAX_CHUNKS {
         let name = chunk_account(base, i);
         match backend.get(&name)? {
             Some(_) => backend.delete(&name)?,
@@ -191,7 +193,7 @@ fn get_raw(backend: &dyn Backend, account: &str) -> Result<Option<String>, Strin
         Ok(0) | Err(_) => return Ok(None),
         Ok(n) => n,
     };
-    if n > 64 {
+    if n > MAX_CHUNKS {
         return Err(format!(
             "The system keychain entry has too many chunks ({n})."
         ));
@@ -269,6 +271,12 @@ pub fn set(backend: &dyn Backend, account: &str, value: &str) -> Result<(), Stri
         return Ok(());
     }
     let chunks = split_utf16(value, CHUNK_UTF16_MAX);
+    if chunks.len() > MAX_CHUNKS {
+        return Err(format!(
+            "The system keychain entry has too many chunks ({}).",
+            chunks.len()
+        ));
+    }
     for (i, chunk) in chunks.iter().enumerate() {
         backend.set(&chunk_account(account, i), chunk)?;
     }
@@ -378,6 +386,28 @@ mod tests {
             assert!(utf16_units(&chunk) <= CHUNK_UTF16_MAX);
         }
         assert!((get(&store, "shell-xai-oauth").unwrap().as_deref()) == (Some(secret.as_str())));
+    }
+
+    #[test]
+    fn chunk_cap_rejects_before_writing_and_preserves_existing_secrets() {
+        let store = Mem::default();
+        let limit = MAX_CHUNKS * CHUNK_UTF16_MAX;
+        let too_large = "z".repeat(limit + 1);
+        for existing in ["small".to_string(), "x".repeat(limit)] {
+            set(&store, "account", &existing).unwrap();
+            let before = store.0.lock().unwrap().clone();
+            assert!(set(&store, "account", &too_large).is_err());
+            assert_eq!(*store.0.lock().unwrap(), before);
+            assert_eq!(get(&store, "account").unwrap(), Some(existing));
+        }
+        assert_eq!(
+            store.get("account#n").unwrap().as_deref(),
+            Some("64")
+        );
+        delete(&store, "account").unwrap();
+        assert!(store.0.lock().unwrap().is_empty());
+        assert!(set(&store, "account", &too_large).is_err());
+        assert!(store.0.lock().unwrap().is_empty());
     }
 
     #[test]

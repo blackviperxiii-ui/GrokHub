@@ -11,8 +11,8 @@ use std::time::Duration;
 use nyx_core::fleet_lan::live_ifaces_passive;
 use nyx_core::fleet_remote::{
     build_remote_fleet_view, load_remote_settings, normalize_tunnel_hostname,
-    parse_cloudflared_version, parse_tailscale_status, parse_warp_status, save_remote_settings,
-    CloudflaredStatus, RemoteFleetView, TailscaleClientStatus, WarpClientStatus,
+    parse_cloudflared_version, parse_warp_status, save_remote_settings, CloudflaredStatus,
+    RemoteFleetView, TailscaleClientStatus, WarpClientStatus,
 };
 use nyx_core::DEFAULT_PORT;
 use tauri::State;
@@ -30,8 +30,7 @@ fn run_probe(program: &str, args: &[&str]) -> Option<String> {
 }
 
 pub fn detect_tailscale() -> TailscaleClientStatus {
-    let raw = run_probe("tailscale", &["status", "--json"]);
-    parse_tailscale_status(raw.as_deref())
+    nyx_core::fleet_remote::detect_tailscale()
 }
 
 pub fn detect_warp() -> WarpClientStatus {

@@ -393,13 +393,27 @@ pub struct Skill {
     pub dir: PathBuf,
 }
 
+/// Default user-skill search root. Unit tests must opt into a fixture home
+/// instead of loading the developer's installed instructions. Explicit
+/// discover calls with a supplied home keep covering user-skill precedence.
+pub(crate) fn discovery_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        nyx_core::user_home()
+    }
+}
+
 /// Return the parsed [`SkillWeight`] for `name`, defaulting to [`SkillWeight::Light`].
 pub fn skill_weight(workspace: &Path, name: &str) -> SkillWeight {
     let want = normalize_name(name);
     if want.is_empty() {
         return SkillWeight::Light;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     discover(workspace, home.as_deref(), &plugin_dirs)
         .into_iter()
@@ -428,7 +442,7 @@ pub fn heavy_skill_in_prompt(workspace: &Path, prompt: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     discover(workspace, home.as_deref(), &plugin_dirs)
         .into_iter()
@@ -783,7 +797,8 @@ pub fn reminder(skills: &[Skill]) -> String {
 
 /// The Chat prompt's list of preloaded Chat skills the user still has.
 pub fn chat_reminder() -> String {
-    crate::chat_skills::reminder(&cabin_skills_dir())
+    let print_lab_available = crate::tools::print3d::known() || crate::tools::blender::installed();
+    crate::chat_skills::reminder(&cabin_skills_dir(), print_lab_available)
 }
 
 pub const CODE_CHAT_SKILL_REFUSED: &str = crate::chat_skills::CHAT_SKILL_REFUSED;
@@ -841,7 +856,7 @@ pub fn tool_run_for_session(workspace: &Path, session: Option<&str>, args: &Valu
         return ToolOutput::err(format!("skill `{name}`: {CHAT_CODING_SKILL_REFUSED}"));
     }
     let want = normalize_name(&name);
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover_chat(workspace, home.as_deref(), &plugin_dirs);
     let Some(skill) = skills.into_iter().find(|skill| {
@@ -886,7 +901,7 @@ pub fn tool_run(workspace: &Path, args: &Value) -> ToolOutput {
         return ToolOutput::err("name is required");
     }
     let want = normalize_name(&name);
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover(workspace, home.as_deref(), &plugin_dirs);
     let Some(skill) = skills.into_iter().find(|skill| {
@@ -1284,7 +1299,7 @@ pub fn how_to_check(workspace: &Path, names: &[String]) -> Option<String> {
     if names.is_empty() {
         return None;
     }
-    let home = nyx_core::user_home();
+    let home = discovery_home();
     let plugin_dirs = crate::plugins::skill_dirs(workspace);
     let skills = discover(workspace, home.as_deref(), &plugin_dirs);
     let mut parts = Vec::new();
@@ -1585,6 +1600,27 @@ mod tests {
     fn skill_md(dir: &Path, body: &str) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    #[test]
+    fn default_discovery_isolated_but_explicit_fixture_home_works() {
+        let root = scratch("isolated-home");
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let _config = crate::perm::ConfigGuard::set(root.join("cfg"));
+        skill_md(
+            &home.join(".claude/skills/fixture-home-skill"),
+            "---\nname: fixture-home-skill\ndescription: Explicit home fixture\n---\nBody\n",
+        );
+        assert!(discovery_home().is_none());
+        assert!(!discover(&repo, discovery_home().as_deref(), &[])
+            .iter()
+            .any(|s| s.name == "fixture-home-skill"));
+        assert!(discover(&repo, Some(&home), &[])
+            .iter()
+            .any(|s| s.name == "fixture-home-skill" && s.source == SkillSource::User));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2404,7 +2440,7 @@ mod tests {
             .iter()
             .map(|(n, _)| n.to_string())
             .collect();
-        assert_eq!(want.len(), 28);
+        assert_eq!(want.len(), 31);
         want.sort();
         fs::create_dir_all(repo.join(".grok/skills/repo-lint")).unwrap();
         fs::write(
@@ -2438,6 +2474,52 @@ mod tests {
         assert!(!ok.failed, "{}", ok.text);
         assert!(ok.text.contains("source=\"chat\""), "{}", ok.text);
         assert!(ok.text.contains("TL;DR"), "{}", ok.text);
+
+        // Print Lab ships as an on-demand app-owned Chat skill, not a
+        // generated upstream vstack entry (which Chat refuses).
+        for (name, markers) in [
+            (
+                "print-lab",
+                [
+                    "print3d_preflight",
+                    "native one-tap approval",
+                    "Never auto-retry",
+                ],
+            ),
+            (
+                "creality-tuning",
+                ["enableSelfTest: 1", "enableSelfTest: 0", "wrong CFS slot"],
+            ),
+            (
+                "blender-splitting",
+                [
+                    "blender_inspect_scene",
+                    "Cleave as GUI co-pilot only",
+                    "Never buy it",
+                ],
+            ),
+        ] {
+            assert!(want.iter().any(|n| n == name));
+            assert!(!BUILTIN_ALWAYS_ON.contains(&name));
+            assert!(!is_vstack_skill_name(name));
+            let loaded = tool_run_for_session(
+                &repo,
+                Some(chat_session),
+                &serde_json::json!({ "name": name }),
+            );
+            assert!(!loaded.failed, "{name}: {}", loaded.text);
+            assert!(loaded.text.contains("source=\"chat\""), "{}", loaded.text);
+            for marker in markers {
+                assert!(loaded.text.contains(marker), "{name}: missing {marker}");
+            }
+        }
+        let index = crate::chat_skills::reminder(&cfg.join("skills"), true);
+        assert!(index.contains("- print-lab:"));
+        assert!(index.contains("- creality-tuning:"));
+        assert!(index.contains("- blender-splitting:"));
+        assert!(!index.contains("enableSelfTest: 1"));
+        assert!(!index.contains("print3d_preflight"));
+        assert!(!index.contains("Cleave as GUI co-pilot only"));
 
         let denied = tool_run_for_session(
             &repo,
@@ -2485,7 +2567,7 @@ mod tests {
         // A fresh discovery, as after an app update or a new default-pack install.
         invalidate_discover_cache();
         let names = names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat);
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 30);
         assert!(!names.contains(&"brainstorm".to_string()));
 
         let gone = tool_run_for_session(
@@ -2514,7 +2596,7 @@ mod tests {
         assert!(!back.failed, "{}", back.text);
         assert_eq!(
             names_of(&discover_chat(&repo, None, &[]), SkillSource::Chat).len(),
-            28
+            31
         );
 
         crate::code_guard::set_chat_only(chat_session, false);

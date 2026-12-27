@@ -250,6 +250,16 @@ fn save(config_dir: &Path, cfg: &WakeConfig) -> Result<(), String> {
     })
 }
 
+fn arm_if_listening_enabled(listen: &mut WakeListener) {
+    if listen.phase() == WakePhase::Off {
+        let _ = listen.arm();
+    }
+}
+
+fn capture_should_run(listen: &WakeListener) -> bool {
+    listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off
+}
+
 fn with_listener<F, T>(config_dir: &Path, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut WakeListener) -> Result<T, String>,
@@ -264,6 +274,7 @@ where
         let cfg = load_unlocked(config_dir)?;
         let mut listen = WakeListener::new(cfg);
         listen.set_voice_busy(VOICE_BUSY.load(Ordering::SeqCst));
+        arm_if_listening_enabled(&mut listen);
         *slot = Some((config_dir.to_path_buf(), listen));
     }
     let listen = slot
@@ -275,11 +286,21 @@ where
 
 /// Load wake word settings and listener phase.
 pub fn load(config_dir: &Path) -> Result<Page, String> {
-    with_listener(config_dir, |listen| {
+    let (page, should_run) = with_listener(config_dir, |listen| {
         // Refresh config from disk so another process save is visible.
         listen.config = load_unlocked(config_dir)?;
-        Ok(page_of(listen))
-    })
+        if !listen.config.enabled || !listen.config.consent.mic {
+            listen.disarm();
+        }
+        Ok((page_of(listen), capture_should_run(listen)))
+    })?;
+    // Sync the background capture thread only after releasing STORE and LISTENER,
+    // avoiding an AB-BA deadlock when the capture thread calls push_pcm_16k().
+    #[cfg(not(test))]
+    set_capture_loop(config_dir, should_run);
+    #[cfg(test)]
+    let _ = should_run;
+    Ok(page)
 }
 
 pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
@@ -288,7 +309,10 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
         match act {
             Act::SetMicConsent { on } => set_mic_consent(&mut listen.config, on),
             Act::SetEnabled { on } => {
-                set_enabled(&mut listen.config, on).map_err(|e| e.to_string())?
+                set_enabled(&mut listen.config, on).map_err(|e| e.to_string())?;
+                if on {
+                    arm_if_listening_enabled(listen);
+                }
             }
             Act::SetPhrases { phrases } => set_phrases(&mut listen.config, &phrases),
             Act::SetStopPhrases { phrases } => set_stop_phrases(&mut listen.config, &phrases),
@@ -330,9 +354,7 @@ pub fn act(config_dir: &Path, act: Act) -> Result<Page, String> {
             vad_gate().clear_audio();
         }
         save(config_dir, &listen.config)?;
-        let should_run =
-            listen.config.consent.mic && listen.config.enabled && listen.phase() != WakePhase::Off;
-        Ok((page_of(listen), should_run))
+        Ok((page_of(listen), capture_should_run(listen)))
     })?;
     // Sync the background capture thread only after releasing STORE and LISTENER,
     // avoiding an AB-BA deadlock when the capture thread calls push_pcm_16k().
@@ -792,7 +814,8 @@ mod tests {
         let hit = feed_local(&root, "Hey cabin, status").unwrap();
         assert_eq!(hit.kind, "start_turn");
         assert_eq!(hit.phrase.as_deref(), Some("hey cabin"));
-        assert_eq!(hit.profile_id.as_deref(), Some("nyx"));
+        // All routes now speak as Nyx; legacy profile IDs are dropped.
+        assert_eq!(hit.profile_id.as_deref(), Some(""));
         assert_eq!(hit.phase, "in_turn");
 
         let stop = feed_local(&root, "that's enough").unwrap();
@@ -1042,6 +1065,103 @@ mod tests {
         let finished = end_turn(&root).unwrap();
         assert_eq!(finished.phase, "armed");
 
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn save_listening_on(root: &std::path::Path) {
+        act(root, Act::SetMicConsent { on: true }).unwrap();
+        act(root, Act::SetEnabled { on: true }).unwrap();
+        act(
+            root,
+            Act::SetPhrases {
+                phrases: vec!["hey cabin".into()],
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn startup_arms_when_listening_was_left_on() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("startup-arm");
+        save_listening_on(&root);
+        reset_listener();
+        let page = load(&root).unwrap();
+        assert!(page.mic_consent);
+        assert!(page.enabled);
+        assert_eq!(page.phase, "armed");
+        let hit = feed_local(&root, "hey cabin").unwrap();
+        assert_eq!(hit.kind, "start_turn");
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_stays_off_without_mic_consent() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("startup-nomic");
+        let page = load(&root).unwrap();
+        assert!(!page.mic_consent);
+        assert!(!page.enabled);
+        assert_eq!(page.phase, "off");
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enabling_listen_arms_in_the_same_step() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("enable-arms");
+        act(&root, Act::SetMicConsent { on: true }).unwrap();
+        let page = act(&root, Act::SetEnabled { on: true }).unwrap();
+        assert!(page.enabled);
+        assert_eq!(page.phase, "armed");
+        let hit = feed_local(&root, "hey loadout").unwrap();
+        assert_eq!(hit.kind, "start_turn");
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_arming_pauses_for_this_session_only() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("session-pause");
+        act(&root, Act::SetMicConsent { on: true }).unwrap();
+        let armed = act(&root, Act::SetEnabled { on: true }).unwrap();
+        assert_eq!(armed.phase, "armed");
+        let paused = act(&root, Act::Disarm).unwrap();
+        assert!(paused.enabled);
+        assert_eq!(paused.phase, "off");
+        let still_paused = load(&root).unwrap();
+        assert_eq!(still_paused.phase, "off");
+        reset_listener();
+        let restarted = load(&root).unwrap();
+        assert_eq!(restarted.phase, "armed");
+        reset_listener();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turning_listen_off_disarms_and_wipes_ram_audio() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_listener();
+        let root = temp_config("disable-wipe");
+        act(&root, Act::SetMicConsent { on: true }).unwrap();
+        let armed = act(&root, Act::SetEnabled { on: true }).unwrap();
+        assert_eq!(armed.phase, "armed");
+        let speech: Vec<i16> = (0..8_000).map(|i| ((i % 200) as i16) - 100).collect();
+        let power = FakePower(AtomicBool::new(false));
+        let _ = push_pcm_with_kws(&root, &speech, &power, |_| None).unwrap();
+        assert!(vad_gate().ring_len() > 0);
+        let off = act(&root, Act::SetEnabled { on: false }).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.phase, "off");
+        assert_eq!(vad_gate().ring_len(), 0);
         reset_listener();
         let _ = std::fs::remove_dir_all(&root);
     }
