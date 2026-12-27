@@ -129,6 +129,17 @@ pub enum NeedReason {
 /// Bytes source for tests and production downloads.
 pub trait Fetch: Send + Sync {
     fn open(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// Same as [`Self::open`], reporting bytes received as they arrive.
+    fn open_with_progress(
+        &self,
+        url: &str,
+        on: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        let bytes = self.open(url)?;
+        on(bytes.len() as u64, Some(bytes.len() as u64));
+        Ok(bytes)
+    }
 }
 
 /// Download `manifest` into `{config}/bin/matter-controller`, verify sha256,

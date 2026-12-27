@@ -1,0 +1,1 @@
+- Download the pinned mesh repair worker on first use, check its SHA-256, show download progress in Print Lab, and refuse a failed download or hash mismatch with Retry.

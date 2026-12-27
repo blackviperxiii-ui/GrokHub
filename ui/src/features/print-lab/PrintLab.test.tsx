@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +12,8 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
+  printLabEnsureMeshWorker: vi.fn(),
+  onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
   printLabImportArtifact: vi.fn(),
   printLabOpenFolder: vi.fn(),
@@ -185,7 +187,7 @@ describe("PrintLab", () => {
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(screen.getByRole("button", { name: "Splitting…" })).toBeDisabled();
     finish(SPLIT_OK);
-    expect(await screen.findByRole("status")).toHaveTextContent("Split into 2 parts");
+    expect(await screen.findByText(/Split into 2 parts/)).toBeVisible();
   });
 
   it("shows an empty-state helper when only the sample cube is available", async () => {
@@ -247,6 +249,53 @@ describe("PrintLab", () => {
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("That model isn't in the Print Lab folder.");
     expect(screen.getByRole("button", { name: "Split for K2 Plus" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it("shows mesh repair tool download progress while splitting", async () => {
+    const user = userEvent.setup();
+    let emit: ((progress: api.MeshWorkerProgress) => void) | undefined;
+    vi.mocked(api.onMeshWorkerProgress).mockImplementation(async (handler) => {
+      emit = handler;
+      return () => {};
+    });
+    let finish: (outcome: api.SplitOutcome) => void = () => {};
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Getting the mesh repair tool…");
+    act(() => {
+      emit?.({ received: 50, total: 100 });
+    });
+    expect(await screen.findByText("Downloading the mesh repair tool… 50%")).toBeVisible();
+    finish(SPLIT_OK);
+    expect(await screen.findByText(/Split into 2 parts/)).toBeVisible();
+  });
+
+  it("retries a failed split from the Retry button", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bar.stl", format: "stl" }]);
+    vi.mocked(loadMesh).mockImplementation(async () => boxMesh(400, 40, 40));
+    vi.mocked(api.printLabSplit)
+      .mockRejectedValueOnce(new Error("The mesh repair tool download did not match its checksum, so it was refused."))
+      .mockResolvedValueOnce(SPLIT_OK);
+    render(<PrintLab />);
+    await user.selectOptions(await screen.findByLabelText("Model file"), "bar.stl");
+    await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The mesh repair tool download did not match its checksum, so it was refused.",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Split into 2 parts");
+    expect(api.printLabSplit).toHaveBeenCalledTimes(2);
   });
 
   async function openTab(name: string) {

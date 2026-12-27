@@ -181,30 +181,9 @@ pub fn split_on_host(job: &SplitJob) -> Result<SplitOutcome, String> {
             .map(|found| found.program);
     }
     if filled.mesh_launch.is_none() {
-        filled.mesh_launch = default_mesh_launch(&filled.config_dir);
+        filled.mesh_launch = super::mesh_worker::launch_without_download(&filled.config_dir);
     }
     split_oversized(&filled, &mut HostDrivers)
-}
-
-fn default_mesh_launch(config_dir: &Path) -> Option<WorkerLaunch> {
-    let sealed = super::mesh_worker::install_dir(config_dir);
-    let entry = if cfg!(windows) {
-        sealed.join("mesh-worker.exe")
-    } else {
-        sealed.join("mesh-worker")
-    };
-    if entry.is_file() {
-        return Some(WorkerLaunch::binary(entry));
-    }
-    let python = super::mesh_worker::dev_python()?;
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if repo
-        .join("sidecars/mesh-worker/mesh_worker/main.py")
-        .is_file()
-    {
-        return Some(WorkerLaunch::python_dev(&python, &repo));
-    }
-    None
 }
 
 fn already_fits(job: &SplitJob) -> Result<Option<SplitOutcome>, String> {

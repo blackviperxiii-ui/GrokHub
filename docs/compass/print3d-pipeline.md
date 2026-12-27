@@ -12,7 +12,7 @@
 - `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `export_stls`.
 - `crates/nyx-core/src/print3d/split.rs`: `FALLBACK_ORDER`, `split_oversized`, `split_on_host`.
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`. `read_3mf` sizes files with `Layout` in `crates/nyx-core/src/print3d/layout.rs`, the parts of a 3MF and where each sits.
-- `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `sidecars/mesh-worker/mesh_worker/split_fit.py`. The mesh worker is not downloadable yet: `mesh_worker_sidecar.json` holds placeholder hashes, no release has the archives and nothing calls `download_and_seal`. An installed app says `mesh_worker::MISSING`; Python (`dev_python`) runs the worker only from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.
+- `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `scripts/build-mesh-worker.py`, `.github/workflows/mesh-worker.yml`. Print Lab and CAD call `ensure_installed` to fetch the pinned archive, check SHA-256, then seal. Python (`dev_python`) still runs the worker from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.
 
 ## Change recipe
 - Profile refresh: match `ORCA_VERSION`, regenerate with `scripts/bundle-creality-profiles.py`, and run the bundled K2 Plus live slice test.

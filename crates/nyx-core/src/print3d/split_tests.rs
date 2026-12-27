@@ -254,7 +254,7 @@ fn a_split_with_no_tool_installed_says_why() {
     let got = split_oversized(&oversized_job(&tmp), &mut HostDrivers).unwrap();
     assert_eq!(
         got.not_split().unwrap(),
-        "Nothing was split: no designer pre-split files that each fit; OrcaSlicer is not installed; the mesh repair tool is not installed, and this version of Nyx Agent can't download it yet; Blender is not installed."
+        "Nothing was split: no designer pre-split files that each fit; OrcaSlicer is not installed; the mesh repair tool is not installed; Blender is not installed."
     );
 }
 

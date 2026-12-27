@@ -10,7 +10,7 @@ use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
@@ -514,17 +514,50 @@ pub(crate) async fn print_lab_filament(
         .map_err(|e| e.to_string())?
 }
 
+pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
+
+/// Fetch the mesh repair tool when this install does not already have it.
+#[tauri::command]
+pub(crate) async fn print_lab_ensure_mesh_worker(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || ensure_mesh_worker(&app, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> {
+    if nyx_core::print3d::mesh_worker::worker_ready(config_dir) {
+        return Ok(());
+    }
+    nyx_core::print3d::mesh_worker::ensure_installed(
+        config_dir,
+        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &mut |progress| {
+            let _ = app.emit(MESH_WORKER_EVENT, progress);
+        },
+    )
+    .map(|_| ())
+}
+
 /// Split a Print Lab model that exceeds the K2 Plus build volume.
 #[tauri::command]
 pub(crate) async fn print_lab_split(
+    app: AppHandle,
     state: State<'_, ShellState>,
     name: String,
 ) -> Result<SplitOutcome, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || split_named_model(&dir, &name))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_mesh_worker(&app, &dir)?;
+        split_named_model(&dir, &name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The views Blender rendered last, of the model called `name` when given.

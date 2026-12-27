@@ -12,6 +12,7 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
+  onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
   printLabOpenFolder: vi.fn(),
 }));
