@@ -219,6 +219,7 @@ import { ASK_TRACKED } from "./Goals";
 import { PRODUCT_NAME } from "./brand";
 import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
+import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
 
 const SAVED: Transcript = {
@@ -474,6 +475,20 @@ describe("Chat", () => {
     rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "check the build", n: 2 }} />);
     expect(box).toHaveValue("check the build");
     expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("keeps the words in the box while Print Lab's drawer gets a reply in this chat", async () => {
+    const owns = vi.spyOn(printLabChat, "owns").mockReturnValue(true);
+    try {
+      render(<Chat onOpenSettings={() => {}} />);
+      const box = screen.getByRole("textbox", { name: "Message" });
+      await userEvent.type(box, "and the supports?{Enter}");
+      expect(await screen.findByText(PRINT_LAB_BUSY)).toBeVisible();
+      expect(api.sendChat).not.toHaveBeenCalled();
+      expect(box).toHaveValue("and the supports?");
+    } finally {
+      owns.mockRestore();
+    }
   });
 
   it("a focus prefill puts the cursor after its text, ready to type on", async () => {

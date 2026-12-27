@@ -116,7 +116,7 @@ import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
 import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
-import { isPrintLabChat, printLabChat } from "./features/print-lab/chatStore";
+import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
@@ -3679,6 +3679,11 @@ function ChatInner({
     const from = chatId ?? conversationId;
     if ((!text && files.length === 0) || runningChats.current.has(from)) return;
     const onScreen = openNow.current === from;
+    // Two turns in one chat would mix their replies, so the words stay in the box.
+    if (printLabChat.owns(from)) {
+      if (onScreen) setError(PRINT_LAB_BUSY);
+      return;
+    }
     if (onScreen) {
       touched.current = true;
       setGoalAsk(null);

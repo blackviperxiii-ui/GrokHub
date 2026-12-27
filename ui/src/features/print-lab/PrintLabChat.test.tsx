@@ -128,6 +128,29 @@ describe("PrintLabChat", () => {
     expect(await screen.findByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("sends nothing when Stop comes before the message left", async () => {
+    localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
+    const user = userEvent.setup();
+    const store = createPrintLabChat();
+    store.setOpen(true);
+    show(store);
+    await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(1));
+    let loaded: (saved: Transcript) => void = () => {};
+    vi.mocked(api.loadChat).mockImplementationOnce(
+      () =>
+        new Promise<Transcript>((resolve) => {
+          loaded = resolve;
+        }),
+    );
+    await user.type(box(), "Print it{Enter}");
+    await waitFor(() => expect(api.loadChat).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await act(async () => loaded(transcript([])));
+    await waitFor(() => expect(store.get().turn).toBe("none"));
+    expect(api.sendChat).not.toHaveBeenCalled();
+    expect(box()).toHaveValue("Print it");
+  });
+
   it("shows a print's approval card here, also after the page went away and came back", async () => {
     localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
     const user = userEvent.setup();

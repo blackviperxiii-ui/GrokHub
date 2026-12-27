@@ -21,6 +21,8 @@ export const PRINT_LAB_CHAT_PREFIX = "shell-printlab-";
 export const PRINT_LAB_CHAT_KEY = "nyx.print-lab.chat";
 export const PRINT_LAB_CHAT_TITLE = "Print Lab";
 export const PRINT_LAB_CHAT_LINES = 40;
+/** What Chat says when you send in this chat while the drawer's turn runs. */
+export const PRINT_LAB_BUSY = "Print Lab is getting a reply in this chat. Send this when it ends.";
 
 export function isPrintLabChat(id: string): boolean {
   return id.startsWith(PRINT_LAB_CHAT_PREFIX);
@@ -93,6 +95,8 @@ export function createPrintLabChat() {
   const listeners = new Set<() => void>();
   let listening: Promise<unknown> | null = null;
   let loads = 0;
+  /** Stop was pressed before the message left. */
+  let stopped = false;
 
   function set(next: Partial<PrintLabChatState>) {
     state = { ...state, ...next };
@@ -205,6 +209,7 @@ export function createPrintLabChat() {
     async say(text: string, untyped: string[] = []) {
       const message = text.trim();
       if (!message || state.turn !== "none") return;
+      stopped = false;
       set({
         turn: "here",
         said: message,
@@ -216,6 +221,10 @@ export function createPrintLabChat() {
       try {
         await listen();
         await refresh(true);
+        if (stopped) {
+          set({ draft: state.draft || message });
+          return;
+        }
         const fresh = state.chat === null;
         const chat = state.chat ?? newChatId();
         if (fresh) {
@@ -237,6 +246,7 @@ export function createPrintLabChat() {
     },
 
     async stop() {
+      stopped = true;
       if (!state.chat) return;
       try {
         await cancelChat(state.chat);
