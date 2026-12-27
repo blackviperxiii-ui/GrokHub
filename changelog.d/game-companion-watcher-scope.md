@@ -1,1 +1,0 @@
-- Library: show the compact Game watcher switch only on Counter-Strike 2 and Dota 2 companion frames.

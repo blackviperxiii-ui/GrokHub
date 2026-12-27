@@ -1,1 +1,0 @@
-- Gate `run_tool_script` through `harness::hard::classify` (fail closed without `AutoBackup` bypass) and terminate its full process tree on timeout, cancellation, or drop.

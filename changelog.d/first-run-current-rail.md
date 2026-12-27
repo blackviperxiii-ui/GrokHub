@@ -1,1 +1,0 @@
-- Update the first-run quick tour to name the current Home, Chat and Pulse navigation.

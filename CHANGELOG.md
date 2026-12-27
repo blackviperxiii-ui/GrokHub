@@ -2,6 +2,158 @@
 
 ## Unreleased
 
+## 3.16.0 — 2026-12-27
+
+- Show active LAN print progress, layers, temperatures and remaining time in Chat; request Pause or Cancel through the existing receipt-bound safety gate. Preview chat 3D model artifacts locally and display the native print pre-flight as a one-tap approval card.
+- Pause `ActivePrintCard` 15s LAN printer polling while the window is hidden (`document.hidden`) and resume with a fresh poll when visible again.
+- Agents now shows clean error messages instead of raw Error text, offers Try again when the first job list read fails, and disables a queued job's Run once started; Team clears a recovered task-log poll error and ignores a second save while one is in flight.
+- Docs: align AGENTS.md PR body guidance with pii-guard and document UI verification commands.
+- Drop AMR wiki pages when a sync merge seals a plain node, and when restoring a sync backup leaves a node sealed, forgotten, paused, or missing.
+- Keep Auto routing hybrid plans from taking the local sidecar while Code holds it.
+- Refuse backup restore and undo when any ancestor parent folder of a target path is a symlink or Windows junction (or resolves outside the snapshot workspace), covering regular files, directories, symlinks, and created entries.
+- Validate `snapshot_rel`, `reg_rel`, and `patch_rel` as clean relative paths confined under `payload_root` without symlinks, use `symlink_metadata` during restore and delete cleanup to refuse writing through symlinked targets, and snapshot/restore live and dangling symlinks explicitly.
+- Settings → Action backups: show localized timestamp, formatted size, item count, restored time, and add a `Refresh` button.
+- Keep queued Chat behavior changes when toggling Close to tray before a save finishes.
+- Fleet shows detected Blender version and bridge status, and Print Lab shows headless Workbench, Cycles, split, and connector previews. Missing Blender stubs in place. Nyx Agent never buys Cleave.
+- Nyx Agent can work with Blender 4.2 to 5.2: read a 3D model, run a Python script in Blender with no window and get its exit code, and render four views for Print Lab on your graphics card. An optional add-on lets it look at the scene you have open. It stays off until you start it in Blender, and running scripts there is a separate switch.
+- Refuse special files in `read_file` and cap bytes read even when a regular file grows during the read.
+- Add optional 3D & CAD local model choices (Qwen3.6, Qwen3.5 and Qwen3-VL) with pinned vision projectors, hardware estimates and no change to the standard 12-model cap.
+- Align CAD vision-projector catalog estimates with the runtime buffer calculation and verify all eleven projectors stay out of the chat model scanner.
+- Replace the T4 Qwen3 coding slot with pinned clean Nemotron-Labs Cascade-3 Q4_K_M; retain the old file until its successor is verified.
+- Harden Slack socket address validation and refuse private or loopback gateway addresses for public Discord and Slack connections.
+- Track `git -C` branch switches in `chat_merge::decide`, including `-C .`, and keep the hidden `pull` guard without a second `"pull"` literal for `offline_guard`.
+- Close `chat_merge` guard gaps: strip query/fragment suffixes and catch GraphQL `mergePullRequest` in `gh api`, resolve `default_branch` per `cd`/`git -C` target repo, and guard `pull` inside unreadable shell constructs.
+- The ChatGPT plan card picks up a sign-in that is still waiting when you come back to it, offers Try again when its first check fails, shows plain error messages, and says whether the sign-in link was copied or the usage page couldn't be opened.
+- Fix `scripts/ci-guards.sh` failures: convert 8 sync `#[tauri::command]` handlers (`chat_handoff`, `held_followups`, `memory`) to `async fn` + `off_main()`, move `personalChanges.{ts,test.ts}` to `ui/src/features/memory/` and `useMinWidth.{ts,test.tsx}` to `ui/src/features/rail/`, and shrink `unbounded-commands` baseline from 35 to 32.
+- Clippy: use `then_some` for cheap `bool::then` closures in PC health average util and bandit mean.
+- Prevent Cloudflare Fleet pairing and sync agents from dialing private or loopback addresses, while retaining pinned TLS for LAN and Tailscale peers.
+- Fire PostCompact hooks only for successful compaction and recheck model-specific long-context limits on background adoption.
+- Keep the AMR, learning, Pulse and router compass maps within their documented budget without losing linked reference material.
+- Harden connector URL host parsing and GitHub `owner/name` repo checks.
+- Home Assistant cover open and undo now send a position with `cover.set_cover_position`, and scene undo checks every member and a depth cap before restoring any of them.
+- Extend simulated 3D printer coverage for reconnect fingerprints, CFS match ordering, firmware telemetry, exact approval buttons and unconfirmed pause behavior.
+- Bundle the pinned OrcaSlicer Creality printer, process and filament presets with inherited settings, exact nozzle compatibility and isolated per-job slicing configuration.
+- Add DeepSeek V4.1 Flash 1214 and MiniMax M4 cloud routing profiles with verified pricing, modalities and reasoning capabilities.
+- Devices asks Confirm or Cancel before Sign out all, Unpair, Leave, and Remove, refreshes Join after a revoked fleet link, copies other-network and tunnel URLs, and focuses Code after a nearby share.
+- Devices: Join and Companions show Couldn't load with Try again when their first read fails, the page stops reading and polling while it is off screen, Sign out all browsers says Signing out only while it signs out, paired computers' Last used keeps ageing, and the combined share copy button reads Copy invite.
+- Add a `Try again` retry button, unmount cleanup guards, and stale preview/`savedToken` clearing on chat selection change in `Diagnostics`; add a loading status message and numeric run counts beside area bars in `SelfImprove`.
+- Doctor: read provider keys from the OS vault so `--doctor` counts them as auth.
+- Doctor: resolve Windows MCP commands with OS PATH splitting and PATHEXT.
+- Error reports: add outcome filter pills (All, Needs a dev, Healed), a toolbar Refresh button, and single-report Copy Markdown on the detail card.
+- Error reports: return a reveal token on zip export for Show in folder and add an Open Diagnostics shortcut on Needs a dev report detail cards.
+- Format `ErrorReports` timestamps in the user's local timezone with short zone label instead of hardcoded Central Time, require `ConfirmRow` confirmation before `Clear`, guard `open(id)` against out-of-order responses with `aria-current="true"` on the active row, and disable `Copy Markdown` and `Export zip` when the list is empty.
+- Guard `file_checkpoint` restore (`restore_snapshot` and `restore_step`) against file/parent symlinks, Windows junctions, and path traversal in snapshot paths, object/blob names, and step entries, and handle created leaf symlinks via `symlink_metadata` without following their targets.
+- Update the first-run quick tour to name the current Home, Chat and Pulse navigation.
+- First-run setup now offers Try again when apps, skills, the local model check or the notes search fails to load, says why a connector sign-in did not work, keeps errors on the step they came from, holds its buttons while it works, and shows the Mac shortcut for the palette on a Mac.
+- FirstRunV2: add an `Open Local AI` button on the Local model step when the PC can run a local model, navigating directly to Settings → Local AI and closing the wizard.
+- First-run setup: Add notes saves imported drafts and shows a status line instead of a warning.
+- Fleet compute refuses redirects without forwarding credentials or payloads, and unpinned tunnels resolve public hosts only.
+- Guarded Fleet manual-plan saves against duplicate clicks/Enters and IME composition, showed an inline error with Try again when coding-plan usage fails to load, and aligned the empty machines copy with `Devices → Join another computer`.
+- Fleet offers Open Devices when no other computer has joined, and Track another plan to fill in Cursor or Antigravity.
+- Fleet tunnel classification now uses parsed HTTPS authorities, excluding IP literals, localhost, Tailscale and userinfo.
+- Library: Ask about this game on the companion frame opens Chat with the game named in the draft.
+- Library: show the compact Game watcher switch only on Counter-Strike 2 and Dota 2 companion frames.
+- Route `scene` service calls and `homeassistant.turn_on`/`toggle` calls targeting `scene.*` or `script.*` through `scene_exposure` / `script_exposure` with case normalization, add cycle and depth protection to script traversal, and fail closed when `cover.set_cover_position` has a missing, negative, or unparseable position.
+- Nyx: Home Assistant service calls that reach a lock, alarm or garage through `data.target`, an area, device, floor or label, a comma list or an array now count as physical access.
+- Halot resin printers can take a `.cxdlp` or `.cxdlpv4` file over LAN and start it after the usual checks. Pause and stop stay one-shot.
+- Chat: show inline retry errors for failed helper queue/detail loads, add a Steer Send button, and restore focus on Escape.
+- Reject invalid negative Home Assistant levels and cover positions instead of wrapping or defaulting to fully open.
+- Use the shared spacing scale for the Imagine tile footer.
+- Refuse redirects on Imagine API requests and validate each HTTPS media download hop before sending it, limiting bearer credentials to x.ai hosts.
+- Chat: helper branches stay in view with live last step, per-branch and total timers, and a kept one-line result.
+- Isolate unit tests from installed user skills and plugins while keeping explicit fixture-home discovery coverage.
+- 3D models: the size check behind Split for K2 Plus now measures every part of a 3MF where it was saved, the same way Print Lab does. It used to stack all parts at one spot, so a wide layout could count as fitting. It also reads slicer projects with painted parts, which it used to refuse.
+- Refuse oversized chunked keychain writes before changing any existing entries, using the same 64-chunk limit as reads and cleanup.
+- UI: keep the Know me heading visible with `Loading…` while loading, guard async updates on unmount, and show an alert with `Try again` if loading fails; disable and guard `Back`, `Skip for now`, and `Cancel` in Get to know you while a save is in flight.
+- Knowledge packs: quarantine quoted or tight-USING virtual tables whose module is not fts5.
+- Local model HTTP clients dial loopback only and reject redirects so prompts and local bearer tokens stay on the device.
+- Locations: an older slow search can no longer overwrite newer results or reopen them after you clear the box or pick a place, a failed save keeps your search and label, and the screen shows Searching, No matching places found, No saved locations yet, and a Try again alert when saved places fail to load.
+- Update managed llama.cpp to b13695 for current model architecture and MTP support, retaining the Intel Mac fallback.
+- Reject invalid negative Matter brightness levels or cover positions without invoking the device.
+- Matter sidecar: drain stderr and time out stalled JSON-RPC reads so the controller cannot deadlock.
+- Drain installer stdout/stderr concurrently with bounded caps in `mcp/runtime.rs` to prevent pipe-buffer deadlocks, and terminate the full process group (Unix) or Job Object (Windows) on timeout or exit.
+- Devices: keep Join/Pair after the first computer, list every paired mesh peer with search and per-peer Sync now / Retry.
+- Sync: peer-to-peer mesh sync now shares chat sessions (`sessions/*.jsonl`) and safe attachments (`sessions/*/attach`) both ways with conflict-safe message merge, deletion tombstones, chunked content-addressed blob transfer (`/v1/sync/blob`), and automatic `session_search.sqlite` index rebuilds. API keys, mesh tokens, scratch chats, secret files, and machine-local paths stay on the device.
+- Devices describes two-way mesh sync, eligible shared content, and device-local secrets. Fleet heartbeat status is distinct from peer sync status, and sync availability messages no longer refer only to memory.
+- Devices: paired computers sync as a peer-to-peer mesh. Either side can start a sync, an update reaches a computer through any online peer, and no primary hub has to be on.
+- Devices: memory, skills and safe settings sync in pages instead of one reply capped at 64 KB, so a large first sync no longer fails. Skills and settings send only what changed; a deleted skill is archived on the other computers.
+- Devices: "Sync now" looks the other computer up on the tailnet live, and tailnet discovery probes every online peer, a few at a time, instead of the first 24.
+- Download the pinned mesh repair worker on first use, check its SHA-256, show download progress in Print Lab, and refuse a failed download or hash mismatch with Retry.
+- Re-check `safe_rel`, `through_link` (including Windows junctions), and bare backup names across `mods/install.rs` `apply`, `write_all`, `removal`, and `undo`, pre-validating every manifest entry in `undo` before mutating files or removing the manifest.
+- Mods: re-planning an install for the same mod no longer deletes the newly staged files while the previous sheet is still parked.
+- Mods: add View button on Installed rows to open mod details and check updates, plus a Refresh button on the Mods games rail and empty state to rescan installed games.
+- Mods now offers Retry when a list, New finds or search fails, shows plain error messages, says when it could not get ready to pick up a browser download, ignores double clicks on Not for me and Hide suggestions, and returns keyboard focus after closing a For you mod.
+- Replace Nemotron 3.5 Lightning Heretic with the pinned stock GGUF and model-specific MTP heads.
+- 3D models: the card for a new 3MF in Downloads now shows the same size as Print Lab and Split for K2 Plus, with every part where it was saved. A size it can't read shows as "dimensions unknown".
+- Get to know you still opens after Auto Setup writes only a built-in Tone line to SOUL.md.
+- Keep the Auto Setup tone above imported SOUL.md notes while onboarding stays pending.
+- Dispatch matching outbound lifecycle webhook deliveries asynchronously through a bounded background queue (`outbound_hooks.rs`) so `emit()` returns immediately without stalling the agent loop or session deletion.
+- Drain queued and in-flight lifecycle webhooks within a bounded budget on clean desktop and headless CLI shutdown.
+- Reset measured prompt tokens after context-overflow compaction so the rebuilt history is counted afresh.
+- Split oversized print models to the K2 Plus 350 mm build volume: designer pre-split, OrcaSlicer multi-object STL export, manifold3d plane cuts with 0.2 mm PLA dowel clearance, EasySlice Print through Blender, then Cleave as a live GUI co-pilot that is never purchased.
+- Fix Command palette `Enter` handling so pressing `Enter` on the `Close` button closes the palette (including with zero matching rows), ignore `Enter` during IME composition, and clamp the active index to `>= 0`.
+- Nyx: the write and edit tools can no longer reach the consent files through a missing folder and `..`, a dangling symlink or a folder not made yet; a named agent can no longer edit the app's shared consent files; `trusted_folders.json` and any folder's `.grokhub/tainted-files` are now off limits to them too, and the stored-text marks drop the oldest mark first when full.
+- Personal: search-to-fill saved locations with one active place for Pulse Weather; an existing weather city moves into the list.
+- Personality: plain wording for tone changes in What Nyx Learned & Growth, and a Run Get to know you button.
+- Set `chmod 0444` on the temp wipe script created by `src-tauri/linux/postrm.sh` on `purge` so `runuser`/`su` can read and execute it as the target non-root user while keeping it read-only.
+- 3D models: a 3MF saved in inches, or any other unit the format has, now gets its real size in Print Lab, the K2 Plus split, sliced-file summaries and the new-download card. Before, an oversized inch file could read "Fits".
+- Print Lab: Printers & CFS and Filament Ledger show when they are loading, say what went wrong with a Retry button, and have a Refresh button. The calibration switch, which never saved anything, is now a plain line saying when calibration runs.
+- Print Lab: Import model copies an STL, 3MF, OBJ, or GLB into the models folder, Open folder reveals that folder, and an empty Viewport explains how to add a file.
+- UI typecheck: Print Lab 3MF unit tests type both zip fixtures as Zippable, so `npm run build` succeeds again.
+- Print Lab: a file with several parts now shows all of them where they were saved, and the size and fit cover the whole model. It used to look at the first part only, so an oversized model could read "Fits". A 3MF whose saved parts run off the K2 Plus bed now says so.
+- Print Lab printer cards show a safe job thumbnail, file, layer, ETA, and chamber, and Library 3D models plus the Chat active-print card can open Print Lab.
+- Ship on-demand Print Lab, Creality material and tuning, and Blender/Cleave splitting playbooks in Chat, with receipt-bound approval, safe CFS handling and explicit GUI-only Cleave guidance.
+- Print Lab: renamed a file whose name differed from another only by letter case, which breaks Windows and macOS builds.
+- Pass the selected `Viewport` model into `HeadlessPreviews`, reset stale shots when the model changes, show an `ErrorCard` with `Retry` (plus `Refresh`) on preview fetch failures, and replace opaque "Cleave" jargon in Print Lab and Blender status copy with plain language.
+- Print Lab: oversized saved models get a Split for K2 Plus button that writes parts under print-lab/splits and refreshes the headless previews.
+- Print Lab: the 3D viewer frees each model's memory when you pick another one, clears the old size and fit while the next model loads, and says so when the device can't draw 3D. The build-volume check now follows the model as it is turned and no longer warns about parts drawn away from the origin.
+- Print Lab: show inline alerts instead of window.alert when importing a model or opening the models folder fails.
+- Print Lab: a desktop page to view a model against the K2 Plus 350 mm cube, check the printer fleet and CFS slots, and keep a filament ledger. Three.js loads only with that page.
+- 3D printers: stopping, pausing or resuming now works only on the print the card showed, a file with several filaments is never checked as if it had one, a Moonraker printer behind an API key works, and USB printers open on Windows.
+- Add parametric CAD (`OpenSCAD` `--backend=Manifold` out-of-process and optional Apache-2.0 `build123d` B-Rep/STEP in `mesh-worker`), closed-loop repair/Workbench-4-view/local-VLM review, loopback ComfyUI ROCm Gen3D with MIT defaults (`TRELLIS.2-4B AMD`, `TripoSG`, `PartCrafter`) and EU/UK/KR license guard on `Hunyuan3D-2.1`, mandatory repair gate before 3MF export/slicing, and the deferred `"cad"` agent toolset.
+- 3D printers: Nyx can find Creality, Moonraker, OctoPrint and USB Marlin printers on this network, read their status and filament slots, check that a sliced file is ready to print, and start, pause, stop, heat or move a printer. Each of those waits for your tap on a card that says what it will do, never runs from a background job or a helper, and is never sent twice. A print that feeds from the wrong spool is paused, not cancelled.
+- Add managed out-of-process OrcaSlicer v2.5.4 CLI support (`--slice=0`, `--flag=0/1`, `--` before files), native MIT `lib3mf` 3MF/STL I/O, the sealed Python `sidecars/mesh-worker` (`manifold3d` + `trimesh`) JSON-RPC pipeline, `proc_util::capture_cancellable`, and cancellable `bg_runs::start_job`/`cancel_run`.
+- 3D printing: Nyx can read the colours painted onto a 3MF in Bambu Studio or OrcaSlicer and put them back after an edit that keeps the mesh. A remeshed part comes out unpainted and is named. Nothing in the app uses it yet.
+- Gate `run_tool_script` through `harness::hard::classify` (fail closed without `AutoBackup` bypass) and terminate its full process tree on timeout, cancellation, or drop.
+- Pulse: Today mixes areas with exploration, taste learning, and More like this on feed posts.
+- Chat: a rate-limit wait shows "Rate limited, retrying" on the turn or helper row, then "Retried after rate limit" once it recovers.
+- Web access: remembered phones keep SSE streams and chat ownership when the idle pairing code rotates.
+- Remote alerts show failed scheduled runs as error toasts with the failure reason.
+- Keep the remote SSE stream alive when a subscriber throws and track received event IDs before notifying listeners.
+- Pulse: remove the area filter and variety controls from Today.
+- Guard `repair/restore.rs` (`backup_dir`, `backup_files`, `restore_files`) against path traversal in `id`/`saved`, symlinked targets and parent folders (including Windows junctions), and dangling/live created symlinks.
+- A chat reopened from History, after a restart or after a reload now keeps its system prompt: the saved transcript has no system row, so the next request went out without one and lost the cached prefix (eval_r6 prefix-stable back to 98.62%).
+- Remove retired Code-tab-only command registrations and UI wrappers while preserving project-chat commands and shutdown cleanup.
+- Refuse redirects and non-public addresses for the router's xAI catalog, key checks and probes; redirect responses cannot become successful listings or probe results.
+- Chat: use the theme muted color token for the run phase footer so it passes light-theme contrast.
+- Chat: a turn that uses helpers shows a phase pill (Planning, N working, Writing, Done) and a footer with time, sources and tokens when the run ends.
+- Resume no longer screenshots the desktop when the card or session is a browser's, or when desktop control is off.
+- Update scheduler coverage for browser-origin check refusal, including local saves that leave a browser-authored check unsaid.
+- Gate automation `check_command` execution in `scheduler::tick_as` (and `tick_live`) through halt state, `web_origin`, and `nyx_agent::harness::classify`, and isolate `nyx_core::proc_util::{output_within, capture_within}` children in a process group (Unix) or Job Object (Windows) terminated on timeout.
+- Deleting a chat can no longer wipe every saved chat: a session id of "." (or any id starting or ending with a dot) is refused, and the delete never follows a media folder symlink.
+- Settings: Escape and the settings refresh now wait until Settings is shown again.
+- Validate HTTPS and public addresses on every Skills Hub redirect before dialing, with a two-hop limit.
+- Include staged files when an inline /plan, /chat or idle /btw command sends a message.
+- Settings → Storage: add `storage_change` command plus `Open` and `Change folder…` buttons beside `Your files:`.
+- Always render the `Storage` section and heading with a `Loading…` status line while loading, an `ErrorCard` with `Retry` on load failure, an `alive` unmount guard, and `busy`/stale-status guards on `Open` and folder actions.
+- Tailscale: find the CLI on PATH and OS install paths, keep status output on a non-zero exit, and show not installed, service unreachable, stopped, needs login, running, or check failed with Retry.
+- Agents: each agent card has a Chat button that starts a message to that agent, and the no-paired-computers hint has an Open Devices button.
+- Agents: filter the task log by status (All, Running, Failed) or by agent, with a Clear filter button.
+- Chat's helper strip and phase pill, and Print Lab's viewer and previews, start fresh for each chat, model and file instead of clearing themselves after the first draw. The UI lint is clean again.
+- Updates & Drivers shows live Nyx Agent download, Restart, and Retry, and long groups can Show all or Show fewer.
+- Fixed Updates showing "You're up to date." after a failed check, added loading and error/Try again states while update status loads, and guarded Updates & Drivers re-reads against stale or post-unmount responses.
+- Align the wake-word round-trip regression with the single Nyx personality route.
+- Wake word: arm listening automatically at start and when Listen for wake phrases is turned on, if mic consent is already on.
+- Print Lab's Split now says why nothing was split when no split tool is installed, instead of "Split into 0 parts".
+- Model repair says plainly that its mesh tool can't be downloaded yet.
+- Device sync on Windows no longer sends the app folder's path in a tool call's arguments, and attachments sync for Windows user names with a dot and a space.
+- Tests run in a temp data folder and can't write into the app's own.
+- Normalize CRLF as one Enter press when typing multiline text through the Windows desktop backend.
+- Refuse redirects on official xAI requests and automatically pause/fall back from an unexpected Grok CLI proxy redirect.
+
+- Shell (Tauri): `nyx-agent-v3.16.0-linux-amd64.deb`, `nyx-agent-v3.16.0-linux-amd64.AppImage`, `Nyx-Agent-Setup-3.16.0.exe` and `nyx-agent-v3.16.0-macos-arm64.dmg`.
+- Arch: the AUR recipe at `pkgver=3.16.0`.
+
 ## 3.15.0 — 2026-12-21
 
 - Agent plan card stays on the Chat rail until Mark done, checks steps off one at a time, and opens a task detail window with Comment.

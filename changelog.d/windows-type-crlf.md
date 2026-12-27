@@ -1,1 +1,0 @@
-- Normalize CRLF as one Enter press when typing multiline text through the Windows desktop backend.

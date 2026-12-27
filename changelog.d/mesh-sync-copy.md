@@ -1,1 +1,0 @@
-Devices describes two-way mesh sync, eligible shared content, and device-local secrets. Fleet heartbeat status is distinct from peer sync status, and sync availability messages no longer refer only to memory.

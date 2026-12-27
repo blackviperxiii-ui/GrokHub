@@ -1,1 +1,0 @@
-- Validate `snapshot_rel`, `reg_rel`, and `patch_rel` as clean relative paths confined under `payload_root` without symlinks, use `symlink_metadata` during restore and delete cleanup to refuse writing through symlinked targets, and snapshot/restore live and dangling symlinks explicitly.

@@ -1,1 +1,0 @@
-- Remove retired Code-tab-only command registrations and UI wrappers while preserving project-chat commands and shutdown cleanup.

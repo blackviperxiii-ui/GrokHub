@@ -1,1 +1,0 @@
-- Pulse: remove the area filter and variety controls from Today.

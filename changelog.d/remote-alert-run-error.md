@@ -1,1 +1,0 @@
-- Remote alerts show failed scheduled runs as error toasts with the failure reason.

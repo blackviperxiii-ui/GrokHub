@@ -1,1 +1,0 @@
-- Drain queued and in-flight lifecycle webhooks within a bounded budget on clean desktop and headless CLI shutdown.

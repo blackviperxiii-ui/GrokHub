@@ -1,1 +1,0 @@
-- Resume no longer screenshots the desktop when the card or session is a browser's, or when desktop control is off.

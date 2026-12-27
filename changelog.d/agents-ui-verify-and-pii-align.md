@@ -1,1 +1,0 @@
-- Docs: align AGENTS.md PR body guidance with pii-guard and document UI verification commands.

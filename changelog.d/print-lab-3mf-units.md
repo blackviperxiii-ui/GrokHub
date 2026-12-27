@@ -1,1 +1,0 @@
-- 3D models: a 3MF saved in inches, or any other unit the format has, now gets its real size in Print Lab, the K2 Plus split, sliced-file summaries and the new-download card. Before, an oversized inch file could read "Fits".

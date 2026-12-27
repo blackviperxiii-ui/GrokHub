@@ -1,1 +1,0 @@
-- Extend simulated 3D printer coverage for reconnect fingerprints, CFS match ordering, firmware telemetry, exact approval buttons and unconfirmed pause behavior.

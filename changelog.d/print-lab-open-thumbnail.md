@@ -1,1 +1,0 @@
-- Print Lab printer cards show a safe job thumbnail, file, layer, ETA, and chamber, and Library 3D models plus the Chat active-print card can open Print Lab.

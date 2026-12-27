@@ -1,1 +1,0 @@
-- Keep the remote SSE stream alive when a subscriber throws and track received event IDs before notifying listeners.

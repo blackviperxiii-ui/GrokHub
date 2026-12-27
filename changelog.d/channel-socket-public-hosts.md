@@ -1,1 +1,0 @@
-- Harden Slack socket address validation and refuse private or loopback gateway addresses for public Discord and Slack connections.
