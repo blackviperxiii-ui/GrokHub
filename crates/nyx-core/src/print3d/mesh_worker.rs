@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::http::{self, Opts};
 use crate::matter_sidecar::{extract_archive, is_sealed, seal_install, Fetch};
 use crate::model_download::sha256_hex;
 use crate::proc_util::{command, isolate_process_tree, TreeGuard};
@@ -30,6 +31,11 @@ pub const INSTALL_DIR: &str = "bin/mesh-worker";
 pub const ENTRY_NAME: &str = "mesh-worker";
 /// Cap on JSON-RPC lines read from the worker stdout.
 const LINE_CAP: usize = 1 << 20;
+/// Refuse a download larger than this. A PyInstaller onedir of numpy + manifold
+/// is well under 200 MiB compressed; 400 MiB leaves room to grow.
+const MAX_ARCHIVE_BYTES: u64 = 400 * 1024 * 1024;
+const DOWNLOAD_REDIRECTS: usize = 8;
+const USER_AGENT: &str = "NyxAgent-mesh-worker";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +99,18 @@ fn entry_path(dir: &Path) -> PathBuf {
     }
 }
 
+fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn resolved_entry(dir: &Path) -> Option<PathBuf> {
     let entry = entry_path(dir);
     if entry.is_file() {
@@ -102,12 +120,136 @@ fn resolved_entry(dir: &Path) -> Option<PathBuf> {
     alt.is_file().then_some(alt)
 }
 
+/// Installed binary only when the host manifest's seal receipt is present.
+pub fn sealed_entry(config_dir: &Path) -> Option<PathBuf> {
+    let manifest = manifest_for_host()?;
+    let dir = install_dir(config_dir);
+    if !is_sealed(&dir, &manifest.asset.sha256, &manifest.version) {
+        return None;
+    }
+    resolved_entry(&dir)
+}
+
+/// Bytes received so far while the mesh worker archive downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub received: u64,
+    pub total: Option<u64>,
+}
+
+/// HTTPS GitHub Releases fetch for the pinned mesh-worker archive.
+pub struct HttpFetch;
+
+impl Fetch for HttpFetch {
+    fn open(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.open_with_progress(url, &mut |_, _| {})
+    }
+
+    fn open_with_progress(
+        &self,
+        url: &str,
+        on: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String> {
+        runtime_download_url_ok(url)?;
+        let agent = http::agent(Opts {
+            connect: Duration::from_secs(20),
+            read: Some(Duration::from_secs(120)),
+            redirects: 0,
+            public_only: true,
+            ..Default::default()
+        });
+        let resp = http::get_following(
+            &agent,
+            url,
+            &[("user-agent", USER_AGENT)],
+            DOWNLOAD_REDIRECTS,
+            "while downloading the mesh repair tool",
+            &runtime_download_url_ok,
+        )?;
+        if !(200..300).contains(&resp.status()) {
+            return Err(format!(
+                "Couldn't download the mesh repair tool (HTTP {}).",
+                resp.status()
+            ));
+        }
+        let total = resp
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if total.is_some_and(|n| n > MAX_ARCHIVE_BYTES) {
+            return Err("The mesh repair tool download is larger than expected.".into());
+        }
+        let mut reader = resp.into_reader();
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Couldn't download the mesh repair tool: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+                return Err("The mesh repair tool download is larger than expected.".into());
+            }
+            on(bytes.len() as u64, total);
+        }
+        Ok(bytes)
+    }
+}
+
+/// True when a sealed install or a source-checkout Python worker can run.
+pub fn worker_ready(config_dir: &Path) -> bool {
+    launch_without_download(config_dir).is_some()
+}
+
+/// Sealed install, then Python from a source checkout. Never downloads.
+pub fn launch_without_download(config_dir: &Path) -> Option<WorkerLaunch> {
+    if let Some(entry) = sealed_entry(config_dir) {
+        return Some(WorkerLaunch::binary(entry));
+    }
+    let python = dev_python()?;
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if repo
+        .join("sidecars/mesh-worker/mesh_worker/main.py")
+        .is_file()
+    {
+        return Some(WorkerLaunch::python_dev(&python, &repo));
+    }
+    None
+}
+
+/// Download the host archive when nothing can run the worker yet.
+pub fn ensure_installed(
+    config_dir: &Path,
+    fetch: &dyn Fetch,
+    on: &mut dyn FnMut(DownloadProgress),
+) -> Result<PathBuf, String> {
+    if let Some(launch) = launch_without_download(config_dir) {
+        return Ok(launch.program);
+    }
+    let manifest = manifest_for_host()
+        .ok_or_else(|| "No mesh repair tool build is pinned for this computer.".to_string())?;
+    download_and_seal_progress(config_dir, &manifest, fetch, on)
+}
+
 /// Download `manifest` into `{config}/bin/mesh-worker`, verify SHA-256, and seal.
 /// A mismatched hash is refused, wiped, and never sealed.
 pub fn download_and_seal(
     config_dir: &Path,
     manifest: &Manifest,
     fetch: &dyn Fetch,
+) -> Result<PathBuf, String> {
+    download_and_seal_progress(config_dir, manifest, fetch, &mut |_| {})
+}
+
+/// [`download_and_seal`] with download progress.
+pub fn download_and_seal_progress(
+    config_dir: &Path,
+    manifest: &Manifest,
+    fetch: &dyn Fetch,
+    on: &mut dyn FnMut(DownloadProgress),
 ) -> Result<PathBuf, String> {
     let dir = install_dir(config_dir);
     if is_sealed(&dir, &manifest.asset.sha256, &manifest.version) {
@@ -116,14 +258,23 @@ pub fn download_and_seal(
         }
     }
 
-    let bytes = fetch.open(&manifest.asset.url)?;
+    let bytes = fetch.open_with_progress(&manifest.asset.url, &mut |received, total| {
+        on(DownloadProgress { received, total });
+    })?;
+    if manifest.asset.size > 1 && bytes.len() as u64 != manifest.asset.size {
+        return Err(format!(
+            "The mesh repair tool download was {} bytes, expected {}.",
+            bytes.len(),
+            manifest.asset.size
+        ));
+    }
     let got = sha256_hex(&bytes);
     let want = manifest.asset.sha256.to_ascii_lowercase();
     if got != want {
         let _ = fs::remove_dir_all(&dir);
-        return Err(format!(
-            "mesh worker sha256 mismatch (got {got}, want {want}); refused and not sealed"
-        ));
+        return Err(
+            "The mesh repair tool download did not match its checksum, so it was refused.".into(),
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -133,6 +284,9 @@ pub fn download_and_seal(
         .archive_format()
         .ok_or_else(|| "mesh worker archive format".to_string())?;
     extract_archive(&bytes, fmt, &dir)?;
+    if let Some(entry) = resolved_entry(&dir) {
+        make_executable(&entry);
+    }
 
     let Some(entry) = resolved_entry(&dir) else {
         let _ = fs::remove_dir_all(&dir);
@@ -157,8 +311,7 @@ pub fn dev_python() -> Option<PathBuf> {
 }
 
 /// Why nothing can check, repair or split a mesh when no worker is found.
-pub const MISSING: &str =
-    "the mesh repair tool is not installed, and this version of Nyx Agent can't download it yet";
+pub const MISSING: &str = "the mesh repair tool is not installed";
 
 /// How to spawn the mesh-worker process.
 #[derive(Debug, Clone)]

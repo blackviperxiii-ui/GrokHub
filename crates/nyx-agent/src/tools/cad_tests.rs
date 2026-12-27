@@ -76,6 +76,10 @@ fn the_installed_mesh_worker_is_the_one_that_runs() {
     assert!(super::find_worker_launch(&cfg, &cfg).is_none());
     let exe = bin.join(format!("mesh-worker{}", std::env::consts::EXE_SUFFIX));
     fs::write(&exe, b"").unwrap();
+    assert!(super::find_worker_launch(&cfg, &cfg).is_none());
+    let manifest = nyx_core::print3d::mesh_worker::manifest_for_host().expect("host manifest");
+    nyx_core::matter_sidecar::seal_install(&bin, &manifest.asset.sha256, &manifest.version)
+        .unwrap();
     let launch = super::find_worker_launch(&cfg, &cfg).unwrap();
     assert_eq!((launch.program, launch.args), (exe, Vec::new()));
     let _ = fs::remove_dir_all(cfg);

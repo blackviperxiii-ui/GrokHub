@@ -15,6 +15,9 @@ strictly out-of-process in this worker and never be linked into Rust binaries.
 This worker is **not** bundled into the desktop installer (`src-tauri/tauri.conf.json`).
 Nyx Agent downloads a pinned, SHA-256-sealed archive into `{config}/bin/mesh-worker`.
 
+Build one platform archive with `python3 scripts/build-mesh-worker.py`.
+The `Mesh worker` GitHub workflow publishes all six platform archives.
+
 ## Local development
 
 ```sh
