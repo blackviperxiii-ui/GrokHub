@@ -89,7 +89,6 @@ You don't need Notion access: the issue is your copy of the card.
 - Start: comment on the issue saying you've started (the card moves to Doing).
 - PR body must include:
   - `Closes #N` (the issue number)
-  - the Notion card URL from the issue
   - a one-line summary of the change
 - On merge to beta, the cards-sync workflow sets the card to Done, fills in
   Done at, puts the PR link in Result and closes the issue. Don't do this yourself.
@@ -124,3 +123,10 @@ Coders with Notion access: see `docs/agents/board-guide-notion.md`.
 - **Open PRs.** There is no open-PR count cap.
 - **Releases.** Merged work soaks on `beta`, with one manual beta release a week. Never promote `beta` to `main` without the maintainer's explicit say-so.
 - **Hold.** Never merge or approve PRs labeled `hold`.
+
+## UI verification
+
+- Typecheck from repo root with `-p ui/tsconfig.json`: `npx --prefix ui tsc -p ui/tsconfig.json --noEmit`.
+- Run lint (`npm --prefix ui run lint`); `eslint-plugin-react-hooks` forbids synchronous `setState` inside `useEffect` (reset via `key`, event handlers, or async callbacks).
+- Run Vitest through npm (`npm --prefix ui run test` or `npm --prefix ui run test -- <file>`) so `ui/vite.config.ts` loads; running `npx --prefix ui vitest` from repo root skips it.
+- Add any stylesheet imported via `?raw` in tests to `test.css.include` in `ui/vite.config.ts` or Vitest stubs it to an empty string.
