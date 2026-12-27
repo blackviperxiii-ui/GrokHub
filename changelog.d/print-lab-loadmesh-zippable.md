@@ -1,0 +1,1 @@
+- UI typecheck: Print Lab 3MF unit tests type both zip fixtures as Zippable, so `npm run build` succeeds again.
