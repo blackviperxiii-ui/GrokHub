@@ -90,8 +90,6 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
-  voicePieces: vi.fn<(text: string) => Promise<string[]>>(),
-  voiceSpeak: vi.fn<(text: string, id?: string | null) => Promise<{ mime: string; audio: string; line: string | null }>>(),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -181,9 +179,6 @@ vi.mock("./api", () => ({
     api.gap = handler;
     return Promise.resolve(() => {});
   },
-  // Reading aloud has its own tests (features/voice/useReadAloud.test.tsx).
-  voicePieces: api.voicePieces,
-  voiceSpeak: api.voiceSpeak,
   // Push to talk has its own tests (Mic.test.tsx).
   transcribe: vi.fn(async () => ({ words: "", line: null })),
   // Attachments have their own tests (AttachChips.test.tsx).
@@ -3552,30 +3547,17 @@ describe("Chat history", () => {
     expect(id).toBeTruthy();
   });
 
-  it("a saved reply in the desktop app has a Listen button that reads it aloud", async () => {
-    const played: string[] = [];
-    vi.stubGlobal(
-      "Audio",
-      class {
-        constructor(src: string) {
-          played.push(src);
-        }
-        play = () => Promise.resolve();
-        pause = () => {};
-      },
-    );
-    api.voicePieces.mockResolvedValue(["Try blue."]);
-    api.voiceSpeak.mockResolvedValue({ mime: "audio/wav", audio: "UklG", line: null });
+  it.each([
+    ["desktop app", false],
+    ["paired remote", true],
+  ])("a saved reply in the %s has no Listen button", async (_where, remote) => {
     api.loadChat.mockResolvedValue(SAVED);
-    render(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Listen to reply" }));
-    const stop = await screen.findByRole("button", { name: "Stop reading reply aloud" });
-    await waitFor(() => expect(played).toEqual(["data:audio/wav;base64,UklG"]));
-    expect(api.voicePieces).toHaveBeenCalledWith("Try **blue**.");
-    expect(api.voiceSpeak).toHaveBeenCalledWith("Try blue.", "shell-saved");
-    await userEvent.click(stop);
-    expect(screen.getByRole("button", { name: "Listen to reply" })).toBeVisible();
-    vi.unstubAllGlobals();
+    const { container } = render(
+      <Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} remote={remote} />,
+    );
+    expect(await screen.findByText("blue")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /listen|reading reply aloud/i })).toBeNull();
+    expect(container.querySelector(".msg-speak-btn")).toBeNull();
   });
 
   it("opening another chat while a reply runs leaves that reply going", async () => {
