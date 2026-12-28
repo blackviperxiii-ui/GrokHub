@@ -94,6 +94,7 @@ pub(crate) mod helper_asks;
 mod helper_loop;
 pub mod history;
 pub mod home;
+pub mod home_center;
 #[cfg(desktop)]
 mod home_fps;
 pub mod home_tiles;
@@ -6094,6 +6095,8 @@ pub fn run() {
             get_home,
             home::get_home_layout,
             home::get_home_slot,
+            home_center::get_home_center,
+            home_center::get_home_center_snapshot,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
