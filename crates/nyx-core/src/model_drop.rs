@@ -187,7 +187,7 @@ pub fn scan_folders(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelEntry {
     Single {
-        model: crate::pulse_models::IndexedModel,
+        model: Box<crate::pulse_models::IndexedModel>,
     },
     Pack {
         name: String,
@@ -203,13 +203,17 @@ pub fn group_models(models: Vec<crate::pulse_models::IndexedModel>) -> Vec<Model
     for model in models {
         match model.pack_dir.clone() {
             Some(dir) => packs.entry(dir).or_default().push(model),
-            None => out.push(ModelEntry::Single { model }),
+            None => out.push(ModelEntry::Single {
+                model: Box::new(model),
+            }),
         }
     }
     for (folder, mut models) in packs {
         models.sort_by(|a, b| a.path.cmp(&b.path));
         if models.len() == 1 {
-            out.extend(models.pop().map(|model| ModelEntry::Single { model }));
+            out.extend(models.pop().map(|model| ModelEntry::Single {
+                model: Box::new(model),
+            }));
         } else {
             let name = folder
                 .file_name()

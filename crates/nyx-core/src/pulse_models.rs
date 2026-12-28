@@ -420,7 +420,7 @@ pub fn analyze(tris: &[TriangleMm]) -> Result<Geometry, String> {
         box_cm3
     };
     let tris_per_cm3 = (density_volume > 0.0 && density_volume.is_finite())
-        .then(|| tris.len() as f64 / density_volume)
+        .then_some(tris.len() as f64 / density_volume)
         .filter(|v| v.is_finite());
 
     let fits_k2_plus = (0..3).all(|i| extents[i] <= K2_PLUS_BUILD_MM[i]);
