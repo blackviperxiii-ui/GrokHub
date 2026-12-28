@@ -22,7 +22,7 @@ function rounded(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function NumberField({ label, value, onChange, min, disabled = false }: {
+export function NumberField({ label, value, onChange, min, disabled = false }: {
   label: string;
   value: number;
   onChange: (value: number) => void;

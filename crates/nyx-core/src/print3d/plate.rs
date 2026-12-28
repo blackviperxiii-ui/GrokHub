@@ -52,7 +52,7 @@ impl Drop for Scratch {
     }
 }
 
-fn apply(m: &PlateMatrix, p: [f64; 3]) -> [f64; 3] {
+pub(super) fn apply(m: &PlateMatrix, p: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|i| p[0] * m[i] + p[1] * m[3 + i] + p[2] * m[6 + i] + m[9 + i])
 }
 

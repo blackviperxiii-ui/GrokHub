@@ -61,3 +61,24 @@
 .slice-path {
   overflow-wrap: anywhere;
 }
+
+.slice-form {
+  container: slice-form / inline-size;
+}
+
+.slice-slot {
+  flex: 0 1 130px;
+}
+
+.slice-overrides summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.slice-overrides .slice-row {
+  margin-top: 8px;
+}
+
+.slice-go {
+  font-weight: 600;
+}

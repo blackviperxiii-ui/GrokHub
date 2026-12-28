@@ -10,6 +10,7 @@ import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import type { PlateStart } from "./SliceForm";
 import { SlicerTab } from "./SlicerTab";
 import { Viewport } from "./Viewport";
 import { VisionAlertsBanner } from "./VisionGuard";
@@ -46,6 +47,7 @@ export function PrintLab({
   const [importError, setImportError] = useState<string | null>(null);
   const [sliced, setSliced] = useState<PrintLabOutput | null>(null);
   const [clone, setClone] = useState<string | null>(null);
+  const [start, setStart] = useState<PlateStart | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -59,6 +61,7 @@ export function PrintLab({
         setSliced(output);
         setClone(null);
       }
+      setStart(null);
     }).then(
       (unlisten) => {
         if (live) stop = unlisten;
@@ -97,8 +100,12 @@ export function PrintLab({
       live = false;
     };
   }, [importPath]);
+  function open(next: PrintLabTab) {
+    if (next !== "slicer") setStart(null);
+    setTab(next);
+  }
   const { onKeyDown: onTabListKeyDown } = useRovingTabs({
-    onMove: (index) => setTab(PRINT_LAB_TABS[index] ?? tab),
+    onMove: (index) => open(PRINT_LAB_TABS[index] ?? tab),
   });
   return (
     <PageShell className="print-lab" aria-label="Print Lab">
@@ -120,7 +127,7 @@ export function PrintLab({
               aria-selected={tab === id}
               aria-controls={`print-lab-panel-${id}`}
               tabIndex={tab === id ? 0 : -1}
-              onClick={() => setTab(id)}
+              onClick={() => open(id)}
             >
               {TAB_LABELS[id]}
             </button>
@@ -128,7 +135,7 @@ export function PrintLab({
         </div>
         <PrintLabChatToggle />
       </div>
-      {tab !== "printers" && <VisionAlertsBanner onOpen={() => setTab("printers")} />}
+      {tab !== "printers" && <VisionAlertsBanner onOpen={() => open("printers")} />}
       <div className="print-lab-body">
         <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
           {tab === "viewport" && (
@@ -138,16 +145,21 @@ export function PrintLab({
                 onPickedChange={setPickedModel}
                 onSplitDone={() => setPreviewReload((n) => n + 1)}
                 modelsKey={modelsKey}
+                onSlice={(next) => {
+                  setStart(next);
+                  setTab("slicer");
+                }}
               />
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} onCloseClone={() => setClone(null)} picked={pickedModel} modelsKey={modelsKey} />}
+          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} onCloseClone={() => setClone(null)} picked={pickedModel} modelsKey={modelsKey} start={start} />}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && (
             <FilamentTab
               onOpenClone={(name) => {
                 setClone(name);
+                setStart(null);
                 setTab("slicer");
               }}
             />

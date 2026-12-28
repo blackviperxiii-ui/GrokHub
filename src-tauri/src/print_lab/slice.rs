@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use nyx_core::creality::SelfTest;
 use nyx_core::print3d::engines::{self, detect::Host, jobs::Step, EngineId};
+use nyx_core::print3d::plate::{validate_matrix, PlateMatrix};
 use nyx_core::print3d::profiles::{
-    brim_by_default, CrealityProfiles, FilamentChoice, Purpose, Tuning, DEFAULT_MACHINE,
+    brim_by_default, BuildVolume, CrealityProfiles, FilamentChoice, Overrides, Purpose, Tuning,
+    DEFAULT_MACHINE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -21,6 +23,7 @@ use crate::{bg_runs, off_main, slicer_engines, ShellState};
 /// Stop is always there, so this only ends a slicer that hangs.
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const MAX_FILAMENTS: usize = 16;
+const MAX_MODELS: usize = 64;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +86,7 @@ pub struct SlicerOptions {
     filaments: Vec<FilamentOption>,
     process: Option<String>,
     filament: Option<String>,
+    volume: Option<BuildVolume>,
 }
 
 fn options(machine: &str) -> Result<SlicerOptions, String> {
@@ -94,6 +98,7 @@ fn options(machine: &str) -> Result<SlicerOptions, String> {
     Ok(SlicerOptions {
         process: process.map(Into::into),
         filament: filament.map(Into::into),
+        volume: profiles.build_volume(machine),
         processes: profiles
             .compatible_processes(machine)
             .map(Into::into)
@@ -127,6 +132,29 @@ pub struct SliceStart {
     waste: nyx_core::print3d::WasteReduction,
     /// Download the slicer first when it is missing.
     install: bool,
+    /// The models as laid out on the plate. Empty slices `model` alone.
+    #[serde(default)]
+    layout: Vec<PlacedModel>,
+    #[serde(default)]
+    overrides: Overrides,
+    /// The printer slot each filament goes to, in the same order.
+    #[serde(default)]
+    slots: Vec<String>,
+    /// Whether the person picked those slots, so sending keeps them.
+    #[serde(default)]
+    keep_slots: bool,
+    /// Turn off the calibration before the print.
+    #[serde(default)]
+    skip_calibration: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlacedModel {
+    model: String,
+    matrix: PlateMatrix,
+    /// From 1. `None` keeps what the file says.
+    #[serde(default)]
+    filament: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -139,6 +167,8 @@ pub struct FilamentUse {
     grams: Option<f32>,
     #[serde(rename = "lengthM")]
     length_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -168,6 +198,8 @@ pub enum SliceState {
         filaments: Vec<FilamentUse>,
         /// Whether a K2 Plus levels and calibrates before this print.
         calibration: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        keep_slots: bool,
     },
     Failed {
         error: String,
@@ -216,6 +248,24 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
     if request.filaments.is_empty() || request.filaments.len() > MAX_FILAMENTS {
         return Err(format!("Pick 1 to {MAX_FILAMENTS} filaments."));
     }
+    if request.layout.len() > MAX_MODELS {
+        return Err(format!("Put at most {MAX_MODELS} models on one plate."));
+    }
+    for placed in &request.layout {
+        library::library_path(&config, &placed.model)?;
+        validate_matrix(&placed.matrix)?;
+        if placed
+            .filament
+            .is_some_and(|n| n == 0 || n > request.filaments.len())
+        {
+            return Err(format!("Pick a filament for {}.", placed.model));
+        }
+    }
+    if request.slots.len() > request.filaments.len()
+        || request.slots.iter().any(|slot| slot.chars().count() > 32)
+    {
+        return Err("Give each filament one short slot name.".into());
+    }
     let engine = engines::default_engine(&config);
     if let Some(why) = unavailable(&config, engine) {
         return Err(why);
@@ -241,6 +291,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         },
         &advance,
     )?;
+    profiles.override_settings(request.overrides)?;
 
     let mut current = lock(&JOB);
     if current
@@ -253,7 +304,11 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         percent: None,
         message: "Starting".into(),
     }));
-    let model = request.model.clone();
+    let model = request
+        .layout
+        .first()
+        .map_or(&request.model, |placed| &placed.model)
+        .clone();
     let shared = state.clone();
     let handle = bg_runs::start_job(&format!("Slice {model}"), move |cancel| {
         // `start` keeps `JOB` locked until this job is in it, so `status` is
@@ -312,13 +367,23 @@ fn slice(
         report(percent, message);
     })?;
     report(None, format!("Starting {name}"));
+    let models = if request.layout.is_empty() {
+        vec![(request.model.as_str(), None)]
+    } else {
+        request
+            .layout
+            .iter()
+            .map(|p| (p.model.as_str(), p.filament))
+            .collect()
+    };
     let job = nyx_agent::PrintLabSlice {
         engine,
         program: &program,
-        models: vec![(&request.model, None)],
+        models,
+        transforms: request.layout.iter().map(|p| p.matrix).collect(),
         profiles,
         plate: 0,
-        arrange: None,
+        arrange: (!request.layout.is_empty()).then_some(false),
         orient: false,
         timeout: TIMEOUT,
     };
@@ -336,7 +401,8 @@ fn slice(
         let picked = request.filaments.get(usize::from(f.need.tool));
         picked.is_some_and(|c| c.pressure_advance.is_some())
     });
-    let calibration = SelfTest::for_job(&materials, measured) == SelfTest::On;
+    let calibration =
+        !request.skip_calibration && SelfTest::for_job(&materials, measured) == SelfTest::On;
     let filaments = done
         .filaments
         .into_iter()
@@ -350,6 +416,7 @@ fn slice(
             color: f.need.color,
             grams: f.need.grams,
             length_m: f.length_mm.map(|mm| mm / 1000.0),
+            slot: request.slots.get(usize::from(f.need.tool)).cloned(),
         })
         .collect();
     Ok((
@@ -363,6 +430,7 @@ fn slice(
             cost: done.cost,
             filaments,
             calibration,
+            keep_slots: request.keep_slots,
         },
         done.saved,
     ))

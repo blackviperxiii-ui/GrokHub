@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import * as sliceApi from "./sliceApi";
 import { SlicerTab } from "./SlicerTab";
+// Loaded ahead, so the lazy plate doesn't spend the test's time.
+import "./SlicePlate";
 
 vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
 vi.mock("./sliceApi", () => ({
@@ -13,6 +15,12 @@ vi.mock("./sliceApi", () => ({
   sliceStatus: vi.fn(),
   sliceCancel: vi.fn(),
   onSliceProgress: vi.fn(),
+}));
+
+vi.mock("@react-three/fiber", () => ({
+  Canvas: () => <div data-testid="plate-scene" />,
+  useFrame: vi.fn(),
+  useThree: vi.fn(),
 }));
 
 const K2 = "Creality K2 Plus 0.4 nozzle";
@@ -41,6 +49,7 @@ function sliceButton() {
 }
 
 beforeEach(() => {
+  vi.mocked(api.printLabPreview).mockReset().mockResolvedValue({ name: "part-sliced.gcode.3mf", format: "3mf", bytesBase64: "" });
   vi.mocked(api.printLabModels).mockResolvedValue([
     { name: "part-sliced.gcode.3mf", format: "3mf" },
     { name: "statue.glb", format: "glb" },
@@ -75,6 +84,92 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("SlicerTab", () => {
+  it("lays out models on the plate and slices them where they stand", async () => {
+    const user = userEvent.setup();
+    const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid t\n";
+    vi.mocked(api.printLabPreview).mockResolvedValue({ name: "part.stl", format: "stl", bytesBase64: btoa(stl) });
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.12mm Detail", STANDARD, "0.24mm Draft"],
+      filaments: [{ name: ABS, material: "ABS", brim: true }, { name: HYPER, material: "PLA", brim: false }],
+      process: STANDARD, filament: HYPER,
+      volume: { machine: K2, model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
+    });
+    render(<SlicerTab picked="part.stl" />);
+    const x = await screen.findByLabelText("Position X (mm)", {}, { timeout: 5000 });
+    expect(x).toHaveValue(175);
+    await user.clear(x);
+    await user.type(x, "400");
+    expect(screen.getByText(/part.stl hangs off the 350 × 350 × 350 mm build volume/)).toBeVisible();
+    expect(await sliceButton()).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Auto-arrange" }));
+    expect(screen.queryByText(/hangs off/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Duplicate" }));
+    await user.click(screen.getByRole("button", { name: "Add filament" }));
+    await user.selectOptions(screen.getByLabelText("Slot 2"), "A4");
+    await user.selectOptions(screen.getByLabelText("Filament for part.stl (2)"), "2");
+    await user.click(screen.getByRole("button", { name: "Speed" }));
+    await user.click(screen.getByLabelText("Calibrate before printing"));
+    const button = await sliceButton();
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    const request = vi.mocked(sliceApi.sliceStart).mock.calls[0][0];
+    expect(request).toMatchObject({
+      process: "0.24mm Draft", overrides: { walls: 2, infill: 10 }, slots: ["A1", "A4"], keepSlots: true, skipCalibration: true,
+    });
+    expect(request.layout?.map((p) => [p.model, p.filament, p.matrix.slice(9)])).toEqual([
+      ["part.stl", undefined, [165, 170, 0]],
+      ["part.stl", 2, [165, 192, 0]],
+    ]);
+
+    await user.selectOptions(screen.getByLabelText("Nozzle"), "Creality K2 Plus 0.2 nozzle");
+    await user.click(await screen.findByRole("button", { name: "Add filament" }));
+    expect(await screen.findByLabelText("Filament for part.stl (2)")).toHaveValue("");
+  }, 20_000);
+
+  it("slices the model that replaced the first one on the plate", async () => {
+    const user = userEvent.setup();
+    const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid t\n";
+    vi.mocked(api.printLabPreview).mockResolvedValue({ name: "part.stl", format: "stl", bytesBase64: btoa(stl) });
+    const options = await sliceApi.slicerOptions(K2);
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      ...options,
+      volume: { machine: K2, model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
+    });
+    render(<SlicerTab picked="part.stl" />);
+    await screen.findByLabelText("Position X (mm)", {}, { timeout: 5000 });
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await sliceButton()).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText("Add to plate"), "bracket.stl");
+    await user.click(screen.getByRole("button", { name: "Add model" }));
+    expect(await screen.findByLabelText("Position X (mm)", {}, { timeout: 5000 })).toHaveValue(175);
+    await user.click(await sliceButton());
+    const request = vi.mocked(sliceApi.sliceStart).mock.calls[0][0];
+    expect(request.model).toBe("bracket.stl");
+    expect(request.layout).toBeUndefined();
+    expect(screen.getByLabelText("Model")).toHaveValue("bracket.stl");
+  }, 20_000);
+
+  it("clears overrides and keeps calibration off for TPU", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: [STANDARD], filaments: [{ name: HYPER, material: "PLA", brim: false }, { name: "TPU", material: "TPU", brim: false }],
+      process: STANDARD, filament: HYPER,
+    });
+    render(<SlicerTab />);
+    const button = await sliceButton();
+    const calibrate = screen.getByLabelText("Calibrate before printing");
+    expect(calibrate).toBeChecked();
+    await user.selectOptions(screen.getByLabelText("Filament"), "TPU");
+    expect(calibrate).not.toBeChecked();
+    await user.click(screen.getByText("Overrides"));
+    await user.type(screen.getByLabelText("Infill (%)"), "150");
+    expect(button).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Clear overrides" }));
+    expect(screen.getByLabelText("Infill (%)")).toHaveValue(null);
+    await user.click(button);
+    expect(vi.mocked(sliceApi.sliceStart).mock.calls[0][0]).not.toHaveProperty("overrides");
+  });
+
   it("starts on the open model with the K2 Plus defaults and slices them", async () => {
     const user = userEvent.setup();
     render(<SlicerTab picked="part.stl" />);
@@ -212,6 +307,7 @@ describe("SlicerTab", () => {
     expect(result).toHaveTextContent("Filament cost: 0.84");
     expect(result).toHaveTextContent("/home/user/.config/nyx-agent/print-lab/part-sliced.gcode.3mf");
     expect(result).toHaveTextContent("Calibration: on.");
+    expect(await screen.findByRole("button", { name: "Send to printer" }, { timeout: 5000 })).toBeVisible();
 
     const reads = vi.mocked(api.printLabModels).mock.calls.length;
     const sliced = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
@@ -223,5 +319,12 @@ describe("SlicerTab", () => {
     const polls = vi.mocked(sliceApi.sliceStatus).mock.calls.length;
     await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(vi.mocked(sliceApi.sliceStatus).mock.calls.length).toBe(polls);
+
+    // The last preview stays up while the next slice loads, without its send button.
+    vi.mocked(api.printLabPreview).mockReturnValue(new Promise(() => {}));
+    act(() => progress({ ...DONE, id: 5, saved: "next-sliced.gcode.3mf" }));
+    rerender(<SlicerTab picked="part.stl" sliced={{ ...sliced, name: "next-sliced.gcode.3mf" }} modelsKey={1} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Send to printer" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Close preview" })).toBeVisible();
   });
 });

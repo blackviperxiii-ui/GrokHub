@@ -78,7 +78,7 @@ impl ToolTagFilter {
             }
             State::Function(name) => {
                 let body = std::mem::take(&mut self.body);
-                if let Some(json) = parameters_json(&body) {
+                if let Some(json) = parameters_json(&body, false) {
                     self.calls.push(WrittenCall { name, body: json });
                 } else {
                     out.push_str(&format!("<function={name}>{body}"));
@@ -87,7 +87,7 @@ impl ToolTagFilter {
             State::Inside(name) => {
                 let body = std::mem::take(&mut self.body);
                 if name == "tool_call" {
-                    let inner = calls_in(&body);
+                    let inner = body_calls(&body);
                     if !inner.is_empty() {
                         self.calls.extend(inner);
                     } else if body.trim_start().starts_with(['{', '[']) {
@@ -195,7 +195,7 @@ impl ToolTagFilter {
                     let name = std::mem::take(name);
                     self.body.clear();
                     self.state = State::Text;
-                    if let Some(json) = parameters_json(&inner) {
+                    if let Some(json) = parameters_json(&inner, true) {
                         self.calls.push(WrittenCall { name, body: json });
                     } else if inner.trim().is_empty() {
                         self.calls.push(WrittenCall {
@@ -234,7 +234,7 @@ impl ToolTagFilter {
 
     fn close_tag(&mut self, name: String, body: &str, out: &mut String) {
         if name == "tool_call" {
-            let inner = calls_in(body);
+            let inner = body_calls(body);
             if !inner.is_empty() {
                 self.calls.extend(inner);
                 return;
@@ -299,17 +299,34 @@ fn is_tool_name(name: &str) -> bool {
 ///
 /// Keys stay in the order they were written. A value that is a JSON array or
 /// object is that JSON, byte for byte. Anything else is a string, including
-/// newlines.
-fn parameters_json(body: &str) -> Option<String> {
+/// newlines. A body that is one JSON object is the arguments themselves.
+///
+/// `closed` says the function's own end tag was read. Only then does a value
+/// with no `</parameter>` end at the next one: without it, the value may have
+/// been cut short.
+fn parameters_json(body: &str, closed: bool) -> Option<String> {
+    let whole = body.trim();
+    if whole.starts_with('{') && serde_json::from_str::<Value>(whole).is_ok() {
+        return Some(whole.to_string());
+    }
     let mut parts = Vec::new();
     let mut rest = body;
     while let Some(start) = rest.find("<parameter=") {
         let after = &rest[start + "<parameter=".len()..];
         let (key, after_key) = after.split_once('>')?;
-        if !registry_name(key) {
+        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || c == '<') {
             return None;
         }
-        let (value, after_val) = after_key.split_once("</parameter>")?;
+        let end = after_key.find("</parameter>");
+        let next = after_key.find("\n<parameter=").filter(|_| closed);
+        let (value, after_val) = match (end, next) {
+            (Some(end), next) if next.is_none_or(|next| end < next) => {
+                (&after_key[..end], &after_key[end + "</parameter>".len()..])
+            }
+            (_, Some(next)) => after_key.split_at(next),
+            _ if closed => (after_key, ""),
+            _ => return None,
+        };
         let encoded = parameter_json(value)?;
         parts.push(format!("{}:{encoded}", serde_json::to_string(key).ok()?));
         rest = after_val;
@@ -329,11 +346,55 @@ fn parameter_json(raw: &str) -> Option<String> {
             }
         }
     }
-    serde_json::to_string(trimmed).ok()
+    // The format puts one newline on each side of the value. Any other blank
+    // space belongs to it, such as the indent of a line of code.
+    let raw = raw.strip_prefix('\n').unwrap_or(raw);
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    serde_json::to_string(raw).ok()
 }
 
-/// Calls in `text`, without the streaming fence state of a live reply.
-fn calls_in(text: &str) -> Vec<WrittenCall> {
+/// The calls in a JSON `<tool_call>` body: `{"name": …, "arguments": …}`, or a
+/// list of them. Hermes and Qwen3 write `arguments`, Llama writes `parameters`.
+fn json_calls(body: &str) -> Vec<WrittenCall> {
+    let Ok(value) = serde_json::from_str::<Value>(body.trim()) else {
+        return Vec::new();
+    };
+    let items = match value {
+        Value::Array(items) => items,
+        item => vec![item],
+    };
+    let calls: Option<Vec<WrittenCall>> = items.iter().map(json_call).collect();
+    calls.unwrap_or_default()
+}
+
+fn json_call(item: &Value) -> Option<WrittenCall> {
+    let name = item.get("name")?.as_str().filter(|n| !n.is_empty())?;
+    let args = item.get("arguments").or_else(|| item.get("parameters"));
+    let body = match args {
+        None | Some(Value::Null) => "{}".to_string(),
+        // Some models put the arguments in a string of JSON.
+        Some(Value::String(text)) => text.clone(),
+        Some(args) => args.to_string(),
+    };
+    Some(WrittenCall {
+        name: name.to_string(),
+        body,
+    })
+}
+
+/// The calls in a `<tool_call>` body: JSON, or tags of their own.
+fn body_calls(body: &str) -> Vec<WrittenCall> {
+    let calls = json_calls(body);
+    if calls.is_empty() {
+        written_calls(body)
+    } else {
+        calls
+    }
+}
+
+/// The tool calls written into `text`, oldest first. JSON that no tag marks as
+/// a call is the answer.
+pub fn written_calls(text: &str) -> Vec<WrittenCall> {
     if !text.contains('<') {
         return Vec::new();
     }
@@ -352,11 +413,6 @@ pub fn strip_tool_tags(text: &str) -> String {
     let mut out = filter.feed(text);
     out.push_str(&filter.finish());
     out
-}
-
-/// The tool calls written into `text`, oldest first.
-pub fn written_calls(text: &str) -> Vec<WrittenCall> {
-    calls_in(text)
 }
 
 #[cfg(test)]
@@ -381,6 +437,22 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "report_findings");
         assert!(calls[0].body.starts_with("{\"title\""));
+    }
+
+    #[test]
+    fn a_reply_that_starts_with_a_bracket_still_shows_its_call() {
+        let call = one("[Checking]\n<read_file>{\"path\":\"a.rs\"}</read_file>");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.body, "{\"path\":\"a.rs\"}");
+    }
+
+    #[test]
+    fn a_json_answer_is_not_a_call() {
+        assert_eq!(written_calls("[{\"name\":\"Alice\"}]"), []);
+        assert_eq!(
+            written_calls("{\"name\":\"read_file\",\"arguments\":{}}"),
+            []
+        );
     }
 
     #[test]
@@ -456,6 +528,59 @@ mod tests {
         let read = one("<read_file>{\"target_file\":\"probe.txt\"}</read_file>");
         assert_eq!(read.name, "read_file");
         assert_eq!(read.body, "{\"target_file\":\"probe.txt\"}");
+    }
+
+    #[test]
+    fn a_json_tool_call_is_the_named_call() {
+        for (text, name, body) in [
+            (
+                "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}\n</tool_call>",
+                "read_file",
+                "{\"path\":\"a.rs\"}",
+            ),
+            (
+                "<tool_call>{\"name\":\"grep\",\"parameters\":{\"q\":\"x\"}}</tool_call>",
+                "grep",
+                "{\"q\":\"x\"}",
+            ),
+            (
+                "<tool_call>{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":1}\"}</tool_call>",
+                "grep",
+                "{\"q\":1}",
+            ),
+            ("<tool_call>{\"name\":\"status\"}</tool_call>", "status", "{}"),
+        ] {
+            let call = one(text);
+            assert_eq!((call.name.as_str(), call.body.as_str()), (name, body));
+            assert_eq!(strip_tool_tags(text), "");
+        }
+        let two = written_calls(
+            "<tool_call>[{\"name\":\"a\",\"arguments\":{}},{\"name\":\"b\",\"arguments\":{}}]</tool_call>",
+        );
+        assert_eq!([two[0].name.as_str(), two[1].name.as_str()], ["a", "b"]);
+        // Broken JSON stays a call nobody can run, so it is reported.
+        assert_eq!(
+            one("<tool_call>{\"name\": \"grep\", </tool_call>").name,
+            "tool_call"
+        );
+    }
+
+    #[test]
+    fn qwen_function_values_survive_as_written() {
+        let call = one("<function=grep>{\"q\":\"x\"}</function>");
+        assert_eq!(call.body, "{\"q\":\"x\"}");
+        let call = one(
+            "<function=edit_file>\n<parameter=oldText>\n    let a = 1;\n</parameter>\n</function>",
+        );
+        assert_eq!(call.body, "{\"oldText\":\"    let a = 1;\"}");
+        // A missing `</parameter>` ends at the next parameter.
+        let call = one(
+            "<function=grep>\n<parameter=q>\nfoo\n<parameter=path>\nsrc\n</parameter>\n</function>",
+        );
+        assert_eq!(call.body, "{\"q\":\"foo\",\"path\":\"src\"}");
+        // The reply stopped inside a value, so there is no whole call to run.
+        let cut = "<function=write_file>\n<parameter=text>\nhalf a fi";
+        assert_eq!(written_calls(cut), Vec::new());
     }
 
     #[test]
