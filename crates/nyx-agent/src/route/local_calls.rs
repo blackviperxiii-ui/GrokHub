@@ -1324,6 +1324,10 @@ mod tests {
                 split_json_reply(&format!("<think>{thought}</think>")),
                 (thought.into(), String::new())
             );
+            assert_eq!(
+                split_json_reply(&format!("<think>{thought}</think>\n")),
+                (thought.into(), String::new())
+            );
         }
     }
 

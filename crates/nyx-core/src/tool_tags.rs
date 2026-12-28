@@ -54,7 +54,7 @@ pub struct ToolTagFilter {
     /// How many backticks opened the inline code around this point, or 0. Only
     /// the same number closes it.
     code: usize,
-    /// Inside backticks that opened right before a tag: an example call.
+    /// Inside matching backticks: a tag here is an example, not a call.
     quoted: bool,
 }
 
@@ -129,14 +129,15 @@ impl ToolTagFilter {
         match &mut self.state {
             State::Text => {
                 let fence = self.fence;
-                let after_tick = self.run > 0;
                 if c != '`' {
                     self.end_run();
                 }
                 if self.quoted {
                     self.quoted = !matches!(c, '`' | '\n');
                 } else {
-                    self.quoted = c == '<' && !fence && after_tick && self.code > 0;
+                    // Any tag inside the open span is an example, not only one
+                    // that starts right after the opening ticks.
+                    self.quoted = c == '<' && !fence && self.code > 0;
                 }
                 if c == '<' && !fence && !self.quoted {
                     self.held.push(c);
@@ -552,12 +553,52 @@ mod tests {
             "`a.rs` or `<load_tool_schema/>`",
             "``<load_tool_schema/>``",
             "`a` or ``<load_tool_schema/>``",
+            "`see <load_tool_schema/>`",
+            "``see <load_tool_schema/>``",
             "Type ```<load_tool_schema/>``` here",
             "``a`<load_tool_schema/>``",
         ] {
             assert_eq!(written_calls(example), [], "{example}");
         }
         assert_eq!(one("``a`b``<load_tool_schema/>").name, "load_tool_schema");
+    }
+
+    #[test]
+    fn a_call_inside_matching_backticks_does_not_run_when_streamed() {
+        fn streamed(text: &str, n: usize) -> Vec<WrittenCall> {
+            let mut filter = ToolTagFilter::new();
+            for piece in text.as_bytes().chunks(n) {
+                filter.feed(std::str::from_utf8(piece).unwrap());
+            }
+            filter.finish();
+            filter.take_calls()
+        }
+        for example in [
+            "`<load_tool_schema/>`",
+            "``<load_tool_schema/>``",
+            "see ``<load_tool_schema/>`` now",
+            "`see <load_tool_schema/>`",
+            "``see <load_tool_schema/>``",
+            "Type ```<load_tool_schema/>``` here",
+            "``a`<load_tool_schema/>``",
+        ] {
+            assert_eq!(written_calls(example), [], "{example}");
+            for n in [1, 2, 3] {
+                assert_eq!(streamed(example, n), [], "{example} chunks of {n}");
+            }
+        }
+        for call in [
+            "<load_tool_schema/>",
+            "`a.rs`<load_tool_schema/>",
+            "``a`b``<load_tool_schema/>",
+        ] {
+            assert_eq!(one(call).name, "load_tool_schema", "{call}");
+            for n in [1, 2, 3] {
+                let got = streamed(call, n);
+                assert_eq!(got.len(), 1, "{call} chunks of {n}: {got:?}");
+                assert_eq!(got[0].name, "load_tool_schema");
+            }
+        }
     }
 
     #[test]

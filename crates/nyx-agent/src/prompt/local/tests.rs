@@ -328,6 +328,44 @@ fn native_tools_are_preferred_and_fallback_schemas_are_reused() {
     .unwrap();
     decode_fallback(&mut unknown, &p);
     assert!(unknown.calls.is_empty());
+
+    let mut closed_call = crate::route::providers::parse_openai_reply(
+        &json!({"choices":[{"message":{"content":
+            "<think>Consider {\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</think>"
+        }}]})
+        .to_string(),
+    )
+    .unwrap();
+    decode_fallback(&mut closed_call, &p);
+    assert!(closed_call.calls.is_empty());
+    assert_eq!(
+        closed_call.text,
+        "<think>Consider {\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}</think>"
+    );
+
+    let mut closed_reply = crate::route::providers::parse_openai_reply(
+        &json!({"choices":[{"message":{"content":
+            "<think>Maybe {\"reply\":\"Hello\"}</think>"
+        }}]})
+        .to_string(),
+    )
+    .unwrap();
+    decode_fallback(&mut closed_reply, &p);
+    assert!(closed_reply.calls.is_empty());
+    assert_eq!(
+        closed_reply.text,
+        "<think>Maybe {\"reply\":\"Hello\"}</think>"
+    );
+
+    let mut unclosed = crate::route::providers::parse_openai_reply(
+        &json!({"choices":[{"message":{"content":
+            "<think>Answer now.\n{\"reply\":\"Hello\"}"
+        }}]})
+        .to_string(),
+    )
+    .unwrap();
+    decode_fallback(&mut unclosed, &p);
+    assert_eq!(unclosed.text, "Hello");
 }
 
 #[test]
