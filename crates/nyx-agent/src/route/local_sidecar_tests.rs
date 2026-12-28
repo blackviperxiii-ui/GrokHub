@@ -3011,6 +3011,19 @@ fn tool_use_restarts_a_drafting_server_without_its_drafter() {
     // Nor does a chat's: it gives up, and the next one gets the restart.
     local_gov::reset_for_test();
     assert!(drafting_a_reply());
+    {
+        let _pin = crate::perm::ConfigGuard::set(&dir);
+        assert_eq!(
+            crate::route::local::no_runtime_msg(),
+            "The on-device model is still writing another reply. Try again in a moment."
+        );
+    }
+    // A restart that is due waits for the reply too, and stays due.
+    local_gov::request_restart();
+    tick_governor();
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    local_gov::reset_for_test();
     assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
     assert_eq!(drafts(), Some(true));
     assert!(local_gov::restart_due());
@@ -3018,6 +3031,18 @@ fn tool_use_restarts_a_drafting_server_without_its_drafter() {
     assert!(!drafting_a_reply());
     assert!(!drafted(acquire(&dir).expect("a server")));
     assert_eq!(drafts(), Some(false));
+
+    // Only a background job on it: a chat doesn't give up for that.
+    local_gov::reset_for_test();
+    drafting(&model);
+    let job = {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        busy()
+    };
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    drop(job);
 
     stop_global();
     clear_paths_cache();

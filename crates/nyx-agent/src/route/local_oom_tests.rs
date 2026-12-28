@@ -145,7 +145,11 @@ fn a_fix_caps_the_next_launch_and_a_good_start_clears_the_offer() {
     failed(&f.model, &f.launch, &f.key, &dir);
     assert_eq!(offer(&dir), None);
     failed(&pick, &f.launch, &f.key, &dir);
-    assert!(offer(&dir).is_some());
+    // A stand-in that fails after the pick doesn't hide the pick's fixes.
+    failed(&f.model, &f.launch, &f.key, &dir);
+    let line = offer(&dir).expect("the pick's fixes").line;
+    assert!(line.starts_with("other ran out of memory."), "{line}");
+    ran(&f.model);
     ran(&pick);
 
     // A game's launch is on the processor: no fix is kept from it.
@@ -155,7 +159,8 @@ fn a_fix_caps_the_next_launch_and_a_good_start_clears_the_offer() {
     assert_eq!(offer(&dir), None);
 
     // Turning the draft model off keeps its pair off until the retest.
-    *last() = Some(Failure {
+    failures().push(Failure {
+        model: pick.clone(),
         draft: Some(("pair".into(), dir.clone())),
         ..f.clone()
     });

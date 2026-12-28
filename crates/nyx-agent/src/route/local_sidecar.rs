@@ -343,6 +343,11 @@ pub fn background_in_flight() -> usize {
     BACKGROUND_IN_FLIGHT.load(Ordering::SeqCst)
 }
 
+/// Of [`in_flight`], the replies someone reads.
+fn replies_in_flight() -> usize {
+    in_flight().saturating_sub(background_in_flight())
+}
+
 /// Counts a request in flight; true when it is the app's own background
 /// work (this thread's need).
 fn count_in() -> bool {
@@ -2616,7 +2621,7 @@ fn must_drop_draft(side: &Sidecar) -> bool {
 
 /// A reply is running on a server that drafts.
 pub(super) fn drafting_a_reply() -> bool {
-    in_flight() > 0
+    replies_in_flight() > 0
         && global_slot()
             .lock()
             .expect("sidecar global")
@@ -2830,11 +2835,15 @@ fn load_for(
                 if slot.is_some() && in_flight() > 0 {
                     STARTING.store(true, Ordering::SeqCst);
                     drop(slot);
-                    let idle = wait_for_idle(if again_plain { PLAIN_DRAIN } else { ASK_DRAIN });
+                    let idle = wait_for_idle(if again_plain && replies_in_flight() > 0 {
+                        PLAIN_DRAIN
+                    } else {
+                        ASK_DRAIN
+                    });
                     slot = global_slot().lock().expect("sidecar global");
                     STARTING.store(false, Ordering::SeqCst);
                     LOAD_DONE.notify_all();
-                    if !idle && again_plain {
+                    if !idle && again_plain && replies_in_flight() > 0 {
                         local_gov::request_restart();
                         return Err(DROPPING_DRAFT.into());
                     }
@@ -3264,6 +3273,11 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
         return;
     };
     if RELAUNCHING.load(Ordering::SeqCst) {
+        return;
+    }
+    // A warm relaunch cuts what still runs after its drain. Dropping a drafter
+    // is never worth a reply, so the restart stays due until nothing runs.
+    if must_drop_draft(side) && in_flight() > 0 {
         return;
     }
     let kind = if side.failed_chat_allocation.load(Ordering::SeqCst) {

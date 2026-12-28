@@ -561,6 +561,9 @@ pub fn no_runtime_msg() -> String {
         if super::local_sidecar::stop_pending() {
             return UNLOADING_MSG.into();
         }
+        if super::local_spec::tools_in_use() && super::local_sidecar::drafting_a_reply() {
+            return OTHER_REPLY_MSG.into();
+        }
         return format!(
             "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
         );
@@ -571,6 +574,9 @@ pub fn no_runtime_msg() -> String {
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
 pub const START_FAILED_HEAD: &str = "The model is on this computer, but it didn't start: ";
 const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Settings.";
+/// A tool request met a server that drafts and is still replying.
+const OTHER_REPLY_MSG: &str =
+    "The on-device model is still writing another reply. Try again in a moment.";
 const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
 
 /// `error` is a local turn's refusal before it reached the server
@@ -1598,7 +1604,7 @@ fn ensure_production_runtime_for(
         {
             None
         }
-        // Nor is a background call that met a restart.
+        // Nor is a call that met a restart without the draft model.
         Err(e) if e == super::local_sidecar::DROPPING_DRAFT => None,
         Err(e) => {
             set_bootstrap_error(Some(e));

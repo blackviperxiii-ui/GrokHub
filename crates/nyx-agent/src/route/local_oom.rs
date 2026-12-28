@@ -59,10 +59,12 @@ struct Failure {
     draft: Option<(String, PathBuf)>,
 }
 
-static LAST: Mutex<Option<Failure>> = Mutex::new(None);
+/// The last failure of each model, newest last: a smaller stand-in that fails
+/// too must not hide the pick's.
+static FAILED: Mutex<Vec<Failure>> = Mutex::new(Vec::new());
 
-fn last() -> std::sync::MutexGuard<'static, Option<Failure>> {
-    LAST.lock().unwrap_or_else(|e| e.into_inner())
+fn failures() -> std::sync::MutexGuard<'static, Vec<Failure>> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `launch` of `model` ran out of memory and nothing automatic is left. Not
@@ -77,21 +79,20 @@ pub(super) fn failed(model: &Path, launch: &LaunchArgs, key: &str, dir: &Path) {
         .is_some()
         .then(super::local_spec::drafting_pair)
         .flatten();
-    *last() = Some(Failure {
+    let failure = Failure {
         model: model.to_path_buf(),
         launch: launch.clone(),
         key: key.to_string(),
         dir: dir.to_path_buf(),
         draft,
-    });
+    };
+    ran(model);
+    failures().push(failure);
 }
 
 /// `model` ran, so its last failure no longer matters.
 pub(super) fn ran(model: &Path) {
-    let mut last = last();
-    if last.as_ref().is_some_and(|f| f.model == model) {
-        *last = None;
-    }
+    failures().retain(|f| f.model != model);
 }
 
 impl Failure {
@@ -174,22 +175,31 @@ impl Failure {
     }
 }
 
-/// The fixes for the last model that ran out of memory, or `None`. Once
-/// another model is the pick, the failure no longer matters.
+/// The picked model's failure; another model's no longer matters. With no
+/// pick to compare, the newest.
+fn current(config_dir: &Path) -> Option<Failure> {
+    let pick = super::local_sidecar::resolve_paths(config_dir).map(|p| p.model);
+    let failures = failures();
+    failures
+        .iter()
+        .rev()
+        .find(|f| {
+            pick.as_ref()
+                .is_none_or(|p| super::local_sidecar::same_file(p, &f.model))
+        })
+        .cloned()
+}
+
+/// The fixes for the picked model when it ran out of memory, or `None`.
 pub fn offer(config_dir: &Path) -> Option<Offer> {
-    let failure = last().clone()?;
-    if super::local_sidecar::resolve_paths(config_dir)
-        .is_some_and(|p| !super::local_sidecar::same_file(&p.model, &failure.model))
-    {
-        return None;
-    }
+    let failure = current(config_dir)?;
     failure.offer(failure.smaller(&super::local_sidecar::on_disk(config_dir)))
 }
 
 /// Save `fix` for the next launch.
 pub fn apply(config_dir: &Path, fix: MemoryFix) -> Result<Next, String> {
     const GONE: &str = "That fix doesn't apply any more.";
-    let failure = last().clone().ok_or(GONE)?;
+    let failure = current(config_dir).ok_or(GONE)?;
     let save = |t: Tuned| autoconfig::save_tuned(&failure.dir, &failure.key, &t);
     let next = match fix {
         MemoryFix::DraftOff => {
