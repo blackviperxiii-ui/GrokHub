@@ -120,6 +120,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/route/local_http.rs", 2, "llama-server chat and the /props context-window read, both loopback only"),
     ("crates/nyx-agent/src/route/local.rs", 1, "Ollama context-window probe: guard_quiet (a model name, no user data) before each /api/tags and /api/show read; loopback unless OLLAMA_HOST names another host"),
     ("crates/nyx-agent/src/route/local_sidecar.rs", 1, "llama-server /health on loopback"),
+    ("crates/nyx-agent/src/route/local_sidecar_safety.rs", 1, "Managed::slots reads /slots on loopback only: spawn_llama refuses non-loopback hosts and local_pair uses 127.0.0.1; connects and sends the bearer token only after the OS confirms the app's own server listens on the port"),
     ("crates/nyx-agent/src/route/local_triage.rs", 1, "router triage: one capped chat/completions call to the idle on-device llama-server (loopback, bearer token)"),
     ("crates/nyx-agent/src/route/local_kv.rs", 2, "llama-server slot save/restore and a one-token warm-up, on its own loopback sidecar"),
     ("crates/nyx-agent/src/route/local_effort.rs", 1, "llama-server /props on loopback (refuses any other host)"),
@@ -148,6 +149,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/game_watch_gsi.rs", 1, "game state integration listener's self-wake on 127.0.0.1"),
     // Words in lists, not spawns.
     ("crates/nyx-agent/src/perm/risk.rs", 1, "downloader word list for shell risk"),
+    ("crates/nyx-agent/src/harness/approval.rs", 1, "asks_for matches words in the user's request (`\"fetch\"` in the Send verb list); opens no connection"),
     ("crates/nyx-agent/src/auto_review/routine_git.rs", 2, "routine git verbs list"),
     ("crates/nyx-agent/src/harness/git_words.rs", 11, "push guard's git verb and transport-option lists"),
     ("crates/nyx-code/src/chat_push.rs", 2, "chat push guard's match on the fetch and pull verbs"),
