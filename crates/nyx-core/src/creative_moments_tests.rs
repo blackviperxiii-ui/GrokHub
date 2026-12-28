@@ -82,7 +82,7 @@ fn pictures_stay_occasional() {
             "games",
             Delivered {
                 conversation_id: "shell-1".into(),
-                picture: "/tmp/a.png".into(),
+                picture: std::env::temp_dir().join("a.png").display().to_string(),
                 caption: "Hello".into(),
                 at_ms: now,
             },
@@ -110,7 +110,7 @@ fn a_picture_shared_after_midnight_counts_on_the_new_day() {
     s.apply(Action::Enable);
     let picture = |at_ms| Delivered {
         conversation_id: "shell-1".into(),
-        picture: "/tmp/a.png".into(),
+        picture: std::env::temp_dir().join("a.png").display().to_string(),
         caption: "Hello".into(),
         at_ms,
     };
