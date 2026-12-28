@@ -646,7 +646,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
-        mlock: true,
+        load: crate::route::local_load::LoadMode::Locked,
         ple: None,
         rocm_table: false,
         device: None,

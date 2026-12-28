@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use nyx_core::local_draft as ld;
 use nyx_core::local_governor::Level;
 use nyx_core::local_profile::{Backend, Gpu, GpuVendor};
+use nyx_core::local_sysmem::HugePages;
 use nyx_core::runtime_download::{self as rd, RocmProbe, VulkanProbe};
 use serde::Serialize;
 
@@ -39,6 +40,9 @@ pub struct DoctorDetails {
     pub cpu_on_gpu_plan: bool,
     pub planned_backend: Option<String>,
     pub loaded_backend: Option<String>,
+    /// Linux transparent huge pages: the setting, and advice when it can
+    /// pause the engine.
+    pub huge_pages: Option<String>,
 }
 
 /// Pure input snapshot for [`diagnose_environment`].
@@ -54,6 +58,7 @@ pub struct EnvironmentInput {
     pub planned_backend: Option<Backend>,
     pub loaded_backend: Option<Backend>,
     pub gpu_notice_cpu_fallback: bool,
+    pub huge_pages: Option<HugePages>,
 }
 
 /// What stands between the chat and this computer's model.
@@ -270,6 +275,18 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
     }
 }
 
+/// The huge page setting in words. Advice only: the app never changes it.
+fn huge_pages_line(thp: &HugePages) -> String {
+    let now = format!("{} (defrag {})", thp.enabled, thp.defrag);
+    if thp.can_stall() {
+        format!(
+            "{now}. Linux may pause the engine to compact memory while a model loads; defrag=never avoids that. It's a system setting, so the app leaves it alone"
+        )
+    } else {
+        now
+    }
+}
+
 /// Pure evaluation of engine variant/pin, GPU/driver, Vulkan loader/ICD,
 /// HIP/ROCm Tensile readiness, and CPU-loaded-on-a-GPU-plan degradation.
 /// Returns `(details, facts, degraded_reason)`.
@@ -347,6 +364,11 @@ pub fn diagnose_environment(input: &EnvironmentInput) -> (DoctorDetails, Vec<Str
         }
     }
 
+    let huge_pages = input.huge_pages.as_ref().map(huge_pages_line);
+    if let Some(line) = &huge_pages {
+        facts.push(format!("Transparent huge pages: {line}."));
+    }
+
     let gpu_planned = input.planned_backend.is_some_and(|b| b != Backend::Cpu);
     let cpu_loaded = input.loaded_backend == Some(Backend::Cpu) || input.gpu_notice_cpu_fallback;
     let cpu_on_gpu_plan =
@@ -380,6 +402,7 @@ pub fn diagnose_environment(input: &EnvironmentInput) -> (DoctorDetails, Vec<Str
         cpu_on_gpu_plan,
         planned_backend: input.planned_backend.map(|b| b.label().to_string()),
         loaded_backend: input.loaded_backend.map(|b| b.label().to_string()),
+        huge_pages,
     };
     (details, facts, degraded_reason)
 }
@@ -432,6 +455,7 @@ pub fn diagnose(config_dir: &Path) -> Report {
         planned_backend,
         loaded_backend,
         gpu_notice_cpu_fallback,
+        huge_pages: nyx_core::local_sysmem::huge_pages(),
     };
     let (details, env_facts, degraded_reason) = diagnose_environment(&env_input);
     facts.extend(env_facts);
@@ -697,6 +721,10 @@ mod tests {
             planned_backend: Some(Backend::Vulkan),
             loaded_backend: Some(Backend::Cpu),
             gpu_notice_cpu_fallback: false,
+            huge_pages: Some(HugePages {
+                enabled: "always".into(),
+                defrag: "madvise".into(),
+            }),
         };
         let (details, facts, degraded) = diagnose_environment(&input);
         assert_eq!(details.installed_variant.as_deref(), Some("rocm"));
@@ -723,6 +751,22 @@ mod tests {
         assert!(joined.contains("b13600"), "{joined}");
         assert!(joined.contains("gfx1201"), "{joined}");
         assert!(joined.contains("GPU plan degraded"), "{joined}");
+        assert!(
+            facts.contains(&"Transparent huge pages: always (defrag madvise). Linux may pause the engine to compact memory while a model loads; defrag=never avoids that. It's a system setting, so the app leaves it alone.".to_string()),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn huge_pages_that_never_defragment_need_no_advice() {
+        let line = |enabled: &str, defrag: &str| {
+            huge_pages_line(&HugePages {
+                enabled: enabled.into(),
+                defrag: defrag.into(),
+            })
+        };
+        assert_eq!(line("madvise", "never"), "madvise (defrag never)");
+        assert_eq!(line("never", "madvise"), "never (defrag madvise)");
     }
 
     #[test]
@@ -749,10 +793,13 @@ mod tests {
             planned_backend: Some(Backend::Vulkan),
             loaded_backend: Some(Backend::Vulkan),
             gpu_notice_cpu_fallback: false,
+            huge_pages: None,
         };
         let (details, facts, degraded) = diagnose_environment(&input);
         assert!(!details.cpu_on_gpu_plan);
         assert_eq!(degraded, None);
+        assert_eq!(details.huge_pages, None);
+        assert!(!facts.iter().any(|f| f.contains("huge pages")), "{facts:?}");
         assert_eq!(
             details.vulkan_missing_hint.as_deref(),
             Some("vulkan-radeon")

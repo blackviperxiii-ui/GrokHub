@@ -1,0 +1,1 @@
+- Chat: OpenRouter requests carry only the fields a model supports, and when no provider can take one, another model answers the same turn.

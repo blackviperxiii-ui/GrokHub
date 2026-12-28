@@ -42,6 +42,8 @@ use crate::harness::{
 };
 use crate::CancelToken;
 
+#[path = "no_endpoint_tests.rs"]
+mod no_endpoint_tests;
 #[path = "thinking_tests.rs"]
 mod thinking_tests;
 
