@@ -918,7 +918,7 @@ fn engine_op(
         slash::Op::Bg(task) | slash::Op::Send(task) => {
             let settings = current(state);
             let route = route(&settings, agent::SessionMode::Chat, &state.config_dir)?;
-            let title = bg_runs::start(
+            let title = bg_runs::start_in_chat(
                 state.config_dir.clone(),
                 route.client,
                 nyx_agent::route::host::chat_start().0,
@@ -926,6 +926,7 @@ fn engine_op(
                 task,
                 scratch,
                 origin,
+                conversation_id,
             )?;
             let sent = matches!(op, slash::Op::Send(_));
             notice(bg_runs::started_text(sent, &title))
@@ -4364,6 +4365,15 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 arg(args, "approve")?,
             )?)
         }
+        "agent_inbox" => out(bg_runs::durable::remote_inbox(&state.config_dir, |chat| {
+            web.owns(chat)
+        })?),
+        "agent_inbox_action" => out(bg_runs::durable::remote_action(
+            &state.config_dir,
+            arg(args, "id")?,
+            arg(args, "action")?,
+            |chat| web.owns(chat),
+        )?),
         "reply_pick" => {
             reply_pick(state, arg(args, "key")?);
             Ok(Value::Null)
@@ -5175,6 +5185,7 @@ pub fn run() {
                 chat_pick: Mutex::default(),
             });
             startup_timing::mark("state_managed");
+            bg_runs::durable::setup(app.handle());
             {
                 let load_handle = app.handle().clone();
                 nyx_agent::route::local_sidecar::set_load_step_observer(std::sync::Arc::new(
@@ -5525,6 +5536,8 @@ pub fn run() {
             answer_elicit,
             helper_questions,
             decision_inbox,
+            bg_runs::durable::agent_inbox,
+            bg_runs::durable::agent_inbox_action,
             answer_inbox,
             reply_pick,
             cancel_chat,
@@ -6110,6 +6123,7 @@ pub fn run() {
             home::get_home_slot,
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
+            home_center::dismiss_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
@@ -6215,6 +6229,9 @@ pub fn run() {
             print_lab::library::print_lab_import_dropped,
             print_lab::library::print_lab_rename_model,
             print_lab::library::print_lab_delete_model,
+            print_lab::trash::print_lab_trash,
+            print_lab::trash::print_lab_restore_model,
+            print_lab::trash::print_lab_purge_model,
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
             print_lab::plate::print_lab_plate_install_slicer,
@@ -6271,6 +6288,7 @@ pub fn run() {
 /// memory is written, a test run or deploy is stopped, and the on-device
 /// model server is stopped so it doesn't outlive the app.
 fn quit_steps() {
+    bg_runs::durable::exiting();
     nyx_core::learn::hub::flush();
     code_runs::stop();
     nyx_agent::route::local_sidecar::stop_global();

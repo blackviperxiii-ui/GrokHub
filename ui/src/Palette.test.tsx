@@ -1,8 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, QuickChip } from "./api";
+import {
+  loadFrecencyStore,
+  recordFrecencyUse,
+  SHORTCUT_FRECENCY_KEY,
+  toggleFrecencyPin,
+} from "./features/home-center/frecency";
 import {
   hasPage,
   NO_SOURCES,
@@ -471,6 +477,10 @@ describe("shellKeys", () => {
 });
 
 describe("Palette", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
   it("a chat title query lists that chat, and Enter opens it", async () => {
     const onPick = vi.fn();
     const chats = vi.fn(async (q: string): Promise<ChatHit[]> =>
@@ -714,5 +724,36 @@ describe("Palette", () => {
     });
     expect(onPick).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("ranks empty and filtered palette rows by shortcut_frecency and records picks", async () => {
+    const now = 1_750_000_000_000;
+    recordFrecencyUse("view:journal", { label: "Journal", kind: "view" }, now);
+    recordFrecencyUse("view:journal", { label: "Journal", kind: "view" }, now + 1);
+    toggleFrecencyPin("view:history", { label: "History", kind: "view" }, now);
+
+    const store = loadFrecencyStore();
+    const emptyRanked = paletteRows(PHONE, "", { ...EXTRAS, frecency: store, frecencyNowMs: now + 10 });
+    expect(emptyRanked[0]?.label).toBe("History");
+    expect(emptyRanked[1]?.label).toBe("Journal");
+
+    // Filtered query boosts frequently used match inside the exact tier.
+    recordFrecencyUse("settings:privacy", { label: "Settings: Privacy & data", kind: "settings" }, now);
+    recordFrecencyUse("settings:privacy", { label: "Settings: Privacy & data", kind: "settings" }, now + 2);
+    const filtered = paletteRows(PHONE, "settings:", {
+      ...EXTRAS,
+      frecency: loadFrecencyStore(),
+      frecencyNowMs: now + 10,
+    });
+    expect(filtered[0]?.label).toBe("Settings: Privacy & data");
+
+    // Picking a row in the Palette records it in shortcut_frecency.
+    window.localStorage.clear();
+    const onPick = vi.fn();
+    render(<Palette caps={PHONE} onPick={onPick} onClose={vi.fn()} />);
+    await userEvent.click(screen.getByRole("option", { name: "Journal" }));
+    expect(onPick).toHaveBeenCalledWith({ kind: "view", view: "journal" });
+    const saved = JSON.parse(window.localStorage.getItem(SHORTCUT_FRECENCY_KEY) || "{}");
+    expect(saved.entries?.["view:journal"]?.count).toBe(1);
   });
 });

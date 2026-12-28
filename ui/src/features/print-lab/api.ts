@@ -244,3 +244,26 @@ export function printLabRename(
 export function printLabDelete(name: string): Promise<void> {
   return call<void>("print_lab_delete_model", { name, confirmed: true });
 }
+
+export interface TrashedModel {
+  id: string;
+  /** The library name it goes back to when that name is free. */
+  name: string;
+  format: string;
+  size?: number;
+  /** Milliseconds since the Unix epoch. */
+  deletedAt: number;
+}
+
+export function printLabTrash(): Promise<TrashedModel[]> {
+  return call<TrashedModel[]>("print_lab_trash");
+}
+
+/** Resolves to the restored model, numbered when its old name was taken. */
+export function printLabRestore(id: string): Promise<ModelFile> {
+  return call<ModelFile>("print_lab_restore_model", { id });
+}
+
+export function printLabPurge(id: string): Promise<void> {
+  return call<void>("print_lab_purge_model", { id, confirmed: true });
+}

@@ -365,6 +365,11 @@ pub fn is_web_lookup(name: &str) -> bool {
     name == WEB_SEARCH || name == WEB_FETCH
 }
 
+/// Whether a tool call can safely run again after a restart.
+pub fn background_step_is_readonly(name: &str) -> bool {
+    is_readonly(name) || crate::self_manage::is_read(name) || is_web_lookup(name)
+}
+
 /// The terminal command tool.
 pub fn is_shell(name: &str) -> bool {
     SHELL.contains(&name)
