@@ -9,7 +9,7 @@
 
 ## Key files
 - `crates/nyx-core/src/print3d/paint.rs`: one triangle's code. `Paint::decode`, `encode`, `map`, and `HighForm`.
-- `crates/nyx-core/src/print3d/painted.rs`: a whole package. `Painted::read`, `apply`, `colour`, `default_filament`.
+- `crates/nyx-core/src/print3d/painted.rs`: a whole package. `Painted::read`, `read_summary`, `apply`, `colour`, `default_filament`, `extract_plate_gcode`.
 - `crates/nyx-core/data/test_painted_3mf/`: parts painted in Bambu Studio, with their source and license.
 
 ## Change recipe

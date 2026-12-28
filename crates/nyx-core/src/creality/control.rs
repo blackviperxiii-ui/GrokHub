@@ -10,6 +10,7 @@
 //! Nothing is retried. A command whose answer never came is
 //! [`ControlError::Unknown`]: it may have run.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -826,9 +827,12 @@ pub fn start(
                     })
                 })
                 .collect();
+            let expected_refs: Vec<(u8, SlotRef)> =
+                slots.iter().map(|(tool, slot)| (*tool, slot.at)).collect();
             start_stock(
                 &target,
                 Some(json!({"colorMatch": {"path": path, "list": list}})),
+                Some((&fingerprint, &expected_refs)),
                 json!({"multiColorPrint": {"gcode": path, "enableSelfTest": self_test.wire()}}),
                 pace,
                 stop,
@@ -836,6 +840,7 @@ pub fn start(
         }
         Plan::Spool { path, self_test } => start_stock(
             &target,
+            None,
             None,
             json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
             pace,
@@ -871,9 +876,43 @@ fn tool_id(tool: u8) -> String {
     format!("T{}{}", tool / 4 + 1, char::from(b'A' + tool % 4))
 }
 
+/// Check that Moonraker `box.map` reflects every requested `(tool, SlotRef)`
+/// from `:9999` `colorMatch`. Accepts either `T1A` or `A1` style slot values
+/// and `T1A`, `T0`, or `0` style tool keys (case-insensitive).
+pub(crate) fn verify_box_map(
+    expected: &[(u8, SlotRef)],
+    actual: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let find = |tool: u8| -> Option<&str> {
+        let candidates = [tool_id(tool), format!("T{tool}"), tool.to_string()];
+        actual.iter().find_map(|(k, v)| {
+            candidates
+                .iter()
+                .any(|c| k.eq_ignore_ascii_case(c))
+                .then_some(v.as_str())
+        })
+    };
+    for (tool, slot_ref) in expected {
+        let want_t = slot_ref.t_code();
+        let want_label = slot_ref.label();
+        let found = find(*tool);
+        let ok = found.is_some_and(|val| {
+            val.eq_ignore_ascii_case(&want_t) || val.eq_ignore_ascii_case(&want_label)
+        });
+        if !ok {
+            return Err(format!(
+                "Moonraker box.map did not match filament {} to {want_label} (got {found:?})",
+                u16::from(*tool) + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn start_stock(
     target: &Target,
     color_match: Option<Value>,
+    verify_map: Option<(&Fingerprint, &[(u8, SlotRef)])>,
     go: Value,
     pace: Pace,
     stop: &dyn Fn() -> bool,
@@ -892,6 +931,15 @@ fn start_stock(
             return Err(ControlError::refused(format!(
                 "the printer turned the spool match down with a {fault}"
             )));
+        }
+        if let Some((fp, expected)) = verify_map {
+            if fp.bucket == Bucket::Moonraker {
+                if let Some(actual) =
+                    moonraker::box_map(*ip, ports.moonraker, target.key.as_deref())
+                {
+                    verify_box_map(expected, &actual).map_err(ControlError::refused)?;
+                }
+            }
         }
     }
     // Someone may have started a print at the printer meanwhile.
