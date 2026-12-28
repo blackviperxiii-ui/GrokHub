@@ -3400,6 +3400,8 @@ export interface LocalManual {
   nCpuMoe?: number | null;
   /** "auto", "q8" or "q4". */
   kv: string;
+  /** "auto", "distribute" or "isolate". */
+  numa?: string;
   idleMinutes: number;
   neverUnload: boolean;
   allowApps: string[];
@@ -3525,6 +3527,8 @@ export interface LocalAiView {
   /** What hardware detection couldn't see. */
   limits: string[];
   maxThreads: number;
+  /** NUMA nodes with CPUs; the NUMA setting shows above 1. */
+  numaNodes?: number;
   engine: LocalEngineInfo;
   draftOffer: LocalDraftOffer | null;
   /** Offers for every catalog model still missing its draft pair. */

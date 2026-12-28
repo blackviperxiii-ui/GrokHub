@@ -201,7 +201,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             cpu_threads: 6,
             threads_batch: None,
             flash_attn: true,
-            mlock: true,
+            load: LoadMode::Auto,
             ple: None,
             rocm_table: false,
             device: None,
@@ -215,7 +215,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --batch-size 512 --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --batch-size 512 --parallel 1 --no-kv-unified --cache-prompt"
     );
 }
 
@@ -294,8 +294,8 @@ fn cpu_only_runs_no_gpu_layers_and_keeps_context_short() {
         None,
     );
     assert_eq!(
-        (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.mlock),
-        (0, 8_192, KvType::Q8, 4, true, false)
+        (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.load),
+        (0, 8_192, KvType::Q8, 4, true, LoadMode::Auto)
     );
     // A q8_0 V cache needs flash attention on, or llama-server won't load.
     assert!(a.to_args().windows(2).any(|w| w == ["--flash-attn", "on"]));
@@ -421,6 +421,7 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
             kv: None,
             threads_batch: None,
             n_cpu_moe: None,
+            numa: None,
         },
         None,
     );
@@ -913,7 +914,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -952,6 +953,106 @@ fn a_whole_gpu_launch_that_only_changes_threads_is_the_same_launch() {
         ..partial.clone()
     };
     assert!(!same_launch(&partial, &partial_fewer));
+}
+
+#[test]
+fn a_launch_that_only_changes_how_the_file_is_read_is_the_same_launch() {
+    let locked = LaunchArgs {
+        load: LoadMode::Locked,
+        ..whole_gpu_12b()
+    };
+    assert!(same_launch(&whole_gpu_12b(), &locked));
+    let mut spread = whole_gpu_12b();
+    spread.run.numa = Some(Numa::Distribute);
+    assert!(!same_launch(&whole_gpu_12b(), &spread));
+}
+
+/// The load flags `a` starts the engine with.
+fn load_flags(a: &LaunchArgs) -> String {
+    let args = a.to_args();
+    let at = args.iter().position(|x| x == "--load-mode");
+    at.map_or(String::new(), |i| args[i..i + 2].join(" "))
+}
+
+#[test]
+fn load_flags_follow_the_os_the_backend_and_the_room_in_ram() {
+    let cpu = || CpuInfo::new(16, 8, 0, CpuSimd::Avx2);
+    let card = |vendor| vec![gpu(vendor, "GPU", 16_384, Some(15_500))];
+    let flags = |os, gpus, backend, meta: &GgufMeta, (ram, free)| {
+        let p = LocalProfile {
+            os,
+            ..machine(gpus, ram, Some(free), cpu())
+        };
+        let state = GovState::Normal;
+        load_flags(&autoconfig(&p, meta, backend, state, &Overrides::default(), None))
+    };
+    let (small, big) = (dense_4b(), moe_26b());
+    let desk = (65_536, 50_000);
+    let nv = || card(GpuVendor::Nvidia);
+    let amd = || card(GpuVendor::Amd);
+    let arc = || card(GpuVendor::Intel);
+    // Wholly on the GPU.
+    assert_eq!(flags("windows", nv(), Backend::Cuda, &small, desk), "--load-mode none");
+    assert_eq!(flags("windows", arc(), Backend::Vulkan, &small, desk), "--load-mode none");
+    assert_eq!(flags("linux", nv(), Backend::Cuda, &small, desk), "");
+    assert_eq!(flags("linux", arc(), Backend::Sycl, &small, desk), "");
+    assert_eq!(flags("linux", amd(), Backend::Vulkan, &small, desk), "");
+    assert_eq!(flags("linux", amd(), Backend::Rocm, &small, desk), "--load-mode none");
+    // Experts in RAM, with room to lock them and without.
+    for os in ["windows", "linux"] {
+        let locked = "--load-mode mmap+mlock";
+        assert_eq!(flags(os, nv(), Backend::Cuda, &big, desk), locked, "{os}");
+        assert_eq!(flags(os, nv(), Backend::Cuda, &big, (16_384, 12_000)), "", "{os}");
+        // The CPU alone, down to a laptop the model doesn't fit.
+        assert_eq!(flags(os, vec![], Backend::Cpu, &small, desk), locked, "{os}");
+        assert_eq!(flags(os, vec![], Backend::Cpu, &small, (8_192, 6_000)), "", "{os}");
+        let paged = flags(os, vec![], Backend::Cpu, &small, (8_192, 2_000));
+        assert_eq!(paged, "--load-mode mmap", "{os}");
+    }
+    // Apple Silicon runs from the mapped file in the memory it shares.
+    let mac = |ram: u64| {
+        vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple GPU", ram * 7 / 10, None)
+        }]
+    };
+    assert_eq!(flags("macos", mac(65_536), Backend::Metal, &small, desk), "--load-mode mmap+mlock");
+    assert_eq!(flags("macos", mac(16_384), Backend::Metal, &small, (16_384, 9_000)), "");
+}
+
+#[test]
+fn a_launch_cut_back_after_planning_maps_its_weights_again() {
+    let unmapped = LaunchArgs {
+        load: LoadMode::NoMmap,
+        ..whole_gpu_12b()
+    };
+    assert_eq!(load_flags(&unmapped), "--load-mode none");
+    let split = LaunchArgs {
+        ngl: 30,
+        placement: Placement::Split,
+        ..unmapped.clone()
+    };
+    assert_eq!(load_flags(&split), "");
+    assert_eq!(load_flags(&on_cpu(&unmapped)), "");
+    let locked = LaunchArgs {
+        load: LoadMode::Locked,
+        ..split
+    };
+    assert_eq!(load_flags(&locked), "--load-mode mmap+mlock");
+    assert_eq!(load_flags(&on_cpu(&locked)), "");
+    let Retry::Again(next) = after_oom(&locked, 1, &OomReport::default()) else {
+        panic!("a first out-of-memory failure tries again");
+    };
+    assert_eq!(load_flags(&next), "");
+}
+
+#[test]
+fn numa_reaches_the_engine_and_survives_a_move_to_the_cpu() {
+    let mut a = whole_gpu_12b();
+    a.run.numa = Some(Numa::Isolate);
+    let has = |l: &LaunchArgs| l.to_args().windows(2).any(|w| w == ["--numa", "isolate"]);
+    assert!(has(&a));
+    assert!(has(&on_cpu(&a)));
 }
 
 #[test]
@@ -2037,7 +2138,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
 #[test]
 fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
     let mut a = whole_gpu_12b();
-    a.mlock = true;
+    a.load = LoadMode::Locked;
     let ple = nyx_core::test_support::shell::tmp_path("big-ple", "big-ple.gguf");
     a.ple = Some(ple.clone());
     let flags = a.to_args();
@@ -2446,8 +2547,9 @@ fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
         &Overrides::default(),
         None,
     );
-    assert!(
-        !args.mlock,
+    assert_ne!(
+        args.load,
+        LoadMode::Locked,
         "24 GB free RAM < 2 * 20 GB split GGUF must never enable mlock"
     );
     let key_a = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);

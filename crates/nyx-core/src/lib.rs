@@ -170,6 +170,7 @@ pub mod local_refusal;
 pub mod local_setup;
 pub mod local_skills;
 pub mod local_starter;
+pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;

@@ -737,7 +737,7 @@ fn gpu_launch() -> LaunchArgs {
         cpu_threads: 4,
         threads_batch: None,
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -1367,7 +1367,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         cpu_threads: 2,
         threads_batch: None,
         flash_attn: false,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -1440,7 +1440,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         cpu_threads: 8,
         threads_batch: None,
         flash_attn: true,
-        mlock: true,
+        load: super::super::local_load::LoadMode::Locked,
         ple: Some(std::path::PathBuf::from("/m-ple.gguf")),
         rocm_table: true,
         device: None,
@@ -2030,6 +2030,53 @@ fn the_reload_beside_a_game_loads_its_pick_on_the_cpu_only_when_nothing_runs() {
     assert!(matches!(co_run_plan(true), Plan::Keep));
     *CO_RUN_PICK.lock().unwrap() = None;
     assert!(matches!(co_run_plan(false), Plan::Keep));
+}
+
+/// The engine is started with load flags its own `--help` lists, never with
+/// the other spelling, which would stop it before it loads.
+#[cfg(unix)]
+#[test]
+fn the_engine_starts_with_the_load_flags_its_help_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, help, want, never) in [
+        (
+            "new",
+            "-lm,   --load-mode MODE   loading mode\n          - dio: DirectIO",
+            "--load-mode mmap+mlock",
+            "--mlock",
+        ),
+        ("old", "--mlock   keep it in RAM", "--mlock", "--load-mode"),
+        ("neither", "--threads N   threads", "--threads 2", "mlock"),
+    ] {
+        let dir = crate::harness::test_dir(&format!("sidecar-load-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, model) = (dir.join("llama-server"), dir.join("m.gguf"));
+        let seen = dir.join("args.txt");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --help ]; then cat <<'EOF'\n{help}\nEOF\nexit 0; fi\necho \"$@\" > {}\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&model, tiny_gguf_bytes()).unwrap();
+        let mut launch = crate::route::local_pair_fit::orch_launch(
+            &nyx_core::gguf::read_meta(&model).unwrap(),
+            4_096,
+            autoconfig::KvType::Q8,
+            Some(1),
+        );
+        launch.threads = 2;
+        launch.load = super::super::local_load::LoadMode::Locked;
+        assert!(spawn_and_wait_for_test(&bin, &model, Some(&launch), false));
+        let args = std::fs::read_to_string(&seen).unwrap();
+        assert!(args.contains(want), "{name}: {args}");
+        assert!(!args.contains(never), "{name}: {args}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(unix)]

@@ -1282,6 +1282,19 @@ export function LocalAi({
                 <option value="q4">Q4</option>
               </select>
             </label>
+            {(view.numaNodes ?? 1) > 1 && (
+              <label>
+                {`NUMA (${view.numaNodes} memory nodes)`}
+                <select
+                  value={manual.numa ?? "auto"}
+                  onChange={(e) => setManual({ numa: e.target.value })}
+                >
+                  <option value="auto">Engine default</option>
+                  <option value="distribute">Spread over every node</option>
+                  <option value="isolate">Stay on one node</option>
+                </select>
+              </label>
+            )}
             <label>
               Unload after idle (minutes)
               <input

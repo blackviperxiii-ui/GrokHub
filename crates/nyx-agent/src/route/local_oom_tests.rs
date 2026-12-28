@@ -21,7 +21,7 @@ fn moe() -> LaunchArgs {
         threads_batch: None,
         batch: None,
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
