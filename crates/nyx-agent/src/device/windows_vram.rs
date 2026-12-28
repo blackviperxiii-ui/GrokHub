@@ -54,6 +54,12 @@ pub(crate) fn limit_profile(p: LocalProfile) -> LocalProfile {
     constrain(p, &windows::read())
 }
 
+/// `(used, total)` MiB of each adapter's dedicated memory, across all processes.
+#[cfg(windows)]
+pub(crate) fn usage() -> Vec<(u64, u64)> {
+    windows::usage()
+}
+
 #[cfg(windows)]
 mod windows {
     use super::{room_mb, AdapterRoom, GpuVendor, MIB};
@@ -140,6 +146,37 @@ mod windows {
                 let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, len));
                 if let Ok(value) = u64::try_from(item.RawValue.FirstValue) {
                     rows.insert(name.to_ascii_lowercase(), value);
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn usage() -> Vec<(u64, u64)> {
+        let usage = dedicated_usage();
+        let mut rows = Vec::new();
+        // SAFETY: COM interfaces are managed by windows-rs.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return rows;
+            };
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                let total = desc.DedicatedVideoMemory as u64;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || total < 2048 * MIB {
+                    continue;
+                }
+                let luid = format!(
+                    "luid_0x{:08x}_0x{:08x}_phys_0",
+                    desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
+                );
+                if let Some(used) = usage.get(&luid) {
+                    rows.push((used / MIB, total / MIB));
                 }
             }
         }
