@@ -94,7 +94,9 @@ pub fn run(
             &ctx.config_dir.join(nyx_core::know_me::FILE_NAME),
         )
         .report()),
-        other if crate::temporal_memory::is_tool(other) => crate::temporal_memory::run(ctx, other, args),
+        other if crate::temporal_memory::is_tool(other) => {
+            crate::temporal_memory::run(ctx, other, args)
+        }
         other => Err(format!("unknown self-manage tool `{other}`")),
     };
     match out {

@@ -3398,6 +3398,8 @@ export interface LocalManual {
   ctx: number | null;
   threads: number | null;
   nCpuMoe?: number | null;
+  /** Off keeps a model on the biggest graphics card. Missing means on. */
+  splitGpus?: boolean;
   /** "auto", "q8" or "q4". */
   kv: string;
   /** "auto", "distribute" or "isolate". */
@@ -3526,6 +3528,8 @@ export interface LocalAiView {
   };
   /** What hardware detection couldn't see. */
   limits: string[];
+  /** Two or more graphics cards can share a model. */
+  canSplitGpus?: boolean;
   maxThreads: number;
   /** NUMA nodes with CPUs; the NUMA setting shows above 1. */
   numaNodes?: number;

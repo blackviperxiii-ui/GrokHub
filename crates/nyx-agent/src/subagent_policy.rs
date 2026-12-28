@@ -519,7 +519,11 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
     // A local lead keeps light work inline, but may escalate a Long (heavy)
     // subtask online when the chat is not local-only (`ask.local`).
     if crate::route::local::is_local(ask.lead_model)
-        && !lead_delegates(ask.lead_model, ask.local, facts.size == Some(TaskSize::Long))
+        && !lead_delegates(
+            ask.lead_model,
+            ask.local,
+            facts.size == Some(TaskSize::Long),
+        )
     {
         return refuse(
             "lead-on-device",
@@ -574,7 +578,11 @@ pub fn decide(ask: &Ask<'_>, facts: &Facts) -> Verdict {
              the writing helper to finish, or use an explore helper to read.",
         );
     }
-    match if ask.explore { Clash::None } else { facts.clash } {
+    match if ask.explore {
+        Clash::None
+    } else {
+        facts.clash
+    } {
         Clash::Overlap => {
             return refuse(
                 "deleg:overlap",
@@ -634,13 +642,21 @@ fn norm_path(path: &str) -> String {
         path = rest;
     }
     let path = path.trim_end_matches('/');
-    if path == "." { String::new() } else { path.to_string() }
+    if path == "." {
+        String::new()
+    } else {
+        path.to_string()
+    }
 }
 
 /// Two paths overlap when they are the same or one is a folder holding the other.
 fn overlaps(a: &str, b: &str) -> bool {
     let within = |inner: &str, outer: &str| {
-        outer.is_empty() || inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+        outer.is_empty()
+            || inner == outer
+            || inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
     };
     within(a, b) || within(b, a)
 }
@@ -1229,7 +1245,8 @@ mod tests {
             session,
             ..ask(false)
         };
-        let small = "This is a quick ask. Answer it yourself in this turn instead of starting a helper.";
+        let small =
+            "This is a quick ask. Answer it yourself in this turn instead of starting a helper.";
         assert_eq!(admit(&general).err().as_deref(), Some(small));
         set_lead_session(session, true);
         drop(admit(&general).expect("a lead turn delegates"));
@@ -1536,21 +1553,15 @@ mod tests {
         #[test]
         fn a_setting_that_cant_run_now_is_skipped() {
             let dir = cfg("unrunnable");
-            nyx_core::app_json::patch(
-                &dir,
-                &[(WORKER_MODEL_KEY, serde_json::json!(CASCADE))],
-            )
-            .unwrap();
+            nyx_core::app_json::patch(&dir, &[(WORKER_MODEL_KEY, serde_json::json!(CASCADE))])
+                .unwrap();
             let r = reg(vec![local(CASCADE, Some(88), Some(true))]);
             let mut paused = ask(false, false);
             paused.device_ready = false;
             let p = worker_model(&dir, &paused, &r, &BTreeMap::new());
             assert_eq!((p.model.as_str(), p.rule), ("grok-4.7", "worker:parent"));
             let p = worker_model(&dir, &ask(false, false), &r, &BTreeMap::new());
-            assert_eq!(
-                (p.model.as_str(), p.rule),
-                (CASCADE, "worker:setting")
-            );
+            assert_eq!((p.model.as_str(), p.rule), (CASCADE, "worker:setting"));
             // A catalog model that isn't downloaded has no live row, so it's skipped.
             nyx_core::app_json::patch(
                 &dir,
@@ -1778,18 +1789,26 @@ mod tests {
         let main = paths(&["src/main.rs"]);
         let first = admit(&writer(session, "fix the parser", &lib)).expect("first writer");
         assert_eq!(
-            admit(&writer(session, "rename the parser", &lib_again)).err().as_deref(),
+            admit(&writer(session, "rename the parser", &lib_again))
+                .err()
+                .as_deref(),
             overlap
         );
         assert_eq!(
-            admit(&writer(session, "move the module", &folder)).err().as_deref(),
+            admit(&writer(session, "move the module", &folder))
+                .err()
+                .as_deref(),
             overlap
         );
         let half = Ask {
             worktree: true,
             ..writer(session, "rename in a tree", &lib)
         };
-        assert_eq!(admit(&half).err().as_deref(), overlap, "both need worktrees");
+        assert_eq!(
+            admit(&half).err().as_deref(),
+            overlap,
+            "both need worktrees"
+        );
         let apart = admit(&writer(session, "fix main", &main)).expect("other files run alongside");
         drop((first, apart));
 
@@ -1884,7 +1903,10 @@ mod tests {
             session,
             "agent-41",
             None,
-            &[said("user", "map the parser"), said("assistant", "parser-map-3318")],
+            &[
+                said("user", "map the parser"),
+                said("assistant", "parser-map-3318"),
+            ],
         );
         let resumed = Ask {
             session,
@@ -1919,14 +1941,21 @@ mod tests {
         let first = admit(&writer(session, "fix the parser", &lib)).expect("first");
         assert!(admit(&writer(session, "rename the parser", &lib)).is_err());
         crate::route::sizing::note_latest(session, 81, TaskSize::Short, 1);
-        assert!(admit(&Ask { session, ..ask(true) }).is_err());
+        assert!(admit(&Ask {
+            session,
+            ..ask(true)
+        })
+        .is_err());
         drop(first);
         let log = std::fs::read_to_string(cfg.join("subagents/spawns.jsonl")).unwrap();
         let rules: Vec<(bool, String)> = log
             .lines()
             .map(|line| {
                 let v: serde_json::Value = serde_json::from_str(line).unwrap();
-                (v["allowed"].as_bool().unwrap(), v["rule"].as_str().unwrap().to_string())
+                (
+                    v["allowed"].as_bool().unwrap(),
+                    v["rule"].as_str().unwrap().to_string(),
+                )
             })
             .collect();
         assert_eq!(

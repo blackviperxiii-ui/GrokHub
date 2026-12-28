@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 
+use nyx_core::wire::{Thought, ThoughtSource};
 use serde_json::Value;
 
 use super::*;
@@ -125,7 +126,7 @@ impl Host {
             "conv-1:21",
             &CancelToken::new(),
             &mut |ev| match ev {
-                StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+                StreamEvent::ReasoningDelta(t) => seen.push(shown(&t)),
                 StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
                 _ => {}
             },
@@ -137,6 +138,15 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A thought as the chat gets it: whose words they are, then the words.
+fn shown(thought: &Thought) -> String {
+    match thought.source {
+        None => format!("thought:{}", thought.text),
+        Some(ThoughtSource::Summary) => format!("summary:{}", thought.text),
+        Some(ThoughtSource::Redacted) => format!("hidden:{}", thought.text),
     }
 }
 
@@ -199,7 +209,7 @@ fn claude_done() -> String {
 
 fn claude_tool_step() -> String {
     sse(&[
-        json!({"type":"message_start","message":{"usage":{"input_tokens":9,"output_tokens":1}}}),
+        json!({"type":"message_start","message":{"model":"claude-opus-5-6","usage":{"input_tokens":9,"output_tokens":1}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Look up "}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Oslo."}}),
@@ -237,7 +247,12 @@ fn claude_thinking_streams_and_a_tool_step_sends_every_block_back_in_place() {
     let turn = turn.unwrap();
     assert_eq!(
         seen,
-        ["thought:Look up ", "thought:Oslo.", "text:Checking."]
+        [
+            "summary:Look up ",
+            "summary:Oslo.",
+            "hidden:",
+            "text:Checking."
+        ]
     );
     assert_eq!(turn.reasoning, "Look up Oslo.");
     let first = host.wire.body(0);
@@ -271,6 +286,40 @@ fn claude_thinking_streams_and_a_tool_step_sends_every_block_back_in_place() {
         ]})
     );
     assert_eq!(messages[2]["content"][0]["tool_use_id"], "t1");
+}
+
+/// Claude 3.7 sends its own words, where later models send a summary. A reply
+/// that comes whole is told apart the same way.
+#[test]
+fn only_a_claude_that_summarizes_has_its_thinking_marked_as_a_summary() {
+    for (model, want) in [
+        ("claude-3-7-sonnet-20250219", "thought:Look."),
+        ("claude-sonnet-4-20250514", "summary:Look."),
+        ("claude-fable-5-2", "summary:Look."),
+        ("someone-elses-model", "thought:Look."),
+    ] {
+        let streamed = sse(&[
+            json!({"type":"message_start","message":{"model":model,"usage":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Look."}}),
+        ]) + &claude_done();
+        let host = Host::new(
+            &format!("think-words-{model}"),
+            CLAUDE,
+            "claude-opus-5-6",
+            &[(200, &streamed)],
+        );
+        let (seen, _) = host.step(&[ask("weather?")], Some("high"), false);
+        assert_eq!(seen, [want, "text:4C."], "{model}");
+
+        let whole = json!({"model": model, "stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "Look.", "signature": "sig-1"},
+            {"type": "redacted_thinking", "data": "sealed-2"},
+            {"type": "text", "text": "4C."},
+        ]});
+        let turn = providers::parse_anthropic_reply(&whole.to_string()).unwrap();
+        let seen: Vec<String> = turn.thoughts().iter().map(shown).collect();
+        assert_eq!(seen, [want, "hidden:"], "{model}");
+    }
 }
 
 /// The chat file keeps what the next request needs.
@@ -393,7 +442,7 @@ fn openai_summaries_stream_and_the_sealed_reasoning_goes_back_before_its_call() 
     let input = vec![ask("weather?")];
     let (seen, turn) = host.step(&input, Some("low"), true);
     let turn = turn.unwrap();
-    assert_eq!(seen, ["thought:Look ", "thought:it up.", "text:Checking."]);
+    assert_eq!(seen, ["summary:Look ", "summary:it up.", "text:Checking."]);
     assert_eq!(turn.reasoning, "Look it up.");
     assert_eq!(turn.usage.reasoning_tokens, 4);
     let body = host.wire.body(0);
@@ -472,7 +521,7 @@ fn gemini_thoughts_stream_and_its_signature_goes_back_on_the_call() {
     let input = vec![ask("weather?")];
     let (seen, turn) = host.step(&input, None, true);
     let turn = turn.unwrap();
-    assert_eq!(seen, ["thought:Look it up.", "text:Checking."]);
+    assert_eq!(seen, ["summary:Look it up.", "text:Checking."]);
     assert_eq!(turn.usage.reasoning_tokens, 7);
     assert_eq!(
         host.wire.sent(0).0,
@@ -524,16 +573,27 @@ fn turn_of(effort: &str) -> ResponsesRequest {
 /// `reasoning_content`, OpenRouter can send its details alone.
 #[test]
 fn every_openai_compatible_host_streams_its_thinking_under_any_of_its_names() {
-    for (label, delta) in [
-        ("content", json!({"reasoning_content": "Think."})),
-        ("plain", json!({"reasoning": "Think."})),
+    for (label, want, delta) in [
+        (
+            "content",
+            "thought:Think.",
+            json!({"reasoning_content": "Think."}),
+        ),
+        ("plain", "thought:Think.", json!({"reasoning": "Think."})),
         (
             "details",
+            "thought:Think.",
             json!({"reasoning_details": [{"type": "reasoning.text", "text": "Think.", "index": 0}]}),
         ),
         (
             "summary",
+            "summary:Think.",
             json!({"reasoning_details": [{"type": "reasoning.summary", "summary": "Think.", "index": 0}]}),
+        ),
+        (
+            "both",
+            "summary:Think.",
+            json!({"reasoning": "Think.", "reasoning_details": [{"type": "reasoning.summary", "summary": "Think.", "index": 0}]}),
         ),
     ] {
         let reply = sse(&[
@@ -548,7 +608,7 @@ fn every_openai_compatible_host_streams_its_thinking_under_any_of_its_names() {
             &[(200, &reply)],
         );
         let (seen, turn) = host.step(&[ask("hi")], None, false);
-        assert_eq!(seen, ["thought:Think.", "text:Hi."], "{label}");
+        assert_eq!(seen, [want, "text:Hi."], "{label}");
         assert_eq!(turn.unwrap().reasoning, "Think.", "{label}");
         assert_eq!(host.wire.body(0)["stream"], json!(true), "{label}");
     }
@@ -697,7 +757,9 @@ fn a_local_reply_that_comes_whole_still_shows_its_thinking_first() {
         &chat("think-local-whole", &["hey"]),
         &CancelToken::new(),
         &mut |ev| match ev {
-            StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => {
+                seen.push(format!("thought:{t}"))
+            }
             StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
             _ => {}
         },
@@ -759,7 +821,9 @@ fn an_on_device_chat_shows_each_piece_of_thinking_as_it_comes() {
         &chat("think-local-live", &["hey"]),
         &CancelToken::new(),
         &mut |ev| match ev {
-            StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => {
+                seen.push(format!("thought:{t}"))
+            }
             StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
             _ => {}
         },
@@ -784,7 +848,7 @@ fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
     let host = Host::new("think-openai-local", OPENAI, "gpt-5.5", &[(200, &said)]);
     let (seen, turn) = host.step(&[ask("hey")], None, false);
     assert_eq!(turn.unwrap().text, "Hi.");
-    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert_eq!(seen, ["summary:Say hi.", "text:Hi."]);
     assert_eq!(host.wire.sent(0).0, "https://api.openai.com/v1/responses");
     assert_eq!(host.wire.body(0)["reasoning"], json!({"summary": "auto"}));
     assert!(!host.wire.body(0).to_string().contains("web_search"));
@@ -801,7 +865,7 @@ fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
     );
     let (seen, turn) = host.step(&[ask("hey")], None, false);
     assert_eq!(turn.unwrap().text, "Hi.");
-    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert_eq!(seen, ["summary:Say hi.", "text:Hi."]);
     assert!(!host.wire.body(0).to_string().contains("google_search"));
 
     // The app's own search tool goes along when the provider isn't searching.

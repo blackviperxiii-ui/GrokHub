@@ -1,0 +1,1 @@
+- The thinking tree says "Summary of thinking" when a provider sent a summary instead of the model's own words, and "Some thinking was hidden" when it hid some. Reopened chats keep both marks.

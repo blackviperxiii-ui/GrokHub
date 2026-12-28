@@ -870,6 +870,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn game_tuning_needs_a_tuning_ask_not_a_game_night() {
+        let (all, _) = load(&crate::harness::test_dir("playbook-game-tuning-intent"));
+        let pick_id = |text: &str| {
+            let b = crate::brain::classify(
+                &crate::brain::BriefInput {
+                    text,
+                    ..Default::default()
+                },
+                None,
+            );
+            pick(&all, b.intent.as_str(), &b.domain, "linux", &b.mood).map(|p| p.id.clone())
+        };
+        for ask in [
+            "Plan a World of Warcraft night session for Saturday",
+            "Schedule a WoW night session with friends on Friday",
+            "Set up a game night in World of Warcraft",
+            "Set up a WoW session for tonight",
+            "Help me schedule a raid night for wow with my squad",
+            "Play Fortnite with friends this weekend",
+            "World of Warcraft",
+            "Minecraft",
+            "Find a duo tonight",
+        ] {
+            assert_ne!(pick_id(ask).as_deref(), Some("game-tuning"), "{ask}");
+        }
+        for ask in [
+            "Tune World of Warcraft for 120 FPS",
+            "tune wow to hit 120fps",
+            "Optimize Fortnite graphics settings",
+            "Cyberpunk settings for this PC",
+            "How do I get more FPS in Valorant?",
+            "Elden Ring keeps stuttering",
+        ] {
+            assert_eq!(pick_id(ask).as_deref(), Some("game-tuning"), "{ask}");
+        }
+    }
+
     fn shipped_one(id: &str) -> Playbook {
         shipped()
             .into_iter()

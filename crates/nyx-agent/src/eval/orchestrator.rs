@@ -60,7 +60,9 @@ pub fn tests_for(task: &SizedTask) -> String {
             .tests
             .strip_prefix(super::coding::TESTS_HEAD)
             .expect("a coding fixture's tests start with its module line");
-        out.push_str(&format!("\nmod check_{m} {{\n    use super::{m}::*;\n{body}}}\n"));
+        out.push_str(&format!(
+            "\nmod check_{m} {{\n    use super::{m}::*;\n{body}}}\n"
+        ));
     }
     out
 }
@@ -264,7 +266,10 @@ pub fn render_section(report: &LiveReport) -> String {
         (TaskSize::Medium, "medium"),
         (TaskSize::Long, "large"),
     ] {
-        out.push_str(&row(&format!("{name}, single"), &arm_stats(a, false, Some(size))));
+        out.push_str(&row(
+            &format!("{name}, single"),
+            &arm_stats(a, false, Some(size)),
+        ));
         out.push_str(&row(
             &format!("{name}, orchestrated"),
             &arm_stats(a, true, Some(size)),

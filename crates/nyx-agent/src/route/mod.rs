@@ -14,7 +14,6 @@ pub mod attention;
 pub mod auto_route;
 pub mod bandit;
 pub mod boundary;
-pub mod orchestration;
 pub mod budget;
 pub mod cabin;
 pub mod capabilities;
@@ -22,6 +21,7 @@ pub mod check;
 pub mod cleanup;
 pub mod coaching;
 pub mod connectivity;
+pub mod contention;
 pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
@@ -47,7 +47,9 @@ pub mod local;
 pub mod local_autoconfig;
 pub mod local_backend;
 pub mod local_bench;
+pub(crate) mod local_calls;
 pub mod local_crash;
+pub mod local_creative;
 pub mod local_diag;
 pub mod local_doctor;
 pub mod local_effort;
@@ -61,8 +63,6 @@ pub mod local_harmony;
 pub mod local_health;
 pub mod local_history;
 pub mod local_http;
-pub(crate) mod local_calls;
-pub mod local_creative;
 pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;
@@ -73,7 +73,6 @@ mod local_moe;
 pub mod local_oom;
 pub mod local_pair;
 pub mod local_pair_fit;
-pub mod local_worker;
 pub mod local_perf;
 pub mod local_pin;
 pub mod local_preset;
@@ -82,6 +81,7 @@ pub mod local_repeat;
 pub mod local_resident;
 pub mod local_sampler;
 pub mod local_scale;
+mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
@@ -91,8 +91,10 @@ pub mod local_triage;
 pub mod local_tune;
 pub mod local_vision;
 pub mod local_warm;
+pub mod local_worker;
 pub mod log;
 pub mod match_ask;
+pub mod orchestration;
 pub mod policy;
 pub mod prefs;
 pub mod providers;
@@ -1488,9 +1490,8 @@ impl Router {
         // A provider model ranks after xAI and the device unless the routing
         // table ranks it for this step.
         let xai_first = |ranked: &mut Vec<String>| {
-            ranked.sort_by_key(|m| {
-                policy::is_new_provider(reg, m) && table.row(mlane, m).is_none()
-            });
+            ranked
+                .sort_by_key(|m| policy::is_new_provider(reg, m) && table.row(mlane, m).is_none());
         };
         let allow_multi_agent = multi_agent_allowed_for_turn(input)
             || ids.iter().any(|id| multi_agent_named(input, id))
@@ -1720,13 +1721,7 @@ impl Router {
                             && price(ep)
                                 .zip(price(m))
                                 .and_then(|(old, new)| {
-                                    policy::pin_switch(
-                                        old,
-                                        new,
-                                        mlane,
-                                        input.ctx_tokens,
-                                        turns,
-                                    )
+                                    policy::pin_switch(old, new, mlane, input.ctx_tokens, turns)
                                 })
                                 .map(|s| if free.is_some() { s.free() } else { s })
                                 .is_some_and(|s| s.pays())
@@ -3227,9 +3222,9 @@ mod goal_tests;
 mod speed_bench_tests;
 
 #[cfg(test)]
-mod local_router_tests;
-#[cfg(test)]
 mod local_detect_tests;
+#[cfg(test)]
+mod local_router_tests;
 
 #[cfg(test)]
 mod facts_tests;

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nyx_core::wire::{Thought, ThoughtSource};
 use serde_json::{json, Value};
 
 use crate::harness::{guard_egress, DataClass, EgressReq, GateOutcome, XAI_MODEL_ENDPOINTS};
@@ -468,7 +469,7 @@ pub(crate) fn fresh_call_id(prefix: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
-    ReasoningDelta(String),
+    ReasoningDelta(Thought),
     /// xAI asked to slow down: the call waits this long, then tries again.
     RateWait(Duration),
     /// The text this call already streamed is withdrawn: an online refusal
@@ -510,6 +511,8 @@ impl HostedUsage {
 pub struct TurnOutput {
     pub text: String,
     pub reasoning: String,
+    /// How the provider gave `reasoning`.
+    pub reasoning_source: Option<ThoughtSource>,
     /// xAI sealed reasoning ([`InputItem::Reasoning`]), in order, tagged with the
     /// model that wrote it. It goes into the history ahead of this turn's reply.
     pub reasoning_items: Vec<InputItem>,
@@ -537,6 +540,31 @@ pub struct SearchMeta {
 }
 
 impl TurnOutput {
+    /// Adds streamed thinking to the turn's own copy of it.
+    pub(crate) fn think(&mut self, thought: &Thought) {
+        self.reasoning.push_str(&thought.text);
+        self.reasoning_source = thought.source;
+    }
+
+    /// The whole turn's thinking, for a reply that didn't stream it: its
+    /// words, then a mark when the provider hid some.
+    pub(crate) fn thoughts(&self) -> Vec<Thought> {
+        let words = Thought {
+            text: self.reasoning.clone(),
+            source: self.reasoning_source,
+        };
+        let hidden = self.reasoning_items.iter().any(|item| {
+            item.reasoning_of(ANTHROPIC_THINKING)
+                .is_some_and(|(v, _)| v["block"]["type"] == "redacted_thinking")
+        });
+        let mark = hidden.then(Thought::redacted);
+        (!words.is_blank())
+            .then_some(words)
+            .into_iter()
+            .chain(mark)
+            .collect()
+    }
+
     pub fn search_sources(&self) -> &[String] {
         self.search_meta
             .as_deref()
@@ -2308,6 +2336,7 @@ pub(crate) fn fold_events(
     let TurnOutput {
         text,
         reasoning,
+        reasoning_source,
         reasoning_items,
         calls,
         usage,
@@ -2324,7 +2353,8 @@ pub(crate) fn fold_events(
                 sink(StreamEvent::TextDelta(delta));
             }
             SseEvent::ReasoningDelta(delta) => {
-                reasoning.push_str(&delta);
+                reasoning.push_str(&delta.text);
+                *reasoning_source = delta.source;
                 sink(StreamEvent::ReasoningDelta(delta));
             }
             SseEvent::FunctionCall(call) => calls.push(call),

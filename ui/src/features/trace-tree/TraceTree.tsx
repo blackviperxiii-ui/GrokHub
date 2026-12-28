@@ -184,18 +184,20 @@ export type TraceTreeProps = {
   /** Its turn still runs, so a call with no result is running, not stopped. */
   active: boolean;
   onFold: (fold: Fold) => void;
+  /** Whether a folded live tree shows its newest line under it. */
+  preview?: boolean;
 };
 
 /** One turn's thinking and tool steps, in the order they came. Folded it is
  * one line, with a timer and a preview while it streams. */
 export const TraceTree = memo(
-  function TraceTree({ items, fold, live, active, onFold }: TraceTreeProps) {
+  function TraceTree({ items, fold, live, active, onFold, preview: showsPreview = true }: TraceTreeProps) {
     const nodes = traceNodes(items);
     const label = live ? LIVE_LABEL : traceLabel(items);
     if (label === null) return null;
     const open = fold === "expanded" && nodes.length > 0;
     const failed = !live && nodes.some((node) => node.kind === "tool" && toolState(node.tool.status) === "failed");
-    const preview = live && !open ? tracePreview(items) : "";
+    const preview = showsPreview && live && !open ? tracePreview(items) : "";
     const since = items[0]?.startedAt;
     return (
       <div className={open ? "thought trace" : "thought trace minimized"} data-role="trace">
@@ -229,6 +231,7 @@ export const TraceTree = memo(
     prev.fold === next.fold &&
     prev.live === next.live &&
     prev.active === next.active &&
+    prev.preview === next.preview &&
     prev.onFold === next.onFold &&
     prev.items.length === next.items.length &&
     prev.items.every((item, i) => item === next.items[i]),

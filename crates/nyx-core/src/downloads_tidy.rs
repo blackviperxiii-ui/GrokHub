@@ -704,7 +704,9 @@ mod tests {
         let offer = move_offer(&one);
         assert_eq!(offer.label, "Move this 1 file to the Recycle Bin");
         assert!(
-            offer.prompt.starts_with("Move this 1 file to the Recycle Bin:\n"),
+            offer
+                .prompt
+                .starts_with("Move this 1 file to the Recycle Bin:\n"),
             "{}",
             offer.prompt
         );
@@ -729,7 +731,10 @@ mod tests {
         assert_eq!(many.label, "Move these 2 files to the Recycle Bin");
         assert_eq!(
             many.steps,
-            vec!["OldAppSetup.exe".to_string(), "ToolInstaller.msi".to_string()]
+            vec![
+                "OldAppSetup.exe".to_string(),
+                "ToolInstaller.msi".to_string()
+            ]
         );
     }
 

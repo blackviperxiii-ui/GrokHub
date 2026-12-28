@@ -1158,6 +1158,14 @@ fn decide_inspect_inner(
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
+    // A busy machine sends online turns to the cloud; routes that only the
+    // device can serve stay.
+    let contended = auto_on
+        && super::contention::is_contended()
+        && !local_gate.offline_switch
+        && !local_gate.offline
+        && !super::connectivity::state().prefer_local();
+    let off_device = gaming_guard || contended;
     if gaming_guard {
         super::local_prewarm::cancel();
     }
@@ -1201,7 +1209,7 @@ fn decide_inspect_inner(
             code_holds_local,
             super::local_sidecar::loaded().map(|l| l.stand_in),
         ))
-        && !gaming_guard
+        && !off_device
         && super::local::warm_runtime().is_some();
     let base_table = table_snapshot(config_dir);
     let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
@@ -1286,6 +1294,7 @@ fn decide_inspect_inner(
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
         .filter(|m| !code_local_only || super::local::is_local(m))
+        .filter(|m| !contended || !super::local::is_local_model(&reg, m))
         .filter(|m| match &voice_reply {
             None => true,
             Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
@@ -1337,10 +1346,7 @@ fn decide_inspect_inner(
         background: !facing || spend::background_origin(origin),
         providers,
         chatgpt_plan: call.providers
-            && crate::chatgpt_plan::usable(
-                config_dir,
-                super::providers::call_data(call.sensitive),
-            ),
+            && crate::chatgpt_plan::usable(config_dir, super::providers::call_data(call.sensitive)),
     };
     let prior_escalated = same_turn_prior_escalated;
     // Failover PR 5: size the turn before it runs (a long task goes to Grok,
@@ -1423,7 +1429,7 @@ fn decide_inspect_inner(
         ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
-            && !gaming_guard
+            && !off_device
             && super::local::warm_runtime().is_some()
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
@@ -1508,6 +1514,13 @@ fn decide_inspect_inner(
         let auto_tag = super::auto_route::live_rule_tag(&input, &route, size_est.size, steps);
         if !route.rule_ids.iter().any(|r| r == auto_tag) {
             route.rule_ids.push(auto_tag.into());
+        }
+        if contended
+            && !route.no_route
+            && !super::local::is_local_model(&reg, &route.model)
+            && route.provider != super::local::PROVIDER_LOCAL
+        {
+            route.rule_ids.push(super::contention::RULE.into());
         }
     }
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
@@ -2280,51 +2293,29 @@ pub fn route_log(
     // Switch cost + local runtime: load ms and reply timings stashed by the
     // sidecar / llama-server path; placement from the running launch.
     let load_ms = super::log::take_load_ms();
-    let tokens = rec
-        .outcome
-        .as_ref()
-        .map(|o| o.tokens)
-        .unwrap_or_default();
-    let reason = super::log::switch_reason(
-        rec.prefix_break.as_ref(),
-        &rec.handoffs,
-        &rec.rule_ids,
-    );
-    rec.switch = super::log::switch_cost(
-        rec.prev.as_ref(),
-        &rec.used,
-        &tokens,
-        load_ms,
-        &reason,
-    );
+    let tokens = rec.outcome.as_ref().map(|o| o.tokens).unwrap_or_default();
+    let reason = super::log::switch_reason(rec.prefix_break.as_ref(), &rec.handoffs, &rec.rule_ids);
+    rec.switch = super::log::switch_cost(rec.prev.as_ref(), &rec.used, &tokens, load_ms, &reason);
     if decision.on_device() || super::local::is_local(&rec.used.model) {
-        let (ctx, ngl, n_cpu_moe, kv, backend) =
-            super::local_sidecar::loaded()
-                .and_then(|l| l.launch)
-                .map(|a| {
-                    let kv = match a.kv {
-                        super::local_autoconfig::KvType::Q8 => "q8_0",
-                        super::local_autoconfig::KvType::Q8kQ4v => "q8k_q4v",
-                        super::local_autoconfig::KvType::Q4 => "q4_0",
-                    };
-                    (
-                        Some(a.ctx),
-                        Some(a.ngl),
-                        a.n_cpu_moe,
-                        kv.to_string(),
-                        a.backend.label().to_string(),
-                    )
-                })
-                .unwrap_or_default();
+        let (ctx, ngl, n_cpu_moe, kv, backend) = super::local_sidecar::loaded()
+            .and_then(|l| l.launch)
+            .map(|a| {
+                let kv = match a.kv {
+                    super::local_autoconfig::KvType::Q8 => "q8_0",
+                    super::local_autoconfig::KvType::Q8kQ4v => "q8k_q4v",
+                    super::local_autoconfig::KvType::Q4 => "q4_0",
+                };
+                (
+                    Some(a.ctx),
+                    Some(a.ngl),
+                    a.n_cpu_moe,
+                    kv.to_string(),
+                    a.backend.label().to_string(),
+                )
+            })
+            .unwrap_or_default();
         let timings = super::log::take_reply_timings().unwrap_or(serde_json::Value::Null);
-        rec.local = super::log::local_from_timings(
-            &timings,
-            ctx,
-            ngl,
-            n_cpu_moe,
-            &kv,
-            &backend,
-        );
+        rec.local = super::log::local_from_timings(&timings, ctx, ngl, n_cpu_moe, &kv, &backend);
     } else {
         // Drop any leftover timings from a prior local call on this thread.
         let _ = super::log::take_reply_timings();
@@ -2930,7 +2921,9 @@ pub(crate) fn stream_routed_for_turn(
     let mut active_effort = effort;
     if let Some((model, fixed_effort)) = &fixed_eval {
         if active_on_device || active_on_provider || call.adult {
-            return Err(ClientError::Protocol("fixed Grok eval control has no eligible Grok route".into()));
+            return Err(ClientError::Protocol(
+                "fixed Grok eval control has no eligible Grok route".into(),
+            ));
         }
         active_model.clone_from(model);
         active_effort.clone_from(fixed_effort);
@@ -3074,7 +3067,7 @@ pub(crate) fn stream_routed_for_turn(
     let switch_line = |sink: &mut dyn FnMut(StreamEvent), err: &ClientError| {
         if !class.trim().starts_with("background:") && !super::intent::casual_turn(&text) {
             sink(StreamEvent::ReasoningDelta(
-                super::handoff::chat_line(super::handoff::stop_rule(err)).to_string(),
+                super::handoff::chat_line(super::handoff::stop_rule(err)).into(),
             ));
         }
     };
@@ -3122,9 +3115,12 @@ pub(crate) fn stream_routed_for_turn(
             // The one quiet line a refused task shows: which local model
             // answers it. It stands in for the loading note.
             if refusal_note_due {
-                sink(StreamEvent::ReasoningDelta(super::refusal_retry::note(
-                    super::refusal_retry::local_model_name(&dir).as_deref(),
-                )));
+                sink(StreamEvent::ReasoningDelta(
+                    super::refusal_retry::note(
+                        super::refusal_retry::local_model_name(&dir).as_deref(),
+                    )
+                    .into(),
+                ));
             }
             let mut fleet_streamed = false;
             let mut thought_streamed = false;
@@ -3135,7 +3131,7 @@ pub(crate) fn stream_routed_for_turn(
                     None => {
                         if !class.trim().starts_with("background:") && !refusal_note_due {
                             sink(StreamEvent::ReasoningDelta(
-                                super::local_live::loading_note(Some(reason)),
+                                super::local_live::loading_note(Some(reason)).into(),
                             ));
                         }
                     }
@@ -3270,7 +3266,7 @@ pub(crate) fn stream_routed_for_turn(
             }
             if let Ok(turn) = &step_out {
                 if !thought_streamed && !turn.reasoning.is_empty() {
-                    sink(StreamEvent::ReasoningDelta(turn.reasoning.clone()));
+                    sink(StreamEvent::ReasoningDelta(turn.reasoning.clone().into()));
                 }
                 if !fleet_streamed && !turn.text.is_empty() {
                     super::adult::guard(
@@ -3452,8 +3448,7 @@ pub(crate) fn stream_routed_for_turn(
                     }
                 }
                 let shown_empty = reply.shown().trim().is_empty();
-                let active_alt =
-                    active_on_provider || crate::chatgpt_plan::is_model(&active_model);
+                let active_alt = active_on_provider || crate::chatgpt_plan::is_model(&active_model);
                 let retryable = attempt < 4
                     && allow_cross_provider_failover
                     && (!streamed || ((policy_refused(&err) || no_endpoint(&err)) && shown_empty))
@@ -3464,8 +3459,7 @@ pub(crate) fn stream_routed_for_turn(
                         xai_cant_answer(&err)
                     };
                 let retry_now = nyx_core::now_ms();
-                if (active_alt && provider_fallible(&err))
-                    || (!active_alt && xai_cant_answer(&err))
+                if (active_alt && provider_fallible(&err)) || (!active_alt && xai_cant_answer(&err))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
                     if !active_alt {
@@ -3702,7 +3696,10 @@ pub(crate) fn stream_routed_for_turn(
     done.batched = client.batches() && !active_on_device && !active_on_provider;
     active_decision.comparison = comparison;
     if let Some(t) = hybrid_elapsed {
-        active_decision.timing.insert("hybrid:local_worker".into(), t.as_micros().min(u32::MAX.into()) as u32);
+        active_decision.timing.insert(
+            "hybrid:local_worker".into(),
+            t.as_micros().min(u32::MAX.into()) as u32,
+        );
     }
     if let Some(rule) = hybrid_rule {
         active_decision.route.rule_ids.push(rule.into());

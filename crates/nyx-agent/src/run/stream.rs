@@ -199,7 +199,7 @@ fn emit_think_tag_out(
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     if !out.thought.is_empty() {
-        on_event(LoopEvent::Thought(out.thought));
+        on_event(LoopEvent::Thought(out.thought.into()));
     }
     if out.body.is_empty() {
         return;
@@ -318,7 +318,7 @@ pub(super) fn stream_and_decode_step(
                     attempt: retry_attempt,
                     state: RetryPhase::Retrying,
                 });
-                on_event(LoopEvent::Thought(rate_wait_note(wait)));
+                on_event(LoopEvent::Thought(rate_wait_note(wait).into()));
             }
             // An online refusal is answered again on this computer's model:
             // what it streamed leaves the chat, and the step keeps only the
@@ -511,7 +511,7 @@ pub(super) fn stream_and_decode_step(
                 if matches!(err, ClientError::RateLimited { .. }) {
                     note_rate_retry(input, state, &mut *on_event);
                 }
-                on_event(LoopEvent::Thought(resume_thought(state.resumes)));
+                on_event(LoopEvent::Thought(resume_thought(state.resumes).into()));
                 if !resume_wait(state.resumes, &err, input.cancel) {
                     clear_rate_retry(input, state, &mut *on_event);
                     return StepOutcome::Stop(StopReason::Cancelled);

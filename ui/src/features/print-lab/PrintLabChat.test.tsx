@@ -19,7 +19,7 @@ vi.mock("../../api", () => ({
 
 const SAVED = "shell-printlab-saved";
 
-const PREFLIGHT: ChatEvent = {
+const PREFLIGHT: Extract<ChatEvent, { kind: "elicit" }> = {
   kind: "elicit",
   id: "ask-1",
   server: "3D printer",
@@ -181,6 +181,7 @@ describe("PrintLabChat", () => {
     await user.type(box(), "Print it{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     await act(async () => emit({ conversationId: SAVED, event: { kind: "thought", text: "Use sk-abcdefghijklmnopqrstuv" } }));
+    await user.click(screen.getByRole("button", { name: "Thinking…" }));
     expect(screen.getByText("Use sk-abcdefghijklmnopqrstuv")).toBeVisible();
     await act(async () => store.answer({ ...PREFLIGHT, secret: true, answer: null }, "accept", "sk-abcdefghijklmnopqrstuv"));
     expect(screen.getByText("Use [redacted]")).toBeVisible();
@@ -347,5 +348,32 @@ describe("PrintLabChat", () => {
     await user.click(screen.getByRole("button", { name: "How's the print?" }));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Open in Chat" })).toBeDisabled();
+  });
+
+  it("keeps a picked answer marked after the page went away and came back", async () => {
+    localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
+    const user = userEvent.setup();
+    const store = createPrintLabChat();
+    store.setOpen(true);
+    const page = show(store);
+    await user.type(box(), "Make it multicolor{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    const ask: ChatEvent = {
+      ...PREFLIGHT,
+      server: "Question",
+      message: "How should I split the colors?",
+      options: [
+        { label: "Height bands", description: "", recommended: true },
+        { label: "By part", description: "", recommended: false },
+      ],
+    };
+    await act(async () => emit({ conversationId: SAVED, event: ask }));
+    expect(screen.getByText("How should I split the colors?").tagName).toBe("P");
+    await user.click(screen.getByRole("button", { name: /^Height bands/ }));
+    page.unmount();
+    show(store);
+    const chosen = screen.getByText("You chose: Height bands").closest(".elicit-chosen");
+    expect(chosen?.querySelector("svg.lucide-check")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "By part" })).toBeNull();
   });
 });

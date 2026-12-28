@@ -607,9 +607,7 @@ fn tool_reliability_score(rec: &ModelRecord, ctx: &ScoreCtx<'_>) -> f64 {
 /// One candidate's weighed score for this task.
 pub fn evaluate(rec: &ModelRecord, ctx: &ScoreCtx<'_>, credential: Credential) -> f64 {
     let (wq, ws, wr, wc, wk) = weights(ctx);
-    let base = wq * quality(rec, ctx)
-        + ws * speed(rec)
-        + wr * reliability(rec, ctx.now_ms)
+    let base = wq * quality(rec, ctx) + ws * speed(rec) + wr * reliability(rec, ctx.now_ms)
         - wc * (1.0 - cost_score(rec, ctx, credential))
         - wk * risk(rec, ctx);
     // Light blend of tool reliability when the turn needs tools.
@@ -1606,7 +1604,9 @@ mod tests {
             "tiny ask must prefer fast/cheap Haiku over Opus: {out:?} {rules:?}"
         );
         assert!(
-            rules.iter().any(|r| r == "score:small_fast" || r == "score:fit" || r == "score:ladder"),
+            rules
+                .iter()
+                .any(|r| r == "score:small_fast" || r == "score:fit" || r == "score:ladder"),
             "{rules:?}"
         );
     }

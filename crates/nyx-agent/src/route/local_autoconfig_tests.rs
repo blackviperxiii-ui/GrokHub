@@ -407,6 +407,110 @@ fn two_gpus_split_the_31b_by_vram() {
     );
 }
 
+fn mixed_cards() -> LocalProfile {
+    machine(
+        vec![
+            gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, Some(24_000)),
+            gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, Some(12_000)),
+        ],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    )
+}
+
+#[test]
+fn uneven_gpus_split_by_their_free_vram() {
+    let a = autoconfig(
+        &mixed_cards(),
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![24_000, 12_000]));
+    let args = a.to_args().join(" ");
+    assert!(
+        args.contains("--split-mode layer --tensor-split 24000,12000"),
+        "{args}"
+    );
+    // The engine's own fit refuses to run with a split set.
+    let fit = LaunchArgs { fit: true, ..a };
+    let args = fit.to_args().join(" ");
+    assert!(args.contains("--fit on"), "{args}");
+    assert!(!args.contains("--tensor-split"), "{args}");
+    assert!(!args.contains("--split-mode"), "{args}");
+}
+
+#[test]
+fn a_game_on_one_card_shrinks_only_that_cards_share() {
+    let free = FreeNow {
+        vram_free_mb: Some(24_000),
+        ram_free_mb: None,
+    };
+    let split = |cards: Option<&[u64]>| {
+        with_free_cards(mixed_cards(), free, cards)
+            .device_plan()
+            .tensor_split
+    };
+    assert_eq!(split(Some(&[12_000, 12_000])), Some(vec![12_000, 12_000]));
+    assert_eq!(split(None), Some(vec![16_000, 8_000]));
+}
+
+#[test]
+fn an_exhausted_card_takes_no_layers_at_launch() {
+    let free = FreeNow {
+        vram_free_mb: Some(12_000),
+        ram_free_mb: None,
+    };
+    let p = with_free_cards(mixed_cards(), free, Some(&[0, 12_000]));
+    let a = autoconfig(
+        &p,
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![0, 12_000]));
+    let args = LaunchArgs { fit: false, ..a }.to_args().join(" ");
+    assert!(args.contains("--tensor-split 0,12000"), "{args}");
+}
+
+#[test]
+fn a_launch_plans_on_the_cards_its_engine_can_drive() {
+    let dir = std::env::temp_dir().join(format!("gh-usable-gpus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("llama-server");
+    std::fs::write(&bin, b"").unwrap();
+    std::fs::write(dir.join("libggml-cuda.so"), b"").unwrap();
+    let names = |gpus: Vec<Gpu>| gpus.into_iter().map(|g| g.name).collect::<Vec<_>>();
+    // A CUDA engine beside a bigger AMD card.
+    let hybrid = vec![
+        gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, None),
+        gpu(GpuVendor::Amd, "Radeon RX 7900 XTX", 24_576, None),
+    ];
+    assert_eq!(
+        names(usable_gpus(hybrid.clone(), Some(&bin), false)),
+        ["RTX 3060"]
+    );
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    assert_eq!(
+        names(usable_gpus(hybrid, Some(&bin), false)),
+        ["RTX 3060", "Radeon RX 7900 XTX"]
+    );
+    // Splitting turned off keeps the biggest card and no split.
+    let mut p = mixed_cards();
+    p.gpus = usable_gpus(p.gpus, Some(&bin), true);
+    assert_eq!(p.gpus.len(), 1);
+    let plan = p.device_plan();
+    assert_eq!(plan.gpus[0].name, "RTX 4090");
+    assert_eq!(plan.tensor_split, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn overrides_are_clamped_to_the_model_and_the_cpu() {
     let a = autoconfig(
@@ -421,6 +525,7 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
             kv: None,
             threads_batch: None,
             n_cpu_moe: None,
+            one_gpu: false,
             numa: None,
         },
         None,
@@ -3066,7 +3171,14 @@ fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
         (240_000, GovState::RampUp, 90),
     ] {
         let p = cpu(262_144, Some(free));
-        let l = autoconfig(&p, &dense_4b(), Backend::Cpu, state, &Overrides::default(), None);
+        let l = autoconfig(
+            &p,
+            &dense_4b(),
+            Backend::Cpu,
+            state,
+            &Overrides::default(),
+            None,
+        );
         let need = launch_need_mb(&dense_4b(), &l).1;
         let cache = prompt_cache_mb(&p, &dense_4b(), &l, state, 0);
         assert_eq!(cache, (free * pct / 100 - need) / 2, "{free}");
@@ -3074,7 +3186,10 @@ fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
     // Free RAM unknown: installed RAM minus the OS reserve stands in.
     assert_eq!(
         on(&cpu(32_768, None), GovState::Normal),
-        on(&cpu(32_768, Some(32_768 - RAM_RESERVE_MB)), GovState::Normal)
+        on(
+            &cpu(32_768, Some(32_768 - RAM_RESERVE_MB)),
+            GovState::Normal
+        )
     );
 }
 

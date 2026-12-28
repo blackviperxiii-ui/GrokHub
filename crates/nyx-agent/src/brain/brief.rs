@@ -540,16 +540,58 @@ const CODE_WORDS: &[&str] = &[
     "rust",
     "javascript",
 ];
+/// Uses of those words that name no program.
+const NOT_CODE_PHRASES: &[&str] = &[
+    "zip code",
+    "area code",
+    "promo code",
+    "discount code",
+    "coupon code",
+    "dress code",
+    "qr code",
+    "postal code",
+    "verification code",
+    "gift code",
+    "what is the function of",
+    "what's the function of",
+    "video script",
+    "movie script",
+    "script for my video",
+    "script for a video",
+    "youtube script",
+    "podcast script",
+    "sales script",
+    "call script",
+    "pet python",
+    "cargo pants",
+    "ball python",
+];
 /// Working an app on screen: clicks, windows, buttons.
 const DESKTOP_WORDS: &[&str] = &[
     "click", "window", "screen", "desktop", "app", "button", "taskbar",
 ];
-/// Tuning a game to this PC: FPS, upscalers, named titles. Broad words like
-/// `steam` alone stay out so a Pulse/library feature ask is not gaming.
-const GAMING_WORDS: &[&str] = &[
-    "fps",
-    "stutter",
-    "stuttering",
+/// Making or choosing an app, or a real window: nothing to click on screen.
+const NOT_DESKTOP_PHRASES: &[&str] = &[
+    "build an app",
+    "build a app",
+    "make an app",
+    "create an app",
+    "write an app",
+    "design an app",
+    "develop an app",
+    "app idea",
+    "app ideas",
+    "best app",
+    "time window",
+    "window of time",
+    "launch window",
+    "window seat",
+    "screen time",
+];
+/// A game or people to play it with. Only context: a title or "find a duo"
+/// alone is never game tuning. Broad words like `steam` alone stay out so a
+/// Pulse/library feature ask is not about a game.
+const GAME_WORDS: &[&str] = &[
     // Finding people to play with.
     "duo",
     "squad",
@@ -559,12 +601,6 @@ const GAMING_WORDS: &[&str] = &[
     "game",
     "games",
     "gaming",
-    "dlss",
-    "fsr",
-    "xess",
-    "vsync",
-    "vrr",
-    "vram",
     "fortnite",
     "cyberpunk",
     "warzone",
@@ -589,6 +625,19 @@ const GAMING_WORDS: &[&str] = &[
 /// Game titles of more than one word ("wow" alone is too often a gasp).
 const GAME_TITLE_PHRASES: &[&str] = &[
     "in wow",
+    "play wow",
+    "playing wow",
+    "for wow",
+    "on wow",
+    "tune wow",
+    "tuning wow",
+    "optimize wow",
+    "optimise wow",
+    "wow night",
+    "wow session",
+    "wow settings",
+    "wow graphics",
+    "wow raid",
     "wow classic",
     "wow retail",
     "world of warcraft",
@@ -597,25 +646,162 @@ const GAME_TITLE_PHRASES: &[&str] = &[
     "path of exile",
     "baldur's gate",
 ];
-const GAMING_PHRASES: &[&str] = &[
+/// Performance and upscaling words that are game tuning on their own.
+const TUNING_WORDS: &[&str] = &[
+    "fps",
+    "framerate",
+    "frametime",
+    "frametimes",
+    "stutter",
+    "stutters",
+    "stuttery",
+    "stuttering",
+    "stuttered",
+    "microstutter",
+    "dlss",
+    "fsr",
+    "xess",
+    "vsync",
+    "vrr",
+    "upscaling",
+    "upscaler",
+];
+const TUNING_PHRASES: &[&str] = &[
     "frame rate",
     "frame-rate",
+    "frame rates",
     "frame time",
     "frame times",
     "frame-time",
-    "v-sync",
-    "game settings",
-    "graphics settings",
-    "in-game settings",
-    "tune my game",
-    "tune the game",
-    "boost fps",
-    "more fps",
-    "low fps",
+    "frame pacing",
+    "frame cap",
+    "cap frames",
+    "cap the frame",
+    "frame drop",
+    "frame drops",
+    "frames per second",
     "dropping frames",
+    "drops frames",
+    "frame generation",
+    "v-sync",
+    "graphics settings",
+    "graphics setting",
+    "ray tracing",
+    "raytracing",
+];
+/// With a game named, these ask to fit it to the machine. Bare "boost" and
+/// "cap" stay out: "level boost" and "level cap" are about the game itself.
+const GAME_TUNING_WORDS: &[&str] = &[
+    "tune",
+    "tuning",
+    "tuned",
+    "optimize",
+    "optimise",
+    "optimized",
+    "optimised",
+    "optimizing",
+    "optimising",
+    "optimization",
+    "optimisation",
+    "tweak",
+    "tweaking",
+    "uncap",
+    "graphics",
+    "graphical",
+    "performance",
+    "gpu",
+    "vram",
+    "lag",
+    "lags",
+    "laggy",
+    "lagging",
+    "choppy",
+    "benchmark",
+];
+const GAME_TUNING_PHRASES: &[&str] = &[
+    "run better",
+    "runs better",
+    "running better",
+    "run faster",
+    "runs faster",
+    "runs slow",
+    "running slow",
+    "runs poorly",
+    "running poorly",
+    "runs badly",
+    "refresh rate",
+    "input lag",
+    "low settings",
+    "high settings",
+    "ultra settings",
+];
+/// Softer words: game tuning beside a game, unless the ask is about when to play.
+const GAME_SETTING_WORDS: &[&str] = &[
+    "settings",
+    "setting",
+    "preset",
+    "presets",
+    "visuals",
+    "smooth",
+    "smoother",
+    "resolution",
+];
+/// Settings that are not about how the game runs on this machine.
+const OTHER_SETTINGS: &[&str] = &[
+    "account",
+    "audio",
+    "controls",
+    "control",
+    "keybind",
+    "keybinds",
+    "privacy",
+    "voice",
+    "chat",
+    "sensitivity",
+    "crosshair",
+    "hud",
+    "calendar",
+];
+/// Arranging when to play. Weak tuning words lose to these; an FPS or
+/// stutter ask in the same line is still tuning.
+const SCHEDULE_WORDS: &[&str] = &[
+    "schedule",
+    "scheduled",
+    "scheduling",
+    "reschedule",
+    "rescheduling",
+    "calendar",
+    "meetup",
+    "invite",
+    "invites",
+    "rsvp",
+    "tonight",
+    "tomorrow",
+    "weekend",
+    "session",
+    "sessions",
+    "duo",
+    "squad",
+    "teammate",
+    "teammates",
+    "lfg",
+];
+const SCHEDULE_PHRASES: &[&str] = &[
+    "game night",
+    "gaming night",
+    "wow night",
+    "raid night",
+    "night out",
+    "when to play",
+    "when can we",
+    "when should we",
+    "let's play",
+    "lets play",
+    "play together",
+    "play with",
 ];
 const GAMING_TASK_WORDS: &[&str] = &[
-    "tune", "tuning", "optimize", "optimise", "boost", "cap", "uncap",
+    "tune", "tuning", "optimize", "optimise", "tweak", "tweaking", "boost", "uncap",
 ];
 /// Tips, mods, spoilers — gaming help, not FPS tuning on this PC.
 const GAME_HELP_WORDS: &[&str] = &[
@@ -681,8 +867,6 @@ const LOADOUT_PHRASES: &[&str] = &[
     "compare gpus",
     "compare cpus",
     "compare gpu",
-    "which gpu",
-    "which cpu",
     "in-game loadout",
     "best loadout",
     "weapon loadout",
@@ -693,15 +877,10 @@ const LOADOUT_PHRASES: &[&str] = &[
 /// Phrases only: bare "steam" is a launcher repair, not the library playbook.
 const LIBRARY_PHRASES: &[&str] = &[
     "steam library",
-    "my library",
     "game library",
     "patch notes",
     "patch note",
-    "what's on sale",
-    "whats on sale",
     "steam sale",
-    "store page",
-    "in my library",
 ];
 /// One day plan: "plan my day", schedule today. Not a calendar booking.
 const PLAN_DAY_PHRASES: &[&str] = &[
@@ -753,28 +932,122 @@ const LOW_PHRASES: &[&str] = &[
     "fed up",
 ];
 
+/// The ask names a game or people to play with.
+fn names_game(t: &str, ws: &[&str]) -> bool {
+    any_word(ws, GAME_WORDS) || whole_phrase(t, GAME_TITLE_PHRASES)
+}
+
+/// The ask is about when or with whom to play.
+fn is_scheduling(t: &str, ws: &[&str]) -> bool {
+    any_word(ws, SCHEDULE_WORDS) || whole_phrase(t, SCHEDULE_PHRASES)
+}
+
+/// Performance or upscaling named outright ("120 fps", "144fps", "stutter").
+fn tuning_outright(t: &str, ws: &[&str]) -> bool {
+    any_word(ws, TUNING_WORDS)
+        || ws.iter().any(|w| {
+            w.strip_suffix("fps")
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        })
+        || whole_phrase(t, TUNING_PHRASES)
+}
+
+/// A tuning word that needs a game beside it.
+fn tuning_beside_game(t: &str, ws: &[&str]) -> bool {
+    any_word(ws, GAME_TUNING_WORDS)
+        || whole_phrase(t, GAME_TUNING_PHRASES)
+        || (any_word(ws, GAME_SETTING_WORDS)
+            && !any_word(ws, OTHER_SETTINGS)
+            && !is_scheduling(t, ws))
+}
+
+/// Tuning a game to this PC: an explicit performance, graphics or settings
+/// ask. A game's title, or arranging a session, is never enough.
 fn is_gaming(t: &str, ws: &[&str]) -> bool {
-    any_word(ws, GAMING_WORDS) || any_phrase(t, GAMING_PHRASES) || any_phrase(t, GAME_TITLE_PHRASES)
+    tuning_outright(t, ws) || (names_game(t, ws) && tuning_beside_game(t, ws))
 }
 
 fn is_game_help(t: &str, ws: &[&str]) -> bool {
-    any_word(ws, GAME_HELP_WORDS) || any_phrase(t, GAME_HELP_PHRASES)
+    if !names_game(t, ws) && !tuning_outright(t, ws) {
+        return false;
+    }
+    if !(any_word(ws, GAME_HELP_WORDS) || whole_phrase(t, GAME_HELP_PHRASES)) {
+        return false;
+    }
+    // "schedule a raid night" arranges a game; it asks for no guide.
+    if whole_phrase(
+        t,
+        &["raid night", "game night", "gaming night", "wow night"],
+    ) || any_word(
+        ws,
+        &[
+            "schedule",
+            "scheduled",
+            "scheduling",
+            "reschedule",
+            "calendar",
+        ],
+    ) {
+        return false;
+    }
+    // A tuning ask outranks a help word; "best settings for" and mods keep theirs.
+    if is_gaming(t, ws) {
+        let modded = any_word(ws, &["mod", "mods", "modding"]);
+        let tips = whole_phrase(t, &["best settings for", "settings tip", "settings tips"]);
+        return (modded || tips) && !tuning_outright(t, ws) && !any_word(ws, GAMING_TASK_WORDS);
+    }
+    true
 }
 
-fn is_loadout(t: &str) -> bool {
-    any_phrase(t, LOADOUT_PHRASES)
+const LOADOUT_CHOICE: &[&str] = &[
+    "buy",
+    "get",
+    "pick",
+    "choose",
+    "best",
+    "better",
+    "upgrade",
+    "worth",
+    "recommend",
+    "should",
+];
+
+fn is_loadout(t: &str, ws: &[&str]) -> bool {
+    // A broken or compiled build is repair or code work.
+    if any_word(ws, REPAIR_WORDS)
+        || any_word(ws, DIAGNOSE_WORDS)
+        || any_phrase(t, REPAIR_PHRASES)
+        || any_word(ws, CODE_WORDS)
+        || t.contains("```")
+    {
+        return false;
+    }
+    whole_phrase(t, LOADOUT_PHRASES)
+        || (whole_phrase(t, &["which gpu", "which cpu"]) && any_word(ws, LOADOUT_CHOICE))
 }
+
+/// Library phrases that are about games only with a game or store beside them.
+const LOOSE_LIBRARY_PHRASES: &[&str] = &[
+    "my library",
+    "in my library",
+    "what's on sale",
+    "whats on sale",
+    "store page",
+];
+const STORE_WORDS: &[&str] = &["steam", "epic", "gog", "xbox", "playstation", "nintendo"];
 
 fn is_library(t: &str, ws: &[&str]) -> bool {
     // Skip when the ask is a repair ("Steam won't launch") so library never steals it.
     if any_word(ws, REPAIR_WORDS) || any_phrase(t, REPAIR_PHRASES) {
         return false;
     }
-    any_phrase(t, LIBRARY_PHRASES)
+    whole_phrase(t, LIBRARY_PHRASES)
+        || (whole_phrase(t, LOOSE_LIBRARY_PHRASES)
+            && (names_game(t, ws) || any_word(ws, STORE_WORDS)))
 }
 
 fn is_plan_day(t: &str) -> bool {
-    any_phrase(t, PLAN_DAY_PHRASES)
+    whole_phrase(t, PLAN_DAY_PHRASES)
 }
 
 /// A check-up of this PC: a tune-up, a health check, "it's slow", freeing
@@ -782,6 +1055,37 @@ fn is_plan_day(t: &str) -> bool {
 /// pc", not "check my email on this computer").
 fn is_pc_health(t: &str, ws: &[&str]) -> bool {
     let machine = any_word(ws, MACHINE_WORDS);
+    // A doctor's, a car's or a pet's check-up, or a booking for one.
+    if !machine
+        && any_word(
+            ws,
+            &[
+                "doctor",
+                "dentist",
+                "dental",
+                "medical",
+                "vet",
+                "car",
+                "bike",
+                "appointment",
+                "annual",
+                "body",
+                "team",
+                "employee",
+                "family",
+                "friend",
+                "friends",
+                "mom",
+                "dad",
+                "patient",
+                "patients",
+                "schedule",
+                "book",
+            ],
+        )
+    {
+        return false;
+    }
     let check_machine = ws.iter().enumerate().any(|(i, w)| {
         *w == "check"
             && ws
@@ -790,10 +1094,11 @@ fn is_pc_health(t: &str, ws: &[&str]) -> bool {
                 .take(3)
                 .any(|n| MACHINE_WORDS.contains(n))
     });
-    any_phrase(t, PC_HEALTH_PHRASES)
-        || any_phrase(t, STORAGE_PHRASES)
+    whole_phrase(t, PC_HEALTH_PHRASES)
+        || whole_phrase(t, STORAGE_PHRASES)
         || check_machine
-        || (machine && (any_word(ws, PC_HEALTH_WORDS) || any_phrase(t, PC_HEALTH_MACHINE_PHRASES)))
+        || (machine
+            && (any_word(ws, PC_HEALTH_WORDS) || whole_phrase(t, PC_HEALTH_MACHINE_PHRASES)))
 }
 
 pub(super) fn words(t: &str) -> Vec<&str> {
@@ -810,7 +1115,18 @@ fn any_phrase(t: &str, list: &[&str]) -> bool {
     list.iter().any(|p| t.contains(p))
 }
 
-const APP_UPDATE_VERBS: &[&str] = &["update", "upgrade", "install", "reinstall"];
+/// [`any_phrase`] on word boundaries: "check up" is not in "check uploads".
+fn whole_phrase(t: &str, list: &[&str]) -> bool {
+    list.iter().any(|p| {
+        t.match_indices(p).any(|(at, _)| {
+            let before = t[..at].chars().next_back();
+            let after = t[at + p.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    })
+}
+
+const APP_UPDATE_VERBS: &[&str] = &["update", "upgrade"];
 /// Names the thing as one program: "the grok bot app", "the discord client".
 const APP_WORDS: &[&str] = &[
     "app",
@@ -861,11 +1177,55 @@ const NOT_ONE_APP: &[&str] = &[
 /// a newer version. Its own updater or official download comes first, so it
 /// gets that playbook instead of the screen-checking desktop one or a system
 /// fix's services and ports checks.
-fn is_app_update(ws: &[&str]) -> bool {
-    any_word(ws, APP_UPDATE_VERBS)
-        && (any_word(ws, APP_WORDS) || any_word(ws, VERSION_WORDS))
+fn is_app_update(t: &str, ws: &[&str]) -> bool {
+    // Changing data inside an app, or telling someone news of it.
+    if whole_phrase(
+        t,
+        &[
+            "update me",
+            "update us",
+            "update on",
+            "give me an update",
+            "an update on",
+            "status update",
+            "in the app",
+            "on the app",
+            "in my app",
+            "inside the app",
+        ],
+    ) || any_word(ws, NOT_APP_UPDATE)
+    {
+        return false;
+    }
+    let version = any_word(ws, VERSION_WORDS);
+    // A plain install is no update, so "install" needs a version word.
+    ((any_word(ws, APP_UPDATE_VERBS) && (any_word(ws, APP_WORDS) || version))
+        || (any_word(ws, &["install", "reinstall"]) && version))
         && !any_word(ws, NOT_ONE_APP)
 }
+
+/// What an app holds or what is being written, not the app's own version.
+const NOT_APP_UPDATE: &[&str] = &[
+    "code",
+    "script",
+    "function",
+    "profile",
+    "settings",
+    "preferences",
+    "account",
+    "email",
+    "address",
+    "resume",
+    "document",
+    "description",
+    "record",
+    "records",
+    "status",
+    "readme",
+    "docs",
+    "theme",
+    "icon",
+];
 
 /// "continue. Complete the goal fully. Act now": a nudge to carry on that
 /// names nothing new. It opens with a go-on word, and what follows, read on
@@ -1094,7 +1454,7 @@ fn domain_of(
     let code = t.contains("```")
         || t.contains("()")
         || t.split_whitespace().any(source)
-        || any_word(ws, CODE_WORDS);
+        || (any_word(ws, CODE_WORDS) && !whole_phrase(t, NOT_CODE_PHRASES));
     let files = input.files > 0
         || any_word(
             ws,
@@ -1117,14 +1477,24 @@ fn domain_of(
     };
     if is_library(t, ws) && !feature_ask {
         "library"
-    } else if is_loadout(t) {
+    } else if is_loadout(t, ws) {
         "loadout"
-    } else if is_gaming(t, ws) && is_game_help(t, ws) && !any_word(ws, GAMING_TASK_WORDS) {
+    } else if is_game_help(t, ws) {
         "game-help"
     } else if is_gaming(t, ws) {
         "gaming"
     } else if is_plan_day(t) {
         "planning"
+    } else if names_game(t, ws) && !system && !code && input.files == 0 {
+        // A game named with no tuning ask ("play Minecraft on my PC
+        // tonight") is not system, desktop or files work.
+        if intent == Intent::Research {
+            "web"
+        } else if matches!(intent, Intent::Creative | Intent::Image) {
+            "media"
+        } else {
+            "general"
+        }
     } else if !system
         && !feature_ask
         && !any_word(ws, REPAIR_WORDS)
@@ -1133,13 +1503,13 @@ fn domain_of(
     {
         // A check-up, not a breakage or a change: the tune-up playbook.
         "pc-health"
-    } else if is_app_update(ws) {
+    } else if is_app_update(t, ws) {
         "app-update"
     } else if system || any_word(ws, MACHINE_WORDS) {
         "system"
     } else if code {
         "code"
-    } else if any_word(ws, DESKTOP_WORDS) {
+    } else if any_word(ws, DESKTOP_WORDS) && !whole_phrase(t, NOT_DESKTOP_PHRASES) {
         "desktop"
     } else if files {
         "files"
@@ -1258,6 +1628,7 @@ fn points_back(t: &str, ws: &[&str], rest: &[&str], input: &BriefInput<'_>) -> b
         && any_word(ws, POINT_BACK)
         && !small_talk(t, rest)
         && domain_of(t, ws, input, Intent::Chat, false) == "general"
+        && !names_game(t, ws)
 }
 
 /// A task verb only makes a task when it has something to act on.
@@ -1357,7 +1728,7 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
     // chat opened from a card is about the card, whatever came before.
     let chatting = !input.background && input.anchor.is_none() && hanging_out(input.recent);
     let topic = domain_of(&t, &ws, input, Intent::Chat, system);
-    let generic = topic == "general";
+    let generic = topic == "general" && !names_game(&t, &ws);
     // "I'm crashing out" is a mood; "my game is crashing" is a repair.
     let venting = mood_of(input.text, &ws) == "low" && generic;
     let casual = venting
@@ -1375,22 +1746,42 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         .any(|(i, w)| *w == "use" && ws.iter().skip(i + 1).take(5).any(|n| *n == "for"));
     let feature = use_for || any_phrase(&t, FEATURE_PHRASES);
     let broken = !venting && (any_word(&ws, REPAIR_WORDS) || any_phrase(&t, REPAIR_PHRASES));
+    let game = names_game(&t, &ws);
     let gaming = is_gaming(&t, &ws);
-    let game_help = gaming && is_game_help(&t, &ws);
-    let loadout = is_loadout(&t);
+    let game_help = is_game_help(&t, &ws);
+    let loadout = is_loadout(&t, &ws);
     let library = is_library(&t, &ws);
     let gaming_lag = gaming
-        && (any_phrase(&t, &["low fps", "dropping frames", "stutter", "stuttering"])
-            || any_word(&ws, &["lag", "laggy", "stutter", "choppy"]));
+        && (whole_phrase(
+            &t,
+            &["low fps", "dropping frames", "drops frames", "frame drops"],
+        ) || any_word(
+            &ws,
+            &[
+                "lag",
+                "laggy",
+                "lagging",
+                "lags",
+                "stutter",
+                "stutters",
+                "stuttery",
+                "stuttering",
+                "stuttered",
+                "microstutter",
+                "choppy",
+            ],
+        ));
     let pc_health = !feature && !gaming && is_pc_health(&t, &ws);
-    let repair = broken || gaming_lag || pc_health || (any_word(&ws, DIAGNOSE_WORDS) && !feature);
+    let diagnose = any_word(&ws, &["scan", "diagnose", "diagnostics", "troubleshoot"])
+        || (any_word(&ws, DIAGNOSE_WORDS) && is_pc_health(&t, &ws));
+    let repair = broken || gaming_lag || pc_health || (diagnose && !feature);
     let intent = if input.background {
         Intent::Background
     } else if !feature && picture_ask(&t, &rest_words) {
         Intent::Image
     } else if repair {
         Intent::Repair
-    } else if feature || is_app_update(&ws) {
+    } else if feature || is_app_update(&t, &ws) {
         Intent::Task
     } else if any_word(&ws, CREATIVE_WORDS) {
         Intent::Creative
@@ -1405,7 +1796,10 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         || input.files > 0
         || !input.tools.is_empty()
         || system
-        || (gaming && (any_word(&ws, GAMING_TASK_WORDS) || any_phrase(&t, GAMING_PHRASES)))
+        || (gaming
+            && !game_help
+            && (any_word(&ws, GAMING_TASK_WORDS)
+                || whole_phrase(&t, &["more fps", "boost fps", "cap frames"])))
         || loadout
     {
         Intent::Task
@@ -1414,9 +1808,9 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
     } else if QUESTION_WORDS.contains(&first) || t.ends_with('?') || library || game_help {
         // Library / tips asks with no verb still need a specialist, not None.
         Intent::Question
-    } else if gaming {
-        // "Cyberpunk settings on this PC" with no verb still needs the
-        // game-tuning playbook, not a silent fall-through to the model.
+    } else if gaming || game {
+        // "Cyberpunk settings on this PC" or "Find a duo" with no verb is
+        // still sorted here, not by a silent fall-through to the model.
         Intent::Task
     } else if ws.len() <= 4 && CHAT_WORDS.contains(&first) {
         Intent::Chat
@@ -1526,6 +1920,11 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
     else {
         return fallback();
     };
+    let domain = if guessed_domain_fits(&domain, &t, &ws) {
+        domain
+    } else {
+        guessed_domain.to_string()
+    };
     Brief {
         intent,
         // The model may rate higher than the rules would, never lower.
@@ -1535,6 +1934,39 @@ pub fn classify(input: &BriefInput<'_>, ask: Option<AskModel<'_>>) -> Brief {
         domain,
         by: "model".into(),
         confidence,
+    }
+}
+
+/// Whether a specialist domain the model guessed has a word of support in
+/// the ask. Each brings a fixed done list, so a guess alone is not enough.
+fn guessed_domain_fits(domain: &str, t: &str, ws: &[&str]) -> bool {
+    match domain {
+        "gaming" => is_gaming(t, ws) || tuning_beside_game(t, ws),
+        "game-help" => {
+            !is_scheduling(t, ws)
+                && (any_word(ws, GAME_HELP_WORDS) || whole_phrase(t, GAME_HELP_PHRASES))
+        }
+        "loadout" => {
+            any_word(
+                ws,
+                &[
+                    "gpu",
+                    "gpus",
+                    "cpu",
+                    "cpus",
+                    "ram",
+                    "motherboard",
+                    "parts",
+                    "build",
+                    "loadout",
+                ],
+            ) && !any_word(ws, REPAIR_WORDS)
+                && !any_word(ws, CODE_WORDS)
+        }
+        "library" => any_word(ws, &["library", "sale", "sales", "patch", "store", "steam"]),
+        "app-update" => is_app_update(t, ws),
+        "planning" => any_word(ws, &["day", "today", "week", "weekend", "agenda"]),
+        _ => true,
     }
 }
 
@@ -2245,7 +2677,7 @@ mod tests {
         }
         assert_eq!(
             short(&rules(&input("my game keeps crashing on launch")).unwrap()),
-            (Intent::Repair, Care::Critical, "gaming", "calm")
+            (Intent::Repair, Care::Critical, "general", "calm")
         );
         // Tired of a broken machine is still that machine's repair.
         let pc = rules(&input("so tired of my pc crashing")).unwrap();
@@ -2669,11 +3101,56 @@ mod pc_health_tests {
 
     #[test]
     fn squads_stutters_and_week_plans_have_a_home() {
-        assert_eq!(sort("Find a duo tonight").domain, "gaming");
+        let duo = sort("Find a duo tonight");
+        assert_eq!(
+            (duo.intent, duo.domain.as_str(), duo.by.as_str()),
+            (Intent::Task, "general", "rules")
+        );
         assert_eq!(sort("Fix my stutter").domain, "gaming");
         assert_eq!(sort("Plan my week").domain, "planning");
         assert_eq!(sort("Plan my weekend").domain, "planning");
         assert_eq!(sort("Roast my build").domain, "loadout");
+    }
+
+    #[test]
+    fn other_rubrics_need_their_own_subject() {
+        for (ask, want) in [
+            ("Schedule a WoW night on my PC for Friday", "general"),
+            ("schedule a raid night in wow", "general"),
+            ("why does my build keep failing", "general"),
+            ("what is in my library", "general"),
+            ("set up a dental checkup", "general"),
+            ("check uploads from yesterday for errors", "general"),
+            ("update my profile in the app", "desktop"),
+            ("change my address zip code", "general"),
+            ("build an app for tracking habits", "general"),
+            ("which gpu should I buy", "loadout"),
+            ("what's on sale on steam", "library"),
+            ("best settings for Valorant", "game-help"),
+            ("how do I optimize Fortnite", "gaming"),
+            (
+                "I just finished a gaming session (test). Suggest concrete FPS and cooling fixes for this PC.",
+                "gaming",
+            ),
+        ] {
+            assert_eq!(sort(ask).domain, want, "{ask}");
+        }
+        let mut gaming = |_: &str| {
+            Ok::<_, String>(
+                r#"{"intent":"task","care":"careful","mood":"calm","domain":"gaming"}"#.to_string(),
+            )
+        };
+        let guessed = classify(
+            &BriefInput {
+                text: "zxq blorp",
+                ..Default::default()
+            },
+            Some(&mut gaming),
+        );
+        assert_eq!(
+            (guessed.by.as_str(), guessed.domain.as_str()),
+            ("model", "general")
+        );
     }
 
     #[test]

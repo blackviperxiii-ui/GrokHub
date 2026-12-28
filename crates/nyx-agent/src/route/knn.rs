@@ -550,7 +550,11 @@ pub fn note_done(key: &str, turn: u64, ok: bool, cancelled: bool) {
 
 #[cfg(test)]
 pub(crate) fn pending_turn(key: &str) -> Option<u64> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|p| p.turn)
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .map(|p| p.turn)
 }
 
 /// Drop exactly the example that was reclassified as sensitive.
