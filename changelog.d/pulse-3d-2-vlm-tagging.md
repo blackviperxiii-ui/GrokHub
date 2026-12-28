@@ -1,0 +1,1 @@
+- Pulse: detected 3D models show rendered previews, and a vision model stores descriptive tags for each model by its content.
