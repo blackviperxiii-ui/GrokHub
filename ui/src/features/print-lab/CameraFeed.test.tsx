@@ -57,6 +57,11 @@ class FakePeer {
   removeEventListener() {}
 
   frame() {
+    this.silentFrame().dispatchEvent(new Event("loadeddata"));
+  }
+
+  /** A decoded frame no media event announces. */
+  silentFrame(): HTMLVideoElement {
     const video =
       document.querySelector<HTMLVideoElement>("video.print-lab-camera-capture") ??
       document.querySelector<HTMLVideoElement>("video");
@@ -67,8 +72,14 @@ class FakePeer {
       videoHeight: { configurable: true, value: 480 },
     });
     this.ontrack?.({ track: this.track, streams: [new FakeStream([this.track])] });
-    video.dispatchEvent(new Event("loadeddata"));
+    return video;
   }
+}
+
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => state === "hidden" });
+  document.dispatchEvent(new Event("visibilitychange"));
 }
 
 function peer(index: number): FakePeer {
@@ -105,6 +116,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setVisibility("visible");
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -188,6 +200,39 @@ describe("CameraFeed", () => {
     await encodingRejected;
     expect(peer(1).close).toHaveBeenCalledTimes(1);
     expect(document.querySelectorAll("video")).toHaveLength(0);
+  });
+
+  it("pauses frame checks while hidden, and looks again on return", async () => {
+    vi.useFakeTimers();
+    const captured = captureCameraSnapshot("K2 Plus");
+    await vi.advanceTimersByTimeAsync(0);
+    setVisibility("hidden");
+    // Only the 15-second timeout is left.
+    expect(vi.getTimerCount()).toBe(1);
+    peer(0).silentFrame();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(toDataURL).not.toHaveBeenCalled();
+
+    setVisibility("visible");
+    await expect(captured).resolves.toEqual({ dataUrl: JPEG, width: 640, height: 480 });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(peer(0).close).toHaveBeenCalledTimes(1);
+  });
+
+  it("captures while hidden from a media event, or at the timeout without one", async () => {
+    vi.useFakeTimers();
+    setVisibility("hidden");
+    const evented = captureCameraSnapshot("K2 Plus");
+    await vi.advanceTimersByTimeAsync(0);
+    peer(0).frame();
+    await expect(evented).resolves.toEqual({ dataUrl: JPEG, width: 640, height: 480 });
+
+    const silent = captureCameraSnapshot("K2 Plus");
+    await vi.advanceTimersByTimeAsync(0);
+    peer(1).silentFrame();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await expect(silent).resolves.toEqual({ dataUrl: JPEG, width: 640, height: 480 });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("closes a pending connection when cancelled before signaling returns", async () => {
