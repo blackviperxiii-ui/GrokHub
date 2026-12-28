@@ -118,7 +118,7 @@ export function PrintLabChat({
         placeholder="Ask about a model, a slice or a print…"
         lines={lines}
         said={said}
-        live={reply.text}
+        reply={reply}
         running={running}
         waiting={waiting}
         draft={draft}

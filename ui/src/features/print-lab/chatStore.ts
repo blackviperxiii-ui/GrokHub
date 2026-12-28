@@ -13,6 +13,8 @@ import {
 } from "../../api";
 import { errorText } from "../../errorText";
 import type { ElicitItem } from "../../Modes";
+import { scrubHeld } from "../../heldScrub";
+import { isTraceItem } from "../trace-tree/trace";
 import { EMPTY_REPLY, foldReply, type ReplyFold } from "../chat/replyFold";
 
 /** An id under this prefix pins the print3d, cad and blender tools to the chat
@@ -213,7 +215,7 @@ export function createPrintLabChat() {
       set({
         turn: "here",
         said: message,
-        reply: EMPTY_REPLY,
+        reply: { ...EMPTY_REPLY, startedAt: Date.now() },
         asks: helperAsks(),
         error: null,
         draft: state.draft === text ? "" : state.draft,
@@ -267,6 +269,11 @@ export function createPrintLabChat() {
           ),
         });
       mark(action, 0);
+      // As in Chat: a secret typed here leaves the steps already on the page.
+      if (action === "accept" && item.secret) {
+        const trace = scrubHeld([...state.reply.trace], value).filter(isTraceItem);
+        set({ reply: { ...state.reply, trace } });
+      }
       try {
         await answerElicit(chat, item.id, action, field ?? item.fieldName, value);
       } catch (err) {

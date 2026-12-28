@@ -6,14 +6,20 @@ import { PRODUCT_NAME } from "./brand";
 import { checkFolderPath } from "./folderPath";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
 import { ToastStack } from "./features/toasts/ToastStack";
+import { saveShowThinking, useLocalShowThinking } from "./features/trace-tree/prefs";
 import { Toggle } from "./Toggle";
 
 const SHOW_THINKING = "Show thinking";
+const THINKING_NOTE = "Chat shows thinking and tool steps above each reply.";
+
+/** A computer that never set it shows thinking. */
+const showsThinking = (settings: Settings) => settings.showThinking !== false;
 
 /** Settings → Defaults: where the agent works, how chat handles changes and
- * whether Hangout shows thinking cards. Every control saves at once (workspace
+ * whether chat shows thinking. Every control saves at once (workspace
  * on blur or Enter). There is no model or effort here: the router picks both
- * for every step. `readOnly` is the web app's view. */
+ * for every step. `readOnly` is the web app's view: the computer's settings
+ * stay the computer's, but Show thinking is this browser's to choose. */
 export function Defaults({
   settings,
   readOnly = false,
@@ -26,9 +32,10 @@ export function Defaults({
   onToast?: SettingToast;
 }) {
   const workId = useId();
+  const localThinking = useLocalShowThinking();
   const [workspace, setWorkspace] = useState(settings.workspace);
   const [approvals, setApprovals] = useState<Approvals>(settings.approvals);
-  const [thinking, setThinking] = useState(Boolean(settings.showThinking));
+  const [thinking, setThinking] = useState(showsThinking(settings));
   const [workError, setWorkError] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const { error, localNotices, notifySaved, runSave } = useSettingSave(onToast);
@@ -41,23 +48,27 @@ export function Defaults({
     setSeen(settings);
     if (workspace === seen.workspace) setWorkspace(settings.workspace);
     if (approvals === seen.approvals) setApprovals(settings.approvals);
-    if (thinking === Boolean(seen.showThinking)) {
-      setThinking(Boolean(settings.showThinking));
+    if (thinking === showsThinking(seen)) {
+      setThinking(showsThinking(settings));
     }
   }
 
   if (readOnly) {
     return (
-      <dl aria-label="Defaults">
-        <dt>Work folder</dt>
-        <dd>
-          <code>{settings.workspacePath}</code>
-        </dd>
-        <dt>{APPROVALS_LABEL}</dt>
-        <dd>{APPROVALS[settings.approvals]?.label ?? settings.approvals}</dd>
-        <dt>{SHOW_THINKING}</dt>
-        <dd>{settings.showThinking ? "On" : "Off"}</dd>
-      </dl>
+      <>
+        <dl aria-label="Defaults">
+          <dt>Work folder</dt>
+          <dd>
+            <code>{settings.workspacePath}</code>
+          </dd>
+          <dt>{APPROVALS_LABEL}</dt>
+          <dd>{APPROVALS[settings.approvals]?.label ?? settings.approvals}</dd>
+        </dl>
+        <Toggle checked={localThinking ?? showsThinking(settings)} onChange={saveShowThinking}>
+          {SHOW_THINKING}
+        </Toggle>
+        <p className="note">{THINKING_NOTE} This changes only this browser.</p>
+      </>
     );
   }
 
@@ -98,13 +109,14 @@ export function Defaults({
         next = await runSave(label, saveCall);
         if (!next) {
           setApprovals(settings.approvals);
-          setThinking(Boolean(settings.showThinking));
+          setThinking(showsThinking(settings));
           return;
         }
       }
       setWorkspace(next.workspace);
       setApprovals(next.approvals);
-      setThinking(Boolean(next.showThinking));
+      setThinking(showsThinking(next));
+      saveShowThinking(showsThinking(next));
       onSaved?.(next);
     };
     const queued = saveChain.current.then(run, run);
@@ -205,7 +217,7 @@ export function Defaults({
       >
         {SHOW_THINKING}
       </Toggle>
-      <p className="note">Hangout shows a Thought process card while a reply is running. On by default.</p>
+      <p className="note">{THINKING_NOTE}</p>
       {error && (
         <p className="note warn" role="alert">
           {error}
