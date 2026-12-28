@@ -7,6 +7,7 @@ import {
   type ClaudePlan,
   type PlanHeadroom,
 } from "./api";
+import { usePoll } from "./features/poll/usePoll";
 
 export const CLAUDE_PLAN_NOTE =
   "Runs Claude Code on this computer, signed in with your own Claude account. This app never sees or keeps your Claude sign-in.";
@@ -98,10 +99,7 @@ export function ClaudePlanCard() {
   const [asking, setAsking] = useState(false);
   // Ticks each minute, so an open card drops a reading once its window resets.
   const [now, setNow] = useState(() => Date.now() / 1000);
-  useEffect(() => {
-    const tick = window.setInterval(() => setNow(Date.now() / 1000), 60_000);
-    return () => window.clearInterval(tick);
-  }, []);
+  usePoll(() => setNow(Date.now() / 1000), { intervalMs: 60_000 });
 
   const read = useCallback(
     () =>
