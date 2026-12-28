@@ -18,9 +18,7 @@ enum State {
     /// `ESC [`, with the parameters so far.
     Csi(Vec<u8>),
     /// A window title or another string, up to BEL or `ESC \`.
-    Str {
-        esc: bool,
-    },
+    Str { esc: bool },
 }
 
 /// Turns terminal output into plain text, chunk by chunk: colors, titles and
@@ -67,6 +65,9 @@ impl TermClean {
                     self.state = State::Csi(params);
                 }
             },
+            // A title never spans lines, so a string left open ends here and
+            // doesn't swallow the rest of the output.
+            State::Str { .. } if byte == b'\n' => self.text(byte, out),
             State::Str { esc } => {
                 let ended = byte == 0x07 || (esc && byte == b'\\');
                 if !ended {
@@ -190,7 +191,14 @@ impl Waiting {
         let mut held = self.0.lock().unwrap_or_else(|err| err.into_inner());
         held.extend(data);
         let over = held.len().saturating_sub(CHUNK_MAX);
-        held.drain(..over);
+        if over == 0 {
+            return;
+        }
+        // Cut between words, so no piece of a held secret is left that the
+        // redaction would not know.
+        let rest = held.iter().skip(over);
+        let word = rest.take_while(|b| !b.is_ascii_whitespace()).count();
+        held.drain(..over + word);
     }
 
     fn take(&self) -> Vec<u8> {
@@ -204,6 +212,8 @@ struct Shown {
     clean: TermClean,
     /// Bytes not shown yet: half a character, or an open CLIXML block.
     held: Vec<u8>,
+    /// The end of `held` already waited once for the rest of its word.
+    waited: bool,
 }
 
 impl Shown {
@@ -215,10 +225,27 @@ impl Shown {
         let ready = if last {
             self.held.len()
         } else {
-            open_clixml(&self.held).unwrap_or_else(|| whole_chars(&self.held))
+            let ready = open_clixml(&self.held).unwrap_or_else(|| whole_chars(&self.held));
+            self.whole_words(ready)
         };
         let raw = super::shell::plain_stderr(self.held.drain(..ready).collect());
         String::from_utf8_lossy(&self.clean.push(&raw)).into_owned()
+    }
+}
+
+impl Shown {
+    /// Lets a cut word wait one round for its rest, so a line of the other
+    /// stream doesn't split a held secret in two and get past the redaction.
+    fn whole_words(&mut self, ready: usize) -> usize {
+        let text = &self.held[..ready];
+        let words = text.iter().rposition(u8::is_ascii_whitespace);
+        let words = words.map_or(0, |at| at + 1);
+        self.waited = words < ready && !self.waited;
+        if self.waited {
+            words
+        } else {
+            ready
+        }
     }
 }
 
@@ -322,6 +349,33 @@ mod tests {
     }
 
     #[test]
+    fn a_flooded_stream_is_cut_between_words() {
+        let waiting = Waiting::default();
+        waiting.push(b"key-abcdefgh next ");
+        waiting.push(&vec![b'x'; CHUNK_MAX - 10]);
+        let kept = waiting.take();
+        assert_eq!(kept.len(), CHUNK_MAX - 10 + " next ".len());
+        assert!(kept.starts_with(b" next x"));
+    }
+
+    #[test]
+    fn a_cut_word_waits_once_for_its_rest() {
+        let mut shown = Shown::default();
+        shown.waiting.push(b"key sk-abc");
+        assert_eq!(shown.next(false), "key ");
+        shown.waiting.push(b"def\n");
+        assert_eq!(shown.next(false), "sk-abcdef\n");
+        shown.waiting.push(b"name? ok");
+        assert_eq!(shown.next(false), "name? ");
+        assert_eq!(shown.next(false), "ok");
+    }
+
+    #[test]
+    fn a_string_code_left_open_ends_with_its_line() {
+        assert_eq!(clean(&["\x1b]0;open\nstill here"]), "\nstill here");
+    }
+
+    #[test]
     fn escape_codes_go_and_the_text_stays() {
         assert_eq!(
             clean(&["\x1b]0;title\x07\x1b[1;32mok\x1b[0m\r\nnext\x1b(B\r\n"]),
@@ -369,24 +423,14 @@ mod tests {
     }
 
     #[test]
-    fn live_chunks_keep_characters_whole_and_drop_old_bytes_when_flooded() {
-        let seen = std::cell::RefCell::new(Vec::new());
-        let sink = |text: &str| seen.borrow_mut().push(text.to_string());
-        let mut live = Live::new(Some(&sink));
-        let waiting = live.stream().unwrap();
+    fn a_character_cut_in_two_shows_once_it_is_whole() {
+        let mut shown = Shown::default();
         let word = "né".as_bytes();
-        waiting.push(&word[..2]);
-        live.tick();
-        waiting.push(&word[2..]);
-        live.finish();
-        assert_eq!(*seen.borrow(), ["n", "é"]);
-
-        seen.borrow_mut().clear();
-        waiting.push(&vec![b'a'; CHUNK_MAX]);
-        waiting.push(b"end");
-        live.finish();
-        assert_eq!(seen.borrow().concat().len(), CHUNK_MAX);
-        assert!(seen.borrow().concat().ends_with("aend"));
+        shown.waiting.push(&word[..2]);
+        assert_eq!(shown.next(false), "");
+        assert_eq!(shown.next(false), "n");
+        shown.waiting.push(&word[2..]);
+        assert_eq!(shown.next(true), "é");
     }
 
     #[test]

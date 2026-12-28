@@ -240,9 +240,7 @@ impl Stall {
 fn failure_target(tool: &str, args: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     crate::tools::tool_path_arg(tool, &value)
-        .or_else(|| {
-            crate::tools::shell::command_with_dir(&value)
-        })
+        .or_else(|| crate::tools::shell::command_with_dir(&value))
         .unwrap_or_else(|| args.trim().to_string())
         .trim()
         .to_string()

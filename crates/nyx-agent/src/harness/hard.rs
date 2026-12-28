@@ -2614,12 +2614,13 @@ mod tests {
         }
         // `working_directory` counts as the `cd` it stands for.
         let class = |args: &str| hard_class("run_terminal_command", args);
-        let typed = class(r#"{"command":"cd ~/.ssh && cat id_ed25519"}"#);
-        assert_eq!(typed, Some(HardClass::Credentials));
+        let typed = class(r#"{"command":"cd ~/.claude && echo x > settings.json"}"#);
+        assert!(typed.is_some());
         assert_eq!(
-            class(r#"{"command":"cat id_ed25519","working_directory":"~/.ssh"}"#),
+            class(r#"{"command":"echo x > settings.json","working_directory":"~/.claude"}"#),
             typed
         );
+        assert_eq!(class(r#"{"command":"echo x > settings.json"}"#), None);
         // A connection that needs a token is credentials by its args; the name stays soft.
         assert_eq!(
             hard_class(

@@ -310,6 +310,16 @@ describe("live output", () => {
     expect(applyEvent(items, wrote("late"))).toBe(items);
   });
 
+  it("goes on after a message steers the running turn, and the result still ends the same step", () => {
+    const steered: Item = { kind: "user", text: "also lint", steered: true };
+    let items: Item[] = [...play([{ kind: "user", text: "build" }], [[1, start], [2, wrote("one\n")]]), steered];
+    items = play(items, [[3, wrote("two\n")]]);
+    expect(step(items)).toMatchObject({ live: "one\ntwo\n" });
+    items = play(items, [[4, { ...start, status: "completed", detail: "exit 0" }]]);
+    expect(items.filter((item) => item.kind === "tool")).toHaveLength(1);
+    expect(step(items)).toMatchObject({ status: "completed", detail: "exit 0" });
+  });
+
   it("leaves other calls and earlier turns alone", () => {
     const items: Item[] = [...play([{ kind: "user", text: "build" }], [[1, start]]), { kind: "user", text: "again" }];
     expect(applyEvent(items, wrote("x"))).toBe(items);

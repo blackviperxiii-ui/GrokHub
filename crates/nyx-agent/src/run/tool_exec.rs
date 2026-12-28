@@ -1773,8 +1773,9 @@ fn send_once(
     };
     claim.dispatched();
     let wire = side_effects::wire_key(claim.key());
-    let (out, usage) =
-        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, id, on_event));
+    let (out, usage) = crate::mcp::idem::pinned(&wire, || {
+        dispatch_tool_call(input, gate, call, id, on_event)
+    });
     claim.ended(side_effects::ended_from(
         out.failed,
         out.error_kind == Some(ToolErrorKind::Timeout),
@@ -1842,11 +1843,9 @@ pub(super) fn action_line(name: &str, arguments: &str) -> String {
                 })
             })
             .or_else(|| field("url")),
-        "run_terminal_command" => {
-            tools::shell::command_with_dir(&value)
-                .map(|line| line.trim().to_string())
-                .filter(|line| !line.is_empty())
-        }
+        "run_terminal_command" => tools::shell::command_with_dir(&value)
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty()),
         // `message` is what gets sent when both are set.
         "send_subagent_message" if field("message").is_some() => None,
         // Who gets the work, then the work.

@@ -195,6 +195,7 @@ import {
   thoughtsShown,
   toolState,
   traceLabel,
+  turnTool,
   restartClock,
   updatedTool,
   withLive,
@@ -606,14 +607,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items.slice(0, at), { ...event }, ...items.slice(at)];
     }
     case "tool": {
-      let at = -1;
-      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
-        const item = items[i];
-        if (item.kind === "tool" && item.id === event.id) {
-          at = i;
-          break;
-        }
-      }
+      const at = turnTool(items, event.id);
       const was = items[at];
       if (was?.kind !== "tool" || isNewCall(was, event)) return [...items, { ...event }];
       return items.map((item, i) => (i === at ? updatedTool(was, event) : item));

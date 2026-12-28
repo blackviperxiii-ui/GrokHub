@@ -1939,8 +1939,14 @@ mod tests {
         let (command, timeout) = first_then_second();
         let args = serde_json::json!({"command": command, "timeout": timeout});
         let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
-        let out =
-            crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt), None);
+        let out = crate::tools::shell::run_adoptable(
+            &dir,
+            None,
+            &args,
+            &|| false,
+            Some(&mut adopt),
+            None,
+        );
         assert!(!out.failed, "{}", out.text);
         assert!(
             out.text.contains("moved to the background as task t1"),
@@ -2036,8 +2042,14 @@ mod tests {
         let args = serde_json::json!({"command": command, "timeout": timeout});
         let mut adopt = |proc| hub.adopt(proc, &dir, command, None);
         let started = Instant::now();
-        let out =
-            crate::tools::shell::run_adoptable(&dir, None, &args, &|| false, Some(&mut adopt), None);
+        let out = crate::tools::shell::run_adoptable(
+            &dir,
+            None,
+            &args,
+            &|| false,
+            Some(&mut adopt),
+            None,
+        );
         assert!(out.failed, "{}", out.text);
         assert!(
             out.text.contains(&format!("timed out after {timeout}ms")),
@@ -2482,8 +2494,12 @@ mod tests {
         let fg = hub
             .register_agent(None, "foreground", no_kill(), "grok-code-fast")
             .unwrap();
-        hub.spawn_for(&dir, &plain(&dir, "sleep 60 & echo $! > fg.pid; wait"), Some(&fg))
-            .unwrap();
+        hub.spawn_for(
+            &dir,
+            &plain(&dir, "sleep 60 & echo $! > fg.pid; wait"),
+            Some(&fg),
+        )
+        .unwrap();
         let fg_pid = wait_pid(&dir.join("fg.pid"));
 
         // Background helper command (no owner).
@@ -2492,8 +2508,12 @@ mod tests {
         let bg_pid = wait_pid(&dir.join("bg.pid"));
 
         // Worktree helper: another command owned by the foreground agent.
-        hub.spawn_for(&dir, &plain(&dir, "sleep 60 & echo $! > wt.pid; wait"), Some(&fg))
-            .unwrap();
+        hub.spawn_for(
+            &dir,
+            &plain(&dir, "sleep 60 & echo $! > wt.pid; wait"),
+            Some(&fg),
+        )
+        .unwrap();
         let wt_pid = wait_pid(&dir.join("wt.pid"));
 
         crate::session_tools::set_todos_in_cache(

@@ -66,13 +66,22 @@ export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "to
 /** Characters of live output a running step keeps. */
 export const LIVE_MAX = 16_000;
 
-/** Where the step `id` of this turn still runs, or -1. */
-export function liveTool(items: readonly { kind: string }[], id: string): number {
-  for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
-    const item = items[i] as Item;
-    if (item.kind === "tool" && item.id === id) return toolState(item.status) === "running" ? i : -1;
+/** Where the newest step `id` of this turn is, or -1. A message sent into the
+ * running turn doesn't start another one. */
+export function turnTool(items: readonly Item[], id: string): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user" && !item.steered) return -1;
+    if (item.kind === "tool" && item.id === id) return i;
   }
   return -1;
+}
+
+/** Where the step `id` of this turn still runs, or -1. */
+export function liveTool(items: readonly Item[], id: string): number {
+  const at = turnTool(items, id);
+  const item = items[at];
+  return item?.kind === "tool" && toolState(item.status) === "running" ? at : -1;
 }
 
 /** A running step after more output, keeping only the newest part. */

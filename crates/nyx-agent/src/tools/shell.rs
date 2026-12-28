@@ -27,7 +27,7 @@ pub fn schema() -> Value {
     let description = if super::registry::bound_chat_only() {
         super::pc_scope::PC_SHELL_DESCRIPTION
     } else {
-        "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; a stop ends the whole process tree (SIGTERM, then SIGKILL after 2 seconds)."
+        "Run a shell command in the workspace. Bash on Linux, PowerShell on Windows. timeout is milliseconds (default 120000, max 300000). Timeout may move it to the background; halt kills it."
     };
     json!({
         "type": "function",
@@ -38,9 +38,9 @@ pub fn schema() -> Value {
             "properties": {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
-                "is_background": {"type": "boolean", "description": "Start the command and return a task id immediately. Read it with get_command_or_subagent_output."},
-                "working_directory": {"type": "string", "description": "Folder to run in, absolute or relative to the workspace. Default is the workspace. Use this instead of cd."},
-                "pty": {"type": "boolean", "description": "Run in a terminal, for a program that acts differently without one. stderr joins stdout, and nobody can type into it. Default false."}
+                "is_background": {"type": "boolean", "description": "Return a task id immediately. Read it with get_command_or_subagent_output."},
+                "working_directory": {"type": "string", "description": "Folder to run in, instead of cd. Default is the workspace."},
+                "pty": {"type": "boolean", "description": "Run in a terminal, for programs that need one. No input."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -854,9 +854,18 @@ impl BgProc {
     }
 
     /// Stops the tree gracefully. [`BgProc::killer`] still ends it at once
-    /// when it runs meanwhile.
+    /// when it runs meanwhile. Once the command itself ended, its id may
+    /// belong to another process, so nothing is signaled.
     pub(crate) fn stopper(&self) -> Stopper {
-        Arc::clone(&self.stop)
+        let stop = Arc::clone(&self.stop);
+        let armed = Arc::clone(&self.armed);
+        Arc::new(move || {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                stop()
+            } else {
+                "the command had already ended, so nothing was signaled"
+            }
+        })
     }
 
     pub(crate) fn kill_tree(&self) {
@@ -1005,7 +1014,8 @@ fn in_terminal(
             &mut theirs,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            // Linux takes a const pointer here, macOS a mut one.
+            std::ptr::from_mut(&mut size),
         );
         if opened != 0 {
             return Err(std::io::Error::last_os_error());
@@ -1421,8 +1431,8 @@ pub(crate) fn kill_group(pgid: i32) {
     signal_tree(pgid, libc::SIGKILL);
 }
 
-/// Sends `signal` to the group `pgid`, and on Linux to every other process
-/// of the session it leads, such as the jobs of an interactive shell.
+/// Sends `signal` to the group `pgid`, and on Linux and macOS to every other
+/// process of the session it leads, such as the jobs of an interactive shell.
 #[cfg(unix)]
 fn signal_tree(pgid: i32, signal: i32) {
     if pgid <= 1 {
@@ -1469,7 +1479,33 @@ fn live_members(pgid: i32) -> Vec<Member> {
     entries.flatten().filter_map(member).collect()
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+/// A dead process counts until its parent collects it: the caller does that
+/// for its own child, and launchd for the rest.
+#[cfg(target_os = "macos")]
+fn live_members(pgid: i32) -> Vec<Member> {
+    let mut pids = vec![0i32; 4096];
+    let count = loop {
+        let bytes = i32::try_from(std::mem::size_of_val(&pids[..])).unwrap_or(i32::MAX);
+        // SAFETY: writes at most `bytes` bytes of pids into the buffer.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        let count = usize::try_from(count).unwrap_or(0);
+        if count < pids.len() {
+            break count;
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+    let member = |pid: i32| {
+        // SAFETY: both only read a process's ids, and answer -1 when it is gone.
+        let (group, session) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+        (pid > 0 && (group == pgid || session == pgid)).then_some(Member { pid, group })
+    };
+    pids[..count].iter().copied().filter_map(member).collect()
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
 fn live_members(pgid: i32) -> Vec<Member> {
     // SAFETY: signal 0 only asks if the group has a process.
     let alive = unsafe { libc::kill(-pgid, 0) } == 0;
@@ -1484,6 +1520,14 @@ fn live_members(pgid: i32) -> Vec<Member> {
 const ENDED_ON_TERM: &str = "stopped with SIGTERM";
 #[cfg(unix)]
 const ENDED_ON_KILL: &str = "still running 2 seconds after SIGTERM, so it was ended with SIGKILL";
+
+#[cfg(unix)]
+const NOT_ENDED: &str =
+    "sent SIGTERM and then SIGKILL, but some of its processes are still running";
+/// How long processes get to be gone after SIGKILL before one counts as
+/// still running, such as one that runs as another user.
+#[cfg(unix)]
+const KILL_SETTLE: Duration = Duration::from_millis(500);
 
 /// Asks the tree of `pgid` to end with SIGTERM, waits up to [`STOP_GRACE`]
 /// for every process of it to go, then ends what is left with SIGKILL.
@@ -1501,8 +1545,19 @@ fn stop_group(pgid: i32, reap: &mut dyn FnMut()) -> &'static str {
             return ENDED_ON_TERM;
         }
         if Instant::now() >= deadline {
-            kill_group(pgid);
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    kill_group(pgid);
+    let deadline = Instant::now() + KILL_SETTLE;
+    loop {
+        reap();
+        if live_members(pgid).is_empty() {
             return ENDED_ON_KILL;
+        }
+        if Instant::now() >= deadline {
+            return NOT_ENDED;
         }
         std::thread::sleep(POLL);
     }
@@ -1896,9 +1951,13 @@ mod tests {
         assert!(out.failed);
         assert_eq!(out.text, *crate::sudo_pass::HELPER_REFUSAL);
         assert_eq!(
-            super::spawn_background(&super::Launch::new(&dir, "echo \"$SUDO_ASKPASS\"", &json!({})))
-                .err()
-                .as_deref(),
+            super::spawn_background(&super::Launch::new(
+                &dir,
+                "echo \"$SUDO_ASKPASS\"",
+                &json!({})
+            ))
+            .err()
+            .as_deref(),
             Some(*crate::sudo_pass::HELPER_REFUSAL)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2275,7 +2334,11 @@ mod tests {
         let command = "test -t 0 && test -t 1 && test -t 2 && echo terminal; stty size; printf '10%%\\r\\033[32m100%%\\033[0m\\n'; (: </dev/tty) && echo controlling";
         let out = run(&dir, &json!({"command": command, "pty": true}), &|| false);
         assert_eq!(out.text, "exit 0\nterminal\n40 120\n100%\ncontrolling");
-        let plain = run(&dir, &json!({"command": "test -t 1 && echo terminal"}), &|| false);
+        let plain = run(
+            &dir,
+            &json!({"command": "test -t 1 && echo terminal"}),
+            &|| false,
+        );
         assert_eq!(plain.text, "exit 1");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2325,7 +2388,11 @@ mod tests {
             &stop_when("a"),
         );
         assert!(tidy.text.starts_with("killed\ntidied\n"), "{}", tidy.text);
-        assert!(tidy.text.ends_with("\n(stopped with SIGTERM)"), "{}", tidy.text);
+        assert!(
+            tidy.text.ends_with("\n(stopped with SIGTERM)"),
+            "{}",
+            tidy.text
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let started = Instant::now();
@@ -2371,8 +2438,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("in side")).unwrap();
         std::fs::write(dir.join("file"), "").unwrap();
         let other = scratch("cwd-other");
-        let pwd = |at: &str| run(&dir, &json!({"command": "pwd", "working_directory": at}), &|| false);
-        let shown = |path: &std::path::Path| format!("exit 0\n{}", path.canonicalize().unwrap().display());
+        let pwd = |at: &str| {
+            run(
+                &dir,
+                &json!({"command": "pwd", "working_directory": at}),
+                &|| false,
+            )
+        };
+        let shown =
+            |path: &std::path::Path| format!("exit 0\n{}", path.canonicalize().unwrap().display());
         assert_eq!(pwd("in side").text, shown(&dir.join("in side")));
         // Outside the workspace is fine: full PC access.
         assert_eq!(pwd(&other.display().to_string()).text, shown(&other));
@@ -2380,7 +2454,8 @@ mod tests {
         let gone = pwd("nope");
         assert!(gone.failed);
         assert!(
-            gone.text.starts_with("working_directory `nope` can't be opened"),
+            gone.text
+                .starts_with("working_directory `nope` can't be opened"),
             "{}",
             gone.text
         );
@@ -2404,7 +2479,10 @@ mod tests {
             line(json!({"command": "cat id", "working_directory": "~/.ssh"})),
             "cd ~/'.ssh' && cat id"
         );
-        assert_eq!(line(json!({"command": "ls", "working_directory": "~"})), "cd ~ && ls");
+        assert_eq!(
+            line(json!({"command": "ls", "working_directory": "~"})),
+            "cd ~ && ls"
+        );
     }
 
     #[test]
@@ -2863,8 +2941,7 @@ mod win {
     use super::{CapBuf, Ended, Launch, POLL, PTY_COLS, PTY_ROWS, STOP_GRACE};
 
     /// A plain Windows process has no signal to answer.
-    const ENDED_BY_JOB: &str =
-        "ended at once with its whole process tree: Windows has no SIGTERM";
+    const ENDED_BY_JOB: &str = "ended at once with its whole process tree: Windows has no SIGTERM";
     const ENDED_ON_CTRL_C: &str = "stopped with Ctrl+C";
     const ENDED_AFTER_CTRL_C: &str =
         "still running 2 seconds after Ctrl+C, so its whole process tree was ended";
@@ -2879,7 +2956,8 @@ mod win {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<super::HookProc, String> {
-        let mut child = JobChild::spawn_io(cwd, command, stdin, env, [CapBuf::new(), CapBuf::new()])?;
+        let mut child =
+            JobChild::spawn_io(cwd, command, stdin, env, [CapBuf::new(), CapBuf::new()])?;
         let started = Instant::now();
         let timed_out = loop {
             if started.elapsed() >= timeout {

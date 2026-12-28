@@ -2266,11 +2266,7 @@ mod tests {
             Self::asked("do the thing", name, arguments)
         }
 
-        fn asked(
-            ask: &'static str,
-            name: &'static str,
-            arguments: serde_json::Value,
-        ) -> Arc<Self> {
+        fn asked(ask: &'static str, name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
             Arc::new(Self {
                 ask,
                 name,
