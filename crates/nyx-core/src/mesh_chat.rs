@@ -25,6 +25,7 @@ use crate::hub_sync::{
 };
 
 /// Maximum attachment size synced across the mesh (matches composer image cap: 8 MiB).
+/// A bigger 3D model stays on the device it was attached on.
 pub const MAX_ATTACHMENT_BYTES: u64 = crate::attach::IMAGE_FILE_CAP;
 /// Default raw payload bytes per attachment blob chunk (128 KiB).
 pub const BLOB_CHUNK_BYTES: usize = 128 * 1024;

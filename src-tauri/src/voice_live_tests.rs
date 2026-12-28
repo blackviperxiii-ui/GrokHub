@@ -119,7 +119,7 @@ fn a_whole_reply_drops_thinking_lines() {
 fn a_reply_already_in_the_chat_is_cut_into_pieces_without_voice_mode() {
     assert_eq!(
         reply_pieces("## Done\nThe **fix** is in. See [the notes](https://example.com).\n```sh\nls\n```\n- Next: test"),
-        ["Done.", "The fix is in.", "See the notes.", "Next: test"]
+        ["Done.", "The fix is in.", "See the notes.", "Next: test."]
     );
     assert_eq!(reply_pieces("```sh\nls\n```"), Vec::<String>::new());
 }

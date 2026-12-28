@@ -4,27 +4,34 @@
 //! Each page's content is inflated and its character codes are mapped to
 //! Unicode the way the font says (`ToUnicode`, else its encoding). Where the
 //! text sits decides the spaces and line breaks. There is no OCR, so a scanned
-//! page has no text. A PDF is outside data: every inflated byte counts against
-//! [`INFLATED_MAX`], and a broken part is skipped, never a panic.
+//! page has no text. A PDF is outside data: everything read or unpacked draws
+//! on [`WORK_MAX`] and everything kept on [`ITEMS_MAX`] and [`CODES_MAX`], so a
+//! hostile one ends soon. A broken part is skipped, never a panic.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::rc::Rc;
 
-/// All the bytes one PDF may unpack to, each use of a shared part counted.
-const INFLATED_MAX: usize = 64 * 1024 * 1024;
+/// Bytes one PDF may have read, copied and unpacked, each use counted.
+const WORK_MAX: usize = 256 * 1024 * 1024;
+/// The most one stream, or one page's content, unpacks to.
+const STREAM_MAX: usize = 64 * 1024 * 1024;
+/// What a stream, a font or a page folder costs at least, so many tiny ones
+/// can't go on for long.
+const STEP_COST: usize = 1024;
 /// All the text one PDF may give.
 const TEXT_MAX: usize = 8 * 1024 * 1024;
 /// Codes and widths all the fonts of one PDF may list.
-const CODES_MAX: usize = 1 << 20;
+const CODES_MAX: usize = 1 << 21;
 /// Letters one code may stand for.
 const UNITS_MAX: usize = 32;
-/// Items kept of one array, or of one command's operands.
-const ITEMS_MAX: usize = 1 << 20;
-/// What unpacking a stream costs at least, so tiny ones can't loop for long.
-const STREAM_COST: usize = 1024;
+/// Values kept from the whole file.
+const ITEMS_MAX: usize = 1 << 21;
+/// Values one command of a page's content may take.
+const OPERANDS_MAX: usize = 1 << 18;
 /// Nested arrays, page folders and forms.
 const DEPTH_MAX: usize = 32;
 const PAGES_MAX: usize = 10_000;
@@ -57,18 +64,29 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
     bytes.trim_ascii_start().starts_with(b"%PDF-")
 }
 
+/// Said in place of the pages past [`WORK_MAX`] or [`TEXT_MAX`].
+const CUT_NOTE: &str = "[The rest of this PDF is too big to read here.]";
+
 /// The text of every page, in order; a page with none is empty.
 pub fn pages(bytes: &[u8]) -> Result<Vec<String>, PdfError> {
+    pages_within(bytes, WORK_MAX)
+}
+
+fn pages_within(bytes: &[u8], work: usize) -> Result<Vec<String>, PdfError> {
     if !is_pdf(bytes) {
         return Err(PdfError::NotPdf);
     }
-    let doc = Doc::read(bytes);
+    let doc = Doc::read(bytes, work);
     if doc.locked {
         return Err(PdfError::Locked);
     }
     let mut left = TEXT_MAX;
     let mut out = Vec::new();
     for page in doc.pages() {
+        if left == 0 || doc.work.get() == 0 {
+            out.push(CUT_NOTE.to_string());
+            break;
+        }
         let mut show = Show::new(&doc, left);
         show.run(&doc.contents(page.contents), page.resources, 0);
         left = show.left;
@@ -158,11 +176,20 @@ impl Obj {
 struct Lexer<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// Values arrays and dictionaries may still keep; past it they are read
+    /// and dropped.
+    room: usize,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(bytes: &'a [u8], at: usize) -> Self {
-        Self { bytes, at }
+    fn new(bytes: &'a [u8], at: usize, room: usize) -> Self {
+        Self { bytes, at, room }
+    }
+
+    fn keep(&mut self) -> bool {
+        let keep = self.room > 0;
+        self.room = self.room.saturating_sub(1);
+        keep
     }
 
     fn peek(&self) -> Option<u8> {
@@ -217,7 +244,7 @@ impl<'a> Lexer<'a> {
                         return Some(Obj::Arr(items));
                     }
                     let item = self.next(depth + 1)?;
-                    if items.len() < ITEMS_MAX {
+                    if self.keep() {
                         items.push(item);
                     }
                 }
@@ -274,7 +301,18 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             let value = self.next(depth + 1)?;
-            out.insert(key, value);
+            if self.keep() {
+                out.insert(key, value);
+            }
+        }
+    }
+
+    /// A few blanks and no comment: a look ahead must not read on and on.
+    fn skip_blanks(&mut self) {
+        for _ in 0..8 {
+            if self.peek().is_some_and(is_space) {
+                self.at += 1;
+            }
         }
     }
 
@@ -288,10 +326,10 @@ impl<'a> Lexer<'a> {
         };
         if let Ok(id) = text.parse::<u32>() {
             let back = self.at;
-            self.skip_space();
+            self.skip_blanks();
             let gen_word = self.word();
             if !gen_word.is_empty() && gen_word.iter().all(u8::is_ascii_digit) {
-                self.skip_space();
+                self.skip_blanks();
                 if self.word() == b"R" {
                     return Obj::Ref(id);
                 }
@@ -429,8 +467,8 @@ struct Doc<'a> {
     bytes: &'a [u8],
     objs: HashMap<u32, Entry>,
     locked: bool,
-    /// Bytes still allowed to unpack.
-    left: Cell<usize>,
+    /// Bytes still allowed to read, copy or unpack.
+    work: Cell<usize>,
     /// Codes and widths the fonts may still list.
     codes: Cell<usize>,
     /// Each font once, by where its dictionary sits in `objs`.
@@ -441,34 +479,36 @@ struct Doc<'a> {
 impl<'a> Doc<'a> {
     /// Finds every object by its `12 0 obj` mark. The file's own index is not
     /// used, so a file with a damaged one still reads.
-    fn read(bytes: &'a [u8]) -> Self {
+    fn read(bytes: &'a [u8], work: usize) -> Self {
         let mut doc = Doc {
             bytes,
             objs: HashMap::new(),
             locked: false,
-            left: Cell::new(INFLATED_MAX),
+            work: Cell::new(work),
             codes: Cell::new(CODES_MAX),
             fonts: RefCell::new(HashMap::new()),
             plain: Rc::new(Font::plain()),
         };
-        // Reading what never closes over and over must not go on for long.
-        let mut wasted = bytes.len().saturating_mul(4);
+        let mut room = ITEMS_MAX;
         let mut at = 0;
         while let Some(mark) = find(bytes, b"obj", at) {
             at = mark + 3;
+            if room == 0 || doc.work.get() == 0 {
+                break;
+            }
             let Some(id) = id_before(bytes, mark) else {
                 continue;
             };
-            let mut lex = Lexer::new(bytes, at);
-            let Some(obj) = lex.next(0) else {
-                match wasted.checked_sub(lex.at - at) {
-                    Some(left) => wasted = left,
-                    None => break,
-                }
+            let mut lex = Lexer::new(bytes, at, room - 1);
+            let read = lex.next(0);
+            let end = lex.at.min(bytes.len());
+            lex.skip_space();
+            doc.spend(lex.at - at);
+            room = lex.room;
+            let Some(obj) = read else {
                 continue;
             };
-            at = at.max(lex.at.min(bytes.len()));
-            lex.skip_space();
+            at = end;
             let mut stream = None;
             if let (true, Some(dict)) = (lex.starts(b"stream"), obj.dict()) {
                 let mut from = lex.at + 6;
@@ -498,23 +538,29 @@ impl<'a> Doc<'a> {
         let mut from = 0;
         while let Some(mark) = find(bytes, b"trailer", from) {
             from = mark + 7;
-            let mut lex = Lexer::new(bytes, from);
+            let mut lex = Lexer::new(bytes, from, OPERANDS_MAX);
             if let Some(Obj::Dict(d)) = lex.next(0) {
                 doc.locked |= d.contains_key("Encrypt");
             }
-            match wasted.checked_sub(lex.at - from) {
-                Some(left) => wasted = left,
-                None => break,
+            if !doc.spend(lex.at - from) {
+                break;
             }
         }
         if !doc.locked {
-            doc.unpack_object_streams();
+            doc.unpack_object_streams(room);
         }
         doc
     }
 
+    /// Draws on the file's allowance; `false` once it is used up.
+    fn spend(&self, bytes: usize) -> bool {
+        let left = self.work.get().saturating_sub(bytes);
+        self.work.set(left);
+        left > 0
+    }
+
     /// Objects kept inside compressed streams (PDF 1.5 and later).
-    fn unpack_object_streams(&mut self) {
+    fn unpack_object_streams(&mut self, mut room: usize) {
         let mut packs: Vec<(usize, u32)> = self
             .objs
             .iter()
@@ -533,9 +579,8 @@ impl<'a> Doc<'a> {
                 continue;
             };
             let data = self.stream(id);
-            let mut head = Lexer::new(&data, 0);
-            let mut left = data.len().saturating_mul(4);
-            while head.at < first as usize {
+            let mut head = Lexer::new(&data, 0, 0);
+            while head.at < first as usize && room > 0 {
                 let (Some(Obj::Num(num)), Some(Obj::Num(off))) = (head.next(0), head.next(0))
                 else {
                     break;
@@ -545,14 +590,14 @@ impl<'a> Doc<'a> {
                 if self.objs.get(&id).is_some_and(|old| old.at >= at) {
                     continue;
                 }
-                let mut lex = Lexer::new(&data, from);
+                let mut lex = Lexer::new(&data, from, room - 1);
                 if let Some(obj) = lex.next(0) {
                     let stream = None;
                     self.objs.insert(id, Entry { obj, stream, at });
                 }
-                match left.checked_sub(lex.at - from) {
-                    Some(rest) => left = rest,
-                    None => break,
+                room = lex.room;
+                if !self.spend(lex.at - from) {
+                    return;
                 }
             }
         }
@@ -594,19 +639,29 @@ impl<'a> Doc<'a> {
                 .collect(),
             other => other.name().into_iter().collect(),
         };
-        let max = self.left.get();
-        let raw = &self.bytes[from..to];
-        let mut data = raw[..raw.len().min(max)].to_vec();
+        const KNOWN: [&str; 6] = [
+            "FlateDecode",
+            "Fl",
+            "ASCIIHexDecode",
+            "AHx",
+            "ASCII85Decode",
+            "A85",
+        ];
+        if !self.spend(STEP_COST) || filters.iter().any(|f| !KNOWN.contains(f)) {
+            return Vec::new();
+        }
+        let mut data = Cow::Borrowed(&self.bytes[from..to]);
         for filter in filters {
-            data = match filter {
+            self.spend(data.len());
+            let max = self.work.get().min(STREAM_MAX);
+            data = Cow::Owned(match filter {
                 "FlateDecode" | "Fl" => inflate(&data, max),
                 "ASCIIHexDecode" | "AHx" => unhex(&data),
-                "ASCII85Decode" | "A85" => un85(&data, max),
-                _ => return Vec::new(),
-            };
+                _ => un85(&data, max),
+            });
         }
-        self.left.set(max.saturating_sub(data.len() + STREAM_COST));
-        data
+        self.spend(data.len());
+        data.into_owned()
     }
 
     /// A page's content: one stream, or several that read as one.
@@ -618,6 +673,9 @@ impl<'a> Doc<'a> {
         }
         let mut out = Vec::new();
         for part in self.get(contents).arr() {
+            if out.len() >= STREAM_MAX || self.work.get() == 0 {
+                break;
+            }
             if let Obj::Ref(id) = part {
                 out.extend(self.stream(*id));
                 out.push(b'\n');
@@ -669,7 +727,8 @@ impl<'a> Doc<'a> {
         seen: &mut HashSet<u32>,
         out: &mut Vec<Page<'d>>,
     ) {
-        if depth > DEPTH_MAX || out.len() >= PAGES_MAX {
+        // Each visit costs: folders that share their pages multiply them.
+        if depth > DEPTH_MAX || out.len() >= PAGES_MAX || !self.spend(STEP_COST) {
             return;
         }
         if let Obj::Ref(id) = node
@@ -698,9 +757,12 @@ impl<'a> Doc<'a> {
         else {
             return self.plain.clone();
         };
-        let key = std::ptr::from_ref(slot) as usize;
+        let key = std::ptr::from_ref(slot).addr();
         if let Some(font) = self.fonts.borrow().get(&key) {
             return font.clone();
+        }
+        if !self.spend(STEP_COST) {
+            return self.plain.clone();
         }
         let font = Rc::new(Font::read(self, slot));
         self.fonts.borrow_mut().insert(key, font.clone());
@@ -741,8 +803,8 @@ fn id_before(bytes: &[u8], mark: usize) -> Option<u32> {
 fn stream_end(bytes: &[u8], from: usize, length: Option<&Obj>) -> usize {
     if let Some(Obj::Num(len)) = length {
         let to = from.saturating_add(*len as usize);
-        let mut lex = Lexer::new(bytes, to);
-        lex.skip_space();
+        let mut lex = Lexer::new(bytes, to, 0);
+        lex.skip_blanks();
         if to <= bytes.len() && lex.starts(b"endstream") {
             return to;
         }
@@ -773,24 +835,24 @@ fn inflate(data: &[u8], max: usize) -> Vec<u8> {
 struct CodeMap {
     /// How many bytes a code has, by the range it falls in.
     spaces: Vec<(Vec<u8>, Vec<u8>)>,
-    codes: HashMap<(usize, u32), String>,
+    codes: HashMap<u32, String>,
 }
 
 impl CodeMap {
     fn read(doc: &Doc<'_>, data: &[u8]) -> Self {
         let mut map = Self::default();
-        let mut lex = Lexer::new(data, 0);
+        let mut lex = Lexer::new(data, 0, ITEMS_MAX);
         let mut held: Vec<Obj> = Vec::new();
         while let Some(obj) = lex.next(0) {
             let Obj::Word(word) = obj else {
-                if held.len() < ITEMS_MAX {
+                if held.len() < OPERANDS_MAX {
                     held.push(obj);
                 }
                 continue;
             };
             match word.as_slice() {
                 b"endcodespacerange" => {
-                    for pair in held.chunks_exact(2) {
+                    for pair in held.as_chunks::<2>().0 {
                         if let [Obj::Str(lo), Obj::Str(hi)] = pair
                             && lo.len() == hi.len()
                             && (1..=4).contains(&lo.len())
@@ -801,18 +863,18 @@ impl CodeMap {
                     }
                 }
                 b"endbfchar" => {
-                    for pair in held.chunks_exact(2) {
+                    for pair in held.as_chunks::<2>().0 {
                         if let [Obj::Str(code), Obj::Str(to)] = pair
                             && doc.code_room()
                         {
-                            map.codes.insert((code.len(), number(code)), utf16(to));
+                            map.codes.insert(number(code), utf16(to));
                         }
                     }
                 }
                 b"endbfrange" => {
-                    for row in held.chunks_exact(3) {
+                    for row in held.as_chunks::<3>().0 {
                         if let [Obj::Str(lo), Obj::Str(hi), to] = row {
-                            map.add_range(doc, lo, hi, to);
+                            map.add_range(doc, number(lo), number(hi), to);
                         }
                     }
                 }
@@ -823,8 +885,7 @@ impl CodeMap {
         map
     }
 
-    fn add_range(&mut self, doc: &Doc<'_>, lo: &[u8], hi: &[u8], to: &Obj) {
-        let (from, last) = (number(lo), number(hi));
+    fn add_range(&mut self, doc: &Doc<'_>, from: u32, last: u32, to: &Obj) {
         match to {
             Obj::Str(first) => {
                 let units: Vec<u16> = units(first);
@@ -838,7 +899,7 @@ impl CodeMap {
                     let mut text = head.to_vec();
                     text.push(tail.wrapping_add((code - from) as u16));
                     let text = String::from_utf16_lossy(&text);
-                    self.codes.insert((lo.len(), code), text);
+                    self.codes.insert(code, text);
                 }
             }
             Obj::Arr(each) => {
@@ -846,7 +907,7 @@ impl CodeMap {
                     if let Obj::Str(to) = to
                         && doc.code_room()
                     {
-                        self.codes.insert((lo.len(), code), utf16(to));
+                        self.codes.insert(code, utf16(to));
                     }
                 }
             }
@@ -879,9 +940,11 @@ fn units(bytes: &[u8]) -> Vec<u16> {
         return vec![u16::from(*one)];
     }
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(UNITS_MAX)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .map(|unit| u16::from_be_bytes(*unit))
         .collect()
 }
 
@@ -890,11 +953,15 @@ fn utf16(bytes: &[u8]) -> String {
 }
 
 struct Font {
-    /// Codes are two bytes (a composite font), not one.
+    /// A composite font, whose codes may be two bytes.
     wide: bool,
+    /// Codes are two bytes whatever `map` says.
+    always_two: bool,
     map: CodeMap,
-    /// What each one-byte code shows without a map.
-    simple: Vec<String>,
+    /// A one-byte font's codes past 127 are Mac Roman, not Windows Latin.
+    mac: bool,
+    /// The one-byte codes the encoding names a glyph for.
+    named: HashMap<u32, String>,
     /// The two-byte codes are UTF-16 themselves.
     utf16: bool,
     /// Widths in letter sizes.
@@ -907,8 +974,10 @@ impl Font {
     fn plain() -> Self {
         Self {
             wide: false,
+            always_two: false,
             map: CodeMap::default(),
-            simple: (0..=255).map(|b| latin(b).to_string()).collect(),
+            mac: false,
+            named: HashMap::new(),
             utf16: false,
             widths: HashMap::new(),
             other_width: 0.5,
@@ -924,29 +993,26 @@ impl Font {
         }
         let encoding = doc.at(slot, "Encoding");
         if font.wide {
-            font.utf16 = encoding
-                .name()
-                .is_some_and(|n| n.contains("UCS2") || n.contains("UTF16"));
+            let name = encoding.name().unwrap_or_default();
+            font.utf16 = name.contains("UCS2") || name.contains("UTF16");
+            font.always_two = font.utf16 || name.starts_with("Identity");
             let below = doc.at(slot, "DescendantFonts").arr().first();
             font.wide_widths(doc, below.unwrap_or(&Obj::Null));
         } else {
             let base = encoding
                 .name()
                 .or_else(|| doc.at(encoding, "BaseEncoding").name());
-            if base == Some("MacRomanEncoding") {
-                for (code, c) in (128u16..).zip(MAC_ROMAN.chars()) {
-                    font.simple[usize::from(code)] = c.to_string();
-                }
-            }
-            let mut code = 0usize;
+            font.mac = base == Some("MacRomanEncoding");
+            let mut code = 0u32;
             for item in doc.at(encoding, "Differences").arr() {
+                if !doc.code_room() {
+                    break;
+                }
                 match doc.get(item) {
-                    Obj::Num(n) => code = *n as usize,
+                    Obj::Num(n) => code = *n as u32,
                     Obj::Name(glyph) => {
-                        if let (Some(slot), Some(text)) =
-                            (font.simple.get_mut(code), glyph_text(glyph))
-                        {
-                            *slot = text;
+                        if let Some(text) = glyph_text(glyph) {
+                            font.named.insert(code, text);
                         }
                         code = code.saturating_add(1);
                     }
@@ -1005,22 +1071,34 @@ impl Font {
         self.wide || !self.widths.is_empty()
     }
 
+    /// What a one-byte code shows when nothing in the font says.
+    fn letter(&self, code: u8) -> char {
+        match code.checked_sub(128) {
+            Some(at) if self.mac => MAC_ROMAN.chars().nth(at.into()).unwrap_or(' '),
+            _ => latin(code),
+        }
+    }
+
     /// The code at the start of `bytes`: its length, width and text.
     fn next(&self, bytes: &[u8]) -> (usize, u32, String) {
-        let len = self
-            .map
-            .code_len(bytes)
-            .unwrap_or(if self.wide { 2 } else { 1 })
-            .min(bytes.len());
+        let len = match (self.wide, self.always_two) {
+            (false, _) => 1,
+            (true, true) => 2,
+            (true, false) => self.map.code_len(bytes).unwrap_or(2),
+        }
+        .min(bytes.len());
         let code = number(&bytes[..len]);
-        let text = if let Some(text) = self.map.codes.get(&(len, code)) {
+        let text = if let Some(text) = self.map.codes.get(&code) {
             text.clone()
         } else if self.utf16 {
             char::from_u32(code).map(String::from).unwrap_or_default()
         } else if self.wide {
             String::new()
         } else {
-            self.simple.get(code as usize).cloned().unwrap_or_default()
+            match self.named.get(&code) {
+                Some(text) => text.clone(),
+                None => self.letter(code as u8).to_string(),
+            }
         };
         (len, code, text)
     }
@@ -1240,12 +1318,12 @@ impl<'d, 'a> Show<'d, 'a> {
     }
 
     fn run(&mut self, content: &[u8], resources: &Obj, depth: usize) {
-        let mut lex = Lexer::new(content, 0);
+        let mut lex = Lexer::new(content, 0, OPERANDS_MAX);
         let mut held: Vec<Obj> = Vec::new();
         while self.left > 0 {
             let Some(obj) = lex.next(0) else { break };
             let Obj::Word(op) = obj else {
-                if held.len() < ITEMS_MAX {
+                if held.len() < OPERANDS_MAX {
                     held.push(obj);
                 }
                 continue;
@@ -1257,6 +1335,7 @@ impl<'d, 'a> Show<'d, 'a> {
                 self.op(&op, &held, resources, depth);
             }
             held.clear();
+            lex.room = OPERANDS_MAX;
         }
     }
 

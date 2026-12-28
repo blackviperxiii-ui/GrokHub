@@ -2180,7 +2180,7 @@ function ChatInner({
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
   const voiced = voice.state !== "off";
-  const readAloud = useReadAloud({ conversationId, remote, voiceOn: voiced, onError: setError });
+  const readAloud = useReadAloud({ conversationId, remote, hushed: voiced || !active, onError: setError });
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;

@@ -199,10 +199,86 @@ fn a_page_loop_ends_and_damage_never_panics() {
 }
 
 #[test]
-fn a_file_that_never_closes_what_it_opens_ends_soon() {
-    let mut file = b"%PDF-1.4\n".to_vec();
-    file.extend(b"1 0 obj [ trailer << ".repeat(40_000));
-    let started = std::time::Instant::now();
-    assert_eq!(pages(&file), Err(PdfError::NoText));
-    assert!(started.elapsed().as_secs() < 20);
+fn a_code_s_length_comes_from_the_font_not_its_unicode_table() {
+    let table = "1 begincodespacerange <0000> <ffff> endcodespacerange \
+                 1 beginbfrange <0001> <0003> <0058> endbfrange";
+    let file = pdf(&[
+        CATALOG,
+        ONE_PAGE,
+        PAGE,
+        (4, "", Some("BT /F1 10 Tf <010203> Tj ET")),
+        (5, &half_wide("/ToUnicode 8 0 R"), None),
+        (8, "", Some(table)),
+    ]);
+    assert_eq!(pages(&file), Ok(vec!["XYZ".to_string()]));
+}
+
+/// Small files built to take forever: each stops at its allowance, here a
+/// small one.
+#[test]
+fn hostile_files_end() {
+    let unclosed = "1 0 obj [ trailer << ".repeat(20_000);
+    let comment = "1 0 obj /A % ".repeat(20_000);
+    let look_ahead = "1 0 obj 5 % ".repeat(20_000);
+    let blanks = format!(
+        "{}{}",
+        "1 0 obj <</Length 999>> stream ".repeat(500),
+        " ".repeat(200_000)
+    );
+    for body in [unclosed, comment, look_ahead, blanks] {
+        assert_eq!(
+            pages_within(format!("%PDF-1.4\n{body}").as_bytes(), 1 << 22),
+            Err(PdfError::NoText)
+        );
+    }
+    // Page folders that share one list of kids double at every level.
+    let doubling = pdf(&[
+        CATALOG,
+        (2, "<</Kids 5 0 R>>", None),
+        (5, "[<</Kids 5 0 R>> <</Kids 5 0 R>>]", None),
+    ]);
+    assert_eq!(pages_within(&doubling, 1 << 22), Err(PdfError::NoText));
+    // One big stream that unpacks to nothing, used again and again.
+    let again = format!("<</Type /Page /Contents [{}]>>", "4 0 R ".repeat(5_000));
+    let nothing = "q".repeat(1 << 18);
+    let mut reused = pdf(&[
+        CATALOG,
+        ONE_PAGE,
+        (3, &again, None),
+        (4, "", Some(&nothing)),
+    ]);
+    let at = find(&reused, b"/FlateDecode", 0).unwrap();
+    reused.splice(at..at + 12, *b"[/Fl /AHx]  ");
+    assert_eq!(pages_within(&reused, 1 << 22), Err(PdfError::NoText));
+}
+
+#[test]
+fn a_pdf_past_its_allowance_says_the_rest_is_missing() {
+    let words = format!("BT /F1 10 Tf (page one) Tj ET {}", " ".repeat(100_000));
+    let file = pdf(&[
+        CATALOG,
+        (2, "<</Type /Pages /Kids [3 0 R 7 0 R] /Count 2>>", None),
+        PAGE,
+        (4, "", Some(&words)),
+        (5, &half_wide(""), None),
+        (7, "<</Type /Page /Contents 4 0 R>>", None),
+    ]);
+    assert_eq!(pages(&file).map(|p| p.len()), Ok(2));
+    assert_eq!(
+        pages_within(&file, 150_000),
+        Ok(vec!["page one".to_string(), CUT_NOTE.to_string()])
+    );
+}
+
+#[test]
+fn values_and_codes_past_the_limits_are_dropped() {
+    let many = "0 ".repeat(1000);
+    let mut lex = Lexer::new(many.as_bytes(), 0, 3);
+    assert_eq!(lex.next(0), Some(Obj::Num(0.0)));
+    let nested = format!("[[{many}] [{many}]]");
+    let mut lex = Lexer::new(nested.as_bytes(), 0, 3);
+    let kept = Obj::Arr(vec![Obj::Num(0.0), Obj::Num(0.0), Obj::Num(0.0)]);
+    // The first inner list uses the room up, so neither list is kept.
+    assert_eq!(lex.next(0), Some(Obj::Arr(vec![])));
+    assert_eq!(Lexer::new(b"[0 0 0 0]", 0, 3).next(0), Some(kept));
 }

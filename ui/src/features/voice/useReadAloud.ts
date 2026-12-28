@@ -30,21 +30,33 @@ function play(src: string): Playing {
   };
 }
 
+/** The page may only play `data:` audio (its content policy), not `blob:`. */
+function dataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error(CANT_PLAY));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** A chat's Listen buttons: reads one finished reply aloud at a time.
  *
  * The desktop voices it in pieces, the next one while this one plays, so a
  * long reply starts soon and a stopped one wastes at most one piece. The web
  * app gets the whole reply as one file from the paired desktop. Leaving the
- * chat stops it, and so does voice mode, which has the speakers. */
+ * chat stops it, and so does `hushed`. */
 export function useReadAloud({
   conversationId,
   remote,
-  voiceOn,
+  hushed,
   onError,
 }: {
   conversationId: string;
   remote: boolean;
-  voiceOn: boolean;
+  /** Nothing may be read: another page is showing, or voice mode has the
+   * speakers. */
+  hushed: boolean;
   onError: (message: string) => void;
 }) {
   /** The reply being read, by the id its button gave. */
@@ -58,7 +70,7 @@ export function useReadAloud({
     playing.current = null;
     setSpeakingId(null);
   }, []);
-  useEffect(() => stop, [conversationId, voiceOn, stop]);
+  useEffect(() => stop, [conversationId, hushed, stop]);
 
   async function read(text: string, live: () => boolean) {
     async function hear(src: string) {
@@ -67,9 +79,8 @@ export function useReadAloud({
     }
     if (remote) {
       const { blob } = await fetchRemoteTtsAudio(text, conversationId);
-      if (!live()) return;
-      const url = URL.createObjectURL(blob);
-      await hear(url).finally(() => URL.revokeObjectURL(url));
+      const src = await dataUrl(blob);
+      if (live()) await hear(src);
       return;
     }
     const pieces = await voicePieces(text);

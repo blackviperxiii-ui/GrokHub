@@ -16,7 +16,9 @@ class FakeAudio {
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   paused = false;
-  constructor(readonly src: string) {
+  readonly src: string;
+  constructor(src: string) {
+    this.src = src;
     FakeAudio.played.push(this);
   }
   play() {
@@ -32,7 +34,7 @@ const end = (i: number) => act(async () => FakeAudio.played[i].onended?.());
 
 function listen(over: Partial<Parameters<typeof useReadAloud>[0]> = {}) {
   const onError = vi.fn();
-  const props = { conversationId: "shell-a", remote: false, voiceOn: false, onError, ...over };
+  const props = { conversationId: "shell-a", remote: false, hushed: false, onError, ...over };
   return { onError, ...renderHook((p) => useReadAloud(p), { initialProps: props }), props };
 }
 
@@ -78,13 +80,13 @@ describe("useReadAloud", () => {
     expect(srcs()).toHaveLength(2);
   });
 
-  it("leaving the chat or starting voice mode stops it", async () => {
+  it("leaving the chat or hushing it (voice mode, another page) stops it", async () => {
     const { result, rerender, props } = listen();
     await act(async () => result.current.toggle("m1", "hi"));
     rerender({ ...props, conversationId: "shell-b" });
     expect(result.current.speakingId).toBeNull();
     await act(async () => result.current.toggle("m2", "hi"));
-    rerender({ ...props, conversationId: "shell-b", voiceOn: true });
+    rerender({ ...props, conversationId: "shell-b", hushed: true });
     expect(result.current.speakingId).toBeNull();
     expect(FakeAudio.played.map((a) => a.paused)).toEqual([true, true]);
   });
@@ -101,15 +103,14 @@ describe("useReadAloud", () => {
   });
 
   it("the web app plays the paired desktop's file", async () => {
-    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:reply", revokeObjectURL: vi.fn() }));
-    calls.fetchRemoteTtsAudio.mockResolvedValue({ blob: new Blob(["x"]), voice: "" });
+    calls.fetchRemoteTtsAudio.mockResolvedValue({ blob: new Blob(["x"], { type: "audio/mpeg" }), voice: "" });
     const { result } = listen({ remote: true });
     await act(async () => result.current.toggle("m1", "hi"));
     expect(calls.fetchRemoteTtsAudio).toHaveBeenCalledWith("hi", "shell-a");
     expect(calls.voicePieces).not.toHaveBeenCalled();
-    expect(srcs()).toEqual(["blob:reply"]);
+    // Its content policy plays data: audio only.
+    await waitFor(() => expect(srcs()).toEqual(["data:audio/mpeg;base64,eA=="]));
     await end(0);
     expect(result.current.speakingId).toBeNull();
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:reply");
   });
 });
