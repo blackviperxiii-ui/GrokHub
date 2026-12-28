@@ -340,6 +340,8 @@ pub struct SettingsView {
     pub retry_refused_locally: bool,
     /// Billing team / blocked status line from returned xAI metadata only.
     pub billing_note: Option<String>,
+    /// Settings → Account → Your plan: work your plan's models couldn't cover.
+    pub plan_usage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +385,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(nyx_core::now_ms()),
         retry_refused_locally: settings.retry_refused_locally,
         billing_note,
+        plan_usage: spend_cards::plan_usage(),
     }
 }
 
@@ -1803,24 +1806,24 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The upgrade nudge card over the chat box, if one is due.
+/// The upgrade nudge for the Notifications menu, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the upgrade nudge card.
+/// A click on the upgrade nudge.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
     key: String,
     primary: bool,
-) -> Result<spend_cards::Answered, String> {
+) -> Result<(), String> {
     let dir = state.config_dir.clone();
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: checks the upgrade nudge's facts for the budget card.
+/// Every minute: checks the upgrade nudge's facts.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(

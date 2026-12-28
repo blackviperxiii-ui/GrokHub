@@ -1,0 +1,1 @@
+- Chat replies no longer show a Listen button. Voice mode and push to talk work as before.

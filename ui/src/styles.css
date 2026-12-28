@@ -4202,7 +4202,6 @@ button.danger:not(:disabled)::before {
   gap: 12px;
 }
 
-.msg-speak-btn,
 .alerts-enable {
   min-height: 36px;
   padding: 4px 12px;
@@ -6210,8 +6209,10 @@ a.feed-title:focus-visible {
   border-top: 1px solid var(--border);
 }
 
-.notice-item button {
-  align-self: flex-start;
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .notice-item.error .notice-text {

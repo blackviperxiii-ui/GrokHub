@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NO_NOTICES, pushNotice, spendAction } from "../../notices";
+import { NO_NOTICES, pushNotice, removeNotice, spendAction } from "../../notices";
 import {
   dismissToast,
   MAX_TOASTS,
@@ -27,6 +27,16 @@ describe("toast model", () => {
     const state = syncToasts(NO_TOASTS, notices);
     expect(syncToasts(state, notices)).toBe(state);
     expect(syncToasts(NO_TOASTS, NO_NOTICES)).toBe(NO_TOASTS);
+  });
+
+  it("leaves a Yes / No notice in the bell, and answering it raises nothing old", () => {
+    const saved = pushNotice(NO_NOTICES, "success", "Saved", 0);
+    const before = dismissToast(syncToasts(NO_TOASTS, saved), 1);
+    const yes = { kind: "planDetails", label: "Details" } as const;
+    const no = { kind: "planMute", label: "Not now" } as const;
+    const asked = pushNotice(saved, "info", "Want details?", 1, yes, "Your plan", undefined, no);
+    expect(syncToasts(before, asked).ids).toEqual([]);
+    expect(syncToasts(syncToasts(before, asked), removeNotice(asked, 2)).ids).toEqual([]);
   });
 
   it("folds a repeat into the toast on screen and shows its count", () => {

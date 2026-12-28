@@ -50,6 +50,7 @@ fn tally_with_legacy_config_and_no_failing_tasks_emits_no_card() {
     .unwrap();
     tally(&dir.0, OPEN, NOW);
     assert_eq!(current(), None);
+    assert_eq!(plan_usage(), None);
 }
 
 #[test]
@@ -69,7 +70,10 @@ fn the_nudge_waits_for_a_quiet_moment_and_not_now_mutes_it_for_thirty_days() {
         shown.title,
         "2 of your last 5 big tasks failed the check on your plan's models. SuperGrok Heavy includes more capacity for this kind of work. Want details?"
     );
-    let details = answer(&dir.0, "nudge", true, NOW).unwrap().details.unwrap();
+    answer(&dir.0, "nudge", true, NOW).unwrap();
+    assert_eq!(current(), None);
+    // Settings → Account still has the details.
+    let details = plan_usage().unwrap();
     assert!(
         details.starts_with("In the last 7 days, 6 tasks would have used a model outside your plan, and 3 checks failed"),
         "{details}"
@@ -80,11 +84,11 @@ fn the_nudge_waits_for_a_quiet_moment_and_not_now_mutes_it_for_thirty_days() {
     assert_eq!(cards().card, None);
     let later = NOW + budget::NUDGE_EVERY_MS + 1;
     landed(&dir.0, nudge_facts(), OPEN, None, later);
-    let muted = answer(&dir.0, "nudge", false, later).unwrap();
-    assert!(
-        muted.status.ends_with("won't bring this up for 30 days."),
-        "{}",
-        muted.status
+    answer(&dir.0, "nudge", false, later).unwrap();
+    assert_eq!(current(), None);
+    assert_eq!(
+        answer(&dir.0, "nudge", false, later),
+        Err("That notice is gone.".into())
     );
     assert_eq!(
         BudgetNotes::load(&dir.0).nudge_muted_until_ms,
