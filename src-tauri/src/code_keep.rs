@@ -1,4 +1,4 @@
-//! Where a Code tab session left off, so a restart can resume it.
+//! Where a project chat left off, so a restart can resume it.
 //!
 //! The file sits next to the session's plan (`<config>/sessions/<id>/checkpoint.json`).
 //! Ask is the first user message (clipped). The goal is the plan's first line.
@@ -47,7 +47,7 @@ impl LeftOff {
 /// the original goal; a blocker never stands in for it.
 #[cfg(test)]
 pub fn resume_prompt(left: &LeftOff) -> String {
-    let mut lines = vec!["Continue this Code tab session where it left off.".to_string()];
+    let mut lines = vec!["Continue this project chat where it left off.".to_string()];
     if !left.ask.is_empty() {
         lines.push(format!("Ask: {}", left.ask));
     }
@@ -136,7 +136,7 @@ pub fn left_off(plan: &str, todos: &[(&str, &str)], blocker: &str, ask: &str) ->
     (!left.is_empty()).then_some(left)
 }
 
-/// First user ask text from a saved Code tab session, or empty.
+/// First user ask text from a saved project chat, or empty.
 pub fn first_ask(config_dir: &Path, conversation_id: &str) -> String {
     let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
     let Ok(info) = nyx_agent::load_session(conversation_id) else {
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(left.blocker, "");
         assert_eq!(
             resume_prompt(&left),
-            "Continue this Code tab session where it left off.\nAsk: Ship the note please\nGoal: Ship the note\nNext: Write the note"
+            "Continue this project chat where it left off.\nAsk: Ship the note please\nGoal: Ship the note\nNext: Write the note"
         );
     }
 
@@ -306,7 +306,7 @@ mod tests {
         );
         assert!(prompt.contains(&format!("Blocker: {blocker}")));
         assert!(
-            prompt.starts_with("Continue this Code tab session where it left off.\nAsk: "),
+            prompt.starts_with("Continue this project chat where it left off.\nAsk: "),
             "{prompt}"
         );
         // Never only a Blocker (Ask must precede it).

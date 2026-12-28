@@ -1700,7 +1700,7 @@ mod tests {
             !guard.contains("SilentlyContinue"),
             "errors must not reach $Error"
         );
-        // The same words as the shared check the Code tab and the app use.
+        // The same words as the shared check project chat and the app use.
         assert_eq!(
             nyx_core::open_guard::no_program_message("check_test"),
             "'check_test' is a file with no program to open it; read it with Get-Content or delete it instead."

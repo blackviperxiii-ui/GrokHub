@@ -290,7 +290,7 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
     } else if has("voice:local_only") {
         "voice replies are set to local only"
     } else if has("code:local_only") {
-        "Code tab is set to local models only"
+        "this project chat is set to local models only"
     } else if has("local:coding_first") {
         "trying local coding model first (escalates if verification fails)"
     } else if let Some(h) = handoff_rule {

@@ -7249,7 +7249,8 @@ fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
         steer: Some(steer.clone()),
     };
     // Resume-shaped ask: Continue + Ask + Blocker (Order 0.109).
-    let resume = "Continue this Code tab session where it left off.\nAsk: check Notion\nBlocker: under the bar.";
+    let resume =
+        "Continue this project chat where it left off.\nAsk: check Notion\nBlocker: under the bar.";
     let input = LoopIn {
         client: &script,
         workspace: &dir,
@@ -13997,7 +13998,7 @@ impl ModelClient for NoTurns {
     }
 }
 
-/// Climbs a Code-tab turn on `model` to stall step 4, `Local only` as given.
+/// Climbs a project-chat turn on `model` to stall step 4, `Local only` as given.
 /// Returns the step-4 result, the model the rest of the turn runs on, the
 /// model the router is held to inside the turn, and the hold after it ends.
 fn climb_to_step_four(

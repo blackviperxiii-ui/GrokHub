@@ -18,7 +18,7 @@ function spanForSize(size: string, cols: number): number {
   return 1;
 }
 
-/** Group tiles into visual rows matching Home's 4-column bento grid so
+/** Group tiles into visual rows matching Home's bento grid at `cols` columns so
  * ArrowUp/ArrowDown navigate between rows predictably. */
 export function chunkGridRows<T extends { size: string }>(
   items: readonly T[],

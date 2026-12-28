@@ -1,5 +1,5 @@
 // When a chat was last touched, in the History page's words. Shared with
-// the Code tab without pulling the History page into its chunk.
+// Project chat without pulling the History page into its chunk.
 
 export type Group = "Today" | "This week" | "Older";
 

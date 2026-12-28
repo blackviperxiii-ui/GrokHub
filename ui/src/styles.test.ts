@@ -235,17 +235,21 @@ describe("styles.css views rail and top bar", () => {
     expect(breath.slice(0, breath.indexOf("}\n}") + 3).replace(/\s+/g, " ")).toBe(
       "@keyframes composer-glow { from { opacity: 0.75; } to { opacity: 0.45; } }",
     );
-    // A narrow Code tab scrolls edge to edge, so the embedded glow stays off the sides.
+    // A narrow embedded chat scrolls edge to edge, so its glow stays off the sides.
     const narrow = mediaBlocks(CSS, "(max-width: 899px)").find((b) => b.includes(".chat.embedded")) ?? "";
     expect(rule(narrow, ".chat.embedded .composer-ghost-wrap::before {")).toContain("inset: 0 20px;");
   });
 });
 
-// The Code tab is a column flex box that scrolls. A section allowed to shrink
-// is squeezed to nothing as soon as the tab is taller than the window, and its
+// The .code column is a flex box that scrolls. A section allowed to shrink
+// is squeezed to nothing as soon as the column is taller than the window, and its
 // content then paints over the section below it.
-describe("styles.css Code tab layout", () => {
-  it("lets no section of the Code tab shrink, so the changed-files list keeps its height", () => {
+describe("styles.css project code layout", () => {
+  it("carries no rules for the removed Code tab frame or its CodeMirror editor", () => {
+    expect(CSS.match(/\.code-tab(?![\w-])|\.code-editor-host|\.cm-[a-z]\w*/gi) ?? []).toEqual([]);
+  });
+
+  it("lets no section of the code column shrink, so the changed-files list keeps its height", () => {
     expect(rule(CSS, ".automations,\n.memory,\n.connectors,\n.journal,\n.code,")).toContain("overflow-y: auto;");
     expect(rule(CSS, ".code > * {")).toBe(".code > * { flex-shrink: 0; }");
   });
@@ -306,24 +310,12 @@ describe("styles.css Code tab layout", () => {
     expect(rule(CSS, ".card.agent.work .error {")).toContain("overflow-wrap: anywhere;");
   });
 
-  it("shows a focus ring on the panes that scroll, and on the editor's frame rather than inside it", () => {
+  it("shows a focus ring on the panes that scroll", () => {
     expect(rule(CSS, ".code-diff:focus-visible,\n.code-log:focus-visible {")).toBe(
       ".code-diff:focus-visible, .code-log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }",
     );
     expect(rule(CSS, ".code-activity:focus-visible,\n.code-diff:focus-visible,\n.code-log:focus-visible {")).toBe(
       ".code-activity:focus-visible, .code-diff:focus-visible, .code-log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }",
-    );
-    expect(rule(CSS, ".code-editor-host:focus-within {")).toBe(
-      ".code-editor-host:focus-within { box-shadow: var(--ring); }",
-    );
-    expect(rule(CSS, ".code-editor-host .cm-editor.cm-focused {")).toBe(
-      ".code-editor-host .cm-editor.cm-focused { outline: none; }",
-    );
-    expect(rule(CSS, ".code-editor-host .cm-panel.cm-search {")).toBe(
-      ".code-editor-host .cm-panel.cm-search { background: var(--bg); color: var(--text); font-family: inherit; }",
-    );
-    expect(rule(CSS, ".code-editor-host .cm-searchMatch {")).toBe(
-      ".code-editor-host .cm-searchMatch { background: color-mix(in srgb, var(--steel) 35%, transparent); }",
     );
   });
 

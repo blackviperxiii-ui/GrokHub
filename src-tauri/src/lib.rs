@@ -54,7 +54,7 @@ pub mod command_box;
 #[cfg(desktop)]
 pub(crate) mod companions;
 pub mod dialogue_reflect;
-// The Code tab's logic lives in nyx-code (shared with the cabin); the
+// Project chat's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
@@ -913,7 +913,7 @@ fn engine_op(
     origin: nyx_agent::web_origin::RunOrigin,
 ) -> Result<Option<slash::Effect>, String> {
     let notice = |text: String| Ok(Some(slash::Effect::Notice { text }));
-    // Typed in a Code tab session, the work runs in that session's folder.
+    // Typed in a project chat, the work runs in that session's folder.
     let own_folder = conversation_id.and_then(|id| own_folder(state, id));
     // Work started from a scratch chat runs as scratch too: no memory in, none out.
     let scratch = conversation_id.is_some_and(nyx_agent::scratch::is_scratch);
@@ -1620,7 +1620,7 @@ pub(crate) async fn chat_turn(
         } else {
             route.workspace = work;
         }
-        // Code tab sessions keep chat personality out of the system prompt and
+        // Project chats keep chat personality out of the system prompt and
         // the per-turn voice flow.
         if coding {
             route.voice.clear();
@@ -3027,7 +3027,7 @@ fn workspace(state: &ShellState) -> PathBuf {
     agent::workspace_for(&current(state).workspace)
 }
 
-/// The folder a line typed in `conversation_id` works in: a Code tab
+/// The folder a line typed in `conversation_id` works in: a project chat
 /// session's own, else the app's.
 /// `/sync` and `/inhabit` ask this computer's hub, which a browser can't reach.
 #[cfg(desktop)]
@@ -5356,7 +5356,7 @@ pub fn run() {
             // The internet log, when it's on and the cabin isn't running.
             #[cfg(desktop)]
             net_watch::start(app.state::<ShellState>().config_dir.clone());
-            // Code-tab board watcher. Off until a project turns it on.
+            // Project-chat board watcher. Off until a project turns it on.
             #[cfg(desktop)]
             board_watch::start(app.state::<ShellState>().config_dir.clone());
             // Game launch cards, the ping and the note offer after a game.
