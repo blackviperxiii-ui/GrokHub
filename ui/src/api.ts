@@ -3812,9 +3812,17 @@ export function listHfGgufFiles(repo: string): Promise<HfGgufFile[]> {
   return invoke<HfGgufFile[]>("list_hf_gguf_files", { repo });
 }
 
-/** Downloads into the models folder and registers the file in Auto only. */
+/**
+ * Downloads into the models folder and registers the file in Auto only.
+ * A split GGUF brings every one of its parts.
+ */
 export function downloadHfGguf(repo: string, path: string): Promise<string> {
   return invoke<string>("download_hf_gguf", { repo, path });
+}
+
+/** Progress lines of the running Hugging Face download. */
+export function onHfDownloadEvent(handler: (line: string) => void): Promise<UnlistenFn> {
+  return subscribe<string>("hf-download", handler);
 }
 
 export function runLocalSpeedTest(): Promise<string> {

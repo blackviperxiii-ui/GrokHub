@@ -314,6 +314,10 @@ fn download_step(p: Progress) -> Step {
     match p {
         Progress::Bytes { done, total } => Step::Downloading { done, total },
         Progress::Verifying => Step::Verifying,
+        Progress::Part { .. } => Step::Downloading {
+            done: 0,
+            total: None,
+        },
     }
 }
 
