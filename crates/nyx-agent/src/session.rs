@@ -94,7 +94,7 @@ enum Record {
     TurnOpen {
         at: u64,
     },
-    /// A background run's result was saved with this record, in the same write.
+    /// A background run's result was saved with this record, in the same atomic replacement.
     BackgroundDelivery(String),
 }
 
@@ -781,22 +781,56 @@ pub fn record_background_result(
         role: "assistant".into(),
         content: vec![ContentPart::InputText(text.to_string())],
     };
-    let mut lines = Vec::new();
+    // Replace the whole file so a crash keeps either all three records or none.
+    let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
     for value in [
         record_json(&Record::Item(redact_reply(&id, &item))),
         usage_json(&Usage::default(), "", Some(nyx_core::now_ms())),
         record_json(&Record::BackgroundDelivery(key.to_string())),
     ] {
-        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
-        lines.push(b'\n');
+        push_line(&mut bytes, &value)?;
     }
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(&path)
+    let parent = path
+        .parent()
+        .ok_or_else(|| "session path has no parent".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session.jsonl");
+    let tmp = parent.join(format!(".{name}.background.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.set_permissions(permissions)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
         .map_err(|err| err.to_string())?;
-    file.write_all(&lines).map_err(|err| err.to_string())?;
-    file.flush().map_err(|err| err.to_string())?;
-    file.sync_all().map_err(|err| err.to_string())?;
     bump_history();
     Ok(BackgroundSave::Saved)
 }
@@ -3097,6 +3131,57 @@ mod tests {
         let raw: String = lines.iter().map(|line| format!("{line}\n")).collect();
         fs::write(&file, raw).unwrap();
         assert_eq!(user_turn_times(&load_session(id).unwrap()), vec![None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_delivery_replaces_the_chat_atomically_and_retries_once() {
+        use std::io::Read;
+        let (_dir, _guard) = isolated("background-atomic");
+        let id = "native-background-atomic";
+        ensure_background_chat(id, "/work", "grok-4.7", "Chat").unwrap();
+        let file = session_file(id).unwrap();
+        let before = fs::read(&file).unwrap();
+        let tmp = file
+            .parent()
+            .unwrap()
+            .join(format!(
+                ".{}.background.tmp",
+                file.file_name().unwrap().to_str().unwrap()
+            ));
+
+        // A failed write leaves the chat untouched.
+        fs::create_dir(&tmp).unwrap();
+        assert!(record_background_result(id, "bg-key", "Ferry at seven.").is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir(&tmp).unwrap();
+
+        // A crash while writing the replacement leaves only a partial temp file.
+        fs::write(&tmp, b"partial replacement").unwrap();
+        let mut original = fs::File::open(&file).unwrap();
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::Saved
+        );
+        let mut old_contents = Vec::new();
+        original.read_to_end(&mut old_contents).unwrap();
+        assert_eq!(old_contents, before);
+        assert!(!tmp.exists());
+
+        let info = load_session(id).unwrap();
+        assert_eq!(
+            info.records
+                .iter()
+                .filter(|r| matches!(r, Record::BackgroundDelivery(k) if k == "bg-key"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::AlreadySaved
+        );
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after.matches("Ferry at seven.").count(), 1);
     }
 
     #[test]

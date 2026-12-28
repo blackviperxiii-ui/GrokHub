@@ -238,6 +238,7 @@ pub use retry::{
     TRANSPORT_REBUILD_BACKOFF,
 };
 pub use run::{
+    bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
     bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
     JobToolSetGuard, LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept,
     BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,

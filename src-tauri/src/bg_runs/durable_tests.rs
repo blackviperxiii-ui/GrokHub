@@ -342,3 +342,57 @@ fn repeating_an_active_task_in_the_same_chat_starts_one_run() {
     assert!(messages("shell-dup").is_empty());
     super::clear_for_test();
 }
+
+#[test]
+fn finishing_a_workboard_resume_starts_the_queued_inbox_run() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *durable::TEST_CLIENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    let _serial = super::tests::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::clear_for_test();
+    let (cfg, ws) = (Dir::new("queue"), Dir::new("queue-ws"));
+    let _config = nyx_agent::perm::ConfigGuard::set(&cfg.0);
+    let store = durable::store(&cfg.0).unwrap();
+    nyx_agent::ensure_background_chat("shell-queue", "", "grok-4.7", "Chat").unwrap();
+    let id = seed(&store, "shell-queue", "find the ferry time", &ws);
+    store
+        .update(id, |r| {
+            r.status = Status::Paused;
+            Ok(())
+        })
+        .unwrap();
+
+    let client = Arc::new(Reader::default());
+    let _reset = Reset;
+    *durable::TEST_CLIENT.lock().unwrap() = Some((cfg.0.clone(), client.clone()));
+
+    let mut held: Vec<_> = (0..nyx_core::BG_TASK_MAX)
+        .map(|n| crate::run_resume::hold_for_test(&cfg.0, &format!("queue-card-{n}")))
+        .collect();
+    durable::act(&cfg.0, id, Action::Resume).unwrap();
+    assert_eq!(store.get(id).unwrap().status, Status::Queued);
+    assert!(client.requests.lock().unwrap().is_empty());
+
+    drop(held.pop());
+    wait_until(|| store.get(id).unwrap().delivery == Delivery::Delivered);
+    assert_eq!(store.get(id).unwrap().status, Status::Done);
+    assert_eq!(
+        messages("shell-queue"),
+        vec![(
+            "assistant".to_string(),
+            "Background task finished · find the ferry time\n\nThe ferry leaves at seven."
+                .to_string()
+        )]
+    );
+    drop(held);
+    wait_until(|| !super::any_live());
+    super::clear_for_test();
+}

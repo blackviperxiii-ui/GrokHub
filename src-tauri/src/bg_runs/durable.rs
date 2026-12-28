@@ -7,10 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_agent::web_origin::RunOrigin;
-use nyx_agent::{
-    AuthKind, BackgroundSave, CancelToken, ClientError, CompactOutput, CompactRequest, InputItem,
-    ModelClient, ResponsesRequest, StreamEvent, TurnOutput,
-};
+use nyx_agent::{BackgroundSave, CancelToken, ModelClient};
 use nyx_core::bg_runs::{Delivery, NewRun, Status, Step, Store, StoredRun};
 use nyx_core::{bg_task_prompt, BgEnd, BG_TASK_MAX};
 use serde::Serialize;
@@ -180,10 +177,12 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
         .name("background-run".into())
         .spawn(move || {
             let _config = nyx_agent::perm::ConfigGuard::set(&saved.config);
-            let checkpoint = Arc::new(CheckpointClient {
-                inner: client,
-                saved: saved.clone(),
-            });
+            let checkpoint = {
+                let saved = saved.clone();
+                nyx_agent::bind_background_checkpoint(&run.session_id, move |event| {
+                    checkpoint(&saved, event)
+                })
+            };
             let prompt = if resumed {
                 run.resume_prompt()
             } else {
@@ -196,7 +195,7 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::unattended::run(crate::unattended::Job {
-                    client: checkpoint,
+                    client,
                     model: run.model.clone(),
                     workspace: run.workspace.clone(),
                     session_id: run.session_id.clone(),
@@ -224,6 +223,7 @@ fn launch(all: &mut Vec<Run>, saved: Saved, run: StoredRun, client: ClientRef, r
                     String::new(),
                 ),
             };
+            drop(checkpoint);
             finish_run(id, &saved, end, &text);
         });
     if let Err(error) = spawned {
@@ -281,99 +281,59 @@ fn finish_run(id: u64, saved: &Saved, end: BgEnd, text: &str) {
     }
 }
 
-/// Saves each step before the engine runs it, and the step's output when the
-/// next model request carries it back.
-struct CheckpointClient {
-    inner: ClientRef,
-    saved: Saved,
-}
-
-impl ModelClient for CheckpointClient {
-    fn stream(
-        &self,
-        req: &ResponsesRequest,
-        cancel: &CancelToken,
-        sink: &mut dyn FnMut(StreamEvent),
-    ) -> Result<TurnOutput, ClientError> {
-        let store = &self.saved.store;
-        let id = self.saved.id;
-        let before = store.get(id).map_err(|e| ClientError::Protocol(e))?;
-        if !before.checkpoint.inflight.is_empty() {
-            let outputs: Vec<_> = req
-                .input
+/// Saves each step before the engine runs it, and each tool's output as soon
+/// as the tool ends. The engine calls this for every model transport.
+fn checkpoint(saved: &Saved, event: nyx_agent::BackgroundCheckpoint<'_>) -> Result<(), String> {
+    let store = &saved.store;
+    let id = saved.id;
+    match event {
+        nyx_agent::BackgroundCheckpoint::Output { call_id, output } => {
+            let before = store.get(id)?;
+            if !before
+                .checkpoint
+                .inflight
                 .iter()
-                .filter_map(|item| match item {
-                    InputItem::FunctionCallOutput { call_id, output } => before
+                .any(|s| s.call_id == call_id)
+            {
+                return Ok(());
+            }
+            store
+                .update(id, |run| {
+                    if let Some(at) = run
                         .checkpoint
                         .inflight
                         .iter()
-                        .find(|s| &s.call_id == call_id)
-                        .map(|s| (call_id.clone(), format!("{}: {output}", s.name))),
-                    _ => None,
-                })
-                .collect();
-            if !outputs.is_empty() {
-                store
-                    .update(id, |run| {
-                        for (call_id, text) in &outputs {
-                            run.checkpoint.push(text);
-                            run.checkpoint.inflight.retain(|s| &s.call_id != call_id);
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| ClientError::Protocol(e))?;
-            }
-        }
-        let out = self.inner.stream(req, cancel, sink)?;
-        if !out.truncated {
-            store
-                .update(id, |run| {
-                    if !run.status.active() {
-                        return Ok(());
-                    }
-                    run.checkpoint.turns += 1;
-                    if !out.calls.is_empty() {
-                        run.checkpoint.push(&out.text);
-                    }
-                    for call in &out.calls {
-                        // A read-only session refuses every tool that changes something.
-                        let side_effect =
-                            !run.readonly && !nyx_agent::background_step_is_readonly(&call.name);
-                        run.checkpoint.inflight.push(Step {
-                            call_id: call.call_id.clone(),
-                            name: call.name.clone(),
-                            side_effect,
-                        });
+                        .position(|s| s.call_id == call_id)
+                    {
+                        let step = run.checkpoint.inflight.remove(at);
+                        run.checkpoint.push(&format!("{}: {output}", step.name));
                     }
                     Ok(())
                 })
-                .map_err(|e| ClientError::Protocol(e))?;
+                .map(|_| ())
         }
-        Ok(out)
-    }
-
-    fn auth_kind(&self) -> Option<AuthKind> {
-        self.inner.auth_kind()
-    }
-
-    fn oauth_bearer(&self) -> Option<&str> {
-        self.inner.oauth_bearer()
-    }
-
-    fn compacts_server_side(&self) -> bool {
-        self.inner.compacts_server_side()
-    }
-
-    fn batches(&self) -> bool {
-        self.inner.batches()
-    }
-
-    fn compact(
-        &self,
-        req: &CompactRequest,
-        cancel: &CancelToken,
-    ) -> Option<Result<CompactOutput, ClientError>> {
-        self.inner.compact(req, cancel)
+        nyx_agent::BackgroundCheckpoint::Step { text, calls } => store
+            .update(id, |run| {
+                if !run.status.active() {
+                    return Ok(());
+                }
+                run.checkpoint.turns += 1;
+                if !calls.is_empty() {
+                    run.checkpoint.push(text);
+                }
+                for call in calls {
+                    // A read-only session refuses every tool that changes something.
+                    let side_effect =
+                        !run.readonly && !nyx_agent::background_step_is_readonly(&call.name);
+                    run.checkpoint.inflight.push(Step {
+                        call_id: call.call_id.clone(),
+                        name: call.name.clone(),
+                        side_effect,
+                    });
+                }
+                Ok(())
+            })
+            .map(|_| ()),
     }
 }
 
@@ -407,8 +367,57 @@ pub(super) fn pump(config: &Path) {
             return;
         }
     }
-    let client = app_client(config);
+    let client = resume_client(config);
     pump_with(config, client);
+}
+
+#[cfg(test)]
+pub(super) static TEST_CLIENT: Mutex<Option<(PathBuf, ClientRef)>> = Mutex::new(None);
+
+fn resume_client(config: &Path) -> Result<ClientRef, String> {
+    #[cfg(test)]
+    if let Some((dir, client)) = TEST_CLIENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if dir == config {
+            return Ok(client.clone());
+        }
+    }
+    app_client(config)
+}
+
+fn can_resume(_config: &Path) -> bool {
+    #[cfg(test)]
+    if TEST_CLIENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(dir, _)| dir == _config)
+    {
+        return true;
+    }
+    APP.get().is_some()
+}
+
+/// Another kind of background worker freed a slot. Start queued runs on a
+/// separate thread, since the caller may still hold locks.
+pub(crate) fn capacity_released(config: PathBuf) {
+    if EXITING.load(Ordering::SeqCst) || !can_resume(&config) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("background-queue".into())
+        .spawn(move || {
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            if !EXITING.load(Ordering::SeqCst) {
+                pump(&config);
+            }
+        });
+    if let Err(e) = spawned {
+        log(&format!("Could not start queued background tasks: {e}"));
+    }
 }
 
 pub(super) fn pump_with(config: &Path, client: Result<ClientRef, String>) {
