@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PanelCard } from "../../PanelCard";
 import type { ElicitItem } from "../../Modes";
 import type { ElicitAction, PanelSpec } from "../../api";
+import type { PrinterControlCard } from "./printerControlsApi";
 
 /** Only the native printer elicitation is restyled. A model-authored show_panel
  * can never manufacture a printer permit, even if its action has this name. */
@@ -52,4 +53,52 @@ export function PrintApprovalPanel({ item, onAnswer }: {
     <p role="status">{picked ? `You chose: ${picked}` : item.answer === "accept" ? "Approval sent." : "Not approved."}</p>
   </section>;
   return <PanelCard id={item.id} spec={spec} onAction={answer} onDismiss={() => answer("not_now")} />;
+}
+
+/** A control picked on the Printers tab. Only the backend's stored card can
+ * send it, and this card answers once. */
+export function PrinterControlApproval({ card, sending, disabled, onApprove, onDecline }: {
+  card: PrinterControlCard;
+  sending: boolean;
+  disabled: boolean;
+  onApprove: () => void;
+  onDecline: () => void;
+}) {
+  const sent = useRef(false);
+  const heading = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, [card.id]);
+
+  function answer(approve: boolean) {
+    if (sent.current || sending) return;
+    if (approve && disabled) return;
+    sent.current = true;
+    if (approve) onApprove();
+    else onDecline();
+  }
+
+  return (
+    <div
+      ref={heading}
+      className="printer-control-approval"
+      role="group"
+      aria-label={`Approve printer control for ${card.printer}`}
+      tabIndex={-1}
+    >
+      <h4>{card.title}</h4>
+      <p>{card.printer} ({card.address})</p>
+      <ul>
+        {card.details.map((detail, index) => <li key={index}>{detail}</li>)}
+      </ul>
+      <div className="printer-controls-row">
+        <button type="button" disabled={sending || disabled} onClick={() => answer(true)}>
+          {sending ? "Sending…" : `Approve: ${card.confirm}`}
+        </button>
+        <button type="button" className="quiet" disabled={sending} onClick={() => answer(false)}>
+          Not now
+        </button>
+      </div>
+    </div>
+  );
 }
