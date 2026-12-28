@@ -6501,6 +6501,8 @@ export interface CodeChanged {
     | "conflict"
     | "changed";
   staged: boolean;
+  /** Latest `/rewind` step backing this file, if any. */
+  rewindStep?: number;
 }
 
 export interface CodeDiff {

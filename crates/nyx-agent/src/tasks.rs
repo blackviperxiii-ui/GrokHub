@@ -1466,6 +1466,83 @@ pub fn hub_for(session_id: &str) -> Arc<TaskHub> {
     hub
 }
 
+impl TaskHub {
+    pub(crate) fn has_task_or_monitor(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner.tasks.contains_key(id) || inner.monitors.contains_key(id)
+    }
+}
+
+/// Kill a background task or monitor when the caller has no direct `TaskHub`
+/// handle (for example, tool dispatch with `ctx.tasks == None`).
+///
+/// When `session` is provided, checks that session's registered hub and any
+/// linked child (`/bg`) sessions so unrelated chats stay isolated. When no
+/// session is given, kills the task only if it resolves unambiguously to a
+/// single registered hub.
+pub fn kill_without_hub(session: Option<&str>, id: &str) -> Result<String, String> {
+    let session = session.filter(|s| !s.is_empty());
+    if let Some(session_id) = session {
+        let (own_hub, child_hubs) = {
+            let world = lock_world();
+            let own = world.hubs.get(session_id).cloned();
+            let mut children = Vec::new();
+            let mut visited = HashSet::new();
+            visited.insert(session_id.to_string());
+            let mut stack: Vec<String> =
+                world.children.get(session_id).cloned().unwrap_or_default();
+            while let Some(cur) = stack.pop() {
+                if !visited.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(hub) = world.hubs.get(&cur) {
+                    children.push(Arc::clone(hub));
+                }
+                if let Some(kids) = world.children.get(&cur) {
+                    for kid in kids {
+                        stack.push(kid.clone());
+                    }
+                }
+            }
+            (own, children)
+        };
+
+        if let Some(hub) = own_hub
+            && hub.has_task_or_monitor(id)
+        {
+            return hub.kill(id);
+        }
+
+        let mut matches: Vec<Arc<TaskHub>> = child_hubs
+            .into_iter()
+            .filter(|hub| hub.has_task_or_monitor(id))
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("{UNKNOWN_ID_OPENS} `{id}`")),
+            1 => matches.pop().unwrap().kill(id),
+            _ => Err(format!(
+                "Task `{id}` matches multiple linked background sessions; specify a session or TaskHub"
+            )),
+        };
+    }
+
+    let hubs: Vec<Arc<TaskHub>> = {
+        let world = lock_world();
+        world.hubs.values().cloned().collect()
+    };
+    let mut matches: Vec<Arc<TaskHub>> = hubs
+        .into_iter()
+        .filter(|hub| hub.has_task_or_monitor(id))
+        .collect();
+    match matches.len() {
+        0 => Err(format!("{UNKNOWN_ID_OPENS} `{id}`")),
+        1 => matches.pop().unwrap().kill(id),
+        _ => Err(format!(
+            "Task `{id}` matches multiple sessions; specify a session or TaskHub"
+        )),
+    }
+}
+
 /// Remember a `/bg` engine so Halt and session delete stop it with the parent.
 pub fn link_child(parent: &str, child: &str) {
     if parent.is_empty() || child.is_empty() || parent == child {
