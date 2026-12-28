@@ -124,6 +124,7 @@ pub(crate) fn sync_cards(
 ) -> Result<usize, String> {
     let _one = CARDS.lock().unwrap_or_else(|e| e.into_inner());
     let mut error = None;
+    let mut completed = Vec::new();
     let count = crate::pulse::edit_cards(config, &mut |cards| {
         let mut count = 0;
         for card in cards.iter_mut() {
@@ -133,14 +134,22 @@ pub(crate) fn sync_cards(
             let result = index
                 .card_model(&card.source_id)
                 .and_then(|model| match model {
-                    Some((hash, format)) => apply(
-                        config,
-                        index,
-                        card,
-                        &hash,
-                        &format,
-                        refresh == Some(hash.as_str()),
-                    ),
+                    Some((hash, format)) => {
+                        let mut changed = false;
+                        if let Some(previous) = index.pending_card_details(&card.source_id)? {
+                            changed = update_details(index, card, &hash, &format, &previous)?;
+                            completed.push(card.source_id.clone());
+                        }
+                        let applied = apply(
+                            config,
+                            index,
+                            card,
+                            &hash,
+                            &format,
+                            refresh == Some(hash.as_str()),
+                        )?;
+                        Ok(changed || applied)
+                    }
                     None => Ok(false),
                 });
             match result {
@@ -153,22 +162,96 @@ pub(crate) fn sync_cards(
         }
         count
     })?;
+    for source_id in completed {
+        index.clear_card_details(&source_id)?;
+    }
     match error {
         Some(e) => Err(e),
         None => Ok(count),
     }
 }
 
+/// Replace the details written while a download was incomplete, or those of
+/// earlier content at the same path.
+fn update_details(
+    index: &ModelIndex,
+    card: &mut UpdateCard,
+    hash: &str,
+    format: &str,
+    previous: &str,
+) -> Result<bool, String> {
+    let Ok(model) = index.indexed_model(hash, format) else {
+        return Ok(false);
+    };
+    let name = card
+        .source_id
+        .strip_prefix("model-drop:")
+        .unwrap_or_default()
+        .to_string();
+    let detail = nyx_core::model_drop::ModelOffer {
+        file: nyx_core::model_drop::ModelFile {
+            path: model.path.clone(),
+            name,
+            bytes: model.bytes,
+        },
+        dims: model
+            .profile
+            .geometry
+            .as_ref()
+            .map(|g| g.bounds.extents.map(|v| v as f32)),
+        thumb: None,
+    }
+    .detail();
+    let mut changed = false;
+    if !previous.is_empty() && previous != hash {
+        let old_key = visual::thumbnail_key(previous);
+        if card.pulse.image_urls == vec![old_key] {
+            card.pulse.image_urls.clear();
+            changed = true;
+        }
+    }
+    if let Some(body) = card.body.as_deref() {
+        let end = [
+            body.find(". Open it in "),
+            body.find(". Get a print profile, or move it to your models folder."),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(end) = end {
+            let mut rest = body[end..].to_string();
+            if !previous.is_empty() && previous != hash {
+                let old = index.card_visual(previous, format)?;
+                if let Some(tags) = old.tags {
+                    let suffix = format!(" {}", tags.summary());
+                    if rest.ends_with(&suffix) {
+                        rest.truncate(rest.len() - suffix.len());
+                    }
+                }
+            }
+            let updated = format!("{detail}{rest}");
+            if updated != body {
+                card.body = Some(updated);
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Record a newly detected download and attach any cached preview before posting.
+/// A download that is still being written is bound by a later sync.
 pub(crate) fn prepare_card(
     config: &Path,
     index: &ModelIndex,
     file: &nyx_core::model_drop::ModelFile,
     card: &mut UpdateCard,
 ) -> Result<(), String> {
-    if let Some(model) = index.indexed_path(&file.path)? {
+    if let Some(model) = index.settled_model(&file.path)? {
         index.bind_card(&card.source_id, &model)?;
         apply(config, index, card, &model.hash, &model.format, false)?;
+    } else {
+        index.defer_card_details(&card.source_id, "")?;
     }
     Ok(())
 }
@@ -207,6 +290,11 @@ fn next(config: &Path) -> Result<Option<Job>, String> {
             return Ok(None);
         };
         let model = pending.model;
+        // Do not render or tag a download that is still being written.
+        if !visual::file_settled(&model.path) {
+            skip.insert(model.hash);
+            continue;
+        }
         let bytes_base64 = match pending.kind {
             PendingKind::Render => match index.model_bytes(&model) {
                 Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
@@ -264,6 +352,10 @@ fn tag(config: &Path, hash: &str, format: &str, ask: &mut Ask<'_>) -> Result<boo
     }
     let index = open(config)?;
     let model = index.indexed_model(hash, format)?;
+    let settled = index.settled_model(&model.path)?;
+    if !settled.is_some_and(|current| current.hash == hash && current.format == format) {
+        return Ok(false);
+    }
     match index.tag_visual(&model, ask) {
         Ok(Some(_)) => {
             sync_cards(config, &index, None)?;

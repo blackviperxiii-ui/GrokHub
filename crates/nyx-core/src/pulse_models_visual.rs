@@ -534,6 +534,43 @@ impl ModelIndex {
     }
 }
 
+/// Whether a model file has remained unchanged long enough to render or bind.
+pub fn file_settled(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    if super::settled(path) {
+        return true;
+    }
+    let Some(stamp) = super::file_stamp(path) else {
+        return false;
+    };
+    // A timestamp in the future never becomes old according to the clock.
+    // Observe such files across polls instead.
+    let now = std::time::SystemTime::now();
+    let future = std::fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|t| t > now);
+    static OBSERVED: Mutex<Option<HashMap<PathBuf, (String, Instant)>>> = Mutex::new(None);
+    let mut guard = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let observed = guard.get_or_insert_with(HashMap::new);
+    if !future {
+        observed.remove(path);
+        return false;
+    }
+    observed.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+    match observed.get(path) {
+        Some((previous, at)) if *previous == stamp => at.elapsed() >= Duration::from_secs(2),
+        _ => {
+            observed.insert(path.to_path_buf(), (stamp, Instant::now()));
+            false
+        }
+    }
+}
+
 /// The preview and tags shown on a model card.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardVisual {
@@ -577,8 +614,88 @@ impl ModelIndex {
         Ok(())
     }
 
+    /// The indexed model at a path, only when the file has stopped changing
+    /// and its current bytes are the ones in the index.
+    pub fn settled_model(&self, path: &Path) -> Result<Option<IndexedModel>, String> {
+        let Ok(canonical) = path.canonicalize() else {
+            return Ok(None);
+        };
+        let canonical = crate::paths::plain_path(&canonical);
+        let Some(text) = canonical.to_str() else {
+            return Ok(None);
+        };
+        let Some(before) = super::file_stamp(&canonical) else {
+            return Ok(None);
+        };
+        if !file_settled(&canonical) {
+            return Ok(None);
+        }
+        let row: Option<(String, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT f.hash, f.format, s.stamp
+                 FROM pulse_model_files f
+                 LEFT JOIN pulse_model_stamps s ON s.path = f.path
+                 WHERE f.path = ?1",
+                params![text],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((hash, format, stamp)) = row else {
+            return Ok(None);
+        };
+        if stamp.as_deref() != Some(before.as_str()) {
+            let Ok(bytes) = read_model(&canonical) else {
+                return Ok(None);
+            };
+            if blake3::hash(&bytes).to_hex().as_str() != hash {
+                return Ok(None);
+            }
+        }
+        if super::file_stamp(&canonical).as_deref() != Some(before.as_str()) {
+            return Ok(None);
+        }
+        self.indexed_model(&hash, &format).map(Some)
+    }
+
+    /// Remember that a card's size and dimensions must be updated when it is
+    /// bound to the completed file. The value is the previously bound hash.
+    pub fn defer_card_details(&self, source_id: &str, previous: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO pulse_model_visual_state (key, value) VALUES (?1, ?2)",
+                params![format!("card-details:{source_id}"), previous],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub fn pending_card_details(&self, source_id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM pulse_model_visual_state WHERE key = ?1",
+                params![format!("card-details:{source_id}")],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    pub fn clear_card_details(&self, source_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM pulse_model_visual_state WHERE key = ?1",
+                params![format!("card-details:{source_id}")],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
     /// The content hash and format behind a model-drop card, including cards
-    /// posted before visual previews were added.
+    /// posted before visual previews were added. Cards follow completed
+    /// changes to their file, such as a download that resumed after a pause.
+    /// A deleted file keeps its last binding.
     pub fn card_model(&self, source_id: &str) -> Result<Option<(String, String)>, String> {
         let Some(name) = source_id.strip_prefix("model-drop:") else {
             return Ok(None);
@@ -592,11 +709,8 @@ impl ModelIndex {
             )
             .optional()
             .map_err(db)?;
-        if bound.is_some() {
-            return Ok(bound);
-        }
         if name.is_empty() || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
-            return Ok(None);
+            return Ok(bound);
         }
         let downloads: Option<String> = self
             .conn
@@ -608,11 +722,39 @@ impl ModelIndex {
             .optional()
             .map_err(db)?;
         let Some(downloads) = downloads else {
-            return Ok(None);
+            return Ok(bound);
         };
-        let Some(model) = self.indexed_path(&Path::new(&downloads).join(name))? else {
-            return Ok(None);
+        let path = Path::new(&downloads).join(name);
+        if let Some((hash, format)) = &bound {
+            let canonical = path
+                .canonicalize()
+                .map(|p| crate::paths::plain_path(&p))
+                .unwrap_or_else(|_| path.clone());
+            let current: Option<(String, String)> = match canonical.to_str() {
+                Some(text) => self
+                    .conn
+                    .query_row(
+                        "SELECT hash, format FROM pulse_model_files WHERE path = ?1",
+                        params![text],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db)?,
+                None => None,
+            };
+            match current {
+                Some((current_hash, current_format))
+                    if current_hash != *hash || current_format != *format => {}
+                _ => return Ok(bound),
+            }
+        }
+        let Some(model) = self.settled_model(&path)? else {
+            return Ok(bound);
         };
+        self.defer_card_details(
+            source_id,
+            bound.as_ref().map_or("", |(hash, _)| hash.as_str()),
+        )?;
         self.bind_card(source_id, &model)?;
         Ok(Some((model.hash, model.format)))
     }

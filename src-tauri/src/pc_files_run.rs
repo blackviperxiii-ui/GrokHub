@@ -210,7 +210,7 @@ fn offer(file: md::ModelFile) -> md::ModelOffer {
     offer
 }
 
-fn models_tick(
+pub(crate) fn models_tick(
     config_dir: &Path,
     dir: &Path,
     seen: &mut BTreeSet<String>,
