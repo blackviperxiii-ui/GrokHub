@@ -630,6 +630,8 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
         crate::chat_zoom::forget(config_dir, id);
     }
     crate::bg_runs::durable::forget_chats(config_dir, &gone);
+    #[cfg(desktop)]
+    crate::proactive::conversations::chats_deleted(config_dir, &gone);
     crate::claude_chat::forget_chats(config_dir, &gone);
     crate::turns::forget_marks(config_dir, &gone);
     let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
