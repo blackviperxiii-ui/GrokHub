@@ -284,16 +284,18 @@ pub(super) const PAIRS: [(&str, &str); 3] = [
     ("[THINK]", "[/THINK]"),
 ];
 
+/// The `tag` at `at` stands between quotes: the model is talking about it.
+pub(super) fn quoted(text: &str, at: usize, tag: &str) -> bool {
+    let quote = text[..at].chars().next_back();
+    matches!(quote, Some('`' | '"' | '\'')) && text[at + tag.len()..].chars().next() == quote
+}
+
 /// The opener a closer in `text` is missing, when there is one.
 fn orphan_closer(text: &str) -> Option<&'static str> {
     PAIRS.iter().find_map(|&(open, close)| {
-        // A closer between quotes is the model talking about the tag.
-        let quoted = |at: usize| {
-            let quote = text[..at].chars().next_back();
-            matches!(quote, Some('`' | '"' | '\''))
-                && text[at + close.len()..].chars().next() == quote
-        };
-        let closers = text.match_indices(close).filter(|(at, _)| !quoted(*at));
+        let closers = text
+            .match_indices(close)
+            .filter(|(at, _)| !quoted(text, *at, close));
         (closers.count() > text.matches(open).count()).then_some(open)
     })
 }
@@ -333,11 +335,19 @@ fn release(held: &str, text: &str, spans: &[Span]) -> String {
         .collect()
 }
 
-/// Splits a reply that is one JSON object after the thinking.
+/// Splits a reply that is one JSON object after the thinking, or at the end of
+/// thinking that never closed.
 pub(crate) fn split_json_reply(text: &str) -> (String, String) {
     let text = &text.replace(HOLD, "");
     let spans = spans(text, &[], &[]);
-    let (thought, body) = split_reply(&hold(text, &spans, |_| true));
+    let (mut thought, mut body) = split_reply(&hold(text, &spans, |_| true));
+    if let (true, Some(last)) = (body.is_empty(), spans.len().checked_sub(1)) {
+        let answer = format!("{HOLD}{last}{HOLD}");
+        if let Some(rest) = thought.strip_suffix(&answer) {
+            thought = rest.trim_end().to_string();
+            body = answer;
+        }
+    }
     (
         release(&thought, text, &spans),
         release(&body, text, &spans),
@@ -1122,6 +1132,7 @@ mod tests {
             format!("~~~\n{call}\n~~~"),
             format!("````markdown\n```xml\n{call}\n```\n{call}\n````"),
             format!("Example: ```xml\n{call}\n```\nThat is all."),
+            format!("```xml\nIt ends with `</think>`.\n{call}\n```"),
             format!("<think>Show it.</think>```\nIt ends with </think>\n{call}\n```"),
         ] {
             let (settled, turn) = settle(Family::Qwen, &text);
@@ -1297,6 +1308,12 @@ mod tests {
             ("Maybe {\"name\":1}?".into(), json.into())
         );
         assert_eq!(split_json_reply(json), (String::new(), json.into()));
+        // The model can go on to its answer without closing the thinking.
+        let reply = r#"{"reply":"Hello"}"#;
+        assert_eq!(
+            split_json_reply(&format!("<think>Answer now.\n{reply}")),
+            ("Answer now.".into(), reply.into())
+        );
     }
 
     #[test]
