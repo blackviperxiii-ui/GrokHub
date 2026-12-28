@@ -318,6 +318,10 @@ fn kinds_for(name: &str, arguments: &str) -> Option<Kinds> {
     match name {
         "write"
         | "search_replace"
+        | "multi_edit"
+        | "apply_patch"
+        | "delete_file"
+        | "rename_path"
         | "web_fetch"
         | "web_search"
         | "spawn_subagent"

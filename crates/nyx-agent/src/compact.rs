@@ -1839,25 +1839,6 @@ pub fn extract_prior_summary(items: &[InputItem]) -> Option<String> {
     None
 }
 
-/// Path from a successful `write` / `search_replace` call, if present.
-pub fn path_from_write_call(name: &str, arguments: &str) -> Option<String> {
-    if name != "write" && name != "search_replace" {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    for key in ["path", "file_path", "target_file"] {
-        if let Some(path) = value
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            return Some(path.to_string());
-        }
-    }
-    None
-}
-
 /// Last user turn plus trailing tool call/output pairs within the token budget.
 pub fn recent_tail(items: &[InputItem]) -> Vec<InputItem> {
     let Some(user) = last_user_turn(items) else {
@@ -3515,10 +3496,16 @@ mod tests {
         assert!(files.contains("src/a.rs"), "{files}");
         assert!(files.contains("src/b.rs"), "{files}");
         assert_eq!(
-            path_from_write_call("write", r#"{"path":"src/a.rs","contents":"x"}"#).as_deref(),
-            Some("src/a.rs")
+            crate::tools::file_ops::changed_paths_in(
+                "write",
+                r#"{"path":"src/a.rs","contents":"x"}"#
+            ),
+            ["src/a.rs"]
         );
-        assert!(path_from_write_call("read_file", r#"{"path":"src/a.rs"}"#).is_none());
+        assert!(
+            crate::tools::file_ops::changed_paths_in("read_file", r#"{"path":"src/a.rs"}"#)
+                .is_empty()
+        );
     }
 
     #[test]

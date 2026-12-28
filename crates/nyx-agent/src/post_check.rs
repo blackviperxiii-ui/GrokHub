@@ -1209,15 +1209,17 @@ fn looks_like_path(p: &str) -> bool {
 fn wrote(ran: &[Ran], path: &str) -> bool {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     ran.iter().filter(|r| r.ok).any(|r| {
-        crate::compact::path_from_write_call(&r.name, &r.args)
-            .is_some_and(|p| p.ends_with(path) || path.ends_with(p.as_str()) || p.ends_with(file))
+        let changed = crate::tools::file_ops::changed_paths_in(&r.name, &r.args);
+        changed
+            .iter()
+            .any(|p| p.ends_with(path) || path.ends_with(p.as_str()) || p.ends_with(file))
             || (!r.command.is_empty() && r.command.contains(file))
             || (r.name != "read_file"
                 && r.name != "grep"
                 && r.name != "glob"
                 && r.name != "list_dir"
                 && r.command.is_empty()
-                && crate::compact::path_from_write_call(&r.name, &r.args).is_none()
+                && changed.is_empty()
                 && r.args.contains(file))
     })
 }
