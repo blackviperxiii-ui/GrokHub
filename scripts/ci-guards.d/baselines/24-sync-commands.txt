@@ -151,3 +151,4 @@ src-tauri/src/commands/updates.rs:get_shell_update_phase # todo(ci-drift): lande
 src-tauri/src/reply_notifications.rs:set_viewed_chat # in-memory: updates viewed chat id for reply notifications
 src-tauri/src/cfs_tray/mod.rs:cfs_tray_discard # in-memory: drops one pending approval card under a mutex
 src-tauri/src/printer_controls/mod.rs:printer_control_discard # in-memory: drops one pending approval card under a mutex
+src-tauri/src/print_lab.rs:print_lab_cancel_mesh_inspection # in-memory: marks one mesh inspection cancelled under a mutex
