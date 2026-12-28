@@ -4787,9 +4787,13 @@ fn build_main_window(app: &tauri::App) -> tauri::Result<()> {
     let builder = builder.decorations(!capabilities::current().window_controls);
     // A start at login stays in the tray when closing keeps it there.
     #[cfg(desktop)]
-    let builder = builder.visible(!os_extras::starts_hidden(
+    #[cfg(desktop)]
+    let state = app.state::<ShellState>();
+    #[cfg(desktop)]
+    let builder = builder.visible(!shell_update::window_starts_hidden(
+        &state.config_dir,
         std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()),
-        current(&app.state::<ShellState>()).close_to_tray && capabilities::current().tray,
+        current(&state).close_to_tray && capabilities::current().tray,
     ));
     #[cfg(windows)]
     let builder = webview2_driver_overrides(builder);
@@ -5029,7 +5033,11 @@ pub fn run() {
                 let running = shell_update::version();
                 if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
                     let mut cmd = nyx_core::proc_util::command(&old);
-                    cmd.args(std::env::args_os().skip(1));
+                    let visible_update = shell_update::take_update_restart(&config_dir);
+                    cmd.args(std::env::args_os().skip(1).filter(|arg| {
+                        !(visible_update
+                            && os_extras::at_login([arg.to_string_lossy().into_owned()]))
+                    }));
                     let _ = cmd.spawn();
                     std::process::exit(0);
                 }
@@ -5171,6 +5179,7 @@ pub fn run() {
                     },
                 ));
             }
+            print_lab::register_agent_tools(app.handle());
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]

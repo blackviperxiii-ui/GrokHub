@@ -460,6 +460,8 @@ export function Automations({
                 key={row.id || row.name}
                 className={`card automation${row.enabled ? "" : " auto-card--paused"}`}
                 aria-label={row.name}
+                data-home-tab="automations"
+                data-home-anchor={row.id}
               >
                 <div className="auto-card-head">
                   <div className="card-title">{row.name}</div>

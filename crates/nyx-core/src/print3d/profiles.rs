@@ -220,6 +220,14 @@ impl CrealityProfiles {
         volumes
     }
 
+    /// Build volume of one exact printer and nozzle preset.
+    pub fn build_volume(&self, machine: &str) -> Option<BuildVolume> {
+        self.machines
+            .get(machine)
+            .filter(|p| instantiated(p))
+            .and_then(|p| build_volume(machine, p))
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &str> {
         self.models.keys().map(String::as_str)
     }
@@ -390,6 +398,31 @@ pub struct ResolvedProfiles {
 impl ResolvedProfiles {
     pub fn self_test(&self) -> SelfTest {
         self.self_test
+    }
+
+    /// The selected preset names and the main settings, without printer G-code.
+    pub fn summary(&self) -> Value {
+        let machine = string(&self.machine, "name").unwrap_or_default();
+        let filaments: Vec<Value> = self
+            .filaments
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "name": f.get("name"),
+                    "type": f.get("filament_type"),
+                    "nozzle_temperature": f.get("nozzle_temperature"),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "machine": machine,
+            "nozzle_diameter_mm": self.machine.get("nozzle_diameter"),
+            "build_volume_mm": build_volume(machine, &self.machine).map(|v| v.size),
+            "process": self.process.get("name"),
+            "layer_height_mm": self.process.get("layer_height"),
+            "filaments": filaments,
+            "calibration": self.self_test,
+        })
     }
 
     /// Materialize the complete profiles into a *new* per-job directory.
