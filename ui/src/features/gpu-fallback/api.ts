@@ -17,12 +17,24 @@ export interface EngineDownload {
 }
 
 let current: GpuNotice | null = null;
+let revision = 0;
 const listeners = new Set<() => void>();
 
 export function setGpuNotice(next: GpuNotice | null) {
+  revision++;
   if (JSON.stringify(current) === JSON.stringify(next)) return;
   current = next;
   for (const listener of listeners) listener();
+}
+
+let latestRead = 0;
+
+/** Read the backend's current notice unless a newer update arrived meanwhile. */
+export async function refreshGpuNotice(): Promise<void> {
+  const started = revision;
+  const read = ++latestRead;
+  const next = await fetchGpuNotice();
+  if (started === revision && read === latestRead) setGpuNotice(next);
 }
 
 function subscribeStore(listener: () => void) {

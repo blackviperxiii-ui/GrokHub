@@ -80,11 +80,34 @@ describe("GPU fallback notice", () => {
   });
 
   it("keeps the settings notice and reports a failed download", async () => {
-    host.call.mockRejectedValue(new Error("Download unavailable"));
-    render(<GpuFallbackNotice notice={cpu} />);
+    host.call.mockImplementation(async (command: string) => {
+      if (command === "get_local_ai") return { gpuNotice: cpu };
+      throw new Error("Download unavailable");
+    });
+    render(<GpuFallbackNotice view={{ gpuNotice: cpu }} />);
     expect(await screen.findByText(cpu.title)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Get engine" }));
     expect(await screen.findByText(/Download unavailable/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get engine" })).toBeEnabled();
+  });
+
+  it("uses the backend notice instead of a stale cached settings view", async () => {
+    let backend: typeof cpu | null = cpu;
+    host.call.mockImplementation(async () => ({ gpuNotice: backend }));
+    render(<GpuFallbackToast />);
+    const first = render(<GpuFallbackNotice view={{ gpuNotice: cpu }} />);
+    expect(await screen.findAllByText(cpu.title)).toHaveLength(2);
+    first.unmount();
+
+    backend = null;
+    const second = render(<GpuFallbackNotice view={{ gpuNotice: cpu }} />);
+    await waitFor(() => expect(screen.queryByText(cpu.title)).toBeNull());
+
+    backend = cpu;
+    second.rerender(<GpuFallbackNotice view={{ gpuNotice: cpu }} />);
+    expect(await screen.findAllByText(cpu.title)).toHaveLength(2);
+    backend = null;
+    second.rerender(<GpuFallbackNotice view={{}} />);
+    await waitFor(() => expect(screen.queryByText(cpu.title)).toBeNull());
   });
 });

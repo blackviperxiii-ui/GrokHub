@@ -1673,11 +1673,14 @@ fn start_planned(
                     }
                 }
                 let on_cpu = match launch.as_ref() {
-                    Some(l) => l.cpu_only || l.backend == Backend::Cpu,
+                    Some(l) => {
+                        l.cpu_only || l.backend == Backend::Cpu || (!l.fit && l.ngl == 0)
+                    }
                     None => bare_cpu,
                 };
                 if let Some(why) = first_gpu_failure.as_deref().or(gpu_err.as_deref()) {
-                    gpu::publish(!on_cpu, why);
+                    let cpu = on_cpu || side.backend_from_log() == Some(Backend::Cpu);
+                    gpu::publish(!cpu, why);
                 } else if on_cpu {
                     match gpu::remembered_failure(launch.as_ref()) {
                         Some(why) => gpu::publish(false, &why),

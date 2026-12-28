@@ -564,19 +564,6 @@ impl ManagedBenchEngine {
     }
 }
 
-/// A GPU backend that loaded the model on the CPU: its stored speeds, and
-/// older speeds with no backend, belong to the CPU.
-pub(crate) fn relabel_cpu(config_dir: &Path, p: &LocalProfile, backend: Backend) {
-    let Some(main) = p.gpus.iter().max_by_key(|g| g.vram_mb) else {
-        return;
-    };
-    let _lock = BENCH_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cache = BenchCache::load(config_dir);
-    if cache.relabel_cpu(main.name.trim(), backend) {
-        let _ = cache.save(config_dir);
-    }
-}
-
 /// Benchmarks consumed by real picker/status/routing. Capture the backend
 /// and executable from the same live sidecar and reject split observations.
 pub fn verified_cache(config_dir: &Path, machine: &str) -> BenchCache {

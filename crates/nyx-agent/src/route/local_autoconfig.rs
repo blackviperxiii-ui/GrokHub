@@ -1224,9 +1224,6 @@ pub(crate) fn relabel_cpu_tuning(dir: &Path, key: &str, planned: Backend, whole_
         }
     }
     super::local_tune::relabel_cpu(dir, &matches);
-    if let (Some(config), Some(p)) = (dir.parent(), profile()) {
-        super::local_bench::relabel_cpu(config, &p, planned);
-    }
 }
 
 pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {

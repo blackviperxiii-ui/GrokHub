@@ -901,7 +901,7 @@ export function LocalAi({
       )}
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
-        <GpuFallbackNotice notice={view?.gpuNotice ?? null} />
+        <GpuFallbackNotice view={view} />
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
         {engine.progress && (
           <DownloadProgress

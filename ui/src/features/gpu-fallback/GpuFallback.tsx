@@ -3,10 +3,9 @@ import { errorText } from "../../errorText";
 import { inShell } from "../../transport";
 import {
   downloadVulkanEngine,
-  fetchGpuNotice,
   listenEngine,
   listenGpuNotice,
-  setGpuNotice,
+  refreshGpuNotice,
   useGpuNotice,
 } from "./api";
 import "./gpu-fallback.css";
@@ -76,11 +75,13 @@ function EngineAction() {
 }
 
 /** Persistent explanation in Settings → Local AI. */
-export function GpuFallbackNotice({ notice }: { notice: ReturnType<typeof useGpuNotice> }) {
+export function GpuFallbackNotice({ view }: { view: object | null }) {
   const shown = useGpuNotice();
   useEffect(() => {
-    if (notice) setGpuNotice(notice);
-  }, [notice]);
+    if (!view) return;
+    // The settings view may start from a cache, so read the backend directly.
+    void refreshGpuNotice().catch(() => {});
+  }, [view]);
   if (!shown) return null;
   return (
     <div className="gpu-fallback-inline" role="status">
@@ -108,8 +109,7 @@ export function GpuFallbackToast() {
         }
         stop = unlisten;
         if (inShell()) {
-          const initial = await fetchGpuNotice();
-          if (!dropped && initial) setGpuNotice(initial);
+          await refreshGpuNotice();
         }
       })
       .catch(() => {});

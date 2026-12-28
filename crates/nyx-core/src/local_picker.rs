@@ -417,47 +417,6 @@ impl BenchCache {
         self
     }
 
-    /// Move measurements recorded for `gpu` under `backend`, and legacy
-    /// measurements of that GPU with no backend, to the CPU.
-    pub fn relabel_cpu(&mut self, gpu: &str, backend: crate::local_profile::Backend) -> bool {
-        let mut out = BTreeMap::new();
-        let mut moved = Vec::new();
-        for (key, mut entry) in std::mem::take(&mut self.entries) {
-            let Some(machine) = entry.machine.clone() else {
-                out.insert(key, entry);
-                continue;
-            };
-            let (base, scoped) = match machine.rsplit_once(LOADED_BACKEND_SCOPE) {
-                Some((base, b)) => (base, Some(b)),
-                None => (machine.as_str(), None),
-            };
-            let hardware = base
-                .strip_prefix("exact-engine-v1:")
-                .and_then(|s| s.split_once('|'))
-                .map_or(base, |(_, rest)| rest);
-            let same_gpu = hardware
-                .strip_prefix(gpu)
-                .is_some_and(|rest| rest.starts_with(':'));
-            if same_gpu && scoped.is_none_or(|b| b == backend.label()) {
-                let cpu = format!("{base}{LOADED_BACKEND_SCOPE}CPU");
-                let new_key = match key.strip_prefix(&machine) {
-                    Some(rest) => format!("{cpu}{rest}"),
-                    None => key,
-                };
-                entry.machine = Some(cpu);
-                moved.push((new_key, entry));
-            } else {
-                out.insert(key, entry);
-            }
-        }
-        let changed = !moved.is_empty();
-        for (key, entry) in moved {
-            out.entry(key).or_insert(entry);
-        }
-        self.entries = out;
-        changed
-    }
-
     /// Drop unverifiable legacy measurements when writing the new scoped
     /// cache. We cannot infer which historical GPU-labeled rows ran on CPU.
     pub fn prune_unattributed(&mut self) {

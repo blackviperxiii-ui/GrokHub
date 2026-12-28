@@ -313,3 +313,44 @@ fn old_cpu_tuning_under_a_gpu_key_moves_to_the_cpu_key() {
     assert_eq!(tuned.len(), 1);
     assert_eq!(tuned[&f.key(Backend::Cpu)], old);
 }
+
+#[test]
+fn unplanned_launch_keeps_a_working_gpu_when_another_backend_is_missing() {
+    let f = Fixture::new("gpu-bare-vulkan", "bare", true);
+    let script = SERVER.replace(
+        "elif mode == \"cpu\":",
+        "elif mode == \"bare\":\n    log(\"load_backend: failed to load ggml-cuda.dll: missing library\")\n    log(\"load_tensors:      Vulkan0 model buffer size =   100.00 MiB\")\nelif mode == \"cpu\":",
+    );
+    std::fs::write(&f.paths.binary, script).unwrap();
+    let side = start_planned(&f.paths, None).expect("model starts");
+    assert_eq!(f.launches(), ["auto"]);
+    assert_eq!(side.backend_from_log(), Some(Backend::Vulkan));
+    assert!(side.alive());
+    assert_eq!(gpu_notice(), None);
+}
+
+#[test]
+fn vulkan_memory_recovery_to_zero_layers_reports_cpu() {
+    let f = Fixture::new("gpu-vulkan-oom", "hip", true);
+    let script = SERVER.replace(
+        "elif device.startswith(\"Vulkan\"):",
+        "elif device.startswith(\"Vulkan\") and \"-ngl\" in args and args[args.index(\"-ngl\") + 1] == \"0\":\n    log(\"server is ready\")\nelif device.startswith(\"Vulkan\"):\n    log(\"out of memory\")\n    sys.exit(1)\nelif False:",
+    );
+    std::fs::write(&f.paths.binary, script).unwrap();
+    let mut planned = autoconfig::launch_for(&f.paths.binary, &f.paths.model)
+        .unwrap()
+        .expect("planned launch");
+    planned.0.fit = false;
+    planned.0.ngl = 1;
+    planned.0.ctx = 4096;
+    planned.0.n_cpu_moe = None;
+    planned.0.draft = None;
+    planned.0.projector = None;
+    let side = start_planned(&f.paths, Some(planned)).expect("model starts");
+    let l = side.launch.as_ref().unwrap();
+    assert_eq!(l.backend, Backend::Vulkan);
+    assert_eq!(l.ngl, 0);
+    let notice = gpu_notice().expect("visible fallback");
+    assert_eq!(notice.title, "Running on CPU — GPU backend failed to load");
+    assert!(notice.get_engine);
+}

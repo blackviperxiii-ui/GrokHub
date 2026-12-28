@@ -85,6 +85,10 @@ pub(super) fn mismatch(
 ) -> Option<(Backend, String)> {
     let planned = expected(launch, bare_cpu, log)?;
     let actual = loaded_backend(log, routed);
+    // An unplanned launch can use any GPU backend that loaded the model.
+    if launch.is_none() && actual.is_some_and(|b| b != Backend::Cpu) {
+        return None;
+    }
     if actual == Some(planned) {
         return None;
     }
